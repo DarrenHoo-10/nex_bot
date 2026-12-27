@@ -1,6 +1,6 @@
 use super::*;
 use core_domain::domains::{
-    connectors::{Config, Delivery, Runtime},
+    connectors::{Config, Delivery, SessionCheck},
     vault::VaultKey,
 };
 use core_service::domains::identity::{SessionCloser, WorkspaceChanges};
@@ -75,6 +75,48 @@ async fn prepare(
     assert!(links.session(&mut tx, "s", 9).await.unwrap());
     tx.commit().await.unwrap();
     (ctx, links)
+}
+
+#[tokio::test]
+async fn connector_projection_reads_use_a_snapshot_and_writes_hold_the_session_row() {
+    async fn scenario(db: Database) {
+        let receiver = Arc::new(Projector::default());
+        let f = fixture_with_receivers(&db, receiver.clone(), None).await;
+        let (ctx, links) = prepare(&db, &f, &receiver).await;
+        let fence = ctx.claim(&db.other, &call()).await.unwrap();
+        let lock = "SELECT id FROM app.user_sessions WHERE wid=$1 AND id='s' FOR UPDATE NOWAIT";
+        let mut other = db.admin.begin().await.unwrap();
+        sqlx::query(lock)
+            .bind(ctx.wid())
+            .fetch_one(&mut *other)
+            .await
+            .unwrap();
+        let mut snapshot = db.other.read(&ctx).await.unwrap();
+        assert!(links.session(&mut snapshot, "s", 9).await.unwrap());
+        assert!(!links.session(&mut snapshot, "s", 8).await.unwrap());
+        drop(snapshot);
+        other.rollback().await.unwrap();
+
+        let mut write = db.other.write(&ctx, &fence).await.unwrap();
+        assert!(links.session(&mut write, "s", 9).await.unwrap());
+        assert!(!links.session(&mut write, "s", 8).await.unwrap());
+        let conflict = sqlx::query(lock)
+            .bind(ctx.wid())
+            .fetch_one(&db.admin)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            conflict.as_database_error().unwrap().code().as_deref(),
+            Some("55P03")
+        );
+        write.commit().await.unwrap();
+        sqlx::query(lock)
+            .bind(ctx.wid())
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+    }
+    isolated(scenario).await
 }
 
 #[tokio::test]

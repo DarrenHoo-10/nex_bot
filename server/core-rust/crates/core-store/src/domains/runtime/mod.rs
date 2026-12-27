@@ -41,6 +41,7 @@ macro_rules! val {
 }
 
 mod batch;
+pub use batch::BatchProgress;
 mod effects;
 mod images;
 pub use images::RuntimeImages;

@@ -98,9 +98,9 @@ CREATE TABLE app.maintenance_runs (
   CHECK((status='active')=(ended_at IS NULL))
 );
 SELECT control.protect('app.maintenance_runs'), control.guard('app.maintenance_runs');
-SELECT control.register_bot_table('app.maintenance_runs','保留','D08 终止维护后保留运行审计和模型用量关联，供历史核对。');
 ALTER TABLE app.maintenance_runs ADD CONSTRAINT maintenance_runs_legacy UNIQUE(wid,legacy_seq);
 SELECT control.attach_legacy_seq('app.maintenance_runs','legacy_seq');
+SELECT control.register_bot_table('app.maintenance_runs','保留','D08 终止或核对后只留审计和去重标识，敏感正文清除');
 
 CREATE TABLE app.outbox_events (
   wid uuid NOT NULL REFERENCES control.workspace,

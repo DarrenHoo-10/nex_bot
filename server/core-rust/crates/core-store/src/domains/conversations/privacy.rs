@@ -43,6 +43,7 @@ impl PgWrite {
             );
             self.revoke_selected(bot, &[], false, &closed, hooks)
                 .await?;
+            self.finance_topic_deleted(bot, conv).await?;
             hooks.remove_topic(self, bot, conv).await?;
         }
         Ok(json!({"deleted":true,"conversationId":conv}))
@@ -95,12 +96,25 @@ impl PgWrite {
             SELECT m.bot_id,array_agg(m.id) FROM erased e JOIN app.message m ON m.id=e.id GROUP BY m.bot_id ORDER BY m.bot_id",
             &originals,&tasks,closed);
         let ids: Vec<_> = targets.iter().flat_map(|(_, ids)| ids).collect();
-        let refs: Vec<_> = ids
+        let transcripts: Vec<(String, String)> = rows!(
+            self,
+            "WITH links AS MATERIALIZED (
+             SELECT message_id,transcript_id,conversation_id FROM app.chat_transcript_sources
+              WHERE message_id=ANY($1)),
+             fenced AS (INSERT INTO app.chat_transcript_erase(wid,transcript_id,message_id)
+              SELECT app.current_wid(),transcript_id,message_id FROM links ON CONFLICT DO NOTHING)
+             SELECT DISTINCT transcript_id,conversation_id FROM links",
+            &ids
+        );
+        let mut refs: Vec<_> = ids
             .iter()
             .flat_map(|id| [(*id).clone(), format!("message:{id}")])
             .collect();
+        refs.extend(transcripts.iter().map(|(id, _)| format!("transcript:{id}")));
+        let linked: Vec<_> = transcripts.iter().map(|(_, conv)| conv).collect();
         let conversations:Vec<String>=val!(self,"WITH affected AS (
              SELECT unnest($4::text[]) AS conversation_id
+             UNION ALL SELECT unnest($5::text[])
              UNION ALL SELECT conversation_id FROM app.tasks WHERE id=ANY($1)
              UNION ALL SELECT conversation_id FROM app.session_event WHERE source_ref=ANY($2)
              UNION ALL SELECT conversation_id FROM app.message WHERE id=ANY($3)
@@ -109,7 +123,7 @@ impl PgWrite {
                WHERE m.id=ANY($3) AND m.conversation_id IS NULL AND m.task_id IS NULL
              UNION ALL SELECT conversation_id FROM app.chat_provenance WHERE task_id=ANY($1))
            SELECT ARRAY(SELECT id FROM app.conversations WHERE id IN (SELECT conversation_id FROM affected)
-               ORDER BY id FOR UPDATE)",&tasks,&refs,&ids,closed);
+               ORDER BY id FOR UPDATE)",&tasks,&refs,&ids,closed,linked);
         let in_flight: Vec<String> = val!(
             self,
             "SELECT ARRAY(SELECT id FROM app.tasks
@@ -151,6 +165,7 @@ impl PgWrite {
              AND status<>'deleted'",&tasks);
 
         let mut work = Work::default();
+        let mut task_pages = tasks.chunks(PAGE);
         for (owner, messages) in &targets {
             work.add("message", owner, messages);
             // File and index permissions must change with the fence.
@@ -161,11 +176,29 @@ impl PgWrite {
                         Change::RevokeMessages {
                             bot: owner,
                             ids: page,
-                            tasks: &tasks,
+                            tasks: if owner == bot {
+                                task_pages.next().unwrap_or_default()
+                            } else {
+                                &[]
+                            },
                         },
                     )
                     .await?;
             }
+        }
+        // A topic can contain tasks without any published message. Copies
+        // on other bots never need another pass over the source bot's tasks.
+        for page in task_pages {
+            hooks
+                .change(
+                    self,
+                    Change::RevokeMessages {
+                        bot,
+                        ids: &[],
+                        tasks: page,
+                    },
+                )
+                .await?;
         }
         work.add("task", bot, &tasks);
         // The job insertion also advances privacy for an empty topic or

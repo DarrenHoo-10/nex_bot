@@ -30,11 +30,11 @@ async fn twelve_locked_runs_commit_the_prefix_and_let_the_tail_pass() {
         for page in 0..14 {
             let mut tx = d.tx().await;
             let start = Instant::now();
-            let count = tx.drain_stops(&Fake).await.unwrap();
+            let count = tx.drain_stops(&Fake).await.unwrap().attempted;
             attempted += count;
             if attempted < 14 {
                 assert!(tx.batch_full());
-                assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 0);
+                assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted, 0);
             }
             tx.commit().await.unwrap();
             eprintln!("D08 locked batch {page}: {count} items, {:?}", start.elapsed());
@@ -56,7 +56,7 @@ async fn twelve_locked_runs_commit_the_prefix_and_let_the_tail_pass() {
 
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.runtime_batch_retry SET next_ms=0").await;
         let mut tx = d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),12);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,12);
         tx.commit().await.unwrap();
         let cleared: bool = sqlx::query_scalar(
             "SELECT NOT EXISTS(SELECT FROM app.runtime_batch_retry)
@@ -113,8 +113,8 @@ async fn expired_cancelled_generation_belongs_to_the_stop_queue() {
         )
         .await;
         let mut tx = d.tx().await;
-        assert!(!tx.reap_expired_runs(&Fake).await.unwrap());
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        assert!(!tx.reap_expired_runs(&Fake).await.unwrap().more);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted, 1);
         tx.commit().await.unwrap();
         let stopped: bool = sqlx::query_scalar(
             "SELECT status='cancelled' AND NOT EXISTS(SELECT FROM app.run_lease)
@@ -142,11 +142,17 @@ async fn late_receipts_cannot_pin_the_first_prune_page() {
                 conversation_id,bot_id,runtime_session_id,'entry','call'||n,'device.info','1','device','test',
                 '{}','{}',repeat('a',64),'cancelled',n,1 FROM app.task_runs CROSS JOIN generate_series(1,65) n;").await;
         let mut tx=d.tx().await;
-        assert_eq!(tx.prune_calls(&Fake,35*DAY).await.unwrap(),0);
+        let blocked=tx.prune_calls(&Fake,35*DAY).await.unwrap();
+        assert_eq!(blocked.completed,0);
+        assert!(blocked.more);
+        assert_eq!(batch_delay(&[blocked],Duration::from_secs(60)),Duration::from_secs(1));
         tx.commit().await.unwrap();
 
         let mut tx=d.tx().await;
-        assert_eq!(tx.prune_calls(&Fake,35*DAY).await.unwrap(),1);
+        let tail=tx.prune_calls(&Fake,35*DAY).await.unwrap();
+        assert_eq!(tail.completed,1);
+        assert!(!tail.more);
+        assert_eq!(batch_delay(&[tail],Duration::from_secs(60)),Duration::from_secs(60));
         tx.commit().await.unwrap();
         let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.runtime_batch_retry
               WHERE kind='prune' AND reason='in_use'),(SELECT retention_stage FROM app.tool_calls WHERE id='tail')")
@@ -154,7 +160,10 @@ async fn late_receipts_cannot_pin_the_first_prune_page() {
         assert_eq!(counts,(64,2));
 
         let mut tx=d.tx().await;
-        assert_eq!(tx.prune_calls(&Fake,41*DAY).await.unwrap(),64);
+        let full=tx.prune_calls(&Fake,41*DAY).await.unwrap();
+        assert_eq!(full.completed,64);
+        assert!(full.more);
+        assert_eq!(batch_delay(&[full],Duration::from_secs(60)),Duration::ZERO);
         tx.commit().await.unwrap();
         let cleared:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.runtime_batch_retry)
              AND NOT EXISTS(SELECT FROM app.tool_calls WHERE retention_stage<>2)")
@@ -191,7 +200,7 @@ async fn boot_recovery_does_not_relock_a_deferred_stop() {
                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
                 VALUES(app.current_wid(),'later{attempt}','b','fixture','c1','cancelling',110,111,'personal');")).await;
             let mut tx = d.tx().await;
-            assert_eq!(tx.drain_stops(&Fake).await.unwrap(),2);
+            assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,2);
             tx.commit().await.unwrap();
             let state: (i32,i64) = sqlx::query_as(
                 "SELECT attempts,(SELECT count(*) FROM app.tasks WHERE status='cancelled')
@@ -200,4 +209,33 @@ async fn boot_recovery_does_not_relock_a_deferred_stop() {
             assert_eq!(state,(attempt,i64::from(attempt)));
         }
     }).await;
+}
+
+#[tokio::test]
+async fn exhausted_budget_without_work_never_reschedules_immediately() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let mut tx = d.tx().await;
+        tx.lock_workflow().await.unwrap();
+        // Consume the real budget before the first business item.
+        tokio::time::sleep(Duration::from_millis(825)).await;
+        assert!(tx.batch_full());
+        let prune = tx.prune_calls(&Fake, now()).await.unwrap();
+        let expire = tx.reap_expired_runs(&Fake).await.unwrap();
+        let stop = tx.drain_stops(&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        for batch in [prune, expire, stop] {
+            assert_eq!(batch.attempted, 0);
+            assert!(batch.more);
+        }
+        assert_eq!(
+            batch_delay(&[prune], Duration::from_secs(60)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            batch_delay(&[expire, stop], Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
+    })
+    .await;
 }

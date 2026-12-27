@@ -22,8 +22,8 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
-    domains::connectors::{ConnectorPort, HookAnswer, Services, VerifiedSession},
-    postgres::Attempt,
+    domains::connectors::{HookAnswer, Services, SessionVerification},
+    postgres::{Attempt, PgRead, PgWrite},
 };
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
@@ -33,7 +33,7 @@ mod worker;
 pub use worker::JOBS;
 pub struct Connectors {
     pub config: Config,
-    pub port: Box<dyn ConnectorPort>,
+    pub port: Box<dyn Runtime<PgWrite, PgRead>>,
     pub transport: Box<dyn Transport>,
 }
 impl Connectors {
@@ -287,12 +287,13 @@ async fn callback(
     )
         .into_response()
 }
+const RECHECK: Duration = Duration::from_secs(13);
 async fn recheck(
-    verified: &mut VerifiedSession,
+    verified: &mut SessionVerification,
     ctx: &WorkspaceContext,
-    port: &dyn ConnectorPort,
+    port: &dyn Runtime<PgWrite, PgRead>,
 ) -> Result<()> {
-    timeout(Duration::from_secs(13), async {
+    timeout(RECHECK, async {
         let mut delay = Duration::from_millis(200);
         loop {
             match verified.recheck(ctx, port).await {

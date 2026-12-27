@@ -17,7 +17,7 @@ async fn transcript<M: Send>(
     let tasks=values(rows!(tx,"SELECT jsonb_build_object('id',id,'status',status,'objective',objective,'result_summary',result_summary,
         'created_at',created_at,'ended_at',ended_at,'version',version) FROM app.tasks t WHERE conversation_id=$1 AND ($2::text IS NULL OR t.id=$2)
         AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id) ORDER BY created_at,legacy_seq",conversation,task));
-    let messages=values(rows!(tx,"SELECT to_jsonb(m)-'wid'-'legacy_seq' FROM app.transcript m WHERE conversation_id=$1 AND ($2::text IS NULL OR m.task_id=$2)
+    let messages=values(rows!(tx,"SELECT to_jsonb(m)-'wid'-'legacy_seq' FROM app.chat_visible_transcript m WHERE conversation_id=$1 AND ($2::text IS NULL OR m.task_id=$2)
         AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY created_at,legacy_seq",conversation,task));
     let steps=values(rows!(tx,"SELECT jsonb_build_object('id',id,'task_id',task_id,'tool_name',tool_name,'status',status,'created_at',created_at)
         FROM app.tool_calls c WHERE conversation_id=$1 AND ($2::text IS NULL OR c.task_id=$2) AND retention_stage=0
@@ -160,10 +160,11 @@ impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
 impl<A: JobFacts<PgTx<M>>, M: Send> jobs::Reader<PgTx<M>> for Bridge<A> {
     fn context<'a>(&'a self, tx: &'a mut PgTx<M>, task: &'a str) -> Pending<'a, jobs::ToolContext> {
         Box::pin(async move {
-            let (conv, bot, session) = super::collaboration::origin(tx, task).await?;
-            let (private,topic,job):(bool,Option<String>,bool)=get!(tx,"SELECT EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='owner')
+            let (conv, bot, session) = collaboration::origin(tx, task).await?;
+            let (private,topic,job,external):(bool,Option<String>,bool,bool)=get!(tx,"SELECT EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='owner')
  AND NOT EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=$2 AND audience='public'),coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$2),
- (SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$2)),EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='job')",task,&conv).ok_or(CoreError::NotFound)?;
+ (SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$2)),EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='job'),
+ EXISTS(SELECT FROM app.external_bots WHERE bot_id=$3)",task,&conv,bot).ok_or(CoreError::NotFound)?;
             let from_external_bot = external_origin(tx, &conv, Some(task)).await?;
             Ok(jobs::ToolContext {
                 from_external_bot,
@@ -171,15 +172,10 @@ impl<A: JobFacts<PgTx<M>>, M: Send> jobs::Reader<PgTx<M>> for Bridge<A> {
                 topic,
                 job,
                 session,
-                external: val!(
-                    tx,
-                    "SELECT EXISTS(SELECT FROM app.external_bots WHERE wid=app.current_wid() AND bot_id=$1)",
-                    &bot
-                ),
+                external,
             })
         })
     }
-
     fn worker_tasks<'a>(&'a self, tx: &'a mut PgTx<M>) -> Pending<'a, Vec<String>> {
         Box::pin(async move {
             sqlx::query_scalar("SELECT task_id FROM app.run_lease WHERE wid=app.current_wid() AND task_id IS NOT NULL ORDER BY task_id")
@@ -203,7 +199,7 @@ EXISTS(SELECT FROM app.runtime_input_deliveries WHERE conversation_id=$1 AND sta
 EXISTS(SELECT FROM app.run_lease WHERE conversation_id=$1 AND task_id=$2),
 EXISTS(SELECT FROM app.tool_calls WHERE conversation_id=$1 AND task_id=$2),
 coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$1),(SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$1)),
-(SELECT id FROM app.transcript m WHERE conversation_id=$1 AND task_id=$2 AND source_key LIKE 'visual:%' AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id) ORDER BY created_at DESC,legacy_seq DESC LIMIT 1)",conversation,task).ok_or(CoreError::NotFound)?;
+(SELECT id FROM app.chat_visible_transcript m WHERE conversation_id=$1 AND task_id=$2 AND source_key LIKE 'visual:%' AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id) ORDER BY created_at DESC,legacy_seq DESC LIMIT 1)",conversation,task).ok_or(CoreError::NotFound)?;
             Ok(jobs::Facts {
                 from_external_bot: external_origin(tx, conversation, task).await?,
                 pending,
@@ -230,7 +226,7 @@ coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$1)
         entry: &'a str,
     ) -> Pending<'a, Option<(String, Value)>> {
         Box::pin(async move {
-            let row:Option<(String,String)>=get!(tx,"SELECT conversation_id,content FROM app.transcript m WHERE id=$1 AND source_key LIKE 'visual:%'
+            let row:Option<(String,String)>=get!(tx,"SELECT conversation_id,content FROM app.chat_visible_transcript m WHERE id=$1 AND source_key LIKE 'visual:%'
 AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.id=m.conversation_id AND c.status='deleted')
 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id)",entry);
             row.map(|(conv, body)| {

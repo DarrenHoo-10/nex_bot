@@ -1,5 +1,5 @@
 use super::*;
-use core_store::domains::connectors::ConnectorResult;
+use core_store::domains::connectors::{ConnectorResult, SENDING};
 use futures_util::{StreamExt, stream};
 use std::sync::atomic::{AtomicBool, Ordering};
 pub const JOBS: &[jobs::Job] = &[
@@ -58,42 +58,62 @@ pub const JOBS: &[jobs::Job] = &[
         },
     },
 ];
+/// The longest request, and the retry budget of `register_result`.
+const REQUEST: Duration = Duration::from_secs(45);
+const REGISTER: Duration = Duration::from_secs(5);
+/// What a session recheck may still take once shutdown has begun.
+const LAST_CHECK: Duration = Duration::from_secs(2);
+// Recovery turns an expired attempt into an unknown one. It must never
+// overtake a worker that is still confirming or saving the reply.
+const _: () =
+    assert!(REQUEST.as_secs() + RECHECK.as_secs() + REGISTER.as_secs() + 10 <= SENDING.as_secs());
+const _: () = assert!(
+    crate::http::DRAIN_TIMEOUT.as_secs() / 3 + LAST_CHECK.as_secs() + REGISTER.as_secs()
+        < crate::http::DRAIN_TIMEOUT.as_secs()
+);
 struct Checked<'a> {
     run: &'a jobs::Run,
     port: &'a Connectors,
     key: &'a VaultKey,
     attempt: &'a Attempt,
-    verified: &'a VerifiedSession,
+    verified: &'a SessionVerification,
     sent: AtomicBool,
 }
 impl Checked<'_> {
     async fn validate(&self) -> Result<()> {
+        if self.run.stop.is_cancelled() {
+            return Err(CoreError::Busy);
+        }
+        // The first request follows dispatch's preflight. Each additional
+        // request must recheck G before opening the next local snapshot.
+        let mut verified = self.verified.clone();
+        if self.sent.load(Ordering::SeqCst) {
+            recheck(&mut verified, &self.run.context, &*self.port.port)
+                .await
+                .map_err(|_| CoreError::UnknownEffect)?;
+        }
         // Stay inside dispatch's overall deadline. In a multi-step exchange
         // retry only this read, never a token request that already went out.
         loop {
             if self.run.stop.is_cancelled() {
                 return Err(CoreError::Busy);
             }
-            match self.check().await {
+            match self.check(&verified).await {
                 Ok(()) if self.run.stop.is_cancelled() => return Err(CoreError::Busy),
-                Err(CoreError::Busy) => sleep(Duration::from_millis(100)).await,
+                Err(CoreError::Busy | CoreError::Timeout) => {
+                    sleep(Duration::from_millis(100)).await
+                }
                 Err(CoreError::Unauthorized) => return Err(CoreError::Forbidden),
                 other => return other,
             }
         }
     }
-    async fn check(&self) -> Result<()> {
-        let mut verified = self.verified.clone();
-        if self.sent.load(Ordering::Acquire) {
-            recheck(&mut verified, &self.run.context, &*self.port.port)
-                .await
-                .map_err(|_| CoreError::UnknownEffect)?;
-        }
+    async fn check(&self, verified: &SessionVerification) -> Result<()> {
         let store = self.run.state.store()?;
         store.validate(&self.run.context, &self.run.fence).await?;
         let mut tx = store.read(&self.run.context).await?;
         if !tx
-            .connector_live(&self.port.services(self.key), &verified, self.attempt)
+            .connector_live(&self.port.services(self.key), verified, self.attempt)
             .await?
         {
             return Err(CoreError::Forbidden);
@@ -181,11 +201,11 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
         verified: &verified,
         sent: AtomicBool::new(false),
     };
-    let secs = match task.operation.as_str() {
-        "revoke" => 10,
-        "device_begin" => 15,
-        "test" if task.provider == "mcp" => 15,
-        _ => 45,
+    let limit = match task.operation.as_str() {
+        "revoke" => Duration::from_secs(10),
+        "device_begin" => Duration::from_secs(15),
+        "test" if task.provider == "mcp" => Duration::from_secs(15),
+        _ => REQUEST,
     };
     // The supervisor drops this future at DRAIN_TIMEOUT. Lease renewal also
     // stops at shutdown. Allow an in-flight reply one third of the window,
@@ -199,7 +219,7 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
     let answer = tokio::select! {
         biased;
         () = draining => provider::Completion::Busy,
-        result = timeout(Duration::from_secs(secs), provider::execute(&guarded, svc.config, &task)) =>
+        result = timeout(limit, provider::execute(&guarded, svc.config, &task)) =>
             result.unwrap_or(provider::Completion::Busy),
     };
     let answer =
@@ -209,10 +229,30 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
             answer
         };
     if matches!(answer, provider::Completion::Busy) {
-        return defer(run, &a).await;
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.retry_unsent_connector(&svc, &verified, &a).await?;
+        return tx.commit().await.map(|_| ());
     }
-    if guarded.sent.load(Ordering::Acquire) {
-        recheck(&mut verified, &run.context, svc.port).await?;
+    // Recheck outside registration. If G is unavailable after a send,
+    // never publish the unverified reply or return the attempt to ready.
+    let mut answer = answer;
+    if guarded.sent.load(Ordering::SeqCst) && !matches!(answer, provider::Completion::Unknown) {
+        let mut latest = verified.clone();
+        // The provider may have spent a single-use code for this reply. G
+        // answers over a socket, so shutdown only shortens the wait.
+        let closing = async {
+            run.stop.cancelled().await;
+            sleep(LAST_CHECK).await;
+        };
+        let confirmed = tokio::select! {
+            biased;
+            result = recheck(&mut latest, &run.context, svc.port) => result,
+            () = closing => Err(CoreError::Busy),
+        };
+        match confirmed {
+            Ok(()) => verified = latest,
+            Err(_) => answer = provider::Completion::Unknown,
+        }
     }
     let record = ConnectorResult {
         verified: &verified,

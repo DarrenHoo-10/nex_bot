@@ -638,13 +638,13 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         assert_eq!(d.store.register_result(&d.ctx,&d.fence,&prior).await,Err(CoreError::StaleFence));
         let mut tx=d.tx().await;
         tx.settle_tool_effect(&second,&op,Dispatch::Delivered(ToolResult{call_id:"call".into(),outcome:ToolOutcome::Succeeded,result:json!({"ok":true}),media:vec![]}),&Fake).await.unwrap();
-        assert_eq!(tx.prune_calls(&Fake,now()+40*DAY).await.unwrap(),0);
+        assert_eq!(tx.prune_calls(&Fake,now()+40*DAY).await.unwrap().completed,0);
         tx.commit().await.unwrap();
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.tasks SET ended_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint,status='succeeded' WHERE id='t';DELETE FROM app.pending_tool;
           UPDATE app.runtime_deliveries SET status='applied',runtime_entry_id='event',applied_at=200").await;
         let mut tx=d.tx().await;
-        assert_eq!(tx.prune_calls(&Fake,now()+8*DAY).await.unwrap(),1);
-        assert_eq!(tx.prune_calls(&Fake,now()+31*DAY).await.unwrap(),1);
+        assert_eq!(tx.prune_calls(&Fake,now()+8*DAY).await.unwrap().completed,1);
+        assert_eq!(tx.prune_calls(&Fake,now()+31*DAY).await.unwrap().completed,1);
         tx.commit().await.unwrap();
         assert!(d.tx().await.assert_run(&run).await.is_err());
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.retired_call_keys").fetch_one(&db.admin).await.unwrap();
@@ -708,7 +708,7 @@ async fn large_recovery_loads_only_the_certified_suffix() {
         assert_eq!(spec.history.events[0].event_id,"e9999");
         let mut tx=d.tx().await;
         let t=Instant::now();
-        assert_eq!(tx.prune_calls(&Fake,now()).await.unwrap(),0);
+        assert_eq!(tx.prune_calls(&Fake,now()).await.unwrap().completed,0);
         eprintln!("D08 empty retention batch {:?}",t.elapsed());
     }).await;
 }
@@ -826,7 +826,7 @@ async fn approval_restart_device_receipt_and_fenced_duplicate() {
         let mut tx=d.tx().await;
         tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
-        tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
+        let dispatched=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
         let op=peer.prepare(&mut tx,"call").await.unwrap();
@@ -835,6 +835,8 @@ async fn approval_restart_device_receipt_and_fenced_duplicate() {
         let masked=peer.masked(&mut tx,"call",json!({"ok":true})).await.unwrap();
         assert!(peer.settle(&mut tx,&proof,&masked).await.unwrap());
         tx.commit().await.unwrap();
+        let completion=ToolReceipt{attempt:&attempt,operation:&dispatched,result:&Dispatch::Unknown,mask:&Fake};
+        d.store.register_result(&d.ctx,&d.fence,&completion).await.unwrap();
         assert!(peer.settle(&mut d.tx().await,&proof,&masked).await.is_err());
         assert!(matches!(d.store.read(&d.ctx).await.unwrap().lookup_tool(&second,"call").await.unwrap(),Reply::Result(r) if r.outcome==ToolOutcome::Succeeded));
     }).await;
@@ -856,7 +858,7 @@ async fn routine_repeat_and_user_stop_fence_the_active_generation() {
         tx.commit().await.unwrap();
         assert!(d.tx().await.finish_run(&run, &[], &Fake).await.is_err());
         let mut tx = d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted, 1);
         let work = || routines::Work {
             bot: "b",
             name: "定时任务",
@@ -1170,7 +1172,7 @@ async fn workflow_locks_task_transitions_before_inbox_and_releases_at_commit() {
             Err(CoreError::StaleFence)
         ));
         let mut tx = d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted, 1);
         assert!(!available().await);
         tx.commit().await.unwrap();
         assert!(available().await);
@@ -1196,7 +1198,7 @@ async fn cancelling_unknown_mutation_detaches_pending_call_without_replay() {
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
         tx.control_task("t",false,&Local).await.unwrap();
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,1);
         tx.commit().await.unwrap();
         let row:(String,String,String,i64,i64)=sqlx::query_as("SELECT t.status,c.status,o.state,
           (SELECT count(*) FROM app.pending_tool),(SELECT count(*) FROM app.audit_records WHERE action='tool.closed_unknown')
@@ -1229,7 +1231,7 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
         sqlx::query("ALTER TABLE app.tasks ADD CONSTRAINT fixture_fail CHECK (id<>'t' OR status<>'cancelled')")
             .execute(&db.admin).await.unwrap();
         let mut tx=d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),2);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,2);
         tx.commit().await.unwrap();
         let rows:Vec<(String,String)>=sqlx::query_as("SELECT id,status FROM app.tasks ORDER BY id")
             .fetch_all(&db.admin).await.unwrap();
@@ -1238,11 +1240,11 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(failure.1,1);
         assert!(!failure.0.contains("fixture_fail"));
-        assert_eq!(d.tx().await.drain_stops(&Fake).await.unwrap(),0);
+        assert_eq!(d.tx().await.drain_stops(&Fake).await.unwrap().attempted,0);
         sqlx::query("ALTER TABLE app.tasks DROP CONSTRAINT fixture_fail").execute(&db.admin).await.unwrap();
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.runtime_batch_retry SET next_ms=0").await;
         let mut tx=d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,1);
         tx.commit().await.unwrap();
         let remaining:i64=sqlx::query_scalar("SELECT count(*) FROM app.runtime_batch_retry").fetch_one(&db.admin).await.unwrap();
         assert_eq!(remaining,0);
@@ -1251,19 +1253,34 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
 
 #[tokio::test]
 async fn device_review_is_atomic_idempotent_and_never_resends() {
+    check_device_review(
+        devices::Resolution::Stopped,
+        "confirmed_stopped",
+        "tool.reviewed",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn closed_unknown_review_retires_the_effect_without_confirming_execution() {
+    check_device_review(
+        devices::Resolution::ClosedUnknown,
+        "inconclusive",
+        "tool.closed_unknown",
+    )
+    .await;
+}
+
+async fn check_device_review(
+    decision: devices::Resolution,
+    outcome: &'static str,
+    audit: &'static str,
+) {
     use crate::domains::cli_environment::Audit as _;
     use devices::Runtime as _;
-    isolated(|db| async move {
+    isolated(move |db| async move {
         let d = driver(&db).await;
-        let (run,intent) = proposal(&d,"device.wake").await;
-        let mut tx=d.tx().await;
-        tx.propose(&run,&intent,&Fake).await.unwrap();
-        tx.commit().await.unwrap();
-        let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
-        let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
-        let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
-        tx.commit().await.unwrap();
+        let (run,attempt,op) = registration::sending(&d).await;
         let mut tx=d.tx().await;
         tx.settle_tool_effect(&attempt,&op,Dispatch::Unknown,&Fake).await.unwrap();
         tx.interrupt_run(&run,RunOutcome::UnknownEffect,&Fake).await.unwrap();
@@ -1276,33 +1293,40 @@ async fn device_review_is_atomic_idempotent_and_never_resends() {
         };
         let mut review=d.store.read(&d.ctx).await.unwrap().pending_device_reviews(&owner)
             .await.unwrap().pop().unwrap();
-        let stopped=devices::Resolution::Stopped;
         let mut tx=d.tx().await;
         // Even the right owner must go through D04's evidence check first.
-        assert!(peer.reviewed(&mut tx,&review,stopped).await.is_err());
+        assert!(peer.reviewed(&mut tx,&review,decision).await.is_err());
         tx.resolve_device_review(&owner,&review,devices::Resolution::NotExecuted,"not executed",&peer).await.unwrap();
         Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
         drop(tx);
         let mut tx=d.tx().await;
-        tx.resolve_device_review(&owner,&review,stopped,"stopped",&peer).await.unwrap();
-        peer.reviewed(&mut tx,&review,stopped).await.unwrap();
+        tx.resolve_device_review(&owner,&review,decision,"owner review",&peer).await.unwrap();
+        peer.reviewed(&mut tx,&review,decision).await.unwrap();
         review.device="wrong".into();
-        assert!(peer.reviewed(&mut tx,&review,stopped).await.is_err());
+        assert!(peer.reviewed(&mut tx,&review,decision).await.is_err());
         review.device=op.target;
         assert!(peer.reviewed(&mut tx,&review,devices::Resolution::NotExecuted).await.is_err());
         assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
         Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
         tx.commit().await.unwrap();
         let mut repeat=d.tx().await;
-        peer.reviewed(&mut repeat,&review,stopped).await.unwrap();
+        peer.reviewed(&mut repeat,&review,decision).await.unwrap();
         repeat.commit().await.unwrap();
         let result:(String,String,i64,i64,i64)=sqlx::query_as("SELECT t.status,c.status,
-            (SELECT count(*) FROM app.call_reconciliations WHERE outcome='confirmed_stopped'),
-            (SELECT count(*) FROM app.audit_records WHERE action='tool.reviewed'),
+            (SELECT count(*) FROM app.call_reconciliations WHERE outcome=$1),
+            (SELECT count(*) FROM app.audit_records WHERE action=$2),
             (SELECT count(*) FROM app.audit_records WHERE action='cli.test' AND actor_user_id='fixture')
             FROM app.tasks t JOIN app.tool_calls c ON t.id=c.task_id WHERE c.id='call'")
-            .fetch_one(&db.admin).await.unwrap();
+            .bind(outcome).bind(audit).fetch_one(&db.admin).await.unwrap();
         assert_eq!(result,("queued".into(),"cancelled".into(),1,1,1));
+        if decision==devices::Resolution::ClosedUnknown {
+            let closed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.device_receipt_reviews WHERE decision='closed_unknown')
+              AND EXISTS(SELECT FROM app.device_calls WHERE id='call' AND status='cancelled')
+              AND EXISTS(SELECT FROM app.retired_call_keys)
+              AND EXISTS(SELECT FROM app.outbox WHERE kind='runtime.tool' AND state='unknown' AND attempts=1)")
+              .fetch_one(&db.admin).await.unwrap();
+            assert!(closed);
+        }
     }).await;
 }
 
@@ -1472,3 +1496,5 @@ mod batch;
 
 mod group_restart;
 mod organizers;
+
+mod erasure;

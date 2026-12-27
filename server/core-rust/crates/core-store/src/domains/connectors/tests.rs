@@ -63,17 +63,42 @@ async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
 use core_domain::domains::connectors::provider;
 use std::sync::atomic::{AtomicUsize, Ordering};
 struct Mock(AtomicUsize);
-impl<M: Send> SessionCheck<crate::postgres::PgTx<M>> for Mock {
-    fn check_session<'a>(
+impl crate::domains::identity::ConnectorSessionCheck for Mock {
+    fn active<'a>(
         &'a self,
-        _: &'a mut crate::postgres::PgTx<M>,
+        ctx: &'a WorkspaceContext,
         id: &'a str,
-        v: i64,
+        version: i64,
     ) -> Pending<'a, bool> {
+        Runtime::active(self, ctx, id, version)
+    }
+}
+
+async fn verify_work(
+    store: &crate::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    svc: &Services<'_>,
+    attempt: &Attempt,
+) -> SessionVerification {
+    let mut checked = store
+        .read(ctx)
+        .await
+        .expect("read")
+        .connector_work_session(attempt)
+        .await
+        .expect("session");
+    checked
+        .recheck(ctx, svc.port)
+        .await
+        .expect("outside transaction");
+    checked
+}
+impl<M: Send> SessionCheck<PgTx<M>> for Mock {
+    fn session<'a>(&'a self, _: &'a mut PgTx<M>, id: &'a str, v: i64) -> Pending<'a, bool> {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
     }
 }
-impl Runtime<PgWrite> for Mock {
+impl Runtime<PgWrite, PgRead> for Mock {
     fn active<'a>(
         &'a self,
         _: &'a core_domain::access::WorkspaceContext,
@@ -81,10 +106,6 @@ impl Runtime<PgWrite> for Mock {
         v: i64,
     ) -> Pending<'a, bool> {
         Box::pin(async move { Ok(id == "owner" && v == 1) })
-    }
-
-    fn session<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, version: i64) -> Pending<'a, bool> {
-        self.check_session(tx, id, version)
     }
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -225,11 +246,6 @@ async fn oauth_consume_refresh_race_and_revocation() {
             ("state".into(), state.to_string()),
             ("code".into(), "test".into()),
         ];
-        assert!(
-            tx.connector_callback(&svc, &VerifiedSession::background(db.wid), "gmail", &query)
-                .await
-                .is_err()
-        );
         tx.commit().await.expect("save");
         let mut approved = store
             .read(&cb)
@@ -239,6 +255,13 @@ async fn oauth_consume_refresh_race_and_revocation() {
             .await
             .unwrap();
         approved.recheck(&cb, svc.port).await.unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(
+            tx.connector_callback(&svc, &approved, "gmail", &query)
+                .await
+                .is_err()
+        );
+        tx.commit().await.unwrap();
         let mut tx = store.write(&cb, &f).await.expect("tx");
         assert!(
             store
@@ -280,14 +303,7 @@ async fn oauth_consume_refresh_race_and_revocation() {
             assert_eq!(due.len(), 1);
             let a = due.remove(0);
             tx.commit().await.expect("claim committed");
-            let mut checked = store
-                .read(&worker)
-                .await
-                .unwrap()
-                .connector_work_session(&a)
-                .await
-                .unwrap();
-            checked.recheck(&worker, svc.port).await.unwrap();
+            let checked = verify_work(&store, &worker, &svc, &a).await;
             let mut tx = store.write(&worker, &f).await.expect("start");
             let task = tx
                 .start_connector(&svc, &checked, &a)
@@ -301,6 +317,7 @@ async fn oauth_consume_refresh_race_and_revocation() {
                     .await
                     .expect("valid")
             );
+            drop(read);
             (
                 a,
                 checked,
@@ -395,7 +412,6 @@ async fn oauth_consume_refresh_race_and_revocation() {
                     &worker,
                     &f,
                     &ConnectorResult {
-                        verified: &checked,
                         reply: &Completion::Denied,
                         ..record
                     }
@@ -484,12 +500,15 @@ async fn oauth_consume_refresh_race_and_revocation() {
             .await
             .expect("remove");
         tx.commit().await.expect("revoked");
-        let mut tx = store.write(&worker, &f).await.expect("tx");
+        let mut read = store.read(&worker).await.expect("snapshot");
         assert!(
-            !tx.connector_live(&svc, &checked, &a)
+            !read
+                .connector_live(&svc, &checked, &a)
                 .await
                 .expect("inactive")
         );
+        drop(read);
+        let mut tx = store.write(&worker, &f).await.expect("tx");
         tx.settle_connector(&svc, &checked, &a, completion)
             .await
             .expect("late ignored");
@@ -584,14 +603,18 @@ async fn hook_poll_delivery_once_after_takeover() {
         tx.lock_workflow().await.expect("workflow");
         let identify = tx.claim_due(WORK, 1).await.expect("due").remove(0);
         tx.commit().await.expect("claim");
-        let mut checked = store
-            .read(&worker)
+        let checked = verify_work(&store, &worker, &svc, &identify).await;
+        // Nobody asks GitHub for a monitor that was switched off meanwhile.
+        let off = "UPDATE app.personal_connector_monitors SET enabled=0";
+        let mut tx = store.write(&worker, &f).await.expect("start");
+        tx.lock_workflow().await.expect("workflow");
+        sqlx::query(off)
+            .execute(tx.connection())
             .await
-            .unwrap()
-            .connector_work_session(&identify)
-            .await
-            .unwrap();
-        checked.recheck(&worker, svc.port).await.unwrap();
+            .expect("off");
+        let started = tx.start_connector(&svc, &checked, &identify).await;
+        assert!(started.expect("start").is_none());
+        drop(tx);
         let mut tx = store.write(&worker, &f).await.expect("start");
         let task = tx
             .start_connector(&svc, &checked, &identify)
@@ -600,6 +623,23 @@ async fn hook_poll_delivery_once_after_takeover() {
             .expect("task");
         tx.commit().await.expect("sending");
         let result = provider::execute(&mock, svc.config, &task).await;
+        let mut tx = store.write(&worker, &f).await.expect("finish");
+        tx.lock_workflow().await.expect("workflow");
+        sqlx::query(off)
+            .execute(tx.connection())
+            .await
+            .expect("off");
+        tx.settle_connector(&svc, &checked, &identify, result.clone())
+            .await
+            .expect("settle");
+        let saved: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.personal_connector_monitors WHERE state_json::jsonb ? 'accountLogin')",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .expect("state");
+        assert!(!saved);
+        drop(tx);
         let mut tx = store.write(&worker, &f).await.expect("finish");
         tx.settle_connector(&svc, &checked, &identify, result)
             .await
@@ -652,14 +692,7 @@ async fn hook_poll_delivery_once_after_takeover() {
         assert_eq!(attempts.len(), 1);
         let attempt = attempts.remove(0);
         tx.commit().await.expect("claim committed");
-        let mut checked = store
-            .read(&worker)
-            .await
-            .unwrap()
-            .connector_work_session(&attempt)
-            .await
-            .unwrap();
-        checked.recheck(&worker, svc.port).await.unwrap();
+        let checked = verify_work(&store, &worker, &svc, &attempt).await;
         let mut tx = store.write(&worker, &f).await.expect("start");
         let task = tx
             .start_connector(&svc, &checked, &attempt)
@@ -813,11 +846,11 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
             let mut approved = store
                 .read(&cb)
                 .await
-                .unwrap()
+                .expect("snapshot")
                 .connector_callback_session("gmail", &query)
                 .await
-                .unwrap();
-            approved.recheck(&cb, svc.port).await.unwrap();
+                .expect("projection");
+            approved.recheck(&cb, svc.port).await.expect("callback");
             if mode == "changed_after_check" {
                 db.seed(
                     &store,
@@ -841,14 +874,7 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
             tx.lock_workflow().await.expect("workflow");
             let a = tx.claim_due(WORK, 1).await.expect("due").remove(0);
             tx.commit().await.expect("claim committed");
-            let mut checked = store
-                .read(&worker)
-                .await
-                .unwrap()
-                .connector_work_session(&a)
-                .await
-                .unwrap();
-            checked.recheck(&worker, svc.port).await.unwrap();
+            let checked = verify_work(&store, &worker, &svc, &a).await;
             let mut tx = store.write(&worker, &fence).await.expect("start");
             let t = tx
                 .start_connector(&svc, &checked, &a)
@@ -1030,14 +1056,7 @@ async fn corrupt_device_poll_isolated_and_busy_before_send_is_retryable() {
         assert_eq!(states, ["error", "exchanging"]);
         let a = tx.claim_due(WORK, 1).await.expect("claim").remove(0);
         tx.commit().await.expect("commit");
-        let mut checked = store
-            .read(&worker)
-            .await
-            .unwrap()
-            .connector_work_session(&a)
-            .await
-            .unwrap();
-        checked.recheck(&worker, svc.port).await.unwrap();
+        let checked = verify_work(&store, &worker, &svc, &a).await;
         let mut tx = store.write(&worker, &f).await.expect("start");
         assert!(
             tx.start_connector(&svc, &checked, &a)
@@ -1091,14 +1110,7 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
             };
             let a = tx.claim_due(WORK, 1).await.expect("claim").remove(0);
             tx.commit().await.expect("claim");
-            let mut checked = store
-                .read(&worker)
-                .await
-                .unwrap()
-                .connector_work_session(&a)
-                .await
-                .unwrap();
-            checked.recheck(&worker, svc.port).await.unwrap();
+            let checked = verify_work(&store, &worker, &svc, &a).await;
             let mut tx = store.write(&worker, &f).await.expect("sender");
             assert!(
                 tx.start_connector(&svc, &checked, &a)
@@ -1143,14 +1155,7 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
         };
         let a = tx.claim_due(WORK, 1).await.expect("claim").remove(0);
         tx.commit().await.expect("commit");
-        let mut checked = store
-            .read(&worker)
-            .await
-            .unwrap()
-            .connector_work_session(&a)
-            .await
-            .unwrap();
-        checked.recheck(&worker, svc.port).await.unwrap();
+        let checked = verify_work(&store, &worker, &svc, &a).await;
         let mut tx = store.write(&worker, &f).await.expect("send");
         tx.start_connector(&svc, &checked, &a)
             .await
@@ -1253,17 +1258,6 @@ impl crate::domains::identity::ConnectorEvents for Mock {
     }
 }
 
-impl crate::domains::identity::ConnectorSessionCheck for Mock {
-    fn active<'a>(
-        &'a self,
-        _: &'a core_domain::access::WorkspaceContext,
-        id: &'a str,
-        v: i64,
-    ) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(id == "owner" && v == 1) })
-    }
-}
-
 #[tokio::test]
 async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
     async fn scenario(db: Database) {
@@ -1279,25 +1273,15 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
         };
         let port: &Port = &link;
         let mut read = store.read(&ctx).await.expect("read");
-        assert!(
-            port.check_session(&mut read, "owner", 1)
-                .await
-                .expect("valid")
-        );
+        assert!(port.session(&mut read, "owner", 1).await.expect("valid"));
         assert!(
             !port
-                .check_session(&mut read, "owner", 2)
+                .session(&mut read, "owner", 2)
                 .await
                 .expect("wrong version")
         );
         let mut write = store.write(&ctx, &f).await.expect("write");
         write.lock_workflow().await.expect("lock");
-        assert!(
-            !port
-                .session(&mut write, "owner", 0)
-                .await
-                .expect("stale version")
-        );
         assert!(port.session(&mut write, "owner", 1).await.expect("valid"));
         let mut revoke = store.write(&ctx, &f).await.expect("revoke");
         let update = "UPDATE app.user_sessions SET revoked_at=1 WHERE wid=$1 AND id='owner'";
@@ -1312,6 +1296,42 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
         );
         drop(revoke);
         write.commit().await.expect("unlock");
+
+        // Rotate the very same session while the old read snapshot is open.
+        let mut rotate = store.write(&ctx, &f).await.expect("rotate");
+        rotate.lock_workflow().await.expect("lock");
+        let next = core_domain::domains::identity::Facts {
+            session: "owner".into(),
+            version: 2,
+            expires: 9007199254740991,
+            revoked: None,
+            name: None,
+            machine: None,
+            internal: false,
+        };
+        assert!(
+            rotate
+                .project_session(&next)
+                .await
+                .expect("project next version")
+        );
+        rotate.commit().await.expect("rotated");
+        drop(read);
+
+        let mut read = store.read(&ctx).await.expect("rotated snapshot");
+        let mut write = store.write(&ctx, &f).await.expect("rotated write");
+        write.lock_workflow().await.expect("lock");
+        for (version, expected) in [(1, false), (2, true)] {
+            assert_eq!(
+                port.session(&mut read, "owner", version).await,
+                Ok(expected)
+            );
+            assert_eq!(
+                port.session(&mut write, "owner", version).await,
+                Ok(expected)
+            );
+        }
+        write.commit().await.expect("unlock");
         let mut revoke = store.write(&ctx, &f).await.expect("revoke");
         sqlx::query(update)
             .bind(db.wid)
@@ -1321,15 +1341,10 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
         revoke.commit().await.expect("revoked");
         drop(read);
         let mut read = store.read(&ctx).await.expect("new snapshot");
-        assert!(
-            !port
-                .check_session(&mut read, "owner", 1)
-                .await
-                .expect("revoked")
-        );
+        assert!(!port.session(&mut read, "owner", 2).await.expect("revoked"));
         let mut write = store.write(&ctx, &f).await.expect("new write");
         write.lock_workflow().await.expect("lock");
-        assert!(!port.session(&mut write, "owner", 1).await.expect("revoked"));
+        assert!(!port.session(&mut write, "owner", 2).await.expect("revoked"));
     }
     isolated(scenario).await;
 }
@@ -1368,8 +1383,8 @@ async fn two_github_scans_share_one_refresh_on_expiry_and_on_first_unauthorized(
             tx.commit().await.expect("claim");
             due
         };
-        let checked = VerifiedSession::background(db.wid);
         let start = async |a: &Attempt| {
+            let checked = verify_work(&store, &ctx, &svc, a).await;
             let mut tx = store.write(&ctx, &f).await.expect("send");
             let task = tx
                 .start_connector(&svc, &checked, a)
@@ -1407,7 +1422,7 @@ async fn two_github_scans_share_one_refresh_on_expiry_and_on_first_unauthorized(
                             &ctx,
                             &f,
                             &ConnectorResult {
-                                verified: &checked,
+                                verified: &verify_work(&store, &ctx, &svc, a).await,
                                 svc: &svc,
                                 attempt: a,
                                 reply: &Completion::Denied,
@@ -1431,7 +1446,7 @@ async fn two_github_scans_share_one_refresh_on_expiry_and_on_first_unauthorized(
                     &ctx,
                     &f,
                     &ConnectorResult {
-                        verified: &checked,
+                        verified: &verify_work(&store, &ctx, &svc, &refresh[0]).await,
                         svc: &svc,
                         attempt: &refresh[0],
                         reply: &new,
@@ -1463,7 +1478,7 @@ async fn two_github_scans_share_one_refresh_on_expiry_and_on_first_unauthorized(
                         &ctx,
                         &f,
                         &ConnectorResult {
-                            verified: &checked,
+                            verified: &verify_work(&store, &ctx, &svc, a).await,
                             svc: &svc,
                             attempt: a,
                             reply: &answer,

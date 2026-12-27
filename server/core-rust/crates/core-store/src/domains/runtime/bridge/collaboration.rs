@@ -249,7 +249,7 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
             let _ = origin(tx, task).await?;
             let row: Option<(String,)> = get!(
                 tx,
-                "SELECT content FROM app.transcript WHERE task_id=$1 AND role='assistant' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
+                "SELECT content FROM app.chat_visible_transcript WHERE task_id=$1 AND role='assistant' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
                 task
             );
             Ok(row
@@ -284,7 +284,7 @@ impl<A: GroupState> groups::Runtime<PgWrite> for Bridge<A> {
         &'a self,
         tx: &'a mut PgWrite,
         group: &'a str,
-    ) -> Pending<'a, Vec<core_domain::domains::groups::PendingAnswer>> {
+    ) -> Pending<'a, Vec<groups::PendingAnswer>> {
         Box::pin(tx.team_pending_answers(group))
     }
     fn membership<'a>(

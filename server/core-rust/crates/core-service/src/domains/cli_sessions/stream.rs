@@ -163,7 +163,7 @@ pub(super) async fn connect(
 }
 
 impl Hub {
-    fn unwatch(&self, key: &str) {
+    pub(super) fn unwatch(&self, key: &str) {
         let Ok(mut streams) = self.0.streams.lock() else {
             return;
         };
@@ -201,6 +201,11 @@ impl Hub {
             .filter(|l| l.socket == socket)
             .map(|l| l.cap.has("conversation"));
         if let Some(conversation) = target {
+            // Serialize this synchronous enqueue with the last unsubscribe.
+            let streams = self.0.streams.lock().map_err(|_| CoreError::Internal)?;
+            if !streams.watchers.contains_key(key) {
+                return Ok(());
+            }
             let mut args = json!({"ref":r});
             if let Some(n) = epoch {
                 args["epochFloor"] = json!(n)
@@ -406,10 +411,10 @@ impl Viewer {
                 } else {
                     previous != Some(compact)
                 };
-                if watch {
-                    h.watch_key(key, page["epoch"].as_i64())?;
-                }
                 let mut tx = h.0.store.read(ctx).await?;
+                if watch {
+                    h.watch_key(key, tx.cli_history_epoch(key).await?)?;
+                }
                 let mut frames = partition(initial(key, page, v.get("known"))?)?;
                 frames.extend(partition(json!({"type":"requests","key":key,"requests":tx.cli_requests(Some(key),&h.0.cipher).await?}))?);
                 if let Ok(q) = tx.cli_queue(key, &h.0.cipher).await {
@@ -421,6 +426,25 @@ impl Viewer {
         }
     }
 }
+#[cfg(test)]
+pub(super) async fn subscribe_once(hub: &Hub, key: &str, compact: bool) -> Result<()> {
+    let mut viewer = Viewer {
+        id: Uuid::new_v4(),
+        hub: hub.clone(),
+        _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        sub: Default::default(),
+        sync_v2: Default::default(),
+    };
+    let mut sub = json!({"type":"sub.session","key":key});
+    if compact {
+        sub["view"] = json!("conversation");
+    }
+    viewer
+        .input(&hub.0.job, &mpsc::channel(1).0, &mut false, sub)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

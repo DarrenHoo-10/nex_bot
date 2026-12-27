@@ -1,29 +1,20 @@
 //! A remote decision applies only to the session and version read before
 //! the request. The writer still checks the locked row and local projection.
 use super::*;
-use crate::postgres::PgRead;
 use core_domain::access::WorkspaceContext;
 
 #[derive(Clone)]
-pub struct SessionCheck {
+pub struct SessionVerification {
     wid: Uuid,
     subject: Option<(String, i64)>,
     active: bool,
 }
 
-impl SessionCheck {
-    // Background scans have no user session. This cannot authorize any subject.
-    pub(super) fn background(wid: Uuid) -> Self {
-        Self {
-            wid,
-            subject: None,
-            active: false,
-        }
-    }
+impl SessionVerification {
     pub async fn recheck(
         &mut self,
         ctx: &WorkspaceContext,
-        port: &dyn Runtime<PgWrite>,
+        port: &dyn Runtime<PgWrite, PgRead>,
     ) -> Result<()> {
         if ctx.wid() != self.wid {
             return Err(CoreError::Forbidden);
@@ -56,7 +47,7 @@ impl PgRead {
         mut self,
         provider: &str,
         query: &[(String, String)],
-    ) -> Result<SessionCheck> {
+    ) -> Result<SessionVerification> {
         if !matches!(self.context().principal(), Principal::Callback(kind) if kind==&format!("oauth.{provider}"))
         {
             return Err(CoreError::Forbidden);
@@ -73,14 +64,14 @@ impl PgRead {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        Ok(SessionCheck {
+        Ok(SessionVerification {
             wid,
             subject,
             active: false,
         })
     }
 
-    pub async fn connector_work_session(mut self, a: &Attempt) -> Result<SessionCheck> {
+    pub async fn connector_work_session(mut self, a: &Attempt) -> Result<SessionVerification> {
         if !matches!(self.context().principal(), Principal::Job(_))
             || a.kind != WORK
             || sha(a.key.as_str()) != a.payload_ref
@@ -94,7 +85,7 @@ impl PgRead {
             WHERE w.wid=$1 AND w.id=$2 AND w.operation<>'revoke' AND w.result IS NULL
               AND coalesce(o.session_id,w.session_id) IS NOT NULL")
             .bind(wid).bind(&a.payload_ref).fetch_optional(self.connection()).await.map_err(db_error)?;
-        Ok(SessionCheck {
+        Ok(SessionVerification {
             wid,
             subject,
             active: false,

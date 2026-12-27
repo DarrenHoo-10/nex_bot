@@ -42,10 +42,10 @@ impl PgWrite {
 
     /// Reap abandoned leases even when the workspace owner itself stayed up.
     /// Read first, then take the normal inbox > lease > task lock sequence.
-    pub async fn reap_expired_runs(&mut self, ports: &Ports) -> Result<bool> {
+    pub async fn reap_expired_runs(&mut self, ports: &Ports) -> Result<BatchProgress> {
         self.lock_workflow().await?;
         if self.batch_full() {
-            return Ok(true);
+            return Ok(BatchProgress::new(true));
         }
         // Cancellation revokes the generation before releasing the lease.
         // Leave those leases to drain_stops, not the live-run fence check.
@@ -66,10 +66,11 @@ impl PgWrite {
              OR EXISTS(SELECT FROM app.tasks t WHERE t.id=l.task_id AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL))
           AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='expire' AND b.item=l.run_id AND b.next_ms>$2)
           ORDER BY c.bot_id,l.conversation_id LIMIT 8",number(self.fence().epoch())?,now());
-        let full = expired.len() == 8;
+        let mut batch = BatchProgress::new(expired.len() == 8);
         for (id, generation, task, bot, conversation, runtime, deadline, through) in expired {
             if self.batch_full() {
-                return Ok(true);
+                batch.more = true;
+                break;
             }
             let run = Run {
                 id,
@@ -82,19 +83,29 @@ impl PgWrite {
                 through,
             };
             self.begin_item().await?;
-            let result = self.interrupt_run(&run, RunOutcome::Cancelled, ports).await;
-            self.finish_runtime_item("expire", &run.id, now(), result.map(|_| true))
-                .await?;
+            // A lease deadline is not a user cancellation. A model may have
+            // completed (and billed) even if its usage could not be recorded.
+            let result = self
+                .interrupt_run(
+                    &run,
+                    RunOutcome::Recoverable(FailureCode::ModelTimeout),
+                    ports,
+                )
+                .await;
+            batch.record(
+                self.finish_runtime_item("expire", &run.id, now(), result.map(|_| true))
+                    .await?,
+            );
         }
-        Ok(full)
+        Ok(batch)
     }
 
     /// Complete a persisted manual stop before any rescheduling. A late
     /// result cannot match the generation increment performed by D07.
-    pub async fn drain_stops(&mut self, ports: &Ports) -> Result<u64> {
+    pub async fn drain_stops(&mut self, ports: &Ports) -> Result<BatchProgress> {
         self.lock_workflow().await?;
         if self.batch_full() {
-            return Ok(0);
+            return Ok(BatchProgress::new(true));
         }
         let jobs: Vec<(String,)> = rows!(
             self,
@@ -102,18 +113,20 @@ impl PgWrite {
                AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='stop' AND b.item=t.id AND b.next_ms>$1)
                ORDER BY t.created_at,t.legacy_seq LIMIT 32 FOR UPDATE SKIP LOCKED",now()
         );
-        let mut attempted = 0;
+        let mut batch = BatchProgress::new(jobs.len() == 32);
         for (task,) in &jobs {
             if self.batch_full() {
+                batch.more = true;
                 break;
             }
             self.begin_item().await?;
             let result = self.finalize_stop(task, ports).await;
-            self.finish_runtime_item("stop", task, now(), result.map(|_| true))
-                .await?;
-            attempted += 1;
+            batch.record(
+                self.finish_runtime_item("stop", task, now(), result.map(|_| true))
+                    .await?,
+            );
         }
-        Ok(attempted)
+        Ok(batch)
     }
     async fn finalize_stop(&mut self, task: &str, ports: &Ports) -> Result<()> {
         exec!(
@@ -461,6 +474,7 @@ impl PgWrite {
                     task
                 );
             } else if code.transient()
+                && run.deadline > now()
                 && exec!(
                     self,
                     "UPDATE app.chat_dispatch SET retries=retries+1,due_ms=$2+1000::bigint*(1<<retries) WHERE task_id=$1 AND retries<3

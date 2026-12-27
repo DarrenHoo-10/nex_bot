@@ -298,9 +298,26 @@ async fn many_unowned_events_are_hidden_while_another_turn_is_accepted() {
         db.seed(&store,&c,&f,"UPDATE app.session_branch SET head_id='a4200';
              UPDATE app.session_checkpoint SET through=4200,branch_head='a4200';
              UPDATE app.tasks SET status='succeeded',ended_at=created_at+1").await;
+        let mut read=store.read(&c).await.unwrap();
+        let plan:Value=sqlx::query_scalar(concat!("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ",include_str!("../withdrawal_targets.sql")))
+            .bind(std::slice::from_ref(conv))
+            .bind(vec![first.message_id.clone(),format!("message:{}",first.message_id)])
+            .bind(vec![first.task_id.clone().unwrap()])
+            .fetch_one(read.connection()).await.unwrap();
+        let root=&plan[0]["Plan"];
+        let blocks=root["Shared Hit Blocks"].as_u64().unwrap()+root["Shared Read Blocks"].as_u64().unwrap();
+        eprintln!("D07 4200 unowned blocks={blocks} ms={}",plan[0]["Execution Time"]);
+        assert_eq!(root["Actual Rows"],1);
+        // A B-tree lookup per event fits comfortably. A repeated scan of
+        // this conversation's parent index used over two million blocks.
+        assert!(blocks<4200*12,"repeated scans for unowned events: {blocks}");
+        drop(read);
+        let start=Instant::now();
         let mut tx=store.write(&c,&f).await.unwrap();
         tx.revoke_chat("b",&[first.message_id],true,&Local).await.unwrap();
         tx.commit().await.unwrap();
+        eprintln!("D07 unowned commit {:?}",start.elapsed());
+        assert!(start.elapsed()<std::time::Duration::from_secs(2));
         let mut read=store.read(&c).await.unwrap();
         assert_eq!(read.search_history("b","entry:a4200",&Local).await.unwrap(),json!([]));
         drop(read);
@@ -499,5 +516,35 @@ async fn forgetting_ten_thousand_bot_messages_fences_once_then_scrubs_in_pages()
              AND EXISTS(SELECT FROM app.chat_visible WHERE bot_id='foreign' AND content='UNRELATED')"
         ).fetch_one(&db.admin).await.unwrap();
         assert!(complete);
+    }).await;
+}
+
+#[tokio::test]
+async fn topic_deletion_retires_finance_history_in_the_same_commit() {
+    isolated(|db| async move {
+        let (store,c,f)=setup(&db).await;
+        let sent=send(&store,&c,&f,submission("new","topic",Some("new"))).await.unwrap();
+        let conv=&sent.conversation_id;
+        db.seed(&store,&c,&f,&format!("INSERT INTO app.stock_history_aliases(wid,scope_id,session_id,bot_id,conversation_id)
+            VALUES(app.current_wid(),'scope','legacy','b','{conv}');
+            INSERT INTO app.stock_history_compactions(wid,conversation_id,entry_id,summary,covered_count,source_hash,created_at)
+            VALUES(app.current_wid(),'{conv}','first','private',1,'digest',1)")).await;
+        let state="SELECT c.status='deleted', a.deleted_at IS NOT NULL,
+            NOT EXISTS(SELECT FROM app.stock_history_compactions WHERE conversation_id=c.id)
+            FROM app.conversations c JOIN app.stock_history_aliases a ON c.id=a.conversation_id WHERE c.id=$1";
+        let mut tx=store.write(&c,&f).await.unwrap();
+        tx.delete_topic("b",conv,&Local).await.unwrap();
+        let staged:(bool,bool,bool)=sqlx::query_as(state).bind(conv).fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(staged,(true,true,true));
+        drop(tx);
+        let mut tx=store.write(&c,&f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let restored:(bool,bool,bool)=sqlx::query_as(state).bind(conv).fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(restored,(false,false,false));
+        tx.delete_topic("b",conv,&Local).await.unwrap();
+        tx.delete_topic("b",conv,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let final_state:(bool,bool,bool)=sqlx::query_as(state).bind(conv).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(final_state,(true,true,true));
     }).await;
 }

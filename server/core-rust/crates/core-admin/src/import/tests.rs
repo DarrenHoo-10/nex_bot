@@ -1448,13 +1448,37 @@ async fn abandoned_cut_cannot_bind_or_block_the_new_cut() {
         db.phase("IMPORTING").await;
         let copy = CopyDb::new(PREFS);
         let mut plan = plan(db.wid);
-        let files = [Snapshot {
-            path: &copy.0,
-            tables: &[Mapping::omit("user_preferences", Disposition::Skip)],
-        }];
-        plan.version = "empty";
-        let old = plan.run(&db.import, &files, |_| true).await.unwrap();
-        assert_eq!(old.inserted, 0);
+        plan.chunk_size = 1;
+        // Interrupt cut 1 mid-import so cut 1 leaves partial rows and a loading batch.
+        assert!(matches!(
+            plan.run(&db.import, &[copy.snapshot()], |r| r.inserted < 1)
+                .await,
+            Err(Error::Interrupted)
+        ));
+        let old_batch: Uuid = sqlx::query_scalar(
+            "SELECT batch_id FROM control.import_batch WHERE wid=$1 AND state='loading'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        // one_loading_batch is unique per wid (not per cut), so even direct admin
+        // insertion of a second loading row for another cut must fail with 23505.
+        let dup_loading = sqlx::query(
+            "INSERT INTO control.import_batch
+             VALUES($1,gen_random_uuid(),decode(repeat('cd',32),'hex'),'other',gen_random_uuid(),2,'loading')",
+        )
+        .bind(db.wid)
+        .execute(&db.admin)
+        .await
+        .expect_err("one_loading_batch must enforce at most one loading batch per wid");
+        assert_eq!(
+            dup_loading
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref(),
+            Some("23505")
+        );
         let different = Plan {
             version: "different",
             ..plan
@@ -1465,18 +1489,52 @@ async fn abandoned_cut_cannot_bind_or_block_the_new_cut() {
                 .await,
             Err(Error::BatchConflict)
         ));
-        assert_eq!(
-            plan.run(&db.import, &files, |_| true).await.unwrap().batch,
-            old.batch
-        );
-        sqlx::query("UPDATE control.authority SET cut_id=gen_random_uuid(),cut_epoch=cut_epoch+1 WHERE wid=$1")
-            .bind(db.wid).execute(&db.admin).await.unwrap();
-        let fresh = plan
+
+        // Path A (P0-1): abandoning cut 1 by switching to a new (cut_id, cut_epoch)
+        // must still block both SHADOW and RUST_ACTIVE activation on this database.
+        let orig_cut: Uuid =
+            sqlx::query_scalar("SELECT cut_id FROM control.authority WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        let next_cut = Uuid::new_v4();
+        for phase in ["SHADOW", "RUST_ACTIVE"] {
+            let err = sqlx::query(
+                "UPDATE control.authority SET cut_id=$2, cut_epoch=2, phase=$3, owner_boot=NULL WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .bind(next_cut)
+            .bind(phase)
+            .execute(&db.admin)
+            .await
+            .expect_err(&format!("Path A must block switching to {phase}"));
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("P7001")
+            );
+        }
+
+        // Path B (P0-1): advancing to a new (cut_id, cut_epoch) in IMPORTING and
+        // attempting to start a new batch on the same wid must be rejected with "请换新库".
+        sqlx::query(
+            "UPDATE control.authority SET cut_id=$2, cut_epoch=2, phase='IMPORTING' WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .bind(next_cut)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        let reused = plan
             .run(&db.import, &[copy.snapshot()], |_| true)
             .await
-            .unwrap();
-        assert_ne!(fresh.batch, old.batch);
-        assert_eq!(fresh.inserted, 3);
+            .expect_err("Path B must reject starting a batch on a reused wid");
+        assert_eq!(reused, Error::NewDatabaseRequired);
+        assert!(
+            reused.to_string().contains("请换新库"),
+            "unexpected message: {reused}"
+        );
+        // Old batch also cannot bind under the new cut.
         let mut tx = db.import.begin().await.unwrap();
         sqlx::query("SELECT set_config('app.wid',$1,true)")
             .bind(db.wid.to_string())
@@ -1485,11 +1543,625 @@ async fn abandoned_cut_cannot_bind_or_block_the_new_cut() {
             .unwrap();
         assert!(
             sqlx::query("SELECT control.bind_batch($1)")
-                .bind(old.batch)
+                .bind(old_batch)
                 .execute(&mut *tx)
                 .await
                 .is_err()
         );
+        tx.rollback().await.unwrap();
+
+        // Resuming on the original cut still works and seals cleanly.
+        sqlx::query(
+            "UPDATE control.authority SET cut_id=$2, cut_epoch=1, phase='IMPORTING' WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .bind(orig_cut)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        plan.seal = true;
+        let sealed = plan
+            .run(&db.import, &[copy.snapshot()], |_| true)
+            .await
+            .unwrap();
+        assert_eq!(sealed.batch, old_batch);
+        assert!(sealed.sealed);
+        assert_eq!(sealed.inserted, 2);
+
+        // Even after sealing cut 1, switching authority to a new cut on the same wid
+        // must fail both activation (SHADOW/RUST_ACTIVE) and new import (P7003 "请换新库").
+        for phase in ["SHADOW", "RUST_ACTIVE"] {
+            let err = sqlx::query(
+                "UPDATE control.authority SET cut_id=$2, cut_epoch=2, phase=$3, owner_boot=NULL WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .bind(next_cut)
+            .bind(phase)
+            .execute(&db.admin)
+            .await
+            .expect_err(&format!("mismatched sealed cut must block {phase}"));
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("P7001")
+            );
+        }
+        sqlx::query(
+            "UPDATE control.authority SET cut_id=$2, cut_epoch=2, phase='IMPORTING' WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .bind(next_cut)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        let reused_sealed = plan
+            .run(&db.import, &[copy.snapshot()], |_| true)
+            .await
+            .expect_err("sealed prior cut must also require a fresh database");
+        assert_eq!(reused_sealed, Error::NewDatabaseRequired);
+        assert!(reused_sealed.to_string().contains("请换新库"));
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn verify_page_check_uses_indexed_probes_on_20k_rows() {
+    const ITEMS: &[Mapping] = &[
+        Mapping::copy(
+            "big_items",
+            "app.big_items",
+            &["id"],
+            &[
+                Column::new("id", Kind::Text),
+                Column::new("body", Kind::Text),
+            ],
+        ),
+        Mapping::copy(
+            "big_pairs",
+            "app.big_pairs",
+            &["a", "b"],
+            &[
+                Column::new("a", Kind::Text),
+                Column::new("b", Kind::Integer),
+                Column::new("body", Kind::Text),
+            ],
+        ),
+    ];
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        let copy = CopyDb::new(
+            "CREATE TABLE big_items(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+             CREATE TABLE big_pairs(a TEXT NOT NULL, b INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(a, b));
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
+             INSERT INTO big_items SELECT printf('item-%06d', i), 'payload-'||i FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
+             INSERT INTO big_pairs SELECT printf('g-%03d', i%200), i, 'pair-'||i FROM n;",
+        );
+        db.phase("IMPORTING").await;
+        db.admin
+            .execute(
+                format!(
+                    "CREATE TABLE app.big_items(wid uuid, id text, body text, PRIMARY KEY(wid, id));
+                     CREATE TABLE app.big_pairs(wid uuid, a text, b bigint, body text, PRIMARY KEY(wid, a, b));
+                     SELECT control.protect('app.big_items'), control.guard('app.big_items');
+                     SELECT control.protect('app.big_pairs'), control.guard('app.big_pairs');
+                     {PROVISION}"
+                )
+                .as_str(),
+            )
+            .await
+            .unwrap();
+        let mut plan = plan(db.wid);
+        plan.chunk_size = 256;
+        // First run loads and verifies BEFORE ANALYZE (the real cutover path).
+        let report = run(&db, &copy, ITEMS, &plan).await.unwrap();
+        assert_eq!((report.inserted, report.checked), (40000, 40000));
+        db.admin
+            .execute("SELECT pg_stat_force_next_flush()")
+            .await
+            .unwrap();
+        for name in ["big_items", "big_pairs"] {
+            let (seq_scan, seq_tup_read, idx_scan, idx_tup_fetch): (i64, i64, i64, i64) =
+                sqlx::query_as(
+                    "SELECT coalesce(seq_scan,0), coalesce(seq_tup_read,0),
+                            coalesce(idx_scan,0), coalesce(idx_tup_fetch,0)
+                     FROM pg_stat_user_tables WHERE schemaname='app' AND relname=$1",
+                )
+                .bind(name)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+            eprintln!(
+                "verify stats BEFORE ANALYZE {name}: seq_scan={seq_scan} seq_tup_read={seq_tup_read} idx_scan={idx_scan} idx_tup_fetch={idx_tup_fetch}"
+            );
+            // Before ANALYZE the planner may read the still empty table once by a
+            // sequential scan (0 rows), so only the rows read are bounded here.
+            assert!(
+                seq_tup_read <= 20_000,
+                "{name} (pre-ANALYZE) seq scanned during check: seq_scan={seq_scan} seq_tup_read={seq_tup_read}"
+            );
+            assert!(
+                idx_tup_fetch <= 40_000,
+                "{name} (pre-ANALYZE) full-table index/bitmap scan during check: idx_scan={idx_scan} idx_tup_fetch={idx_tup_fetch}"
+            );
+        }
+        // Now ANALYZE both tables, reset stats, and run verify-only resume so only Table::check + Table::verify execute.
+        db.admin
+            .execute("ANALYZE app.big_items; ANALYZE app.big_pairs; SELECT pg_stat_reset();")
+            .await
+            .unwrap();
+        let report2 = run(&db, &copy, ITEMS, &plan).await.unwrap();
+        assert_eq!((report2.inserted, report2.checked), (0, 40000));
+        db.admin
+            .execute("SELECT pg_stat_force_next_flush()")
+            .await
+            .unwrap();
+        for name in ["big_items", "big_pairs"] {
+            let (seq_scan, seq_tup_read, idx_scan, idx_tup_fetch): (i64, i64, i64, i64) =
+                sqlx::query_as(
+                    "SELECT coalesce(seq_scan,0), coalesce(seq_tup_read,0),
+                            coalesce(idx_scan,0), coalesce(idx_tup_fetch,0)
+                     FROM pg_stat_user_tables WHERE schemaname='app' AND relname=$1",
+                )
+                .bind(name)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+            eprintln!(
+                "verify stats AFTER ANALYZE {name}: seq_scan={seq_scan} seq_tup_read={seq_tup_read} idx_scan={idx_scan} idx_tup_fetch={idx_tup_fetch}"
+            );
+            assert!(
+                seq_scan <= 1 && seq_tup_read <= 20_000,
+                "{name} (post-ANALYZE) seq scanned during check: seq_scan={seq_scan} seq_tup_read={seq_tup_read}"
+            );
+            assert!(
+                idx_tup_fetch <= 40_000,
+                "{name} (post-ANALYZE) excessive index heap fetches during check: idx_scan={idx_scan} idx_tup_fetch={idx_tup_fetch}"
+            );
+        }
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn unsealed_import_batch_blocks_activation_for_every_role() {
+    use core_store::{Store, WriteTx, postgres::fixture::call, test_support::workspace};
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        let copy = CopyDb::new(PREFS);
+
+        // 1. Fresh empty workspace (no import_batch) activates in SHADOW and RUST_ACTIVE normally.
+        db.phase("SHADOW").await;
+        db.phase("RUST_ACTIVE").await;
+        // An already-active workspace must never be able to start an import
+        // (neither before its first write nor after).
+        assert!(
+            plan(db.wid)
+                .run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "active workspace before first write must reject start_batch"
+        );
+        db.phase("SHADOW").await;
+        assert!(
+            plan(db.wid)
+                .run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "SHADOW workspace must reject start_batch"
+        );
+        db.phase("RUST_ACTIVE").await;
+        let ctx = workspace(db.wid, 1).0;
+        let fresh_store = db.fresh_store().await;
+        let _fence = ctx
+            .claim(&fresh_store, &call())
+            .await
+            .expect("empty workspace claim");
+        // Claiming write ownership advances authority.epoch to 1 even before
+        // the first business write (first_write_at IS NULL). Flipping back to
+        // IMPORTING without any business write must still reject start_batch.
+        let (epoch_before_write, first_write): (i64, Option<String>) = sqlx::query_as(
+            "SELECT epoch, first_write_at::text FROM control.authority WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!((epoch_before_write, first_write), (1, None));
+        sqlx::query("DELETE FROM control.lease WHERE wid=$1")
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE control.authority SET phase='IMPORTING', owner_boot=NULL WHERE wid=$1")
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        assert!(
+            plan(db.wid)
+                .run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "claimed workspace (epoch>0, first_write_at IS NULL) must reject start_batch even in IMPORTING"
+        );
+        // Re-activate, perform a real business write (setting first_write_at),
+        // and confirm start_batch remains blocked afterwards as well.
+        db.phase("RUST_ACTIVE").await;
+        let fresh_store = db.fresh_store().await;
+        let fence = ctx
+            .claim(&fresh_store, &call())
+            .await
+            .expect("reclaim after rejected import");
+        db.seed(
+            &fresh_store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        fresh_store
+            .write(&ctx, &fence)
+            .await
+            .expect("empty workspace write")
+            .commit()
+            .await
+            .expect("empty workspace commit");
+        // Even if phase were moved back to IMPORTING after first_write_at is set,
+        // start_batch still refuses to import into an already-written workspace.
+        sqlx::query("DELETE FROM control.lease WHERE wid=$1")
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE control.authority SET phase='IMPORTING', owner_boot=NULL WHERE wid=$1")
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        assert!(
+            plan(db.wid)
+                .run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "workspace with first_write_at must reject start_batch even in IMPORTING"
+        );
+    }
+    isolated(scenario).await;
+
+    async fn import_guard_scenario(db: core_store::postgres::fixture::Database) {
+        // 2. Fresh empty workspace enters IMPORTING, imports partially, and interrupts before sealing.
+        db.phase("IMPORTING").await;
+        let copy = CopyDb::new(PREFS);
+        let mut plan = plan(db.wid);
+        plan.seal = false;
+        assert!(matches!(
+            plan.run(&db.import, &[copy.snapshot()], |r| r.inserted < 1)
+                .await,
+            Err(Error::Interrupted)
+        ));
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM control.import_batch WHERE wid=$1 AND cut_id=$2 AND cut_epoch=1",
+        )
+        .bind(db.wid)
+        .bind(db.cut)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(state, "loading");
+
+        // 3. Both SHADOW and RUST_ACTIVE must be blocked by guard_authority_activation (P7001),
+        //    both on the same cut AND when attempting to switch to a new cut (Path A).
+        for phase in ["SHADOW", "RUST_ACTIVE"] {
+            let err =
+                sqlx::query("UPDATE control.authority SET phase=$2, owner_boot=NULL WHERE wid=$1")
+                    .bind(db.wid)
+                    .bind(phase)
+                    .execute(&db.admin)
+                    .await
+                    .expect_err(&format!("unsealed batch must block switch to {phase}"));
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("P7001")
+            );
+            let err_new_cut = sqlx::query(
+                "UPDATE control.authority SET phase=$2, cut_id=gen_random_uuid(), cut_epoch=2, owner_boot=NULL WHERE wid=$1",
+            )
+            .bind(db.wid)
+            .bind(phase)
+            .execute(&db.admin)
+            .await
+            .expect_err(&format!("unsealed batch must block switch to {phase} even with new cut"));
+            assert_eq!(
+                err_new_cut
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .as_deref(),
+                Some("P7001")
+            );
+        }
+
+        // 4. Resume and seal on the same cut; then both SHADOW and RUST_ACTIVE succeed.
+        plan.seal = true;
+        let sealed = plan
+            .run(&db.import, &[copy.snapshot()], |_| true)
+            .await
+            .expect("resume and seal");
+        assert!(sealed.sealed);
+        db.phase("SHADOW").await;
+        db.phase("RUST_ACTIVE").await;
+
+        // 5. Once activated, runtime & edge can claim and bind_writer, and no new import can start.
+        assert!(
+            plan.run(&db.import, &[copy.snapshot()], |_| true)
+                .await
+                .is_err(),
+            "activated workspace must reject start_batch"
+        );
+        for (label, pool) in [("runtime", &db.runtime), ("edge", &db.edge)] {
+            sqlx::query("DELETE FROM control.lease WHERE wid=$1")
+                .bind(db.wid)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE control.authority SET owner_boot=NULL WHERE wid=$1")
+                .bind(db.wid)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT set_config('app.wid',$1,true)")
+                .bind(db.wid.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let boot = Uuid::new_v4();
+            let ep: i64 = sqlx::query_scalar("SELECT control.claim($1, 1, $2)")
+                .bind(db.cut)
+                .bind(boot)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap_or_else(|e| panic!("{label} claim after seal: {e}"));
+            sqlx::query("SELECT control.bind_writer($1, 1, $2, $3)")
+                .bind(db.cut)
+                .bind(boot)
+                .bind(ep)
+                .execute(&mut *tx)
+                .await
+                .unwrap_or_else(|e| panic!("{label} bind_writer after seal: {e}"));
+            tx.commit().await.unwrap();
+        }
+    }
+    isolated(import_guard_scenario).await;
+}
+
+#[tokio::test]
+async fn all_domains_mappings_pass_plan_checks_without_duplicates_or_omissions() {
+    use std::fmt::Write as _;
+
+    // 1. Validate the entire registered domain catalog together.
+    catalog::validate(catalog::DOMAINS).expect("all registered domains pass catalog validation");
+
+    // 2. Verify no duplicate (source, target) pairs and no duplicate non-Merge target tables.
+    let mut seen_pairs = BTreeSet::new();
+    let mut target_writers: BTreeMap<String, Vec<(&str, &str, Disposition)>> = BTreeMap::new();
+    let mut source_targets: BTreeMap<&str, BTreeSet<(&str, &str, bool)>> = BTreeMap::new();
+    for &(domain, maps) in catalog::DOMAINS {
+        for m in maps {
+            assert!(
+                seen_pairs.insert((m.source, m.target)),
+                "duplicate (source, target) mapping: ({}, {}) in {domain}",
+                m.source,
+                m.target
+            );
+            source_targets
+                .entry(m.source)
+                .or_default()
+                .insert((domain, m.target, m.omitted()));
+            if !m.omitted() {
+                let table = m.table().expect("valid target identifier");
+                target_writers
+                    .entry(table)
+                    .or_default()
+                    .push((domain, m.source, m.disposition));
+            }
+        }
+    }
+    for (target, writers) in &target_writers {
+        if writers.len() > 1 {
+            assert!(
+                writers.iter().all(|(_, _, d)| *d == Disposition::Merge),
+                "target {target} claimed by multiple non-Merge mappings: {writers:?}"
+            );
+        }
+    }
+    for (src, dests) in &source_targets {
+        assert!(!dests.is_empty(), "source {src} has no destination");
+    }
+
+    // Helper to build a synthetic SQLite snapshot whose schema matches a mapping slice.
+    let build_sqlite = |maps: &[Mapping], with_ledger: bool| -> CopyDb {
+        let mut by_source: BTreeMap<&str, Vec<&Mapping>> = BTreeMap::new();
+        for m in maps {
+            by_source.entry(m.source).or_default().push(m);
+        }
+        let mut ddl = String::new();
+        for (source, group) in &by_source {
+            if *source == "schema_migrations" {
+                ddl.push_str(
+                    "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);
+                     INSERT INTO schema_migrations VALUES(143);\n",
+                );
+                continue;
+            }
+            if let Some(first) = group.iter().find(|m| !m.omitted()) {
+                let cols: Vec<&str> = first
+                    .inputs()
+                    .into_iter()
+                    .filter(|c| *c != "rowid")
+                    .collect();
+                for other in group.iter().filter(|m| !m.omitted()) {
+                    let other_cols: BTreeSet<&str> = other
+                        .inputs()
+                        .into_iter()
+                        .filter(|c| *c != "rowid")
+                        .collect();
+                    let first_cols: BTreeSet<&str> = cols.iter().copied().collect();
+                    assert_eq!(
+                        first_cols, other_cols,
+                        "split projections for {source} disagree on source columns"
+                    );
+                }
+                let col_defs = cols.iter().map(|c| quote(c)).collect::<Vec<_>>().join(",");
+                if first.keys == ["rowid"] {
+                    let _ = writeln!(ddl, "CREATE TABLE {}({col_defs});", quote(source));
+                } else {
+                    let pk = first
+                        .keys
+                        .iter()
+                        .map(|k| quote(k))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let _ = writeln!(
+                        ddl,
+                        "CREATE TABLE {}({col_defs},PRIMARY KEY({pk}));",
+                        quote(source)
+                    );
+                }
+            } else {
+                let _ = writeln!(ddl, "CREATE TABLE {}(id TEXT);", quote(source));
+            }
+        }
+        if with_ledger && !by_source.contains_key("schema_migrations") {
+            ddl.push_str(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY);
+                 INSERT INTO schema_migrations VALUES(143);\n",
+            );
+        }
+        CopyDb::new(&ddl)
+    };
+
+    let secrets = Secrets::from_root(&[42; 32], None).expect("synthetic key");
+    let runtime_maps = crate::mapping::conversations::sessions::PROJECTIONS;
+    let runtime_db = build_sqlite(runtime_maps, false);
+
+    // 3. Combined all-domains TABLES plan (puts identity::TABLES + todos::TABLES + vault::TABLES
+    //    and every other domain's TABLES in the exact same core.db snapshot).
+    let combined_tables: Vec<Mapping> = catalog::DOMAINS
+        .iter()
+        .filter(|(d, maps)| {
+            !(*d == "D02" && std::ptr::eq(*maps, crate::mapping::identity::WORKSPACE))
+                && !std::ptr::eq(*maps, runtime_maps)
+        })
+        .flat_map(|(_, maps)| maps.iter().copied())
+        .collect();
+    let combined_core = build_sqlite(&combined_tables, true);
+    // Insert both an onboarding preference and a regular workspace preference to verify
+    // Split routing partitions user_preferences without drops or duplicates.
+    Connection::open(&combined_core.0)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO user_preferences VALUES
+                ('user.nickname.onboarding','{\"pending\":true}',1,10),
+                ('todo.dailyPanel','{\"enabled\":false}',1,11);",
+        )
+        .unwrap();
+    let combined_plan = Plan {
+        wid: Uuid::new_v4(),
+        version: "all-domains-combined",
+        chunk_size: 64,
+        secrets: Some(&secrets),
+        seal: false,
+    };
+    let combined_files = [
+        Snapshot {
+            path: &combined_core.0,
+            tables: &combined_tables,
+        },
+        Snapshot {
+            path: &runtime_db.0,
+            tables: runtime_maps,
+        },
+    ];
+    let inspected = Import::inspect(&combined_plan, &combined_files)
+        .expect("combined all-domains plan must pass Import::inspect");
+    let pref_maps: Vec<&Mapping> = combined_tables
+        .iter()
+        .filter(|m| m.source == "user_preferences")
+        .collect();
+    assert_eq!(
+        pref_maps.len(),
+        2,
+        "expected D02 and D10 user_preferences split"
+    );
+    let mut routed: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for m in pref_maps {
+        let page = inspected.sources[0]
+            .0
+            .page(m, &[], 10, Some(&secrets))
+            .expect("read user_preferences split");
+        for row in page.rows {
+            if let Value::Text(k) = &row[0] {
+                routed.entry(k.clone()).or_default().push(m.target);
+            }
+        }
+    }
+    assert_eq!(
+        routed.get("user.nickname.onboarding").map(Vec::as_slice),
+        Some(&["control.user_preferences"][..])
+    );
+    assert_eq!(
+        routed.get("todo.dailyPanel").map(Vec::as_slice),
+        Some(&["user_preferences"][..])
+    );
+
+    // 4. Workspace W combined plan (identity::WORKSPACE + all workspace domains + PROJECTIONS).
+    let workspace_tables: Vec<Mapping> = catalog::DOMAINS
+        .iter()
+        .filter(|(d, maps)| {
+            !(*d == "D02" && std::ptr::eq(*maps, crate::mapping::identity::TABLES))
+                && !std::ptr::eq(*maps, runtime_maps)
+        })
+        .flat_map(|(_, maps)| maps.iter().copied())
+        .collect();
+    let workspace_core = build_sqlite(&workspace_tables, true);
+    let workspace_files = [
+        Snapshot {
+            path: &workspace_core.0,
+            tables: &workspace_tables,
+        },
+        Snapshot {
+            path: &runtime_db.0,
+            tables: runtime_maps,
+        },
+    ];
+    Import::inspect(&combined_plan, &workspace_files)
+        .expect("workspace W combined plan must pass Import::inspect");
+
+    // 5. Verify every non-omitted mapping in catalog::DOMAINS against real migrated PG tables & FKs.
+    async fn check_pg(db: core_store::postgres::fixture::Database) {
+        let mut conn = db.admin.acquire().await.unwrap();
+        let mut target_names = BTreeSet::new();
+        let mut rebuildable = BTreeSet::new();
+        for &(domain, maps) in catalog::DOMAINS {
+            for (idx, m) in maps.iter().enumerate() {
+                if m.omitted() {
+                    continue;
+                }
+                let mut table = target::Table::new(idx);
+                table.prepare(&mut conn, m).await.unwrap_or_else(|e| {
+                    panic!(
+                        "PG Table::prepare failed for {domain} {} -> {}: {e:?}",
+                        m.source, m.target
+                    )
+                });
+                let name = m.table().unwrap();
+                if m.rebuildable.is_some() {
+                    rebuildable.insert(name.clone());
+                }
+                target_names.insert(name);
+            }
+        }
+        target::Destination::order(&mut conn, target_names.into_iter().collect(), &rebuildable)
+            .await
+            .expect("all registered domain targets must form a valid FK load order");
+    }
+    isolated(check_pg).await;
 }

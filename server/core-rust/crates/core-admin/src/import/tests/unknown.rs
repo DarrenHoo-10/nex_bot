@@ -283,15 +283,17 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         empty_outbox(&db).await;
         let runtime = DeviceRuntime::Receipt(AtomicUsize::new(0));
         let result = serde_json::json!({"ok":true});
-        let wire = core_domain::legacy_digest::hash(&result.to_string());
-        let masks = store
+        let vault_key = VaultKey::from_root(&[71; 32], None).unwrap();
+        let prepared = store
             .read(&ctx)
             .await
             .unwrap()
-            .device_masks(&VaultKey::from_root(&[7; 32], None).unwrap())
+            .device_masks(&vault_key)
             .await
+            .unwrap()
+            .prepare(&result)
             .unwrap();
-        let prepared = masks.prepare(&result).unwrap();
+        let wire = core_domain::legacy_digest::hash(&result.to_string());
         let digest = "a".repeat(64);
         let proof = device::ReceiptProof {
             id: "op",
@@ -344,6 +346,251 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
         assert_eq!(old, ("succeeded".into(), true, 1, wire));
         empty_outbox(&db).await;
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn legacy_finished_and_cancelled_device_calls_never_replay_or_wake() {
+    async fn scenario(db: Database) {
+        let copy = device_copy();
+        let digest = "1".repeat(64);
+        rusqlite::Connection::open(&copy.0)
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO device_calls VALUES
+                    ('done','w','u','bot','device','dev','g','shared',1,1,'succeeded',1,1,NULL,NULL,111,'{digest}','{{}}',20,11,1,0,'{digest}'),
+                    ('fail','w','u','bot','device','dev','g','shared',1,1,'failed',1,1,NULL,NULL,111,'{digest}','{{}}',21,12,1,0,'{digest}'),
+                    ('stop','w','u','bot','device','dev','g','shared',1,1,'cancelled',1,1,NULL,NULL,111,NULL,NULL,NULL,13,1,0,NULL);"
+            ))
+            .unwrap();
+        db.phase("IMPORTING").await;
+        let mut plan = plan(db.wid);
+        seed_import_parents(&db, &plan, &copy.0, devices::TABLES).await;
+        {
+            let batch: Uuid =
+                sqlx::query_scalar("SELECT batch_id FROM control.import_batch WHERE wid=$1")
+                    .bind(db.wid)
+                    .fetch_one(&db.admin)
+                    .await
+                    .unwrap();
+            let mut tx = db.import.begin().await.unwrap();
+            sqlx::query("SELECT set_config('app.wid',$1,true)")
+                .bind(db.wid.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("SELECT control.bind_batch($1)")
+                .bind(batch)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,
+                    bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
+                    target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+                 SELECT app.current_wid(),k,'t','run','w','u','conv','bot','rs','entry',k,'device.exec','1',
+                    'device','dev','{}','{}',repeat('a',64),'ready',2 FROM (VALUES ('done'),('fail'),('stop')) x(k)",
+            )
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        for seal in [false, true] {
+            plan.seal = seal;
+            let report = run(&db, &copy, devices::TABLES, &plan).await.unwrap();
+            assert_eq!(report.carried_unknown["device_calls"].count, 1);
+            if seal {
+                assert_eq!(report.inserted, 0);
+            }
+        }
+        db.phase("RUST_ACTIVE").await;
+        let ctx = job_workspace(db.wid, "devices.recover").await;
+        let store = db.fresh_store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        empty_outbox(&db).await;
+
+        let legacy_flags: Vec<(String, String, bool)> = sqlx::query_as(
+            "SELECT id,status,legacy_unknown FROM app.device_calls WHERE wid=$1 ORDER BY id",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy_flags,
+            [
+                ("done".into(), "succeeded".into(), false),
+                ("fail".into(), "failed".into(), false),
+                ("op".into(), "unknown".into(), true),
+                ("stop".into(), "cancelled".into(), false),
+            ]
+        );
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for (id, expected) in [
+            ("done", EffectState::Sent),
+            ("fail", EffectState::Sent),
+            ("stop", EffectState::Cancelled),
+            ("op", EffectState::Unknown),
+        ] {
+            for target_dev in ["dev", "other"] {
+                assert_eq!(
+                    tx.device_effect(target_dev, id).await.unwrap(),
+                    Some(expected),
+                    "device_effect({target_dev}, {id})"
+                );
+                assert!(
+                    matches!(
+                        tx.device_intent("device.call", id, target_dev).await,
+                        Err(core_domain::CoreError::Conflict)
+                    ),
+                    "device_intent({target_dev}, {id})"
+                );
+            }
+        }
+        tx.commit().await.unwrap();
+        empty_outbox(&db).await;
+
+        // Native outbox state still takes precedence before begin_device_call creates a device_calls row.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.device_intent("device.call", "native-new", "dev")
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.device_effect("dev", "native-new").await.unwrap(),
+            Some(EffectState::Ready)
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn cross_device_unknown_check_uses_native_unknown_partial_index() {
+    async fn scenario(db: Database) {
+        let copy = device_copy();
+        import(&db, &copy, devices::TABLES, "device_calls", (1, 10, 10)).await;
+        let ctx = job_workspace(db.wid, "devices.recover").await;
+        let store = db.fresh_store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        // Seed 10,000 historical rows (8,000 succeeded + 2,000 legacy_unknown) under admin.
+        use sqlx::Executor;
+        let wid = db.wid;
+        db.admin
+            .execute(
+                format!(
+                    "ALTER TABLE app.device_calls DISABLE TRIGGER USER;
+                     ALTER TABLE app.device_dispatch DISABLE TRIGGER USER;
+                     ALTER TABLE app.tool_calls DISABLE TRIGGER USER;
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,
+                        bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
+                        target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,legacy_seq)
+                     SELECT '{wid}','hist-'||g,'t','run','w','u','conv','bot','rs','entry','p-'||g,'device.exec','1',
+                        'device','dev','{{}}','{{}}',repeat('a',64),CASE WHEN g<=2000 THEN 'unknown' ELSE 'ready' END,g,1000+g
+                     FROM generate_series(1,10000) g;
+                     INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,
+                        local_grant_id,grant_version,local_policy_version,status,legacy_unknown,delivery_count,lease_seq,
+                        deadline_at,result_hash,result_json,received_at,created_at,version,result_in_tool)
+                     SELECT '{wid}','hist-'||g,'w','u','bot','device','dev','g','shared',1,1,
+                        CASE WHEN g<=2000 THEN 'unknown' ELSE 'succeeded' END,
+                        (g<=2000),1,1,g+1000,
+                        CASE WHEN g<=2000 THEN NULL ELSE repeat('b',64) END,
+                        CASE WHEN g<=2000 THEN NULL ELSE '{{}}' END,
+                        CASE WHEN g<=2000 THEN NULL ELSE g+10 END,
+                        g,1,false
+                     FROM generate_series(1,10000) g;
+                     INSERT INTO app.device_dispatch(wid,id,device_id,credential_id,connection,cut_id,cut_epoch,owner_epoch,
+                        task_id,conversation_id,tool,operation,argument_hash,read_only)
+                     SELECT '{wid}','hist-'||g,'dev','cred',gen_random_uuid(),'{cut}',1,1,'t','conv','device.exec',NULL,repeat('a',64),false
+                     FROM generate_series(1,10000) g;
+                     ALTER TABLE app.tool_calls ENABLE TRIGGER USER;
+                     ALTER TABLE app.device_dispatch ENABLE TRIGGER USER;
+                     ALTER TABLE app.device_calls ENABLE TRIGGER USER;
+                     ANALYZE app.device_calls;
+                     ANALYZE app.device_dispatch;"
+                , cut = db.cut)
+                .as_str(),
+            )
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let (_, plan) = tx.explain_device_guards("dev").await.unwrap();
+        assert!(
+            plan.contains("device_calls_native_unknown"),
+            "expected partial index device_calls_native_unknown, got: {plan}"
+        );
+        assert!(
+            !plan.contains("Seq Scan"),
+            "unexpected Seq Scan in plan: {plan}"
+        );
+        drop(tx);
+
+        // Verify the split same-device checks in begin_device_call avoid scanning
+        // the 2,000 legacy_unknown rows (PK lookup + partial indexes only).
+        let mut rtx = db.runtime.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.wid',$1,true)")
+            .bind(db.wid.to_string())
+            .execute(&mut *rtx)
+            .await
+            .unwrap();
+        let replay_plan: String = sqlx::query_scalar::<_, String>(
+            "EXPLAIN (ANALYZE, COSTS OFF)
+             SELECT EXISTS(SELECT FROM app.device_calls
+             WHERE wid=$1 AND id=$2 AND device_id=$3
+               AND status IN ('delivered','running','unknown'))",
+        )
+        .bind(db.wid)
+        .bind("fresh-id")
+        .bind("dev")
+        .fetch_all(&mut *rtx)
+        .await
+        .unwrap()
+        .join("\n");
+        assert!(
+            replay_plan.contains("device_calls_pkey") && !replay_plan.contains("Seq Scan"),
+            "expected device_calls_pkey point lookup, got:\n{replay_plan}"
+        );
+        let inflight_plan: String = sqlx::query_scalar::<_, String>(
+            "EXPLAIN (ANALYZE, COSTS OFF)
+             SELECT EXISTS(SELECT FROM app.device_calls
+             WHERE wid=$1 AND device_id=$2 AND status IN ('delivered','running'))",
+        )
+        .bind(db.wid)
+        .bind("dev")
+        .fetch_all(&mut *rtx)
+        .await
+        .unwrap()
+        .join("\n");
+        assert!(
+            (inflight_plan.contains("device_calls_one_inflight")
+                || inflight_plan.contains("device_call_recovery"))
+                && !inflight_plan.contains("Seq Scan")
+                && !inflight_plan.contains("Rows Removed by Filter"),
+            "expected partial index on delivered/running with 0 filtered rows, got:\n{inflight_plan}"
+        );
+        let native_unknown_plan: String = sqlx::query_scalar::<_, String>(
+            "EXPLAIN (ANALYZE, COSTS OFF)
+             SELECT EXISTS(SELECT FROM app.device_calls
+             WHERE wid=$1 AND device_id=$2 AND status='unknown' AND NOT legacy_unknown)",
+        )
+        .bind(db.wid)
+        .bind("dev")
+        .fetch_all(&mut *rtx)
+        .await
+        .unwrap()
+        .join("\n");
+        assert!(
+            native_unknown_plan.contains("device_calls_native_unknown")
+                && !native_unknown_plan.contains("Seq Scan")
+                && !native_unknown_plan.contains("Rows Removed by Filter"),
+            "expected device_calls_native_unknown with 0 filtered rows, got:\n{native_unknown_plan}"
+        );
+        rtx.rollback().await.unwrap();
     }
     isolated(scenario).await;
 }
@@ -473,6 +720,7 @@ impl group::Reader<PgWrite> for NoWork {
         unreachable!()
     }
 }
+
 impl group::Runtime<PgWrite> for NoWork {
     fn pending_answers<'a>(
         &'a self,

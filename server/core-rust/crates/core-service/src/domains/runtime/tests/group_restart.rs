@@ -102,3 +102,60 @@ async fn first_delivery_after_group_rebuild_injects_only_eight_live_messages() {
         assert!(!prompt.contains("item4999") && !prompt.contains("item4991"));
     }).await;
 }
+
+#[tokio::test]
+async fn forgotten_summary_cannot_publish_a_group_reply_or_routine_report() {
+    isolated(|db|async move {
+        let store=db.store().await;
+        let raw=serde_json::to_vec(&RouteEnvelope{version:ROUTE_VERSION,wid:db.wid,target:Target::Workspace,route:"POST /fixture".into(),session_id:None,
+            session_version:None,cut_epoch:1,request_id:uuid::Uuid::new_v4(),deadline:i64::MAX,nonce:"test".into()}).unwrap();
+        let ctx=Job(db.wid).check(SignedEnvelope{raw:&raw,signature:b"fixture"},"POST",RouteId("/fixture"),&call()).await.unwrap();
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        let port=bridge();
+        let key=VaultKey::from_root(&[1;32],None).unwrap();
+        let svc=Services{port:&port,key:&key};
+        db.seed(&store,&ctx,&fence,&FIXTURE.replace("'fixture'","'local-owner'")).await;
+
+        db.seed(&store,&ctx,&fence,r#"UPDATE app.tasks SET status='succeeded',ended_at=120,result_summary='PRIVATE';
+            UPDATE app.agent_task_links SET origin='routine';
+            INSERT INTO app.native_groups VALUES(app.current_wid(),'g','name','{}',1,0,0,1,'b',NULL);
+            INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES(app.current_wid(),'g','b',1,1);
+            INSERT INTO app.group_roots VALUES(app.current_wid(),'root',0,0,'s',0);
+            INSERT INTO app.group_messages VALUES(app.current_wid(),NULL,'msg','g','root',NULL,'owner','q','[]',NULL,'quiet','',NULL,NULL,NULL,NULL,1,0,NULL);
+            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt)
+              VALUES(app.current_wid(),'next','g','root','msg','b','respond','running','','t',0,1);
+            INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,version,created_at,task_kind)
+              VALUES(app.current_wid(),'routine','b','name','q','interval',60000,'UTC',0,1,1,'report');
+            INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
+              VALUES(app.current_wid(),'o','routine',1,1,'running','t',1,'name','q','report','manual',1,1);
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+              SELECT app.current_wid(),'m'||i,'personal','b','local-owner',i,'assistant','message','PRIVATE','source'||i,'t',1,'c'
+              FROM generate_series(1,65) i;"#).await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.revoke_chat("b",&["m1".into()],true,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        for pending in [true,false] {
+            let retained:bool=sqlx::query_scalar("SELECT result_summary IS NOT NULL FROM app.tasks WHERE id='t'")
+                .fetch_one(&db.admin).await.unwrap();
+            assert_eq!(retained,pending);
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            assert!(tx.settle_group(&svc,"t").await.unwrap());
+            assert!(tx.settle_routine(&port,"t").await.unwrap());
+            tx.commit().await.unwrap();
+            let ok:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.group_messages WHERE content LIKE '%PRIVATE%')
+                AND NOT EXISTS(SELECT FROM app.message WHERE source_key='routine-report:t')
+                AND EXISTS(SELECT FROM app.group_deliveries WHERE status='stopped')
+                AND EXISTS(SELECT FROM app.routine_occurrences WHERE status='succeeded' AND reason IS NULL)")
+                .fetch_one(&db.admin).await.unwrap();
+            assert!(ok);
+            if pending {
+                for _ in 0..6 {
+                    let mut tx=store.write(&ctx,&fence).await.unwrap();
+                    let moved=tx.drain_erasure().await.unwrap();
+                    tx.commit().await.unwrap();
+                    if !moved {break}
+                }
+            }
+        }
+    }).await;
+}

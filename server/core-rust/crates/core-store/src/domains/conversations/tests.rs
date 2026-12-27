@@ -193,7 +193,7 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
             collect_indexes(root,&mut indexes);
             eprintln!("D07 page plan analyzed={analyzed} rows={} indexes={indexes:?} ms={}",root["Actual Rows"],plan[0]["Execution Time"]);
             if analyzed {
-                assert!(bounded_message_page(root), "page indexes {indexes:?}");
+                assert!(bounded_message_page(root));
             }
         }
         macro_rules! measured {($name:literal,$r:ident.$method:ident($($arg:expr),*))=>{{let mut $r=store.read(&c).await.unwrap();let t=Instant::now();let v=$r.$method($($arg),*).await.unwrap();eprintln!("D07 10001 {} {:?}",$name,t.elapsed());v}}}
@@ -248,7 +248,7 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
         collect_indexes(&plan[0]["Plan"],&mut indexes);
         eprintln!("D07 sparse 50/10051 page indexes={indexes:?} ms={}",plan[0]["Execution Time"]);
         assert_eq!(plan[0]["Plan"]["Actual Rows"],41);
-        assert!(bounded_message_page(&plan[0]["Plan"]), "sparse page indexes {indexes:?}");
+        assert!(bounded_message_page(&plan[0]["Plan"]));
     }).await;
 }
 
@@ -495,19 +495,21 @@ async fn history_entry_projects_withdrawals_and_omits_group_executions() {
     }).await;
 }
 
-// D06 also indexes the visible (wid, bot_id, seq) range. Both the dense
-// and sparse fixtures must stop on the first page of the message index.
+// Several indexes can satisfy this page. Check the executed message
+// scan itself, so an index on a visibility subquery cannot mask a scan
+// of the entire inbox. The sparse fixture has only 50 matching rows.
 fn bounded_message_page(node: &Value) -> bool {
-    if node["Relation Name"] == "message"
-        && node["Index Name"].is_string()
-        && node["Index Cond"]
-            .as_str()
-            .is_some_and(|cond| cond.contains("seq"))
-        && node["Actual Loops"] == 1
-        && node["Actual Rows"] == 41
-        && node["Rows Removed by Filter"].as_u64().unwrap_or_default() == 0
-    {
-        return true;
+    let loops = node["Actual Loops"].as_u64().unwrap_or(0);
+    if node["Relation Name"] == "message" && loops > 0 {
+        let visited = (node["Actual Rows"].as_u64().unwrap()
+            + node["Rows Removed by Filter"].as_u64().unwrap_or(0)
+            + node["Rows Removed by Index Recheck"].as_u64().unwrap_or(0))
+            * loops;
+        eprintln!("D07 message page inspected {visited} rows");
+        return matches!(
+            node["Node Type"].as_str(),
+            Some("Index Scan" | "Index Only Scan" | "Bitmap Heap Scan")
+        ) && visited <= 50;
     }
     node["Plans"]
         .as_array()

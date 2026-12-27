@@ -63,6 +63,45 @@ pub(super) fn prepare(db: &Connection, tables: &[Mapping]) -> Result<Predicates>
     Ok(compiled)
 }
 
+/// Explicit fail-closed allowlist of derived vector and search-chunk tables
+/// whose rows can be 100% recomputed from authoritative source tables. Every
+/// `control.*` target and every unlisted table is rejected by default.
+fn is_rebuildable_projection(m: &Mapping) -> bool {
+    if m.target.starts_with("control.") {
+        return false;
+    }
+    let allowed = matches!(
+        (m.source, m.target),
+        ("document_chunks", "app.document_chunks" | "document_chunks")
+            | (
+                "document_chunk_vectors",
+                "app.document_chunk_vectors" | "document_chunk_vectors"
+            )
+            | ("matter_vectors", "app.matter_vectors" | "matter_vectors")
+            | ("memory_vectors", "app.memory_vectors" | "memory_vectors")
+    );
+    #[cfg(test)]
+    let allowed = allowed
+        || matches!(
+            (m.source, m.target),
+            ("document_chunk_vectors", "app.import_vectors")
+                | ("vector_models", "app.import_models")
+        );
+    allowed
+}
+
+fn check_rebuildable(m: &Mapping) -> Result<()> {
+    if m.omitted()
+        || m.disposition == Disposition::Archive
+        || m.columns.iter().any(|c| c.kind.encrypted())
+        || m.sequence_source().is_some()
+        || !is_rebuildable_projection(m)
+    {
+        return Err(Error::Mapping);
+    }
+    Ok(())
+}
+
 fn predicate(
     m: &Mapping,
     tables: &[Mapping],
@@ -72,7 +111,8 @@ fn predicate(
     let Some(Rebuildable::Vector(rules) | Rebuildable::Index(rules)) = m.rebuildable else {
         return Err(Error::Mapping);
     };
-    if rules.is_empty() || m.omitted() || stack.contains(&m.source) {
+    check_rebuildable(m)?;
+    if rules.is_empty() || stack.contains(&m.source) {
         return Err(Error::Mapping);
     }
     let child = format!("src{}", stack.len());
@@ -101,13 +141,15 @@ fn predicate(
             }
             terms.push(format!("{alias}.{}={child}.{}", quote(to), quote(from)));
         }
-        let args = names
-            .iter()
-            .map(|s| format!("{alias}.{}", quote(s)))
-            .collect::<Vec<_>>()
-            .join(",");
-        filters.insert(index);
-        terms.push(format!("import_accept_{index}({args})"));
+        if parent.custom_filter() {
+            let args = names
+                .iter()
+                .map(|s| format!("{alias}.{}", quote(s)))
+                .collect::<Vec<_>>()
+                .join(",");
+            filters.insert(index);
+            terms.push(format!("import_accept_{index}({args})"));
+        }
         if parent.rebuildable.is_some() {
             terms.push(predicate(parent, tables, stack, filters)?);
         }

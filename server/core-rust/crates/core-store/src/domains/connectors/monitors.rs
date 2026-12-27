@@ -85,7 +85,7 @@ pub enum HookAnswer {
 impl PgRead {
     pub async fn connector_monitors(&mut self, svc: &Services<'_>) -> Result<Value> {
         let session = subject(self)?;
-        if !svc.port.check_session(self, &session.0, session.1).await? {
+        if !svc.port.session(self, &session.0, session.1).await? {
             return Err(CoreError::Unauthorized);
         }
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM
@@ -547,10 +547,7 @@ impl PgWrite {
                     .fetch_one(self.connection())
                     .await
                     .map_err(db_error)?;
-                if !self
-                    .valid_work(svc, &VerifiedSession::background(wid), &r, now)
-                    .await?
-                {
+                if !self.valid_work(svc, None, &r, now, true).await? {
                     return Ok(json!({"error":CHANGED}));
                 }
                 let data: Value = serde_json::from_str(&svc.key.decrypt(get(&r, "material")?)?)

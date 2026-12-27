@@ -59,8 +59,8 @@ fn instance_hash(data: &Value) -> Option<String> {
 }
 
 enum Authorization<'a> {
-    Challenge(&'a PendingLogin),
-    Registration(&'a str),
+    Challenge(&'a PendingLogin, &'a mut bool),
+    Registration(&'a str, &'a mut bool),
 }
 struct Issuance<'a> {
     auth: Authorization<'a>,
@@ -72,9 +72,9 @@ struct Issuance<'a> {
 impl Authorization<'_> {
     async fn consume(&self, tx: &mut PgWrite, index: &Key) -> Result<()> {
         match self {
-            Self::Registration(id) => tx.finish_identity_effect(id, "done").await,
-            Self::Challenge(p) => {
-                tx.close_login(&p.id).await?;
+            Self::Registration(id, _) => tx.finish_identity_effect(id, "done").await,
+            Self::Challenge(p, _) => {
+                tx.consume_login(&p.id).await?;
                 if p.kind == "password" && email(&p.secret.account) {
                     // A successful explicit sign-in closes the previous
                     // attempt for this email without asserting its outcome.
@@ -84,7 +84,7 @@ impl Authorization<'_> {
                             .await?;
                     }
                 }
-                tx.consume_login(&p.id).await
+                Ok(())
             }
         }
     }
@@ -173,7 +173,6 @@ impl Gateway {
         let mut tx = self.write(call).await?;
         if let Source::Previous(id) = source {
             tx.lock_owner().await?;
-            tx.close_login(&id).await?;
             tx.consume_login(&id).await?;
         }
         tx.open_login(&p, &self.vault, &hash(&limits::ip_key(ip)))
@@ -397,7 +396,7 @@ impl Gateway {
             Err(e) => {
                 self.exchanged.lock().await.remove(&p.id);
                 if route == EXCHANGE {
-                    return Err(self.terminal(&p.id, e, true, call).await?);
+                    return Err(self.terminal(&p.id, e, call).await?);
                 }
                 let refused = matches!(
                     &e,
@@ -460,8 +459,9 @@ impl Gateway {
         new_account: bool,
         call: &Call,
     ) -> Result<Response> {
+        let mut grant_reserved = p.secret.legacy_grant;
         let request = Issuance {
-            auth: Authorization::Challenge(&p),
+            auth: Authorization::Challenge(&p, &mut grant_reserved),
             version: p.secret.version,
             name: &p.secret.name,
             instance: p.secret.instance_hash.as_deref(),
@@ -471,7 +471,7 @@ impl Gateway {
             .issue(request, &u, bootstrap, call)
             .await
             .and_then(|login| self.logged_in(login, origin));
-        if !p.secret.legacy_grant && result.as_ref().is_err_and(|e| !retry_issuance(e)) {
+        if !grant_reserved && result.as_ref().is_err_and(|e| !retry_issuance(e)) {
             let _ = self.provider.revoke(&u).await;
         }
         result
@@ -509,6 +509,7 @@ impl Gateway {
             })
             .await?;
         upstream.email.get_or_insert_with(|| mail.to_owned());
+        let mut accept_started = false;
         let result = async {
             if let Some(e) = invalid {
                 return Err(e);
@@ -518,7 +519,7 @@ impl Gateway {
             let name = name.trim();
             let instance = instance_hash(data);
             let request = Issuance {
-                auth: Authorization::Registration(&id),
+                auth: Authorization::Registration(&id, &mut accept_started),
                 version,
                 name: if name.is_empty() {
                     "这台设备"
@@ -531,7 +532,9 @@ impl Gateway {
             self.issue(request, &upstream, None, call).await
         }
         .await;
-        if matches!(result, Err(CoreError::UnknownEffect)) {
+        // Enrollment creates a workspace, never a session. Only an
+        // attempted accept can transfer ownership of the upstream cookie.
+        if accept_started && matches!(result, Err(CoreError::UnknownEffect)) {
             self.store
                 .register_result(
                     &self.ctx,
@@ -588,15 +591,17 @@ impl Gateway {
 
     async fn issue(
         &self,
-        request: Issuance<'_>,
+        mut request: Issuance<'_>,
         u: &Upstream,
         bootstrap: Option<&str>,
         call: &Call,
     ) -> Result<Login> {
         let cfg = self.configuration().await?;
         let (grant_id, linking, expires) = match request.auth {
-            Authorization::Challenge(p) => (p.id.as_str(), p.secret.purpose == "link", p.expires),
-            Authorization::Registration(id) => (id, false, u.expires_at),
+            Authorization::Challenge(p, _) => {
+                (p.id.as_str(), p.secret.purpose == "link", p.expires)
+            }
+            Authorization::Registration(id, _) => (id, false, u.expires_at),
         };
         if cfg.connected == linking
             || cfg.version != request.version
@@ -624,6 +629,15 @@ impl Gateway {
                 other => other?,
             }
         };
+        if matches!(&request.auth, Authorization::Challenge(p, _) if p.secret.legacy_grant)
+            && !self
+                .read()
+                .await?
+                .matches_pending_grant(grant_id, target)
+                .await?
+        {
+            return Err(error(409, "登录目标已变化，请重新登录"));
+        }
         self.bindings.protection.check(&target.to_string())?;
         let instance = request.instance;
         let login = if target == primary {
@@ -690,14 +704,15 @@ impl Gateway {
                     )
                     .await?;
             }
-            if let Authorization::Challenge(p) = &request.auth
+            if let Authorization::Challenge(p, reserved) = &mut request.auth
                 && !p.secret.legacy_grant
             {
                 // N checks the full body digest when replaying a grant.
                 let mut tx = self.write(call).await?;
                 tx.lock_owner().await?;
-                tx.freeze_legacy_grant(p, u, &self.vault).await?;
+                tx.freeze_legacy_grant(p, target, u, &self.vault).await?;
                 tx.commit().await?;
+                **reserved = true;
             }
             let grant = LegacyGrant {
                 id: grant_id,
@@ -707,14 +722,21 @@ impl Gateway {
                 instance,
                 name: request.name,
             };
-            let automatic = matches!(request.auth, Authorization::Registration(_));
+            let automatic = matches!(request.auth, Authorization::Registration(..));
             let (effect, login, _) = self
                 .send_interactive(
                     "accept",
                     grant_id,
                     call,
                     automatic.then_some(Reservation::AutoGrant(target, u)),
-                    self.bindings.legacy.accept(grant, call),
+                    async {
+                        // send_interactive polls this only after reserving
+                        // cleanup and passing the final cancellation check.
+                        if let Authorization::Registration(_, started) = &mut request.auth {
+                            **started = true;
+                        }
+                        self.bindings.legacy.accept(grant, call).await
+                    },
                 )
                 .await
                 .map_err(|e| {
@@ -766,9 +788,7 @@ impl Gateway {
                 tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
                     .await?;
                 tx.finish_legacy_grant(&effect, grant_id).await?;
-                if automatic {
-                    tx.disarm_auto_grant(grant_id).await?;
-                }
+                tx.disarm_grant_cleanup(grant_id).await?;
                 tx.commit().await?;
                 self.fault(19)
             }
@@ -872,6 +892,11 @@ impl Gateway {
         // A callback may have finished after our first read. Only this
         // locked snapshot can prove the process has lost an exchange.
         let mut p = load().await?;
+        if p.secret.legacy_grant && !p.configuration_valid {
+            return Err(self
+                .terminal(id, error(409, "用户中心配置已变化，请重新登录"), call)
+                .await?);
+        }
         let mut new_account = false;
         if poll {
             if p.secret.choice.is_none() && p.secret.upstream.is_none() {
@@ -929,11 +954,15 @@ impl Gateway {
                 let user = match self.provider.status(&s).await {
                     Ok(user) if user.subject == s.subject => user,
                     Ok(_) => {
-                        let _ = self.provider.revoke(&s).await;
+                        if !p.secret.legacy_grant {
+                            let _ = self.provider.revoke(&s).await;
+                        }
                         return Err(error(409, "用户中心身份不一致，请重新登录"));
                     }
                     Err(e @ CoreError::Identity { status: 401, .. }) => {
-                        let _ = self.provider.revoke(&s).await;
+                        if !p.secret.legacy_grant {
+                            let _ = self.provider.revoke(&s).await;
+                        }
                         return Err(e);
                     }
                     // An unavailable verifier is not a denial. Retain both
@@ -957,44 +986,30 @@ impl Gateway {
         .await;
         match result {
             Err(e) if retry_issuance(&e) => Err(CoreError::Busy),
-            Err(e) => Err(self.terminal(id, e, false, call).await?),
+            Err(e) => Err(self.terminal(id, e, call).await?),
             ok => ok,
         }
     }
     // A browser client stops polling only on a terminal 4xx. Preserve
     // the classified result across retries and process restarts.
-    async fn terminal(
-        &self,
-        id: &str,
-        failure: CoreError,
-        callback: bool,
-        call: &Call,
-    ) -> Result<CoreError> {
+    async fn terminal(&self, id: &str, failure: CoreError, call: &Call) -> Result<CoreError> {
         if transient(&failure) {
             return Ok(failure);
         }
         let (status, message) = match failure {
             CoreError::Identity {
                 status, message, ..
-            } => {
-                let status = match status {
-                    400 | 401 | 403 | 409 | 410 => status,
-                    _ if callback => 503,
-                    503 | 429 => 409,
-                    _ => 400,
-                };
-                (status, message)
-            }
-            _ if callback => (503, "登录验证失败，请稍后重试".into()),
-            _ => (400, "登录未能完成，请重试".into()),
+            } => (status, message),
+            CoreError::Forbidden => (403, "登录授权已失效，请重新登录".into()),
+            _ => (401, "登录验证失败，请重新登录".into()),
         };
         let mut tx = self.write(call).await?;
         tx.close_login(id).await?;
-        tx.terminal_login(id, status, &message).await?;
+        let (status, message) = tx.terminal_login(id, status, &message).await?;
         tx.commit().await?;
         Ok(CoreError::Identity {
             status,
-            message,
+            message: message.into(),
             code: None,
         })
     }
@@ -1042,7 +1057,7 @@ impl Gateway {
         let Some((effect, secret)) = saved else {
             self.exchanged.lock().await.remove(&p.id);
             return Err(self
-                .terminal(&p.id, error(409, "登录状态已中断，请重新登录"), false, call)
+                .terminal(&p.id, error(409, "登录状态已中断，请重新登录"), call)
                 .await?);
         };
         p.secret = self.vault.open(&secret)?;

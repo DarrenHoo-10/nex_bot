@@ -10,7 +10,7 @@ use core_domain::{
         devices::{Identity, Login, ReceiptReview, Resolution},
     },
 };
-use core_store::postgres::PgWrite;
+use core_store::postgres::{PgRead, PgWrite};
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 
@@ -158,7 +158,7 @@ pub struct WorkspaceChanges {
     pub store: PgStore,
     pub context: WorkspaceContext,
     pub devices: Arc<dyn SessionCloser>,
-    pub connectors: Arc<dyn Runtime<PgWrite>>,
+    pub connectors: Arc<dyn Runtime<PgWrite, PgRead>>,
     pub downstream: Arc<dyn IdentityChanges>,
 }
 impl IdentityChanges for WorkspaceChanges {

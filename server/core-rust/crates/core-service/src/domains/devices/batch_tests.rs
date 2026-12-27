@@ -8,7 +8,6 @@ async fn cancellation_commits_a_bounded_prefix_even_when_twelve_calls_are_locked
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         for n in 0..14 {
             pending_call(
                 &db,
@@ -111,7 +110,6 @@ async fn busy_recovery_backoff_never_hides_the_unvisited_tail() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let (fixture, bad) = pending_call(&db, &store, &ctx, &f, &"f".repeat(64), "defer").await;
         for n in 0..13 {
             pending_call(
@@ -186,7 +184,6 @@ async fn gateway_continues_after_busy_intents_and_reports_the_missing_stops() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         for n in 0..5 {
             pending_call(
                 &db,

@@ -301,25 +301,29 @@ impl Updates for Fixture {
 }
 const SEED: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())";
 // Fixture::prepare stands in for the runtime that owns the task and tool call.
-const CALL_PARENTS: &str = "INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'u','active');
- INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','u','active');
+const CALL_PARENTS: &str = "INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'u','active') ON CONFLICT DO NOTHING;
+ INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','u','active') ON CONFLICT DO NOTHING;
  INSERT INTO app.conversations(wid,id,workspace_id,bot_id,owner_user_id,status)
-    VALUES(app.current_wid(),'c','w','b','u','open');
+    VALUES(app.current_wid(),'c','w','b','u','open') ON CONFLICT DO NOTHING;
  INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
-    VALUES(app.current_wid(),'task','w','b','u','c','running',1,100);
+    VALUES(app.current_wid(),'task','w','b','u','c','running',1,100) ON CONFLICT DO NOTHING;
  INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,
     runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,
     model_id,status,started_at)
-    VALUES(app.current_wid(),'run','task','w','u','c','b','session',1,'worker','conn',1,'model','active',1)";
+    VALUES(app.current_wid(),'run','task','w','u','c','b','session',1,'worker','conn',1,'model','active',1) ON CONFLICT DO NOTHING";
 
 fn tool_parent(device: &str, id: &str) -> String {
     let device = Uuid::parse_str(device).unwrap();
-    assert!(id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+    assert!(
+        id.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    );
     format!("INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
         runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
         target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
         VALUES(app.current_wid(),'{id}','task','run','w','u','c','b','session','entry','{id}',
-           'device.info','1','device','{device}','{{}}','{{}}','{}','ready',1)",hash("{}"))
+           'device.info','1','device','{device}','{{}}','{{}}','{}','ready',1)
+        ON CONFLICT DO NOTHING",hash("{}"))
 }
 
 #[tokio::test]
@@ -1290,6 +1294,7 @@ async fn pending_call(
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    db.seed(store, ctx, f, CALL_PARENTS).await;
     db.seed(store, ctx, f, &tool_parent(&link.device, id)).await;
     let mut tx = store.write(ctx, f).await.unwrap();
     tx.lock_workflow().await.unwrap();
@@ -1407,7 +1412,6 @@ async fn imported_unissued_or_cancelled_calls_only_record_late_receipts() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let empty = prepared(&store, &ctx, json!({})).await;
         for (status, machine) in [("queued", "1"), ("cancelled", "2")] {
             let (fixture, link) =
@@ -1483,7 +1487,6 @@ async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let empty = prepared(&store, &ctx, json!({})).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "late").await;
         let (_, other) = pending_call(&db, &store, &ctx, &f, &"c".repeat(64), "close").await;
         db.seed(&store,&ctx,&f,"UPDATE app.device_dispatch SET cut_epoch=cut_epoch+1,cut_id=gen_random_uuid();
@@ -1653,7 +1656,6 @@ async fn self_revoke_matches_legacy_types_and_interrupts_in_flight_calls() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let (_, link) = pending_call(&db, &store, &ctx, &f, &"1".repeat(64), "logout").await;
         let app = device_app(&store, &ctx, &link.device);
         for value in [Value::Null, json!(false), json!("true"), json!(1)] {
@@ -1698,7 +1700,6 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"d".repeat(64), "removed").await;
         let app = device_app(&store, &ctx, &link.device);
         let mut tx = store.write(&ctx, &f).await.unwrap();
@@ -1709,19 +1710,17 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
         tx.commit().await.unwrap();
         db.seed(&store,&ctx,&f,"UPDATE app.device_dispatch SET read_only=false WHERE id='removed';
             INSERT INTO app.device_resource_leases SELECT wid,device_id,'screen',task_id,1 FROM app.device_dispatch WHERE id='removed'").await;
-        db.seed(&store, &ctx, &f, &tool_parent(&link.device, "local"))
-            .await;
-        db.seed(&store, &ctx, &f, &tool_parent(&other.device, "remote"))
-            .await;
         let attempt = async |target: &Link, write: bool, conversation: &str| {
+            let call_id = if target.device == link.device {
+                "new-op-link"
+            } else {
+                "new-op-other"
+            };
+            db.seed(&store, &ctx, &f, &tool_parent(&target.device, call_id))
+                .await;
             let mut tx = store.write(&ctx, &f).await.unwrap();
             tx.lock_workflow().await.unwrap();
-            let id = if target.device == link.device {
-                "local"
-            } else {
-                "remote"
-            };
-            let mut op = fixture.prepare(&mut tx, id).await.unwrap();
+            let mut op = fixture.prepare(&mut tx, call_id).await.unwrap();
             op.device = target.device.clone();
             op.conversation = conversation.into();
             if write {
@@ -2203,15 +2202,8 @@ async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect()
             Some(EffectState::Unknown)
         );
         drop(read);
-        // The FK requires a real task. Once it is in review the task status
-        // alone cannot tell the reconnect path that a stop was requested.
-        db.seed(
-            &store,
-            &ctx,
-            &f,
-            "UPDATE app.tasks SET status='needs_reconciliation' WHERE id='task'",
-        )
-        .await;
+        // No app.tasks row in this fixture. Reconnect must use the durable
+        // cancellation, even after the task has moved to review.
         let mut reconnected = connect_device(addr, &pair.token).await;
         let cancel = json!({"type":"cancel","callId":"stalled","argumentHash":cmd["argumentHash"]});
         assert_eq!(json_frame(&mut reconnected).await, cancel);
@@ -2250,7 +2242,6 @@ async fn interrupted_cancel_delivery_retires_only_the_orphan_intent() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "lost").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
@@ -2472,7 +2463,6 @@ async fn signed_local_review_command_only_accepts_current_workspace_and_evidence
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"f".repeat(64), "admin").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.sweep_devices(true, &fixture).await.unwrap();
@@ -2536,7 +2526,6 @@ async fn active_grants_and_unknown_calls_use_partial_indexes() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, CALL_PARENTS).await;
         let (fixture, link) =
             pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "outstanding").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
@@ -2547,17 +2536,17 @@ async fn active_grants_and_unknown_calls_use_partial_indexes() {
         for page in 0..20 {
             let lo = page * 500 + 1;
             let hi = lo + 499;
-            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
-                   runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
-                   target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
-                SELECT wid,'call'||n,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
-                   runtime_session_id,assistant_entry_id,'call'||n,tool_name,tool_version,target_kind,
-                   target_id,arguments_json,canonical_envelope,argument_hash,status,created_at
-                FROM app.tool_calls CROSS JOIN generate_series({lo},{hi}) n WHERE id='outstanding';
-                INSERT INTO app.device_grants
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.device_grants
                 SELECT wid,'grant'||n,workspace_id,owner_user_id,bot_id,device_id,local_grant_id,2,scope_json,
                     CASE WHEN n%2=0 THEN 'stale' ELSE 'revoked' END,created_at,expires_at,version
                 FROM app.device_grants CROSS JOIN generate_series({lo},{hi}) n WHERE status='active';
+                INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
+                  runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
+                  target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+                SELECT wid,'call'||n,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
+                  runtime_session_id,assistant_entry_id,'call'||n,tool_name,tool_version,target_kind,
+                  target_id,arguments_json,canonical_envelope,argument_hash,status,created_at
+                FROM app.tool_calls CROSS JOIN generate_series({lo},{hi}) n WHERE id='outstanding';
                 INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,local_grant_id,grant_version,
                   local_policy_version,status,delivery_count,lease_seq,deadline_at,created_at,version,result_in_tool)
                 SELECT wid,'call'||n,workspace_id,owner_user_id,bot_id,target_kind,device_id,'grant'||n,local_grant_id,1,2,
@@ -2573,13 +2562,14 @@ async fn active_grants_and_unknown_calls_use_partial_indexes() {
         }
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let (grant, calls) = tx.explain_device_guards(&link.device).await.unwrap();
-        for (plan, index) in [
-            (grant, "device_grants_active"),
-            (calls, "device_calls_unknown"),
-        ] {
-            eprintln!("D04 {index} plan\n{plan}");
-            assert!(plan.contains(index), "{plan}");
-        }
+        eprintln!("D04 device_grants_active plan\n{grant}");
+        assert!(grant.contains("device_grants_active"), "{grant}");
+        eprintln!("D04 device_calls_unknown plan\n{calls}");
+        assert!(
+            calls.contains("device_calls_native_unknown") || calls.contains("device_calls_unknown"),
+            "{calls}"
+        );
+        assert!(!calls.contains("Seq Scan"), "{calls}");
         drop(tx); // EXPLAIN ANALYZE actually performs the UPDATE.
     }
     isolated(run).await

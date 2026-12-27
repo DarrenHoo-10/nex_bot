@@ -37,6 +37,7 @@ pub enum Error {
     },
     AlreadyRunning,
     BatchConflict,
+    NewDatabaseRequired,
     AlreadySealed,
     Integrity,
     Busy,
@@ -49,6 +50,9 @@ impl std::fmt::Display for Error {
         match self {
             Self::WalPresent => f.write_str("旧服务还没正常关闭，请重新取得无 WAL 的离线快照"),
             Self::BatchConflict => f.write_str("本次切换已有其他导入批次，请使用原快照和计划续跑"),
+            Self::NewDatabaseRequired => {
+                f.write_str("该工作区已有其他切换或代次的导入批次，请换新库")
+            }
             Self::AlreadySealed => f.write_str("该导入批次已封存"),
             Self::AlreadyRunning => f.write_str("已有导入在运行"),
             Self::Busy => f.write_str("数据库繁忙，请稍后用原快照和原计划续跑"),
@@ -214,7 +218,15 @@ pub struct Mapping {
     pub filter: fn(RowView<'_>) -> Result<bool>,
     pub validate: fn(RowView<'_>) -> Result<()>,
 }
+#[inline(never)]
+fn accept_all(_: RowView<'_>) -> Result<bool> {
+    Ok(true)
+}
+
 impl Mapping {
+    pub(super) fn custom_filter(&self) -> bool {
+        !std::ptr::fn_addr_eq(self.filter, accept_all as fn(RowView<'_>) -> Result<bool>)
+    }
     fn invalid_source(&self, c: &Column) -> Error {
         Error::InvalidSource {
             table: self.source,
@@ -244,7 +256,7 @@ impl Mapping {
             ignored: &[],
             defaults: &[],
             sequence: None,
-            filter: |_| Ok(true),
+            filter: accept_all,
             validate: |_| Ok(()),
         }
     }
@@ -713,8 +725,20 @@ impl<'a> Import<'a> {
         progress: &mut impl FnMut(&Report) -> bool,
     ) -> Result<Option<target::Destination>> {
         let mut destination: Option<target::Destination> = None;
+        let rebuildable: BTreeSet<String> = self
+            .targets
+            .iter()
+            .filter(|(_, table)| {
+                table
+                    .inputs
+                    .iter()
+                    .any(|&i| self.inputs[i].mapping.rebuildable.is_some())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         let groups =
-            target::Destination::order(conn, self.targets.keys().cloned().collect()).await?;
+            target::Destination::order(conn, self.targets.keys().cloned().collect(), &rebuildable)
+                .await?;
         for group in groups {
             let mut tx = target::scoped(conn, self.plan.wid).await?;
             let mut bound = false;

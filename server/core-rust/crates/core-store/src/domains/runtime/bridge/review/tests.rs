@@ -104,15 +104,24 @@ async fn admin_needs_d04_decision_and_closed_unknown_only_unblocks_the_last_call
         tx.commit().await.unwrap();
         let mut tx=store.write(&job,&fence).await.unwrap();
         apply(&mut tx,&review,Resolution::Stopped).await.unwrap();
-        // This baseline lacks the D04 ClosedUnknown variant. Exercise the
-        // D08 transition after verification, without changing D04's schema.
+        // The second call must also be attested before closing it.
         review.call="other".into();
-        let proof=||Attestation{owner:"fixture".into(),session:None,reviewer:reviewer.clone(),
-            evidence:hash("removed"),recorded_at:4,current:true};
+        assert!(apply(&mut tx,&review,Resolution::ClosedUnknown).await.is_err());
+        sqlx::query("INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,local_grant_id,
+            grant_version,local_policy_version,status,delivery_count,lease_seq,deadline_at,created_at,version,result_in_tool)
+            SELECT wid,'other',workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,local_grant_id,grant_version,
+              local_policy_version,'unknown',1,1,100,1,1,false FROM app.device_calls WHERE id='call'")
+            .execute(tx.connection()).await.unwrap();
+        sqlx::query("INSERT INTO app.device_receipt_reviews(wid,call_id,device_id,argument_hash,source_cut,source_epoch,recorded_at,
+              decision,reviewer_hash,evidence_hash,resolved_at)
+            SELECT wid,'other',device_id,argument_hash,source_cut,source_epoch,4,'closed_unknown',$1,$2,5
+            FROM app.device_receipt_reviews WHERE call_id='call'")
+            .bind(&reviewer).bind(hash("removed")).execute(tx.connection()).await.unwrap();
+        review.recorded_at=4;
         for _ in 0..2 {
-            finish(&mut tx,&review,Verdict::ClosedUnknown,proof()).await.unwrap();
+            apply(&mut tx,&review,Resolution::ClosedUnknown).await.unwrap();
         }
-        assert!(finish(&mut tx,&review,Verdict::NotExecuted,proof()).await.is_err());
+        assert!(apply(&mut tx,&review,Resolution::NotExecuted).await.is_err());
         assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
         tx.commit().await.unwrap();
         let facts:(String,String,String,i64,i64,i64)=sqlx::query_as("SELECT t.status,c.status,r.outcome,

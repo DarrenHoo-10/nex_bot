@@ -77,5 +77,12 @@ async fn import_one_thousand_sessions_with_thirty_thousand_tasks() {
         eprintln!("D08 evidence rows={} ms={}",plan[0]["Plan"]["Actual Rows"],plan[0]["Execution Time"]);
         assert_eq!(plan[0]["Plan"]["Actual Rows"],30);
         indexed(&plan[0]["Plan"]);
+        // The 30,000 active sources must not trigger a link join per row.
+        let stale:Value=sqlx::query_scalar("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT * FROM app.chat_transcript_stale")
+            .fetch_one(&mut *tx).await.unwrap();
+        let root=&stale[0]["Plan"];
+        let blocks=root["Shared Hit Blocks"].as_u64().unwrap()+root["Shared Read Blocks"].as_u64().unwrap();
+        eprintln!("D08 transcript tombstones blocks={blocks} ms={}",stale[0]["Execution Time"]);
+        assert!(blocks<30000,"active sources caused {blocks} buffer accesses");
     }).await;
 }

@@ -1,6 +1,7 @@
 //! The D04 gateway verifies the connection and the wire proof before it
 //! calls these helpers. A prepared receipt never exposes the vault policy.
 use super::*;
+use crate::domains::runtime::registration::ReceiptSource;
 use core_domain::domains::{
     devices::{ReceiptProof, device_result_json},
     vault::{Masks, VaultKey},
@@ -46,7 +47,11 @@ pub struct DeviceMaskPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum DeviceSettlement {
-    /// Roll back the whole D04 transaction and remask the same raw receipt.
+    /// Roll back the whole D04 transaction. For one inbound frame the
+    /// gateway may reload the policy and remask the original bytes at
+    /// most three times after the initial attempt. On further churn return
+    /// CoreError::Busy without ACK so the device can resend the receipt.
+    /// This never permits reissuing the device operation.
     RefreshPolicy,
     /// The tool ledger owns the body. Commit D04 with result_in_tool=true.
     Shared,
@@ -123,7 +128,9 @@ impl DeviceMaskPlan {
 }
 
 impl MaskedDeviceResult {
-    /// Required for D04's legacy duplicate check too. Do not ACK on false.
+    /// Required for D04's legacy duplicate check too. A false result
+    /// consumes the same refresh budget as DeviceSettlement::RefreshPolicy.
+    /// Never ACK a result checked against an obsolete policy.
     pub async fn current(&self, tx: &mut PgWrite, proof: &ReceiptProof<'_>) -> Result<bool> {
         tx.lock_workflow().await?;
         if &self.caller != tx.context().principal()
@@ -172,11 +179,15 @@ impl MaskedDeviceResult {
             let attempt = super::calls::device_attempt(tx, proof.id).await?;
             let digest =
                 hash(&json!(["device", self.binding, self.digest, op.version]).to_string());
-            if let Some(receipt) = tx.check_tool_receipt(&attempt, &op, &digest).await? {
+            if let Some(receipt) = tx
+                .check_tool_receipt(&attempt, &op, &digest, ReceiptSource::Device)
+                .await?
+            {
                 tx.store_result(proof.id, outcome, &self.encoded, &self.digest, json!([]))
                     .await?;
                 tx.finish(&attempt, Outcome::Sent(proof.id)).await?;
-                tx.save_tool_receipt(&attempt, &receipt, &digest).await?;
+                tx.save_tool_receipt(&attempt, &receipt, &digest, ReceiptSource::Device)
+                    .await?;
             }
         }
         Ok(DeviceSettlement::Shared)

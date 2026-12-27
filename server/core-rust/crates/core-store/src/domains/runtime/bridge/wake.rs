@@ -91,6 +91,14 @@ impl<A> Bridge<A> {
             Principal::ExternalBot(actor) if actor == &bot => (),
             _ => return Err(CoreError::Forbidden),
         }
+        // A delegated finance session can carry the owner's identity.
+        // Enforce the D21 binding for both wake and locked dispatch even
+        // when the injected tool policy accepts the underlying owner.
+        if let Some(session) = ctx.session().map(|s| s.id.clone())
+            && tx.is_finance_session(&session).await?
+        {
+            return Err(CoreError::Forbidden);
+        }
         if hash(&envelope) != digest {
             return Err(CoreError::Forbidden);
         }

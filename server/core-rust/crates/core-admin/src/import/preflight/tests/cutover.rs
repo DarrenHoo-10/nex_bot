@@ -199,3 +199,27 @@ fn read_mail_follows_both_outbox_references_and_counts_each_pending_delivery_onc
     assert_eq!(active[0]["table"], "cli_agent_outbox");
     assert_eq!(entries(&v, "blockers", "unknown_domain_gap")[0]["count"], 1);
 }
+
+#[test]
+fn abandoned_missing_device_and_empty_mail_outbox_id_are_caught() {
+    let v = scan_fixture(
+        "CREATE TABLE devices(id TEXT PRIMARY KEY,status TEXT);
+        INSERT INTO devices VALUES('d1','bound');
+        CREATE TABLE cli_agent_abandoned_starts(device_id,stopped,session_key);
+        INSERT INTO cli_agent_abandoned_starts VALUES(NULL,0,'s1'),('',0,'s2');
+        CREATE TABLE cli_team_mail(status,hold_reason,outbox_id,delivery_request_id);
+        CREATE TABLE cli_agent_send_requests(request_id TEXT PRIMARY KEY,outbox_id);
+        CREATE TABLE cli_agent_outbox(id TEXT PRIMARY KEY,status);
+        INSERT INTO cli_agent_outbox VALUES('o1','pending');
+        INSERT INTO cli_agent_send_requests VALUES('req1','o1');
+        INSERT INTO cli_team_mail VALUES('read',NULL,'','req1');",
+    );
+    let missing = entries(&v, "blockers", "missing_recovery_key");
+    assert_eq!(missing.len(), 1, "{v}");
+    assert_eq!(missing[0]["table"], "cli_agent_abandoned_starts");
+    assert_eq!(missing[0]["count"], 2);
+    assert!(entries(&v, "carry", "unstopped_deleted").is_empty(), "{v}");
+    let pending = entries(&v, "blockers", "read_mail_pending");
+    assert_eq!(pending.len(), 1, "{v}");
+    assert_eq!(pending[0]["count"], 1);
+}

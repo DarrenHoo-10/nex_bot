@@ -27,7 +27,7 @@ pub fn operation_key(kind: &str, op: &str, device: &str) -> Result<EffectKey> {
 impl PgWrite {
     pub async fn device_intent(&mut self, kind: &str, op: &str, device: &str) -> Result<EffectKey> {
         let key = operation_key(kind, op, device)?;
-        if kind == "device.call" && self.legacy_device_effect(op).await?.is_some() {
+        if kind == "device.call" && self.recorded_device_effect(op).await?.is_some() {
             return Err(CoreError::Conflict);
         }
         self.enqueue(Effect {
@@ -182,37 +182,57 @@ impl PgWrite {
         {
             return Err(bad("请更新客户端后再使用密钥"));
         }
-        // A fresh read cannot repeat an earlier write. Only the original
-        // call id, actual in-flight work and new mutations need a fence.
-        // Pre-cutover unknowns can never be replayed, but unlike interrupted
-        // native writes they do not block an unrelated operation.
-        let busy = sqlx::query_as::<_, (String, String)>(
-            "SELECT id,status FROM app.device_calls
-            WHERE wid=$1 AND device_id=$2 AND (status IN ('delivered','running')
-              OR status='unknown' AND (id=$4 OR (NOT legacy_unknown AND NOT $3))) ORDER BY created_at,id LIMIT 1",
+        // A fresh read cannot repeat an earlier write, and imported history
+        // never fences new work. Split the check into a PK point lookup for
+        // the exact call id plus partial-index scans so legacy_unknown rows
+        // are never visited.
+        let replay: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.device_calls
+            WHERE wid=$1 AND id=$2 AND device_id=$3
+              AND status IN ('delivered','running','unknown'))",
+        )
+        .bind(w)
+        .bind(&op.id)
+        .bind(&op.device)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if replay {
+            return Err(bad(
+                "设备执行结果未知，不会自动重试。请重连原设备，或在设备页移除它。",
+            ));
+        }
+        let in_flight: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.device_calls
+            WHERE wid=$1 AND device_id=$2 AND status IN ('delivered','running'))",
         )
         .bind(w)
         .bind(&op.device)
-        .bind(op.read_only())
-        .bind(&op.id)
-        .fetch_optional(self.connection())
+        .fetch_one(self.connection())
         .await
         .map_err(db_error)?;
-        if let Some((id, status)) = busy {
-            if id == op.id {
-                return Err(bad(
-                    "设备执行结果未知，不会自动重试。请重连原设备，或在设备页移除它。",
-                ));
+        if in_flight {
+            return Err(bad("设备仍在执行上一项调用，请稍后重试"));
+        }
+        if !op.read_only() {
+            let unknown: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.device_calls
+                WHERE wid=$1 AND device_id=$2 AND status='unknown' AND NOT legacy_unknown)",
+            )
+            .bind(w)
+            .bind(&op.device)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if unknown {
+                return Err(bad("有一次操作结果未知。请重连原设备，或在设备页移除它。"));
             }
-            if status != "unknown" {
-                return Err(bad("设备仍在执行上一项调用，请稍后重试"));
-            }
-            return Err(bad("有一次操作结果未知。请重连原设备，或在设备页移除它。"));
         }
         if !op.read_only() {
             // The workspace workflow lock also serializes changes of target.
-            // Imported calls lack a Rust dispatch row. Match their original
-            // conversation and read classification instead of fencing all users.
+            // Imported history is excluded by NOT c.legacy_unknown. Native calls
+            // lacking a dispatch row fall back to their original conversation and
+            // read classification instead of fencing all users.
             let conflicts = sqlx::query_as::<_, (Option<bool>, Option<String>, Option<String>)>(
                 DEVICE_WRITE_CONFLICTS,
             )
@@ -657,7 +677,8 @@ impl PgWrite {
         let rows = sqlx::query_as::<_, (String, String, String)>(
             "SELECT p.device_id,p.id,p.argument_hash
             FROM app.device_dispatch p JOIN app.device_calls c USING(wid,id)
-            WHERE p.wid=$1 AND p.task_id=$2 AND p.device_id=c.device_id AND NOT c.legacy_unknown
+            WHERE p.wid=$1 AND p.task_id=$2 AND p.device_id=c.device_id
+              AND NOT c.legacy_unknown
               AND (p.device_id,p.id)>($3,$4) AND c.received_at IS NULL
               AND c.status IN ('delivered','running','unknown')
             ORDER BY p.device_id,p.id LIMIT 32",
@@ -825,11 +846,12 @@ impl PgWrite {
     }
 }
 impl<M: Send> PgTx<M> {
-    // Legacy calls have no Rust outbox row. Check by workspace and call id
-    // before waking a device, including when a caller changes the destination.
-    async fn legacy_device_effect(&mut self, call: &str) -> Result<Option<EffectState>> {
+    // Imported calls have no Rust outbox row regardless of terminal status.
+    // Check native outbox state first, then fall back to device_calls by
+    // workspace and call id, including when a caller changes the destination.
+    async fn recorded_device_effect(&mut self, call: &str) -> Result<Option<EffectState>> {
         let status = sqlx::query_scalar::<_, String>(
-            "SELECT status FROM app.device_calls WHERE wid=$1 AND id=$2 AND legacy_unknown",
+            "SELECT status FROM app.device_calls WHERE wid=$1 AND id=$2",
         )
         .bind(self.context().wid())
         .bind(call)
@@ -844,11 +866,13 @@ impl<M: Send> PgTx<M> {
     }
 
     pub async fn device_effect(&mut self, device: &str, call: &str) -> Result<Option<EffectState>> {
-        if let Some(state) = self.legacy_device_effect(call).await? {
+        if let Some(state) = self
+            .effect_state(&operation_key("device.call", call, device)?)
+            .await?
+        {
             return Ok(Some(state));
         }
-        self.effect_state(&operation_key("device.call", call, device)?)
-            .await
+        self.recorded_device_effect(call).await
     }
 }
 

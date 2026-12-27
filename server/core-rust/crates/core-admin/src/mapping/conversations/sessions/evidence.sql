@@ -7,6 +7,15 @@ WITH inputs AS MATERIALIZED (
 ), candidates AS (
     SELECT id FROM app.message WHERE conversation_id=$1
     UNION
+    -- An old legacy:<transcript-id> message can predate the main binding.
+    SELECT linked.id FROM app.transcript t CROSS JOIN LATERAL (
+        SELECT id FROM app.message WHERE source_key IN (t.source_key,'legacy:'||t.id)
+          AND conversation_id IS NULL AND task_id IS NULL
+        UNION ALL
+        SELECT id FROM app.message WHERE t.source_key LIKE 'message:%' AND id=substr(t.source_key,9)
+          AND conversation_id IS NULL AND task_id IS NULL
+    ) linked WHERE t.conversation_id=$1
+    UNION
     SELECT m.id FROM app.tasks t CROSS JOIN LATERAL (
        SELECT id FROM app.message WHERE task_id=t.id AND conversation_id IS NULL OFFSET 0
     ) m WHERE t.conversation_id=$1

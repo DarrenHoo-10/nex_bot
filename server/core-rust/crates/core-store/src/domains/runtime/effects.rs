@@ -363,7 +363,14 @@ impl PgWrite {
         dispatch: Dispatch,
         ports: &Ports,
     ) -> Result<()> {
-        self.record_tool(attempt, op, &dispatch, ports).await
+        self.record_tool(
+            attempt,
+            op,
+            &dispatch,
+            ports,
+            registration::ReceiptSource::Worker,
+        )
+        .await
     }
 
     pub(super) async fn write_tool_outcome(
@@ -401,12 +408,8 @@ impl PgWrite {
                 );
             }
             _ => {
+                // runtime_unknown_tool also covers expiry by another worker.
                 self.finish(attempt, Outcome::Unknown).await?;
-                exec!(
-                    self,
-                    "UPDATE app.tool_calls SET status='unknown',version=version+1 WHERE id=$1",
-                    id
-                );
             }
         }
         Ok(())
@@ -553,11 +556,10 @@ impl PgWrite {
         Ok(())
     }
 
-    pub async fn prune_calls(&mut self, ports: &Ports, at: i64) -> Result<usize> {
+    pub async fn prune_calls(&mut self, ports: &Ports, at: i64) -> Result<BatchProgress> {
         self.lock_workflow().await?;
         if self.batch_full() {
-            self.notify_on_commit("runtime.prune");
-            return Ok(0);
+            return Ok(BatchProgress::new(true));
         }
         let due:Vec<Expiring>=rows!(self,"SELECT c.id,c.task_id,c.runtime_session_id,c.assistant_entry_id,c.provider_tool_call_id,
              c.tool_name,c.status,t.ended_at,c.retention_stage FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
@@ -566,26 +568,20 @@ impl PgWrite {
              AND NOT EXISTS(SELECT FROM app.runtime_deliveries d WHERE d.tool_call_id=c.id AND d.status='pending')
              AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='prune' AND b.item=c.id AND b.next_ms>$3)
              ORDER BY c.created_at,c.legacy_seq LIMIT 64 FOR UPDATE OF c SKIP LOCKED",at-7*DAY,at-30*DAY,at);
-        let mut full = due.len() == 64;
-        let mut count = 0;
+        let mut batch = BatchProgress::new(due.len() == 64);
         for item in due {
             if self.batch_full() {
-                full = true;
+                batch.more = true;
                 break;
             }
             self.begin_item().await?;
             let result = self.prune_item(ports, at, &item).await;
-            if self
-                .finish_runtime_item("prune", &item.0, at, result)
-                .await?
-            {
-                count += 1;
-            }
+            batch.record(
+                self.finish_runtime_item("prune", &item.0, at, result)
+                    .await?,
+            );
         }
-        if full {
-            self.notify_on_commit("runtime.prune");
-        }
-        Ok(count)
+        Ok(batch)
     }
 
     async fn prune_item(&mut self, ports: &Ports, at: i64, item: &Expiring) -> Result<bool> {
