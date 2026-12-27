@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-const DONE_REPORT_MAX_AGE_MS: i64 = 30 * 60 * 1000;
+const DONE_REPORT_MAX_AGE_MS: i64 = 12 * 60 * 60 * 1000;
 const ALERT_REPORT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 const CLI_GRACE_MS: i64 = 20_000;
 
@@ -235,7 +235,7 @@ impl Authoritative {
                     "运行出错"
                 };
                 let reason = if job_state.as_deref() == Some("failed") {
-                    std::borrow::Cow::Owned(core_domain::error::task_failure(summary))
+                    std::borrow::Cow::Owned(core_domain::domains::routines::failure(summary))
                 } else {
                     std::borrow::Cow::Borrowed(summary)
                 };
@@ -642,7 +642,9 @@ impl Authoritative {
                         "运行出错"
                     };
                     let raw = if row.state == "failed" {
-                        std::borrow::Cow::Owned(core_domain::error::task_failure(&row.summary))
+                        std::borrow::Cow::Owned(core_domain::domains::routines::failure(
+                            &row.summary,
+                        ))
                     } else {
                         std::borrow::Cow::Borrowed(row.summary.as_str())
                     };
@@ -2299,6 +2301,133 @@ mod tests {
                 assert_eq!(body, expected, "{event}");
                 assert!(!body.contains(leaked), "{event} leaked summary");
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn done_job_reports_stay_visible_for_12h_and_fetch_failed_normalizes() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[11; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[11; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let two_hours_ago = now - 2 * 60 * 60 * 1000;
+            let thirteen_hours_ago = now - 13 * 60 * 60 * 1000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','财务助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','local-owner',0,4);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
+                       (app.current_wid(),'c-2h','b1','local-owner','open','两小时前任务'),
+                       (app.current_wid(),'c-13h','b1','local-owner','open','十三小时前任务'),
+                       (app.current_wid(),'c-fail','b1','local-owner','open','失败任务');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at) VALUES
+                       (app.current_wid(),'t-2h','b1','local-owner','c-2h','succeeded',{two_hours_ago},{exp},{two_hours_ago}),
+                       (app.current_wid(),'t-13h','b1','local-owner','c-13h','succeeded',{thirteen_hours_ago},{exp},{thirteen_hours_ago}),
+                       (app.current_wid(),'t-fail','b1','local-owner','c-fail','failed',{now},{exp},{now});
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at) VALUES
+                       (app.current_wid(),'j-2h','b1','c-2h','日终对账','{{}}','job:2h',1),
+                       (app.current_wid(),'j-13h','b1','c-13h','昨日汇总','{{}}','job:13h',1),
+                       (app.current_wid(),'j-fail','b1','c-fail','行情拉取','{{}}','job:fail',1);
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id) VALUES
+                       (app.current_wid(),'m-2h','b1','local-owner',1,'assistant','message','job-report:rep-2h','对账已完成，结论：账实相符。',{two_hours_ago},'t-2h','c-2h'),
+                       (app.current_wid(),'m-13h','b1','local-owner',2,'assistant','message','job-report:rep-13h','昨日汇总已完成，结论：正常。',{thirteen_hours_ago},'t-13h','c-13h'),
+                       (app.current_wid(),'m-fail','b1','local-owner',3,'system','error','job-report:rep-fail','后台任务「行情拉取」\nfetch failed: upstream 10.0.0.5',{now},'t-fail','c-fail');
+                     INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at) VALUES
+                       (app.current_wid(),'rep-2h','j-2h','t-2h','ready','对账已完成，结论：账实相符。',0,'m-2h',{two_hours_ago}),
+                       (app.current_wid(),'rep-13h','j-13h','t-13h','ready','昨日汇总已完成，结论：正常。',0,'m-13h',{thirteen_hours_ago}),
+                       (app.current_wid(),'rep-fail','j-fail','t-fail','failed','fetch failed: upstream 10.0.0.5',0,'m-fail',{now});"
+                ),
+            )
+            .await;
+
+            let token = "bb".repeat(32);
+            let live_token = "cc".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": true,
+                    "activityCliEnabled": false,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": false,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+
+            let alert = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: "reply:m-fail".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("failed job alert renders");
+            let alert_json: Value = serde_json::from_str(&alert.body).unwrap();
+            assert_eq!(alert_json["aps"]["alert"]["body"], "模型连接异常");
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("live activity renders");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let items = act_json["aps"]["content-state"]["items"]
+                .as_array()
+                .unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0]["key"], "bot:b1:report:m-fail");
+            assert_eq!(items[0]["phase"], "error");
+            assert_eq!(items[0]["preview"], "模型连接异常");
+            assert_eq!(items[1]["key"], "bot:b1:report:m-2h");
+            assert_eq!(items[1]["phase"], "done");
+            assert_eq!(act_json["aps"]["content-state"]["waiting"], 1);
+            assert_eq!(act_json["aps"]["content-state"]["unread"], 1);
         })
         .await;
     }
