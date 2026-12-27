@@ -678,12 +678,8 @@ mod tests {
                         self.0.store(2, SeqCst);
                         Ok((36, String::new(), "in progress".into()))
                     }
-                    "print"
-                        if self
-                            .0
-                            .fetch_update(SeqCst, SeqCst, |v| v.checked_sub(1))
-                            .is_ok() =>
-                    {
+                    "print" if self.0.load(SeqCst) > 0 => {
+                        self.0.fetch_sub(1, SeqCst);
                         Ok((0, "pid = 70144".into(), String::new()))
                     }
                     "print" => Ok((113, String::new(), "Could not find service".into())),
