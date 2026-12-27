@@ -82,6 +82,19 @@ impl Pair<'_> {
             &[""],
         )
         .await;
+        self.fields(user, "GET", "/api/todos", Value::Null, 200, &["/items"])
+            .await;
+        for action in ["disable", "enable"] {
+            self.fields(
+                user,
+                "POST",
+                "/api/todos/daily-panel",
+                json!({"action":action}),
+                200,
+                &[""],
+            )
+            .await;
+        }
         self.speech(user).await;
         self.devices(user, db, wid).await;
         for path in ["/api/node", "/api/node/reconcile"] {
