@@ -6,6 +6,7 @@ use axum::{
     extract::ws::{Message as Public, WebSocket},
     http::HeaderMap,
 };
+use core_domain::domains::dictation::Permits;
 use core_domain::{
     access::WorkspaceContext,
     domains::{identity::envelope, sync_push::Pending},
@@ -25,6 +26,8 @@ use tokio_tungstenite::{
 };
 
 struct BackendSpeech {
+    gateway: Arc<Gateway>,
+    permits: Permits,
     host: String,
     origin: String,
     endpoint: Endpoint,
@@ -38,12 +41,16 @@ pub(super) fn gate(
     key: Key,
     wid: Uuid,
     epoch: u64,
+    gateway: Arc<Gateway>,
 ) -> Result<Gate> {
     let (_, host) = origin.split_once("://").ok_or(CoreError::Invalid)?;
+    let permits = Permits::default();
     Ok(Gate {
-        permits: Default::default(),
+        permits: permits.clone(),
         account_workspaces: true,
         proxy: Arc::new(BackendSpeech {
+            gateway,
+            permits,
             host: host.to_owned(),
             origin: origin.into(),
             endpoint,
@@ -64,12 +71,16 @@ impl Proxy for BackendSpeech {
     fn handshake<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
-        _: &'a HeaderMap,
+        headers: &'a HeaderMap,
         call: &'a Call,
     ) -> Pending<'a, Box<dyn Relay>> {
         Box::pin(async move {
             call.check()?;
             let session = ctx.session().ok_or(CoreError::Unauthorized)?;
+            let subscription = self
+                .gateway
+                .primary_speech(ctx, headers, &self.permits)
+                .await?;
             let proof = self.key.sign(&envelope(
                 self.target,
                 self.epoch,
@@ -106,17 +117,29 @@ impl Proxy for BackendSpeech {
                 .await
                 .map_err(|_| CoreError::Busy)?;
             call.check()?;
-            Ok(Box::new(SpeechRelay(ws)) as Box<dyn Relay>)
+            Ok(Box::new(SpeechRelay {
+                ws,
+                _subscription: subscription,
+            }) as Box<dyn Relay>)
         })
     }
 }
 trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
-struct SpeechRelay(WebSocketStream<Box<dyn Socket>>);
+struct SpeechRelay {
+    ws: WebSocketStream<Box<dyn Socket>>,
+    _subscription: identity::speech::Subscription,
+}
+async fn send_frame<E>(send: impl Future<Output = std::result::Result<(), E>>) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), send)
+        .await
+        .map_err(|_| CoreError::Timeout)?
+        .map_err(|_| CoreError::Busy)
+}
 impl Relay for SpeechRelay {
     fn forward<'a>(self: Box<Self>, client: &'a mut WebSocket) -> Pending<'a, ()> {
         Box::pin(async move {
-            let (mut to_w, mut from_w) = self.0.split();
+            let (mut to_w, mut from_w) = self.ws.split();
             let (mut to_client, mut from_client) = client.split();
             let upload = async {
                 while let Some(frame) = from_client.next().await {
@@ -126,7 +149,7 @@ impl Relay for SpeechRelay {
                         Public::Close(_) => break,
                         Public::Ping(_) | Public::Pong(_) => continue,
                     };
-                    to_w.send(msg).await.map_err(|_| CoreError::Busy)?;
+                    send_frame(to_w.send(msg)).await?;
                 }
                 Ok(())
             };
@@ -138,11 +161,22 @@ impl Relay for SpeechRelay {
                         Message::Close(_) => break,
                         _ => continue,
                     };
-                    to_client.send(msg).await.map_err(|_| CoreError::Busy)?;
+                    send_frame(to_client.send(msg)).await?;
                 }
                 Ok(())
             };
             tokio::select! { result=upload=>result,result=download=>result }
         })
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn stalled_frame_expires_in_five_seconds() {
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        send_frame::<()>(std::future::pending()).await,
+        Err(CoreError::Timeout)
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
 }

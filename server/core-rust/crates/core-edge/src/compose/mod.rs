@@ -159,15 +159,8 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         &workspace_routes(),
     )?;
     let legacy = Arc::new(network.accounts());
-    let speech = speech::gate(
-        &c.origin,
-        workspace.clone(),
-        keys[0].clone(),
-        c.primary,
-        c.workspace_epoch,
-    )?;
     let link = Arc::new(bridge::Bridge::new(
-        workspace,
+        workspace.clone(),
         keys[3].clone(),
         c.primary,
         c.workspace_epoch,
@@ -193,6 +186,14 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             events,
         },
     )?);
+    let speech = speech::gate(
+        &c.origin,
+        workspace,
+        keys[0].clone(),
+        c.primary,
+        c.workspace_epoch,
+        gateway.clone(),
+    )?;
     let (public, internal) = gateway.install(shutdown);
     let assets = Assets::new(
         c.ui.as_deref(),
@@ -210,9 +211,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             "D01 release mirror",
         ),
     ]);
-    eprintln!(
-        "G unavailable: D01 downloads / D03 APNs / D04 client list / D18 D20 D21"
-    );
+    eprintln!("G unavailable: D01 downloads / D03 APNs / D04 client list / D18 D20 D21");
     Ok(Application {
         public: public
             .with_service(assets)

@@ -464,11 +464,11 @@ async fn scenario(db: Database, end: End) {
         .send()
         .await
         .unwrap();
-    // D02 admits the old account to D05. This plain GET lacks a websocket upgrade.
-    assert_eq!(old_d05.status(), 400);
+    // D02 rejects a plain GET before looking up either account.
+    assert_eq!(old_d05.status(), 404);
     assert_eq!(
         get("/api/dictation/stream").send().await.unwrap().status(),
-        401
+        404
     );
     let ext = get("/api/ext/v1/tasks/task1")
         .bearer_auth("fixture-ext")
