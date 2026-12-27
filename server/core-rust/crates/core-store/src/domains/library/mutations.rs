@@ -90,12 +90,13 @@ impl PgWrite {
         p.slug = "index".into();
         let created = p.created_at;
         self.insert_book(inv, b, created).await?;
-        let p = &b.pages[0];
+        let p = &mut b.pages[0];
         memory
             .change(
                 self,
                 Change::Move {
                     page: p,
+                    source_book: None,
                     book_id: &b.id,
                     slug: "index",
                     order: 0,
@@ -104,6 +105,8 @@ impl PgWrite {
                 at,
             )
             .await?;
+        p.version = p.version.checked_add(1).ok_or_else(stale)?;
+        p.updated_at = at;
         let id = format!("document:{}", p.id);
         let boundary = if b.scope == "bot" {
             format!("bot:{}", b.bot_id.as_deref().unwrap_or_default())
@@ -196,7 +199,15 @@ impl PgWrite {
             };
             for page in &removed {
                 memory
-                    .change(self, Change::Delete { page }, actor, at)
+                    .change(
+                        self,
+                        Change::Delete {
+                            page,
+                            source_book: (!b.legacy).then_some(b.id.as_str()),
+                        },
+                        actor,
+                        at,
+                    )
                     .await?;
                 self.library_invalidate(&page.id, true).await?;
             }
@@ -281,8 +292,22 @@ impl PgWrite {
         let (page, res) = shares(&inv.books, body, true, memory)?;
         let level = string(&res["accessLevel"]);
         if level != page.access_level {
+            let book = inv
+                .books
+                .iter()
+                .find(|b| b.pages.iter().any(|p| p.id == page.id))
+                .ok_or_else(stale)?;
             memory
-                .change(self, Change::Share { page, level }, "owner", at)
+                .change(
+                    self,
+                    Change::Share {
+                        page,
+                        level,
+                        source_book: (!book.legacy).then_some(book.id.as_str()),
+                    },
+                    "owner",
+                    at,
+                )
                 .await?;
             self.library_invalidate(&page.id, false).await?;
         }

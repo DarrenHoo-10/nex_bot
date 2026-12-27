@@ -127,6 +127,7 @@ impl PgWrite {
                 self,
                 Change::Move {
                     page: p,
+                    source_book: (!from.legacy).then_some(from.id.as_str()),
                     book_id: &to.id,
                     slug: &page.slug,
                     order: p.page_order,
@@ -159,6 +160,8 @@ impl PgWrite {
                     .bind(wid).bind(old).bind(&new).bind(&to.id).bind(seen.then(||revision(&new,&to.scope,&pass))).bind(seen.then(||json!(after.iter().map(|v|&v["id"]).collect::<Vec<_>>()).to_string())).bind(block).execute(self.connection()).await.map_err(db_error)?;
             }
             src.pages.retain(|v| v.id != p.id);
+            page.version = page.version.checked_add(1).ok_or_else(stale)?;
+            page.updated_at = at;
             to.pages.push(page);
         }
         if src
@@ -167,8 +170,16 @@ impl PgWrite {
             .all(|p| p.slug == "index" && p.content == format!("# {}", src.title))
         {
             for p in &src.pages {
-                mem.change(self, Change::Delete { page: p }, "owner", at)
-                    .await?;
+                mem.change(
+                    self,
+                    Change::Delete {
+                        page: p,
+                        source_book: (!src.legacy).then_some(src.id.as_str()),
+                    },
+                    "owner",
+                    at,
+                )
+                .await?;
                 self.library_invalidate(&p.id, true).await?
             }
             src.pages.clear();

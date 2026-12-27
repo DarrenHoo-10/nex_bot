@@ -65,13 +65,19 @@ pub enum Change<'a> {
     },
     Delete {
         page: &'a wiki::Page,
+        /// Original snapshot membership. None means an unbound legacy page.
+        source_book: Option<&'a str>,
     },
     Share {
         page: &'a wiki::Page,
+        /// Original snapshot membership. None means an unbound legacy page.
+        source_book: Option<&'a str>,
         level: &'a str,
     },
     Move {
         page: &'a wiki::Page,
+        /// Original snapshot membership. None means an unbound legacy page.
+        source_book: Option<&'a str>,
         book_id: &'a str,
         slug: &'a str,
         order: i64,

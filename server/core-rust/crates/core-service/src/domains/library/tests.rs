@@ -184,14 +184,16 @@ impl MemoryWrite<PgWrite> for Memory {
                     book_id,
                     slug,
                     order,
+                    ..
                 } => {
                     let (id, p) = docs.iter_mut().find(|(_, p)| p.id == page.id).unwrap();
                     *id = book_id.into();
                     p.slug = slug.into();
                     p.page_order = order;
+                    p.version += 1;
                 }
-                Change::Delete { page } => docs.retain(|(_, p)| p.id != page.id),
-                Change::Share { page, level } => {
+                Change::Delete { page, .. } => docs.retain(|(_, p)| p.id != page.id),
+                Change::Share { page, level, .. } => {
                     let (_, p) = docs.iter_mut().find(|(_, p)| p.id == page.id).unwrap();
                     p.access_level = level.into();
                     p.summary.clear()

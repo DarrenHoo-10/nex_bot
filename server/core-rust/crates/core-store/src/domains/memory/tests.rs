@@ -8,6 +8,7 @@ mod automatic;
 mod batch;
 mod forget_pages;
 pub(super) mod organizer_flow;
+mod revision;
 const BASE: &str = r#"
 INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'fixture','active'),(app.current_wid(),'other','active');
@@ -877,10 +878,10 @@ async fn library_bridge_checks_live_access_and_versions() {
    sqlx::query("INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at) VALUES(app.current_wid(),$1,'personal','fixture','intro','入门','','workspace','active',1,2,2)").bind(&book.id).execute(tx.connection()).await.unwrap();
    let page=book.pages.remove(0);
    bridge.change(&mut tx,Change::Put{book:&book,page:&page,previous:None},"owner",2).await.unwrap();
-   bridge.change(&mut tx,Change::Share{page:&page,level:"L3"},"owner",3).await.unwrap();
+   bridge.change(&mut tx,Change::Share{page:&page,level:"L3",source_book:Some(&book.id)},"owner",3).await.unwrap();
    let mut revised=page.clone();revised.content="第二页".into();revised.version=2;revised.access_level="L3".into();
    bridge.change(&mut tx,Change::Put{book:&book,page:&revised,previous:Some(1)},"owner",4).await.unwrap();
-   assert!(bridge.change(&mut tx,Change::Delete{page:&page},"owner",5).await.is_err());
+   assert!(bridge.change(&mut tx,Change::Delete{page:&page,source_book:Some(&book.id)},"owner",5).await.is_err());
    bridge.write_memory(&mut tx,"memory-add",&json!({"project":"me","text":"偏爱红茶"})).await.unwrap();
    tx.commit().await.unwrap();
    let mut read=store.read(&ctx).await.unwrap();
@@ -890,7 +891,7 @@ async fn library_bridge_checks_live_access_and_versions() {
    assert_eq!(read.memory_detail(&Reader::owner("fixture"),&page.id,None).await.unwrap()["previous"]["content"],"第一页");
    drop(read);
    let mut tx=store.write(&ctx,&fence).await.unwrap();
-   bridge.change(&mut tx,Change::Delete{page:&revised},"owner",6).await.unwrap();
+   bridge.change(&mut tx,Change::Delete{page:&revised,source_book:Some(&book.id)},"owner",6).await.unwrap();
    tx.commit().await.unwrap();
    let inv=bridge.snapshot(&mut store.read(&ctx).await.unwrap()).await.unwrap();
    assert_eq!(inv.documents.len(),1);
@@ -1692,7 +1693,7 @@ async fn library_whole_book_excludes_concurrent_members_and_stale_deletes() {
         writer.commit().await.unwrap();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         assert_eq!(bridge.lock_delete_target(&mut tx,"doc",false).await.unwrap(),[("doc".to_owned(),3)]);
-        assert!(bridge.change(&mut tx,Change::Delete{page:&page},"owner",3).await.is_err());
+        assert!(bridge.change(&mut tx,Change::Delete{page:&page,source_book:Some("book")},"owner",3).await.is_err());
         tx.queue_forget(&JournalEntry{id:"pending".into(),plan:ForgetPlan{documents:vec!["doc".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
         assert!(bridge.lock_delete_target(&mut tx,"book",true).await.is_err());
         assert!(bridge.lock_delete_target(&mut tx,"doc",false).await.is_err());

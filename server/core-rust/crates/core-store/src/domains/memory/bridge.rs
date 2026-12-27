@@ -346,25 +346,39 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                     (*page, *previous)
                 }
                 Change::Share { page, .. }
-                | Change::Delete { page }
+                | Change::Delete { page, .. }
                 | Change::Move { page, .. } => (*page, Some(page.version)),
             };
             let source_book = match &change {
-                Change::Delete { .. } => {
+                Change::Delete { source_book, .. } => {
                     let locked = self.lock_delete_target(tx, &page.id, false).await?;
-                    if locked.first().map(|(_, version)| *version) != Some(page.version) {
+                    if locked.first().map(|(_, version)| *version) != Some(page.version)
+                       || !val!(tx,"SELECT EXISTS(SELECT FROM app.memory_documents
+                         WHERE wid=app.current_wid() AND id=$1 AND owner_user_id=$2 AND book_id IS NOT DISTINCT FROM $3)",&page.id,&owner,*source_book) {
                         return Err(stale());
                     }
-                    None
+                    *source_book
                 }
                 Change::Put { book, .. } => {
-                    tx.lock_page_books(&owner, &page.id, (!book.legacy).then_some(book.id.as_str()))
+                    let expected = (!book.legacy).then_some(book.id.as_str());
+                    tx.lock_page_books(&owner, &page.id, expected).await?;
+                    expected
+                }
+                Change::Move { source_book, .. } | Change::Share { source_book, .. } => {
+                    let destination = match &change {
+                        Change::Move { book_id, .. } => Some(*book_id),
+                        _ => None,
+                    };
+                    if tx
+                        .lock_page_books(&owner, &page.id, destination)
                         .await?
+                        .as_deref()
+                        != *source_book
+                    {
+                        return Err(stale());
+                    }
+                    *source_book
                 }
-                Change::Move { book_id, .. } => {
-                    tx.lock_page_books(&owner, &page.id, Some(book_id)).await?
-                }
-                Change::Share { .. } => tx.lock_page_books(&owner, &page.id, None).await?,
             };
             if !matches!(change, Change::Delete { .. })
                 && let Some(version) = previous
@@ -458,9 +472,16 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                     order,
                     ..
                 } => {
-                    if exec!(tx,"UPDATE app.memory_documents d SET book_id=$2,page_slug=$3,page_order=$4,updated_at=$5 WHERE d.id=$1 AND version=$6 AND status='active' AND d.book_id IS NOT DISTINCT FROM $7
+                    if exec!(tx,"UPDATE app.memory_documents d SET book_id=$2,page_slug=$3,page_order=$4,updated_at=$5,version=d.version+1
+           WHERE d.wid=app.current_wid() AND d.id=$1 AND version=$6 AND status='active' AND d.book_id IS NOT DISTINCT FROM $7
+           AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind IN ('kbBooks','matchedKbBooks') AND h.id IN ($2,d.book_id))
            AND EXISTS(SELECT FROM app.kb_books k WHERE k.id=$2 AND k.status='active' AND k.scope=d.scope AND k.bot_id IS NOT DISTINCT FROM d.bot_id AND k.owner_user_id=d.owner_user_id)",
            key,book_id,slug,order,at,page.version,&source_book)!=1{return Err(stale());}
+                    if exec!(tx,"INSERT INTO app.memory_document_versions(wid,document_id,version,content,title,content_hash)
+                      SELECT d.wid,d.id,d.version,c.content,d.title,d.content_hash FROM app.memory_documents d
+                      JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id WHERE d.wid=app.current_wid() AND d.id=$1",key)!=1 {
+                        return Err(stale());
+                    }
                     "kb.page.move"
                 }
             };
@@ -468,7 +489,11 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                 tx.invalidate_authorized_document(&owner, key, false)
                     .await?;
             }
-            tx.memory_audit(action, actor, key, page.version, at).await
+            let version = page
+                .version
+                .checked_add(i64::from(action == "kb.page.move"))
+                .ok_or_else(stale)?;
+            tx.memory_audit(action, actor, key, version, at).await
         })
     }
     fn write_memory<'a>(
