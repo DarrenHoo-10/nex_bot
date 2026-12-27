@@ -36,10 +36,12 @@ impl PgWrite {
                 .and_then(|r| r.strip_suffix(id.as_str()))
                 .and_then(|r| r.strip_suffix(':'))
                 .filter(|s| !s.is_empty());
-            keys.push(match session {
-                Some(session) => format!("cli_turn:{}", json!([session, id])),
-                None => format!("turn:{id}"),
-            });
+            if let Some(session) = session {
+                keys.push(format!("cli_session:{session}"));
+                keys.push(format!("cli_turn:{}", json!([session, id])));
+            } else {
+                keys.push(format!("turn:{id}"));
+            }
         }
         keys.sort_unstable();
         keys.dedup();

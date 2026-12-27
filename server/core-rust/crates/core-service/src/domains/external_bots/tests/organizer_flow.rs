@@ -239,6 +239,17 @@ async fn actual_library_material_apply_review_and_replay() {
         "delete-after",
         "changed",
         "source-turn",
+        "hidden",
+        "moved",
+        "team",
+        "joined",
+        "conversation",
+        "offline",
+        "cooldown",
+        "siblings",
+        "independent",
+        "group-rename",
+        "group-merge",
         "forgotten",
         "before-read",
         "mid-write",
@@ -260,18 +271,21 @@ async fn actual_library_material_apply_review_and_replay() {
                 INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,checkin_every_minutes,last_seen_at,created_at,updated_at)
                 VALUES(app.current_wid(),'b','muse','{token}',5,extract(epoch FROM clock_timestamp())*1000,1,1);
                 INSERT INTO app.library_settings VALUES(app.current_wid(),1,false,true,0)")).await;
-            if matches!(mode,"matter"|"source-turn") {
+            let revoked=matches!(mode,"hidden"|"moved"|"team"|"joined"|"conversation");
+            if revoked || matches!(mode,"matter"|"source-turn") {
                 db.seed(&store,&ctx,&fence,"
                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
                     SELECT app.current_wid(),'d:e:'||k,'d','codex',k,'','/repo','idle',1,1,1 FROM unnest(ARRAY['s','other']) k;
                     INSERT INTO app.cli_agent_turns(wid,session_key,turn_id,started_at,outcome,digest_json,updated_at)
                     SELECT app.current_wid(),key,'t',1,'end','{}',1 FROM app.cli_agent_sessions").await;
             }
-            if matches!(mode,"group"|"group-busy") {
-                db.seed(&store,&ctx,&fence,"INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
+            if mode.starts_with("group") {
+                let keys=if matches!(mode,"group-rename"|"group-merge") {"'repo','repo-old'"} else {"'a','b'"};
+                db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
                     INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
-                    SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['a','b']) k;
-                    INSERT INTO app.matter_pages SELECT wid,id,id,'[]','',false,1,'[]','[]',1,'{}',1 FROM app.kb_books").await;
+                    SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY[{keys}]) k;
+                    UPDATE app.kb_books SET index_document_id=id;
+                    INSERT INTO app.matter_pages SELECT wid,id,id,'[]','',false,1,'[]','[]',1,'{{}}',1 FROM app.kb_books")).await;
             }
             let (services,workers,counter)=if mode=="large" {
                 library::tests::large_organizer_fixture(&db,&store,&ctx,&fence).await
@@ -370,6 +384,22 @@ async fn actual_library_material_apply_review_and_replay() {
                 let expected=match mode { "group"|"group-busy"=>"合成事项","chapter"|"negative-review" if round==1=>"合成草稿","chapter"|"negative-review"=>"概述",_=>"采用试验数据" };
                 assert!(material.contains(expected),"source {mode} {round}");
                 if matches!(mode,"chapter"|"negative-review") {assert!(material.contains("甲") && material.contains("乙"));}
+                if revoked {
+                    let sql=match mode {
+                        "hidden"=>"UPDATE app.cli_agent_sessions SET hidden=1 WHERE key='d:e:s'",
+                        "moved"=>"UPDATE app.cli_agent_sessions SET cwd='/changed' WHERE key='d:e:s'",
+                        "joined"=>"INSERT INTO app.group_cli_sessions VALUES(app.current_wid(),'d:e:s','group')",
+                        "team"=>"INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at) VALUES(app.current_wid(),'r','d:e:other','d','test','/repo','{}','active',1,1);
+                            INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at) VALUES(app.current_wid(),'a','r','worker','codex','d','d:e:s','/repo','read','active',1,1)",
+                        _=>"INSERT INTO app.cli_agent_conversation(wid,session_key,item_id,turn_id,ts,seq,epoch,body) VALUES(app.current_wid(),'d:e:s','i','t',1,1,1,'fixture')"
+                    };
+                    db.seed(&store,&ctx,&fence,sql).await;
+                    let response=http("GET",&path,Value::Null).await;
+                    assert_eq!(response["messages"],json!([]),"{mode}");
+                    let late=http("POST",&path,json!({"text":{"results":{"1":{"pages":[synthetic_page(0)]}}}})).await;
+                    assert!(!late.to_string().contains("采用试验数据"));
+                    break;
+                }
                 if mode=="changed"{changed.store(true,Ordering::SeqCst);}
                 // Only a change in the selected session invalidates the answer.
                 if matches!(mode,"matter"|"source-turn") {
@@ -400,6 +430,11 @@ async fn actual_library_material_apply_review_and_replay() {
                 // lane. D22 gathers both requests into this task in order.
                 let input=match mode {
                     "fallback"=>json!({"text":{"skip":[1]}}),
+                    "siblings"|"independent"=>json!({"text":{"results":{"1":{"pages":[synthetic_page(1)]},"2":{"pages":[synthetic_page(2)]}}}}),
+                    "group-rename"|"group-merge"=>{
+                        let keys=if mode=="group-merge"{json!(["repo","repo-old"])}else{json!(["repo"])};
+                        json!({"text":{"results":{"1":{"items":[],"projects":[{"keys":keys,"name":"repo-main"}]},"2":{"pages":[synthetic_page(1)]}}}})
+                    }
                     "group"|"group-busy"=>{
                         assert!(material.contains("采用试验数据"));
                         json!({"text":{"results":{"1":answer,"2":{"pages":[]}}}})
@@ -417,7 +452,10 @@ async fn actual_library_material_apply_review_and_replay() {
                         .fetch_one(&mut *lock).await.unwrap();
                     Some(lock)
                 } else { None };
-                let first=http("POST",&path,input.clone()).await;
+                let first=if mode=="matter" {
+                    let (a,b)=tokio::join!(http("POST",&path,input.clone()),http("POST",&path,input.clone()));
+                    assert_eq!(a,b);a
+                } else {http("POST",&path,input.clone()).await};
                 if let Some(lock)=lock {lock.rollback().await.unwrap();}
                 assert_eq!(first["done"],true,"{mode} {round} remaining={} issues={}",first["remaining"],first["errors"]);
                 if !matches!(mode,"forgotten"|"changed"|"source-turn"){
@@ -425,7 +463,14 @@ async fn actual_library_material_apply_review_and_replay() {
                 }
             }
             let status:String=sqlx::query_scalar("SELECT status FROM app.organizer_requests ORDER BY serial DESC LIMIT 1").fetch_one(&db.admin).await.unwrap();
-            assert_eq!(status,match mode{"changed"|"source-turn"|"forgotten"|"before-read"|"between"=>"dropped","fallback"=>"skipped",_=>"accepted"},"{mode}");
+            if matches!(mode,"group-merge"|"group-rename"|"siblings"|"independent") {
+                let statuses:Vec<(String,i32)>=sqlx::query_as("SELECT status,tries FROM app.organizer_requests ORDER BY serial").fetch_all(&db.admin).await.unwrap();
+                assert_eq!(statuses,vec![("accepted".to_string(),0),(if mode=="independent"{"accepted"}else{"dropped"}.to_owned(),0)],"{mode}");
+                let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages").fetch_one(&db.admin).await.unwrap();
+                assert_eq!(n,if mode=="siblings"{1}else{2},"{mode}");
+                return;
+            }
+            assert_eq!(status,match mode{_ if revoked=>"dropped","changed"|"source-turn"|"forgotten"|"before-read"|"between"=>"dropped","fallback"=>"skipped",_=>"accepted"},"{mode}");
             if matches!(mode,"chapter"|"negative-review"){
                 let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_drafts WHERE ciphertext IS NOT NULL AND review_cipher=''").fetch_one(&db.admin).await.unwrap();
                 assert_eq!(n,i64::from(mode=="chapter"));
@@ -460,6 +505,16 @@ async fn actual_library_material_apply_review_and_replay() {
                     let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.matter_state WHERE (inflight->>'prepared')::boolean AND (inflight->>'confirmed_at')::bigint>0)").fetch_one(&db.admin).await.unwrap();
                     assert!(pending,"the deferred edit and receipt must commit together");
                 }
+                if mode=="offline"{
+                    db.seed(&store,&ctx,&fence,"UPDATE app.external_bots SET last_seen_at=1").await;
+                    run(job()).await.unwrap();
+                    let waiting:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.matter_pages),(SELECT count(*) FROM app.library_actions)").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(waiting,(8,1));
+                    db.seed(&store,&ctx,&fence,"UPDATE app.external_bots SET last_seen_at=extract(epoch FROM clock_timestamp())*1000; UPDATE app.matter_state SET next_at=0").await;
+                }
+                if mode=="cooldown"{
+                    db.seed(&store,&ctx,&fence,"UPDATE app.organizer_state SET rest_until=9223372036854775807").await;
+                }
                 if mode=="mid-write"{
                     let staged:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
                     assert_eq!(staged,1);
@@ -469,7 +524,7 @@ async fn actual_library_material_apply_review_and_replay() {
                 }
                 run(job()).await.unwrap();
                 let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key IN ('repo','target')").fetch_one(&db.admin).await.unwrap();
-                assert_eq!(count,match mode{"matter"=>10,"mid-write"|"switch-after"|"disable-after"|"delete-after"=>8,"group"|"group-busy"=>2,"fallback"|"busy"=>1,"large"=>200,_=>0},"{mode}");
+                assert_eq!(count,match mode{"matter"|"offline"|"cooldown"=>10,"mid-write"|"switch-after"|"disable-after"|"delete-after"=>8,"group"|"group-busy"=>2,"fallback"|"busy"=>1,"large"=>200,_=>0},"{mode}");
                 let pending:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
                 assert_eq!(pending,0,"{mode}");
             }

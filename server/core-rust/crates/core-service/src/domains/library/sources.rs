@@ -28,8 +28,57 @@ struct Plan {
     chapters: Option<(Snapshot, i64, HashMap<String, shelf::Chapter>)>,
     items: HashMap<(String, i64), Resolved>,
     checked: bool,
+    // Sibling answers share a single authorized catalog. Keep the initial
+    // version for each project so a later answer never reuses a changed one.
+    original: HashMap<String, (String, i64)>,
+    changed: HashSet<String>,
 }
 impl Plan {
+    fn projects_at(inv: &Inventory) -> HashMap<String, (String, i64)> {
+        inv.books
+            .iter()
+            .filter_map(|b| Some((b.project_key.clone()?, (b.id.clone(), b.version))))
+            .collect()
+    }
+    fn record_changes(&mut self) {
+        let Some(inv) = &self.projects else { return };
+        let now = Self::projects_at(inv);
+        self.changed.extend(
+            self.original
+                .keys()
+                .chain(now.keys())
+                .filter(|k| self.original.get(*k) != now.get(*k))
+                .cloned(),
+        );
+    }
+    fn affected(&self, r: &Resolved) -> bool {
+        if self.changed.is_empty() {
+            return false;
+        }
+        match &r.work {
+            Work::Group { .. } => true,
+            Work::Chapter { .. } => false,
+            Work::Matters { batch, .. } => {
+                batch.project.is_empty()
+                    || self.changed.contains(&batch.project)
+                    || self.projects.as_ref().is_some_and(|inv| {
+                        inv.books
+                            .iter()
+                            .filter(|b| {
+                                b.project_key
+                                    .as_ref()
+                                    .is_some_and(|k| self.changed.contains(k))
+                            })
+                            .any(|b| {
+                                b.pages
+                                    .iter()
+                                    .any(|p| r.flight.pages.iter().any(|v| v.id == p.id))
+                            })
+                    })
+            }
+        }
+    }
+
     async fn inventory(&mut self, tx: &mut PgRead, svc: &Services) -> Result<&mut Inventory> {
         if self.projects.is_none() {
             self.projects = Some(tx.library_projects(&*svc.reader).await?);
@@ -62,13 +111,14 @@ impl Plan {
                 worker::same_owner(source, &live) && tx.library_compose_current(*version).await?;
         }
         if let Some(inv) = self.projects.as_mut() {
+            self.original = Self::projects_at(inv);
             let changed = tx.library_changed_projects(inv, &live).await?;
             let same = worker::same_owner(&inv.source, &live)
+                && inv.source.folder_targets == live.folder_targets
                 && tx.library_project_context_current(inv, &live).await?;
             let group = same
                 && changed.is_empty()
                 && inv.source.compose_bot == live.compose_bot
-                && inv.source.folder_targets == live.folder_targets
                 && inv.source.repositories == live.repositories;
             let affected = inv
                 .books
@@ -201,6 +251,9 @@ impl LibrarySources {
         let Some(r) = plan.items.get(&(s.id.clone(), s.version)) else {
             return Ok(false);
         };
+        if plan.affected(r) {
+            return Ok(false);
+        }
         let Some((kind, f)) = self.attempt(tx, bot, s, digest).await? else {
             return Ok(false);
         };
@@ -521,6 +574,8 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                 chapters: None,
                 items: HashMap::new(),
                 checked: false,
+                original: Default::default(),
+                changed: Default::default(),
             };
             for source in sources {
                 if let Some(item) = revoked(self.resolve(tx, &mut plan, bot, source).await)? {
@@ -795,6 +850,7 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                     }
                 }
             }
+            view.record_changes();
             Ok(Check::Applied)
         })
     }
@@ -907,7 +963,15 @@ pub(super) async fn may_resume(tx: &mut PgWrite, w: &Workers, f: &Flight) -> Res
     if w.0.selected_organizer("matters").as_deref() != Some(bot) {
         return Ok(false);
     }
-    tx.organizer_available(bot).await
+    tx.organizer_enabled(bot).await
+}
+
+// A confirmed answer does not depend on whether D22 is admitting new
+// work. If disconnected, retain the draft and pause the local retry clock.
+pub(super) fn wait_for_organizer(f: &mut Flight, at: i64) {
+    f.next_at = at.saturating_add((30_000i64 << f.polls.min(4)).min(300_000));
+    f.polls = f.polls.saturating_add(1);
+    f.confirmed_at = Some(f.next_at);
 }
 
 pub(super) async fn placement(tx: &mut PgWrite, svc: &Services, f: &Flight) -> Result<Answer> {
@@ -931,6 +995,14 @@ pub(super) async fn resume(
         tx.library_progress(c, f.end, at, false, Some("整理助手已更改或不可用".into()))
             .await?;
         return Ok(false);
+    }
+    if !tx
+        .external_reachable(f.organizer.as_deref().ok_or(CoreError::Internal)?)
+        .await?
+    {
+        wait_for_organizer(&mut f, at);
+        tx.library_save_flight(Some(&c.key), &f).await?;
+        return Ok(true);
     }
     let Some(raw) = tx.library_actions(&f).await? else {
         tx.library_progress(c, f.end, at, false, Some("整理材料已撤回".into()))

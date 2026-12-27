@@ -1,7 +1,7 @@
 use super::worker::{dispatch, poll};
 use super::*;
 use core_domain::domains::library::work::{Answer, Flight, PageRef, WRITE_BATCH};
-use core_store::domains::library::PageOutcome;
+use core_store::domains::library::{PageOutcome, replace_book};
 fn merge_stamp(book: &Book) -> String {
     // Page order is presentation state. Compare membership by stable ID.
     let mut members = book
@@ -107,6 +107,15 @@ pub(super) async fn regroup(
     {
         tx.library_finish_sort(f, at).await?;
         return Ok(true);
+    }
+    if let Some(mut f) = state.flight.clone().filter(|f| f.prepared && state.due)
+        && !tx
+            .external_reachable(f.organizer.as_deref().ok_or(CoreError::Internal)?)
+            .await?
+    {
+        super::sources::wait_for_organizer(&mut f, at);
+        tx.library_defer_sort(&mut f, at).await?;
+        return Ok(false);
     }
     let Some(bot) = inv.source.compose_bot.clone() else {
         return Ok(false);
@@ -442,6 +451,7 @@ pub(super) async fn apply_plan(
             flight
                 .merge_books
                 .insert(updated.id.clone(), merge_stamp(&updated));
+            replace_book(inv, updated);
             tx.library_save_flight(None, &flight).await?;
             return Ok(true);
         }
@@ -750,7 +760,19 @@ async fn merge_step(
                 flight
                     .merge_books
                     .insert(book.id.clone(), merge_stamp(&book));
+                replace_book(inv, book);
             }
+            let mut inherited = inv.merged.remove(from).unwrap_or_default();
+            for aliases in inv.merged.values_mut() {
+                aliases
+                    .retain(|a| a["key"] != feed::project(to) && a["key"] != feed::project(from));
+            }
+            inv.merged.retain(|_, v| !v.is_empty());
+            inherited.retain(|a| a["key"] != feed::project(to));
+            inherited.push(json!({"key":feed::project(from),"name":from}));
+            let aliases = inv.merged.entry(to.clone()).or_default();
+            aliases.extend(inherited);
+            aliases.sort_by(|a, b| string(&a["name"]).cmp(string(&b["name"])));
             flight.merge = None;
             flight.merge_after.clear();
             Ok(true)

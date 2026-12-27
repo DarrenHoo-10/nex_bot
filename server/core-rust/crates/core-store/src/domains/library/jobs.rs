@@ -638,7 +638,7 @@ impl PgWrite {
     }
 }
 
-fn replace_book(inv: &mut Inventory, book: Book) {
+pub fn replace_book(inv: &mut Inventory, book: Book) {
     if let Some(i) = inv.books.iter().position(|b| b.id == book.id) {
         if book.pages.is_empty() {
             inv.books.remove(i);

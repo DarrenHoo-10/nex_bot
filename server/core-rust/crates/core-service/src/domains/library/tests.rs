@@ -825,6 +825,7 @@ async fn library_owner_http_and_conflicting_edits() {
 #[derive(Default, Clone)]
 struct Model {
     ten_folders: bool,
+    same_project: bool,
     saved: Arc<std::sync::Mutex<String>>,
     loose: bool,
     offline: Arc<std::sync::atomic::AtomicBool>,
@@ -971,7 +972,9 @@ impl Model {
                 turns.push(json!({"turnId":"u","ref":"cli:d:e:s:u","at":124,"speaker":"user","prompt":"另一轮"}));
             }
             Ok((c.covered.0 == 0).then(|| work::Batch {
-                project: if self.loose {
+                project: if self.same_project {
+                    "repo".into()
+                } else if self.loose {
                     String::new()
                 } else {
                     c.key.clone()
@@ -1571,12 +1574,17 @@ pub(crate) fn organizer_fixture(mode: &str) -> (Services, Workers) {
     if matches!(mode, "chapter" | "negative-review") {
         m.6.lock().unwrap().materials =
             reconciliation_tests::topics().into_iter().take(1).collect();
-    } else if matches!(mode, "group" | "group-busy") {
+    } else if mode.starts_with("group") {
         if mode == "group-busy" {
             m.6.lock().unwrap().page_locks = Some(Uuid::nil());
         }
         m.6.lock().unwrap().compose_bot = Some("b".into());
-        for key in ["a", "b"] {
+        let keys = if matches!(mode, "group-rename" | "group-merge") {
+            ["repo", "repo-old"]
+        } else {
+            ["a", "b"]
+        };
+        for key in keys {
             m.0.lock().unwrap().push((
                 key.into(),
                 Page {
@@ -1599,7 +1607,14 @@ pub(crate) fn organizer_fixture(mode: &str) -> (Services, Workers) {
             reminders: Box::new(m.clone()),
             publisher: Box::new(m),
         },
-        Workers(Box::new(Model::default())),
+        Workers(Box::new(Model {
+            same_project: mode == "siblings",
+            second: Arc::new(std::sync::atomic::AtomicBool::new(matches!(
+                mode,
+                "siblings" | "independent"
+            ))),
+            ..Default::default()
+        })),
     )
 }
 

@@ -186,6 +186,13 @@ struct Item {
 
 impl<M: Send> PgTx<M> {
     /// The caller owns the choice of bot. This query never takes a row lock.
+    pub async fn organizer_enabled(&mut self, bot: &str) -> Result<bool> {
+        trusted(self.context())?;
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.external_bots e
+            JOIN app.bots b ON (b.wid,b.id)=(e.wid,e.bot_id)
+            WHERE e.wid=$1 AND e.bot_id=$2 AND b.owner_user_id='local-owner' AND b.status='active')")
+            .bind(self.context().wid()).bind(bot).fetch_one(self.connection()).await.map_err(db_error)
+    }
     pub async fn organizer_available(&mut self, bot: &str) -> Result<bool> {
         trusted(self.context())?;
         let resting: bool = sqlx::query_scalar(

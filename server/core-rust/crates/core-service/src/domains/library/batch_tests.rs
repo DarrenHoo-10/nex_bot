@@ -665,3 +665,33 @@ pub(super) async fn seed_projects(
         }
     }
 }
+
+#[tokio::test]
+async fn mixed_scope_hidden_project_is_stable_until_it_becomes_visible() {
+    isolated(|db|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+            VALUES(app.current_wid(),'a','w','local-owner','a','事项 · a','','workspace','active',1,1,1,'a')").await;
+        let m=Memory::default();
+        m.0.lock().unwrap().push(("a".into(),Page{id:"visible".into(),version:1,..Default::default()}));
+        let mut read=store.read(&ctx).await.unwrap();
+        let mixed=|mut h:Snapshot| {
+            h.documents.push(Document{book_id:Some("a".into()),scope:"bot".into(),bot_id:Some("b".into()),bot_name:None,
+                page:Page{id:"foreign".into(),version:1,..Default::default()}});
+            h
+        };
+        let mut headers=mixed(m.catalog(&mut read).await.unwrap());
+        let prior=mixed(m.catalog(&mut read).await.unwrap());
+        let inv=read.library_inventory(prior,&WorkspaceCipher::from_root(&[42;32],None).unwrap()).await.unwrap();
+        assert!(inv.source.hidden_books.contains("a"));
+        drop(read);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        assert!(tx.library_changed_projects(&inv,&headers).await.unwrap().is_empty());
+        headers.documents.pop();
+        assert!(tx.library_changed_projects(&inv,&headers).await.unwrap().contains("a"));
+    }).await
+}

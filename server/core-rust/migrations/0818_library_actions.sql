@@ -13,7 +13,8 @@ SELECT control.protect('app.library_actions');
 SELECT control.guard('app.library_actions');
 CREATE FUNCTION app.library_drop_actions() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF TG_OP='DELETE' OR OLD.inflight->>'key' IS DISTINCT FROM NEW.inflight->>'key'
+  IF TG_OP='DELETE' OR NEW.inflight->>'prepared' IS DISTINCT FROM 'true'
+     OR OLD.inflight->>'key' IS DISTINCT FROM NEW.inflight->>'key'
      OR OLD.inflight->>'started' IS DISTINCT FROM NEW.inflight->>'started' THEN
     DELETE FROM app.library_actions WHERE wid=OLD.wid AND request_key=OLD.inflight->>'key'
       AND started=(OLD.inflight->>'started')::bigint
@@ -23,7 +24,8 @@ BEGIN
           UNION ALL SELECT inflight FROM app.matter_sorting WHERE wid=OLD.wid
           UNION ALL SELECT inflight FROM app.library_sort_wait WHERE wid=OLD.wid
         ) refs
-        WHERE refs.inflight->>'key'=OLD.inflight->>'key'
+        WHERE refs.inflight->>'prepared'='true'
+          AND refs.inflight->>'key'=OLD.inflight->>'key'
           AND refs.inflight->>'started'=OLD.inflight->>'started'
       );
   END IF;
