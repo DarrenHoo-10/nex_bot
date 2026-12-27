@@ -10,6 +10,7 @@ impl SignedEdge for WorkspaceAuth {
             if wid != self.wid {
                 return Err(CoreError::Forbidden);
             }
+            let delegated = matches!(&request, EdgeRequest::ActiveDelegation { .. });
             let (path, body) = match request {
                 EdgeRequest::Wecom(body) => (WECOM, body),
                 EdgeRequest::ActiveDelegation {
@@ -43,7 +44,9 @@ impl SignedEdge for WorkspaceAuth {
                 cancel: Default::default(),
                 deadline: Instant::now() + Duration::from_secs(34),
             };
-            let endpoint = if path == WECOM {
+            let endpoint = if delegated {
+                services::Endpoint::Delegated
+            } else if path == WECOM {
                 services::Endpoint::Registry
             } else {
                 services::Endpoint::Stock(path)

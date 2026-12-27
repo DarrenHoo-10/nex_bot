@@ -41,7 +41,7 @@ pub struct FinanceEdge {
     pub transfer: Arc<dyn Transfer>,
 }
 pub const INTERNAL_ROUTES: &[Route] = &[
-    Route::new(wire::ACTIVE, Timeout::Normal, || post(internal::command)).authenticate_only(),
+    Route::new(wire::ACTIVE, Timeout::Normal, || post(internal::active)).authenticate_only(),
     Route::new(wire::REVOKE, Timeout::Normal, || post(internal::command)).authenticate_only(),
     Route::new(wire::OWNERSHIP, Timeout::Normal, || post(internal::command)).authenticate_only(),
     Route::new(wire::TRANSFER, Timeout::Long, || post(internal::command)).authenticate_only(),

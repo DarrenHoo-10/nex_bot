@@ -574,3 +574,68 @@ async fn delegated_task_requires_a_live_exchange_and_checks_the_protection_log()
     }
     isolated(run).await
 }
+
+#[tokio::test]
+async fn delegated_active_signed_requests_reject_malformed_json_without_owner_fallback() {
+    use core_domain::domains::finance::internal::{ACTIVE, digest};
+    async fn run(db: Database) {
+        let f = fixture(&db).await;
+        let issuer = &f.g.provider.base;
+        let request = async |data: Vec<u8>| {
+            let mut env = envelope(
+                f.g.network.main(),
+                1,
+                Uuid::new_v4(),
+                None,
+                format!("POST {ACTIVE}"),
+                ACTIVE,
+            )
+            .unwrap();
+            let (salt, tail) = env.nonce.split_once('.').unwrap();
+            env.nonce = format!("{salt}~stock~{}.{tail}", digest(&data));
+            let (raw, sig) = f.auth.outgoing.sign(&env).unwrap().encode();
+            let r = HttpRequest::post(ACTIVE)
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .header(ENVELOPE, raw)
+                .header(SIGNATURE, sig)
+                .body(Body::from(data))
+                .unwrap();
+            f.private
+                .clone()
+                .oneshot(r)
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        };
+        let valid = |session: Value| {
+            serde_json::to_vec(&json!({"session":session,"issuer":issuer,"subject":"one"})).unwrap()
+        };
+        assert_eq!(request(valid(Value::Null)).await, 200);
+        assert_eq!(request(valid(json!("s"))).await, 200);
+        for extra in [
+            r#""session":null,"session":"s""#,
+            r#""session":null,"se\u0073sion":"s""#,
+            r#""session":null,"delegated":null"#,
+            r#""session":null,"delegated":true"#,
+            r#""session":"s","delegated":false"#,
+            r#""session":"s","extra":1"#,
+            r#""session":"s","issuer":"other""#,
+            r#""session":2"#,
+            r#""missing":null"#,
+        ] {
+            let raw = format!(r#"{{"issuer":"{issuer}","subject":"one",{extra}}}"#);
+            assert_eq!(request(raw.into_bytes()).await, 403);
+        }
+        assert_eq!(
+            request(serde_json::to_vec(&json!({"issuer":issuer,"subject":"one"})).unwrap()).await,
+            403
+        );
+        assert_eq!(request(br#"[null,"iss","one"]"#.to_vec()).await, 403);
+        let mut invalid = valid(json!("s"));
+        invalid[2] = 0xff;
+        assert_eq!(request(invalid).await, 403);
+    }
+    isolated(run).await
+}
