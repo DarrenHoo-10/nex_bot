@@ -1539,3 +1539,52 @@ async fn library_whole_book_excludes_concurrent_members_and_stale_deletes() {
         assert!(bridge.lock_delete_target(&mut tx,"doc",false).await.is_err());
     }).await;
 }
+
+#[tokio::test]
+async fn forgotten_private_document_keeps_only_a_deleted_receipt_anchor() {
+    isolated(|db|async move {
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,r#"UPDATE app.memory_documents SET scope='bot',bot_id='b',storage_key='memory/doc',
+            source_json='{"callId":"call","excerpt":"private body"}',page_slug='old-title',page_order=9,version=120 WHERE id='doc';
+            INSERT INTO app.memory_document_versions SELECT app.current_wid(),'doc',i,'old text','old title',repeat('a',64) FROM generate_series(2,120) i;
+            INSERT INTO app.memory_write_receipts(wid,tool_call_id,workspace_id,owner_user_id,bot_id,memory_document_id,
+                expected_version,committed_version,content_hash,storage_key,result_hash,committed_at)
+            VALUES(app.current_wid(),'call','personal','fixture','b','doc',119,120,repeat('a',64),'memory/doc',repeat('c',64),1)"#).await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.queue_forget(&JournalEntry{id:"anchor".into(),plan:ForgetPlan{documents:vec!["doc".into()],..Default::default()}}).await.unwrap();
+        tx.commit().await.unwrap();
+        for page in 1..=12 {
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            let state=tx.apply_forget("fixture","anchor",None,Some(&FixtureCleanup)).await.unwrap();
+            tx.commit().await.unwrap();
+            if state["status"]=="completed" {
+                assert!(page>1);
+                break;
+            }
+            assert!(page<12);
+            let mut read=store.read(&ctx).await.unwrap();
+            assert!(read.memory_detail(&Reader::owner("fixture"),"doc",None).await.is_err());
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        // The original receipt is still replayable but cannot recreate the body.
+        let saved=tx.memory_document_write("fixture",&json!({"botId":"b","title":"again","content":"new content"}),Some("call")).await.unwrap();
+        assert_eq!(saved,json!({"documentId":"doc","version":120,"saved":true}));
+        tx.commit().await.unwrap();
+        let anchor:bool=sqlx::query_scalar("SELECT d.status='deleted' AND d.title='[已遗忘]' AND d.summary='' AND d.version=121
+            AND d.source_json='{}' AND d.storage_key='' AND d.access_level='L3' AND d.page_slug IS NULL AND d.page_order=0
+            AND d.book_id IS NULL AND d.content_hash=$1 AND c.content='' AND r.committed_version=120
+            AND r.result_hash=repeat('c',64)
+            AND (SELECT count(*) FROM app.memory_document_versions v WHERE v.wid=d.wid AND v.document_id=d.id
+                AND v.title='[已遗忘]' AND v.content='' AND v.content_hash=$1)=120
+            AND NOT EXISTS(SELECT FROM app.memory_vectors WHERE kind='document' AND ref_id=d.id)
+            AND NOT EXISTS(SELECT FROM app.memory_posting WHERE kind IN ('document','body') AND ref=d.id)
+            FROM app.memory_documents d JOIN app.memory_write_receipts r ON d.wid=r.wid AND d.id=r.memory_document_id
+            JOIN app.memory_content c ON d.wid=c.wid AND d.id=c.document_id WHERE r.tool_call_id='call'")
+            .bind(hash("")).fetch_one(&db.admin).await.unwrap();
+        assert!(anchor);
+        assert!(store.read(&ctx).await.unwrap().memory_detail(&Reader::owner("fixture"),"doc",None).await.is_err());
+    }).await;
+}

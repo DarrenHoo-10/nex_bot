@@ -165,7 +165,10 @@ fn prepare(staging: &mut Connection, journal: &[JournalEntry]) -> Result<MemoryP
         ..Default::default()
     };
     let empty = hash("");
-    report.documents=tx.execute("UPDATE main.memory_documents SET title='[已遗忘]',summary='',page_slug=NULL,status='deleted',source_json='{}',content_hash=? WHERE id IN (SELECT id FROM temp.d27_hidden WHERE kind='doc')",[&empty])?;
+    // Legacy storage_key is UNIQUE. Retain distinct non-addressable keys
+    // in staging only. The PostgreSQL mapping discards them on deleted rows.
+    report.documents=tx.execute("UPDATE main.memory_documents SET title='[已遗忘]',summary='',page_slug=NULL,book_id=NULL,page_order=0,access_level='L3',
+        storage_key='forgotten:'||rowid,status='deleted',source_json='{}',content_hash=? WHERE id IN (SELECT id FROM temp.d27_hidden WHERE kind='doc')",[&empty])?;
     tx.execute("UPDATE main.memory_content SET content='' WHERE document_id IN (SELECT id FROM temp.d27_hidden WHERE kind='doc')",[])?;
     tx.execute("UPDATE main.memory_document_versions SET title='[已遗忘]',content='',content_hash=? WHERE document_id IN (SELECT id FROM temp.d27_hidden WHERE kind='doc')",[&empty])?;
     report.notes=tx.execute("UPDATE main.workspace_memories SET title='[已遗忘]',content='',tags_json='[]',status='deleted',source_ref='',content_hash=? WHERE id IN (SELECT id FROM temp.d27_hidden WHERE kind='note')",[&empty])?;

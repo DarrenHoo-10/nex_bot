@@ -5,41 +5,51 @@ pub use snapshot::{MemoryPreparation, prepare_memory_snapshot};
 /// Use only with a snapshot prepared by prepare_memory_snapshot. The generic
 /// mapping filter can inspect one row, never its owner, journal or evidence.
 pub const TABLES: &[Mapping] = &[
-    Mapping::copy(
-        "memory_documents",
-        "app.memory_documents",
-        &["id"],
-        &[
-            Column::new("id", Kind::Text),
-            Column::new("workspace_id", Kind::Text),
-            Column::new("owner_user_id", Kind::Text),
-            Column::new("scope", Kind::Text),
-            Column {
-                nullable: true,
-                ..Column::new("bot_id", Kind::Text)
-            },
-            Column::new("title", Kind::Text),
-            Column::new("storage_key", Kind::Text),
-            Column::new("content_hash", Kind::Text),
-            Column::new("source_json", Kind::Text),
-            Column::new("status", Kind::Text),
-            Column::new("created_at", Kind::Integer),
-            Column::new("updated_at", Kind::Integer),
-            Column::new("version", Kind::Integer),
-            Column {
-                nullable: true,
-                ..Column::new("book_id", Kind::Text)
-            },
-            Column {
-                nullable: true,
-                ..Column::new("page_slug", Kind::Text)
-            },
-            Column::new("page_order", Kind::Integer),
-            Column::new("summary", Kind::Text),
-            Column::new("access_level", Kind::Text),
-            Column::legacy_seq(),
-        ],
-    ),
+    Mapping {
+        ignored: &["storage_key"],
+        ..Mapping::copy(
+            "memory_documents",
+            "app.memory_documents",
+            &["id"],
+            &[
+                Column::new("id", Kind::Text),
+                Column::new("workspace_id", Kind::Text),
+                Column::new("owner_user_id", Kind::Text),
+                Column::new("scope", Kind::Text),
+                Column {
+                    nullable: true,
+                    ..Column::new("bot_id", Kind::Text)
+                },
+                Column::new("title", Kind::Text),
+                Column::derived("storage_key", Kind::Text, |row| {
+                    match row.get("status")? {
+                        Value::Text(status) if status == "deleted" => {
+                            Ok(Value::Text(String::new()))
+                        }
+                        _ => Ok(row.get("storage_key")?.clone()),
+                    }
+                }),
+                Column::new("content_hash", Kind::Text),
+                Column::new("source_json", Kind::Text),
+                Column::new("status", Kind::Text),
+                Column::new("created_at", Kind::Integer),
+                Column::new("updated_at", Kind::Integer),
+                Column::new("version", Kind::Integer),
+                Column {
+                    nullable: true,
+                    ..Column::new("book_id", Kind::Text)
+                },
+                Column {
+                    nullable: true,
+                    ..Column::new("page_slug", Kind::Text)
+                },
+                Column::new("page_order", Kind::Integer),
+                Column::new("summary", Kind::Text),
+                Column::new("access_level", Kind::Text),
+                Column::legacy_seq(),
+            ],
+        )
+    },
     Mapping::copy(
         "assistant_core_memory",
         "app.assistant_core_memory",
@@ -760,6 +770,9 @@ mod tests {
        let rule:(String,i64)=sqlx::query_as("SELECT status,completed_at FROM app.memory_forget_rules WHERE wid=$1 AND id='f'")
            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
        assert_eq!(rule,("completed".into(),2));
+       let keys:Vec<String>=sqlx::query_scalar("SELECT storage_key FROM app.memory_documents WHERE wid=$1 ORDER BY id")
+            .bind(db.wid).fetch_all(&db.admin).await.unwrap();
+       assert_eq!(keys,["","k2"]);
        let rows:Vec<(String,String,Option<Vec<u8>>)>=sqlx::query_as("SELECT c.document_id,c.content,v.vector FROM app.memory_content c LEFT JOIN app.memory_vectors v ON v.wid=c.wid AND v.kind='document' AND v.ref_id=c.document_id WHERE c.wid=$1 ORDER BY c.document_id")
           .bind(db.wid).fetch_all(&db.admin).await.unwrap();
        assert_eq!(rows,vec![("d".into(),String::new(),None),("kept".into(),"unchanged".into(),Some(1f32.to_le_bytes().to_vec()))]);

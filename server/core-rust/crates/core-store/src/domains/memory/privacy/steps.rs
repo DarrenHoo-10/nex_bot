@@ -154,10 +154,17 @@ pub(super) const STEPS:&[Step]=&[
         "title='[已遗忘]',content='',tags_json='[]',status='deleted',version=t.version+1,updated_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint,
         source_ref=CASE WHEN t.source_ref='' OR t.source_ref LIKE 'forgotten:%' THEN t.source_ref ELSE 'forgotten:'||encode(sha256(convert_to(t.source_ref,'UTF8')),'hex') END").key("id"),
     remove("kb_links","t.from_document_id IN (@documents) OR t.to_document_id IN (@documents)"),
-    change("memory_document_versions","t.document_id IN (@documents) AND (t.title<>'[已遗忘]' OR t.content<>'')","title='[已遗忘]',content=''"),
+    change("memory_document_versions","t.document_id IN (@documents) AND (t.title<>'[已遗忘]' OR t.content<>'' OR t.content_hash<>encode(sha256(''::bytea),'hex'))",
+        "title='[已遗忘]',content='',content_hash=encode(sha256(''::bytea),'hex')"),
     change("memory_content","t.document_id IN (@documents) AND t.content<>''","content=''").key("document_id"),
-    change("memory_documents","t.id IN (@documents) AND (t.status<>'deleted' OR t.title<>'[已遗忘]' OR t.summary<>'' OR t.page_slug IS NOT NULL)",
-        "status='deleted',title='[已遗忘]',summary='',page_slug=NULL,version=t.version+(t.status='active')::int,updated_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint").key("id"),
+    // Receipts reference (wid,id) permanently. Keep identity and ownership
+    // for replay, never the document's metadata, body or source information.
+    change("memory_documents","t.id IN (@documents) AND (t.status<>'deleted' OR t.title<>'[已遗忘]' OR t.summary<>'' OR t.page_slug IS NOT NULL
+        OR t.source_json<>'{}' OR t.storage_key<>'' OR t.content_hash<>encode(sha256(''::bytea),'hex')
+        OR t.book_id IS NOT NULL OR t.page_order<>0 OR t.access_level<>'L3')",
+        "status='deleted',title='[已遗忘]',summary='',page_slug=NULL,book_id=NULL,page_order=0,access_level='L3',
+         storage_key='',source_json='{}',content_hash=encode(sha256(''::bytea),'hex'),
+         version=t.version+(t.status='active')::int,updated_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint").key("id"),
     change("kb_books","(t.id IN (@kbBooks) OR t.id IN (@matchedKbBooks)) AND (t.status<>'deleted' OR t.title<>'[已遗忘]' OR t.description<>'' OR t.index_document_id IS NOT NULL OR t.slug<>'redacted-'||substr(encode(sha256(convert_to(t.id,'UTF8')),'hex'),1,16)) AND NOT EXISTS(SELECT FROM app.memory_documents d WHERE d.wid=t.wid AND d.book_id=t.id AND d.status='active')",
         "status='deleted',title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(t.id,'UTF8')),'hex'),1,16),index_document_id=NULL,version=t.version+1,updated_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint"),
     change("kb_books","t.status='active' AND t.id IN (@matchedKbBooks) AND (t.title<>'[已遗忘]' OR t.description<>'' OR t.slug<>'redacted-'||substr(encode(sha256(convert_to(t.id,'UTF8')),'hex'),1,16))",
