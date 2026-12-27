@@ -335,16 +335,33 @@ fn discovered(result: Result<Option<String>>) -> Result<Option<String>> {
         other => other,
     }
 }
+// Discovery and unbound history are local reads. If any grant exists,
+// require the full service to perform the original issuer checks.
+async fn needs_stock(db: &PgStore, ctx: &WorkspaceContext, session: &str) -> Result<bool> {
+    let mut tx = db.read(ctx).await?;
+    Ok(tx.is_finance_session(session).await? || tx.has_finance_binding().await?)
+}
+fn stock_service(state: &AppState) -> Result<Arc<Finance>> {
+    state.service::<Finance>().map_err(|_| CoreError::Legacy {
+        status: 503,
+        code: Some("domain_unavailable"),
+        message: "D21 finance / Stock 服务不可用".into(),
+    })
+}
 async fn discover(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     uri: Uri,
 ) -> ResponseResult {
-    user(&ctx)?;
+    let session = user(&ctx)?;
     let db = state.store()?;
-    let api = state.service::<Finance>()?;
-    api.guard(db, &ctx, "GET", &uri, &Value::Null).await?;
-    let bot = api.connected(db, &ctx).await;
+    let bot = if needs_stock(db, &ctx, session).await? {
+        let api = stock_service(&state)?;
+        api.guard(db, &ctx, "GET", &uri, &Value::Null).await?;
+        api.connected(db, &ctx).await
+    } else {
+        Ok(None)
+    };
     if uri.path() == "/api/agents/finance" {
         let bot = discovered(bot)?;
         return Ok(reply(200, json!({"botId":bot})));
@@ -372,7 +389,10 @@ async fn read(
 ) -> ResponseResult {
     let session = user(&ctx)?;
     let db = state.store()?;
-    let api = state.service::<Finance>()?;
+    if !needs_stock(db, &ctx, session).await? {
+        return Err(error(401, "Stock 历史未绑定").into());
+    }
+    let api = stock_service(&state)?;
     let verified = api
         .authorized_binding(db, &ctx, "GET", &uri, &Value::Null)
         .await?;

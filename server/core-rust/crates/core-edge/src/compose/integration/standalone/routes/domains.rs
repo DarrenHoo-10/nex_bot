@@ -59,6 +59,33 @@ impl Pair<'_> {
     ) {
         self.speech(user).await;
         self.devices(user, db, wid).await;
+        self.fields(
+            user,
+            "GET",
+            "/api/agents/finance",
+            Value::Null,
+            200,
+            &["/botId"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/finance/models",
+            Value::Null,
+            404,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/finance/aliases",
+            Value::Null,
+            401,
+            &["/error"],
+        )
+        .await;
         for path in ["/api/client/push/register", "/api/client/push/unregister"] {
             self.fields(user, "POST", path, json!({}), 200, &["/enabled"])
                 .await;

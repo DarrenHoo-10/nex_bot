@@ -194,6 +194,11 @@ fn unavailable() -> http::UnavailableRoutes {
         }
     }
     for path in [
+        "/api/agents/finance",
+        "/api/finance/models",
+        "/api/finance/aliases",
+        "/api/finance/alias",
+        "/api/finance/alias/context",
         "/api/cli-agents/accounts",
         "/api/cli-agents/worktrees",
         "/api/agents/topics",

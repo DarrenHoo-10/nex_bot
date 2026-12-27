@@ -45,6 +45,21 @@ impl<M: Send> PgTx<M> {
     pub async fn is_finance_session(&mut self, session: &str) -> Result<bool> {
         Ok(one!(self,"SELECT to_jsonb(session_id) FROM app.stock_finance_sessions WHERE wid=$1 AND session_id=$2",session).is_some())
     }
+    /// A missing provider is distinguishable from a missing binding.
+    /// Never infer "unbound" from missing configuration or an unavailable peer.
+    pub async fn has_finance_binding(&mut self) -> Result<bool> {
+        let w = self.context().wid();
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM app.stock_finance_bindings b
+            JOIN app.personal_connectors c ON c.wid=b.wid AND c.id=b.connector_id
+            WHERE b.wid=$1 AND c.workspace_id='personal' AND c.owner_user_id='local-owner'
+              AND c.enabled=1 AND c.kind='stock-finance')",
+        )
+        .bind(w)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
     pub async fn finance_binding(&mut self, instance: &str) -> Result<Option<Value>> {
         Ok(one!(self, BINDING, instance))
     }
