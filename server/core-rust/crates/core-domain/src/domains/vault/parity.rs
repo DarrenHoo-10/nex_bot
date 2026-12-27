@@ -166,6 +166,20 @@ fn bot_history_is_checked_before_clipping_but_the_current_action_is_never_omitte
 }
 
 #[test]
+fn long_repeated_fields_hide_full_matches_and_keep_unrelated_receipts() {
+    let mut masks = Masks::default();
+    let repeated = "a".repeat(8192);
+    masks.include_injected(&repeated);
+    let receipt = json!({"error":"invalid request","value":repeated});
+    let (masked, count) = masks.mask_deep(&receipt);
+    assert_eq!(count, 1);
+    assert_eq!(
+        masked,
+        json!({"error":"invalid request","value":"[已隐藏]"})
+    );
+}
+
+#[test]
 fn overlapping_prefixes_and_rotated_masks_keep_the_longest_match() {
     let mut masks = Masks::default();
     let add = |m: &mut Masks, text: &str| {

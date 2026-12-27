@@ -125,6 +125,17 @@ async fn external_caller_cannot_manage_owner_job_but_can_stop_external_round() {
         let key = VaultKey::from_root(&[9; 32], None).expect("key");
         let mut tx = store.write(&ctx, &f).await.expect("tx");
         tx.lock_workflow().await.expect("lock");
+        sqlx::query(
+            "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+            VALUES($1,'request','b','local-owner','open')",
+        )
+        .bind(db.wid)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,authorized_session_id,created_at,deadline_at)
+            VALUES($1,'external','b','local-owner','request','running','external-bot',1,100)")
+            .bind(db.wid).execute(tx.connection()).await.unwrap();
         for id in ["personal", "external"] {
             sqlx::query("INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES($1,$2,'b','local-owner','open')").bind(db.wid).bind(id).execute(tx.connection()).await.expect("conv");
             sqlx::query("INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at) VALUES($1,$2,'b',$2,'title','{}',$2,1)").bind(db.wid).bind(id).execute(tx.connection()).await.expect("job");

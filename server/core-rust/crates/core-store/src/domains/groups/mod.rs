@@ -246,6 +246,9 @@ impl PgWrite {
         let task = get(call, "task_id")?;
         let bot = get(call, "bot_id")?;
         let name = get(call, "tool_name")?;
+        if !self.tool_caller(task).await?.source.allows(name) {
+            return Err(CoreError::Forbidden);
+        }
         let op = name
             .strip_prefix("group.")
             .filter(|op| {

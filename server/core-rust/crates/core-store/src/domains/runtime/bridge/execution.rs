@@ -49,22 +49,31 @@ impl Workspace {
         bot: &str,
         task: Option<&str>,
     ) -> Result<catalog::Prompt> {
-        let (profile,origin,public,iso):(Value,Option<String>,bool,String)=get!(tx,"SELECT jsonb_build_object('id',b.id,'name',b.name,'instructions',b.instructions),
-            (SELECT origin FROM app.agent_task_links WHERE task_id=$3),
-            EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=c.id AND audience='public') OR EXISTS(SELECT FROM app.chat_external WHERE conversation_id=c.id),
+        let (profile,iso):(Value,String)=get!(tx,"SELECT jsonb_build_object('id',b.id,'name',b.name,'instructions',b.instructions),
             to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
             FROM app.conversations c JOIN app.bots b ON (b.wid,b.id)=(c.wid,c.bot_id)
             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.status='open' AND b.id=$2 AND b.owner_user_id='local-owner' AND b.status='active'",
-            conversation,bot,task).ok_or(CoreError::Forbidden)?;
-        let external = external_origin(tx, conversation, task).await? != origin::Origin::Local;
-        let role = match origin.as_deref() {
-            Some("routine") => catalog::Origin::Routine,
-            Some("job") => catalog::Origin::Job,
-            _ if external => catalog::Origin::Delegated,
-            _ => catalog::Origin::Owner,
+            conversation,bot).ok_or(CoreError::Forbidden)?;
+        use core_domain::domains::runtime::source::Source;
+        let caller = match task {
+            Some(id) => Some((id, tx.tool_caller(id).await?)),
+            None => None,
         };
-        let mut grants = self.tool_grants(tx, bot, task, role).await?;
-        grants.avatar &= !public && !external;
+        let public = caller.as_ref().is_some_and(|(_, c)| c.public);
+        let external = caller.as_ref().is_none_or(|(_, c)| {
+            c.channel.is_some()
+                || matches!(
+                    c.source,
+                    Source::ExternalBot
+                        | Source::ChannelOwner
+                        | Source::ChannelOther
+                        | Source::Unknown
+                        | Source::Finance
+                )
+        });
+        let grants = self
+            .tool_grants(tx, bot, caller.as_ref().map(|(id, c)| (*id, c)))
+            .await?;
         let note:String=val!(tx,"SELECT coalesce(string_agg(n.text,E'\\n' ORDER BY n.seq),'') FROM app.conversation_note_items n WHERE n.conversation_id=$1 AND n.bot_id=$2 AND n.deleted_at IS NULL
               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=n.task_id)",conversation,bot);
         let masks = tx.vault_masks(&self.vault).await?;
@@ -256,12 +265,27 @@ impl Dependencies<PgWrite> for Workspace {
             Ok(())
         })
     }
+    fn start_tool<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+        key: &'a EffectKey,
+    ) -> Pending<'a, ()> {
+        Box::pin(self.start_approved_tool(tx, op, key))
+    }
     fn local<'a>(
         &'a self,
         tx: &'a mut PgWrite,
         op: &'a Operation,
     ) -> Pending<'a, Option<ToolResult>> {
         Box::pin(async move { self.local_tool(tx, op).await })
+    }
+    fn outbound<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+    ) -> Pending<'a, Option<Outbound>> {
+        self.tools.outbound(self, tx, op)
     }
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {
         self.tools.dispatch(op, call)

@@ -1,4 +1,4 @@
-use super::{workspace::dependency, *};
+use super::*;
 use contracts::todos;
 use core_domain::domains::models;
 
@@ -47,8 +47,7 @@ impl<M: Send> JobFacts<PgTx<M>> for Workspace {
         Box::pin(async move {
             let (leased,group):(bool,bool)=get!(tx,"SELECT
                 EXISTS(SELECT FROM app.device_resource_leases l JOIN app.tasks t ON (l.wid,l.task_id)=(t.wid,t.id) WHERE t.conversation_id=$1 AND t.id=$2),
-                EXISTS(SELECT FROM app.group_conversations WHERE wid=app.current_wid() AND conversation_id=$1)
-                OR EXISTS(SELECT FROM app.group_task_origins WHERE wid=app.current_wid() AND task_id=$2)",conversation,task).ok_or(CoreError::NotFound)?;
+                app.chat_group_execution($1)",conversation,task).ok_or(CoreError::NotFound)?;
             Ok((
                 leased,
                 group,
@@ -61,13 +60,24 @@ impl<M: Send> JobFacts<PgTx<M>> for Workspace {
 impl Jobs for Workspace {
     fn recruit<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a Value,
-        _: &'a str,
-        _: &'a Value,
+        tx: &'a mut PgWrite,
+        job: &'a Value,
+        name: &'a str,
+        appearance: &'a Value,
         _: &'a str,
     ) -> Pending<'a, (String, String)> {
-        Box::pin(async { Err(dependency("D06 job recruitment")) })
+        Box::pin(async move {
+            let creator = job["bot_id"].as_str().ok_or(CoreError::Invalid)?;
+            let (who, _, _) = self.profile_row(tx, creator).await?;
+            let mut data = json!({"name":name,"instructions":format!("你是「{who}」留下来的帮手，专做「{name}」这类事。")});
+            if !appearance.is_null() {
+                data["appearance"] = appearance.clone();
+            }
+            Ok((
+                self.recruit_peer(tx, creator, &data).await?,
+                name.to_string(),
+            ))
+        })
     }
     fn release<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -89,11 +99,16 @@ impl Jobs for Workspace {
     }
     fn split_card<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a str,
+        tx: &'a mut PgWrite,
+        split: &'a str,
+        task: &'a str,
     ) -> Pending<'a, Option<String>> {
-        Box::pin(async { Err(dependency("D12 split card")) })
+        Box::pin(async move {
+            sqlx::query_scalar("SELECT m.id FROM app.job_splits s JOIN app.chat_visible m ON m.source_key='job-split:'||s.id AND m.bot_id=s.bot_id
+             JOIN app.tasks t ON t.wid=s.wid AND t.id=$2 JOIN app.agent_jobs j ON (j.wid,j.conversation_id,j.split_id)=(t.wid,t.conversation_id,s.id)
+             WHERE s.wid=app.current_wid() AND s.id=$1 AND s.merged_at IS NULL AND (s.stopped_at IS NULL OR s.stopped_at>=t.created_at)")
+              .bind(split).bind(task).fetch_optional(tx.connection()).await.map_err(db_error)
+        })
     }
     fn device_hint<'a>(&'a self, tx: &'a mut PgWrite, device: &'a str) -> Pending<'a, String> {
         Box::pin(async move {

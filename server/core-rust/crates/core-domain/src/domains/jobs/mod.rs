@@ -123,6 +123,7 @@ pub struct Message<'a> {
     pub content: String,
 }
 pub struct ToolContext {
+    pub source: crate::domains::runtime::source::Source,
     pub from_external_bot: bool,
     pub private: bool,
     pub external: bool,

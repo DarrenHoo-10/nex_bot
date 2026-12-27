@@ -230,7 +230,7 @@ impl PgWrite {
         offset: u64,
         text: &str,
         ports: &Ports,
-    ) -> Result<()> {
+    ) -> Result<Option<(bool, core_wire::domains::sync_push::Delta)>> {
         self.assert_run(run).await?;
         let task = run.task.as_ref().ok_or(CoreError::Forbidden)?;
         let current: String = val!(
@@ -246,10 +246,32 @@ impl PgWrite {
             self,
             "UPDATE app.chat_dispatch SET stream_text=stream_text||$2 WHERE task_id=$1",
             task,
-            masked
+            &masked
         );
         self.notify_on_commit("runtime.delta");
-        Ok(())
+        // Only an owner's chat or its named topic can be streamed. Never
+        // route a background, group or unclassified task to the main chat.
+        let caller = self.tool_caller(task).await?;
+        if caller.role != catalog::Origin::Owner
+            || !(caller.source.owner()
+                || caller.topic.is_some()
+                    && matches!(
+                        caller.source,
+                        source::Source::PublicTopic
+                            | source::Source::ChannelOwner
+                            | source::Source::ChannelOther
+                    ))
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            caller.topic.is_some(),
+            core_wire::domains::sync_push::Delta {
+                task_id: task.to_owned(),
+                offset,
+                text: masked,
+            },
+        )))
     }
 
     pub async fn finish_run(

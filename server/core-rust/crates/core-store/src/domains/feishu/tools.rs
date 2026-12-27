@@ -20,20 +20,28 @@ impl<M: Send> PgTx<M> {
         task: &str,
         delegated: bool,
     ) -> Result<Option<Value>> {
+        let ids = crate::domains::runtime::bridge::channel_tasks(self, task, delegated).await?;
+        self.feishu_lineage_origin(&ids).await
+    }
+    pub(crate) async fn feishu_lineage_origin(&mut self, ids: &[String]) -> Result<Option<Value>> {
         let w = self.context().wid();
-        Ok(opt!(self,"WITH RECURSIVE chain(task,depth) AS (SELECT $2::text,0 UNION ALL
- SELECT coalesce(a.parent_task_id,j.origin_task_id),c.depth+1 FROM chain c
- LEFT JOIN app.a2a_messages a ON a.wid=$1 AND a.child_task_id=c.task
- LEFT JOIN app.tasks t ON t.wid=$1 AND t.id=c.task
- LEFT JOIN app.agent_jobs j ON j.wid=$1 AND j.conversation_id=t.conversation_id
- WHERE c.depth<8 AND (a.parent_task_id IS NULL OR $3) AND coalesce(a.parent_task_id,j.origin_task_id) IS NOT NULL)
- SELECT to_jsonb(m)-ARRAY['wid','payload'] FROM chain c CROSS JOIN LATERAL(
- (SELECT p.* FROM app.personal_feishu_messages p WHERE p.wid=$1 AND p.task_id=c.task AND p.state='routed'
-  ORDER BY p.created_at DESC,p.legacy_seq DESC LIMIT 1)
- UNION ALL (SELECT f.* FROM app.agent_topic_inputs t JOIN app.personal_feishu_messages f ON t.wid=f.wid AND t.client_id=f.client_id
- WHERE t.wid=$1 AND t.task_id=c.task AND t.status='accepted' AND f.state='routed'
- ORDER BY f.created_at DESC,f.legacy_seq DESC LIMIT 1)
- ) m ORDER BY c.depth,m.created_at DESC,m.legacy_seq DESC LIMIT 1",w,task,delegated))
+        Ok(opt!(
+            self,
+            "SELECT to_jsonb(m)-ARRAY['wid','payload']
+          FROM unnest($2::text[]) WITH ORDINALITY AS c(task,priority)
+          CROSS JOIN LATERAL (
+            (SELECT p.* FROM app.personal_feishu_messages p
+             WHERE p.wid=$1 AND p.task_id=c.task AND p.state='routed'
+             ORDER BY p.created_at DESC,p.legacy_seq DESC LIMIT 1)
+            UNION ALL
+            (SELECT f.* FROM app.agent_topic_inputs t JOIN app.personal_feishu_messages f
+               ON (t.wid,t.client_id)=(f.wid,f.client_id)
+             WHERE t.wid=$1 AND t.task_id=c.task AND t.status='accepted' AND f.state='routed'
+             ORDER BY f.created_at DESC,f.legacy_seq DESC LIMIT 1)
+          ) m ORDER BY c.priority,m.created_at DESC,m.legacy_seq DESC LIMIT 1",
+            w,
+            ids
+        ))
     }
     pub async fn feishu_authorize_tool(
         &mut self,
@@ -42,8 +50,18 @@ impl<M: Send> PgTx<M> {
         other_group: bool,
         grant: Option<(&str, &str)>,
     ) -> Result<Option<Value>> {
-        let w = self.context().wid();
         let origin = self.feishu_origin(task).await?;
+        self.check_feishu_origin(origin, as_user, other_group, grant)
+            .await
+    }
+    pub(crate) async fn check_feishu_origin(
+        &mut self,
+        origin: Option<Value>,
+        as_user: bool,
+        other_group: bool,
+        grant: Option<(&str, &str)>,
+    ) -> Result<Option<Value>> {
+        let w = self.context().wid();
         let group = origin
             .as_ref()
             .filter(|m| m["chat_type"] == "group")

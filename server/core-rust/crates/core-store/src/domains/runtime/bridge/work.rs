@@ -162,24 +162,25 @@ impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
         Box::pin(tx.audit_run(action, "routine", id, details))
     }
 }
+impl<M: Send> PgTx<M> {
+    pub(crate) async fn job_tool_context(&mut self, task: &str) -> Result<jobs::ToolContext> {
+        use core_domain::domains::runtime::{catalog, source::Source};
+        let (_, _, session) = collaboration::origin(self, task).await?;
+        let caller = self.tool_caller(task).await?;
+        Ok(jobs::ToolContext {
+            source: caller.source,
+            from_external_bot: matches!(caller.source, Source::ExternalBot | Source::Unknown),
+            private: caller.manage_jobs(),
+            topic: caller.topic,
+            job: caller.role == catalog::Origin::Job,
+            session,
+            external: caller.external || caller.channel.is_some(),
+        })
+    }
+}
 impl<A: JobFacts<PgTx<M>>, M: Send> jobs::Reader<PgTx<M>> for Bridge<A> {
     fn context<'a>(&'a self, tx: &'a mut PgTx<M>, task: &'a str) -> Pending<'a, jobs::ToolContext> {
-        Box::pin(async move {
-            let (conv, bot, session) = collaboration::origin(tx, task).await?;
-            let (private,topic,job,external):(bool,Option<String>,bool,bool)=get!(tx,"SELECT EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='owner')
- AND NOT EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=$2 AND audience='public'),coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$2),
- (SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$2)),EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='job'),
- EXISTS(SELECT FROM app.external_bots WHERE bot_id=$3)",task,&conv,bot).ok_or(CoreError::NotFound)?;
-            let from_external_bot = external_origin(tx, &conv, Some(task)).await? != Origin::Local;
-            Ok(jobs::ToolContext {
-                from_external_bot,
-                private: private && !from_external_bot,
-                topic,
-                job,
-                session,
-                external,
-            })
-        })
+        Box::pin(tx.job_tool_context(task))
     }
     fn worker_tasks<'a>(&'a self, tx: &'a mut PgTx<M>) -> Pending<'a, Vec<String>> {
         Box::pin(async move {

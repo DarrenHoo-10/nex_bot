@@ -45,7 +45,14 @@ pub(super) fn changed(app: &AppState, wid: Uuid) {
 }
 
 impl Gateway {
-    pub(super) async fn directory(
+    #[cfg(feature = "local-compose")]
+    pub(crate) fn managed_online(&self, id: &str, socket: Option<Uuid>, phone: bool) -> bool {
+        self.connection(id).is_some_and(|c| {
+            socket == Some(c.link.socket)
+                && (!phone || c.live.lock().is_ok_and(|v| v.phone_supported))
+        })
+    }
+    pub(crate) async fn directory(
         &self,
         app: &AppState,
         ctx: &WorkspaceContext,

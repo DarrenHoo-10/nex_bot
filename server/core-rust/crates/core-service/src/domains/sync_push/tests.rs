@@ -1122,6 +1122,15 @@ async fn sse_app(
         "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
     )
     .await;
+    let (sync, app) = fixture_streams(store.clone(), ctx, access);
+    (store, sync, app)
+}
+
+pub(crate) fn fixture_streams(
+    store: core_store::postgres::PgStore,
+    ctx: WorkspaceContext,
+    access: Option<Arc<dyn Access>>,
+) -> (Arc<Sync>, AppState) {
     let mut service = fixture_sync(ctx.clone());
     if let Some(access) = access {
         service.access = access;
@@ -1137,10 +1146,10 @@ async fn sse_app(
     )
     .with_service(service);
     let sync = app.service::<Sync>().unwrap();
-    (store, sync, app)
+    (sync, app)
 }
 
-async fn sse_frames(app: AppState) -> axum::body::BodyDataStream {
+pub(crate) async fn sse_frames(app: AppState) -> axum::body::BodyDataStream {
     let response = http::router(&[ROUTES], app)
         .oneshot(
             Request::get("/api/events?bot=b&incremental=1")

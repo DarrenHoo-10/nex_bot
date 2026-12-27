@@ -18,18 +18,23 @@ pub enum Reply {
     Pending(PendingState),
 }
 
-fn retryable_read(op: &Operation) -> bool {
+pub(super) fn retryable_read(op: &Operation) -> bool {
     READ_ONLY.contains(&op.action.as_str())
         || matches!(
             op.action.as_str(),
-            "web.fetch"
-                | "agent.directory"
+            "agent.directory"
                 | "todo.list"
                 | "routine.list"
                 | "attachment.read"
                 | "secret.list"
                 | "job.list"
         )
+        || (op.action == "web.fetch"
+            && op.args.get("method").is_none_or(|v| {
+                v.as_str().is_some_and(|m| {
+                    m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD")
+                })
+            }))
         || (op.action == "connector.call"
             && op.args.get("tool").is_some_and(|v| v == "feishu_read"))
 }
@@ -332,6 +337,9 @@ impl PgWrite {
                 {
                     return Err(CoreError::StaleFence);
                 }
+                // Close any unconsumed approval with its denied call. A consumed
+                // approval for a previous read attempt must stay consumed.
+                self.cancel_approval(id).await?;
                 self.write_result(&ToolResult {
                     call_id: id.clone(),
                     outcome: ToolOutcome::Rejected,
@@ -344,6 +352,9 @@ impl PgWrite {
                 return Ok(None);
             }
             Err(e) => return Err(e),
+        }
+        if op.action == "agent.delegate" && self.defer_child(attempt, false).await? {
+            return Ok(None);
         }
         self.sending_for(attempt, TOOL_TIMEOUT).await?;
         exec!(
@@ -358,6 +369,7 @@ impl PgWrite {
             json!({"attempt":attempt.attempt_id}),
         )
         .await?;
+        ports.start_tool(self, &op, &attempt.key).await?;
         // A rollback must undo both the domain mutation and its receipt.
         // Only the external lane may leave this transaction in "sending".
         self.begin_item().await?;
@@ -381,9 +393,39 @@ impl PgWrite {
                 }
             }
         };
+        if op.action == "agent.delegate"
+            && result.outcome == ToolOutcome::Succeeded
+            && self.defer_child(attempt, true).await?
+        {
+            return Ok(None);
+        }
         self.record_tool(attempt, &op, &Dispatch::Delivered(result), ports)
             .await?;
         Ok(None)
+    }
+    // A local delegation is durable but is not a result yet. Poll the same
+    // link without keeping a worker transaction open or starting another child.
+    async fn defer_child(&mut self, attempt: &Attempt, started: bool) -> Result<bool> {
+        if !val!(self,"SELECT EXISTS(SELECT FROM app.a2a_messages a JOIN app.tasks t ON (a.wid,a.child_task_id)=(t.wid,t.id)
+           WHERE a.wid=app.current_wid() AND a.call_id=$1 AND a.status IN ('queued','running') AND t.ended_at IS NULL)",&attempt.payload_ref){return Ok(false)}
+        if exec!(
+            self,
+            "UPDATE app.outbox SET state='ready',attempt_id=NULL,claim_epoch=NULL,claim_until=NULL,due_at=clock_timestamp()+interval '1 second' WHERE effect_key=$1 AND attempt_id=$2 AND state=$3",
+            attempt.key.as_str(),
+            attempt.attempt_id,
+            if started { "sending" } else { "claimed" }
+        ) != 1
+        {
+            return Err(CoreError::StaleFence);
+        }
+        if started {
+            exec!(
+                self,
+                "UPDATE app.tool_calls SET status='ready',delivery_run=NULL WHERE wid=app.current_wid() AND id=$1 AND status='executing'",
+                &attempt.payload_ref
+            );
+        }
+        Ok(true)
     }
     /// D04 owns the outer receipt transaction when a device reports back.
     /// Never open a nested PgStore transaction from that path.

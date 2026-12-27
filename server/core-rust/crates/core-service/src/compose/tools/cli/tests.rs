@@ -178,16 +178,15 @@ struct Harness {
 impl Harness {
     async fn new(db: Database) -> Self {
         let store = db.store().await;
-        let job = crate::compose::job_context(&WorkspaceAuth {
+        let auth = Arc::new(WorkspaceAuth {
             store: store.clone(),
             wid: db.wid,
             epoch: 1,
             incoming: Key::new(&[1; 32]).unwrap(),
             outgoing: Key::new(&[2; 32]).unwrap(),
             endpoint: EdgeEndpoint::Loopback(SocketAddr::from(([127, 0, 0, 1], 1))),
-        })
-        .await
-        .unwrap();
+        });
+        let job = crate::compose::job_context(&auth).await.unwrap();
         let fence = job.claim(&store, &call()).await.unwrap();
         db.seed(
             &store,
@@ -202,6 +201,15 @@ impl Harness {
             Arc::new(core_domain::domains::vault::VaultKey::from_root(&[5; 32], None).unwrap());
         let registry = Arc::new(Registry::new().unwrap());
         let workspace_arc = Arc::new(Workspace {
+            bots: Arc::new(
+                crate::compose::adapters::Links::new(
+                    auth,
+                    "http://127.0.0.1:1".into(),
+                    cipher.clone(),
+                    store.clone(),
+                )
+                .unwrap(),
+            ),
             tools: registry.clone(),
             origin: "http://127.0.0.1:8799".into(),
             devices: Default::default(),
@@ -434,6 +442,7 @@ impl Harness {
     ) -> Result<Value> {
         let fence = self.job.claim(&self.store, &call()).await?;
         let mut tx = self.store.write(&self.job, &fence).await?;
+        let caller = tx.tool_caller(&op.task).await?;
         let res = self
             .registry
             .local(
@@ -441,6 +450,9 @@ impl Harness {
                 &mut tx,
                 ToolContext {
                     operation: op,
+                    source: caller.source,
+                    public: caller.public,
+                    channel: caller.channel,
                     bot: bot.to_owned(),
                     conversation: conv.to_owned(),
                     session: session.to_owned(),

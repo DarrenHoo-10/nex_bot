@@ -443,7 +443,8 @@ async fn frozen_target_evicts_registered_writers_without_disconnect_of_controlle
         // for these four disposable principals to exercise the production join.
         let opts=db.admin.connect_options();
         let name=opts.get_database().unwrap();
-        assert!(name.starts_with("core_test_"));
+        let id = name.strip_prefix("test_core_").expect("isolated fixture database");
+        assert_eq!(Uuid::parse_str(id).unwrap().simple().to_string(), id);
         let mut clients=Vec::new();
         let mut pids=Vec::new();
         for purpose in ["runtime","edge","shadow","import"] {

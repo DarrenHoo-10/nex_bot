@@ -176,6 +176,7 @@ enum End {
     Collector,
     Occupied,
     Flows,
+    ToolFlow,
     Processes(compare::Peer),
     Compare(compare::Peer),
     Logout,
@@ -406,7 +407,7 @@ async fn scenario(db: Database, end: End) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    if matches!(end, End::Flows) {
+    if matches!(end, End::Flows | End::ToolFlow) {
         let key = std::fs::read(dir.key("workspace")).unwrap();
         let cipher = WorkspaceCipher::from_root(&key, None).unwrap();
         let encrypted = cipher.encrypt(&Uuid::new_v4().to_string()).unwrap();
@@ -415,7 +416,11 @@ async fn scenario(db: Database, end: End) {
             VALUES(app.current_wid(),'fixture','personal','local-owner','Model test','openai','https://model.example.invalid/v1','mock','fixture-model','active',true,1)")).await;
         drop((public, internal, workspace));
         let programs = standalone::Programs::new(&db, &dir, &cfg, addr, callback).await;
-        programs.flows(addr, callback, w).await;
+        if matches!(end, End::ToolFlow) {
+            programs.tools(addr, callback, w, &db).await;
+        } else {
+            programs.flows(addr, callback, w).await;
+        }
         old_server.abort();
         upstream.abort();
         return;
@@ -656,8 +661,19 @@ async fn scenario(db: Database, end: End) {
         .await
         .unwrap();
     assert_eq!(denied.status(), 401);
+    // The edge serves updates directly. Missing platform must fail validation
+    // before any manifest lookup, even when the workspace has no mirror.
+    let invalid_update = get("/api/client/update")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_update.status(), 400);
+    assert_eq!(
+        invalid_update.json::<Value>().await.unwrap()["error"],
+        "不支持的平台"
+    );
     for (path, domain) in [
-        ("/api/client/update", "D01"),
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),
         ("/api/finance/channel", "D21"),
@@ -888,7 +904,7 @@ async fn scenario(db: Database, end: End) {
     }
     match end {
         End::Collector => {}
-        End::Occupied | End::Processes(_) | End::Flows => unreachable!(),
+        End::Occupied | End::Processes(_) | End::Flows | End::ToolFlow => unreachable!(),
         End::Rotate => {
             // Simulate losing the wake after the receipt was committed. Only
             // the repeated control message should prompt an immediate recheck.

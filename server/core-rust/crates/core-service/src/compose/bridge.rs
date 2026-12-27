@@ -14,6 +14,7 @@ use core_wire::{
 use serde_json::{Value, json};
 use std::sync::Mutex;
 
+mod clients;
 const PATH: &str = "/internal/compose/identity";
 struct Channel {
     app: http::AppState,
@@ -34,6 +35,10 @@ pub(super) fn router(app: http::AppState, job: WorkspaceContext, key: Key) -> Ro
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    Clients {
+        current: String,
+        sessions: Vec<clients::Session>,
+    },
     Login {
         instance: Option<String>,
     },
@@ -125,6 +130,9 @@ async fn execute(link: &Channel, headers: HeaderMap, body: Bytes) -> Result<Json
     let ctx = &link.job;
     let command: Command = serde_json::from_slice(&body).map_err(|_| CoreError::Invalid)?;
     match command {
+        Command::Clients { current, sessions } => {
+            Ok(Json(clients::list(link, &sessions, &current).await?))
+        }
         Command::Login { instance } => {
             let service = link.app.service::<domains::devices::Gateway>()?;
             let devices = link
