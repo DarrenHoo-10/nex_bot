@@ -37,22 +37,12 @@ fn vetted(policy: &Network, purpose: Purpose, host: &str, addresses: &[SocketAdd
     }
     Ok(())
 }
-/// Validate every DNS answer. When direct, bind the original hostname to the
-/// vetted addresses for the lifetime of this request (including pagination).
-/// When routed via an outbound HTTP proxy, apply the same legacy URL + DNS
-/// private-network vetting before returning a proxied client without pinning.
+/// Validate every DNS answer and bind the original hostname to the vetted
+/// addresses for the lifetime of this request (including pagination).
+/// Mirrors legacy `net-guard.ts` `publicFetch`/`createPublicLookup`: never
+/// routes through `HTTP_PROXY`/`HTTPS_PROXY`.
 pub(crate) async fn client(policy: &Network, url: &Url, purpose: Purpose) -> Result<Client> {
-    let proxy = core_domain::outbound::ProxyConfig::from_env();
-    client_with_proxy(policy, url, purpose, &proxy).await
-}
-
-async fn client_with_proxy(
-    policy: &Network,
-    url: &Url,
-    purpose: Purpose,
-    proxy: &core_domain::outbound::ProxyConfig,
-) -> Result<Client> {
-    client_with_lookup(policy, url, purpose, proxy, |name, port| async move {
+    client_with_lookup(policy, url, purpose, |name, port| async move {
         timeout(
             Duration::from_secs(10),
             tokio::net::lookup_host((name.as_str(), port)),
@@ -69,7 +59,6 @@ async fn client_with_lookup<F, Fut>(
     policy: &Network,
     url: &Url,
     purpose: Purpose,
-    proxy: &core_domain::outbound::ProxyConfig,
     lookup: F,
 ) -> Result<Client>
 where
@@ -77,7 +66,7 @@ where
     Fut: std::future::Future<Output = Result<Vec<SocketAddr>>>,
 {
     let public = matches!(policy, Network::Public { .. });
-    let mut resolved = None;
+    let mut builder = core_domain::outbound::direct_client_builder();
     if public || purpose == Purpose::Image {
         let host = url.host_str().ok_or_else(|| fail(LOOKUP))?;
         if public && (url.scheme() != "https" || network::private_name(host)) {
@@ -91,21 +80,8 @@ where
         {
             return Err(fail(PRIVATE));
         }
-        let addrs = lookup(
-            name.to_owned(),
-            url.port_or_known_default().unwrap_or(443),
-        )
-        .await?;
+        let addrs = lookup(name.to_owned(), url.port_or_known_default().unwrap_or(443)).await?;
         vetted(policy, purpose, host, &addrs)?;
-        resolved = Some((host, addrs));
-    }
-    if let Some(proxy_url) = proxy.proxy_for(url) {
-        return core_domain::outbound::client_builder_for_proxy(proxy_url)?
-            .build()
-            .map_err(|_| CoreError::Internal);
-    }
-    let mut builder = core_domain::outbound::direct_client_builder();
-    if let Some((host, addrs)) = resolved {
         builder = builder.resolve_to_addrs(host, &addrs);
     }
     builder.build().map_err(|_| CoreError::Internal)
@@ -225,7 +201,11 @@ async fn pages(r: &Listing, policy: &Network) -> Result<Directory> {
 }
 
 pub(super) async fn download(url: &Url, old: Option<&Catalog>) -> Result<(Catalog, &'static str)> {
-    let http = client(&Network::Local, url, Purpose::Limits).await?;
+    // Fixed first-party catalog host (`models.dev`) uses plain `fetch` in legacy
+    // and therefore follows `HTTPS_PROXY`/`NO_PROXY`.
+    let http = core_domain::outbound::client_builder()
+        .build()
+        .map_err(|_| CoreError::Internal)?;
     let mut get = http
         .get(url.clone())
         .header("accept", "application/json")
@@ -333,28 +313,19 @@ fn image_dns_veto_precedes_every_network_exemption() {
 
 #[cfg(test)]
 #[tokio::test]
-async fn proxied_model_client_still_blocks_private_targets_and_routes_public_via_proxy() {
+async fn model_client_stays_direct_pinned_and_blocks_private_targets() {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
 
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
-    let proxy = core_domain::outbound::ProxyConfig::from_parts(
-        Some(&format!("http://{proxy_addr}")),
-        Some(&format!("http://{proxy_addr}")),
-        Some("direct.example.test"),
-    );
-
-    // Public policy MUST still reject private hostnames and private DNS answers even when proxied.
+    // Public policy rejects private hostnames and private DNS answers before connecting.
     let public = Network::Public { exceptions: vec![] };
     assert!(
         client_with_lookup(
             &public,
             &Url::parse("https://localhost/v1").unwrap(),
             Purpose::List,
-            &proxy,
             |_, _| async { unreachable!("private hostname must fail before lookup") },
         )
         .await
@@ -365,7 +336,6 @@ async fn proxied_model_client_still_blocks_private_targets_and_routes_public_via
             &public,
             &Url::parse("https://rebind.example.test/v1").unwrap(),
             Purpose::List,
-            &proxy,
             |_, _| async { Ok(vec!["127.0.0.1:443".parse().unwrap()]) },
         )
         .await
@@ -378,44 +348,36 @@ async fn proxied_model_client_still_blocks_private_targets_and_routes_public_via
             },
             &Url::parse("https://relay.example.test/v1").unwrap(),
             Purpose::Image,
-            &proxy,
             |_, _| async { Ok(vec!["169.254.169.254:443".parse().unwrap()]) },
         )
         .await
         .is_err()
     );
 
-    // Valid public host outside NO_PROXY builds a proxied client that hits the configured proxy.
+    // Direct pinned client connects straight to the resolved origin address (never a proxy).
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let (mut stream, _) = proxy_listener.accept().await.unwrap();
+        let (mut stream, _) = target.accept().await.unwrap();
         let mut buf = [0u8; 2048];
         let n = stream.read(&mut buf).await.unwrap();
         let req = String::from_utf8_lossy(&buf[..n]);
         assert!(
-            req.starts_with("GET http://model-api.example.test/v1/models HTTP/1.1"),
-            "expected proxied model request, got: {req}"
+            req.starts_with("GET /v1/models HTTP/1.1"),
+            "expected direct origin request (not proxy), got: {req}"
         );
         stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .await
             .unwrap();
     });
-    let http = client_with_proxy(
-        &Network::Local,
-        &Url::parse("http://model-api.example.test/v1/models").unwrap(),
-        Purpose::List,
-        &proxy,
-    )
-    .await
+    let url = Url::parse(&format!(
+        "http://127.0.0.1:{}/v1/models",
+        target_addr.port()
+    ))
     .unwrap();
-    let body = http
-        .get("http://model-api.example.test/v1/models")
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
+    let http = client(&Network::Local, &url, Purpose::List).await.unwrap();
+    let body = http.get(url).send().await.unwrap().text().await.unwrap();
     assert_eq!(body, "ok");
     server.await.unwrap();
 }

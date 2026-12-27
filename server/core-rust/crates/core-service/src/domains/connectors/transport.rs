@@ -56,10 +56,7 @@ impl<R> Http<R> {
         }
     }
     #[cfg(test)]
-    pub(super) fn with_proxy(
-        resolver: Arc<R>,
-        proxy: core_domain::outbound::ProxyConfig,
-    ) -> Self {
+    pub(super) fn with_proxy(resolver: Arc<R>, proxy: core_domain::outbound::ProxyConfig) -> Self {
         Self {
             resolver,
             proxy: Some(proxy),
@@ -133,27 +130,6 @@ impl<R: Resolve + 'static> Http<R> {
             .map_err(|_| CoreError::Internal)
     }
 
-    /// Selects a proxied client when `proxy_config()` matches `url` (after
-    /// caller-side URL + DNS validation supplied `ips`), otherwise keeps
-    /// direct DNS pinning (`resolve_to_addrs` + `RejectDns`).
-    fn client_for_vetted(&self, url: &Url, ips: &[IpAddr]) -> Result<Client> {
-        let host = url.host_str().ok_or(CoreError::Invalid)?;
-        let port = url.port_or_known_default().ok_or(CoreError::Invalid)?;
-        if ips.is_empty() || ips.len() > 64 || port == 0 {
-            return Err(CoreError::Invalid);
-        }
-        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
-            && !ips.contains(&ip)
-        {
-            return Err(CoreError::Forbidden);
-        }
-        let proxy_cfg = self.proxy_config();
-        if let Some(proxy_url) = proxy_cfg.proxy_for(url) {
-            return self.proxied(proxy_url);
-        }
-        self.pinned(url, ips)
-    }
-
     async fn exchange(&self, req: provider::Request) -> Result<provider::Reply> {
         let url = Url::parse(&req.url).map_err(|_| CoreError::Invalid)?;
         let host = url.host_str().ok_or(CoreError::Invalid)?;
@@ -187,7 +163,7 @@ impl<R: Resolve + 'static> Http<R> {
         ips: &[IpAddr],
         req: provider::Request,
     ) -> Result<provider::Reply> {
-        let client = self.client_for_vetted(&url, ips)?;
+        let client = self.pinned(&url, ips)?;
         self.send_with_client(client, url, req).await
     }
 
@@ -287,7 +263,8 @@ impl<R: Resolve + 'static> Transport for Http<R> {
         Box::pin(async move {
             let base = Url::parse(url).map_err(|_| CoreError::Invalid)?;
             credentials.token_for(&base)?;
-            let client = self.client_for_vetted(&base, &pinned)?;
+            // Custom MCP connectors match legacy `createPublicFetch`: always direct + pinned.
+            let client = self.pinned(&base, &pinned)?;
             timeout(
                 Duration::from_secs(15),
                 mcp::probe(client, base, transport, credentials),
@@ -300,7 +277,7 @@ impl<R: Resolve + 'static> Transport for Http<R> {
         Box::pin(async move {
             let base = Url::parse(call.url).map_err(|_| CoreError::Invalid)?;
             call.credentials.token_for(&base)?;
-            let client = self.client_for_vetted(&base, &call.pinned)?;
+            let client = self.pinned(&base, &call.pinned)?;
             match timeout(
                 Duration::from_secs(45),
                 mcp::call(
@@ -365,9 +342,10 @@ impl<R: Resolve + 'static> Transport for Http<R> {
                     .ok_or(CoreError::Invalid)?;
                 let target = core_domain::domains::external_bots::net::address(location, true)?;
                 // Validate public destination before following GitHub's signed blob redirect,
-                // and NEVER forward the GitHub Authorization token to the blob host.
+                // keep the dynamic redirect target strictly direct + DNS-pinned, and NEVER
+                // forward the GitHub Authorization token to the blob host.
                 let blob_ips = connector_addresses(self, target.as_str(), false).await?;
-                let blob_client = self.client_for_vetted(&target, &blob_ips)?;
+                let blob_client = self.pinned(&target, &blob_ips)?;
                 let blob_resp = blob_client.get(target).send().await.map_err(network)?;
                 if blob_resp.status() == StatusCode::NOT_FOUND {
                     return Ok(None);

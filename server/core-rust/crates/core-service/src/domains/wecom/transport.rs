@@ -277,7 +277,6 @@ fn attachment_name(disposition: &str, image: bool) -> String {
 pub async fn download(file: &Value) -> Result<File> {
     let secret = text(&file["aeskey"], 128)?;
     let mut url = Url::parse(text(&file["url"], 8192)?).map_err(lost)?;
-    let proxy = core_domain::outbound::ProxyConfig::from_env();
     for _ in 0..=5 {
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
             return Err(CoreError::Forbidden);
@@ -296,12 +295,10 @@ pub async fn download(file: &Value) -> Result<File> {
         if addresses.is_empty() || !addresses.iter().all(|addr| public(addr.ip())) {
             return Err(CoreError::Forbidden);
         }
-        let builder = if let Some(proxy_url) = proxy.proxy_for(&url) {
-            core_domain::outbound::client_builder_for_proxy(proxy_url)?
-        } else {
-            core_domain::outbound::direct_client_builder().resolve_to_addrs(host, &addresses)
-        };
-        let client = builder.build().map_err(lost)?;
+        let client = core_domain::outbound::direct_client_builder()
+            .resolve_to_addrs(host, &addresses)
+            .build()
+            .map_err(lost)?;
         let mut r = client.get(url.clone()).send().await.map_err(lost)?;
         let h = |k: &str| {
             r.headers()
@@ -618,5 +615,26 @@ mod tests {
         ));
         stream.abort();
         peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_stays_direct_pinned_and_rejects_private_or_http_urls() {
+        let key = STANDARD.encode([7u8; 32]);
+        for bad_url in [
+            "http://example.com/file.bin",
+            "https://127.0.0.1/file.bin",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/file.bin",
+            "https://user:pass@example.com/file.bin",
+        ] {
+            let err = match download(&json!({"aeskey": key, "url": bad_url})).await {
+                Ok(_) => panic!("expected Forbidden for {bad_url}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, CoreError::Forbidden),
+                "expected Forbidden for {bad_url}, got {err:?}"
+            );
+        }
     }
 }
