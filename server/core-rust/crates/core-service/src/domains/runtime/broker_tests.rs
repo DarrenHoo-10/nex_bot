@@ -381,8 +381,8 @@ async fn queued_feishu_group_survives_deep_jobs_but_not_broken_lineage() {
         db.seed(&d.store, &d.ctx, &d.fence, r#"
             INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
              VALUES(app.current_wid(),'c','b','public','{"channel":"feishu","chatType":"group"}',1);
-            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id,task_id)
-             VALUES(app.current_wid(),'m','b','local-owner',1,'user','text','inbound','question',1,'c','t');
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id,task_id)
+             VALUES(app.current_wid(),'m','personal','b','local-owner',1,'user','message','inbound','question',1,'c','t');
             INSERT INTO app.agent_topic_inputs(wid,bot_id,client_id,request_hash,conversation_id,message_id,content,session_id,task_id,status)
              VALUES(app.current_wid(),'b','queued',repeat('f',64),'c','m','question','session','t','accepted');
             INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,client_id,created_at,state,conversation_id)
