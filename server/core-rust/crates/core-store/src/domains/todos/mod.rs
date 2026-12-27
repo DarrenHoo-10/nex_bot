@@ -20,6 +20,30 @@ impl<M: Send> PgTx<M> {
         }
         self.todo_views(today, None).await
     }
+    /// Whether an active owner todo references this attachment (optionally assigned to `bot`).
+    pub async fn todo_has_attachment(
+        &mut self,
+        attachment_id: &str,
+        bot: Option<&str>,
+    ) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT FROM app.todo_attachments ta
+                JOIN app.todos td ON td.wid=ta.wid AND td.id=ta.todo_id
+                WHERE ta.wid=$1 AND ta.attachment_id=$2
+                  AND td.workspace_id='personal' AND td.owner_user_id=$3
+                  AND td.deleted_at IS NULL
+                  AND ($4::text IS NULL OR td.bot_id=$4)
+            )",
+        )
+        .bind(self.context().wid())
+        .bind(attachment_id)
+        .bind(OWNER)
+        .bind(bot)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
     pub(in crate::domains) async fn todo_views(
         &mut self,
         today: &str,

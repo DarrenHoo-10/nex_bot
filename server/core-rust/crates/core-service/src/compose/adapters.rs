@@ -229,27 +229,10 @@ impl files::References<PgRead, PgWrite> for Links {
         row: &'a files::Record,
         bot: Option<&'a str>,
     ) -> Pending<'a, bool> {
-        Box::pin(async move {
-            let session = owner(tx.context())?.to_owned();
-            if bot.is_some_and(|id| id != row.file.bot_id)
-                || !tx.attachment_bot(&row.file.bot_id, false).await?
-            {
-                return Ok(false);
-            }
-            if let Some(message) = &row.message {
-                let rows = tx
-                    .message_attachments(&row.file.bot_id, std::slice::from_ref(message), true)
-                    .await?;
-                return Ok(rows.iter().any(|v| v.file.id == row.file.id));
-            }
-            if row.session == session {
-                return Ok(true);
-            }
-            Err(missing("D14 references / D10 D25 D27"))
-        })
+        Box::pin(super::attachments::visible(tx, row, bot))
     }
-    fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a files::Record) -> Pending<'a, bool> {
-        Box::pin(async { Err(missing("D14 references / D10 D25 D27")) })
+    fn retained<'a>(&'a self, tx: &'a mut PgWrite, row: &'a files::Record) -> Pending<'a, bool> {
+        Box::pin(super::attachments::retained(tx, row))
     }
     fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
         Box::pin(tx.cli_bytes())
@@ -257,16 +240,16 @@ impl files::References<PgRead, PgWrite> for Links {
     fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
         Box::pin(tx.cli_object(key))
     }
-    fn tool<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<files::Tool>> {
-        Box::pin(async { Err(missing("D14 tools / D08 runtime")) })
+    fn tool<'a>(&'a self, tx: &'a mut PgRead, id: &'a str) -> Pending<'a, Option<files::Tool>> {
+        Box::pin(super::attachments::tool(tx, id))
     }
     fn snapshot<'a>(
         &'a self,
-        _: &'a mut PgRead,
-        _: Option<&'a str>,
-        _: &'a str,
+        tx: &'a mut PgRead,
+        bot: Option<&'a str>,
+        path: &'a str,
     ) -> Pending<'a, Option<files::Snapshot>> {
-        Box::pin(async { Err(missing("D14 preview / D08 runtime")) })
+        Box::pin(super::attachments::snapshot(tx, bot, path))
     }
 }
 // D02 authorizes projected sessions and D06 owns model reassignment.

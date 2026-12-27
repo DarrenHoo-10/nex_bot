@@ -1,5 +1,6 @@
 //! One workspace per process. There is no default account or implicit job grant.
 mod adapters;
+mod attachments;
 mod channels;
 pub use channels::{ChannelKeys, Shared};
 pub mod admission;

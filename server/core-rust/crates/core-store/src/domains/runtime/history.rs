@@ -65,6 +65,44 @@ impl<M: Send> crate::postgres::PgTx<M> {
 }
 
 impl PgRead {
+    /// Preview metadata for `/api/preview?callId=...` (excludes scrubbed, deleted-bot,
+    /// forgotten, and group-execution tool calls).
+    pub async fn preview_tool_call(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<(String, String, String, i64, Option<String>)>> {
+        Ok(get!(
+            self,
+            "SELECT c.tool_name,c.status,c.arguments_json,c.created_at,c.result_json
+             FROM app.tool_calls c
+             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.retention_stage<2
+               AND NOT EXISTS(SELECT FROM app.bots b WHERE b.wid=c.wid AND b.id=c.bot_id AND b.status='deleted')
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=c.wid AND f.task_id=c.task_id)
+               AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE g.wid=c.wid AND g.task_id=c.task_id AND g.execution=1)",
+            id
+        ))
+    }
+
+    /// Recent visible `device.read` results for `/api/preview?path=...` fallback snapshots.
+    pub async fn recent_device_reads(
+        &mut self,
+        bot: Option<&str>,
+    ) -> Result<Vec<(String, Option<String>, String, i64)>> {
+        Ok(rows!(
+            self,
+            "SELECT c.arguments_json,c.result_json,c.target_id,c.created_at
+             FROM app.tool_calls c
+             WHERE c.wid=app.current_wid()
+               AND c.tool_name='device.read' AND c.status='succeeded' AND c.retention_stage=0
+               AND ($1::text IS NULL OR c.bot_id=$1)
+               AND NOT EXISTS(SELECT FROM app.bots b WHERE b.wid=c.wid AND b.id=c.bot_id AND b.status='deleted')
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=c.wid AND f.task_id=c.task_id)
+               AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE g.wid=c.wid AND g.task_id=c.task_id AND g.execution=1)
+             ORDER BY c.created_at DESC,c.legacy_seq DESC LIMIT 30",
+            bot
+        ))
+    }
+
     pub async fn live_inputs(&mut self, run: &Run, after: u64) -> Result<Vec<Input>> {
         let Some(task) = &run.task else {
             return Ok(vec![]);
