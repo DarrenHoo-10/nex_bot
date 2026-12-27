@@ -661,14 +661,15 @@ mod tests {
             assert_eq!(row, ("compact".into(), "succeeded".into(), Some(120), Some(30), Some(20)));
 
             // Switch connection to anthropic and verify Messages API + cache accounting.
-            sqlx::query(
+            let fence = job.claim(&store, &call()).await.unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
                 "UPDATE app.model_connections SET provider_id='anthropic', default_model='claude-3-7-sonnet'
-                 WHERE wid=$1 AND id='default'",
+                 WHERE wid=app.current_wid() AND id='default'",
             )
-            .bind(db.wid)
-            .execute(&db.admin)
-            .await
-            .unwrap();
+            .await;
             let out2 = summary
                 .complete(
                     db.wid,

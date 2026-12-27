@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-const DONE_REPORT_MAX_AGE_MS: i64 = 30 * 60 * 1000;
+const DONE_REPORT_MAX_AGE_MS: i64 = 12 * 60 * 60 * 1000;
 const ALERT_REPORT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
 const CLI_GRACE_MS: i64 = 20_000;
 
@@ -234,7 +234,12 @@ impl Authoritative {
                 } else {
                     "运行出错"
                 };
-                let cleaned = notification_text(masks, summary, false, false);
+                let reason = if job_state.as_deref() == Some("failed") {
+                    std::borrow::Cow::Owned(core_domain::domains::routines::failure(summary))
+                } else {
+                    std::borrow::Cow::Borrowed(summary)
+                };
+                let cleaned = notification_text(masks, &reason, false, false);
                 (true, format_error_line(&cleaned, fallback))
             } else if job && job_state.as_deref() == Some("question") {
                 let raw = job_question
@@ -381,18 +386,22 @@ impl Authoritative {
 
         let active = match phase.as_str() {
             "done" | "asked" => {
-                row.turn_ended_at >= since
+                !matches!(row.state.as_str(), "running" | "waiting")
+                    && row.turn_ended_at == since
                     && row.seen_at < since
                     && row.turn_reason.as_deref() != Some("interrupted")
             }
             "error" => {
-                row.turn_ended_at >= since
+                !matches!(row.state.as_str(), "running" | "waiting")
+                    && row.turn_ended_at == since
                     && row.seen_at < since
                     && row.turn_reason.as_deref() == Some("error")
             }
             "decide" => tx.push_cli_has_decide(&key, decision_id.as_deref()).await?,
             "needs_you" => {
-                row.state == "waiting" || tx.push_cli_has_pending_request(&key, at).await?
+                row.online
+                    && row.state == "waiting"
+                    && !tx.push_cli_has_any_pending_request(&key, at).await?
             }
             _ => false,
         };
@@ -632,13 +641,17 @@ impl Authoritative {
                     } else {
                         "运行出错"
                     };
+                    let raw = if row.state == "failed" {
+                        std::borrow::Cow::Owned(core_domain::domains::routines::failure(
+                            &row.summary,
+                        ))
+                    } else {
+                        std::borrow::Cow::Borrowed(row.summary.as_str())
+                    };
                     (
                         "error",
                         0,
-                        format_error_line(
-                            &notification_text(masks, &row.summary, false, false),
-                            fb,
-                        ),
+                        format_error_line(&notification_text(masks, &raw, false, false), fb),
                     )
                 }
                 "question" => {
@@ -745,7 +758,7 @@ impl Authoritative {
                     row.phase_since.unwrap_or(row.last_activity),
                     "需要你拍板决定".to_owned(),
                 ))
-            } else if row.state == "waiting" {
+            } else if row.state == "waiting" && !row.has_any_req {
                 Some((
                     "needs_you",
                     10,
@@ -940,7 +953,7 @@ fn notification_text(masks: &Masks, value: &str, question: bool, skip_hollow: bo
         .expect("bare conclusion")
     });
 
-    if value.is_empty() || masks.redact(value) != value || looks_sensitive(value) {
+    if value.is_empty() || masks.contains(value) || looks_sensitive(value) {
         return String::new();
     }
     let stripped = replace_all(&FENCE, value, " ");
@@ -984,7 +997,7 @@ fn notification_text(masks: &Masks, value: &str, question: bool, skip_hollow: bo
         return String::new();
     }
     let joined = lines.join("\n");
-    if joined != value && (masks.redact(&joined) != joined || looks_sensitive(&joined)) {
+    if joined != value && (masks.contains(&joined) || looks_sensitive(&joined)) {
         return String::new();
     }
 
@@ -1035,7 +1048,7 @@ fn notification_text(masks: &Masks, value: &str, question: bool, skip_hollow: bo
 
     if selected != value
         && selected != joined
-        && (masks.redact(&selected) != selected || looks_sensitive(&selected))
+        && (masks.contains(&selected) || looks_sensitive(&selected))
     {
         return String::new();
     }
@@ -1147,27 +1160,52 @@ fn mobile_session_title(masks: &Masks, title: &str) -> String {
 }
 
 fn mobile_device_subtitle(masks: &Masks, raw: &str, device_id: Option<&str>) -> Option<String> {
+    static EMAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\S+@\S+\.\S+").expect("device email regex"));
+    static IPV4: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("device ipv4 regex"));
+    static FQDN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}$").expect("fqdn regex"));
+    static TECH_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::with_flags(
+            r"^(?:dev|device|node|inst|session|sess|machine|host|client)[_-][0-9a-f-]{6,}$",
+            "i",
+        )
+        .expect("tech prefix regex")
+    });
+
     let raw = raw.trim();
     if raw.is_empty()
         || raw.contains(['/', '\\', ':'])
         || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || raw.contains('@')
+        || EMAIL.find(raw).is_some()
+        || IPV4.find(raw).is_some()
     {
         return None;
     }
-    let without_local = raw
-        .strip_suffix(".local")
-        .or_else(|| raw.strip_suffix(".LOCAL"))
-        .unwrap_or(raw)
-        .trim();
-    if without_local.is_empty() || uuid::Uuid::parse_str(without_local).is_ok() {
+    let without_local =
+        if raw.len() >= 6 && raw.as_bytes()[raw.len() - 6..].eq_ignore_ascii_case(b".local") {
+            raw[..raw.len() - 6].trim()
+        } else {
+            raw
+        };
+    if without_local.is_empty()
+        || FQDN.find(without_local).is_some()
+        || uuid::Uuid::parse_str(without_local).is_ok()
+    {
         return None;
     }
     if without_local.len() >= 12 && without_local.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    if TECH_PREFIX.find(without_local).is_some() {
+        return None;
+    }
     if device_id.is_some_and(|id| id == raw)
         && raw.len() >= 12
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         && raw.bytes().any(|b| b.is_ascii_digit())
     {
         return None;
@@ -1267,8 +1305,17 @@ fn request_preview(
     summary: &Value,
     extra: &Value,
 ) -> String {
-    if kind.starts_with("secret-") || tool.starts_with("secret.") {
-        return if kind == "secret-fill" {
+    let has_secret_extra = match &extra["secret"] {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    };
+    if tool.starts_with("nexbot:secret:")
+        || kind.starts_with("secret-")
+        || tool.starts_with("secret.")
+        || has_secret_extra
+    {
+        return if kind == "secret-fill" || tool == "nexbot:secret:fill" {
             "请填写密钥".to_owned()
         } else {
             "允许使用密钥吗？".to_owned()
@@ -1354,15 +1401,25 @@ mod tests {
     fn preview_redacts_secrets_strips_code_and_formats_approvals() {
         let mut masks = Masks::default();
         let form = core_domain::domains::vault::form(&json!({
-            "fields": [{"key": "token", "label": "令牌", "type": "password", "required": true}]
+            "fields": [
+                {"key": "token", "label": "令牌", "type": "password", "required": true},
+                {"key": "joined", "label": "拼接口令", "type": "password", "required": false}
+            ]
         }))
         .unwrap();
-        let values =
-            core_domain::domains::vault::merge(&form, &json!({"token": "topsecret-9988"}), None)
-                .unwrap();
+        let values = core_domain::domains::vault::merge(
+            &form,
+            &json!({"token": "topsecret-9988", "joined": "结论：secret9988"}),
+            None,
+        )
+        .unwrap();
         masks.include(&values);
         assert_eq!(
             notification_text(&masks, "token is topsecret-9988", false, false),
+            ""
+        );
+        assert_eq!(
+            notification_text(&masks, "结论：\nsecret9988", false, true),
             ""
         );
         assert_eq!(
@@ -1434,8 +1491,10 @@ mod tests {
                      INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id) VALUES
                        (app.current_wid(),'m-read','b1','local-owner',1,'assistant','message','answer:1','已读消息',{now},'t1','c1'),
                        (app.current_wid(),'m-unread','b1','local-owner',2,'assistant','message','answer:2','报表已整理完毕，结论：营收增长 12%。',{now},'t1','c1');
-                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
-                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','mac','1','bound','[]',1,1);
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'11111111-1111-1111-1111-111111111111');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','11111111-1111-1111-1111-111111111111');
                      INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
                        VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','修复登录页','waiting',{now},1,{now});
                      INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at)
@@ -1580,6 +1639,1130 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cli_filters_stale_turns_team_held_waiting_and_subsession_or_worker_cards() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[7; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary":"读取配置"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','办公电脑','macos','1','bound','[]',1,1,'22222222-2222-2222-2222-222222222222');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','22222222-2222-2222-2222-222222222222');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,derived,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev1:pi:turn','dev1','pi','turn','','/src','主会话','idle',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:held','dev1','pi','held','','/src','托管会话','waiting',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:derived','dev1','pi','derived','','/src','派生会话','waiting',true,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:side','dev1','pi','side','','/src','侧会话','waiting',false,{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:worker','dev1','pi','worker','','/src','工人会话','waiting',false,{now},1,{now});
+                     INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_reason,seen_at)
+                       VALUES(app.current_wid(),'dev1:pi:turn','personal','local-owner','done',2000,2000,'end',500);
+                     INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,kind,created_at,updated_at)
+                       VALUES(app.current_wid(),'wb-side','dev1:pi:side','dev1','pi','side',1,1);
+                     INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'tr-1','dev1:pi:turn','dev1','协作','/src','{{}}','active',1,1);
+                     INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'tw-1','tr-1','w1','pi','dev1','dev1:pi:worker','/src','default','active',1,1);
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,team_held,created_at,expires_at) VALUES
+                       (app.current_wid(),'req-held','dev1:pi:held','permission','read','{req_summary}','pending',true,{now},{exp}),
+                       (app.current_wid(),'card-derived','dev1:pi:derived','permission','read','{req_summary}','pending',false,{now},{exp}),
+                       (app.current_wid(),'card-side','dev1:pi:side','permission','read','{req_summary}','pending',false,{now},{exp}),
+                       (app.current_wid(),'card-worker','dev1:pi:worker','permission','read','{req_summary}','pending',false,{now},{exp});"
+                ),
+            )
+            .await;
+
+            let token = "ef".repeat(32);
+            let live_token = "01".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": false,
+                    "activityCliEnabled": true,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            // 1. Stale turn (since=1000 != turn_ended_at=2000) is suppressed; exact turn (2000) fires while idle.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev1:pi:turn:done:1000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call()
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev1:pi:turn:done:2000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call()
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            // Once a new turn starts (state='running'), even exact turn_ended_at=2000 is suppressed.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.cli_agent_sessions SET state='running' WHERE wid=app.current_wid() AND key='dev1:pi:turn'",
+            )
+            .await;
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev1:pi:turn:done:2000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call()
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 2. Waiting session with only a team_held request does NOT trigger needs_you alert or Live Activity waiting.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev1:pi:held:needs_you:1000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call()
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("activity renders");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            assert_eq!(act_json["aps"]["content-state"]["waiting"], 0);
+
+            // 3. Derived sub-session, side workbench, and team worker cards are all blocked.
+            for card in ["card:card-derived", "card:card-side", "card:card-worker"] {
+                assert!(
+                    reader
+                        .current(
+                            &job,
+                            &PushRef {
+                                event: card.into(),
+                                ..base.clone()
+                            },
+                            "sess-1",
+                            &sounds,
+                            &call()
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{card} must be filtered"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lock_screen_redacts_ips_fqdns_tech_hosts_failed_job_errors_and_secret_cards() {
+        let mut masks = Masks::default();
+        let form = core_domain::domains::vault::form(&json!({
+            "fields": [{"key": "token", "label": "令牌", "type": "password", "required": true}]
+        }))
+        .unwrap();
+        let values =
+            core_domain::domains::vault::merge(&form, &json!({"token": "secret-val-9988"}), None)
+                .unwrap();
+        masks.include(&values);
+
+        // 1. Device subtitle drops IPv4, FQDN, technical prefixes, emails, and vault secrets.
+        for bad in [
+            "10.0.1.24",
+            "192.168.1.5",
+            "Mac 10.20.30.40",
+            "build.internal.example",
+            "dev-a1b2c3d4",
+            "node_deadbeef",
+            "host-012345",
+            "client-abcdef",
+            "ops@corp.example",
+            "secret-val-9988",
+        ] {
+            assert_eq!(mobile_device_subtitle(&masks, bad, None), None, "{bad}");
+        }
+        assert_eq!(
+            mobile_device_subtitle(&masks, "Office MacBook.local", None).as_deref(),
+            Some("Office MacBook")
+        );
+        for (input, expected) in [
+            ("开发机1", Some("开发机1")),
+            ("我的iPad", Some("我的iPad")),
+            ("办公室iMac", Some("办公室iMac")),
+            ("开发机1.local", Some("开发机1")),
+            ("办公电脑.LOCAL", Some("办公电脑")),
+        ] {
+            assert_eq!(
+                mobile_device_subtitle(&masks, input, None).as_deref(),
+                expected,
+                "{input}"
+            );
+        }
+
+        // 2. extra["secret"] == true suppresses card summary even on non-secret kind/tool.
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "read",
+                &json!({"summary": "读取数据库密码"}),
+                &json!({"secret": true}),
+            ),
+            "允许使用密钥吗？"
+        );
+
+        // 3. Failed background job reports normalize raw upstream errors before APNs alert & Live Activity.
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[8; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[8; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','财务助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','local-owner',0,2);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                       VALUES(app.current_wid(),'c1','b1','local-owner','open','后台任务');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+                       VALUES(app.current_wid(),'t1','b1','local-owner','c1','failed',{now},{exp},{now});
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
+                       VALUES(app.current_wid(),'j1','b1','c1','拉取账单','{{}}','job:1',1);
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id)
+                       VALUES(app.current_wid(),'m-fail','b1','local-owner',1,'system','error','job-report:rep1','后台任务「拉取账单」\nHTTP 502 ECONNREFUSED internal-upstream.local',{now},'t1','c1');
+                     INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
+                       VALUES(app.current_wid(),'rep1','j1','t1','failed','HTTP 502 ECONNREFUSED internal-upstream.local',0,'m-fail',{now});"
+                ),
+            )
+            .await;
+
+            let token = "23".repeat(32);
+            let live_token = "45".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": true,
+                    "activityCliEnabled": false,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": false,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+
+            let alert = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: "reply:m-fail".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("failed job alert renders");
+            let alert_json: Value = serde_json::from_str(&alert.body).unwrap();
+            let alert_body = alert_json["aps"]["alert"]["body"].as_str().unwrap();
+            assert!(!alert_body.contains("ECONNREFUSED"));
+            assert!(!alert_body.contains("internal-upstream"));
+            assert!(!alert_body.is_empty());
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("live activity renders");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let preview = act_json["aps"]["content-state"]["items"][0]["preview"]
+                .as_str()
+                .unwrap();
+            assert!(!preview.contains("ECONNREFUSED"));
+            assert!(!preview.contains("internal-upstream"));
+            assert!(!preview.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn external_group_child_conversations_are_filtered_from_apns_and_live_activity() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[9; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[9; 32], None).unwrap();
+            let digest = "b".repeat(64);
+            let now = now_ms();
+            let exp = now + 600_000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','协作助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','local-owner',0,5);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
+                       (app.current_wid(),'c-group-root','b1','local-owner','open','外部群'),
+                       (app.current_wid(),'c-group-apr','b1','local-owner','open','群子审批'),
+                       (app.current_wid(),'c-group-run','b1','local-owner','open','群子任务'),
+                       (app.current_wid(),'c-group-rep','b1','local-owner','open','群子报告'),
+                       (app.current_wid(),'c-pub-root','b1','local-owner','open','公开话题'),
+                       (app.current_wid(),'c-pub-routine','b1','local-owner','open','公开例行'),
+                       (app.current_wid(),'c-priv-root','b1','local-owner','open','私聊话题'),
+                       (app.current_wid(),'c-priv-rep','b1','local-owner','open','私聊子报告');
+                     INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,read_seq,created_at) VALUES
+                       (app.current_wid(),'c-group-root','b1','private','{{\"chatType\":\"group\"}}',0,1),
+                       (app.current_wid(),'c-pub-root','b1','public','{{}}',0,1),
+                       (app.current_wid(),'c-priv-root','b1','private','{{\"chatType\":\"p2p\"}}',0,1);
+                     INSERT INTO app.agent_topic_children(wid,conversation_id,root_conversation_id) VALUES
+                       (app.current_wid(),'c-group-apr','c-group-root'),
+                       (app.current_wid(),'c-group-run','c-group-root'),
+                       (app.current_wid(),'c-group-rep','c-group-root'),
+                       (app.current_wid(),'c-pub-routine','c-pub-root'),
+                       (app.current_wid(),'c-priv-rep','c-priv-root');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at) VALUES
+                       (app.current_wid(),'t-ext-apr','b1','local-owner','c-group-apr','running',{now},{exp},NULL),
+                       (app.current_wid(),'t-ext-run','b1','local-owner','c-group-run','running',{now},{exp},NULL),
+                       (app.current_wid(),'t-ext-rep','b1','local-owner','c-group-rep','succeeded',{now},{exp},{now}),
+                       (app.current_wid(),'t-pub-routine','b1','local-owner','c-pub-routine','succeeded',{now},{exp},{now}),
+                       (app.current_wid(),'t-priv-rep','b1','local-owner','c-priv-rep','succeeded',{now},{exp},{now});
+                     INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                       VALUES(app.current_wid(),'rs-ext','personal','local-owner','c-group-apr','b1','k','1','1','active',1);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+                       VALUES(app.current_wid(),'run-ext','t-ext-apr','personal','local-owner','c-group-apr','b1','rs-ext',1,'w','m',1,'m','active',1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+                       VALUES(app.current_wid(),'tc-ext','t-ext-apr','run-ext','personal','local-owner','c-group-apr','b1','rs-ext','e1','p1','device.exec','1','device','dev1','{{}}','{{}}','{digest}','awaiting_approval',{now});
+                     INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at,version)
+                       VALUES(app.current_wid(),'apr-ext','tc-ext','personal','local-owner','{digest}',1,'pending',{now},{exp},1);
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at) VALUES
+                       (app.current_wid(),'j-ext-run','b1','c-group-run','群后台运行中','{{}}','job:ext-run',1),
+                       (app.current_wid(),'j-ext-rep','b1','c-group-rep','群后台报告','{{}}','job:ext-rep',1),
+                       (app.current_wid(),'j-priv-rep','b1','c-priv-rep','私聊后台报告','{{}}','job:priv-rep',1);
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id) VALUES
+                       (app.current_wid(),'m-ext-rep','b1','local-owner',1,'assistant','message','job-report:rep-ext','外部群子任务结论',{now},'t-ext-rep','c-group-rep'),
+                       (app.current_wid(),'m-pub-routine','b1','local-owner',2,'assistant','message','routine-report:ro-pub','公开话题例行报告',{now},'t-pub-routine','c-pub-routine'),
+                       (app.current_wid(),'m-priv-rep','b1','local-owner',3,'assistant','message','job-report:rep-priv','私聊子任务整理完成，结论：正常。',{now},'t-priv-rep','c-priv-rep');
+                     INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at) VALUES
+                       (app.current_wid(),'rep-ext','j-ext-rep','t-ext-rep','ready','外部群子任务结论',0,'m-ext-rep',{now}),
+                       (app.current_wid(),'rep-priv','j-priv-rep','t-priv-rep','ready','私聊子任务整理完成，结论：正常。',0,'m-priv-rep',{now});"
+                ),
+            )
+            .await;
+
+            let token = "67".repeat(32);
+            let live_token = "89".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": true,
+                    "activityCliEnabled": false,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": false,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            // External group / public child alerts are all suppressed.
+            for event in ["approval:apr-ext", "reply:m-ext-rep", "reply:m-pub-routine"] {
+                assert!(
+                    reader
+                        .current(
+                            &job,
+                            &PushRef {
+                                event: event.into(),
+                                ..base.clone()
+                            },
+                            "sess-1",
+                            &sounds,
+                            &call(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{event} from external child conversation must be filtered"
+                );
+            }
+
+            // Private child conversation still renders APNs alert and Live Activity.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "reply:m-priv-rep".into(),
+                            ..base
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("live activity renders");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let items = act_json["aps"]["content-state"]["items"]
+                .as_array()
+                .unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["key"], "bot:b1:report:m-priv-rep");
+            assert_eq!(act_json["aps"]["content-state"]["waiting"], 0);
+            assert_eq!(act_json["aps"]["content-state"]["working"], 0);
+            assert_eq!(act_json["aps"]["content-state"]["unread"], 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn nexbot_secret_cards_and_extra_secret_hide_summary_on_lock_screen() {
+        let masks = Masks::default();
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "nexbot:secret:confirm",
+                &json!({"summary": "允许读取生产数据库密钥"}),
+                &json!({"binding": "b-1"}),
+            ),
+            "允许使用密钥吗？"
+        );
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "nexbot:secret:fill",
+                &json!({"summary": "填写第三方登录凭证"}),
+                &Value::Null,
+            ),
+            "请填写密钥"
+        );
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "nexbot:secret:reveal",
+                &json!({"summary": "查看明文令牌"}),
+                &Value::Null,
+            ),
+            "允许使用密钥吗？"
+        );
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "read",
+                &json!({"summary": "查看机密配置"}),
+                &json!({"secret": {"id": "sec-1", "name": "prod-key"}}),
+            ),
+            "允许使用密钥吗？"
+        );
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "read",
+                &json!({"summary": "读取普通说明"}),
+                &json!({"secret": false}),
+            ),
+            "允许读取文件：读取普通说明"
+        );
+
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[10; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[10; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let confirm_summary = cipher
+                .encrypt_json(&json!({"summary": "读取机密凭据列表"}))
+                .unwrap();
+            let confirm_opts = cipher.encrypt_json(&json!({"binding": "bind-1"})).unwrap();
+            let fill_summary = cipher
+                .encrypt_json(&json!({"summary": "录入新 API 密钥"}))
+                .unwrap();
+            let extra_summary = cipher
+                .encrypt_json(&json!({"summary": "访问隐藏凭据内容"}))
+                .unwrap();
+            let extra_opts = cipher
+                .encrypt_json(&json!({"secret": {"id": "sec-2"}}))
+                .unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'33333333-3333-3333-3333-333333333333');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','33333333-3333-3333-3333-333333333333');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+                       VALUES(app.current_wid(),'dev1:pi:s1','dev1','pi','s1','','/src','排查脚本','waiting',{now},1,{now});
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at) VALUES
+                       (app.current_wid(),'card-confirm','dev1:pi:s1','permission','nexbot:secret:confirm','{confirm_summary}','{confirm_opts}','pending',{now},{exp}),
+                       (app.current_wid(),'card-fill','dev1:pi:s1','permission','nexbot:secret:fill','{fill_summary}',NULL,'pending',{now},{exp}),
+                       (app.current_wid(),'card-extra','dev1:pi:s1','permission','read','{extra_summary}','{extra_opts}','pending',{now},{exp});"
+                ),
+            )
+            .await;
+
+            let token = "aa".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            for (event, expected, leaked) in [
+                ("card:card-confirm", "允许使用密钥吗？", "读取机密凭据列表"),
+                ("card:card-fill", "请填写密钥", "录入新 API 密钥"),
+                ("card:card-extra", "允许使用密钥吗？", "访问隐藏凭据内容"),
+            ] {
+                let payload = reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: event.into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .expect("secret card renders fixed copy");
+                let body_json: Value = serde_json::from_str(&payload.body).unwrap();
+                let body = body_json["aps"]["alert"]["body"].as_str().unwrap();
+                assert_eq!(body, expected, "{event}");
+                assert!(!body.contains(leaked), "{event} leaked summary");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn done_job_reports_stay_visible_for_12h_and_fetch_failed_normalizes() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[11; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[11; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let two_hours_ago = now - 2 * 60 * 60 * 1000;
+            let thirteen_hours_ago = now - 13 * 60 * 60 * 1000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','财务助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','local-owner',0,4);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
+                       (app.current_wid(),'c-2h','b1','local-owner','open','两小时前任务'),
+                       (app.current_wid(),'c-13h','b1','local-owner','open','十三小时前任务'),
+                       (app.current_wid(),'c-fail','b1','local-owner','open','失败任务');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at) VALUES
+                       (app.current_wid(),'t-2h','b1','local-owner','c-2h','succeeded',{two_hours_ago},{exp},{two_hours_ago}),
+                       (app.current_wid(),'t-13h','b1','local-owner','c-13h','succeeded',{thirteen_hours_ago},{exp},{thirteen_hours_ago}),
+                       (app.current_wid(),'t-fail','b1','local-owner','c-fail','failed',{now},{exp},{now});
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at) VALUES
+                       (app.current_wid(),'j-2h','b1','c-2h','日终对账','{{}}','job:2h',1),
+                       (app.current_wid(),'j-13h','b1','c-13h','昨日汇总','{{}}','job:13h',1),
+                       (app.current_wid(),'j-fail','b1','c-fail','行情拉取','{{}}','job:fail',1);
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id) VALUES
+                       (app.current_wid(),'m-2h','b1','local-owner',1,'assistant','message','job-report:rep-2h','对账已完成，结论：账实相符。',{two_hours_ago},'t-2h','c-2h'),
+                       (app.current_wid(),'m-13h','b1','local-owner',2,'assistant','message','job-report:rep-13h','昨日汇总已完成，结论：正常。',{thirteen_hours_ago},'t-13h','c-13h'),
+                       (app.current_wid(),'m-fail','b1','local-owner',3,'system','error','job-report:rep-fail','后台任务「行情拉取」\nfetch failed: upstream 10.0.0.5',{now},'t-fail','c-fail');
+                     INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at) VALUES
+                       (app.current_wid(),'rep-2h','j-2h','t-2h','ready','对账已完成，结论：账实相符。',0,'m-2h',{two_hours_ago}),
+                       (app.current_wid(),'rep-13h','j-13h','t-13h','ready','昨日汇总已完成，结论：正常。',0,'m-13h',{thirteen_hours_ago}),
+                       (app.current_wid(),'rep-fail','j-fail','t-fail','failed','fetch failed: upstream 10.0.0.5',0,'m-fail',{now});"
+                ),
+            )
+            .await;
+
+            let token = "bb".repeat(32);
+            let live_token = "cc".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": true,
+                    "activityCliEnabled": false,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": false,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+
+            let alert = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: "reply:m-fail".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("failed job alert renders");
+            let alert_json: Value = serde_json::from_str(&alert.body).unwrap();
+            assert_eq!(alert_json["aps"]["alert"]["body"], "模型连接异常");
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("live activity renders");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let items = act_json["aps"]["content-state"]["items"]
+                .as_array()
+                .unwrap();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0]["key"], "bot:b1:report:m-fail");
+            assert_eq!(items[0]["phase"], "error");
+            assert_eq!(items[0]["preview"], "模型连接异常");
+            assert_eq!(items[1]["key"], "bot:b1:report:m-2h");
+            assert_eq!(items[1]["phase"], "done");
+            assert_eq!(act_json["aps"]["content-state"]["waiting"], 1);
+            assert_eq!(act_json["aps"]["content-state"]["unread"], 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cli_needs_you_suppresses_when_card_pending_or_device_offline() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[12; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[12; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary": "读取文件"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection) VALUES
+                       (app.current_wid(),'dev-on','personal','local-owner','在线开发机','macos','1','bound','[]',1,1,'44444444-4444-4444-4444-444444444444'),
+                       (app.current_wid(),'dev-off','personal','local-owner','离线开发机','macos','1','bound','[]',1,1,'55555555-5555-5555-5555-555555555555');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev-on','44444444-4444-4444-4444-444444444444');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev-on:pi:has-card','dev-on','pi','has-card','','/src','有卡会话','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev-on:pi:bare-wait','dev-on','pi','bare-wait','','/src','纯等待会话','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev-off:pi:offline-wait','dev-off','pi','offline-wait','','/src','离线会话','waiting',{now},1,{now});
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at) VALUES
+                       (app.current_wid(),'card-on','dev-on:pi:has-card','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'card-off','dev-off:pi:offline-wait','permission','read','{req_summary}','pending',{now},{exp});"
+                ),
+            )
+            .await;
+
+            let token = "dd".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            // 1. Online session with a visible pending card pushes the card only, never a duplicate generic needs_you.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "card:card-on".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "dev-on:pi:has-card:needs_you:1000".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            // 2. Online waiting session with NO pending requests pushes generic needs_you.
+            let bare = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        event: "dev-on:pi:bare-wait:needs_you:1000".into(),
+                        ..base.clone()
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("online waiting session without cards renders needs_you");
+            let bare_json: Value = serde_json::from_str(&bare.body).unwrap();
+            assert_eq!(bare_json["aps"]["alert"]["body"], "需要你确认一下");
+
+            // 3. Offline device (missing cli_links) suppresses both card and needs_you.
+            for event in [
+                "card:card-off",
+                "dev-off:pi:offline-wait:needs_you:1000",
+            ] {
+                assert!(
+                    reader
+                        .current(
+                            &job,
+                            &PushRef {
+                                event: event.into(),
+                                ..base.clone()
+                            },
+                            "sess-1",
+                            &sounds,
+                            &call(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "offline event {event} must be suppressed"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cli_mobile_notify_filters_dispatches_detached_segments_and_team_bot_fork_ops() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[13; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[13; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary": "执行操作"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','助手',1);
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'66666666-6666-6666-6666-666666666666');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','66666666-6666-6666-6666-666666666666');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev1:pi:root','dev1','pi','root','','/src','主会话','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:disp','dev1','pi','disp','','/src','派发会话','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:oldseg','dev1','pi','oldseg','','/src','离队旧段','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:teamop','dev1','pi','teamop','','/src','团队启动','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:botop','dev1','pi','botop','','/src','助手启动','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:forkop','dev1','pi','forkop','','/src','分叉启动','waiting',{now},1,{now});
+                     INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,kind,created_at,updated_at)
+                       VALUES(app.current_wid(),'wb-main','dev1:pi:root','dev1','pi','main',1,1);
+                     INSERT INTO app.cli_agent_workbench_segments(wid,workbench_id,seq,session_key,account_name,transition,created_at) VALUES
+                       (app.current_wid(),'wb-main',1,'dev1:pi:oldseg','a1','initial',1),
+                       (app.current_wid(),'wb-main',2,'dev1:pi:root','a2','handoff',2);
+                     INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at)
+                       VALUES(app.current_wid(),'bd-1','b1','dev1:pi:disp','后台派发','running',{now},{now},{now});
+                     INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at) VALUES
+                       (app.current_wid(),'op-root','dev1','dev1:pi:root','start','{{\"forkFrom\":null}}','succeeded','user',1),
+                       (app.current_wid(),'op-team','dev1','dev1:pi:teamop','start','{{}}','succeeded','team:run-1',1),
+                       (app.current_wid(),'op-bot','dev1','dev1:pi:botop','start','{{}}','succeeded','bot:b1',1),
+                       (app.current_wid(),'op-fork','dev1','dev1:pi:forkop','start','{{\"forkFrom\":\"dev1:pi:root\"}}','succeeded','user',1);
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at) VALUES
+                       (app.current_wid(),'c-root','dev1:pi:root','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-disp','dev1:pi:disp','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-oldseg','dev1:pi:oldseg','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-teamop','dev1:pi:teamop','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-botop','dev1:pi:botop','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-forkop','dev1:pi:forkop','permission','read','{req_summary}','pending',{now},{exp});"
+                ),
+            )
+            .await;
+
+            let token = "ee".repeat(32);
+            let live_token = "ff".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": false,
+                    "activityCliEnabled": true,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            // Positive control: active root session (even with forkFrom: null) renders card & Live Activity.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "card:c-root".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            // Dispatched, detached-segment, team-started, bot-started, and forked sessions are all blocked.
+            for card in [
+                "card:c-disp",
+                "card:c-oldseg",
+                "card:c-teamop",
+                "card:c-botop",
+                "card:c-forkop",
+            ] {
+                assert!(
+                    reader
+                        .current(
+                            &job,
+                            &PushRef {
+                                event: card.into(),
+                                ..base.clone()
+                            },
+                            "sess-1",
+                            &sounds,
+                            &call(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{card} must be blocked by mobile-notify rules"
+                );
+            }
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("activity renders root only");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let items = act_json["aps"]["content-state"]["items"]
+                .as_array()
+                .unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["key"], "dev1:pi:root");
         })
         .await;
     }
