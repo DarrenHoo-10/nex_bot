@@ -270,6 +270,7 @@ mod tests {
             cipher: Arc::new(WorkspaceCipher::from_root(root, None).unwrap()),
             vault: Arc::new(VaultKey::from_root(root, None).unwrap()),
             zone: "Asia/Shanghai".into(),
+            allowed_private_model_hosts: vec![],
         }
     }
 

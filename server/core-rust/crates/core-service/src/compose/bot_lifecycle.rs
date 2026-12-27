@@ -251,6 +251,7 @@ mod tests {
                 cipher: Arc::new(WorkspaceCipher::from_root(&[9; 32], None).unwrap()),
                 vault: Arc::new(core_domain::domains::vault::VaultKey::from_root(&[9; 32], None).unwrap()),
                 zone: "Asia/Shanghai".into(),
+                allowed_private_model_hosts: vec![],
             });
             links.runtime.set(Arc::downgrade(&ws)).unwrap();
             let (dir, log) = open_journal(&db);

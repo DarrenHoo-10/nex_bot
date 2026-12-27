@@ -90,6 +90,57 @@ fn addresses_match_legacy_modes() {
     assert!(endpoint(&json!("https://10.0.0.1"), &Network::Local, Purpose::Save).is_ok());
     assert!(endpoint(&json!("http://10.0.0.1"), &Network::Local, Purpose::Save).is_err());
 }
+
+#[test]
+fn allowed_private_hosts_parser_matches_legacy_rules() {
+    use network::parse_allowed_private_hosts;
+    assert_eq!(parse_allowed_private_hosts(""), Vec::<String>::new());
+    assert_eq!(
+        parse_allowed_private_hosts("  , \t\n "),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        parse_allowed_private_hosts(
+            "Relay-B.Example.ORG., relay-a.example.org, relay-b.example.org\t\nRelay-A.Example.Org.."
+        ),
+        vec![
+            "relay-a.example.org".to_owned(),
+            "relay-b.example.org".to_owned(),
+        ]
+    );
+    let long_host = format!("{}.example.org", "a".repeat(245));
+    assert!(long_host.len() > 253);
+    let rejected = [
+        "localhost",
+        "sub.localhost",
+        "service.local",
+        "service.internal",
+        "router.home.arpa",
+        "box.localdomain",
+        "singlelabel",
+        "127.0.0.1",
+        "10.0.0.1",
+        "8.8.8.8",
+        "0177.0.0.1",
+        "2130706433",
+        "0x08080808",
+        "::1",
+        "[::1]",
+        "2001:4860:4860::8888",
+        "*.example.org",
+        "https://relay.example.org",
+        "relay.example.org:443",
+        "relay.example.org/v1",
+        "user@relay.example.org",
+        &long_host,
+    ]
+    .join(", ");
+    assert_eq!(parse_allowed_private_hosts(&rejected), Vec::<String>::new());
+    assert_eq!(
+        parse_allowed_private_hosts(&format!("{rejected}, valid-1.example.test.")),
+        vec!["valid-1.example.test".to_owned()]
+    );
+}
 #[test]
 fn limits_rank_preserve_budget_and_ignore_invalid_updates() {
     let scope = limits::Scope::parse(

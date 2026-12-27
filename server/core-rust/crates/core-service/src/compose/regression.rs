@@ -41,8 +41,9 @@ async fn job_questions_keep_the_todo_running_on_initial_and_followup_rounds() {
             public_core: "core".into(),
             workspace_core: "personal".into(),
             cipher: Arc::new(WorkspaceCipher::from_root(&[8;32],None).unwrap()),
-            vault: Arc::new(VaultKey::from_root(&[8;32],None).unwrap()),
+            vault: Arc::new(VaultKey::from_root(&[8; 32], None).unwrap()),
             zone: "Asia/Shanghai".into(),
+            allowed_private_model_hosts: vec![],
         };
         db.seed(&store, &ctx, &fence, r#"
             INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
@@ -200,4 +201,127 @@ async fn stock_bot_routes_require_the_current_delegation_without_a_native_projec
         assert!(read().await.is_err());
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn allowed_private_model_hosts_shared_between_models_and_runtime() {
+    use core_domain::domains::{models::network, runtime::Candidate};
+    isolated(|db| async move {
+        let store = db.store().await;
+        let hosts = network::parse_allowed_private_hosts(
+            "Model-Relay.Example.ORG., localhost, 127.0.0.1, other-relay.example.org",
+        );
+        assert_eq!(
+            hosts,
+            vec![
+                "model-relay.example.org".to_owned(),
+                "other-relay.example.org".to_owned(),
+            ]
+        );
+        let links = Arc::new(
+            links(&db, store.clone()).with_allowed_private_model_hosts(hosts.clone()),
+        );
+        let files = Arc::new(links.files(WorkspaceCipher::from_root(&[8; 32], None).unwrap()));
+        let models = links.models(files);
+        let ports = Workspace {
+            bots: links.clone(),
+            tools: Arc::new(tools::Registry::new().unwrap()),
+            origin: "http://127.0.0.1".into(),
+            devices: Default::default(),
+            public_core: "core".into(),
+            workspace_core: "personal".into(),
+            cipher: Arc::new(WorkspaceCipher::from_root(&[8; 32], None).unwrap()),
+            vault: Arc::new(VaultKey::from_root(&[8; 32], None).unwrap()),
+            zone: "Asia/Shanghai".into(),
+            allowed_private_model_hosts: hosts.clone(),
+        };
+
+        let ctx = job_context(&links.auth).await.unwrap();
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+             INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+             INSERT INTO app.memberships(wid,workspace_id,user_id,status)
+                 VALUES(app.current_wid(),'personal','local-owner','active');
+             INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
+                 VALUES(app.current_wid(),'sess-1','personal','local-owner','native-v1',9007199254740991,1);
+             INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,instructions,status)
+                 VALUES(app.current_wid(),'b','personal','local-owner','Bot','','active');
+             INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id)
+                 VALUES(app.current_wid(),'conv','b','local-owner','open','personal');",
+        )
+        .await;
+
+        let owner_session = Session {
+            id: "sess-1".into(),
+            version: 1,
+        };
+        let key = Key::new(&random::<32>().unwrap()).unwrap();
+        let target = RouteTarget {
+            wid: db.wid,
+            target: Target::Workspace,
+        };
+        let env = envelope(
+            target,
+            1,
+            Uuid::new_v4(),
+            Some(&owner_session),
+            "GET /api/models".into(),
+            "/api/models",
+        )
+        .unwrap();
+        let proof = key.sign(&env).unwrap();
+        struct OwnerGrant(Session);
+        impl GrantVerifier for OwnerGrant {
+            async fn verify(&self, v: Verification<'_>, _: &Call) -> Result<Grant> {
+                let target = RouteTarget {
+                    wid: v.envelope.wid,
+                    target: Target::Workspace,
+                };
+                Ok(v.grant(
+                    target,
+                    Principal::User("local-owner".into()),
+                    Default::default(),
+                    1,
+                    Some(self.0.clone()),
+                ))
+            }
+        }
+        let owner_ctx = OwnerGrant(owner_session)
+            .check(proof.signed(), "GET", RouteId("/api/models"), &call())
+            .await
+            .unwrap();
+
+        let mut read = store.read(&owner_ctx).await.unwrap();
+        let account = models.links.authorize_read(&mut read, None).await.unwrap();
+        assert!(
+            account.network
+                == network::Network::Public {
+                    exceptions: hosts.clone()
+                }
+        );
+        drop(read);
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let opts = ports
+            .run_options(
+                &mut tx,
+                &Candidate {
+                    conversation: "conv".into(),
+                    bot: "b".into(),
+                    task: None,
+                    runtime: "rs".into(),
+                    selection: serde_json::Value::Null,
+                    reason: None,
+                    estimate: 0,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(opts.allowed_private_model_hosts, hosts);
+    })
+    .await;
 }

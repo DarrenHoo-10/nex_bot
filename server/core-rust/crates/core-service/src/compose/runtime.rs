@@ -142,6 +142,7 @@ pub(super) fn install(
     workspace_core: String,
     origin: String,
     bots: Arc<super::adapters::Links>,
+    allowed_private_model_hosts: Vec<String>,
 ) -> Result<http::AppState> {
     let node = if cfg!(windows) { "node.exe" } else { "node" };
     let default_node = std::env::var_os("PATH").and_then(|path| {
@@ -172,6 +173,7 @@ pub(super) fn install(
         cipher: state.service()?,
         vault: state.service()?,
         zone: zone.clone(),
+        allowed_private_model_hosts,
     });
     let reaper = Reaper::new().map_err(|_| CoreError::MissingService)?;
     let pdf = PdfReader::new(executable.clone(), pdf_script, reaper.clone());

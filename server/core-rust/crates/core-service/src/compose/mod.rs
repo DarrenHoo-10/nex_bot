@@ -509,12 +509,12 @@ async fn compose(
     )
     .with_service(cipher)
     .with_service(domains::teams::TeamLogins(Box::new(adapters::TeamOwner)));
-    let links = Arc::new(adapters::Links::new(
-        auth.clone(),
-        origin.clone(),
-        state.service()?,
-        store,
-    )?);
+    let allowed_private_model_hosts =
+        core_domain::domains::models::network::allowed_private_hosts_from_env();
+    let links = Arc::new(
+        adapters::Links::new(auth.clone(), origin.clone(), state.service()?, store)?
+            .with_allowed_private_model_hosts(allowed_private_model_hosts.clone()),
+    );
     let mut files = links.files(files_key);
     files.objects = domains::attachments::oss::Oss::from_environment(&workspace_core)?;
     let state = runtime::install(
@@ -523,6 +523,7 @@ async fn compose(
         workspace_core.clone(),
         origin.clone(),
         links.clone(),
+        allowed_private_model_hosts,
     )?;
     let mut sync = links.sync(workspace_core);
     let ports = state.service::<Arc<core_store::domains::runtime::bridge::Workspace>>()?;

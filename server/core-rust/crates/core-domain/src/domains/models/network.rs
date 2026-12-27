@@ -94,6 +94,37 @@ pub fn private_name(host: &str) -> bool {
         .iter()
         .any(|s| h.ends_with(s))
 }
+
+/// Parses a comma/whitespace-separated list of exact public DNS hostnames
+/// exempted from private-IP DNS rejection for model endpoints only, matching
+/// legacy `parseAllowedPrivateHosts` (`net-guard.ts`). Rejects IP literals,
+/// single-label hosts, local/internal suffixes, wildcards, ports, paths, and schemes.
+pub fn parse_allowed_private_hosts(raw: &str) -> Vec<String> {
+    let mut accepted = std::collections::BTreeSet::new();
+    for entry in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        let host = entry.trim().to_ascii_lowercase();
+        let host = host.trim_end_matches('.');
+        if host.is_empty()
+            || host.len() > 253
+            || !host
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-'))
+        {
+            continue;
+        }
+        if !matches!(literal(host), Ok(None)) || private_name(host) {
+            continue;
+        }
+        accepted.insert(host.to_owned());
+    }
+    accepted.into_iter().collect()
+}
+
+pub fn allowed_private_hosts_from_env() -> Vec<String> {
+    std::env::var("NEX_ALLOWED_PRIVATE_MODEL_HOSTS")
+        .map(|raw| parse_allowed_private_hosts(&raw))
+        .unwrap_or_default()
+}
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub enum Purpose {
     Save,

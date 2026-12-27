@@ -621,6 +621,7 @@ mod tests {
                 cipher: Arc::new(WorkspaceCipher::from_root(&[5; 32], None).unwrap()),
                 vault: vault.clone(),
                 zone: "Asia/Shanghai".into(),
+                allowed_private_model_hosts: vec![],
             };
 
             let mut tx = store.write(&ctx, &fence).await.unwrap();
@@ -926,6 +927,7 @@ mod tests {
                 cipher: Arc::new(WorkspaceCipher::from_root(&[6; 32], None).unwrap()),
                 vault: vault.clone(),
                 zone: "Asia/Shanghai".into(),
+                allowed_private_model_hosts: vec![],
             };
 
             let mut tx = store.write(&ctx, &fence).await.unwrap();

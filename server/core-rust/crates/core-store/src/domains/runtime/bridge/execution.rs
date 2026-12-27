@@ -152,7 +152,7 @@ impl Dependencies<PgWrite> for Workspace {
                 handover_total_timeout_ms: None,
                 handover_extended_timeout_ms: None,
                 restrict_private_network: true,
-                allowed_private_model_hosts: vec![],
+                allowed_private_model_hosts: self.allowed_private_model_hosts.clone(),
             })
         })
     }

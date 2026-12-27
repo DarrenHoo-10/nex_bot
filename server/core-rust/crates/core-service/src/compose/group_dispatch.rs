@@ -253,6 +253,7 @@ mod tests {
                 cipher: Arc::new(WorkspaceCipher::from_root(&[7; 32], None).unwrap()),
                 vault: Arc::new(VaultKey::from_root(&[7; 32], None).unwrap()),
                 zone: "Asia/Shanghai".into(),
+                allowed_private_model_hosts: vec![],
             };
             let inputs = Inputs(ws.bridge());
 
