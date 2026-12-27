@@ -234,7 +234,12 @@ impl Authoritative {
                 } else {
                     "运行出错"
                 };
-                let cleaned = notification_text(masks, summary, false, false);
+                let reason = if job_state.as_deref() == Some("failed") {
+                    std::borrow::Cow::Owned(core_domain::error::task_failure(summary))
+                } else {
+                    std::borrow::Cow::Borrowed(summary)
+                };
+                let cleaned = notification_text(masks, &reason, false, false);
                 (true, format_error_line(&cleaned, fallback))
             } else if job && job_state.as_deref() == Some("question") {
                 let raw = job_question
@@ -636,13 +641,15 @@ impl Authoritative {
                     } else {
                         "运行出错"
                     };
+                    let raw = if row.state == "failed" {
+                        std::borrow::Cow::Owned(core_domain::error::task_failure(&row.summary))
+                    } else {
+                        std::borrow::Cow::Borrowed(row.summary.as_str())
+                    };
                     (
                         "error",
                         0,
-                        format_error_line(
-                            &notification_text(masks, &row.summary, false, false),
-                            fb,
-                        ),
+                        format_error_line(&notification_text(masks, &raw, false, false), fb),
                     )
                 }
                 "question" => {
@@ -944,7 +951,7 @@ fn notification_text(masks: &Masks, value: &str, question: bool, skip_hollow: bo
         .expect("bare conclusion")
     });
 
-    if value.is_empty() || masks.redact(value) != value || looks_sensitive(value) {
+    if value.is_empty() || masks.contains(value) || looks_sensitive(value) {
         return String::new();
     }
     let stripped = replace_all(&FENCE, value, " ");
@@ -988,7 +995,7 @@ fn notification_text(masks: &Masks, value: &str, question: bool, skip_hollow: bo
         return String::new();
     }
     let joined = lines.join("\n");
-    if joined != value && (masks.redact(&joined) != joined || looks_sensitive(&joined)) {
+    if joined != value && (masks.contains(&joined) || looks_sensitive(&joined)) {
         return String::new();
     }
 
@@ -1151,27 +1158,51 @@ fn mobile_session_title(masks: &Masks, title: &str) -> String {
 }
 
 fn mobile_device_subtitle(masks: &Masks, raw: &str, device_id: Option<&str>) -> Option<String> {
+    static EMAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\S+@\S+\.\S+").expect("device email regex"));
+    static IPV4: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}\b").expect("device ipv4 regex"));
+    static FQDN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}$").expect("fqdn regex"));
+    static TECH_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::with_flags(
+            r"^(?:dev|device|node|inst|session|sess|machine|host|client)[_-][0-9a-f-]{6,}$",
+            "i",
+        )
+        .expect("tech prefix regex")
+    });
+
     let raw = raw.trim();
     if raw.is_empty()
         || raw.contains(['/', '\\', ':'])
         || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || raw.contains('@')
+        || EMAIL.find(raw).is_some()
+        || IPV4.find(raw).is_some()
     {
         return None;
     }
-    let without_local = raw
-        .strip_suffix(".local")
-        .or_else(|| raw.strip_suffix(".LOCAL"))
-        .unwrap_or(raw)
-        .trim();
-    if without_local.is_empty() || uuid::Uuid::parse_str(without_local).is_ok() {
+    let without_local = if raw.len() >= 6 && raw[raw.len() - 6..].eq_ignore_ascii_case(".local") {
+        raw[..raw.len() - 6].trim()
+    } else {
+        raw
+    };
+    if without_local.is_empty()
+        || FQDN.find(without_local).is_some()
+        || uuid::Uuid::parse_str(without_local).is_ok()
+    {
         return None;
     }
     if without_local.len() >= 12 && without_local.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    if TECH_PREFIX.find(without_local).is_some() {
+        return None;
+    }
     if device_id.is_some_and(|id| id == raw)
         && raw.len() >= 12
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
         && raw.bytes().any(|b| b.is_ascii_digit())
     {
         return None;
@@ -1271,7 +1302,7 @@ fn request_preview(
     summary: &Value,
     extra: &Value,
 ) -> String {
-    if kind.starts_with("secret-") || tool.starts_with("secret.") {
+    if extra["secret"] == true || kind.starts_with("secret-") || tool.starts_with("secret.") {
         return if kind == "secret-fill" {
             "请填写密钥".to_owned()
         } else {
@@ -1778,6 +1809,162 @@ mod tests {
                     "{card} must be filtered"
                 );
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lock_screen_redacts_ips_fqdns_tech_hosts_failed_job_errors_and_secret_cards() {
+        let mut masks = Masks::default();
+        let form = core_domain::domains::vault::form(&json!({
+            "fields": [{"key": "token", "label": "令牌", "type": "password", "required": true}]
+        }))
+        .unwrap();
+        let values =
+            core_domain::domains::vault::merge(&form, &json!({"token": "secret-val-9988"}), None)
+                .unwrap();
+        masks.include(&values);
+
+        // 1. Device subtitle drops IPv4, FQDN, technical prefixes, emails, and vault secrets.
+        for bad in [
+            "10.0.1.24",
+            "192.168.1.5",
+            "Mac 10.20.30.40",
+            "build.internal.example",
+            "dev-a1b2c3d4",
+            "node_deadbeef",
+            "host-012345",
+            "client-abcdef",
+            "ops@corp.example",
+            "secret-val-9988",
+        ] {
+            assert_eq!(mobile_device_subtitle(&masks, bad, None), None, "{bad}");
+        }
+        assert_eq!(
+            mobile_device_subtitle(&masks, "Office MacBook.local", None).as_deref(),
+            Some("Office MacBook")
+        );
+
+        // 2. extra["secret"] == true suppresses card summary even on non-secret kind/tool.
+        assert_eq!(
+            request_preview(
+                &masks,
+                "permission",
+                "read",
+                &json!({"summary": "读取数据库密码"}),
+                &json!({"secret": true}),
+            ),
+            "允许使用密钥吗？"
+        );
+
+        // 3. Failed background job reports normalize raw upstream errors before APNs alert & Live Activity.
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[8; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[8; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','财务助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','local-owner',0,2);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                       VALUES(app.current_wid(),'c1','b1','local-owner','open','后台任务');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+                       VALUES(app.current_wid(),'t1','b1','local-owner','c1','failed',{now},{exp},{now});
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
+                       VALUES(app.current_wid(),'j1','b1','c1','拉取账单','{{}}','job:1',1);
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id)
+                       VALUES(app.current_wid(),'m-fail','b1','local-owner',1,'system','error','job-report:rep1','后台任务「拉取账单」\nHTTP 502 ECONNREFUSED internal-upstream.local',{now},'t1','c1');
+                     INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
+                       VALUES(app.current_wid(),'rep1','j1','t1','failed','HTTP 502 ECONNREFUSED internal-upstream.local',0,'m-fail',{now});"
+                ),
+            )
+            .await;
+
+            let token = "23".repeat(32);
+            let live_token = "45".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": true,
+                    "activityCliEnabled": false,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": false,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+
+            let alert = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Apns,
+                        version,
+                        digest: hash(&token),
+                        event: "reply:m-fail".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("failed job alert renders");
+            let alert_json: Value = serde_json::from_str(&alert.body).unwrap();
+            let alert_body = alert_json["aps"]["alert"]["body"].as_str().unwrap();
+            assert!(!alert_body.contains("ECONNREFUSED"));
+            assert!(!alert_body.contains("internal-upstream"));
+            assert!(!alert_body.is_empty());
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("live activity renders");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let preview = act_json["aps"]["content-state"]["items"][0]["preview"]
+                .as_str()
+                .unwrap();
+            assert!(!preview.contains("ECONNREFUSED"));
+            assert!(!preview.contains("internal-upstream"));
+            assert!(!preview.is_empty());
         })
         .await;
     }
