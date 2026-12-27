@@ -156,6 +156,18 @@ impl PgWrite {
         {
             return Ok(None);
         }
+        // app.chat_visible keeps the placeholder of an erased or replaced
+        // message for the inbox. It is not a reply and must not leave.
+        if matches!(value(&row["content"]), "[已遗忘]" | "[已替换]")
+            || val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE wid=$1 AND task_id=$2)",
+                w,
+                task
+            )
+        {
+            return Ok(None);
+        }
         let report = key.starts_with("job-report:");
         let Some(m) = self.feishu_source(task, false).await? else {
             return Ok(None);

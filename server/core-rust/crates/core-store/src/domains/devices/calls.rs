@@ -301,16 +301,54 @@ impl PgWrite {
         let w = self.context().wid();
         let key = operation_key(kind, call, device)?;
         let epoch = self.fence().epoch() as i64;
-        // Reconnect can beat devices.recover. Fence the old sender before
-        // deciding the outcome, in this same receipt transaction.
-        sqlx::query("UPDATE app.outbox SET state='unknown',claim_until=NULL WHERE wid=$1 AND effect_key=$2 AND state='sending' AND claim_epoch<>$3")
-            .bind(w).bind(key.as_str()).bind(epoch).execute(self.connection()).await.map_err(db_error)?;
-        if let Some(attempt_id)=sqlx::query_scalar::<_,Uuid>("SELECT attempt_id FROM app.outbox WHERE wid=$1 AND effect_key=$2 AND state='sending' AND claim_epoch=$3 FOR UPDATE")
-            .bind(w).bind(key.as_str()).bind(epoch).fetch_optional(self.connection()).await.map_err(db_error)?{
-            let a=Attempt{key,attempt_id,kind:kind.into(),payload_ref:call.into()};
-            self.finish(&a,receipt.map_or(Outcome::Unknown,Outcome::Sent)).await?;
-        }else if let Some(hash)=receipt&&let Some(attempt)=self.unknown_attempt(&key).await?{
-            self.reconcile(&key,attempt,"dcp-receipt",hash,Decision::ConfirmedSent(hash)).await?
+        // Most calls have no pending cancellation. Lock a live attempt once,
+        // avoiding an unconditional UPDATE and another lookup for each key.
+        let attempt = sqlx::query_as::<_, (Uuid, bool, i64)>(
+            "SELECT attempt_id,state='sending',claim_epoch FROM app.outbox
+             WHERE wid=$1 AND effect_key=$2 AND state IN ('sending','unknown') FOR UPDATE",
+        )
+        .bind(w)
+        .bind(key.as_str())
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((attempt_id, sending, owner)) = attempt else {
+            return Ok(());
+        };
+        if sending && owner == epoch {
+            let a = Attempt {
+                key,
+                attempt_id,
+                kind: kind.into(),
+                payload_ref: call.into(),
+            };
+            return self
+                .finish(&a, receipt.map_or(Outcome::Unknown, Outcome::Sent))
+                .await;
+        }
+        if sending {
+            // Reconnect can beat devices.recover. Fence the old sender before
+            // reconciling the exact attempt locked above.
+            sqlx::query(
+                "UPDATE app.outbox SET state='unknown',claim_until=NULL
+                WHERE wid=$1 AND effect_key=$2 AND state='sending' AND attempt_id=$3",
+            )
+            .bind(w)
+            .bind(key.as_str())
+            .bind(attempt_id)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        }
+        if let Some(hash) = receipt {
+            self.reconcile(
+                &key,
+                attempt_id,
+                "dcp-receipt",
+                hash,
+                Decision::ConfirmedSent(hash),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -591,16 +629,23 @@ impl PgWrite {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
+        let has_review = pending.is_some();
         if pending
             .flatten()
             .is_some_and(|wire| wire != proof.wire_hash)
         {
             return Err(CoreError::Conflict);
         }
-        let shared = runtime.settle(self, proof, &result.masked).await?;
-        sqlx::query("UPDATE app.device_receipt_reviews SET decision='matched_receipt',resolved_at=$4,wire_hash=$3,evidence_hash=$3
+        let masked = MaskedResult {
+            json: &result.encoded,
+            digest: &result.digest,
+        };
+        let shared = runtime.settle(self, proof, masked).await? == Settled::InTool;
+        if has_review {
+            sqlx::query("UPDATE app.device_receipt_reviews SET decision='matched_receipt',resolved_at=$4,wire_hash=$3,evidence_hash=$3
           WHERE wid=$1 AND call_id=$2 AND resolved_at IS NULL")
           .bind(f.wid()).bind(proof.id).bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        }
         self.notify_on_commit("device.steps");
         // Bind the large field last so appending metadata cannot cause a
         // second full-size allocation and copy inside the workflow lock.

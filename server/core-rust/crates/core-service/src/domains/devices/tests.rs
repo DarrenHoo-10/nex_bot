@@ -87,24 +87,15 @@ impl Runtime<PgWrite> for Fixture {
     fn prepare<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, Operation> {
         self.operation(id)
     }
-    fn masked<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, v: Value) -> Pending<'a, Value> {
-        Box::pin(async move {
-            let mut masked = v;
-            if let Some(map) = masked.as_object_mut() {
-                map.shift_remove("private");
-            }
-            Ok(masked)
-        })
-    }
     fn settle<'a>(
         &'a self,
         _: &'a mut PgWrite,
         _: &'a ReceiptProof<'a>,
-        _: &'a Value,
-    ) -> Pending<'a, bool> {
+        _: MaskedResult<'a>,
+    ) -> Pending<'a, Settled> {
         Box::pin(async move {
             self.count.fetch_add(1, Ordering::SeqCst);
-            Ok(false)
+            Ok(Settled::Kept)
         })
     }
     fn reviewed<'a>(

@@ -26,6 +26,8 @@ pub(super) const DOMAINS: &[(&str, &[Mapping])] = &[
     ("D15", models::TABLES),
     ("D16", vault::TABLES),
     ("D17", connectors::TABLES),
+    ("D18", shared_feishu::TABLES),
+    ("D19", feishu::TABLES),
     ("D20", wecom::TABLES),
     ("D21", finance::TABLES),
     ("D22", external_bots::TABLES),
@@ -109,6 +111,8 @@ mod tests {
             ("D15", models::TABLES),
             ("D16", vault::TABLES),
             ("D17", connectors::TABLES),
+            ("D18", shared_feishu::TABLES),
+            ("D19", feishu::TABLES),
             ("D20", wecom::TABLES),
             ("D21", finance::TABLES),
             ("D22", external_bots::TABLES),
@@ -156,7 +160,7 @@ mod tests {
                 .iter()
                 .any(|(code, maps)| *code == "D05" && maps.is_empty())
         );
-        for unmerged in ["D18", "D19", "D26", "D27"] {
+        for unmerged in ["D26", "D27"] {
             assert!(
                 !DOMAINS.iter().any(|(code, _)| *code == unmerged),
                 "unmerged domain {unmerged} must not claim another module's tables"

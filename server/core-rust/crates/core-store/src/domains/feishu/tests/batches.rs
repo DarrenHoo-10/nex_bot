@@ -331,6 +331,43 @@ async fn retired_inbox_history_never_blocks_a_live_reply() {
 }
 
 #[tokio::test]
+async fn erased_and_replaced_messages_are_never_published() {
+    isolated(|db| async move {
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        let vault=VaultKey::from_root(&[5;32],None).unwrap();
+        db.seed(&store,&ctx,&f,SEED).await;
+        db.seed(&store,&ctx,&f,BOT).await;
+        // One task per message: erased text, replaced text, a forgotten task
+        // whose text is not erased yet, and an ordinary reply. The first two
+        // also wait for a retry, which reads the message again.
+        db.seed(&store,&ctx,&f,"
+            INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES(app.current_wid(),'bot','fixture',5);
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'c','bot','fixture','open');
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+                SELECT app.current_wid(),'t'||n,'bot','fixture','c','succeeded',1,100,2 FROM generate_series(1,4) n;
+            INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,task_id,created_at,state,conversation_id)
+                SELECT app.current_wid(),'a','c','in'||n,'p2p','alice','t'||n,1,'routed','c' FROM generate_series(1,4) n;
+            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms)
+                SELECT app.current_wid(),'m'||n,'bot','fixture',n,'assistant','message',
+                    (ARRAY['[已遗忘]','[已替换]','secret','text'])[n],'src'||n,'t'||n,1 FROM generate_series(1,4) n;
+            INSERT INTO app.memory_forgotten_tasks(wid,task_id) VALUES(app.current_wid(),'t3');
+            INSERT INTO app.feishu_reply_waiting(wid,message_id,created_at,reason,next_at)
+                SELECT app.current_wid(),'m'||n,1,'error',0 FROM generate_series(1,2) n").await;
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        assert!(tx.feishu_publish_batch(&vault).await.unwrap());
+        assert!(!tx.feishu_waiting(&vault).await.unwrap());
+        tx.commit().await.unwrap();
+        let replies:Vec<String>=sqlx::query_scalar("SELECT source_key FROM app.feishu_delivery_parts").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(replies,["reply:src4"]);
+        let idle:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.feishu_reply_waiting)
+            AND (SELECT seq=4 FROM app.feishu_reply_cursors)").fetch_one(&db.admin).await.unwrap();
+        assert!(idle);
+    }).await;
+}
+
+#[tokio::test]
 async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
     use core_domain::domains::bots::{Cleanup, CleanupOwner, Phase};
     isolated(|db|async move{

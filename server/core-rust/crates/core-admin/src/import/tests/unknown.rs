@@ -672,22 +672,17 @@ impl device::Runtime<PgWrite> for DeviceRuntime {
         assert_eq!(id, "op");
         Box::pin(async move { Ok(operation(id, "a".repeat(64))) })
     }
-    fn masked<'a>(&'a self, _: &'a mut PgWrite, id: &'a str, result: Value) -> Pending<'a, Value> {
-        assert!(matches!(self, Self::Receipt(_)));
-        assert_eq!(id, "op");
-        Box::pin(async move { Ok(result) })
-    }
     fn settle<'a>(
         &'a self,
         _: &'a mut PgWrite,
         _: &'a device::ReceiptProof<'a>,
-        _: &'a Value,
-    ) -> Pending<'a, bool> {
+        _: device::MaskedResult<'a>,
+    ) -> Pending<'a, device::Settled> {
         let Self::Receipt(count) = self else {
             unreachable!()
         };
         assert_eq!(count.fetch_add(1, Ordering::Relaxed), 0);
-        Box::pin(async { Ok(false) })
+        Box::pin(async { Ok(device::Settled::Kept) })
     }
     fn reviewed<'a>(
         &'a self,

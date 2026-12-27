@@ -452,7 +452,8 @@ impl PgWrite {
             let Some(file) = payload["file_key"].as_str().filter(|s| !s.is_empty()) else {
                 return Ok(false);
             };
-            let candidates:Vec<(String,Option<String>,String,Option<String>,bool)>=sqlx::query_as(
+            type Row = (String, Option<String>, String, Option<String>, bool);
+            let candidates: Vec<Row> = sqlx::query_as(
                 "SELECT s.id,nullif(k.image_key,''),s.mime,s.content_hash,i.sticker_id IS NOT NULL
                  FROM app.feishu_sticker_keys k JOIN app.feishu_stickers s ON (s.wid,s.id)=(k.wid,k.sticker_id)
                  LEFT JOIN app.feishu_images i ON (i.wid,i.sticker_id)=(k.wid,k.sticker_id)

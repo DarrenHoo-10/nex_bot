@@ -1,0 +1,334 @@
+//! Real G -> W dispatch and W -> G authorization, with only Stock's
+//! delegation service replaced. Never contact an external provider.
+use super::*;
+use crate::domains::finance::{FinanceEdge, Transfer};
+use core_domain::domains::finance::{Reply, Stock};
+use core_store::domains::identity::protection::{Action, Protection};
+use core_wire::internal::RouteEnvelope;
+
+const TOKEN: &str = "stock_fixture_ticket";
+const SID: &str = "delegated-session";
+const READ: &str = "/api/agents/topics?bot=assistant";
+const WRITE: &str = "/api/agents/input";
+pub(super) const WORKSPACE: &[wh::Route] = &[
+    wh::Route::new("/api/agents/topics", wh::Timeout::Normal, || get(observe)),
+    wh::Route::new(WRITE, wh::Timeout::Normal, || post(observe)),
+    wh::Route::new("/api/bots/model", wh::Timeout::Normal, || post(observe)),
+];
+async fn observe(
+    State(state): State<wh::AppState>,
+    wh::Required(ctx): wh::Required<WorkspaceContext>,
+    h: HeaderMap,
+    body: axum::body::Bytes,
+) -> Json<Value> {
+    assert!(!h.contains_key("authorization") && !h.contains_key("cookie"));
+    let session = ctx.session().unwrap();
+    if session.id != SID {
+        assert!(finance_capability_scope(&ctx).is_none());
+        return Json(json!({"native":session.id}));
+    }
+    let proof = Proof::decode(
+        h[ENVELOPE].to_str().unwrap(),
+        h[SIGNATURE].to_str().unwrap(),
+    )
+    .unwrap();
+    let raw = std::str::from_utf8(proof.signed().raw).unwrap();
+    assert!(!raw.contains(TOKEN) && !raw.contains(&hash(TOKEN)));
+    let env: RouteEnvelope = serde_json::from_str(raw).unwrap();
+    let scope = hash(&json!([ctx.wid(), SID, 7, "assistant"]).to_string());
+    assert_eq!(finance_capability_scope(&ctx), Some(scope.as_str()));
+    assert_eq!(
+        finance_scope(env.nonce.split_once('.').unwrap().0).unwrap(),
+        Some(scope.as_str())
+    );
+    assert!(!ctx.capabilities().contains("native-bearer"));
+    assert!(!ctx.capabilities().contains("internal-account"));
+    if h.contains_key("x-test-recheck") {
+        state
+            .service::<Arc<WorkspaceAuth>>()
+            .unwrap()
+            .recheck(&ctx, &call())
+            .await
+            .unwrap();
+    }
+    Json(json!({"reached":true,"body":std::str::from_utf8(&body).unwrap()}))
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    None,
+    Revoked,
+    Rebound,
+    Protected,
+}
+struct Delegation {
+    gateway: Arc<Gateway>,
+    database: sqlx::PgPool,
+    calls: AtomicUsize,
+    nonces: std::sync::Mutex<Vec<i64>>,
+    change: Change,
+}
+async fn deny(g: &Gateway) {
+    let mut tx = g.write(&call()).await.unwrap();
+    tx.protect_changes(
+        &g.bindings.protection,
+        &Uuid::new_v4().to_string(),
+        vec![Protection::new(Action::Session, hash(TOKEN), 7)],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+impl Transfer for Delegation {
+    fn accept<'a>(&'a self, _: Uuid, _: &'a str, _: &'a Value) -> Reply<'a, String> {
+        panic!("proxy must not redeem a new grant")
+    }
+    fn legacy<'a>(&'a self, _: Uuid, _: &'a str, _: &'a Value) -> Reply<'a, Value> {
+        panic!("Stock credentials must not be sent to N")
+    }
+    fn verify<'a>(
+        &'a self,
+        wid: Uuid,
+        session: &'a Session,
+        issuer: &'a str,
+        subject: &'a str,
+    ) -> Reply<'a, String> {
+        Box::pin(async move {
+            assert_eq!(wid, self.gateway.network.primary);
+            assert_eq!((session.id.as_str(), session.version), (SID, 7));
+            assert_eq!(
+                (issuer, subject),
+                (self.gateway.provider.base.as_str(), "one")
+            );
+            // An out-of-scope request can reach the initial delegation lookup
+            // without ever reaching W. Observe commits from a separate pool.
+            let n: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM control.identity_nonce WHERE nonce LIKE '%~finance~%'",
+            )
+            .fetch_one(&self.database)
+            .await
+            .unwrap();
+            self.nonces.lock().unwrap().push(n);
+            if self.calls.fetch_add(1, SeqCst) == 1 {
+                match self.change {
+                    Change::Revoked => return Err(CoreError::Unauthorized),
+                    Change::Rebound => return Ok("other-assistant".into()),
+                    Change::Protected => deny(&self.gateway).await,
+                    Change::None => {}
+                }
+            }
+            Ok("assistant".into())
+        })
+    }
+}
+pub(super) fn probe(db: &Database, gateway: Arc<Gateway>) -> FinanceEdge {
+    FinanceEdge {
+        primary: gateway.network.primary,
+        stock: Stock::new(
+            "http://127.0.0.1:1",
+            "x".repeat(32),
+            "fixture".into(),
+            "core".into(),
+            None,
+        )
+        .unwrap(),
+        transfer: Arc::new(Delegation {
+            gateway,
+            database: db.admin.clone(),
+            calls: AtomicUsize::new(0),
+            nonces: Default::default(),
+            change: Change::None,
+        }),
+    }
+}
+async fn setup(
+    db: &Database,
+    change: Change,
+    workspace: Option<Router>,
+) -> (Fixture, Arc<Delegation>) {
+    let mut f = fixture_settings(db, Arc::new(Dependencies), None, false, workspace).await;
+    let g = f.g.clone();
+    let fence = g.ctx.claim(&g.store, &call()).await.unwrap();
+    db.seed(&g.store,&g.ctx,&fence,&format!(
+        "INSERT INTO control.user_sessions(wid,id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at,version)
+         VALUES(app.current_wid(),'{SID}','personal','local-owner','{}','local','local',1,{},7)",hash(TOKEN),now()+MONTH)).await;
+    let primary = g.network.primary;
+    let ctx = core_store::test_support::workspace(primary, 1).0;
+    let fence = ctx.claim(&db.other, &call()).await.unwrap();
+    db.seed(&db.other,&ctx,&fence,&format!(
+        "INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+         VALUES(app.current_wid(),'fixture','issuer','one','grant','lease',{},'connector');
+         INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease)
+         VALUES(app.current_wid(),'{SID}','fixture','grant','lease')",now()+MONTH)).await;
+    let delegation = Arc::new(Delegation {
+        gateway: g.clone(),
+        database: db.admin.clone(),
+        nonces: Default::default(),
+        calls: AtomicUsize::new(0),
+        change,
+    });
+    let stock = Stock::new(
+        "http://127.0.0.1:1",
+        "x".repeat(32),
+        "fixture".into(),
+        "core".into(),
+        None,
+    )
+    .unwrap();
+    let state = g
+        .install(CancellationToken::new())
+        .0
+        .with_service(FinanceEdge {
+            primary,
+            stock,
+            transfer: delegation.clone(),
+        });
+    f.public = crate::router(state);
+    (f, delegation)
+}
+
+#[tokio::test]
+async fn finance_read_write_keep_exact_bytes_scope_and_native_separation() {
+    async fn scenario(db: Database) {
+        let (f, d) = setup(&db, Change::None, None).await;
+        let mut get = req(READ, "synthetic", None);
+        get.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {TOKEN}").parse().unwrap(),
+        );
+        let (_, out) = run(&f.public, get, 200).await;
+        assert_eq!(out["reached"], true);
+        assert_eq!(d.calls.load(SeqCst), 2);
+        for (path, raw) in [
+            (WRITE, r#"{ "botId" : "assistant", "message":"hello" }"#),
+            ("/api/bots/model", r#"{"id":"assistant","other":42}"#),
+        ] {
+            let mut post = req(path, TOKEN, Some(json!({})));
+            *post.body_mut() = Body::from(raw);
+            let (_, out) = run(&f.public, post, 200).await;
+            assert_eq!(out["body"], raw);
+        }
+        let projected: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.user_sessions WHERE id=$1")
+                .bind(SID)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(projected, 0);
+        let mut normal = req(READ, TOKEN, None);
+        normal
+            .headers_mut()
+            .insert(header::AUTHORIZATION, "Bearer synthetic".parse().unwrap());
+        let (_, out) = run(&f.public, normal, 200).await;
+        assert_eq!(out["native"], "s");
+        assert_eq!(d.calls.load(SeqCst), 6);
+        let mut late = req(READ, TOKEN, None);
+        late.headers_mut()
+            .insert("x-test-recheck", "yes".parse().unwrap());
+        let (_, out) = run(&f.public, late, 200).await;
+        assert_eq!(out["reached"], true);
+        assert_eq!(d.calls.load(SeqCst), 9);
+        assert_eq!(*d.nonces.lock().unwrap(), [0, 1, 1, 2, 2, 3, 3, 4, 5]);
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM control.identity_nonce WHERE nonce LIKE '%~finance~%'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(n, 5);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn finance_rejects_other_routes_bodies_resources_upgrades_and_old_logins() {
+    async fn scenario(db: Database) {
+        let (f, d) = setup(&db, Change::None, None).await;
+        for path in [
+            "/api/state",
+            "/api/ext/v1/inbox",
+            "/api/devices/hold-status",
+            "/api/events",
+        ] {
+            run(&f.public, req(path, TOKEN, None), 403).await;
+        }
+        run(&f.public, req("/api/dictation/stream", TOKEN, None), 404).await;
+        let mut ws = req(READ, TOKEN, None);
+        ws.headers_mut()
+            .insert("upgrade", "websocket".parse().unwrap());
+        ws.headers_mut()
+            .insert("connection", "Upgrade".parse().unwrap());
+        run(&f.public, ws, 403).await;
+        seed_old(&f, "stock_old").await;
+        run(&f.public, req(READ, "stock_old", None), 403).await;
+        let mut invalid = req(READ, "synthetic", None);
+        invalid.headers_mut().insert(
+            header::AUTHORIZATION,
+            "Bearer stock_unknown".parse().unwrap(),
+        );
+        run(&f.public, invalid, 401).await;
+        run(
+            &f.public,
+            req("/api/session", "", Some(json!({"token":TOKEN}))),
+            403,
+        )
+        .await;
+        run(
+            &f.public,
+            req("/api/auth/refresh", TOKEN, Some(json!({}))),
+            403,
+        )
+        .await;
+        assert_eq!(d.calls.load(SeqCst), 0);
+        for path in [
+            "/api/agents/topics?bot=other",
+            "/api/agents/topics?bot=assistant&bot=other",
+        ] {
+            run(&f.public, req(path, TOKEN, None), 403).await;
+        }
+        for (path, body) in [
+            (WRITE, json!({"botId":"other"})),
+            ("/api/bots/model", json!({"botId":"assistant"})),
+        ] {
+            run(&f.public, req(path, TOKEN, Some(body)), 403).await;
+        }
+        let big = req(
+            WRITE,
+            TOKEN,
+            Some(json!({"botId":"assistant","text":"x".repeat(256001)})),
+        );
+        let (_, out) = run(&f.public, big, 400).await;
+        assert_eq!(out["error"], "请求过大");
+        let calls = d.calls.load(SeqCst);
+        deny(&f.g).await;
+        run(&f.public, req(READ, TOKEN, None), 401).await;
+        assert_eq!(d.calls.load(SeqCst), calls);
+        assert_eq!(*d.nonces.lock().unwrap(), [0; 4]);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn signed_return_rejects_revoked_rebound_or_protected_finance_session() {
+    for change in [Change::Revoked, Change::Rebound, Change::Protected] {
+        isolated(move |db| async move {
+            let (f, d) = setup(&db, change, None).await;
+            let (_, out) = run(&f.public, req(READ, TOKEN, None), 401).await;
+            assert!(out["reached"].is_null());
+            assert_eq!(d.calls.load(SeqCst), 2);
+            assert_eq!(*d.nonces.lock().unwrap(), [0, 1]);
+        })
+        .await;
+    }
+}
+#[tokio::test]
+async fn unchecked_workspace_success_cannot_release_finance_data() {
+    isolated(|db| async move {
+        let bypass = Router::new().fallback(|| async { Json(json!({"reached":true})) });
+        let (f, d) = setup(&db, Change::None, Some(bypass)).await;
+        let (_, out) = run(&f.public, req(READ, TOKEN, None), 503).await;
+        assert!(out["reached"].is_null());
+        assert_eq!(d.calls.load(SeqCst), 1);
+    })
+    .await;
+}
