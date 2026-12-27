@@ -5,6 +5,28 @@ use core_domain::{
     domains::finance::internal as wire,
 };
 
+// Decode the signed bytes for this variant. A Value alone has already
+// collapsed duplicate keys, including conflicting session ids or flags.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delegated {
+    session: String,
+    issuer: String,
+    subject: String,
+    delegated: bool,
+}
+fn delegated_request(raw: &[u8]) -> Result<Delegated> {
+    let req: Delegated = serde_json::from_slice(raw).map_err(|_| CoreError::Forbidden)?;
+    if !req.delegated
+        || [&req.session, &req.issuer, &req.subject]
+            .iter()
+            .any(|s| s.trim().is_empty())
+    {
+        return Err(CoreError::Forbidden);
+    }
+    Ok(req)
+}
+
 pub(super) async fn command(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
@@ -30,9 +52,9 @@ pub(super) async fn command(
             let subject = field(&v["subject"], 250)?;
             match v.get("delegated") {
                 Some(Value::Bool(true)) => {
-                    let id = session.ok_or(CoreError::Unauthorized)?;
+                    let req = delegated_request(&input.raw)?;
                     let version = gateway
-                        .active_finance_delegation(id, issuer, subject)
+                        .active_finance_delegation(&req.session, &req.issuer, &req.subject)
                         .await?;
                     json!({"ok":true,"delegated":true,"version":version})
                 }
@@ -72,4 +94,22 @@ pub(super) async fn command(
         _ => return Err(CoreError::Forbidden.into()),
     };
     Ok(legacy(LegacyResponse { status: 200, body }))
+}
+
+#[cfg(test)]
+#[test]
+fn delegated_active_refuses_ambiguous_or_untrusted_fields() {
+    let signed =
+        |fields: &str| format!(r#"{{"session":"s","issuer":"iss","subject":"one",{fields}}}"#);
+    assert!(delegated_request(signed(r#""delegated":true"#).as_bytes()).is_ok());
+    for fields in [
+        r#""delegated":false"#,
+        r#""delegated":null"#,
+        r#""delegated":true,"ok":true"#,
+        r#""delegated":true,"session":"s""#,
+        r#""delegated":false,"delegated":true"#,
+        r#""delegated":"true""#,
+    ] {
+        assert!(delegated_request(signed(fields).as_bytes()).is_err());
+    }
 }

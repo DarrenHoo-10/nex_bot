@@ -498,10 +498,31 @@ async fn delegated_task_requires_a_live_exchange_and_checks_the_protection_log()
             "INSERT INTO control.user_sessions(wid,id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at)
              VALUES(app.current_wid(),'unlinked','personal','local-owner','{}','local','local',1,{});",hash("unused"),now()+MONTH)).await;
         assert!(check("unlinked", "one").await.is_err());
+        let revoke = async |id: &str| {
+            f.auth
+                .call(primary, EdgeRequest::Revoke { session: id })
+                .await
+        };
+        assert!(revoke("unlinked").await.is_err());
+        assert!(revoke("s").await.is_err());
+        for state in ["sending", "unknown", "closed", "failed", "unsent"] {
+            let mut tx = g.write(&call()).await.unwrap();
+            tx.finance_begin(&hash(state), state).await.unwrap();
+            if state != "sending" {
+                tx.finance_end(state, state).await.unwrap();
+            }
+            tx.commit().await.unwrap();
+            db.seed(&g.store,&g.ctx,&fence,&format!(
+                "INSERT INTO control.user_sessions(wid,id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at)
+                 VALUES(app.current_wid(),'{state}','personal','local-owner','{}','local','local',1,{});",hash(&format!("stub-{state}")),now()+MONTH)).await;
+            assert!(check(state, "one").await.is_err(), "{state}");
+            assert!(revoke(state).await.is_err(), "{state}");
+        }
         for (id, token) in [
             (SID, TOKEN),
             ("expires", "stock_expire"),
             ("revoked", "stock_revoked"),
+            ("logout", "stock_logout"),
         ] {
             let mut tx = g.write(&call()).await.unwrap();
             tx.finance_begin(&hash(id), id).await.unwrap();
@@ -518,6 +539,18 @@ async fn delegated_task_requires_a_live_exchange_and_checks_the_protection_log()
             assert!(proof.get("token_hash").is_none());
         }
         assert!(check(SID, "old").await.is_err());
+        assert_eq!(revoke("logout").await.unwrap()["ok"], true);
+        assert!(check("logout", "one").await.is_err());
+        let before = check(SID, "one").await.unwrap();
+        db.seed(
+            &g.store,
+            &g.ctx,
+            &fence,
+            &format!("UPDATE control.user_sessions SET version=version+1 WHERE id='{SID}'"),
+        )
+        .await;
+        let after = check(SID, "one").await.unwrap();
+        assert_ne!(before["version"], after["version"]);
         db.seed(
             &g.store,
             &g.ctx,

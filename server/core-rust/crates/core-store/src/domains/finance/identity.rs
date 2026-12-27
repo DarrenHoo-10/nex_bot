@@ -90,9 +90,16 @@ impl PgRead {
 impl PgWrite {
     pub async fn finance_revoke_local(&mut self, id: &str, vault: &Vault) -> Result<()> {
         self.lock_owner().await?;
-        one!(self,"SELECT to_jsonb(true) FROM control.user_sessions s WHERE s.wid=$1 AND s.id=$2
-          AND s.protocol='local' AND s.id<>'desktop-owner' AND EXISTS(SELECT FROM control.finance_exchange f
-          WHERE f.wid=s.wid AND f.session_id=s.id AND f.state='sent') FOR UPDATE",id).ok_or(CoreError::Forbidden)?;
+        one!(
+            self,
+            "SELECT to_jsonb(true) FROM control.user_sessions s WHERE s.wid=$1 AND s.id=$2
+          AND s.workspace_id='personal' AND s.user_id='local-owner'
+          AND s.protocol='local' AND s.revocation_mode='local' AND s.external_identity_id IS NULL
+          AND s.id<>'desktop-owner' AND EXISTS(SELECT FROM control.finance_exchange f
+          WHERE f.wid=s.wid AND f.session_id=s.id AND f.state='sent') FOR UPDATE",
+            id
+        )
+        .ok_or(CoreError::Forbidden)?;
         self.revoke_session(id, false, None, vault).await
     }
 }
