@@ -173,7 +173,6 @@ async fn terminal_rejection_forgets_the_copy_and_late_receipt_uses_fingerprints(
             Err(CoreError::Forbidden)
         ));
         assert_eq!(count(&g), 0);
-        db.seed(store, &ctx, &f, TOOL).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let items = tx.vault_list("").await.unwrap();
         let id = items["items"][0]["id"].as_str().unwrap();
@@ -249,7 +248,6 @@ async fn bot_retirement_notice_releases_the_copy_while_call_is_still_pending() {
         let (ctx, f, mut sent) = active(&db, "injected").await;
         let g = sent.app.service::<Gateway>().unwrap();
         let store = sent.app.store().unwrap();
-        db.seed(store, &ctx, &f, TOOL).await;
         db.seed(
             store,
             &ctx,

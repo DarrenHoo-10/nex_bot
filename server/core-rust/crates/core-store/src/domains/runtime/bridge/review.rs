@@ -2,6 +2,7 @@
 //! identity alone never authorizes D08 to close a device tool.
 use super::*;
 use crate::postgres::Decision;
+use core_domain::domains::conversations;
 use devices::{ReceiptReview, Resolution};
 
 fn label(decision: Resolution) -> &'static str {
@@ -114,9 +115,9 @@ async fn finish(
         ])
         .to_string(),
     );
-    let row: Option<(String, String, i64, Option<String>)> = get!(
+    let row: Option<(String, String, i64, Option<String>, String)> = get!(
         tx,
-        "SELECT task_id,status,version,effect_key FROM app.tool_calls
+        "SELECT task_id,status,version,effect_key,tool_name FROM app.tool_calls
          WHERE id=$1 AND owner_user_id=$2 AND target_kind='device'
            AND target_id=$3 AND argument_hash=$4 FOR UPDATE",
         &review.call,
@@ -124,22 +125,28 @@ async fn finish(
         &review.device,
         &review.argument_hash
     );
-    let (task, status, version, key) = row.ok_or(CoreError::Forbidden)?;
+    let (task, status, version, key, tool) = row.ok_or(CoreError::Forbidden)?;
+    let settled = matches!(
+        status.as_str(),
+        "cancelled" | "rejected" | "succeeded" | "failed"
+    );
     if status != "unknown" {
-        let duplicate: bool = val!(
+        let (duplicate, reviewed): (bool, bool) = get!(
             tx,
-            "SELECT EXISTS(SELECT FROM app.call_reconciliations
-            WHERE tool_call_id=$1 AND decision_key=$2 AND outcome=$3 AND source=$4)",
+            "SELECT coalesce(bool_or(decision_key=$2 AND outcome=$3 AND source=$4),false),count(*)>0
+             FROM app.call_reconciliations WHERE tool_call_id=$1",
             &review.call,
             &evidence,
             outcome,
             source
-        );
-        return if duplicate {
-            Ok(())
-        } else {
-            Err(CoreError::Conflict)
-        };
+        )
+        .ok_or(CoreError::Conflict)?;
+        if duplicate {
+            return Ok(());
+        }
+        if !settled || reviewed {
+            return Err(CoreError::Conflict);
+        }
     }
     if !proof.current {
         return Err(CoreError::Conflict);
@@ -151,7 +158,9 @@ async fn finish(
                 .await?;
         }
     }
-    if verdict != Resolution::NotExecuted {
+    if verdict != Resolution::NotExecuted
+        && !(settled && conversations::READ_ONLY.contains(&tool.as_str()))
+    {
         // A cancelled tool alone would allow retry_topic to replay the effect.
         exec!(
             tx,
@@ -160,13 +169,17 @@ async fn finish(
             hash(&json!(["effect", task]).to_string())
         );
     }
-    tx.write_result(&ToolResult {
-        call_id: review.call.clone(),
-        outcome: ToolOutcome::Cancelled,
-        result: json!({"error":message}),
-        media: vec![],
-    })
-    .await?;
+    // Stopping a task settles its read-only calls at once, before the device
+    // answers. Closing the device side then must not rewrite that result.
+    if !settled {
+        tx.write_result(&ToolResult {
+            call_id: review.call.clone(),
+            outcome: ToolOutcome::Cancelled,
+            result: json!({"error":message}),
+            media: vec![],
+        })
+        .await?;
+    }
     exec!(tx,"INSERT INTO app.call_reconciliations(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,
         decision_key,expected_call_version,source,outcome,evidence_json,reviewed_by_session_id,created_at)
         SELECT wid,$1,id,workspace_id,owner_user_id,argument_hash,$2,$3,$4,$5,$6,$7,$8

@@ -83,10 +83,11 @@ pub async fn snapshot(conn: &mut PgConnection) -> Result<SnapshotAudit> {
     .map_err(|_| Failure::Restore)?;
     let mut sequences = BTreeMap::new();
     for seq in seq_names {
-        let state: (i64, bool) = sqlx::query_as(&format!("SELECT last_value, is_called FROM {seq}"))
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|_| Failure::Restore)?;
+        let state: (i64, bool) =
+            sqlx::query_as(&format!("SELECT last_value, is_called FROM {seq}"))
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|_| Failure::Restore)?;
         sequences.insert(seq, state);
     }
     if !tables.contains_key("control.authority")

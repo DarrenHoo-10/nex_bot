@@ -162,8 +162,6 @@ pub struct MaskedResult<'a> {
 pub enum Settled {
     /// D08 stored the body with the matching tool call.
     InTool,
-    /// No tool owns this result. D04 retains only status and digests.
-    Kept,
 }
 
 /// D08 supplies verified tool facts and performs tool/task transitions in
