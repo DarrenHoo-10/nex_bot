@@ -8,7 +8,7 @@ use devices::{MaskedResult, ReceiptProof, Runtime as _};
 use futures_util::SinkExt;
 use tokio_tungstenite::tungstenite::Message;
 
-async fn send_read_only(d: &Driver) -> Operation {
+pub(super) async fn send_read_only(d: &Driver) -> Operation {
     let (run, intent) = proposal(d, "device.info").await;
     let mut tx = d.tx().await;
     tx.propose(&run, &intent, &Fake).await.unwrap();
