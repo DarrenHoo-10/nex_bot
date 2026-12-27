@@ -43,6 +43,7 @@ impl PgWrite {
             );
             self.revoke_selected(bot, &[], false, &closed, hooks)
                 .await?;
+            self.finance_topic_deleted(bot, conv).await?;
             hooks.remove_topic(self, bot, conv).await?;
         }
         Ok(json!({"deleted":true,"conversationId":conv}))

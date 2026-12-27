@@ -518,3 +518,33 @@ async fn forgetting_ten_thousand_bot_messages_fences_once_then_scrubs_in_pages()
         assert!(complete);
     }).await;
 }
+
+#[tokio::test]
+async fn topic_deletion_retires_finance_history_in_the_same_commit() {
+    isolated(|db| async move {
+        let (store,c,f)=setup(&db).await;
+        let sent=send(&store,&c,&f,submission("new","topic",Some("new"))).await.unwrap();
+        let conv=&sent.conversation_id;
+        db.seed(&store,&c,&f,&format!("INSERT INTO app.stock_history_aliases(wid,scope_id,session_id,bot_id,conversation_id)
+            VALUES(app.current_wid(),'scope','legacy','b','{conv}');
+            INSERT INTO app.stock_history_compactions(wid,conversation_id,entry_id,summary,covered_count,source_hash,created_at)
+            VALUES(app.current_wid(),'{conv}','first','private',1,'digest',1)")).await;
+        let state="SELECT c.status='deleted', a.deleted_at IS NOT NULL,
+            NOT EXISTS(SELECT FROM app.stock_history_compactions WHERE conversation_id=c.id)
+            FROM app.conversations c JOIN app.stock_history_aliases a ON c.id=a.conversation_id WHERE c.id=$1";
+        let mut tx=store.write(&c,&f).await.unwrap();
+        tx.delete_topic("b",conv,&Local).await.unwrap();
+        let staged:(bool,bool,bool)=sqlx::query_as(state).bind(conv).fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(staged,(true,true,true));
+        drop(tx);
+        let mut tx=store.write(&c,&f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let restored:(bool,bool,bool)=sqlx::query_as(state).bind(conv).fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(restored,(false,false,false));
+        tx.delete_topic("b",conv,&Local).await.unwrap();
+        tx.delete_topic("b",conv,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let final_state:(bool,bool,bool)=sqlx::query_as(state).bind(conv).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(final_state,(true,true,true));
+    }).await;
+}
