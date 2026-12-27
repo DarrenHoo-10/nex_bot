@@ -204,7 +204,6 @@ export function audit(s,projection,ctx,snapshot,records,source) {
   result.login=Number(!s.get(`SELECT 1 FROM workspaces w JOIN users u ON u.id=w.owner_user_id
     JOIN memberships m ON m.user_id=u.id AND w.id=m.workspace_id
     WHERE w.id='personal' AND u.status='active' AND m.status='active' AND w.status='active'`));
-  try {probe(s,true); result.decryption=0;}
-  catch {increment(result,'decryption');}
+  result.decryption=Number(!probe(s,true));
   return result;
 }

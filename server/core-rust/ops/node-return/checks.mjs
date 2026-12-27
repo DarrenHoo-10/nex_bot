@@ -1,6 +1,6 @@
 import { routineReports,blockedJobs,recoveredDispatch,recoveredMail,groupRuns } from './settle.mjs';
 import { unguardedAnswers } from './channels.mjs';
-import { count,tableExists } from './rows.mjs';
+import { count } from './rows.mjs';
 
 const pending = {
   tasks:"ended_at IS NULL OR status NOT IN ('succeeded','failed','cancelled')",
@@ -88,7 +88,6 @@ export function queues(s, at, report, result) {
   zero('deletedInputs',`SELECT 1 FROM memory_forgotten_tasks f JOIN tasks t ON t.id=f.task_id WHERE t.objective!='[已遗忘]'`);
   zero('schedule','SELECT 1 FROM agent_routines WHERE enabled=1 AND deleted_at IS NULL AND (next_due_at IS NULL OR next_due_at<=?)',at);
   zero('credentialOwner',`SELECT 1 FROM device_credentials c LEFT JOIN devices d ON d.id=c.device_id WHERE c.status='active' AND d.status IS NOT 'bound'`);
-  if (tableExists(s,'personal_connector_grants')) zero('connectorGrants','SELECT 1 FROM personal_connector_grants');
   for (const [name,condition] of Object.entries(pending)) zero('startup.'+name,'SELECT 1 FROM '+name+' WHERE '+condition);
 }
 

@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { digest, increment } from './rows.mjs';
 import { privateFile, atomic } from './files.mjs';
@@ -30,17 +30,8 @@ function subjects(s, ctx, snapshot) {
     byKey.set(key,row);
     byWid.set(wid,row);
   }
-  if (ctx.legacy_config) {
-    privateFile(ctx.legacy_config);
-    const config=JSON.parse(readFileSync(ctx.legacy_config,'utf8'));
-    if (config.issuer!==ctx.issuer || config.primaryWid!==ctx.wid || config.cutEpoch!==ctx.cut_epoch) throw Error('legacy scope');
-    for (const a of config.accounts) add(a.wid,a.subject,a.key);
-  }
-  if (Array.isArray(ctx.accounts)) {
-    for (const row of ctx.accounts) add(row.wid,row.subject,row.key);
-  } else {
-    for (const [wid,key] of Object.entries(ctx.accounts ?? {})) add(wid,undefined,key);
-  }
+  // Preinstalled accounts come from the controller-pinned operations file.
+  for (const [wid,key] of Object.entries(ctx.accounts ?? {})) add(wid,undefined,key);
   for (const row of snapshot.evidence.identity ?? []) {
     if (row.issuer===ctx.issuer && row.target_wid!==ctx.wid) add(row.target_wid,row.subject,digest([ctx.issuer,row.subject]));
   }

@@ -174,7 +174,7 @@ scenario('real old ciphertext is required for the offline probe',()=>{},(s,{ctx}
   assert.ok(probe(s,true));
   writeFileSync(ctx.vault,Buffer.alloc(32,7));
   const wrong=openCopy(ctx,'decrypt-probe');
-  try {assert.throws(()=>probe(wrong.s));} finally {wrong.close();}
+  try {assert.equal(probe(wrong.s),false);} finally {wrong.close();}
 });
 
 scenario('stale offline replacement disables the old session without erasing an unconfirmed bot',({s,ctx})=>{

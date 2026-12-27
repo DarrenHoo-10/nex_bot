@@ -81,13 +81,14 @@ export function probe(s, all=false) {
     for (const field of fields) {
       const query='SELECT '+field+' value FROM '+table+' WHERE '+field+" IS NOT NULL AND "+field+"<>''";
       for (const row of s.db.prepare(query).iterate()) {
-        s.decrypt(row.value);
+        // A negative witness is a completed check. Keep database and file
+        // errors distinct so the controller can identify execution failures.
+        try {s.decrypt(row.value);} catch {return false;}
         tested++;
         if (!all) return true;
         if (table==='chat_attachments') break;
       }
     }
   }
-  if (!tested) throw Error('no decryption witness');
-  return true;
+  return tested>0;
 }

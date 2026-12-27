@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { fixture, seedQueues } from './seed.mjs';
+import { openCopy, probe } from '../../ops/node-return/files.mjs';
 import { sanitize } from '../../ops/node-return/sanitize.mjs';
 import { verify } from '../../ops/node-return/verify.mjs';
 
@@ -92,4 +93,43 @@ test('both reports hash the closed journal and every intent using file bytes',()
     assert.deepEqual(data.files.intents,{[name]:sha(join(ctx.candidate,'deleted-workspaces',name))});
     assert.ok(!readFileSync(path,'utf8').includes(subject));
   }
+}));
+
+test('the removed legacy_config cannot override the pinned account map',()=>fixture(({ctx,close,snapshot})=>{
+  ctx.legacy_config=join(ctx.batch_root,'unused-legacy-config.json');
+  ctx.accounts={};
+  close();
+  const req={ctx,snapshot,records:[]};
+  assert.ok(sanitize(req));
+  assert.ok(verify({...req,ctx:{...ctx,report:join(ctx.candidate,'verify.json')}}));
+}));
+
+test('the retired grants table cannot block or change the connector projection',()=>fixture(({s,ctx,close,snapshot})=>{
+  s.db.exec(`INSERT INTO personal_connectors(id,workspace_id,owner_user_id,name,url,transport,kind,created_at)
+      VALUES('c','personal','local-owner','demo','','http','mcp',1);
+    CREATE TABLE personal_connector_grants(
+      connector_id TEXT NOT NULL REFERENCES personal_connectors(id) ON DELETE CASCADE,
+      bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+      tools_json TEXT NOT NULL, PRIMARY KEY(connector_id,bot_id)) STRICT;
+    INSERT INTO personal_connector_grants VALUES('c','b','["old"]');`);
+  snapshot.state.personal_connectors=[{...s.get("SELECT * FROM personal_connectors WHERE id='c'"),
+    credential:s.encrypt('synthetic'),tools_json:'["new"]',version:2}];
+  close();
+  const req={ctx,snapshot,records:[]};
+  assert.ok(sanitize(req));
+  assert.ok(verify({...req,ctx:{...ctx,report:join(ctx.candidate,'verify.json')}}));
+  const view=openCopy(ctx,'verify');
+  try {
+    const row=view.s.get("SELECT * FROM personal_connectors WHERE id='c'");
+    assert.equal(row.tools_json,'["new"]');
+    assert.equal(view.s.decrypt(row.credential),'synthetic');
+    assert.equal(view.s.get("SELECT tools_json FROM personal_connector_grants").tools_json,'["old"]');
+  } finally {view.close();}
+}));
+
+test('wrong vault key is a negative decryption probe',()=>fixture(({ctx,close})=>{
+  close();
+  writeFileSync(ctx.vault,Buffer.alloc(32,22));
+  const view=openCopy(ctx,'decrypt-probe');
+  try {assert.equal(probe(view.s),false);} finally {view.close();}
 }));
