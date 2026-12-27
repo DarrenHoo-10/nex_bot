@@ -11,7 +11,12 @@ CREATE VIEW app.chat_inbox WITH (security_invoker=true) AS
  SELECT * FROM app.chat_visible WHERE source_key NOT LIKE 'secret-submit:%' AND source_key NOT LIKE 'secret-dismiss:%';
 CREATE VIEW app.chat_external WITH (security_invoker=true) AS
  SELECT conversation_id FROM app.agent_topics WHERE audience='public' OR
-   CASE WHEN source_context IS JSON THEN source_context::jsonb->>'chatType'='group' ELSE false END;
+   CASE WHEN source_context IS JSON THEN source_context::jsonb->>'chatType'='group' ELSE false END
+ UNION
+ SELECT ch.conversation_id FROM app.agent_topic_children ch
+ JOIN app.agent_topics p ON (p.wid,p.conversation_id)=(ch.wid,ch.root_conversation_id)
+ WHERE p.audience='public' OR
+   CASE WHEN p.source_context IS JSON THEN p.source_context::jsonb->>'chatType'='group' ELSE false END;
 CREATE INDEX transcript_by_task ON app.transcript(wid,task_id);
 CREATE INDEX chat_entry_id ON app.session_event(wid,event_id);
 CREATE INDEX topic_by_bot ON app.agent_topics(wid,bot_id,conversation_id);

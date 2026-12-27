@@ -1968,4 +1968,177 @@ mod tests {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn external_group_child_conversations_are_filtered_from_apns_and_live_activity() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[9; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[9; 32], None).unwrap();
+            let digest = "b".repeat(64);
+            let now = now_ms();
+            let exp = now + 600_000;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','协作助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b1','local-owner',0,5);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
+                       (app.current_wid(),'c-group-root','b1','local-owner','open','外部群'),
+                       (app.current_wid(),'c-group-apr','b1','local-owner','open','群子审批'),
+                       (app.current_wid(),'c-group-run','b1','local-owner','open','群子任务'),
+                       (app.current_wid(),'c-group-rep','b1','local-owner','open','群子报告'),
+                       (app.current_wid(),'c-pub-root','b1','local-owner','open','公开话题'),
+                       (app.current_wid(),'c-pub-routine','b1','local-owner','open','公开例行'),
+                       (app.current_wid(),'c-priv-root','b1','local-owner','open','私聊话题'),
+                       (app.current_wid(),'c-priv-rep','b1','local-owner','open','私聊子报告');
+                     INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,read_seq,created_at) VALUES
+                       (app.current_wid(),'c-group-root','b1','private','{{\"chatType\":\"group\"}}',0,1),
+                       (app.current_wid(),'c-pub-root','b1','public','{{}}',0,1),
+                       (app.current_wid(),'c-priv-root','b1','private','{{\"chatType\":\"p2p\"}}',0,1);
+                     INSERT INTO app.agent_topic_children(wid,conversation_id,root_conversation_id) VALUES
+                       (app.current_wid(),'c-group-apr','c-group-root'),
+                       (app.current_wid(),'c-group-run','c-group-root'),
+                       (app.current_wid(),'c-group-rep','c-group-root'),
+                       (app.current_wid(),'c-pub-routine','c-pub-root'),
+                       (app.current_wid(),'c-priv-rep','c-priv-root');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at) VALUES
+                       (app.current_wid(),'t-ext-apr','b1','local-owner','c-group-apr','running',{now},{exp},NULL),
+                       (app.current_wid(),'t-ext-run','b1','local-owner','c-group-run','running',{now},{exp},NULL),
+                       (app.current_wid(),'t-ext-rep','b1','local-owner','c-group-rep','succeeded',{now},{exp},{now}),
+                       (app.current_wid(),'t-pub-routine','b1','local-owner','c-pub-routine','succeeded',{now},{exp},{now}),
+                       (app.current_wid(),'t-priv-rep','b1','local-owner','c-priv-rep','succeeded',{now},{exp},{now});
+                     INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                       VALUES(app.current_wid(),'rs-ext','personal','local-owner','c-group-apr','b1','k','1','1','active',1);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+                       VALUES(app.current_wid(),'run-ext','t-ext-apr','personal','local-owner','c-group-apr','b1','rs-ext',1,'w','m',1,'m','active',1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+                       VALUES(app.current_wid(),'tc-ext','t-ext-apr','run-ext','personal','local-owner','c-group-apr','b1','rs-ext','e1','p1','device.exec','1','device','dev1','{{}}','{{}}','{digest}','awaiting_approval',{now});
+                     INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at,version)
+                       VALUES(app.current_wid(),'apr-ext','tc-ext','personal','local-owner','{digest}',1,'pending',{now},{exp},1);
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at) VALUES
+                       (app.current_wid(),'j-ext-run','b1','c-group-run','群后台运行中','{{}}','job:ext-run',1),
+                       (app.current_wid(),'j-ext-rep','b1','c-group-rep','群后台报告','{{}}','job:ext-rep',1),
+                       (app.current_wid(),'j-priv-rep','b1','c-priv-rep','私聊后台报告','{{}}','job:priv-rep',1);
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id) VALUES
+                       (app.current_wid(),'m-ext-rep','b1','local-owner',1,'assistant','message','job-report:rep-ext','外部群子任务结论',{now},'t-ext-rep','c-group-rep'),
+                       (app.current_wid(),'m-pub-routine','b1','local-owner',2,'assistant','message','routine-report:ro-pub','公开话题例行报告',{now},'t-pub-routine','c-pub-routine'),
+                       (app.current_wid(),'m-priv-rep','b1','local-owner',3,'assistant','message','job-report:rep-priv','私聊子任务整理完成，结论：正常。',{now},'t-priv-rep','c-priv-rep');
+                     INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at) VALUES
+                       (app.current_wid(),'rep-ext','j-ext-rep','t-ext-rep','ready','外部群子任务结论',0,'m-ext-rep',{now}),
+                       (app.current_wid(),'rep-priv','j-priv-rep','t-priv-rep','ready','私聊子任务整理完成，结论：正常。',0,'m-priv-rep',{now});"
+                ),
+            )
+            .await;
+
+            let token = "67".repeat(32);
+            let live_token = "89".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": true,
+                    "activityCliEnabled": false,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": false,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            // External group / public child alerts are all suppressed.
+            for event in ["approval:apr-ext", "reply:m-ext-rep", "reply:m-pub-routine"] {
+                assert!(
+                    reader
+                        .current(
+                            &job,
+                            &PushRef {
+                                event: event.into(),
+                                ..base.clone()
+                            },
+                            "sess-1",
+                            &sounds,
+                            &call(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{event} from external child conversation must be filtered"
+                );
+            }
+
+            // Private child conversation still renders APNs alert and Live Activity.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "reply:m-priv-rep".into(),
+                            ..base
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("live activity renders");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let items = act_json["aps"]["content-state"]["items"]
+                .as_array()
+                .unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["key"], "bot:b1:report:m-priv-rep");
+            assert_eq!(act_json["aps"]["content-state"]["waiting"], 0);
+            assert_eq!(act_json["aps"]["content-state"]["working"], 0);
+            assert_eq!(act_json["aps"]["content-state"]["unread"], 1);
+        })
+        .await;
+    }
 }
