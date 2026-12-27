@@ -18,5 +18,4 @@ pub fn commands() -> impl Iterator<Item = &'static Command> {
         .chain(std::iter::once(&site::COMMAND))
         .chain(mapping::identity::COMMANDS)
         .chain(mapping::devices::COMMANDS)
-        .chain([&mapping::conversations::sessions::ESTIMATE])
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::mapping::conversations::sessions::GroupPrivacy;
 use ring::digest::{Context, SHA256};
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::{
@@ -113,7 +114,7 @@ pub(super) fn fingerprint(path: &Path) -> Result<Vec<u8>> {
     Ok(hash.finish().as_ref().to_vec())
 }
 
-pub(super) struct Source(pub(super) Connection, parents::Predicates);
+pub(super) struct Source(pub(super) Connection, parents::Predicates, GroupPrivacy);
 
 pub(super) fn cell(value: rusqlite::types::ValueRef<'_>) -> Result<Value> {
     match value {
@@ -184,11 +185,11 @@ impl Source {
         if db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok" {
             return Err(Error::Integrity);
         }
-        Ok(Self(db, BTreeMap::new()))
+        Ok(Self(db, BTreeMap::new(), GroupPrivacy::default()))
     }
 
     pub fn open(path: &Path, tables: &[Mapping]) -> Result<Self> {
-        let Self(db, _) = Self::reader(path)?;
+        let Self(db, ..) = Self::reader(path)?;
         if db.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(Error::Integrity);
         }
@@ -331,7 +332,8 @@ impl Source {
             }
         }
         let predicates = parents::prepare(&db, tables)?;
-        Ok(Self(db, predicates))
+        let privacy = GroupPrivacy::read(&db, tables)?;
+        Ok(Self(db, predicates, privacy))
     }
 
     pub fn pages(&mut self, m: &Mapping, plan: &Plan<'_>) -> impl Iterator<Item = Result<Page>> {
@@ -425,7 +427,7 @@ impl Source {
                 absent |= self.check_cipher(view, c, secrets)?;
             }
             absent_ciphertext_rows += u64::from(absent);
-            let selected = (m.filter)(view)?;
+            let selected = (m.filter)(view)? && self.2.keep(m, view)?;
             let parents_present = parent.is_none() || row.get::<_, bool>(names.len())?;
             if parent.is_some() {
                 hash.update(&[u8::from(parents_present)]);
@@ -444,7 +446,7 @@ impl Source {
             if !accepted {
                 continue;
             }
-            let converted = m
+            let mut converted = m
                 .columns
                 .iter()
                 .map(|c| {
@@ -496,6 +498,7 @@ impl Source {
                 }
                 carried_unknown.push(history::timestamp(&self.0, m.source, row)?);
             }
+            self.2.discard_input(m, view, &mut converted)?;
             rows.push(converted);
         }
         Ok(Page {

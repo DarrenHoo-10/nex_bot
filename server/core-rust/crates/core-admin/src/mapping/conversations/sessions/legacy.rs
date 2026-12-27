@@ -100,6 +100,18 @@ impl Groups {
         Ok(groups)
     }
 
+    pub async fn remember(&self, conn: &mut PgConnection) -> Result<()> {
+        let ids: Vec<_> = self.sessions.keys().collect();
+        sqlx::query(
+            "INSERT INTO app.chat_group_executions
+            SELECT app.current_wid(),unnest($1::text[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(ids)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     pub fn scope(&self, conv: &str, private: bool, cleanup: bool, removed: bool) -> Scope {
         let ids = self.sessions.get(conv);
         let missing = ids.is_some_and(|all| {
@@ -114,6 +126,126 @@ impl Groups {
             removed: removed || missing,
             withdrawals: ids.is_some_and(|all| all.iter().any(|id| self.deleted.contains(id))),
         }
+    }
+}
+
+/// Use the same frozen lineage and decisions on copy and verification.
+/// The import writer is append-only: never stage the private body and
+/// attempt to erase it after the destination has already been verified.
+#[derive(Default)]
+pub(crate) struct GroupPrivacy {
+    blocked_notes: HashSet<String>,
+    unfinished: HashSet<String>,
+}
+
+impl GroupPrivacy {
+    pub(crate) fn read(db: &Connection, mappings: &[Mapping]) -> Result<Self> {
+        let tables: HashSet<String> = mappings.iter().map(|m| m.source.to_owned()).collect();
+        if !tables.contains("group_messages")
+            || !mappings.iter().any(|m| {
+                Self::notes(m)
+                    || matches!(m.source, "conversation_inputs" | "runtime_input_deliveries")
+            })
+        {
+            return Ok(Self::default());
+        }
+        let groups = Groups::read(db, &tables)?;
+        let mut scope = Self::default();
+        let mut withdrawn = HashSet::new();
+        for (conv, ids) in groups.sessions {
+            let removed = groups
+                .remaining
+                .as_ref()
+                .is_some_and(|live| ids.iter().any(|id| !live.contains(id)));
+            let dirty = ids.iter().any(|id| groups.deleted.contains(id));
+            if dirty {
+                withdrawn.insert(conv.clone());
+            }
+            if dirty || removed {
+                scope.blocked_notes.insert(conv);
+            }
+        }
+        if withdrawn.is_empty() || !tables.contains("conversation_inputs") {
+            return Ok(scope);
+        }
+        // A pending prompt or an applied steer may still contain quotes
+        // from the previous group projection. Even a terminal task can
+        // have an incomplete delivery. Missing delivery is not a receipt.
+        let query = if tables.contains("runtime_input_deliveries") {
+            "SELECT i.id,i.conversation_id FROM conversation_inputs i
+             LEFT JOIN runtime_input_deliveries d ON d.input_id=i.id
+             WHERE d.status IN ('pending','applied','blocked')
+                OR (d.input_id IS NULL AND i.status='accepted')"
+        } else {
+            "SELECT id,conversation_id FROM conversation_inputs WHERE status='accepted'"
+        };
+        let mut statement = db.prepare(query)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if withdrawn.contains(&row.get::<_, String>(1)?) {
+                scope.unfinished.insert(row.get(0)?);
+            }
+        }
+        Ok(scope)
+    }
+
+    fn notes(mapping: &Mapping) -> bool {
+        matches!(
+            mapping.source,
+            "conversation_note_items" | "conversation_note_item_history"
+        )
+    }
+
+    pub(crate) fn keep(&self, mapping: &Mapping, row: crate::import::RowView<'_>) -> Result<bool> {
+        if self.blocked_notes.is_empty() || !Self::notes(mapping) {
+            return Ok(true);
+        }
+        let rusqlite::types::Value::Text(id) = row.get("conversation_id")? else {
+            return Err(Error::Invalid);
+        };
+        Ok(!self.blocked_notes.contains(id))
+    }
+
+    pub(crate) fn discard_input(
+        &self,
+        mapping: &Mapping,
+        row: crate::import::RowView<'_>,
+        values: &mut [rusqlite::types::Value],
+    ) -> Result<()> {
+        use rusqlite::types::Value as Cell;
+        if self.unfinished.is_empty() {
+            return Ok(());
+        }
+        let key = match mapping.source {
+            "conversation_inputs" => "id",
+            "runtime_input_deliveries" => "input_id",
+            _ => return Ok(()),
+        };
+        let Cell::Text(id) = row.get(key)? else {
+            return Err(Error::Invalid);
+        };
+        if !self.unfinished.contains(id) {
+            return Ok(());
+        }
+        let mut set = |field: &str, value: Cell| -> Result<()> {
+            let idx = mapping
+                .columns
+                .iter()
+                .position(|c| c.target == field)
+                .ok_or(Error::Mapping)?;
+            values[idx] = value;
+            Ok(())
+        };
+        set("status", Cell::Text("discarded".into()))?;
+        if mapping.source == "conversation_inputs" {
+            set("content_json", Cell::Text("{}".into()))?;
+            set("discarded_reason", Cell::Text("privacy".into()))?;
+        } else {
+            set("runtime_entry_id", Cell::Null)?;
+            set("applied_at", Cell::Null)?;
+            set("consumed_at", Cell::Null)?;
+        }
+        Ok(())
     }
 }
 
@@ -159,8 +291,26 @@ impl<'a> Sources<'a> {
         conn: &mut PgConnection,
         conv: &str,
         facts: &mut Facts,
+        entries: &[Value],
+        input_ids: &[&str],
     ) -> Result<()> {
         let p = &mut facts.privacy;
+        let mut history = HashSet::new();
+        let mut notices = HashSet::new();
+        for row in entries {
+            if row["type"] == "custom_message" && row["customType"] == "nex.history" {
+                let data: Value =
+                    serde_json::from_str(string(row, "content")?).map_err(|_| Error::Invalid)?;
+                if let Some(id) = string(&data, "ref")?.strip_prefix("message:") {
+                    history.insert(id.to_owned());
+                }
+            } else if row["type"] == "message"
+                && row["message"]["role"] == "user"
+                && let Some(body) = notice_text(&blocks(&row["message"]["content"])?)
+            {
+                notices.insert(body);
+            }
+        }
         type Evidence = (
             String,
             Option<String>,
@@ -171,6 +321,9 @@ impl<'a> Sources<'a> {
         );
         let rows: Vec<Evidence> = sqlx::query_as(include_str!("evidence.sql"))
             .bind(conv)
+            .bind(history.into_iter().collect::<Vec<_>>())
+            .bind(notices.into_iter().collect::<Vec<_>>())
+            .bind(input_ids)
             .fetch_all(&mut *conn)
             .await?;
         for (id, task, deleted, masked, input, body) in rows {
@@ -204,21 +357,16 @@ impl<'a> Sources<'a> {
                 },
             );
         }
-        // Older inputs may predate the receipt source key. Resolve the
-        // association by task as well, including non-chat background turns.
-        let tasks: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT t.id,EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id)
-             FROM app.tasks t WHERE t.conversation_id=$1",
-        )
-        .bind(conv)
-        .fetch_all(conn)
-        .await?;
-        for (task, erased) in tasks {
-            if erased || self.forgotten.contains(&task) {
-                p.dirty = true;
-                facts.forgotten.insert(task);
-            }
-        }
+        // A hidden task or discarded input need not have any message.
+        let forgotten: Vec<String> = sqlx::query_scalar(
+            "WITH keys AS (SELECT task_id FROM app.memory_forgotten_tasks UNION SELECT unnest($2::text[]))
+             SELECT t.id FROM keys k CROSS JOIN LATERAL (
+                 SELECT id FROM app.tasks WHERE id=k.task_id AND conversation_id=$1 LIMIT 1) t",
+        ).bind(conv).bind(self.forgotten.iter().collect::<Vec<_>>()).fetch_all(&mut *conn).await?;
+        p.dirty |= !forgotten.is_empty() || sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT FROM app.conversation_inputs WHERE conversation_id=$1 AND discarded_reason='privacy')"
+        ).bind(conv).fetch_one(conn).await?;
+        facts.forgotten.extend(forgotten);
         Ok(())
     }
 
@@ -314,54 +462,30 @@ impl<'a> Sources<'a> {
     }
 }
 
-// A verified copy must still compare equal on an interrupted import. Stage
-// only a cursor, never message bodies. Descendant tasks have no group binding.
+// Keep the verified source row intact. Membership can lapse across the
+// cut. The first delivery after rejoining must still reset this cursor.
 pub(super) async fn restart_group(conn: &mut PgConnection, conv: &str) -> Result<()> {
-    use core_domain::domains::groups::{defaults, rules};
-    let row: Option<(String, String, String, i64)> = sqlx::query_as(
-        "SELECT g.id,g.rules,coalesce((SELECT rules FROM app.group_defaults WHERE id=1),'{}'),
-                greatest(0,m.external_join)
-         FROM app.group_conversations c JOIN app.native_groups g ON g.id=c.group_id
-         JOIN app.group_members m ON m.group_id=c.group_id AND m.bot_id=c.bot_id
-         WHERE c.conversation_id=$1",
+    let group: Option<String> = sqlx::query_scalar(
+        "SELECT c.group_id FROM app.group_conversations c
+         JOIN app.native_groups g ON g.wid=c.wid AND g.id=c.group_id WHERE c.conversation_id=$1",
     )
     .bind(conv)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((group, overrides, base, joined)) = row else {
-        return Ok(());
-    };
-    let decode = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| Error::Invalid);
-    let base = rules(Some(&decode(&base)?), &defaults()).map_err(|_| Error::Invalid)?;
-    let limit = rules(Some(&decode(&overrides)?), &base).map_err(|_| Error::Invalid)?["history"]
-        .as_i64()
-        .ok_or(Error::Invalid)?;
-    let floor: i64 = sqlx::query_scalar(
-        "SELECT greatest($2::bigint,min(seq)-1) FROM (
-            SELECT seq FROM app.group_messages WHERE group_id=$1 AND deleted_at IS NULL AND seq>$2
-            ORDER BY seq DESC LIMIT $3) recent",
-    )
-    .bind(&group)
-    .bind(joined)
-    .bind(limit)
-    .fetch_one(&mut *conn)
-    .await?;
+    let Some(group) = group else { return Ok(()) };
     sqlx::query(
-        "INSERT INTO app.chat_group_restart(wid,conversation_id,group_id,through_seq)
-             VALUES(app.current_wid(),$1,$2,$3) ON CONFLICT DO NOTHING",
+        "INSERT INTO app.chat_group_restart(wid,conversation_id,group_id)
+        VALUES(app.current_wid(),$1,$2) ON CONFLICT DO NOTHING",
     )
     .bind(conv)
     .bind(&group)
-    .bind(floor)
     .execute(&mut *conn)
     .await?;
     let valid: bool = sqlx::query_scalar(
-        "SELECT group_id=$2 AND through_seq=$3 FROM app.chat_group_restart
-            WHERE conversation_id=$1",
+        "SELECT group_id=$2 FROM app.chat_group_restart WHERE conversation_id=$1",
     )
     .bind(conv)
     .bind(group)
-    .bind(floor)
     .fetch_one(conn)
     .await?;
     if !valid {

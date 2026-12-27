@@ -72,7 +72,11 @@ async fn hidden(d: &Driver, run: &Run, start: &StartRun, entries: &[&str]) {
 }
 
 async fn erase(db: &Database, d: &Driver, delete: bool, entries: &[&str]) {
-    let ids: Vec<_> = (1..=65).map(|n| format!("m{n}")).collect();
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM app.message WHERE bot_id='b' ORDER BY seq")
+            .fetch_all(&db.admin)
+            .await
+            .unwrap();
     let mut tx = d.tx().await;
     tx.revoke_chat("b", &ids, delete, &Local).await.unwrap();
     tx.commit().await.unwrap();
@@ -91,7 +95,10 @@ async fn erase(db: &Database, d: &Driver, delete: bool, entries: &[&str]) {
     tx.commit().await.unwrap();
     let (run, start) = d.claim(false).await;
     hidden(d, &run, &start, entries).await;
-    for _ in 0..8 {
+    for page in 0..ids.len().div_ceil(64) + 8 {
+        if page % 20 == 0 {
+            d.store.renew(&d.ctx, &d.fence).await.unwrap();
+        }
         let mut tx = d.tx().await;
         let moved = tx.drain_erasure().await.unwrap();
         tx.commit().await.unwrap();
@@ -213,12 +220,124 @@ async fn no_event_hit_preserves_an_unrelated_excerpt() {
         db.seed(&d.store,&d.ctx,&d.fence,MESSAGES).await;
         db.seed(&d.store,&d.ctx,&d.fence,r#"
           INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref) VALUES
-            (app.current_wid(),'c',1,'kept','root',1,'notice','{"role":"user","content":[{"type":"text","text":"kept"}]}',1,'message:another'),
-            (app.current_wid(),'c',2,'clip','kept',1,'excerpt','{"target_id":"kept","content":[{"type":"text","text":"KEEP-CLIP"}]}',2,NULL);
-          UPDATE app.session_checkpoint SET through=2,branch_head='clip';
+            (app.current_wid(),'c',1,'legacy','root',1,'summary','{"from":0,"through":0,"content":[{"type":"text","text":"PRIVATE-SUM"}]}',1,NULL),
+            (app.current_wid(),'c',2,'quoted','legacy',1,'excerpt','{"target_id":"legacy","content":[{"type":"text","text":"PRIVATE-CLIP"}]}',2,NULL),
+            (app.current_wid(),'c',3,'kept','quoted',1,'notice','{"role":"user","content":[{"type":"text","text":"kept"}]}',3,'message:another'),
+            (app.current_wid(),'c',4,'clip','kept',1,'excerpt','{"target_id":"kept","content":[{"type":"text","text":"KEEP-CLIP"}]}',4,NULL);
+          UPDATE app.session_checkpoint SET through=4,branch_head='clip';
           UPDATE app.session_branch SET head_id='clip';"#).await;
-        erase(&db,&d,true,&[]).await;
+        erase(&db,&d,true,&["legacy","quoted"]).await;
         let value=d.store.read(&d.ctx).await.unwrap().search_history("b","entry:clip",&Local).await.unwrap();
         assert!(value.to_string().contains("KEEP-CLIP"));
+    }).await;
+}
+
+// Only the second message has a matching event. The unbounded imported
+// text precedes it, so using the first direct hit as a floor leaks h1.
+// Enough dependent summaries keep physical erasure pending at COMMIT.
+async fn mixed_legacy_removal(db: Database, delete: bool) {
+    let d = driver(&db).await;
+    db.seed(
+        &d.store,
+        &d.ctx,
+        &d.fence,
+        &MESSAGES.replace("generate_series(1,65)", "generate_series(1,2)"),
+    )
+    .await;
+    db.seed(&d.store,&d.ctx,&d.fence,r#"
+        UPDATE app.message SET conversation_id=CASE WHEN id='m2' THEN 'c' END;
+        INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+          VALUES(app.current_wid(),'c',1,'h1','root',1,'handover',
+           '{"history_through":0,"from":0,"through":0,"summary":"PRIVATE-LEGACY","source_first_id":"root","source_first_ms":0,
+             "source_last_id":"root","source_last_ms":0,"checkpoint":"cp","keep_from":"root"}',1);
+        INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref)
+          SELECT app.current_wid(),'c',n,'e'||n,CASE WHEN n=2 THEN 'h1' ELSE 'e'||(n-1) END,1,
+            CASE WHEN n=10 THEN 'notice' ELSE 'summary' END,
+            CASE WHEN n=10 THEN '{"role":"user","content":[{"type":"text","text":"PRIVATE-2"}]}'::jsonb
+             ELSE jsonb_build_object('from',0,'through',n-1,'history_through',CASE WHEN n=2 THEN 0 ELSE n-1 END,
+               'content','[{"type":"text","text":"PRIVATE-SUMMARY"}]'::jsonb) END,n,
+            CASE WHEN n=10 THEN 'message:m2' END FROM generate_series(2,66) n;
+        UPDATE app.session_checkpoint SET through=66,branch_head='e66',summary_id='e66';
+        UPDATE app.session_branch SET head_id='e66';"#).await;
+    if !delete {
+        // Exercise load_run on both sides of an actual 10k-message purge.
+        for first in (3..=10000).step_by(100) {
+            if first % 500 == 3 {
+                d.store.renew(&d.ctx, &d.fence).await.unwrap();
+            }
+            db.seed(&d.store,&d.ctx,&d.fence,&format!(
+                "INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms)
+                 SELECT app.current_wid(),'m'||n,'personal','b','fixture',n,'assistant','message','PRIVATE-'||n,'forward:'||n,n
+                 FROM generate_series({first},{}) n", (first+99).min(10000))).await;
+        }
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.inbox SET next_seq=10001 WHERE bot_id='b'",
+        )
+        .await;
+        d.store.renew(&d.ctx, &d.fence).await.unwrap();
+    }
+    erase(&db, &d, delete, &["h1", "e2", "e9", "e10", "e66"]).await;
+    let erased:i64=sqlx::query_scalar("SELECT count(*) FROM app.session_event WHERE conversation_id='c' AND seq BETWEEN 1 AND 66 AND kind='redaction'")
+        .fetch_one(&db.admin).await.unwrap();
+    assert_eq!(erased, 66);
+    let compacted: bool = sqlx::query_scalar(
+        "SELECT kind='redaction' AND payload->'event_ids'='[]' AND metadata->'event_ids'='[]'
+         FROM app.session_event WHERE conversation_id='c' AND seq=67",
+    )
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    assert!(compacted);
+}
+
+#[tokio::test]
+async fn mixed_delete_scrubs_legacy_handover_before_first_direct_hit() {
+    isolated(|db| mixed_legacy_removal(db, true)).await;
+}
+
+#[tokio::test]
+async fn mixed_bot_forget_scrubs_legacy_handover_before_first_direct_hit() {
+    isolated(|db| mixed_legacy_removal(db, false)).await;
+}
+
+#[tokio::test]
+async fn job_transcript_and_visual_are_hidden_across_delegation_from_a_dissolved_group() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        db.seed(&d.store,&d.ctx,&d.fence,r#"
+          INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES
+            (app.current_wid(),'group','b','fixture','open'),(app.current_wid(),'delegate','b','fixture','open');
+          INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at) VALUES
+            (app.current_wid(),'origin','b','fixture','group','succeeded',1,3,2),
+            (app.current_wid(),'child','b','fixture','delegate','succeeded',1,3,2);
+          INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+              run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+            VALUES(app.current_wid(),'origin-run','origin','personal','fixture','group','b','origin-session',1,'worker','model',1,'model','ended',1,2);
+          INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+              assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,
+              argument_hash,status,result_json,result_hash,created_at)
+            VALUES(app.current_wid(),'call','origin','origin-run','personal','fixture','group','b','origin-session','entry','provider',
+              'agent.delegate','1','connector','b','{}','{}',repeat('a',64),'succeeded','{}',repeat('b',64),1);
+          INSERT INTO app.a2a_messages VALUES(app.current_wid(),'a','call','origin','b','b','delegate','child','origin',1,'succeeded','{}',NULL,1,2);
+          INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
+            VALUES(app.current_wid(),'job','b','c','child','job','{}','job',1);
+          INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,created_at)
+            VALUES(app.current_wid(),'visual','c','assistant','{"text":"PRIVATE"}','visual:1',1);
+          INSERT INTO app.group_roots VALUES(app.current_wid(),'gr',0,0,'s',0);
+          INSERT INTO app.group_task_origins VALUES(app.current_wid(),'origin','gr','gone',0);"#).await;
+        let port=bridge();
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        assert!(port.visual(&mut read,"visual").await.unwrap().is_some());
+        assert!(!port.transcript(&mut read,"c").await.unwrap().messages.is_empty());
+        drop(read);
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.group_task_origins SET execution=1").await;
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        for id in ["group","delegate","c"] {
+            assert!(matches!(port.transcript(&mut read,id).await,Err(CoreError::NotFound)));
+        }
+        assert!(port.visual(&mut read,"visual").await.unwrap().is_none());
     }).await;
 }

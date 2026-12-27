@@ -43,11 +43,11 @@ impl bridge::GroupState for Fake {
         op: &'static str,
         _: Value,
     ) -> Pending<'a, bool> {
-        assert_eq!(op, "cleanup-pending");
+        assert!(matches!(op, "cleanup-pending" | "withdraw" | "stop"));
         Box::pin(async { Ok(false) })
     }
     fn erase<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: bool) -> Pending<'a, Vec<String>> {
-        unreachable!()
+        Box::pin(async { Ok(vec![]) })
     }
     fn cleanup<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
         unreachable!()
@@ -63,44 +63,138 @@ impl bridge::GroupState for Fake {
     }
 }
 
-#[tokio::test]
-async fn first_delivery_after_group_rebuild_injects_only_eight_live_messages() {
-    isolated(|db| async move {
-        let store=db.store().await;
-        let raw=serde_json::to_vec(&RouteEnvelope{version:ROUTE_VERSION,wid:db.wid,target:Target::Workspace,route:"POST /fixture".into(),session_id:None,
-            session_version:None,cut_epoch:1,request_id:uuid::Uuid::new_v4(),deadline:i64::MAX,nonce:"test".into()}).unwrap();
-        let ctx=Job(db.wid).check(SignedEnvelope{raw:&raw,signature:b"fixture"},"POST",RouteId("/fixture"),&call()).await.unwrap();
-        let fence=ctx.claim(&store,&call()).await.unwrap();
-        let port=bridge();
-        let key=VaultKey::from_root(&[1;32],None).unwrap();
-        let svc=Services{port:&port,key:&key};
-        db.seed(&store,&ctx,&fence,&FIXTURE.replace("'fixture'","'local-owner'")).await;
-        db.seed(&store,&ctx,&fence,r#"UPDATE app.tasks SET status='succeeded',ended_at=120;
+async fn rebuilt_delivery(db: Database, summary: bool, invalidate: bool) {
+    let store = db.store().await;
+    let raw = serde_json::to_vec(&RouteEnvelope {
+        version: ROUTE_VERSION,
+        wid: db.wid,
+        target: Target::Workspace,
+        route: "POST /fixture".into(),
+        session_id: None,
+        session_version: None,
+        cut_epoch: 1,
+        request_id: uuid::Uuid::new_v4(),
+        deadline: i64::MAX,
+        nonce: "test".into(),
+    })
+    .unwrap();
+    let ctx = Job(db.wid)
+        .check(
+            SignedEnvelope {
+                raw: &raw,
+                signature: b"fixture",
+            },
+            "POST",
+            RouteId("/fixture"),
+            &call(),
+        )
+        .await
+        .unwrap();
+    let fence = ctx.claim(&store, &call()).await.unwrap();
+    let port = bridge();
+    let key = VaultKey::from_root(&[1; 32], None).unwrap();
+    let svc = Services {
+        port: &port,
+        key: &key,
+    };
+    db.seed(
+        &store,
+        &ctx,
+        &fence,
+        &FIXTURE.replace("'fixture'", "'local-owner'"),
+    )
+    .await;
+    db.seed(&store,&ctx,&fence,r#"UPDATE app.tasks SET status='succeeded',ended_at=120;
             INSERT INTO app.native_groups VALUES(app.current_wid(),'g','name','{"history":8}',1,0,0,1,'b',NULL);
-            INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES(app.current_wid(),'g','b',1,1);
             INSERT INTO app.group_roots VALUES(app.current_wid(),'root',0,0,'s',0);
             INSERT INTO app.group_conversations VALUES(app.current_wid(),'g','b','c',5000);
-            INSERT INTO app.chat_group_restart VALUES(app.current_wid(),'c','g',4991);"#).await;
-        for start in (1..=5001).step_by(250) {
-            db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.group_messages
+            INSERT INTO app.chat_group_restart VALUES(app.current_wid(),'c','g');"#).await;
+    for start in (1..=5001).step_by(250) {
+        db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.group_messages
                 SELECT app.current_wid(),NULL,'m'||i,'g','root',NULL,'owner','item'||i,'[]',NULL,'quiet','',NULL,NULL,NULL,NULL,i,0,
                 CASE WHEN i=4999 THEN 1 END FROM generate_series({start},{}) i",(start+249).min(5001))).await;
-        }
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt)
-               VALUES(app.current_wid(),'next','g','root','m5001','b','respond','queued','',0,1)").await;
-        for pass in 0..2 {
-            let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.drain_groups(&svc,false).await.unwrap();
-            tx.commit().await.unwrap();
-            let cursor:i64=sqlx::query_scalar("SELECT through_seq FROM app.group_conversations").fetch_one(&db.admin).await.unwrap();
-            assert_eq!(cursor,if pass==0 {4991} else {5001});
-        }
-        let prompt:String=sqlx::query_scalar("SELECT content_json::jsonb->>'text' FROM app.conversation_inputs WHERE client_message_id='next:1'")
+    }
+    // The previous binding survives a departure. Rejoin only after
+    // the marker and all 5,000 old messages exist.
+    let (message, stage, seq) = if summary {
+        ("m4990", "summary", 4990)
+    } else {
+        ("m5001", "respond", 5001)
+    };
+    db.seed(&store,&ctx,&fence,&format!("
+            INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES(app.current_wid(),'g','b',1,1);
+            UPDATE app.group_messages SET quote_id='m100' WHERE id='m5001';
+            INSERT INTO app.group_files(wid,id,group_id,message_id,session_id,name,size,mime,ciphertext,created_at)
+               VALUES(app.current_wid(),'file','g','m4990','s','original.jpg',7,'image/jpeg','cipher',1);
+            INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,external_unread,attempt)
+               VALUES(app.current_wid(),'next','g','root','{message}','b','{stage}','queued','',0,1)")).await;
+    if invalidate {
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.group_messages SET deleted_at=2 WHERE id='m5000'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.group_messages_deleted(&port, "g", &["m5000".into()])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    } else {
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.drain_groups(&svc, false).await.unwrap();
+        tx.commit().await.unwrap();
+    }
+    let cleared: bool = sqlx::query_scalar(
+        "SELECT through_seq=0 AND NOT EXISTS(SELECT FROM app.chat_group_restart)
+            FROM app.group_conversations",
+    )
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    assert!(cleared);
+    let mut tx = store.write(&ctx, &fence).await.unwrap();
+    tx.drain_groups(&svc, false).await.unwrap();
+    tx.commit().await.unwrap();
+    let cursor: i64 = sqlx::query_scalar("SELECT through_seq FROM app.group_conversations")
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+    assert_eq!(cursor, seq);
+    let prompt:String=sqlx::query_scalar("SELECT content_json::jsonb->>'text' FROM app.conversation_inputs WHERE client_message_id='next:1'")
             .fetch_one(&db.admin).await.unwrap();
-        assert_eq!(prompt.matches("更早的发言").count(),8);
-        for id in [4992,4993,4994,4995,4996,4997,4998,5000,5001] {assert!(prompt.contains(&format!("item{id}")));}
-        assert!(!prompt.contains("item4999") && !prompt.contains("item4991"));
-    }).await;
+    assert_eq!(prompt.matches("更早的发言").count(), 8);
+    assert!(!prompt.contains("item4999"));
+    if summary {
+        assert!(prompt.contains("item4990") && prompt.contains("original.jpg"));
+        assert!(!prompt.contains("接续群消息") && !prompt.contains("item4981"));
+        for id in 4982..4990 {
+            assert!(prompt.contains(&format!("item{id}")));
+        }
+    } else {
+        assert!(prompt.contains("item5001") && prompt.contains("item100"));
+        for id in 4992..4999 {
+            assert!(prompt.contains(&format!("item{id}")));
+        }
+        assert_eq!(prompt.contains("item4991"), invalidate);
+        assert_eq!(prompt.contains("item5000"), !invalidate);
+    }
+}
+
+#[tokio::test]
+async fn first_delivery_after_group_rebuild_injects_only_eight_live_messages() {
+    isolated(|db| rebuilt_delivery(db, false, false)).await;
+}
+
+#[tokio::test]
+async fn queued_summary_after_rejoin_receives_original_question_and_file() {
+    isolated(|db| rebuilt_delivery(db, true, false)).await;
+}
+
+#[tokio::test]
+async fn deletion_before_first_delivery_discards_import_marker_and_refills_history() {
+    isolated(|db| rebuilt_delivery(db, false, true)).await;
 }
 
 #[tokio::test]

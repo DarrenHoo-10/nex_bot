@@ -626,7 +626,7 @@ async fn receive(client: &mut Client) -> Wire {
         .unwrap()
         .unwrap()
 }
-async fn json_frame(client: &mut Client) -> Value {
+pub(crate) async fn json_frame(client: &mut Client) -> Value {
     serde_json::from_str(receive(client).await.to_text().unwrap()).unwrap()
 }
 #[tokio::test]
@@ -1142,6 +1142,16 @@ fn device_app(
     ctx: &WorkspaceContext,
     device: &str,
 ) -> AppState {
+    device_app_with_runtime(store, ctx, device, owner(), None)
+}
+
+pub(crate) fn device_app_with_runtime(
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    device: &str,
+    owner: Owner,
+    runtime: Option<Arc<dyn Runtime<PgWrite>>>,
+) -> AppState {
     let s = Arc::new(Fixture {
         ctx: ctx.clone(),
         device: device.into(),
@@ -1159,11 +1169,11 @@ fn device_app(
     .with_service(vault_key())
     .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
     .with_service(Gateway::new(
-        owner(),
+        owner,
         Ports {
             identity: s.clone(),
             finance: s.clone(),
-            runtime: s.clone(),
+            runtime: runtime.unwrap_or_else(|| s.clone()),
             views: s.clone(),
             wake: s.clone(),
             auxiliary: s.clone(),
@@ -2057,7 +2067,7 @@ async fn open_device(addr: std::net::SocketAddr, token: &str) -> Client {
         .insert("authorization", format!("Bearer {token}").parse().unwrap());
     tokio_tungstenite::connect_async(request).await.unwrap().0
 }
-async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
+pub(crate) async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
     let mut node = open_device(addr, token).await;
     node.send(Wire::text(hello().to_string())).await.unwrap();
     assert_eq!(json_frame(&mut node).await["type"], "bound");
@@ -2524,9 +2534,12 @@ async fn active_grants_and_unknown_calls_use_partial_indexes() {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        for page in 0..20 {
-            let lo = page * 500 + 1;
-            let hi = lo + 499;
+        // Each synthetic call checks its matching grant. Keep both inserts
+        // within the normal transaction budget on a shared test server.
+        const ROWS: usize = 10_000;
+        const BATCH: usize = 100;
+        for lo in (1..=ROWS).step_by(BATCH) {
+            let hi = (lo + BATCH - 1).min(ROWS);
             db.seed(&store,&ctx,&f,&format!("INSERT INTO app.device_grants
                 SELECT wid,'grant'||n,workspace_id,owner_user_id,bot_id,device_id,local_grant_id,2,scope_json,
                     CASE WHEN n%2=0 THEN 'stale' ELSE 'revoked' END,created_at,expires_at,version

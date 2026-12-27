@@ -2,16 +2,28 @@ use super::*;
 use serde_json::{Value, json};
 
 fn indexed(node: &Value) {
-    if matches!(node["Relation Name"].as_str(), Some("tasks" | "message"))
-        && node["Actual Loops"].as_f64().unwrap_or(0.) > 0.
+    if matches!(
+        node["Relation Name"].as_str(),
+        Some("tasks" | "message" | "conversation_inputs")
+    ) && node["Actual Loops"].as_f64().unwrap_or(0.) > 0.
     {
+        eprintln!(
+            "D08 evidence relation={} index={} rows={} filtered={} loops={}",
+            node["Relation Name"],
+            node["Index Name"],
+            node["Actual Rows"],
+            node["Rows Removed by Filter"],
+            node["Actual Loops"]
+        );
         assert_ne!(
             node["Node Type"], "Seq Scan",
             "whole relation scanned: {}",
             node["Relation Name"]
         );
-        let visited = node["Actual Rows"].as_f64().unwrap_or(0.)
-            + node["Rows Removed by Filter"].as_f64().unwrap_or(0.);
+        let visited = (node["Actual Rows"].as_f64().unwrap_or(0.)
+            + node["Rows Removed by Filter"].as_f64().unwrap_or(0.)
+            + node["Rows Removed by Index Recheck"].as_f64().unwrap_or(0.))
+            * node["Actual Loops"].as_f64().unwrap_or(0.);
         assert!(
             visited <= 30.,
             "excessive read {visited} on {}",
@@ -72,11 +84,6 @@ async fn import_one_thousand_sessions_with_thirty_thousand_tasks() {
         }
         let mut tx=db.import.begin().await.unwrap();
         sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string()).execute(&mut *tx).await.unwrap();
-        let plan:Value=sqlx::query_scalar(concat!("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ",include_str!("../../conversations/sessions/evidence.sql")))
-            .bind("c18").fetch_one(&mut *tx).await.unwrap();
-        eprintln!("D08 evidence rows={} ms={}",plan[0]["Plan"]["Actual Rows"],plan[0]["Execution Time"]);
-        assert_eq!(plan[0]["Plan"]["Actual Rows"],30);
-        indexed(&plan[0]["Plan"]);
         // The 30,000 active sources must not trigger a link join per row.
         let stale:Value=sqlx::query_scalar("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) SELECT * FROM app.chat_transcript_stale")
             .fetch_one(&mut *tx).await.unwrap();
@@ -85,4 +92,67 @@ async fn import_one_thousand_sessions_with_thirty_thousand_tasks() {
         eprintln!("D08 transcript tombstones blocks={blocks} ms={}",stale[0]["Execution Time"]);
         assert!(blocks<30000,"active sources caused {blocks} buffer accesses");
     }).await;
+}
+
+#[tokio::test]
+async fn skewed_evidence_uses_projection_keys_and_respects_other_inputs() {
+    isolated(|db| async move {
+        core_store::domains::conversations::fixture::skew(&db).await;
+        let mut tx = db.import.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.wid',$1,true)")
+            .bind(db.wid.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        // m315000 has neither task nor conversation but maps to c_t18 by
+        // its input. m314999 is an unassigned main-inbox forward.
+        for (conv, expected) in [
+            ("c_main", vec!["m1", "m2", "m300001", "m310000", "m314999"]),
+            ("c_t18", vec!["m315000", "m319251"]),
+        ] {
+            let history = vec!["m2", "m310000", "m315000", "m319251"];
+            let notices = vec!["notice-314999", "notice-315000"];
+            let inputs = vec!["i1", "i121701"];
+            let plan: Value = sqlx::query_scalar(concat!(
+                "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ",
+                include_str!("../../conversations/sessions/evidence.sql")
+            ))
+            .bind(conv)
+            .bind(&history)
+            .bind(&notices)
+            .bind(&inputs)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            let ms = plan[0]["Execution Time"].as_f64().unwrap();
+            eprintln!(
+                "D08 skew 500000 evidence {conv} rows={} ms={ms} temp={}",
+                plan[0]["Plan"]["Actual Rows"], plan[0]["Plan"]["Temp Written Blocks"]
+            );
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(concat!(
+                "SELECT id,input_id FROM (",
+                include_str!("../../conversations/sessions/evidence.sql"),
+                ") AS facts(id,task,deleted,hidden,input_id,body) ORDER BY id"
+            ))
+            .bind(conv)
+            .bind(history)
+            .bind(notices)
+            .bind(inputs)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            assert_eq!(
+                rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                rows[0].1.as_deref(),
+                Some(if conv == "c_main" { "i1" } else { "i121701" })
+            );
+            assert_eq!(plan[0]["Plan"]["Temp Written Blocks"], 0);
+            indexed(&plan[0]["Plan"]);
+            assert!(ms < 1000.);
+        }
+    })
+    .await;
 }
