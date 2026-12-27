@@ -27,55 +27,24 @@ fn device_results(
     if !columns.iter().any(|name| name == "result_json") {
         return Ok(());
     }
-    // Only inspect a physical table. Missing columns are also reported by
-    // scan_table, so an incomplete schema must not abort the count.
-    let has = |name: &str| columns.iter().any(|c| c == name);
-    let missing = if has("id") && has_table(conn, "tool_calls")? {
-        let tool_columns = conn
-            .prepare("SELECT name FROM pragma_table_xinfo('tool_calls')")?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-        if tool_columns.contains("id") && tool_columns.contains("result_json") {
-            // Also enforce the legacy FK when the scope columns are available.
-            let scope = if ["workspace_id", "owner_user_id", "bot_id", "target_kind"]
-                .iter()
-                .all(|&key| has(key) && tool_columns.contains(key))
-                && has("device_id")
-                && tool_columns.contains("target_id")
-            {
-                "AND t.workspace_id=d.workspace_id AND t.owner_user_id=d.owner_user_id
-                 AND t.bot_id=d.bot_id AND t.target_kind=d.target_kind AND t.target_kind='device'
-                 AND t.target_id=d.device_id"
-            } else {
-                ""
-            };
-            format!(
-                "NOT EXISTS(SELECT 1 FROM main.tool_calls t WHERE t.id=d.id {scope}
-                AND typeof(t.result_json)='text'
-                AND trim(t.result_json,char(9,10,13,32)) NOT IN ('','null'))"
-            )
-        } else {
-            "1".into()
+    use crate::mapping::devices::receipts::{ReceiptError, check_receipts};
+    match check_receipts(conn) {
+        Ok(stats) if stats.superseded_receipts > 0 => {
+            out.carry.push(serde_json::json!({
+                "db":db, "table":"device_calls", "column":"result_json",
+                "check":"superseded_receipts", "count":stats.superseded_receipts
+            }));
         }
-    } else {
-        "1".into()
-    };
-    let count = conn.query_row(
-        &format!(
-            "SELECT count(*) FROM main.device_calls d
-           WHERE d.result_json IS NOT NULL
-             AND trim(d.result_json,char(9,10,13,32)) NOT IN ('','null') AND {missing}"
+        Ok(_) => {}
+        Err(ReceiptError::MissingToolBodies { count }) => out.add_count(
+            db,
+            "device_calls",
+            "result_json",
+            "missing_tool_result",
+            count,
         ),
-        [],
-        |row| row.get(0),
-    )?;
-    out.add_count(
-        db,
-        "device_calls",
-        "result_json",
-        "missing_tool_result",
-        count,
-    );
+        Err(ReceiptError::Source) => return Err(Error::Source),
+    }
     Ok(())
 }
 
@@ -208,13 +177,37 @@ mod tests {
         CREATE TABLE tool_calls(id TEXT PRIMARY KEY,workspace_id TEXT,owner_user_id TEXT,
             bot_id TEXT,target_kind TEXT,target_id TEXT,result_json TEXT);";
 
-    fn blockers(sql: &str) -> Vec<serde_json::Value> {
+    fn report(sql: &str) -> serde_json::Value {
         let copy = CopyDb::new(&format!("{LEGACY}{sql}"));
         let src = Source::reader(&copy.0).unwrap();
         let mut findings = Findings::default();
         scan_table(&src, "core", "device_calls", "table", None, &mut findings).unwrap();
         findings.classify();
-        findings.output()["blockers"].as_array().unwrap().clone()
+        findings.output()
+    }
+
+    fn blockers(sql: &str) -> Vec<serde_json::Value> {
+        report(sql)["blockers"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn superseded_receipts_are_counted_without_blocking_or_printing_either_result() {
+        let output = report(&format!(
+            r#"{TOOLS}
+            ALTER TABLE tool_calls ADD COLUMN result_hash TEXT;
+            INSERT INTO tool_calls VALUES('op','w','u','bot','device','dev','"cancel-marker"','hash-tool');
+            UPDATE device_calls SET result_json='"late-marker"',result_hash='hash-device',
+                status='succeeded',received_at=42,result_in_tool=0;"#
+        ));
+        assert_eq!(output["blockers"], serde_json::json!([]));
+        assert_eq!(output["carry"][0]["check"], "superseded_receipts");
+        assert_eq!(output["carry"][0]["count"], 1);
+        let text = output.to_string();
+        assert!(
+            !text.contains("marker")
+                && !text.contains("hash-device")
+                && !text.contains("hash-tool")
+        );
     }
 
     #[test]
@@ -225,7 +218,7 @@ mod tests {
             INSERT INTO device_calls(id,workspace_id,owner_user_id,bot_id,target_kind,device_id,status,result_json)
               VALUES ('missing','w','u','bot','device','dev','failed','"null"'),
                      ('empty','w','u','bot','device','dev','succeeded','[]'),
-                     ('sql-null','w','u','bot','device','dev','succeeded','{{}}'),
+                     ('sql-null','w','u','bot','device','dev','succeeded','42'),
                      ('wrong-owner','w','u','bot','device','dev','succeeded','false'),
                      ('wrong-device','w','u','bot','device','dev','succeeded','0'),
                      ('valid','w','u','bot','device','dev','succeeded','"null"');
@@ -248,7 +241,7 @@ mod tests {
     fn device_results_match_ids_even_when_the_schema_scan_reports_missing_columns() {
         let missing = blockers(
             "CREATE TABLE tool_calls(id TEXT PRIMARY KEY);
-            UPDATE device_calls SET status='succeeded', result_json='{}';",
+            UPDATE device_calls SET status='succeeded', result_json='42';",
         );
         assert_eq!(missing[0]["count"], 1);
         assert!(
@@ -263,11 +256,17 @@ mod tests {
 
     #[test]
     fn device_results_distinguish_missing_tool_table_from_an_empty_device_result() {
-        let problems = blockers("UPDATE device_calls SET status='succeeded',result_json='{}';");
+        let problems = blockers("UPDATE device_calls SET status='succeeded',result_json='42';");
         assert_eq!(problems.len(), 1);
         assert_eq!(problems[0]["check"], "missing_tool_result");
         assert_eq!(problems[0]["count"], 1);
         assert!(blockers("UPDATE device_calls SET status='cancelled',result_json='  null  ',result_in_tool=1;").is_empty());
+        assert!(
+            blockers(
+                "UPDATE device_calls SET status='succeeded',result_json='{}',result_in_tool=0;"
+            )
+            .is_empty()
+        );
         assert!(
             blockers(
                 "UPDATE device_calls SET status='cancelled',result_json=NULL,result_in_tool=1;"
