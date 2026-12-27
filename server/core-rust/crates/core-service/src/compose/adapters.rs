@@ -19,6 +19,7 @@ pub(super) struct Links {
     host: String,
     cipher: Arc<WorkspaceCipher>,
     store: PgStore,
+    workspace_core: Arc<std::sync::OnceLock<String>>,
 }
 pub(super) fn owner(ctx: &WorkspaceContext) -> Result<&str> {
     if !matches!(ctx.principal(),Principal::User(id) if id=="local-owner") {
@@ -49,9 +50,11 @@ impl Links {
             host,
             cipher,
             store,
+            workspace_core: Arc::new(std::sync::OnceLock::new()),
         })
     }
     pub fn sync(self: &Arc<Self>, workspace_core_id: String) -> domains::sync_push::Sync {
+        let _ = self.workspace_core.set(workspace_core_id.clone());
         domains::sync_push::Sync {
             workspace_core_id,
             access: self.clone(),
@@ -72,31 +75,14 @@ impl Links {
         self: &Arc<Self>,
         protection: core_store::domains::identity::protection::ProtectionLog,
     ) -> Result<domains::bots::Bots> {
-        // Lifecycle writes and workers are disabled in this composition.
-        // A missing domain must never report that cleanup completed.
-        let mut owners = std::collections::BTreeSet::new();
-        let mut phase = bots::Phase::References;
-        loop {
-            owners.extend(phase.owners().iter().copied());
-            if phase == bots::Phase::Finish {
-                break;
-            }
-            phase = bots::Phase::parse(phase.next())?;
-        }
-        let cleaners = core_store::domains::bots::Cleaners::new(owners.into_iter().map(|owner| {
-            let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = if owner == bots::CleanupOwner::D14 {
-                Arc::new(AttachmentCleaner(AttachmentLifecycle::new(self.clone())))
-            } else {
-                self.clone()
-            };
-            (owner, cleaner)
-        }))?;
+        let cleaners = super::bot_lifecycle::cleaners(self.clone())?;
+        let objects = super::bot_lifecycle::objects(self.workspace_core.get().map(String::as_str))?;
         Ok(domains::bots::Bots {
             protection,
             cipher: self.cipher.clone(),
             links: self.clone(),
             reads: self.clone(),
-            objects: self.clone(),
+            objects,
             cleaners,
         })
     }
@@ -248,8 +234,8 @@ impl files::References<PgRead, PgWrite> for Links {
             Err(missing("D14 references / D10 D25 D27"))
         })
     }
-    fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a files::Record) -> Pending<'a, bool> {
-        Box::pin(async { Err(missing("D14 references / D10 D25 D27")) })
+    fn retained<'a>(&'a self, tx: &'a mut PgWrite, row: &'a files::Record) -> Pending<'a, bool> {
+        Box::pin(super::bot_lifecycle::retained(tx, row))
     }
     fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
         Box::pin(tx.cli_bytes())
@@ -297,28 +283,6 @@ use core_store::{
     domains::attachments::{AttachmentLifecycle, AttachmentProgress},
     postgres::PgTx,
 };
-struct AttachmentCleaner(AttachmentLifecycle);
-impl bots::Cleaner<PgWrite> for AttachmentCleaner {
-    fn clean<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        page: bots::Cleanup<'a>,
-    ) -> Pending<'a, bots::Page> {
-        Box::pin(async move {
-            Ok(bots::Page {
-                next: self.0.clean(tx, page).await?,
-            })
-        })
-    }
-    fn verify<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        operation: &'a str,
-        bot: &'a str,
-    ) -> Pending<'a, bool> {
-        Box::pin(self.0.verify(tx, operation, bot))
-    }
-}
 impl<M: Send> bots::AttachmentStatus<PgTx<M>> for Links {
     fn attachment_status<'a>(
         &'a self,
@@ -422,8 +386,19 @@ impl bots::Links<PgWrite> for Links {
                     ("bot.bootstrap", json!({}))
                 }
                 bots::Update::ProfileChanged => ("bot.profile", json!({})),
-                bots::Update::Archive | bots::Update::Retire { .. } => {
-                    return Err(missing("D06 lifecycle / D08 D14"));
+                bots::Update::Archive => {
+                    super::bot_lifecycle::archive(tx, bot).await?;
+                    ("bot.archive", json!({}))
+                }
+                bots::Update::Retire {
+                    operation,
+                    replacement,
+                } => {
+                    super::bot_lifecycle::retire(tx, bot, operation, replacement).await?;
+                    (
+                        "bot.retire",
+                        json!({"operation":operation,"replacement":replacement}),
+                    )
                 }
             };
             tx.audit_run(action, "bot", bot, detail).await
@@ -432,8 +407,8 @@ impl bots::Links<PgWrite> for Links {
     fn approval_version<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, i64> {
         Box::pin(async move { Ok(tx.approval_mode(bot).await?.map_or(0, |(_, v)| v)) })
     }
-    fn inspect<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bots::Impact> {
-        not_connected()
+    fn inspect<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, bots::Impact> {
+        Box::pin(super::bot_lifecycle::inspect(tx, bot))
     }
     fn reserve_object<'a>(
         &'a self,

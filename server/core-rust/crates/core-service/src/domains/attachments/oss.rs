@@ -255,6 +255,18 @@ impl Oss {
         }
         Ok(status)
     }
+    pub async fn exists(&self, key: &str) -> Result<bool> {
+        match self
+            .request(Method::HEAD, key, None, None)
+            .await?
+            .status()
+            .as_u16()
+        {
+            200 => Ok(true),
+            404 => Ok(false),
+            _ => Err(transport()),
+        }
+    }
     pub async fn digest(&self, key: &str) -> Result<String> {
         self.lookup_digest(key).await?.ok_or_else(transport)
     }
@@ -412,7 +424,7 @@ pub fn cli_records(input: &[u8], key: &[u8], size: usize, seal: bool) -> Result<
     Ok(output)
 }
 #[cfg(test)]
-pub(super) fn localhost(oss: &mut Oss, addr: std::net::SocketAddr) {
+pub(crate) fn localhost(oss: &mut Oss, addr: std::net::SocketAddr) {
     assert!(addr.ip().is_loopback());
     oss.origin = format!("http://{addr}")
 }

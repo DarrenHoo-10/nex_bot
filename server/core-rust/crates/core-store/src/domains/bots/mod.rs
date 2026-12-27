@@ -3,9 +3,11 @@
 #[cfg(feature = "test-support")]
 pub mod fixture;
 mod lifecycle;
+mod lifecycle_ops;
 #[cfg(feature = "test-support")]
 pub const CLEANUP_REMAINS: &str = lifecycle::CLEANUP_REMAINS;
 pub use lifecycle::{Cleaners, PreviewHistory, Work};
+pub use lifecycle_ops::DomainCleaner;
 mod objects;
 #[cfg(feature = "test-support")]
 pub const DISCARD_OLD_PREVIEWS: &str = objects::DISCARD_OLD_PREVIEWS;

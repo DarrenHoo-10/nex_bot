@@ -10,6 +10,7 @@ mod runtime;
 mod summary;
 mod teams;
 pub use legacy::{LEGACY, workspace_paths, workspace_routes};
+mod bot_lifecycle;
 mod bridge;
 mod cli;
 mod devices;

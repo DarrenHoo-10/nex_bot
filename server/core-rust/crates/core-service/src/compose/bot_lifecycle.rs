@@ -1,0 +1,545 @@
+//! D06 bot archive, retirement, inspection, resumable domain cleaners and D14 OSS object cleanup.
+use super::*;
+use crate::domains::attachments::oss::Oss;
+use core_domain::{
+    CoreError, Result,
+    domains::{attachments as files, bots},
+};
+use core_store::{
+    domains::{
+        attachments::AttachmentLifecycle,
+        bots::{Cleaners, DomainCleaner},
+        feishu::FeishuCleanup,
+    },
+    postgres::PgWrite,
+};
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub(super) async fn inspect(tx: &mut PgWrite, bot: &str) -> Result<bots::Impact> {
+    tx.inspect_bot(bot).await
+}
+
+pub(super) async fn archive(tx: &mut PgWrite, bot: &str) -> Result<()> {
+    tx.archive_bot_links(bot).await
+}
+
+pub(super) async fn retire(
+    tx: &mut PgWrite,
+    bot: &str,
+    operation: &str,
+    replacement: Option<&str>,
+) -> Result<()> {
+    tx.retire_bot_links(bot, operation, replacement).await
+}
+
+pub(super) async fn retained(tx: &mut PgWrite, record: &files::Record) -> Result<bool> {
+    tx.attachment_retained(&record.file.id).await
+}
+
+pub(super) fn cleaners(links: Arc<adapters::Links>) -> Result<Cleaners> {
+    let mut owners = std::collections::BTreeSet::new();
+    let mut phase = bots::Phase::References;
+    loop {
+        owners.extend(phase.owners().iter().copied());
+        if phase == bots::Phase::Finish {
+            break;
+        }
+        phase = bots::Phase::parse(phase.next())?;
+    }
+    Cleaners::new(owners.into_iter().map(|owner| {
+        if owner == bots::CleanupOwner::D19 {
+            return FeishuCleanup::registration();
+        }
+        let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = if owner == bots::CleanupOwner::D14 {
+            Arc::new(AttachmentLifecycle::new(links.clone()))
+        } else {
+            Arc::new(DomainCleaner(owner))
+        };
+        (owner, cleaner)
+    }))
+}
+
+pub(super) struct BotObjects {
+    oss: Option<Arc<Oss>>,
+}
+
+impl BotObjects {
+    pub(super) fn new(oss: Option<Arc<Oss>>) -> Self {
+        Self { oss }
+    }
+}
+
+pub(super) fn objects(workspace_core: Option<&str>) -> Result<Arc<dyn bots::Objects>> {
+    let oss = match workspace_core {
+        Some(core) => Oss::from_environment(core)?.map(Arc::new),
+        None if std::env::var("NEX_ATTACHMENT_STORAGE").as_deref() == Ok("oss") => {
+            return Err(CoreError::MissingService);
+        }
+        None => None,
+    };
+    Ok(Arc::new(BotObjects::new(oss)))
+}
+
+impl bots::Objects for BotObjects {
+    fn delete<'a>(&'a self, key: &'a str, _: &'a str, _: Uuid) -> bots::Pending<'a, bots::Deleted> {
+        Box::pin(async move {
+            let Some(oss) = &self.oss else {
+                return Err(CoreError::MissingService);
+            };
+            Ok(match oss.delete(key).await {
+                Ok(200 | 204 | 404) => bots::Deleted::Confirmed,
+                Ok(_) | Err(_) => bots::Deleted::Unknown,
+            })
+        })
+    }
+
+    fn check_delete<'a>(
+        &'a self,
+        key: &'a str,
+        _: &'a str,
+        _: Uuid,
+    ) -> bots::Pending<'a, bots::Deleted> {
+        Box::pin(async move {
+            let Some(oss) = &self.oss else {
+                return Err(CoreError::MissingService);
+            };
+            Ok(match oss.exists(key).await {
+                Ok(true) => bots::Deleted::Present,
+                Ok(false) => bots::Deleted::Confirmed,
+                Err(_) => bots::Deleted::Unknown,
+            })
+        })
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::domains::identity::{EdgeEndpoint, WorkspaceAuth};
+    use axum::{Router, http::StatusCode, routing::delete};
+    use core_domain::{
+        access::{
+            Grant, GrantVerifier, Principal, Session, SignedEnvelope, Verification,
+            WorkspaceContext,
+        },
+        domains::{
+            bots::{Action, Links as _, Objects as _, Update},
+            identity::{Key, random},
+        },
+        legacy_crypto::WorkspaceCipher,
+        ports::{Authorize, Call},
+    };
+    use core_store::{
+        Store, WriteTx,
+        domains::identity::protection::ProtectionLog,
+        postgres::fixture::{Database, call, isolated},
+    };
+    use core_wire::{
+        internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+        public::RouteId,
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    struct OwnerVerifier(Uuid);
+    impl GrantVerifier for OwnerVerifier {
+        async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+            Ok(req.grant(
+                RouteTarget {
+                    wid: self.0,
+                    target: Target::Workspace,
+                },
+                Principal::User("local-owner".into()),
+                Default::default(),
+                1,
+                Some(Session {
+                    id: "owner-sess".into(),
+                    version: 1,
+                }),
+            ))
+        }
+    }
+
+    async fn owner_ctx(wid: Uuid) -> WorkspaceContext {
+        let raw = serde_json::to_vec(&RouteEnvelope {
+            version: ROUTE_VERSION,
+            wid,
+            target: Target::Workspace,
+            route: "POST /fixture".into(),
+            session_id: Some("owner-sess".into()),
+            session_version: Some(1),
+            cut_epoch: 1,
+            request_id: Uuid::new_v4(),
+            deadline: i64::MAX,
+            nonce: "test".into(),
+        })
+        .unwrap();
+        OwnerVerifier(wid)
+            .check(
+                SignedEnvelope {
+                    raw: &raw,
+                    signature: b"fixture",
+                },
+                "POST",
+                RouteId("/fixture"),
+                &call(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn build_links(
+        db: &Database,
+        store: &core_store::postgres::PgStore,
+    ) -> Arc<adapters::Links> {
+        let auth = Arc::new(WorkspaceAuth {
+            store: store.clone(),
+            wid: db.wid,
+            epoch: 1,
+            incoming: Key::new(&random::<32>().unwrap()).unwrap(),
+            outgoing: Key::new(&random::<32>().unwrap()).unwrap(),
+            endpoint: EdgeEndpoint::Loopback("127.0.0.1:1".parse().unwrap()),
+        });
+        let cipher = Arc::new(WorkspaceCipher::from_root(&[9; 32], None).unwrap());
+        Arc::new(
+            adapters::Links::new(auth, "http://127.0.0.1:1".into(), cipher, store.clone()).unwrap(),
+        )
+    }
+
+    fn open_journal(db: &Database) -> (std::path::PathBuf, ProtectionLog) {
+        let dir = std::env::temp_dir().join(format!("d06-compose-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("protection.log");
+        let log = ProtectionLog::pending(&path, db.cut, db.wid, false).unwrap();
+        (dir, log)
+    }
+
+    #[tokio::test]
+    async fn archive_stops_open_work_and_inspect_reports_blockers() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let ctx = owner_ctx(db.wid).await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let links = build_links(&db, &store).await;
+            let (dir, log) = open_journal(&db);
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
+                   VALUES(app.current_wid(),'owner-sess','personal','local-owner','local',9007199254740991,1);
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
+                   (app.current_wid(),'b1','personal','local-owner','active','主助手',1),
+                   (app.current_wid(),'b2','personal','local-owner','active','备选助手',1);
+                 INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq) VALUES
+                   (app.current_wid(),'b1','local-owner',0,2),
+                   (app.current_wid(),'b2','local-owner',0,1);
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                   VALUES(app.current_wid(),'c1','b1','local-owner','open','话题');
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+                   VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',1,9007199254740991);
+                 UPDATE app.inbox SET active_task_id='t1' WHERE wid=app.current_wid() AND bot_id='b1';
+                 INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id)
+                   VALUES(app.current_wid(),'m1','b1','local-owner',1,'user','message','s1','排队消息',1,'c1');
+                 INSERT INTO app.agent_topics(wid,conversation_id,bot_id,source_context,created_at)
+                   VALUES(app.current_wid(),'c1','b1','{}',1);
+                 INSERT INTO app.agent_topic_inputs(wid,bot_id,conversation_id,client_id,message_id,content,status,created_at)
+                   VALUES(app.current_wid(),'b1','c1','cli-1','m1','排队消息','pending',1);
+                 INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+                   VALUES(app.current_wid(),'rt1','b1','巡检','检查','interval',60000,'UTC',1,100,1,1,'monitor');
+                 INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
+                   VALUES(app.current_wid(),'occ1','rt1',1,100,'pending',1,'巡检','检查','monitor','schedule',0,1);
+                 INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
+                   VALUES(app.current_wid(),'j1','b1','c1','后台任务','{}','job:1',1);
+                 INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id)
+                   VALUES(app.current_wid(),'g1','群','{}',1,0,0,1,'b1');
+                 INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES
+                   (app.current_wid(),'g1','b1',1,1),
+                   (app.current_wid(),'g1','b2',2,0);
+                 INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,enabled,created_at)
+                   VALUES(app.current_wid(),'wc-conn','企微','','ws','wecom',1,1);
+                 INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at)
+                   VALUES(app.current_wid(),'wc-conn','wc-1','sec','b1','connected',1);",
+            )
+            .await;
+
+            // 1. Inspect detects pending topic input and active routine; preview is blocked & stoppable.
+            let history = store.read(&ctx).await.unwrap().bot_preview_history("b1").await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let impact = links.inspect(&mut tx, "b1").await.unwrap();
+            assert_eq!(impact.pending, 1);
+            assert_eq!(impact.routines, 1);
+            let access = links.authorize(&mut tx, Action::Preview, Some("b1")).await.unwrap();
+            let preview = tx.preview_bot(links.as_ref(), &access, "archive", "b1", history).await.unwrap();
+            assert!(preview.blocked);
+            assert!(preview.stoppable);
+            // archive_bot rejects while an open task exists.
+            assert!(tx.archive_bot(links.as_ref(), &log, "b1", &json!({"version": 1}), "arch-fail").await.is_err());
+
+            // 2. Update::Archive stops open tasks/inputs/jobs/routines/occurrences, transfers group lead & pauses WeCom.
+            links.update(&mut tx, "b1", Update::Archive).await.unwrap();
+            tx.archive_bot(links.as_ref(), &log, "b1", &json!({"version": 1}), "arch-ok").await.unwrap();
+            tx.commit().await.unwrap();
+
+            let (bot_status, task_status, input_status, job_stopped, rt_enabled, occ_status, group_lead, wc_enabled): (
+                String,
+                String,
+                String,
+                bool,
+                i64,
+                String,
+                Option<String>,
+                i64,
+            ) = sqlx::query_as(
+                "SELECT
+                    (SELECT status FROM app.bots WHERE wid=$1 AND id='b1'),
+                    (SELECT status FROM app.tasks WHERE wid=$1 AND id='t1'),
+                    (SELECT status FROM app.agent_topic_inputs WHERE wid=$1 AND client_id='cli-1'),
+                    (SELECT stopped_at IS NOT NULL FROM app.agent_jobs WHERE wid=$1 AND id='j1'),
+                    (SELECT enabled FROM app.agent_routines WHERE wid=$1 AND id='rt1'),
+                    (SELECT status FROM app.routine_occurrences WHERE wid=$1 AND id='occ1'),
+                    (SELECT lead_bot_id FROM app.native_groups WHERE wid=$1 AND id='g1'),
+                    (SELECT enabled FROM app.personal_connectors WHERE wid=$1 AND id='wc-conn')",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(bot_status, "archived");
+            assert_eq!(task_status, "cancelled");
+            assert_eq!(input_status, "cancelled");
+            assert!(job_stopped);
+            assert_eq!(rt_enabled, 0);
+            assert_eq!(occ_status, "cancelled");
+            assert_eq!(group_lead.as_deref(), Some("b2"));
+            assert_eq!(wc_enabled, 0);
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retire_delete_resumes_after_interruption_and_completes_cleanup() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let ctx = owner_ctx(db.wid).await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let links = build_links(&db, &store).await;
+            let (dir, log) = open_journal(&db);
+            let digest = "c".repeat(64);
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
+                       VALUES(app.current_wid(),'owner-sess','personal','local-owner','local',9007199254740991,1);
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
+                       (app.current_wid(),'b-del','personal','local-owner','active','待删助手',1),
+                       (app.current_wid(),'b-keep','personal','local-owner','active','留存助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq) VALUES
+                       (app.current_wid(),'b-del','local-owner',0,2),
+                       (app.current_wid(),'b-keep','local-owner',0,1);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title)
+                       VALUES(app.current_wid(),'conv-1','b-del','local-owner','open','私密话题');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,objective,result_summary,created_at,deadline_at,ended_at)
+                       VALUES(app.current_wid(),'task-1','b-del','local-owner','conv-1','succeeded','敏感目标','敏感摘要',1,100,2);
+                     INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                       VALUES(app.current_wid(),'rs-1','personal','local-owner','conv-1','b-del','k','1','1','active',1);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                       VALUES(app.current_wid(),'run-1','task-1','personal','local-owner','conv-1','b-del','rs-1',1,'w','m',1,'m','ended',1,2);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,created_at)
+                       VALUES(app.current_wid(),'tc-1','task-1','run-1','personal','local-owner','conv-1','b-del','rs-1','e1','p1','web.fetch','1','connector','c','{{\"secret\":1}}','{{\"raw\":1}}','{digest}','succeeded','{{\"out\":1}}',1);
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id)
+                       VALUES(app.current_wid(),'msg-1','b-del','local-owner',1,'user','message','src-1','敏感消息',1,'task-1','conv-1');
+                     INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at,message_id) VALUES
+                       (app.current_wid(),'att-priv','a.txt','text/plain',4,'b-del','owner-sess',1,'msg-1'),
+                       (app.current_wid(),'att-todo','b.txt','text/plain',4,'b-del','owner-sess',1,'msg-1');
+                     INSERT INTO app.attachment_bytes(wid,id,ciphertext) VALUES
+                       (app.current_wid(),'att-priv','enc-1'),
+                       (app.current_wid(),'att-todo','enc-2');
+                     INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,bot_id,priority,status,created_at,updated_at)
+                       VALUES(app.current_wid(),'todo-1','personal','local-owner','保留待办','b-del','普通','todo',1,1);
+                     INSERT INTO app.todo_attachments(wid,todo_id,attachment_id,sort_order,created_at)
+                       VALUES(app.current_wid(),'todo-1','att-todo',0,1);
+                     INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+                       VALUES(app.current_wid(),'rt-del','b-del','日报','写日报','interval',60000,'UTC',1,100,1,1,'report');
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,todo_id,title,brief_json,source_key,created_at)
+                       VALUES(app.current_wid(),'job-del','b-del','conv-1','todo-1','作业','{{}}','job-del',1);
+                     INSERT INTO app.agent_approval_settings(wid,bot_id,mode,version)
+                       VALUES(app.current_wid(),'b-del','standard',1);
+                     INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id)
+                       VALUES(app.current_wid(),'g-del','协作群','{{}}',1,0,0,1,'b-del');
+                     INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES
+                       (app.current_wid(),'g-del','b-del',1,1),
+                       (app.current_wid(),'g-del','b-keep',2,0);
+                     INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,enabled,created_at) VALUES
+                       (app.current_wid(),'f-conn','飞书','','http','feishu',1,1),
+                       (app.current_wid(),'w-conn','企微','','ws','wecom',1,1);
+                     INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,brand,app_secret,bot_id,created_at)
+                       VALUES(app.current_wid(),'f-conn','fa-1','feishu','sec','b-del',1);
+                     INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at)
+                       VALUES(app.current_wid(),'w-conn','wa-1','sec','b-del','connected',1);
+                     INSERT INTO app.vault_wakeups(wid,request_id,target_kind,target_id,content,session_id,source_key,status,next_at,created_at)
+                       VALUES(app.current_wid(),'vw-1','bot','b-del','wake','owner-sess','vw-src','pending',1,1);
+                     INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,bot_id,status,version,created_at,updated_at)
+                       VALUES(app.current_wid(),'kb-1','personal','local-owner','notes','笔记','描述','bot','b-del','active',1,1,1);"
+                ),
+            )
+            .await;
+
+            // Preview + execute delete.
+            let history = store.read(&ctx).await.unwrap().bot_preview_history("b-del").await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let access = links.authorize(&mut tx, Action::Preview, Some("b-del")).await.unwrap();
+            let preview = tx.preview_bot(links.as_ref(), &access, "delete", "b-del", history).await.unwrap();
+            assert!(!preview.blocked);
+            let op = tx.execute_bot(links.as_ref(), &log, "del-op-1", &preview.preview_id, None).await.unwrap();
+            assert_eq!(op.status, "cleaning");
+            tx.commit().await.unwrap();
+
+            // Run only 3 cleanup steps, then simulate crash/takeover by opening a fresh store + fence.
+            let cleaners1 = cleaners(links.clone()).unwrap();
+            for _ in 0..3 {
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                let work = tx.next_cleanup().await.unwrap().expect("in progress");
+                tx.clean_bot(&cleaners1, &work).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+            let mid = store.read(&ctx).await.unwrap().bot_operation("del-op-1", links.as_ref()).await.unwrap();
+            assert_eq!(mid.status, "cleaning");
+
+            // Simulate process restart and resume cleanup from durable cursor.
+            sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
+                .bind(db.wid)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            let store2 = db.fresh_store().await;
+            let fence2 = ctx.claim(&store2, &call()).await.unwrap();
+            let links2 = build_links(&db, &store2).await;
+            let cleaners2 = cleaners(links2.clone()).unwrap();
+            for _ in 0..40 {
+                let mut tx = store2.write(&ctx, &fence2).await.unwrap();
+                let Some(work) = tx.next_cleanup().await.unwrap() else {
+                    break;
+                };
+                tx.clean_bot(&cleaners2, &work).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+
+            let done = store2.read(&ctx).await.unwrap().bot_operation("del-op-1", links2.as_ref()).await.unwrap();
+            assert_eq!(done.status, "completed");
+
+            // Verify private attachment removed, todo-retained attachment preserved without bot_id,
+            // user todo preserved unbound, and all domains cleaned.
+            let (priv_exists, todo_att_bot, retained_rows, todo_bot, wecom_count, kb_status): (
+                bool,
+                Option<String>,
+                i64,
+                Option<String>,
+                i64,
+                String,
+            ) = sqlx::query_as(
+                "SELECT
+                    EXISTS(SELECT FROM app.chat_attachments WHERE wid=$1 AND id='att-priv'),
+                    (SELECT bot_id FROM app.chat_attachments WHERE wid=$1 AND id='att-todo'),
+                    (SELECT count(*) FROM app.attachment_retained WHERE wid=$1 AND attachment_id='att-todo'),
+                    (SELECT bot_id FROM app.todos WHERE wid=$1 AND id='todo-1'),
+                    (SELECT count(*) FROM app.personal_wecom_apps WHERE wid=$1 AND bot_id='b-del'),
+                    (SELECT status FROM app.kb_books WHERE wid=$1 AND id='kb-1')",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(!priv_exists);
+            assert!(todo_att_bot.is_none());
+            assert_eq!(retained_rows, 1);
+            assert!(todo_bot.is_none());
+            assert_eq!(wecom_count, 0);
+            assert_eq!(kb_status, "deleted");
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn objects_delete_and_check_delete_fail_closed_and_never_retry() {
+        // Unconfigured OSS returns MissingService, never fake Confirmed.
+        let unconfigured = BotObjects::new(None);
+        assert_eq!(
+            unconfigured.delete("k", "op", Uuid::new_v4()).await.err(),
+            Some(CoreError::MissingService)
+        );
+        assert_eq!(
+            unconfigured
+                .check_delete("k", "op", Uuid::new_v4())
+                .await
+                .err(),
+            Some(CoreError::MissingService)
+        );
+
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let deletes_srv = deletes.clone();
+        let app = Router::new().route(
+            "/{*path}",
+            delete(move || {
+                let n = deletes_srv.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            })
+            .head(|| async { StatusCode::OK }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut oss = Oss::new(
+            "core-1",
+            "oss-cn-hangzhou.aliyuncs.com",
+            "bucket-test".into(),
+            "ak".into(),
+            "sk".into(),
+        )
+        .unwrap();
+        crate::domains::attachments::oss::localhost(&mut oss, addr);
+        let key = oss.key("a1b2").unwrap();
+        let objects = BotObjects::new(Some(Arc::new(oss)));
+
+        // First DELETE hits HTTP 500 -> Unknown with exactly 1 request (no auto-retry).
+        assert_eq!(
+            objects.delete(&key, "op", Uuid::new_v4()).await.unwrap(),
+            bots::Deleted::Unknown
+        );
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+
+        // Read-only HEAD 200 -> Present.
+        assert_eq!(
+            objects
+                .check_delete(&key, "op", Uuid::new_v4())
+                .await
+                .unwrap(),
+            bots::Deleted::Present
+        );
+
+        // Explicit second DELETE hits HTTP 204 -> Confirmed.
+        assert_eq!(
+            objects.delete(&key, "op", Uuid::new_v4()).await.unwrap(),
+            bots::Deleted::Confirmed
+        );
+        server.abort();
+    }
+}
