@@ -18,12 +18,19 @@ impl EdgeState {
         {
             return Err(CoreError::Forbidden);
         }
-        if c.app.as_ref().is_none_or(|app| app.trim().is_empty()) {
+        if c.app.as_ref().is_some_and(|app| app.trim().is_empty()) {
             eprintln!("ERROR: missing shared Feishu application ID");
             return Err(CoreError::MissingService);
         }
         let mut seen = HashSet::new();
+        let mut keys = Vec::with_capacity(c.links.len() * 2);
         for link in &c.links {
+            for key in [&link.outbound, &link.inbound] {
+                if keys.iter().any(|&prior| key.same_as(prior)) {
+                    return Err(CoreError::Invalid);
+                }
+                keys.push(key);
+            }
             if !seen.insert(link.target.wid)
                 || (link.target.wid == c.primary) != (link.target.target == Target::Workspace)
                 || !gateway.accepts_channel(link.target, link.epoch)

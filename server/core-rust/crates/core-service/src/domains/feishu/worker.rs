@@ -287,11 +287,25 @@ async fn inbound(r: Run) -> Next {
 async fn authorize(r: Run) -> Next {
     let cfg = r.state.service::<Feishu>()?;
     let store = r.state.store()?;
+    if r.stop.is_cancelled() {
+        return Ok(None);
+    }
     let mut tx = write(&r).await?;
+    if r.stop.is_cancelled() {
+        return Ok(None);
+    }
     let flow = tx.claim_feishu_flow(&cfg.cipher).await?;
+    if r.stop.is_cancelled() {
+        return Ok(None);
+    }
     tx.commit().await?;
     if let Some(flow) = flow {
-        let step = async {
+        // Every exit after the claim goes through FlowResult, including
+        // local preparation and the gateway scan route acknowledgement.
+        let prepared = async {
+            if r.stop.is_cancelled() {
+                return Err(CoreError::StaleFence);
+            }
             let (app, scopes, name) = if flow.kind == "register" {
                 (None, json!([]), cfg.channels.profile(&flow.owner).await?)
             } else {
@@ -308,34 +322,31 @@ async fn authorize(r: Run) -> Next {
                 )
             };
             store.validate(&r.context, &r.fence).await?;
-            oauth::advance(&flow, app.as_ref(), &scopes, &name).await
+            if r.stop.is_cancelled() {
+                return Err(CoreError::StaleFence);
+            }
+            let step = oauth::advance(&flow, app.as_ref(), &scopes, &name).await?;
+            let mut token = None;
+            if flow.kind == "register"
+                && let Step::Wait {
+                    url: Some(_),
+                    until,
+                    ..
+                } = &step
+            {
+                let t = oauth::scan_token()?;
+                timeout(Duration::from_secs(5), register_scan(&cfg, &t, *until))
+                    .await
+                    .map_err(|_| CoreError::Timeout)??;
+                token = Some(t);
+            }
+            Ok((step, token))
         }
         .await;
-        let token =
-            if flow.kind == "register" && matches!(&step, Ok(Step::Wait { url: Some(_), .. })) {
-                Some(oauth::scan_token()?)
-            } else {
-                None
-            };
-        if let (Some(t), Ok(Step::Wait { until, .. })) = (&token, &step) {
-            if let Some(shared) = &cfg.shared {
-                let ack: Value = shared
-                    .link
-                    .post(
-                        REGISTER_SCAN,
-                        &ScanRoute {
-                            digest: core_domain::legacy_digest::hash(t),
-                            expires: *until,
-                        },
-                    )
-                    .await?;
-                if ack["ok"] != true {
-                    return Err(CoreError::Busy);
-                }
-            } else {
-                cfg.channels.scan(t, *until).await?;
-            }
-        }
+        let (step, token) = match prepared {
+            Ok((step, token)) => (Ok(step), token),
+            Err(e) => (Err(e), None),
+        };
         store
             .register_result(
                 &r.context,
@@ -353,17 +364,48 @@ async fn authorize(r: Run) -> Next {
     }
     due(store.read(&r.context).await?.next_feishu_flow().await? - now())
 }
+async fn register_scan(cfg: &Feishu, token: &str, expires: i64) -> Result<()> {
+    let Some(shared) = &cfg.shared else {
+        return cfg.channels.scan(token, expires).await;
+    };
+    let ack: Value = shared
+        .link
+        .post(
+            REGISTER_SCAN,
+            &ScanRoute {
+                digest: core_domain::legacy_digest::hash(token),
+                expires,
+            },
+        )
+        .await?;
+    if ack["ok"] != true {
+        return Err(CoreError::Busy);
+    }
+    Ok(())
+}
 async fn profile(r: Run) -> Next {
+    if r.stop.is_cancelled() {
+        return Ok(None);
+    }
     let cfg = r.state.service::<Feishu>()?;
     let store = r.state.store()?;
     let mut tx = write(&r).await?;
     if matches!(r.phase, Phase::Recover) {
         tx.feishu_recover_profile().await?
     }
+    if r.stop.is_cancelled() {
+        return Ok(None);
+    }
     let job = tx.feishu_claim_profile().await?;
+    if r.stop.is_cancelled() {
+        return Ok(None);
+    }
     tx.commit().await?;
     if let Some((connector, app, bot, revision)) = job {
         let work = async {
+            if r.stop.is_cancelled() {
+                return Err(CoreError::StaleFence);
+            }
             let name = cfg.channels.profile(&bot).await?;
             let permit = cfg.permit(&app)?;
             let a = store
@@ -371,11 +413,15 @@ async fn profile(r: Run) -> Next {
                 .await?
                 .private_credentials(&app, &cfg.cipher)
                 .await?;
+            if r.stop.is_cancelled() || permit.is_cancelled() {
+                return Err(CoreError::StaleFence);
+            }
             let api = a.authenticate().await?;
             let validate = || async {
                 let latest = store.read(&r.context).await?.feishu_app(&connector).await?;
                 store.validate(&r.context, &r.fence).await?;
                 if permit.is_cancelled()
+                    || r.stop.is_cancelled()
                     || number(&latest["profile_revision"]) != Some(revision)
                     || latest["profile_status"] != "sending"
                     || latest["bot_id"] != bot

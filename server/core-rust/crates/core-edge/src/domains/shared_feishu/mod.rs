@@ -123,9 +123,15 @@ async fn register_scan(
         REGISTER_SCAN,
         &packet,
     )?;
+    // Tolerate a small W/G clock difference without extending the
+    // lifetime of the route beyond fifteen minutes on this gateway.
+    let limit = now() + 900_000;
     if r.digest.len() != 64
-        || !r.digest.bytes().all(|b| b.is_ascii_hexdigit())
-        || r.expires > now() + 900_000
+        || !r
+            .digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        || r.expires > limit + 30_000
     {
         return Err(CoreError::Invalid.into());
     }
@@ -140,7 +146,7 @@ async fn register_scan(
             version: 1,
             principal: "feishu_scan".into(),
         },
-        r.expires,
+        r.expires.min(limit),
     )
     .await?;
     tx.commit().await?;
@@ -169,10 +175,13 @@ async fn accounts(
     uri: Uri,
     body: BoundedBody,
 ) -> Reply {
-    let g = state.service::<Arc<Gateway>>()?;
-    let cfg = state.service::<Arc<Shared>>()?;
     let token = credential(&h)?;
+    let g = state.service::<Arc<Gateway>>()?;
     let user = g.resolve_token(token, false, &call).await?;
+    let cfg = state.service::<Arc<Shared>>()?;
+    if cfg.app.is_none() && uri.path() == "/api/feishu/accounts" {
+        return Ok(ok(json!([])));
+    }
     let target = user.target(cfg.primary);
     let mut read = g.read().await?;
     let account = read.feishu_account(target.wid).await?;

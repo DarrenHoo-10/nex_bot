@@ -59,10 +59,10 @@ impl Channels for LocalPorts {
         unreachable!()
     }
     fn profile<'a>(&'a self, _: &'a str) -> Reply<'a, String> {
-        unreachable!()
+        Box::pin(async { Ok("fixture".into()) })
     }
     fn profile_asset<'a>(&'a self, _: &'a str) -> Reply<'a, Option<Vec<u8>>> {
-        unreachable!()
+        Box::pin(async { Ok(None) })
     }
     fn judge<'a>(&'a self, _: &'a Value) -> Reply<'a, Value> {
         unreachable!()
@@ -105,6 +105,9 @@ struct Setup {
 }
 impl Setup {
     async fn new(db: &Database) -> Self {
+        Self::with_gateway(db, None).await
+    }
+    async fn with_gateway(db: &Database, gateway: Option<SocketAddr>) -> Self {
         let store = db.store().await;
         let ctx = job_context(db.wid).await;
         let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -143,7 +146,14 @@ impl Setup {
                 app: "cli_shared".into(),
                 bot: "bot".into(),
                 open_id: "robot".into(),
-                link: Link::new(target, 1, key(4), key(3), &addr.to_string()).unwrap(),
+                link: Link::new(
+                    target,
+                    1,
+                    key(4),
+                    key(3),
+                    &gateway.unwrap_or(addr).to_string(),
+                )
+                .unwrap(),
             }),
         };
         let state = WorkspaceState::new(
@@ -532,4 +542,122 @@ async fn legacy_feishu_routes_reach_the_owner_check_or_scan() {
         }
     }
     isolated(scenario).await
+}
+
+async fn rejected_scan(db: Database, hang: bool) {
+    use core_store::domains::feishu::AUTHORIZE;
+    use core_wire::domains::shared_feishu::{Packet, REGISTER_SCAN, ScanRoute};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let setup = Setup::with_gateway(&db, Some(addr)).await;
+    let begins = Arc::new(AtomicUsize::new(0));
+    let scans = Arc::new(AtomicUsize::new(0));
+    let begin = begins.clone();
+    let scan = scans.clone();
+    let target = setup.link.target;
+    let router=Router::new().route("/oauth/v1/app/registration",post(move ||async move{
+        begin.fetch_add(1,Ordering::SeqCst);
+        Json(json!({"device_code":"synthetic","verification_uri":"https://accounts.feishu.cn/qr","expires_in":900}))
+    })).route(REGISTER_SCAN,post(move |Json(packet):Json<Packet>|async move {
+        let (_,route)=channel::verify::<ScanRoute>(&Key::new(&[4;32]).unwrap(),target,1,REGISTER_SCAN,&packet).unwrap();
+        assert_eq!(route.digest.len(),64);
+        scan.fetch_add(1,Ordering::SeqCst);
+        if hang {std::future::pending::<()>().await;}
+        Json(json!({"ok":false}))
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    db.seed(setup.state.store().unwrap(),&setup.ctx,&setup.fence,"INSERT INTO app.feishu_flows(wid,kind,generation,stage,owner_id) VALUES(app.current_wid(),'register',gen_random_uuid(),'preparing','bot')").await;
+    let start = tokio::time::Instant::now();
+    timeout(
+        Duration::from_secs(9),
+        fixture::provider(addr, addr, setup.run(AUTHORIZE)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    if hang {
+        assert!(start.elapsed() >= Duration::from_secs(5))
+    }
+    let result:(String,bool)=sqlx::query_as("SELECT stage,step_receipt IS NOT NULL AND scan_cipher IS NULL AND scan_digest IS NULL AND url IS NULL AND payload IS NULL FROM app.feishu_flows").fetch_one(&db.admin).await.unwrap();
+    assert_eq!(result, ("error".into(), true));
+    fixture::provider(addr, addr, setup.run(AUTHORIZE))
+        .await
+        .unwrap();
+    assert_eq!(
+        (begins.load(Ordering::SeqCst), scans.load(Ordering::SeqCst)),
+        (1, 1)
+    );
+    server.abort();
+}
+#[tokio::test]
+async fn rejected_gateway_scan_closes_the_attempt_without_resending() {
+    isolated(|db| rejected_scan(db, false)).await
+}
+#[tokio::test]
+async fn gateway_scan_timeout_closes_the_attempt_without_resending() {
+    isolated(|db| rejected_scan(db, true)).await
+}
+#[tokio::test]
+async fn shutdown_leaves_unclaimed_authorization_and_profile_work_pending() {
+    use core_store::domains::feishu::{AUTHORIZE, PROFILE};
+    isolated(|db|async move{
+        let setup=Setup::new(&db).await;
+        db.seed(setup.state.store().unwrap(),&setup.ctx,&setup.fence,"INSERT INTO app.feishu_flows(wid,kind,generation,stage,owner_id) VALUES(app.current_wid(),'register',gen_random_uuid(),'preparing','bot');
+            UPDATE app.personal_feishu_apps SET profile_status='pending'").await;
+        setup.state.shutdown.cancel();
+        for name in [AUTHORIZE,PROFILE] {
+            assert!(fixture::provider(setup.addr,setup.addr,setup.run(name)).await.unwrap().is_none());
+        }
+        let unchanged:bool=sqlx::query_scalar("SELECT stage='preparing' AND step_attempt IS NULL AND (SELECT profile_status='pending' FROM app.personal_feishu_apps) FROM app.feishu_flows").fetch_one(&db.admin).await.unwrap();
+        assert!(unchanged);
+    }).await
+}
+
+#[tokio::test]
+async fn profile_drains_an_already_sent_update_through_its_receipt() {
+    use core_store::domains::feishu::PROFILE;
+    assert!(
+        matches!(JOBS.iter().find(|j|j.name==PROFILE).unwrap().stop,jobs::Stop::Drain(d) if d==crate::http::DRAIN_TIMEOUT)
+    );
+    isolated(|db| async move {
+        let setup = Setup::new(&db).await;
+        db.seed(
+            setup.state.store().unwrap(),
+            &setup.ctx,
+            &setup.fence,
+            "UPDATE app.personal_feishu_apps SET profile_status='pending'",
+        )
+        .await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = setup.state.shutdown.clone();
+        let router = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async { Json(json!({"code":0,"tenant_access_token":"test"})) }),
+            )
+            .route(
+                "/open-apis/application/v7/applications/cli_private/base",
+                axum::routing::patch(move || async move {
+                    stop.cancel();
+                    tokio::task::yield_now().await;
+                    Json(json!({"code":0}))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        fixture::provider(addr, addr, setup.run(PROFILE))
+            .await
+            .unwrap();
+        assert!(setup.state.shutdown.is_cancelled());
+        let state: (String, bool) = sqlx::query_as(
+            "SELECT profile_status,profile_receipt IS NOT NULL FROM app.personal_feishu_apps",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(state, ("publication".into(), true));
+        server.abort();
+    })
+    .await
 }

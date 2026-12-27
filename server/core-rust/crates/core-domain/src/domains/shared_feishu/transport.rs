@@ -21,6 +21,13 @@ pub mod fixture {
         assert!(http.ip().is_loopback() && ws.ip().is_loopback());
         LOCAL.scope((http, ws), run).await
     }
+    /// Initial app registration sends no credentials. The provider only
+    /// exists inside the current synthetic test task.
+    pub(crate) fn registration() -> Option<String> {
+        LOCAL
+            .try_with(|p| format!("http://{}/oauth/v1/app/registration", p.0))
+            .ok()
+    }
     pub fn event(v: Value) -> Message {
         Frame {
             method: 1,

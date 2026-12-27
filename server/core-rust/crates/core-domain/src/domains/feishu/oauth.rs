@@ -69,13 +69,16 @@ pub async fn advance(
     }
     if flow.payload.is_none() {
         let start = if registration {
-            http.post(format!("{accounts}/oauth/v1/app/registration"))
-                .form(&[
-                    ("action", "begin"),
-                    ("archetype", "PersonalAgent"),
-                    ("auth_method", "client_secret"),
-                    ("request_user_info", "open_id"),
-                ])
+            let endpoint = format!("{accounts}/oauth/v1/app/registration");
+            #[cfg(feature = "test-support")]
+            let endpoint = crate::domains::shared_feishu::transport::fixture::registration()
+                .unwrap_or(endpoint);
+            http.post(endpoint).form(&[
+                ("action", "begin"),
+                ("archetype", "PersonalAgent"),
+                ("auth_method", "client_secret"),
+                ("request_user_info", "open_id"),
+            ])
         } else {
             let app = app.ok_or(CoreError::Forbidden)?;
             let manifest = scopes()?;
