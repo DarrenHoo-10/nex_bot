@@ -15,6 +15,7 @@ mod bridge;
 mod cli;
 mod devices;
 mod external;
+mod models;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
@@ -266,18 +267,6 @@ fn unavailable() -> http::UnavailableRoutes {
     }
     map.remove(&(Method::POST, "/api/cli-agents/hide"));
     map.remove(&(Method::POST, "/api/wecom/toggle"));
-    // Only directory reads, limits, image selection and the operator
-    // confirmation path are independent of D08 audit / D25 summaries.
-    for path in [
-        "/api/config",
-        "/api/connections/save",
-        "/api/connections/default",
-        "/api/connections/remove",
-        "/api/connections/model",
-        "/api/models/visibility",
-    ] {
-        disable_route(&mut map, path, "D15 models / D08 audit / D25 summaries");
-    }
     disable_route(&mut map, "/api/bots/archive", "D06 lifecycle / D08 D14");
     // Lifecycle work requires a complete cleanup and object ownership graph.
     for path in [
@@ -495,12 +484,13 @@ async fn compose(
             provider: domains::dictation::configured_provider(),
             account_workspaces: true,
         })
-        .with_service(links.models())
         .with_service(protection.clone())
         .with_service(links.bots(protection)?)
         .with_service(files)
-        .with_service(domains::identity::Avatars(links))
+        .with_service(domains::identity::Avatars(links.clone()))
         .with_unavailable(unavailable);
+    let state = state.with_service(links.models(state.service()?));
+    models::watch_summary_changes(&state, auth.wid, hub.clone())?;
     let state = channels::install(state, auth.clone(), channel_keys, shared_feishu, stock)
         .inspect_err(|_| eprintln!("W missing or invalid D19/D21 dependencies"))?;
     let state = vault::install(state, auth.clone())?;

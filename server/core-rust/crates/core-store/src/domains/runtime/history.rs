@@ -1,6 +1,15 @@
 use super::*;
 
 impl<M: Send> crate::postgres::PgTx<M> {
+    /// Checks whether any unended task run currently references a model connection.
+    pub async fn model_connection_running(&mut self, connection_id: &str) -> Result<bool> {
+        Ok(val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.task_runs WHERE wid=app.current_wid() AND model_connection_id=$1 AND ended_at IS NULL)",
+            connection_id
+        ))
+    }
+
     pub(in crate::domains) async fn session_structure(
         &mut self,
         conversation: &str,
@@ -102,7 +111,41 @@ impl PgRead {
             bot
         ))
     }
+}
 
+impl PgWrite {
+    /// Resolves a live, executing `image.generate` tool call bound to the current lease.
+    pub async fn active_image_call(
+        &mut self,
+        operation: &str,
+    ) -> Result<Option<(String, String, String, String)>> {
+        let epoch = number(self.fence().epoch())?;
+        Ok(get!(
+            self,
+            "SELECT c.task_id, c.bot_id, c.conversation_id, t.authorized_session_id
+             FROM app.tool_calls c
+             JOIN app.tasks t ON (t.wid, t.id) = (c.wid, c.task_id)
+             JOIN app.run_lease l ON (l.wid, l.task_id) = (t.wid, t.id)
+             JOIN app.bots b ON (b.wid, b.id) = (t.wid, t.bot_id)
+             WHERE c.wid = app.current_wid()
+               AND c.id = $1
+               AND c.tool_name = 'image.generate'
+               AND c.status = 'executing'
+               AND c.delivery_run = l.run_id
+               AND l.generation = t.run_generation
+               AND l.owner_epoch = $2
+               AND l.deadline_ms > $3
+               AND t.status IN ('running', 'awaiting_approval', 'queued')
+               AND t.ended_at IS NULL
+               AND b.status = 'active'",
+            operation,
+            epoch,
+            now()
+        ))
+    }
+}
+
+impl PgRead {
     pub async fn live_inputs(&mut self, run: &Run, after: u64) -> Result<Vec<Input>> {
         let Some(task) = &run.task else {
             return Ok(vec![]);
