@@ -297,12 +297,13 @@ async fn callback(
     )
         .into_response()
 }
+const RECHECK: Duration = Duration::from_secs(13);
 async fn recheck(
     verified: &mut SessionVerification,
     ctx: &WorkspaceContext,
     port: &dyn Runtime<PgWrite, PgRead>,
 ) -> Result<()> {
-    timeout(Duration::from_secs(13), async {
+    timeout(RECHECK, async {
         let mut delay = Duration::from_millis(200);
         loop {
             match verified.recheck(ctx, port).await {

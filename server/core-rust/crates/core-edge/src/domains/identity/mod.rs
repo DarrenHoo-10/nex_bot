@@ -486,6 +486,7 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
     let mut unavailable = Vec::new();
     let mut unavailable_logouts = Vec::new();
     let mut unavailable_holds = Vec::new();
+    let mut unavailable_grants = Vec::new();
     let store = run.state.store()?;
     for _ in 0..32 {
         if run.stop.is_cancelled() {
@@ -501,6 +502,7 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
                 &unavailable,
                 &unavailable_logouts,
                 &unavailable_holds,
+                &unavailable_grants,
                 &run.stop,
                 attempt,
             )
@@ -531,10 +533,14 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
                     let kinds: &[&str] = match change.kind.as_str() {
                         "legacy_logout" | "legacy_hold" => {
                             if let Some(wid) = target {
-                                unavailable_logouts.push(wid);
-                                // A refused logout says nothing about a hold.
                                 if change.kind == "legacy_hold" {
                                     unavailable_holds.push(wid);
+                                    unavailable_logouts.push(wid);
+                                    unavailable_grants.push(wid);
+                                } else if change.id.starts_with("grant_logout:") {
+                                    unavailable_grants.push(wid);
+                                } else {
+                                    unavailable_logouts.push(wid);
                                 }
                             }
                             &[]

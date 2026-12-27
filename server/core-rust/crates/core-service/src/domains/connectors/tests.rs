@@ -91,6 +91,8 @@ impl<M: Send> SessionCheck<core_store::postgres::PgTx<M>> for Mock {
 impl Runtime<PgWrite, PgRead> for Mock {
     fn active<'a>(&'a self, _: &'a WorkspaceContext, id: &'a str, v: i64) -> Pending<'a, bool> {
         Box::pin(async move {
+            // The real check crosses a socket and is never ready at once.
+            tokio::task::yield_now().await;
             self.checks.probes.fetch_add(1, Ordering::SeqCst);
             match self.checks.outage.swap(0, Ordering::SeqCst) {
                 1 => Err(CoreError::Busy),

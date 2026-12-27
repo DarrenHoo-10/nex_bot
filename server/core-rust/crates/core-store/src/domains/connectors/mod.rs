@@ -27,7 +27,7 @@ mod oauth;
 mod verification;
 pub use verification::SessionVerification;
 mod work;
-pub use work::ConnectorResult;
+pub use work::{ConnectorResult, SENDING};
 type Port = dyn Runtime<PgWrite, PgRead>;
 pub struct Services<'a> {
     pub port: &'a Port,
