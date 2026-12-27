@@ -98,12 +98,7 @@ impl<M: Send> PgTx<M> {
         .await
         .map_err(db_error)?;
         let Some(cipher) = row else { return Ok(None) };
-        let v: Value =
-            serde_json::from_str(&key.decrypt(&cipher)?).map_err(|_| CoreError::Internal)?;
-        Ok(v["reason"]
-            .as_str()
-            .filter(|_| v["decision"] == "ask")
-            .map(str::to_owned))
+        review_reason(key, &cipher)
     }
 }
 fn fingerprint(r: &Review, m: &Model) -> Result<RequestHash> {
@@ -566,4 +561,12 @@ impl PgWrite {
         .await?;
         self.release_review(id).await
     }
+}
+
+pub(super) fn review_reason(key: &VaultKey, cipher: &str) -> Result<Option<String>> {
+    let v: Value = serde_json::from_str(&key.decrypt(cipher)?).map_err(|_| CoreError::Internal)?;
+    Ok(v["reason"]
+        .as_str()
+        .filter(|_| v["decision"] == "ask")
+        .map(str::to_owned))
 }

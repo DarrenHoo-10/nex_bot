@@ -70,3 +70,91 @@ fn rule_label(action: &str, target: &str, operation: &str, name: Option<&str>) -
     .collect::<Vec<_>>()
     .join(" · ")
 }
+
+impl PgRead {
+    pub async fn state_approval_cards(&mut self, key: &VaultKey) -> Result<Vec<Value>> {
+        owner(self.context())?;
+        let cards =
+            sqlx::query_as::<_, (Value, Option<String>, Option<String>)>(include_str!("cards.sql"))
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+        cards
+            .into_iter()
+            .map(|(mut card, hint, name)| {
+                if let Some(raw) = hint
+                    && let Some(reason) = review::review_reason(key, &raw)?
+                {
+                    card["review_reason"] = json!(reason);
+                }
+                let args: Value = serde_json::from_str(
+                    card["arguments_json"].as_str().ok_or(CoreError::Internal)?,
+                )
+                .map_err(|_| CoreError::Internal)?;
+                let snapshot: Value = serde_json::from_str(
+                    card["authorization_snapshot_json"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("{}"),
+                )
+                .map_err(|_| CoreError::Internal)?;
+                let mismatch = snapshot["secretOriginMismatch"] == true;
+                let action = card["tool_name"].as_str().ok_or(CoreError::Internal)?;
+                let disabled = snapshot["rememberDisabled"] == true
+                    || rememberable(action, mismatch).is_err()
+                    || args["action"] == "memory.access";
+                let label = if let Some(label) = share_label(&args) {
+                    label
+                } else if mismatch {
+                    let scenes = snapshot["secretMismatchScenes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    format!(
+                        "使用密钥「{}」· 目标域名不一致",
+                        if scenes.is_empty() { "密钥" } else { &scenes }
+                    )
+                } else if let Ok(scope) = scope(&args) {
+                    rule_label(
+                        scope.action,
+                        scope.target,
+                        &scope.operation,
+                        name.as_deref(),
+                    )
+                } else {
+                    rule_label(action, "", "", None)
+                };
+                card["remember_label"] = json!(label);
+                card["remember_disabled"] = json!(disabled);
+                Ok(card)
+            })
+            .collect()
+    }
+}
+
+// Until the D27 title projection is installed, use the document reference
+// fallback shared by the legacy client for documents with no visible title.
+fn share_label(args: &Value) -> Option<String> {
+    if args["action"] != "memory.access" {
+        return None;
+    }
+    let raw = args["documentId"]
+        .as_str()
+        .or_else(|| args["ref"].as_str())
+        .unwrap_or_default();
+    let id = raw.strip_prefix("memory:").unwrap_or(raw);
+    let level = args["accessLevel"]
+        .as_str()
+        .or_else(|| args["level"].as_str())?;
+    let label = match level.trim().to_ascii_uppercase().as_str() {
+        "L1" => "L1 公开（对所有人开放）",
+        "L2" => "L2 内部（对内部与群聊开放）",
+        "L3" => "L3 仅自己（仅对自己开放）",
+        _ => return None,
+    };
+    Some(format!("将《{id}》权限调整为 {label}"))
+}

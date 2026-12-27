@@ -1,5 +1,7 @@
 //! Project every requested section on the caller's snapshot. No second store read.
 use super::*;
+#[path = "sync_state/approvals.rs"]
+mod approvals;
 #[path = "sync_state/overview.rs"]
 mod overview;
 #[path = "sync_state/owner.rs"]
@@ -71,7 +73,7 @@ async fn read(
         return Err(CoreError::Forbidden);
     }
     Ok(match section {
-        Approvals => json!({"approvals":tx.pending_approvals().await?}),
+        Approvals => approvals::cards(tx, &live.vault).await?,
         Work => {
             json!({"routines":tx.routines().await?,"occurrences":tx.recent_occurrences().await?})
         }

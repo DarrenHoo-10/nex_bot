@@ -88,7 +88,7 @@ impl GrantVerifier for FixtureOwner {
         ))
     }
 }
-async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
+pub(super) async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
     let owner = matches!(principal, Principal::User(_));
     let raw = serde_json::to_vec(&RouteEnvelope {
         version: ROUTE_VERSION,
