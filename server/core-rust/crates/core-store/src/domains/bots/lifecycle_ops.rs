@@ -75,17 +75,128 @@ impl PgWrite {
         })
     }
 
-    /// Check whether a chat attachment is still retained by a live user todo.
-    pub async fn attachment_retained(&mut self, attachment_id: &str) -> Result<bool> {
-        sqlx::query_scalar(
+    /// Check whether an attachment must be retained during D14 sweep or D06 cleanup.
+    ///
+    /// - Surviving owner-level references (live todos, conservative `memory:` rows)
+    ///   and live non-deleted bot references (messages, transcripts, jobs/reports,
+    ///   live groups, CLI dispatches/images) always retain.
+    /// - For a live (non-deleted) bot, unexpired draft uploads, unknown-session
+    ///   unbound rows, and bound visible messages also retain.
+    /// - For a deleted bot (D06 cleanup), its own messages, transcripts, jobs and
+    ///   recent drafts do not retain so normal attachments can be removed.
+    pub async fn attachment_retained(
+        &mut self,
+        record: &core_domain::domains::attachments::Record,
+    ) -> Result<bool> {
+        let wid = self.context().wid();
+        let id = record.file.id.as_str();
+        let todo_retained: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                 SELECT FROM app.todo_attachments ta
-                JOIN app.todos t ON (t.wid,t.id)=(ta.wid,ta.todo_id)
-                WHERE ta.wid=$1 AND ta.attachment_id=$2 AND t.deleted_at IS NULL
+                JOIN app.todos td ON (td.wid,td.id)=(ta.wid,ta.todo_id)
+                WHERE ta.wid=$1 AND ta.attachment_id=$2
+                  AND td.workspace_id='personal' AND td.owner_user_id='local-owner'
+                  AND td.deleted_at IS NULL
             )",
         )
-        .bind(self.context().wid())
-        .bind(attachment_id)
+        .bind(wid)
+        .bind(id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if todo_retained {
+            return Ok(true);
+        }
+
+        // D27 memory references are not merged yet: retain memory-scoped files conservatively.
+        if record.session.starts_with("memory:") {
+            return Ok(true);
+        }
+
+        let live_bot = self.attachment_bot(&record.file.bot_id, false).await?;
+        if live_bot {
+            if record.session.is_empty() && record.message.is_none() {
+                return Ok(true);
+            }
+            if let Some(msg) = &record.message {
+                let bound: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT FROM app.chat_visible m
+                        WHERE m.id=$1 AND m.bot_id=$2
+                          AND m.content NOT IN ('[已遗忘]','[已替换]')
+                    )",
+                )
+                .bind(msg)
+                .bind(&record.file.bot_id)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+                if bound {
+                    return Ok(true);
+                }
+            } else if !self.attachment_expired(id, now()).await? {
+                return Ok(true);
+            }
+        }
+
+        let needle = format!("/api/attachments/{id}");
+        sqlx::query_scalar(
+            "SELECT
+                EXISTS(
+                    SELECT FROM app.chat_visible m
+                    JOIN app.bots b ON (b.wid,b.id)=($1,m.bot_id)
+                    WHERE b.status<>'deleted'
+                      AND m.content NOT IN ('[已遗忘]','[已替换]')
+                      AND strpos(m.content,$2)>0
+                )
+                OR EXISTS(
+                    SELECT FROM app.chat_visible_transcript t
+                    JOIN app.conversations c ON (c.wid,c.id)=(t.wid,t.conversation_id)
+                    JOIN app.bots b ON (b.wid,b.id)=(c.wid,c.bot_id)
+                    WHERE b.status<>'deleted'
+                      AND (t.source_key LIKE 'image:%' OR t.source_key LIKE 'attachment:%' OR t.source_key LIKE 'visual:%')
+                      AND strpos(t.content,$2)>0
+                )
+                OR EXISTS(
+                    SELECT FROM app.agent_jobs j
+                    JOIN app.bots b ON (b.wid,b.id)=(j.wid,j.bot_id)
+                    WHERE j.wid=$1 AND b.status<>'deleted'
+                      AND (
+                        strpos(j.brief_json,$2)>0
+                        OR strpos(coalesce(j.progress,''),$2)>0
+                        OR EXISTS(
+                            SELECT FROM app.agent_job_reports r
+                            WHERE r.wid=j.wid AND r.job_id=j.id
+                              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=r.wid AND f.task_id=r.task_id)
+                              AND (
+                                strpos(r.summary,$2)>0
+                                OR strpos(coalesce(r.question,''),$2)>0
+                                OR strpos(coalesce(r.detail,''),$2)>0
+                              )
+                        )
+                      )
+                )
+                OR EXISTS(
+                    SELECT FROM app.group_messages gm
+                    JOIN app.native_groups g ON (g.wid,g.id)=(gm.wid,gm.group_id)
+                    WHERE gm.wid=$1 AND gm.deleted_at IS NULL AND g.archived=0
+                      AND strpos(gm.content,$2)>0
+                )
+                OR EXISTS(
+                    SELECT FROM app.bot_cli_dispatches d
+                    JOIN app.bots b ON (b.wid,b.id)=(d.wid,d.bot_id)
+                    WHERE d.wid=$1 AND b.status<>'deleted'
+                      AND (strpos(coalesce(d.result_text,''),$2)>0 OR strpos(coalesce(d.question,''),$2)>0)
+                )
+                OR EXISTS(
+                    SELECT FROM app.cli_agent_images ci
+                    JOIN app.attachment_objects ao ON (ao.wid,ao.object_key)=(ci.wid,ci.object_key)
+                    WHERE ao.wid=$1 AND ao.attachment_id=$3
+                )",
+        )
+        .bind(wid)
+        .bind(&needle)
+        .bind(id)
         .fetch_one(self.connection())
         .await
         .map_err(db_error)

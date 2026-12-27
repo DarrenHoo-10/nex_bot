@@ -30,7 +30,7 @@ pub(super) async fn retire(
 }
 
 pub(super) async fn retained(tx: &mut PgWrite, record: &files::Record) -> Result<bool> {
-    tx.attachment_retained(&record.file.id).await
+    tx.attachment_retained(record).await
 }
 
 struct MissingCleaner(&'static str);
@@ -575,5 +575,153 @@ mod tests {
             objects.delete(&key, "op", Uuid::new_v4()).await.unwrap() == bots::Deleted::Confirmed
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn retained_protects_live_bot_references_and_releases_deleted_bot_private_files() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let ctx = owner_ctx(db.wid).await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let recent = core_domain::domains::sync_push::now_ms();
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
+                       (app.current_wid(),'live','personal','local-owner','active','活跃助手',1),
+                       (app.current_wid(),'dead','personal','local-owner','deleted','已删助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq) VALUES
+                       (app.current_wid(),'live','local-owner',0,3),
+                       (app.current_wid(),'dead','local-owner',0,2);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
+                       (app.current_wid(),'c-live','live','local-owner','open','活跃'),
+                       (app.current_wid(),'c-dead','dead','local-owner','open','已删');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at) VALUES
+                       (app.current_wid(),'t-live','live','local-owner','c-live','succeeded',1,100,2),
+                       (app.current_wid(),'t-for','live','local-owner','c-live','succeeded',1,100,2),
+                       (app.current_wid(),'t-dead','dead','local-owner','c-dead','succeeded',1,100,2);
+                     INSERT INTO app.memory_forgotten_tasks(wid,task_id) VALUES(app.current_wid(),'t-for');
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,task_id,created_ms) VALUES
+                       (app.current_wid(),'m-live','live','local-owner',1,'user','message','k1','[a](/api/attachments/a-live-msg)','t-live',{recent}),
+                       (app.current_wid(),'m-dead','dead','local-owner',1,'user','message','k2','[a](/api/attachments/a-dead-msg)','t-dead',{recent});
+                     INSERT INTO app.transcript(wid,id,conversation_id,task_id,role,content,source_key,created_at) VALUES
+                       (app.current_wid(),'tr-live','c-live','t-live','assistant','![img](/api/attachments/a-live-tr)','image:1',{recent}),
+                       (app.current_wid(),'tr-vis','c-live','t-live','assistant','{{\"image\":\"/api/attachments/a-live-job\"}}','visual:1',{recent}),
+                       (app.current_wid(),'tr-for','c-live','t-for','assistant','![img](/api/attachments/a-live-for)','image:2',{recent}),
+                       (app.current_wid(),'tr-cross','c-live','t-live','assistant','![img](/api/attachments/a-dead-cross)','image:3',{recent}),
+                       (app.current_wid(),'tr-dead','c-dead','t-dead','assistant','![img](/api/attachments/a-dead-tr)','image:4',{recent});
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at) VALUES
+                       (app.current_wid(),'j-live','live','c-live','作业','{{}}','job:live',1),
+                       (app.current_wid(),'j-dead','dead','c-dead','旧作业','{{}}','job:dead',1);
+                     INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,created_at) VALUES
+                       (app.current_wid(),'jr-live','j-live','t-live','ready','详见 /api/attachments/a-live-rep',0,1),
+                       (app.current_wid(),'jr-dead','j-dead','t-dead','ready','详见 /api/attachments/a-dead-rep',0,1);
+                     INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,result_text,created_at,updated_at) VALUES
+                       (app.current_wid(),'d-live','live','dev:pi:1','cli','accepted',1,'截图 /api/attachments/a-live-cli',1,1),
+                       (app.current_wid(),'d-dead','dead','dev:pi:2','cli','accepted',1,'截图 /api/attachments/a-dead-cli',1,1);
+                     INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,bot_id,priority,status,created_at,updated_at) VALUES
+                       (app.current_wid(),'td1','personal','local-owner','待办','live','普通','todo',1,1);
+                     INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at,message_id) VALUES
+                       (app.current_wid(),'a-live-msg','live','s1','a.png','image/png',1,1,'m-live'),
+                       (app.current_wid(),'a-live-tr','live','s1','b.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-live-job','live','s1','c.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-live-rep','live','s1','d.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-live-cli','live','s1','e.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-live-recent','live','s1','f.png','image/png',1,{recent},NULL),
+                       (app.current_wid(),'a-live-mem','live','memory:doc1','g.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-live-expired','live','s1','h.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-live-for','live','s1','i.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-dead-msg','dead','s1','j.png','image/png',1,{recent},'m-dead'),
+                       (app.current_wid(),'a-dead-recent','dead','s1','k.png','image/png',1,{recent},NULL),
+                       (app.current_wid(),'a-dead-tr','dead','s1','l.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-dead-rep','dead','s1','m.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-dead-cli','dead','s1','n.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-dead-todo','dead','s1','o.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-dead-mem','dead','memory:doc2','p.png','image/png',1,1,NULL),
+                       (app.current_wid(),'a-dead-cross','dead','s1','q.png','image/png',1,1,NULL);
+                     INSERT INTO app.todo_attachments(wid,todo_id,attachment_id,sort_order,created_at) VALUES
+                       (app.current_wid(),'td1','a-dead-todo',0,1);
+                     INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase,page_cursor) VALUES
+                       (app.current_wid(),'op-ret','pv-ret','dead',1,'attachments','');"
+                ),
+            )
+            .await;
+
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            for (id, expected) in [
+                // Active bot references are retained; expired unbound & forgotten are released.
+                ("a-live-msg", true),
+                ("a-live-tr", true),
+                ("a-live-job", true),
+                ("a-live-rep", true),
+                ("a-live-cli", true),
+                ("a-live-recent", true),
+                ("a-live-mem", true),
+                ("a-live-expired", false),
+                ("a-live-for", false),
+                // Deleted bot's own private files (message, recent upload, own transcript/job/CLI) are released.
+                ("a-dead-msg", false),
+                ("a-dead-recent", false),
+                ("a-dead-tr", false),
+                ("a-dead-rep", false),
+                ("a-dead-cli", false),
+                // Deleted bot files still anchored by live todo, memory, or another live bot stay retained.
+                ("a-dead-todo", true),
+                ("a-dead-mem", true),
+                ("a-dead-cross", true),
+            ] {
+                let row = tx.attachment(id).await.unwrap().unwrap();
+                assert_eq!(retained(&mut tx, &row).await.unwrap(), expected, "{id}");
+            }
+
+            // End-to-end D14 AttachmentLifecycle::clean removes dead bot's 5 private files
+            // and detaches/retains only the 3 surviving anchored files.
+            let links = build_links(&db, &store).await;
+            let cleaner = AttachmentLifecycle::new(links);
+            tx.lock_workflow().await.unwrap();
+            let page = cleaner
+                .clean(
+                    &mut tx,
+                    bots::Cleanup {
+                        operation: "op-ret",
+                        bot: "dead",
+                        phase: bots::Phase::Attachments,
+                        cursor: "",
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(page.is_none());
+            tx.commit().await.unwrap();
+
+            let remaining: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM app.chat_attachments WHERE wid=$1 AND id LIKE 'a-dead-%' ORDER BY id",
+            )
+            .bind(db.wid)
+            .fetch_all(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(
+                remaining,
+                vec![
+                    "a-dead-cross".to_owned(),
+                    "a-dead-mem".to_owned(),
+                    "a-dead-todo".to_owned()
+                ]
+            );
+            let detached: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.attachment_retained WHERE wid=$1 AND operation_id='op-ret'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(detached, 3);
+        })
+        .await;
     }
 }
