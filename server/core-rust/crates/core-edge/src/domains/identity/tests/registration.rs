@@ -246,6 +246,71 @@ async fn refused_password_after_registration_does_not_request_revoke_without_a_c
 }
 
 #[tokio::test]
+async fn timed_out_enrollment_revokes_registration_before_any_legacy_accept() {
+    async fn scenario(db: Database) {
+        let enrolls = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let enrolled = enrolls.clone();
+        let accepted = accepts.clone();
+        let node = Router::new()
+            .route(
+                "/internal/legacy/enroll",
+                post(move || {
+                    enrolled.fetch_add(1, SeqCst);
+                    std::future::pending::<Json<Value>>()
+                }),
+            )
+            .route(
+                "/internal/legacy/accept",
+                post(move || {
+                    accepted.fetch_add(1, SeqCst);
+                    async { Json(json!({})) }
+                }),
+            );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let mail = "new@example.org";
+        let version = f.g.configuration().await.unwrap().version;
+        let mut request = call();
+        request.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let result =
+            f.g.auto_login(
+                &form(mail),
+                mail,
+                "synthetic",
+                version,
+                ClientRequest {
+                    ip: None,
+                    origin: &f.g.origin,
+                },
+                &request,
+            )
+            .await;
+        assert!(matches!(result, Err(CoreError::UnknownEffect)));
+        assert_eq!(enrolls.load(SeqCst), 1);
+        assert_eq!(accepts.load(SeqCst), 0);
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
+        delivery::edge_tick(&f, true).await;
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
+        let states = sqlx::query_as::<_,(String,String,Option<String>)>(
+            "SELECT kind,state,resolution FROM control.identity_effect
+             WHERE kind IN ('register_login','register_revoke','accept') OR starts_with(id,'grant_logout:')
+             ORDER BY kind").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(
+            states,
+            vec![
+                (
+                    "register_login".into(),
+                    "failed".into(),
+                    Some("auto_login_failed".into())
+                ),
+                ("register_revoke".into(), "done".into(), None)
+            ]
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn new_email_auto_login_enrolls_in_node_and_sets_a_secure_cookie() {
     isolated(|db| async move {
         let f = fixture(&db).await;
@@ -560,7 +625,7 @@ async fn recovery_fences_a_late_accept_even_if_the_auto_login_future_was_dropped
         assert!(grant.lock().await.is_none());
         let mut late = f.g.write(&call()).await.unwrap();
         assert_eq!(
-            late.disarm_auto_grant(id.as_str().unwrap()).await,
+            late.disarm_grant_cleanup(id.as_str().unwrap()).await,
             Err(CoreError::Conflict)
         );
         drop(late);

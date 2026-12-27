@@ -118,7 +118,9 @@ impl<M: Send> PgTx<M> {
         let configuration_valid = hash(&secret.nonce) == nonce
             && matches!(secret.purpose.as_str(), "login" | "link")
             && self.provider().await?.version == secret.version;
-        if !configuration_valid && state.is_none() {
+        // An undelivered grant must terminate through the bound login
+        // handler, which schedules its cleanup in the denial transaction.
+        if !configuration_valid && state.is_none() && !secret.legacy_grant {
             return Err(error(409, "用户中心配置已变化，请重新登录"));
         }
         Ok(PendingLogin {
@@ -284,13 +286,23 @@ impl PgWrite {
         Ok(())
     }
     pub async fn close_login(&mut self, id: &str) -> Result<()> {
+        self.end_login(id, false).await?;
+        self.retire_interactive_grant(id).await?;
+        Ok(())
+    }
+    pub async fn consume_login(&mut self, id: &str) -> Result<()> {
+        self.end_login(id, true).await
+    }
+    async fn end_login(&mut self, id: &str, consumed: bool) -> Result<()> {
         let w = self.context().wid();
-        let sql = "UPDATE control.login_transactions SET status='denied',secret_ref=NULL,version=version+1
+        let sql = "UPDATE control.login_transactions SET status=CASE WHEN $4 THEN 'consumed' ELSE 'denied' END,
+                   consumed_at=CASE WHEN $4 THEN $3::bigint END,secret_ref=NULL,version=version+1
                    WHERE wid=$1 AND id=$2 AND status='pending' AND expires_at>$3";
         let n = sqlx::query(sql)
             .bind(w)
             .bind(id)
             .bind(now())
+            .bind(consumed)
             .execute(self.connection())
             .await
             .map_err(db_error)?
@@ -313,27 +325,10 @@ impl PgWrite {
         message: &str,
     ) -> Result<(u16, String)> {
         let (status, message) = terminal_reason(Some(status.into()), message);
-        self.retire_interactive_grant(id).await?;
         sqlx::query("UPDATE control.login_transactions SET challenge_json=(coalesce(challenge_json,'{}')::jsonb || $3::jsonb)::text WHERE wid=$1 AND id=$2 AND status='denied'")
             .bind(self.context().wid()).bind(id).bind(serde_json::json!({"errorStatus":status,"errorMessage":message}))
             .execute(self.connection()).await.map_err(db_error)?;
         Ok((status, message))
-    }
-    pub async fn consume_login(&mut self, id: &str) -> Result<()> {
-        let sql = "UPDATE control.login_transactions SET status='consumed',consumed_at=$3
-                   WHERE wid=$1 AND id=$2 AND status='denied' AND expires_at>$3";
-        let n = sqlx::query(sql)
-            .bind(self.context().wid())
-            .bind(id)
-            .bind(now())
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?
-            .rows_affected();
-        if n != 1 {
-            return Err(invalid_challenge());
-        }
-        Ok(())
     }
     pub async fn maintain_identity(
         &mut self,
@@ -408,7 +403,7 @@ impl PgWrite {
         // its attempt without pretending to know the provider outcome.
         sqlx::query("UPDATE control.identity_effect f SET state='closed',resolution='login_closed',updated_at=$2
             FROM control.login_transactions t WHERE f.wid=$1 AND t.wid=f.wid AND t.id=f.ref AND f.state='unknown'
-            AND f.kind<>'delete' AND (t.status<>'pending' OR t.expires_at<=$2)
+            AND f.kind NOT IN ('delete','register_revoke') AND (t.status<>'pending' OR t.expires_at<=$2)
             AND (f.kind<>'accept' OR NOT EXISTS(
                 SELECT FROM control.identity_effect g WHERE g.wid=f.wid
                   AND g.id='grant_logout:'||f.ref AND g.state IN ('ready','sending','unknown')))")

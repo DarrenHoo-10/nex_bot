@@ -1535,9 +1535,10 @@ async fn validation_order_and_terminal_state_messages() {
             .await;
             let mut tx = f.g.write(&call()).await.unwrap();
             let id = p["transactionId"].as_str().unwrap();
-            tx.close_login(id).await.unwrap();
             if state == "consumed" {
                 tx.consume_login(id).await.unwrap();
+            } else {
+                tx.close_login(id).await.unwrap();
             }
             tx.commit().await.unwrap();
             if state == "expired" {

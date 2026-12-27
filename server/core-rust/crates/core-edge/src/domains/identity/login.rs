@@ -60,7 +60,7 @@ fn instance_hash(data: &Value) -> Option<String> {
 
 enum Authorization<'a> {
     Challenge(&'a PendingLogin, &'a mut bool),
-    Registration(&'a str),
+    Registration(&'a str, &'a mut bool),
 }
 struct Issuance<'a> {
     auth: Authorization<'a>,
@@ -72,9 +72,9 @@ struct Issuance<'a> {
 impl Authorization<'_> {
     async fn consume(&self, tx: &mut PgWrite, index: &Key) -> Result<()> {
         match self {
-            Self::Registration(id) => tx.finish_identity_effect(id, "done").await,
+            Self::Registration(id, _) => tx.finish_identity_effect(id, "done").await,
             Self::Challenge(p, _) => {
-                tx.close_login(&p.id).await?;
+                tx.consume_login(&p.id).await?;
                 if p.kind == "password" && email(&p.secret.account) {
                     // A successful explicit sign-in closes the previous
                     // attempt for this email without asserting its outcome.
@@ -84,7 +84,7 @@ impl Authorization<'_> {
                             .await?;
                     }
                 }
-                tx.consume_login(&p.id).await
+                Ok(())
             }
         }
     }
@@ -173,7 +173,6 @@ impl Gateway {
         let mut tx = self.write(call).await?;
         if let Source::Previous(id) = source {
             tx.lock_owner().await?;
-            tx.close_login(&id).await?;
             tx.consume_login(&id).await?;
         }
         tx.open_login(&p, &self.vault, &hash(&limits::ip_key(ip)))
@@ -510,6 +509,7 @@ impl Gateway {
             })
             .await?;
         upstream.email.get_or_insert_with(|| mail.to_owned());
+        let mut accept_started = false;
         let result = async {
             if let Some(e) = invalid {
                 return Err(e);
@@ -519,7 +519,7 @@ impl Gateway {
             let name = name.trim();
             let instance = instance_hash(data);
             let request = Issuance {
-                auth: Authorization::Registration(&id),
+                auth: Authorization::Registration(&id, &mut accept_started),
                 version,
                 name: if name.is_empty() {
                     "这台设备"
@@ -532,7 +532,9 @@ impl Gateway {
             self.issue(request, &upstream, None, call).await
         }
         .await;
-        if matches!(result, Err(CoreError::UnknownEffect)) {
+        // Enrollment creates a workspace, never a session. Only an
+        // attempted accept can transfer ownership of the upstream cookie.
+        if accept_started && matches!(result, Err(CoreError::UnknownEffect)) {
             self.store
                 .register_result(
                     &self.ctx,
@@ -599,7 +601,7 @@ impl Gateway {
             Authorization::Challenge(p, _) => {
                 (p.id.as_str(), p.secret.purpose == "link", p.expires)
             }
-            Authorization::Registration(id) => (id, false, u.expires_at),
+            Authorization::Registration(id, _) => (id, false, u.expires_at),
         };
         if cfg.connected == linking
             || cfg.version != request.version
@@ -627,6 +629,15 @@ impl Gateway {
                 other => other?,
             }
         };
+        if matches!(&request.auth, Authorization::Challenge(p, _) if p.secret.legacy_grant)
+            && !self
+                .read()
+                .await?
+                .matches_pending_grant(grant_id, target)
+                .await?
+        {
+            return Err(error(409, "登录目标已变化，请重新登录"));
+        }
         self.bindings.protection.check(&target.to_string())?;
         let instance = request.instance;
         let login = if target == primary {
@@ -711,14 +722,21 @@ impl Gateway {
                 instance,
                 name: request.name,
             };
-            let automatic = matches!(request.auth, Authorization::Registration(_));
+            let automatic = matches!(request.auth, Authorization::Registration(..));
             let (effect, login, _) = self
                 .send_interactive(
                     "accept",
                     grant_id,
                     call,
                     automatic.then_some(Reservation::AutoGrant(target, u)),
-                    self.bindings.legacy.accept(grant, call),
+                    async {
+                        // send_interactive polls this only after reserving
+                        // cleanup and passing the final cancellation check.
+                        if let Authorization::Registration(_, started) = &mut request.auth {
+                            **started = true;
+                        }
+                        self.bindings.legacy.accept(grant, call).await
+                    },
                 )
                 .await
                 .map_err(|e| {
@@ -770,7 +788,7 @@ impl Gateway {
                 tx.record_legacy(&locator, &sha(login.token.as_bytes()), login.expires_at)
                     .await?;
                 tx.finish_legacy_grant(&effect, grant_id).await?;
-                tx.disarm_auto_grant(grant_id).await?;
+                tx.disarm_grant_cleanup(grant_id).await?;
                 tx.commit().await?;
                 self.fault(19)
             }
@@ -874,6 +892,11 @@ impl Gateway {
         // A callback may have finished after our first read. Only this
         // locked snapshot can prove the process has lost an exchange.
         let mut p = load().await?;
+        if p.secret.legacy_grant && !p.configuration_valid {
+            return Err(self
+                .terminal(id, error(409, "用户中心配置已变化，请重新登录"), call)
+                .await?);
+        }
         let mut new_account = false;
         if poll {
             if p.secret.choice.is_none() && p.secret.upstream.is_none() {

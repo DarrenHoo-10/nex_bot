@@ -424,7 +424,7 @@ async fn interactive_legacy_grant_is_retired_only_after_denial_or_expiry() {
         );
         let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
         let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
-        for (index, ending) in ["forbidden", "expired", "unauthorized"]
+        for (index, ending) in ["forbidden", "expired", "unauthorized", "closed"]
             .into_iter()
             .enumerate()
         {
@@ -438,6 +438,13 @@ async fn interactive_legacy_grant_is_retired_only_after_denial_or_expiry() {
                 p["transactionId"]
             );
             match ending {
+                "closed" => {
+                    let mut tx = f.g.write(&call()).await.unwrap();
+                    tx.close_login(p["transactionId"].as_str().unwrap())
+                        .await
+                        .unwrap();
+                    tx.commit().await.unwrap();
+                }
                 "expired" => {
                     db.seed(&f.g.store,&f.g.ctx,&fence,
                         "UPDATE control.login_transactions SET created_at=1,expires_at=2 WHERE status='pending'").await;
@@ -469,7 +476,109 @@ async fn interactive_legacy_grant_is_retired_only_after_denial_or_expiry() {
             .unwrap();
             assert_eq!(unresolved, 0);
         }
-        assert_eq!(f.counts.exchange.load(SeqCst), 3);
+        assert_eq!(f.counts.exchange.load(SeqCst), 4);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn abandoned_password_grant_waits_for_the_frozen_target_before_revoking_once() {
+    async fn scenario(db: Database) {
+        let held = Arc::new(Mutex::new(None));
+        let pending = held.clone();
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let received = cancels.clone();
+        let node = Router::new().route(
+            "/internal/legacy/accept",
+            post(move |Json(body): Json<Value>| {
+                let pending = pending.clone();
+                let received = received.clone();
+                async move {
+                    let mut saved = pending.lock().await;
+                    if body["cancel"] == true {
+                        assert_eq!(saved.as_ref(), Some(&body["grantId"]));
+                        if received.fetch_add(1, SeqCst) == 0 {
+                            return Ok(Json(json!({"grantId":Uuid::new_v4(),"status":"absent"})));
+                        }
+                        saved.take();
+                        return Ok(Json(json!({"grantId":body["grantId"],"status":"absent"})));
+                    }
+                    assert!(saved.replace(body["grantId"].clone()).is_none());
+                    Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }),
+        );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let (_, mut p) = run(
+            &f.public,
+            req(
+                "/api/auth/start",
+                "",
+                Some(json!({"account":"refused@example.org"})),
+            ),
+            200,
+        )
+        .await;
+        p["password"] = json!("fixture");
+        run(&f.public, respond(&p), 503).await;
+        let grant = p["transactionId"].as_str().unwrap();
+        let target = *f.g.network.legacy.iter().next().unwrap();
+        {
+            let mut tx = f.g.read().await.unwrap();
+            assert!(tx.matches_pending_grant(grant, target).await.unwrap());
+            assert!(
+                !tx.matches_pending_grant(grant, Uuid::new_v4())
+                    .await
+                    .unwrap()
+            );
+        }
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "UPDATE control.identity_provider SET version=version+1",
+        )
+        .await;
+        run(&f.public, respond(&p), 409).await;
+        delivery::edge_tick(&f, false).await;
+        assert_eq!(cancels.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        let attempts = || async {
+            sqlx::query_as::<_, (String, String, Option<String>)>(
+                "SELECT kind,state,resolution FROM control.identity_effect
+                 WHERE ref=$1 AND kind IN ('accept','register_revoke') ORDER BY kind",
+            )
+            .bind(grant)
+            .fetch_all(&db.admin)
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            attempts().await,
+            vec![("accept".into(), "unknown".into(), None)]
+        );
+        delivery::edge_tick(&f, true).await;
+        assert!(held.lock().await.is_none());
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        // An inconclusive upstream receipt must outlive the closed challenge.
+        f.counts.logout_response.store(503, SeqCst);
+        delivery::edge_tick(&f, false).await;
+        delivery::edge_tick(&f, true).await;
+        assert_eq!(cancels.load(SeqCst), 2);
+        assert_eq!(f.counts.password_exchanges.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
+        assert_eq!(
+            attempts().await,
+            vec![
+                (
+                    "accept".into(),
+                    "closed".into(),
+                    Some("grant_retired".into())
+                ),
+                ("register_revoke".into(), "unknown".into(), None)
+            ]
+        );
     }
     isolated(scenario).await
 }
