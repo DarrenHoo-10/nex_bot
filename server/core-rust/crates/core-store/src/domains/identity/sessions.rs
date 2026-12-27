@@ -101,6 +101,8 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
+        // A deleted account must not keep its Feishu user or groups claimed.
+        self.purge_feishu(&l.issuer, &l.subject).await?;
         self.queue_identity("deleted", &l.wid.to_string()).await
     }
     pub async fn seen(&mut self, id: &str) -> Result<()> {

@@ -191,7 +191,8 @@ impl PgWrite {
             WHERE wid=app.current_wid() AND target_wid=$1 AND revoked_at IS NULL RETURNING issuer,subject")
             .bind(wid).fetch_one(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO control.deleted_subjects VALUES(app.current_wid(),$1,$2,$3) ON CONFLICT DO NOTHING")
-            .bind(issuer).bind(subject).bind(now()).execute(self.connection()).await.map_err(db_error)?;
+            .bind(&issuer).bind(&subject).bind(now()).execute(self.connection()).await.map_err(db_error)?;
+        self.purge_feishu(&issuer, &subject).await?;
         self.queue_identity("isolate", &wid.to_string()).await?;
         self.queue_identity("deleted", &wid.to_string()).await
     }

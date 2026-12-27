@@ -924,6 +924,15 @@ async fn node_and_workspace_have_disjoint_credentials_and_failure_boundaries() {
         let mut tx = f.g.write(&call()).await.unwrap();
         tx.tombstone(&l).await.unwrap();
         tx.commit().await.unwrap();
+        let feishu: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.feishu_cleanup WHERE issuer=$1 AND subject=$2)",
+        )
+        .bind(&l.issuer)
+        .bind(&l.subject)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(feishu, "a deleted account releases its Feishu bindings");
         assert!(matches!(
             f.g.read()
                 .await

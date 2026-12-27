@@ -236,7 +236,8 @@ async fn unknown_deletion_only_accepts_matching_receipts_and_never_resends() {
         assert!(f.g.bindings.protection.check(&old.wid.to_string()).is_err());
         assert_eq!(f.counts.delete_sent.load(SeqCst),2);
         let confirmed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.identity_effect e JOIN control.deleted_subjects d USING(wid)
-           WHERE e.kind='delete' AND e.state='done' AND e.resolution LIKE 'confirmed:%' AND d.subject='old')").fetch_one(&db.admin).await.unwrap();
+           WHERE e.kind='delete' AND e.state='done' AND e.resolution LIKE 'confirmed:%' AND d.subject='old'
+           AND EXISTS(SELECT FROM control.feishu_cleanup c WHERE (c.wid,c.issuer,c.subject)=(d.wid,d.issuer,d.subject)))").fetch_one(&db.admin).await.unwrap();
         assert!(confirmed);
     }).await
 }

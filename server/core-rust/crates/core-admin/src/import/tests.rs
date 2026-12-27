@@ -2085,7 +2085,9 @@ async fn all_domains_mappings_pass_plan_checks_without_duplicates_or_omissions()
     let workspace_tables: Vec<Mapping> = catalog::DOMAINS
         .iter()
         .filter(|(d, maps)| {
-            !(*d == "D02" && std::ptr::eq(*maps, crate::mapping::identity::TABLES))
+            // D18 lives on G beside the other shared identity tables.
+            *d != "D18"
+                && !(*d == "D02" && std::ptr::eq(*maps, crate::mapping::identity::TABLES))
                 && !std::ptr::eq(*maps, runtime_maps)
         })
         .flat_map(|(_, maps)| maps.iter().copied())
