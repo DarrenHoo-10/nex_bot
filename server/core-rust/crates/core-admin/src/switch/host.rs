@@ -28,7 +28,7 @@ pub struct Site {
     pub return_timeout_ms: i64,
 }
 fn return_limit() -> i64 {
-    10_000
+    35 * 60 * 1000
 }
 impl Site {
     pub fn load(root: &Path) -> Result<Self> {
@@ -52,7 +52,7 @@ impl Site {
         let site: Self = files::json(&root.join("site.json"))?;
         site.protection.validate()?;
         if !(1..=60_000).contains(&site.public_timeout_ms)
-            || !(1000..=60_000).contains(&site.return_timeout_ms)
+            || !(1_000..=2_100_000).contains(&site.return_timeout_ms)
             || !valid_hash(&site.operations_sha256)
             || !valid_hash(&site.release)
             || !valid_hash(&site.supervisor_sha256)
@@ -139,7 +139,11 @@ fn hook_timeout(verb: &str, s: &State, public_timeout_ms: i64, return_timeout_ms
     let limit = match (verb, s.next) {
         ("perform", Step::ImportPrimary) => 570_000,
         ("perform", Step::ImportPublic) => 30_000,
-        ("perform", Step::PrepareCandidate) => return_timeout_ms,
+        // Two 900s cleaner processes plus controller-side verification.
+        ("perform", Step::PrepareCandidate) => return_timeout_ms.max(return_limit()),
+        ("perform", Step::StartNode) => 600_000,
+        ("probe" | "perform", Step::Preflight) => 120_000,
+        ("supplement", Step::PrepareCandidate) => 60_000,
         (_, Step::StopAll) if s.pg_offline => 20_000,
         (_, Step::StartNode | Step::StartPublic | Step::StartPrimary) => 15_000,
         _ => 10_000,
@@ -233,7 +237,8 @@ impl Local<'_> {
         let fail = |reason: &str| {
             eprintln!(
                 "{}",
-                serde_json::json!({"hook":verb,"step":s.next,"failure":reason})
+                serde_json::json!({"hook":verb,"step":s.next,"failure":reason,
+                    "cleaner_logs":crate::site::diagnostics::paths(self.root,s.cut_id)})
             );
             Failure::Uncertain
         };
@@ -375,5 +380,15 @@ mod tests {
             hook_timeout("perform", &s, 60_000, 10_000),
             Duration::from_millis(1)
         );
+    }
+
+    #[test]
+    fn handback_budget_covers_both_cleaner_stages() {
+        let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 1).unwrap();
+        s.begin_return();
+        s.next = Step::PrepareCandidate;
+        assert!(hook_timeout("perform", &s, 60_000, return_limit()) > Duration::from_secs(1800));
+        s.next = Step::StartNode;
+        assert!(hook_timeout("perform", &s, 60_000, return_limit()) > Duration::from_secs(30));
     }
 }

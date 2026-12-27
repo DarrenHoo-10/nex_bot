@@ -236,7 +236,7 @@ fn status(host: &Local<'_>, s: &State) -> Option<Health> {
     let traffic = processes.as_ref().map_or(Traffic::Unknown, |h| h.traffic);
     println!(
         "{}",
-        json!({"guidance":guidance(Some(s),pg_error),"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
+        json!({"guidance":guidance(Some(s),pg_error),"cleaner_logs":crate::site::diagnostics::paths(host.root,s.cut_id),"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
         "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,"pg_error":pg_error,
         "disk":capacity,"daily":latest,"backup_ms":s.backup_ms,"emergency":s.emergency,
         "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
@@ -481,7 +481,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
         "recorded_route":s.traffic(),"error":result.err(),"next_step":s.next,
         "pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
-        "guidance":guidance(Some(&s),result.err()),"exit":code})
+        "guidance":guidance(Some(&s),result.err()),"cleaner_logs":crate::site::diagnostics::paths(&root,s.cut_id),"exit":code})
     );
     Ok(code)
 }

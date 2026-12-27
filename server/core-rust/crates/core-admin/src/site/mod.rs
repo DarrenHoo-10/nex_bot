@@ -17,6 +17,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod actions;
+pub(crate) mod diagnostics;
 mod export;
 pub(crate) mod install;
 mod system;
@@ -43,6 +44,13 @@ struct Request {
 struct Program {
     path: PathBuf,
     sha256: String,
+}
+fn program_timeout(action: &str) -> Duration {
+    Duration::from_secs(match action {
+        "sanitize" | "verify" => 900,
+        "primary" => 560,
+        _ => 30,
+    })
 }
 impl Program {
     fn verify(&self) -> Result<()> {
@@ -78,6 +86,7 @@ impl Program {
         } else {
             Vec::new()
         };
+        let log = diagnostics::open(action, input)?;
         let mut child = Command::new(&self.path)
             .arg(action)
             .args(config)
@@ -85,9 +94,24 @@ impl Program {
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if log.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .spawn()
             .map_err(|_| Failure::Process)?;
+        let logged = if let Some(file) = log {
+            let stderr = child.stderr.take().ok_or(Failure::Process)?;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let action = action.to_owned();
+            std::thread::spawn(move || {
+                let _ = sender.send(diagnostics::capture(&action, stderr, file));
+            });
+            Some(receiver)
+        } else {
+            None
+        };
         let mut stdin = child.stdin.take().ok_or(Failure::Process)?;
         let stdout = child.stdout.take().ok_or(Failure::Process)?;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -98,11 +122,10 @@ impl Program {
             let res = written.and_then(|()| stdout.take(limit + 1).read_to_end(&mut out));
             let _ = tx.send((res, out));
         });
-        let end = Instant::now() + Duration::from_secs(if action == "primary" { 560 } else { 30 });
-        loop {
+        let end = Instant::now() + program_timeout(action);
+        let status = loop {
             match child.try_wait() {
-                Ok(Some(status)) if status.success() => break,
-                Ok(Some(_)) => return Err(Failure::Process),
+                Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(15)),
                 _ => {
                     let _ = child.kill();
@@ -110,6 +133,14 @@ impl Program {
                     return Err(Failure::Uncertain);
                 }
             }
+        };
+        if let Some(logged) = logged {
+            logged
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+                .map_err(|_| Failure::Uncertain)??;
+        }
+        if !status.success() {
+            return Err(Failure::Process);
         }
         let (read, out) = rx
             .recv_timeout(end.saturating_duration_since(Instant::now()))
@@ -331,6 +362,14 @@ fn entry(args: &[OsString]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handback_budget_grants_each_cleaner_fifteen_minutes() {
+        for action in ["sanitize", "verify"] {
+            assert_eq!(program_timeout(action), Duration::from_secs(900));
+        }
+        assert_eq!(program_timeout("decrypt-probe"), Duration::from_secs(30));
+        assert_eq!(program_timeout("primary"), Duration::from_secs(560));
+    }
     #[test]
     fn hooks_and_command_allowlist_match_the_installed_dispatcher() {
         let dispatcher = include_str!("../../../../ops/core-site");
