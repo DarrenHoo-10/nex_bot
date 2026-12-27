@@ -319,6 +319,32 @@ impl<M: Send> bots::AttachmentStatus<PgTx<M>> for Links {
         })
     }
 }
+async fn bot_session<M: Send>(tx: &mut PgTx<M>, lock: bool) -> Result<Option<String>> {
+    use core_domain::domains::{finance, identity::finance_capability_scope};
+    owner(tx.context())?;
+    let session = tx.context().session().ok_or(CoreError::Forbidden)?.clone();
+    if let Some(scope) = finance_capability_scope(tx.context()).map(str::to_owned) {
+        // Stock grants have no native projection. Recheck the delegation and
+        // the role on the same transaction as the operation, including writes.
+        let row = tx.finance_session(&session.id).await?;
+        if finance::number(&row["expires_at"]).unwrap_or_default() <= finance::now() {
+            return Err(CoreError::Unauthorized);
+        }
+        let bot = tx.finance_bot().await?.unwrap_or_default();
+        if !bot.is_empty() && scope != finance::proxy_scope(tx.context().wid(), &session, &bot) {
+            return Err(CoreError::Forbidden);
+        }
+        return Ok(Some(bot));
+    }
+    if !tx
+        .check_projection(&session.id, session.version as i64, lock)
+        .await?
+    {
+        return Err(CoreError::Busy);
+    }
+    Ok(None)
+}
+
 impl bots::ReadLinks<PgRead> for Links {
     fn authorize_read<'a>(
         &'a self,
@@ -327,18 +353,11 @@ impl bots::ReadLinks<PgRead> for Links {
         _: Option<&'a str>,
     ) -> Pending<'a, bots::Access> {
         Box::pin(async move {
-            owner(tx.context())?;
-            let session = tx.context().session().ok_or(CoreError::Forbidden)?.clone();
-            if !tx
-                .check_projection(&session.id, session.version as i64, false)
-                .await?
-            {
-                return Err(CoreError::Busy);
-            }
+            let finance_bot = bot_session(tx, false).await?;
             Ok(bots::Access {
                 owner: true,
                 platform: None,
-                finance_bot: None,
+                finance_bot,
             })
         })
     }
@@ -351,14 +370,7 @@ impl bots::Links<PgWrite> for Links {
         target: Option<&'a str>,
     ) -> Pending<'a, bots::Access> {
         Box::pin(async move {
-            owner(tx.context())?;
-            let session = tx.context().session().ok_or(CoreError::Forbidden)?.clone();
-            if !tx
-                .check_projection(&session.id, session.version as i64, true)
-                .await?
-            {
-                return Err(CoreError::Busy);
-            }
+            let finance_bot = bot_session(tx, true).await?;
             let platform = if let Some(id) =
                 target.filter(|_| action.local_only() || action == bots::Action::Appearance)
             {
@@ -379,7 +391,7 @@ impl bots::Links<PgWrite> for Links {
             Ok(bots::Access {
                 owner: true,
                 platform,
-                finance_bot: None,
+                finance_bot,
             })
         })
     }

@@ -81,3 +81,123 @@ async fn job_questions_keep_the_todo_running_on_initial_and_followup_rounds() {
         }
     }).await
 }
+
+use core_domain::{
+    access::Session,
+    domains::{
+        bots::{Action, Links as _, ReadLinks as _},
+        finance::proxy_scope,
+        identity::finance_capability,
+    },
+};
+
+struct Delegation(Session);
+impl GrantVerifier for Delegation {
+    async fn verify(&self, v: Verification<'_>, _: &Call) -> Result<Grant> {
+        let target = RouteTarget {
+            wid: v.envelope.wid,
+            target: Target::Workspace,
+        };
+        let scope = proxy_scope(target.wid, &self.0, "finance");
+        Ok(v.grant(
+            target,
+            Principal::User("local-owner".into()),
+            [finance_capability(&scope)].into(),
+            1,
+            Some(self.0.clone()),
+        ))
+    }
+}
+
+async fn delegated(wid: Uuid, method: &str, path: &'static str) -> WorkspaceContext {
+    let grant = Delegation(Session {
+        id: "stock_local".into(),
+        version: 1,
+    });
+    let dst = RouteTarget {
+        wid,
+        target: Target::Workspace,
+    };
+    let proof = Key::new(&[42; 32])
+        .unwrap()
+        .sign(
+            &envelope(
+                dst,
+                1,
+                Uuid::new_v4(),
+                Some(&grant.0),
+                format!("{method} {path}"),
+                path,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    grant
+        .check(proof.signed(), method, RouteId(path), &call())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn stock_bot_routes_require_the_current_delegation_without_a_native_projection() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let ports = links(&db, store.clone());
+        let get = delegated(db.wid, "GET", "/api/agents/skills").await;
+        let post = delegated(db.wid, "POST", "/api/bots/model").await;
+        let fence = post.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&post,&fence,r#"
+            INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+            INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status)
+                SELECT app.current_wid(),id,'personal','local-owner','active' FROM unnest(ARRAY['finance','other']) id;
+            INSERT INTO app.agent_roles VALUES(app.current_wid(),'personal','local-owner','finance_assistant','finance');
+            INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+                VALUES(app.current_wid(),'s','i','u','first','lease',9007199254740991,'conn');
+            INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease)
+                VALUES(app.current_wid(),'stock_local','s','first','lease');
+        "#).await;
+        let read = || async {
+            ports
+                .authorize_read(&mut store.read(&get).await.unwrap(), Action::Skills, None)
+                .await
+        };
+        let access = read().await.unwrap();
+        assert_eq!(access.finance_bot.as_deref(), Some("finance"));
+        access.check(Action::Skills, "GET", None).unwrap();
+        let mut tx = store.write(&post, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let access = ports
+            .authorize(&mut tx, Action::Model, Some("finance"))
+            .await
+            .unwrap();
+        access
+            .check(Action::Model, "POST", Some("finance"))
+            .unwrap();
+        assert!(access.check(Action::Model, "POST", Some("other")).is_err());
+        tx.commit().await.unwrap();
+
+        db.seed(
+            &store,
+            &post,
+            &fence,
+            "UPDATE app.agent_roles SET bot_id='other'",
+        )
+        .await;
+        assert!(read().await.is_err());
+        db.seed(&store, &post, &fence, "DELETE FROM app.agent_roles")
+            .await;
+        let unbound = read().await.unwrap();
+        assert_eq!(unbound.finance_bot.as_deref(), Some(""));
+        assert!(unbound.check(Action::Skills, "GET", None).is_err());
+        db.seed(
+            &store,
+            &post,
+            &fence,
+            "UPDATE app.stock_finance_bindings SET grant_id='second'",
+        )
+        .await;
+        assert!(read().await.is_err());
+    }
+    isolated(scenario).await;
+}

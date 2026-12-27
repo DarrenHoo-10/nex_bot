@@ -7,7 +7,7 @@ const ROLE: &str = "SELECT b.id,b.version,b.model_connection_id
     WHERE r.wid=$1 AND r.workspace_id='personal' AND r.owner_user_id='local-owner'
       AND r.role='finance_assistant' AND b.status='active'";
 
-impl PgRead {
+impl<M: Send> PgTx<M> {
     async fn finance_profile(&mut self) -> Result<Option<(String, i64, Option<String>)>> {
         sqlx::query_as(ROLE)
             .bind(self.context().wid())
@@ -19,7 +19,9 @@ impl PgRead {
     pub async fn finance_bot(&mut self) -> Result<Option<String>> {
         Ok(self.finance_profile().await?.map(|p| p.0))
     }
+}
 
+impl PgRead {
     /// Read the selected connection and the public directory in one snapshot.
     pub async fn finance_models(&mut self, expected: &str) -> Result<Value> {
         let (id, version, connection) = self
