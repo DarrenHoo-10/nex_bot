@@ -1,3 +1,1078 @@
-//! D25 · cli_sessions (group 7).
+//! Workspace-scoped hub. D04 owns sockets, D25 owns CLI generations and receipts.
+mod answer;
+mod environment;
+pub use environment::Environment;
+mod files;
+mod http;
+mod media;
+pub use files::{Files, Resources};
+mod forward;
+mod launch;
+// Construct a fresh future on each attempt, allowing the inbound frame
+// and the per-socket round to be borrowed mutably until that attempt ends.
+macro_rules! retry_busy {
+    ($work:expr) => {{
+        let mut delays = [10, 40, 160].into_iter();
+        loop {
+            match (($work).await, delays.next()) {
+                (Err(CoreError::Busy), Some(ms)) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await
+                }
+                (result, _) => break result,
+            }
+        }
+    }};
+}
+mod lifecycle;
+mod link;
+mod nex;
+mod pi_time;
+mod queries;
+mod recovery;
+mod segments;
+mod steering;
+mod stream;
+mod switch;
+mod tasks;
+mod teams;
+pub use core_store::domains::cli_sessions::TeamReceipts;
+pub use teams::TeamHooks;
+mod terminal;
+mod timeline;
+use super::devices::Gateway;
+use crate::http::jobs;
+use axum::extract::ws::Message;
+use core_domain::{
+    CoreError, Result,
+    access::{Principal, WorkspaceContext},
+    domains::{
+        cli_sessions::*,
+        sync_push::{Pending, now_ms},
+    },
+    legacy_crypto::WorkspaceCipher,
+    ports::Call,
+};
+use core_store::{
+    Store, WriteTx,
+    domains::cli_sessions::*,
+    postgres::{PgStore, PgWrite},
+};
+use core_wire::public::CliErrorCode;
+pub use http::ROUTES;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, Weak},
+    time::Duration,
+};
+pub use tasks::Assistance;
+use tokio::{
+    sync::{broadcast, mpsc, watch},
+    time::Instant,
+};
+use uuid::Uuid;
 
-pub const ROUTES: &[crate::http::Route] = &[];
+pub trait Extensions: Send + Sync {
+    /// D04 must persist its wake intent against this source before touching the
+    /// host. The hub only waits for the new, reconciled CLI generation.
+    fn wake<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        source: &'a str,
+        device: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, ()>;
+    /// Stage team recovery in the same transaction as the dedup checkpoint.
+    /// Implementations may enqueue work, but must not call the device here.
+    fn turn<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _key: &'a str,
+        _event: &'a Value,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Verify that the workers are exclusively owned by these lead segments.
+    /// On deletion D23 must fence new assignments until lifecycle() settles.
+    fn workers<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _lead: &'a [String],
+        _delete: bool,
+    ) -> Pending<'a, Vec<String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn lifecycle<'a>(
+        &'a self,
+        _tx: &'a mut PgWrite,
+        _action: &'a str,
+        _result: &'a Value,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Cross-domain DCP calls. Implementations authorize the live device, ref,
+    /// command and request id before invoking D23, D16, D10, D27 or D26.
+    fn handle<'a>(
+        &'a self,
+        device: &'a str,
+        socket: Uuid,
+        frame: Value,
+    ) -> Pending<'a, ExtensionReply>;
+    /// D04 must pin this to socket and acknowledge sink.send, not merely
+    /// mpsc admission. A dropped writer or a replaced socket is an error.
+    fn write_result<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, ()>;
+}
+#[derive(Clone)]
+pub struct Hub(Arc<Inner>);
+struct Inner {
+    #[cfg(test)]
+    test_frames: OnceLock<mpsc::Sender<(String, Uuid, Value)>>,
+    cards: nex::Cards,
+    nex_scope: nex::Scope,
+    boot_ms: i64,
+    dropped_frames: std::sync::atomic::AtomicU64,
+    segment_ids: Mutex<segments::ShortIds>,
+    queries: Mutex<queries::PendingReads>,
+    queue_notices: Mutex<HashMap<String, (Instant, u8)>>,
+    teams: OnceLock<Arc<dyn TeamHooks>>,
+    assistance: OnceLock<Arc<dyn Assistance>>,
+    drafts: Mutex<HashMap<String, i64>>,
+    files: OnceLock<Files>,
+    store: PgStore,
+    terms: Mutex<terminal::Terminals>,
+    streams: Mutex<stream::Streams>,
+    job: WorkspaceContext,
+    gateway: OnceLock<Weak<Gateway>>,
+    cipher: Arc<WorkspaceCipher>,
+    links: Mutex<HashMap<String, Link>>,
+    events: broadcast::Sender<Arc<Value>>,
+    receipts: watch::Sender<u64>,
+    ext: Arc<dyn Extensions>,
+}
+#[derive(Clone)]
+struct Link {
+    socket: Uuid,
+    round: Option<Uuid>,
+    installed: bool,
+    ready: bool,
+    cap: CliAgentsCapability,
+    tx: mpsc::Sender<Value>,
+    sessions: HashMap<String, Value>,
+    generations: HashMap<String, Uuid>,
+}
+fn err(code: CliErrorCode) -> CoreError {
+    CoreError::Cli {
+        code,
+        message: "".into(),
+    }
+}
+fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+    v[k].as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(CoreError::Invalid)
+}
+fn split(key: &str) -> Result<(&str, &str)> {
+    session_key(key).ok_or(CoreError::Invalid)
+}
+fn timeout_ms(op: &str) -> i64 {
+    match op {
+        "send" | "steer" => 70000,
+        "compact" | "harness_install" | "harness_upgrade" => 300000,
+        "history_image" | "attach" => 60000,
+        "dirs" | "branches" => 8000,
+        "start" | "continue" | "models" | "file" | "account_probe" | "account_shell_import" => {
+            30000
+        }
+        "watch" | "unwatch" => 5000,
+        "read" | "skills" | "stop_session" => 15000,
+        "dispatch_checks" | "git" | "archive" | "delete" | "probe" | "account_upsert"
+        | "account_shell_scan" | "auth_start" | "auth_submit" | "harness_status" => 20000,
+        _ => 10000,
+    }
+}
+impl Hub {
+    pub fn new(
+        store: PgStore,
+        job: WorkspaceContext,
+        cipher: Arc<WorkspaceCipher>,
+        ext: Arc<dyn Extensions>,
+    ) -> Result<Self> {
+        if !matches!(job.principal(), Principal::Job(_)) {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(Self(Arc::new(Inner {
+            #[cfg(test)]
+            test_frames: OnceLock::new(),
+            cards: Mutex::default(),
+            nex_scope: OnceLock::new(),
+            boot_ms: now_ms(),
+            dropped_frames: Default::default(),
+            segment_ids: Mutex::default(),
+            queries: Mutex::default(),
+            queue_notices: Mutex::default(),
+            teams: OnceLock::new(),
+            assistance: OnceLock::new(),
+            drafts: Mutex::default(),
+            files: OnceLock::new(),
+            store,
+            terms: Mutex::default(),
+            streams: Mutex::default(),
+            job,
+            cipher,
+            ext,
+            gateway: OnceLock::new(),
+            links: Mutex::default(),
+            events: broadcast::channel(128).0,
+            receipts: watch::channel(0).0,
+        })))
+    }
+    pub fn bind(&self, g: &Arc<Gateway>) -> Result<()> {
+        self.0
+            .gateway
+            .set(Arc::downgrade(g))
+            .map_err(|_| CoreError::Conflict)
+    }
+    fn gateway(&self) -> Result<Arc<Gateway>> {
+        self.0
+            .gateway
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(CoreError::MissingService)
+    }
+    fn check(&self, ctx: &WorkspaceContext) -> Result<()> {
+        if ctx.wid() != self.0.job.wid() || ctx.cut_epoch() != self.0.job.cut_epoch() {
+            return Err(CoreError::Forbidden);
+        }
+        match ctx.principal() {
+            Principal::User(u) if u == &self.gateway()?.owner.user && ctx.session().is_some() => {
+                Ok(())
+            }
+            Principal::Job(_) => Ok(()),
+            _ => Err(CoreError::Forbidden),
+        }
+    }
+    fn links(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, Link>>> {
+        self.0.links.lock().map_err(|_| CoreError::Internal)
+    }
+    fn current(&self, d: &str, socket: Uuid) -> bool {
+        self.links()
+            .is_ok_and(|l| l.get(d).is_some_and(|s| s.socket == socket))
+    }
+    fn emit(&self, v: Value) {
+        let _ = self.0.events.send(Arc::new(v));
+    }
+    fn frame(&self, d: &str, socket: Uuid, v: Value) -> Result<()> {
+        #[cfg(test)]
+        if let Some(tx) = self.0.test_frames.get() {
+            return tx
+                .try_send((d.to_owned(), socket, v))
+                .map_err(|_| CoreError::Busy);
+        }
+        self.gateway()?
+            .cli_send(d, socket, Message::Text(v.to_string().into()))
+            .map_err(|e| {
+                if e == CoreError::Forbidden {
+                    CoreError::Busy
+                } else {
+                    e
+                }
+            })
+    }
+    fn call(&self) -> Call {
+        Call {
+            cancel: self.0.store.revoked(),
+            deadline: Instant::now() + Duration::from_secs(30),
+        }
+    }
+    async fn write(&self, ctx: &WorkspaceContext, call: &Call) -> Result<PgWrite> {
+        self.check(ctx)?;
+        let fence = ctx.claim(&self.0.store, call).await?;
+        self.0.store.write(ctx, &fence).await
+    }
+    // Queue, operation and workbench writers serialize before any row lock.
+    // Transcript batches pin their socket and session independently.
+    async fn write_workflow(&self, ctx: &WorkspaceContext, call: &Call) -> Result<PgWrite> {
+        let mut tx = self.write(ctx, call).await?;
+        tx.lock_workflow().await?;
+        Ok(tx)
+    }
+    async fn sessions(&self, ctx: &WorkspaceContext, key: Option<&str>) -> Result<Vec<Value>> {
+        let mut list = self.0.store.read(ctx).await?.cli_list(key).await?;
+        let links = self.links()?;
+        for s in &mut list {
+            let link = links.get(string(s, "deviceId")?);
+            s["online"] = json!(link.is_some());
+            if let Some(live) = link.and_then(|l| l.sessions.get(s["key"].as_str()?)) {
+                for k in [
+                    "sendVia",
+                    "effort",
+                    "context",
+                    "telemetry",
+                    "writerUnknown",
+                    "repoRoot",
+                    "forkOf",
+                    "sideOf",
+                    "archived",
+                ] {
+                    if let Some(x) = live.get(k) {
+                        s[k] = x.clone()
+                    }
+                }
+            }
+        }
+        Ok(list)
+    }
+    fn dispatch(&self, op: Dispatch, socket: Uuid) -> Result<()> {
+        self.frame(
+            &op.device,
+            socket,
+            json!({"type":"cli.op","opId":op.id,"op":op.op,"args":op.args,"deadlineMs":op.timeout}),
+        )
+    }
+
+    /// The producer owns the commit-to-admission interval. Dropping the
+    /// HTTP future cannot strand a committed reservation in that interval.
+    async fn commit_dispatch(
+        &self,
+        tx: PgWrite,
+        op: Dispatch,
+        socket: Uuid,
+        call: &Call,
+    ) -> Result<()> {
+        call.check()?;
+        let h = self.clone();
+        let call = call.clone();
+        tokio::spawn(async move {
+            let id = op.id.clone();
+            tx.commit().await?;
+            let result = async {
+                call.check()?;
+                tokio::select! {
+                    _=call.cancel.cancelled()=>return Err(CoreError::Busy),
+                    _=tokio::time::sleep_until(call.deadline)=>return Err(CoreError::Timeout),
+                    r=h.register_images(&op.args)=>r?,
+                }
+                call.check()?;
+                if !h.current(&op.device, socket) {
+                    return Err(CoreError::Busy);
+                }
+                h.dispatch(op, socket)
+            }
+            .await;
+            if let Err(error) = result {
+                // Gateway::cli_send errors are definite rejections by try_send.
+                // Once admitted, only the receipt or reconciliation can settle it.
+                retry_busy!(async {
+                    let mut tx = h.write(&h.0.job, &h.call()).await?;
+                    tx.lock_workflow().await?;
+                    tx.cli_unsent(&id, socket, &h.0.cipher).await?;
+                    tx.commit().await
+                })?;
+                h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
+                return Err(error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| CoreError::UnknownEffect)?
+    }
+    async fn awake(
+        &self,
+        ctx: &WorkspaceContext,
+        device: &str,
+        source: &str,
+        call: &Call,
+    ) -> Result<()> {
+        self.check(ctx)?;
+        if self.links()?.contains_key(device) {
+            return Ok(());
+        }
+        let g = self.gateway()?;
+        if !g
+            .ports
+            .wake
+            .info(&mut self.0.store.read(ctx).await?, &[device.to_owned()])
+            .await?
+            .get(device)
+            .is_some_and(|w| w.wakeable)
+        {
+            return Ok(());
+        }
+        self.0.ext.wake(ctx, source, device, call).await?;
+        let deadline = call.deadline.min(Instant::now() + Duration::from_secs(60));
+        loop {
+            if self.links()?.get(device).is_some_and(|s| s.ready) {
+                return Ok(());
+            }
+            tokio::select! {_=call.cancel.cancelled()=>return Err(CoreError::Busy),_=tokio::time::sleep_until(deadline)=>return Err(err(CliErrorCode::DeviceOffline)),_=tokio::time::sleep(Duration::from_millis(100))=>{}}
+        }
+    }
+    async fn op(
+        &self,
+        ctx: &WorkspaceContext,
+        source: &str,
+        device: &str,
+        op: &str,
+        args: Value,
+        call: &Call,
+    ) -> Result<Value> {
+        self.op_pinned(ctx, source, (device, None), op, args, call)
+            .await
+    }
+    async fn op_pinned(
+        &self,
+        ctx: &WorkspaceContext,
+        source: &str,
+        target: (&str, Option<Uuid>),
+        op: &str,
+        args: Value,
+        call: &Call,
+    ) -> Result<Value> {
+        let (device, pinned) = target;
+        self.check(ctx)?;
+        if source.is_empty() || !device_id(device) || !args.is_object() {
+            return Err(CoreError::Invalid);
+        }
+        if pinned.is_none() && (!queries::read_only(op, &args) || matches!(op, "dirs" | "attach")) {
+            self.awake(ctx, device, source, call).await?
+        }
+        let (socket, via) = {
+            let links = self.links()?;
+            let link = links.get(device).ok_or(err(CliErrorCode::DeviceOffline))?;
+            if pinned.is_some_and(|socket| socket != link.socket) {
+                return Err(err(CliErrorCode::Busy));
+            }
+            if !link.installed
+                || !link.ready && !matches!(op, "stop_session" | "watch" | "unwatch" | "interrupt")
+            {
+                return Err(err(CliErrorCode::Busy));
+            }
+            launch::validate(ctx, &link.cap, op, &args)?;
+            let via = if let Some(r) = args.get("ref") {
+                let r = r
+                    .as_str()
+                    .filter(|s| session_ref(s).is_some())
+                    .ok_or(CoreError::Invalid)?;
+                link.sessions
+                    .get(&format!("{device}:{r}"))
+                    .and_then(|s| s["sendVia"].as_str())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            (link.socket, via)
+        };
+        if queries::read_only(op, &args) {
+            return self.query_op(device, socket, op, args, call).await;
+        }
+        let timeout = timeout_ms(op);
+        let mut tx = self.write(ctx, call).await?;
+        tx.lock_workflow().await?;
+        if matches!(op, "send" | "steer")
+            && matches!(ctx.principal(), Principal::Job(_))
+            && tx.cli_paused().await?
+        {
+            return Err(err(CliErrorCode::Paused));
+        }
+        let actor = ctx.session().map_or("core", |s| s.id.as_str());
+        let req = Operation {
+            source,
+            actor,
+            device,
+            op,
+            args: &args,
+            socket,
+            timeout,
+            via: via.as_deref(),
+        };
+        let id = match tx.cli_reserve(&req, &self.0.cipher).await? {
+            Reservation::Replay(v) => return Ok(v),
+            Reservation::New(id) => id,
+        };
+        let mut args = args;
+        if op == "start"
+            && let Some(fields) = args.as_object_mut()
+        {
+            fields.remove("parentId");
+        }
+        if matches!(op, "send" | "steer") {
+            self.deliver_media(&mut tx, device, &mut args).await?
+        }
+        let notify = self.0.receipts.subscribe();
+        self.commit_dispatch(
+            tx,
+            Dispatch {
+                device: device.into(),
+                id: id.clone(),
+                op: op.into(),
+                args,
+                timeout,
+            },
+            socket,
+            call,
+        )
+        .await?;
+        self.wait_op(ctx, (device, socket), &id, timeout, call, notify)
+            .await
+    }
+    async fn wait_op(
+        &self,
+        ctx: &WorkspaceContext,
+        target: (&str, Uuid),
+        id: &str,
+        timeout: i64,
+        call: &Call,
+        mut notify: watch::Receiver<u64>,
+    ) -> Result<Value> {
+        let (device, socket) = target;
+        let until = call
+            .deadline
+            .min(Instant::now() + Duration::from_millis(timeout as u64));
+        let mut backoff = Duration::from_millis(20);
+        let mut retry = false;
+        loop {
+            tokio::select! {
+                _ = call.cancel.cancelled() => return Err(CoreError::UnknownEffect),
+                _ = tokio::time::sleep_until(until) => return Err(CoreError::UnknownEffect),
+                _ = tokio::time::sleep(backoff), if retry => {},
+                _ = notify.changed(), if !retry => {},
+            }
+            if !self.current(device, socket) {
+                return Err(CoreError::UnknownEffect);
+            }
+            let lookup = async {
+                let mut read = self.0.store.read(ctx).await?;
+                match read.cli_receipt_by_op(id, &self.0.cipher).await {
+                    Err(CoreError::UnknownEffect)
+                        if read.cli_op_status(id).await?.as_deref() == Some("sent") =>
+                    {
+                        Ok(None)
+                    }
+                    result => result,
+                }
+            };
+            // Admission already happened. A failed observation cannot turn it
+            // into a rejection, and retrying the read must not require a new
+            // device event. Keep the original deadline even on pool pressure.
+            let result = tokio::select! {
+                _ = call.cancel.cancelled() => return Err(CoreError::UnknownEffect),
+                _ = tokio::time::sleep_until(until) => return Err(CoreError::UnknownEffect),
+                result = lookup => result,
+            };
+            match result {
+                Ok(Some(v)) => return Ok(v),
+                Ok(None) => {
+                    retry = false;
+                    backoff = Duration::from_millis(20);
+                }
+                Err(CoreError::Busy | CoreError::Timeout | CoreError::Internal) => {
+                    retry = true;
+                    backoff = (backoff * 2).min(Duration::from_millis(500));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    async fn submit(
+        &self,
+        ctx: &WorkspaceContext,
+        key: &str,
+        b: &Value,
+        call: &Call,
+    ) -> Result<Value> {
+        let resolved = self.0.store.read(ctx).await?.cli_resolve_board(key).await?;
+        let key = resolved
+            .as_ref()
+            .and_then(|b| b["session_key"].as_str())
+            .unwrap_or(key);
+        let (device, reference) = split(key)?;
+        let mut body = b.clone();
+        let text = string(&body, "text")?;
+        if text.len() > 32768 {
+            return Err(CoreError::TooLarge);
+        }
+        let human = matches!(ctx.principal(), Principal::User(_));
+        self.awake(ctx, device, string(b, "requestId")?, call)
+            .await?;
+        let recovery = {
+            let links = self.links()?;
+            if let Some(l) = links.get(device) {
+                if !l.ready {
+                    return Err(err(CliErrorCode::Busy));
+                }
+                if body["regenerate"] == true && !l.cap.has("regenerate") {
+                    return Err(CoreError::Invalid);
+                }
+                if body.get("claudeSettings").is_some()
+                    && (!human
+                        || !l.cap.has("claudeSettings")
+                        || !reference.starts_with("claude:")
+                        || body["delivery"] == "steer"
+                        || body.get("revisesMessageId").is_some())
+                {
+                    return Err(CoreError::Invalid);
+                }
+                l.sessions
+                    .get(key)
+                    .filter(|s| {
+                        human
+                            && l.cap.has("terminalRecovery")
+                            && matches!(s["engine"].as_str(), Some("codex" | "claude"))
+                            && s["liveIn"] == "nexbot"
+                            && body["delivery"] != "steer"
+                            && body.get("revisesMessageId").is_none()
+                            && !text.trim_start().starts_with('/')
+                    })
+                    .and_then(|s| s.get("terminal").cloned())
+            } else {
+                None
+            }
+        };
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("recoverTerminal");
+            if human {
+                fields.insert("actor".into(), json!("user"));
+                fields.remove("noQueueFallback");
+            } else if !fields.contains_key("actor") {
+                fields.insert("actor".into(), json!("core"));
+            }
+        }
+        if let Some(id) = recovery {
+            body["recoverTerminal"] = id
+        }
+        let mut tx = self.write(ctx, call).await?;
+        tx.lock_workflow().await?;
+        if !human && tx.cli_paused().await? {
+            return Err(err(CliErrorCode::Paused));
+        }
+        if !human
+            && body["delivery"] == "steer"
+            && body["actor"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("team:"))
+        {
+            return self.team_steer(tx, key, body, call).await;
+        }
+        let hooks = self.0.teams.get().filter(|_| human);
+        let (v, created) = tx.cli_submit_once(key, &body, &self.0.cipher).await?;
+        if created && let Some(hooks) = hooks {
+            hooks.team_user_input(&mut tx, key).await?;
+        }
+        if body["delivery"] == "steer" && v["status"] == "pending" && v["version"] == 1 {
+            let (socket, via) = self.ready_steer(key)?;
+            let active = self
+                .links()?
+                .get(device)
+                .and_then(|l| l.sessions.get(key))
+                .is_some_and(|s| s["state"] != "idle");
+            if active {
+                let id = string(&v, "messageId")?;
+                let mut op = tx
+                    .cli_claim_for(key, socket, via.as_deref(), &self.0.cipher, Some(id))
+                    .await?
+                    .ok_or(err(CliErrorCode::Busy))?;
+                if matches!(op.op.as_str(), "send" | "steer") {
+                    self.deliver_media(&mut tx, device, &mut op.args).await?;
+                }
+                self.commit_dispatch(tx, op, socket, call).await?;
+                if self.publish_queue(key).await.is_none() {
+                    return Ok(v);
+                }
+                return self.wait_delivery(ctx, id, call).await;
+            }
+        }
+        if let Some(text) = body["text"]
+            .as_str()
+            .filter(|s| s.contains("/api/cli-agents/images/"))
+        {
+            let mut image_args = json!({"text":text});
+            self.deliver_media(&mut tx, device, &mut image_args).await?;
+        }
+        tx.commit().await?;
+        let immediate = body["delivery"] != "queue";
+        if v["status"] == "pending" {
+            let _ = self.pump(key).await;
+        }
+        // Admission is durable. Never turn a failed notification into a
+        // pre-dispatch error that invites the caller to send again.
+        if self.publish_queue(key).await.is_none() {
+            return Ok(v);
+        }
+        if immediate {
+            self.wait_delivery(ctx, string(&v, "messageId")?, call)
+                .await
+        } else {
+            Ok(v)
+        }
+    }
+    async fn wait_delivery(&self, ctx: &WorkspaceContext, id: &str, call: &Call) -> Result<Value> {
+        let mut changed = self.0.receipts.subscribe();
+        let until = call.deadline.min(Instant::now() + Duration::from_secs(80));
+        loop {
+            let (v, waiting) = self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_delivery(id, &self.0.cipher)
+                .await?;
+            if !waiting {
+                return Ok(v);
+            }
+            tokio::select! {
+                _=call.cancel.cancelled()=>return Err(CoreError::UnknownEffect),
+                _=tokio::time::sleep_until(until)=>return Err(CoreError::UnknownEffect),
+                _=changed.changed()=>{}
+            }
+        }
+    }
+
+    async fn try_publish_queue(&self, key: &str) -> Result<Value> {
+        let q = self
+            .0
+            .store
+            .read(&self.0.job)
+            .await?
+            .cli_queue(key, &self.0.cipher)
+            .await?;
+        self.emit(json!({"type":"queue","queue":q}));
+        Ok(q)
+    }
+
+    // Only session keys are retained. A retry reads a fresh snapshot and
+    // cannot enqueue, claim or send a device operation. New subscribers get
+    // the same snapshot on watch, including after a process restart.
+    async fn publish_queue(&self, key: &str) -> Option<Value> {
+        match self.try_publish_queue(key).await {
+            Ok(queue) => Some(queue),
+            Err(_) => {
+                self.defer_queue_notice(key, Instant::now(), 0);
+                None
+            }
+        }
+    }
+
+    fn defer_queue_notice(&self, key: &str, now: Instant, attempt: u8) {
+        if attempt >= 4 {
+            eprintln!("CLI queue notification retries exhausted");
+            return;
+        }
+        let mut pending = self
+            .0
+            .queue_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        pending.entry(key.to_owned()).or_insert_with(|| {
+            eprintln!("CLI queue notification deferred");
+            (now + Duration::from_secs(1 << attempt), attempt)
+        });
+    }
+
+    async fn retry_queue_notices(&self, now: Instant, stop: &tokio_util::sync::CancellationToken) {
+        let due: Vec<_> = self
+            .0
+            .queue_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, (at, _))| *at <= now)
+            .take(8)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            if stop.is_cancelled() {
+                break;
+            }
+            let notice = self
+                .0
+                .queue_notices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            if let Some((_, attempt)) = notice
+                && self.try_publish_queue(&key).await.is_err()
+            {
+                self.defer_queue_notice(&key, now, attempt + 1);
+            }
+        }
+    }
+
+    async fn pump(&self, key: &str) -> Result<()> {
+        let (d, _) = split(key)?;
+        let (socket, via) = {
+            let links = self.links()?;
+            let Some(l) = links.get(d).filter(|l| l.ready) else {
+                return Ok(());
+            };
+            (
+                l.socket,
+                l.sessions
+                    .get(key)
+                    .and_then(|s| s["sendVia"].as_str())
+                    .map(str::to_owned),
+            )
+        };
+        let mut tx = self.write_workflow(&self.0.job, &self.call()).await?;
+        if let Some(mut op) = tx
+            .cli_claim(key, socket, via.as_deref(), &self.0.cipher)
+            .await?
+        {
+            if matches!(op.op.as_str(), "start" | "continue") {
+                let links = self.links()?;
+                let l = links
+                    .get(d)
+                    .filter(|l| l.socket == socket && l.ready)
+                    .ok_or(err(CliErrorCode::Busy))?;
+                launch::validate(&self.0.job, &l.cap, &op.op, &op.args)?;
+            } else {
+                if !self
+                    .links()?
+                    .get(d)
+                    .is_some_and(|l| l.socket == socket && l.ready && l.sessions.contains_key(key))
+                {
+                    return Err(err(CliErrorCode::Busy));
+                }
+                self.deliver_media(&mut tx, d, &mut op.args).await?;
+            }
+            self.commit_dispatch(tx, op, socket, &self.call()).await?;
+        } else {
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+}
+impl Sessions for Hub {
+    fn perform<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        source: &'a str,
+        a: Action,
+        call: &'a Call,
+    ) -> Pending<'a, Value> {
+        Box::pin(async move {
+            self.check(ctx)?;
+            call.check()?;
+            match a {
+                Action::Start { device, args } => {
+                    self.op(ctx, source, &device, "start", args, call).await
+                }
+                Action::Send { key, mut body } => {
+                    if !body.is_object() {
+                        return Err(CoreError::Invalid);
+                    }
+                    for (k, s) in [
+                        ("requestId", source),
+                        ("clientMessageId", source),
+                        ("delivery", "send"),
+                    ] {
+                        if body.get(k).is_none() {
+                            body[k] = json!(s)
+                        }
+                    }
+                    self.submit(ctx, &key, &body, call).await
+                }
+                Action::Stop { key, force } => {
+                    let (d, r) = split(&key)?;
+                    self.op(
+                        ctx,
+                        source,
+                        d,
+                        "stop_session",
+                        json!({"ref":r,"force":force}),
+                        call,
+                    )
+                    .await
+                }
+                Action::Interrupt { key } => {
+                    let (d, r) = split(&key)?;
+                    self.op(ctx, source, d, "interrupt", json!({"ref":r}), call)
+                        .await
+                }
+                Action::Queue { key } => {
+                    self.0
+                        .store
+                        .read(ctx)
+                        .await?
+                        .cli_queue(&key, &self.0.cipher)
+                        .await
+                }
+                Action::Session { key } => self
+                    .sessions(ctx, Some(&key))
+                    .await?
+                    .pop()
+                    .ok_or(CoreError::NotFound),
+                Action::Capability { device } => {
+                    Ok(json!(self.links()?.get(&device).map(|l| &l.cap)))
+                }
+                Action::Op { device, op, args } => {
+                    self.op(ctx, source, &device, &op, args, call).await
+                }
+                Action::TeamReceipt { key, actor } => {
+                    self.team_receipt(ctx, &key, source, &actor, call).await
+                }
+                Action::Receipt => self
+                    .0
+                    .store
+                    .read(ctx)
+                    .await?
+                    .cli_receipt(source, None, &self.0.cipher)
+                    .await?
+                    .ok_or(CoreError::NotFound),
+            }
+        })
+    }
+}
+
+macro_rules! worker {
+    ($kind:literal,$seconds:literal) => {
+        jobs::Job {
+            name: concat!("cli.", $kind),
+            owner: jobs::Owner::Workspace,
+            schedule: jobs::Schedule::Every(Duration::from_secs($seconds)),
+            stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+            run: |run| {
+                Box::pin(async move {
+                    run.state.service::<Hub>()?.tick($kind, &run).await?;
+                    Ok(None)
+                })
+            },
+        }
+    };
+}
+pub const JOBS: &[jobs::Job] = &[
+    worker!("summary", 30),
+    worker!("translation", 15),
+    worker!("next_step", 1),
+    worker!("attention", 1),
+    worker!("supervision", 1),
+    worker!("fork", 15),
+    jobs::Job {
+        name: "cli.image_sweep",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Every(Duration::from_secs(3600)),
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                loop {
+                    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                    let more = tx.cli_clean_images().await?;
+                    tx.commit().await?;
+                    if !more {
+                        break;
+                    }
+                }
+                Ok(None)
+            })
+        },
+    },
+    jobs::Job {
+        name: "cli.requests",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Every(Duration::from_secs(30)),
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                loop {
+                    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                    let h = run.state.service::<Hub>()?;
+                    tx.lock_workflow().await?;
+                    let expired = tx.cli_expire().await?;
+                    let more = expired.len() == 100;
+                    if let Some(hooks) = h.0.teams.get() {
+                        for (key, id) in expired {
+                            hooks.team_request_closed(&mut tx, &key, &id).await?;
+                        }
+                    }
+                    tx.commit().await?;
+                    if !more {
+                        break;
+                    }
+                }
+                Ok(None)
+            })
+        },
+    },
+    jobs::Job {
+        name: "cli.queue",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Every(Duration::from_secs(1)),
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        run: |run| {
+            Box::pin(async move {
+                let h = run.state.service::<Hub>()?;
+                let restart = matches!(run.phase, jobs::Phase::Recover);
+                if restart {
+                    let mut recovery = run.state.store()?.write(&run.context, &run.fence).await?;
+                    recovery.lock_workflow().await?;
+                    recovery.cli_end_producer(None, h.0.boot_ms).await?;
+                    recovery.commit().await?;
+                    let mut cursor = String::new();
+                    loop {
+                        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        tx.lock_workflow().await?;
+                        let next = tx.cli_boot_page(&cursor, &h.0.cipher).await?;
+                        tx.commit().await?;
+                        let Some(after) = next else { break };
+                        cursor = after;
+                    }
+                }
+                loop {
+                    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                    tx.lock_workflow().await?;
+                    let more = tx.cli_recover(restart, &h.0.cipher).await?;
+                    let more = if restart {
+                        tx.cli_reap_nex_cards(h.0.boot_ms).await? || more
+                    } else {
+                        more
+                    };
+                    tx.commit().await?;
+                    if !more {
+                        break;
+                    }
+                }
+                if restart {
+                    let mut cursor = String::new();
+                    loop {
+                        let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                        tx.lock_workflow().await?;
+                        let next = tx.cli_restore_launches(&cursor, &h.0.cipher).await?;
+                        tx.commit().await?;
+                        let Some(after) = next else { break };
+                        cursor = after;
+                    }
+                }
+                h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
+                let (devices, archived) = h.overview_devices()?;
+                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                let changed = tx.cli_update_overview(&devices, &archived).await?;
+                tx.commit().await?;
+                if let Some(value) = changed {
+                    h.emit(Hub::summary_frame(value));
+                }
+                if !devices.is_empty() {
+                    h.cleanup_abandoned(&devices).await?;
+                }
+                for key in
+                    h.0.store
+                        .read(&run.context)
+                        .await?
+                        .cli_heads(&devices)
+                        .await?
+                {
+                    if run.stop.is_cancelled() {
+                        break;
+                    }
+                    if h.pump(&key).await.is_err() {
+                        eprintln!("CLI queue dispatch deferred")
+                    }
+                }
+                h.retry_queue_notices(Instant::now(), &run.stop).await;
+                Ok(None)
+            })
+        },
+    },
+];
+#[cfg(test)]
+mod nex_tests;
+#[cfg(test)]
+mod tests;

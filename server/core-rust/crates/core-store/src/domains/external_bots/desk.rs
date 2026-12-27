@@ -60,6 +60,16 @@ impl<M: Send> PgTx<M> {
         self.external_reachable(bot).await
     }
 
+    pub(super) async fn organizer_unread(&mut self, bot: &str) -> Result<Option<String>> {
+        let now = self.external_now().await?;
+        let row:Option<(String,i64,Option<i64>,i64)>=sqlx::query_as("SELECT id,created_at,first_at,last_at
+            FROM app.organizer_tasks WHERE wid=$1 AND bot_id=$2 AND outcome IS NULL AND NOT is_read")
+            .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
+        Ok(row.and_then(|(id, created, first, last)| {
+            (organizer::deadline(created, first, last).0 > now).then_some(id)
+        }))
+    }
+
     /// Missing is distinct from failed. A lookup never dispatches a request.
     pub async fn organizer_receipt(&mut self, source: &Source) -> Result<Option<Receipt>> {
         trusted(self.context())?;
@@ -262,15 +272,6 @@ impl PgWrite {
     async fn has_open(&mut self, t: &Task) -> Result<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.organizer_requests WHERE wid=$1 AND task_id=$2 AND status='open')")
             .bind(self.context().wid()).bind(&t.id).fetch_one(self.connection()).await.map_err(db_error)
-    }
-    pub(super) async fn organizer_unread(&mut self, bot: &str) -> Result<Option<String>> {
-        let now = self.external_now().await?;
-        let row:Option<(String,i64,Option<i64>,i64)>=sqlx::query_as("SELECT id,created_at,first_at,last_at
-            FROM app.organizer_tasks WHERE wid=$1 AND bot_id=$2 AND outcome IS NULL AND NOT is_read")
-            .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
-        Ok(row.and_then(|(id, created, first, last)| {
-            (organizer::deadline(created, first, last).0 > now).then_some(id)
-        }))
     }
     async fn finish_task(&mut self, t: &Task, outcome: &str, now: i64) -> Result<()> {
         let wid = self.context().wid();

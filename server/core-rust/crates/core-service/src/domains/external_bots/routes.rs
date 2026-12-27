@@ -2,11 +2,11 @@ use super::*;
 use axum::routing::{get, patch, post, put};
 pub const ROUTES: &[Route] = &[
     Route::new("/api/ext/v1/pair", Timeout::Long, || post(handle)).write(),
-    Route::new("/api/ext/v1/signal", Timeout::Long, || get(handle)).write(),
+    Route::new("/api/ext/v1/signal", Timeout::Long, || get(handle)).authenticate_only(),
     Route::new("/api/ext/v1/me", Timeout::Long, || {
         get(handle).patch(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/ext/v1/wake", Timeout::Long, || put(handle)).write(),
     Route::new("/api/ext/v1/wake/signing-secret", Timeout::Long, || {
         post(handle)
@@ -14,7 +14,7 @@ pub const ROUTES: &[Route] = &[
     .write(),
     Route::new("/api/ext/v1/device/link", Timeout::Long, || post(handle)).write(),
     Route::new("/api/ext/v1/checkin", Timeout::Long, || put(handle)).write(),
-    Route::new("/api/ext/v1/inbox", Timeout::Long, || get(handle)).write(),
+    Route::new("/api/ext/v1/inbox", Timeout::Long, || get(handle)).authenticate_only(),
     Route::new("/api/ext/v1/chats/{id}/messages", Timeout::Long, || {
         get(handle).post(handle)
     })
@@ -23,11 +23,11 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/ext/v1/attachments/{id}", Timeout::Long, || {
         get(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/ext/v1/attachments/{id}/read", Timeout::Long, || {
         get(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/ext/v1/groups/{id}/files", Timeout::Long, || {
         post(handle)
     })
@@ -37,38 +37,38 @@ pub const ROUTES: &[Route] = &[
         Timeout::Long,
         || get(handle),
     )
-    .write(),
+    .authenticate_only(),
     Route::new(
         "/api/ext/v1/groups/{id}/files/{file}/read",
         Timeout::Long,
         || get(handle),
     )
-    .write(),
-    Route::new("/api/ext/v1/mcp", Timeout::Long, || post(handle)).write(),
-    Route::new("/api/ext/v1/bots", Timeout::Long, || get(handle)).write(),
+    .authenticate_only(),
+    Route::new("/api/ext/v1/mcp", Timeout::Long, || post(handle)).authenticate_only(),
+    Route::new("/api/ext/v1/bots", Timeout::Long, || get(handle)).authenticate_only(),
     Route::new("/api/ext/v1/bots/{id}/message", Timeout::Long, || {
         post(handle)
     })
     .write(),
-    Route::new("/api/ext/v1/tasks/{id}", Timeout::Long, || get(handle)).write(),
-    Route::new("/api/ext/v1/groups", Timeout::Long, || get(handle)).write(),
-    Route::new("/api/ext/v1/memory/recall", Timeout::Long, || get(handle)).write(),
+    Route::new("/api/ext/v1/tasks/{id}", Timeout::Long, || get(handle)).authenticate_only(),
+    Route::new("/api/ext/v1/groups", Timeout::Long, || get(handle)).authenticate_only(),
+    Route::new("/api/ext/v1/memory/recall", Timeout::Long, || get(handle)).authenticate_only(),
     Route::new("/api/ext/v1/memory", Timeout::Long, || {
         get(handle).post(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/ext/v1/memory/{id}", Timeout::Long, || {
         get(handle).patch(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/ext/v1/kb/books", Timeout::Long, || {
         get(handle).post(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/ext/v1/kb/books/{book}/toc", Timeout::Long, || {
         get(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/ext/v1/kb/books/{book}/pages", Timeout::Long, || {
         post(handle)
     })
@@ -78,18 +78,18 @@ pub const ROUTES: &[Route] = &[
         Timeout::Long,
         || get(handle).patch(handle),
     )
-    .write(),
-    Route::new("/api/ext/v1/kb/search", Timeout::Long, || get(handle)).write(),
+    .authenticate_only(),
+    Route::new("/api/ext/v1/kb/search", Timeout::Long, || get(handle)).authenticate_only(),
     Route::new("/api/ext/v1/todos", Timeout::Long, || {
         get(handle).post(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/ext/v1/todos/{id}", Timeout::Long, || {
         get(handle).patch(handle)
     })
-    .write(),
-    Route::new("/api/ext/v1/devices", Timeout::Long, || get(handle)).write(),
-    Route::new("/api/ext/v1/cli/sessions", Timeout::Long, || get(handle)).write(),
+    .authenticate_only(),
+    Route::new("/api/ext/v1/devices", Timeout::Long, || get(handle)).authenticate_only(),
+    Route::new("/api/ext/v1/cli/sessions", Timeout::Long, || get(handle)).authenticate_only(),
     Route::new("/api/ext/v1/cli/sessions/start", Timeout::Long, || {
         post(handle)
     })
@@ -97,7 +97,7 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/ext/v1/cli/sessions/{id}", Timeout::Long, || {
         get(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/ext/v1/cli/sessions/{id}/send", Timeout::Long, || {
         post(handle)
     })
@@ -108,7 +108,7 @@ pub const ROUTES: &[Route] = &[
         || post(handle),
     )
     .write(),
-    Route::new("/api/ext/v1/secrets", Timeout::Long, || get(handle)).write(),
+    Route::new("/api/ext/v1/secrets", Timeout::Long, || get(handle)).authenticate_only(),
     Route::new("/api/ext/v1/secrets/request", Timeout::Long, || {
         post(handle)
     })
@@ -129,7 +129,7 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/external-bots/pair/status", Timeout::Long, || {
         get(handle)
     })
-    .write(),
+    .authenticate_only(),
     Route::new("/api/external-bots/wake", Timeout::Long, || {
         post(handle).put(handle).patch(handle).delete(handle)
     })
