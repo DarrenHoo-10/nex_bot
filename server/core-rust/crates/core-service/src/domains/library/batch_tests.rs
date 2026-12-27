@@ -255,6 +255,18 @@ async fn automatic_merge_keeps_history_until_the_last_locked_page_moves() {
             ).fetch_one(&db.admin).await.unwrap();
             assert_eq!(moved,[0,0,3,5,6,7,7][pass as usize],"pass {pass}");
             assert_eq!(aliases,[0,0,0,0,1,2,2][pass as usize],"pass {pass}");
+            if pass>=4 {
+                // Both final moves and the subsequent rename must checkpoint
+                // the committed destination, including the new page slugs.
+                let saved:String=sqlx::query_scalar(
+                    "SELECT inflight->'merge_books'->>'atlas' FROM app.matter_sorting WHERE inflight<>'{}'
+                     UNION ALL SELECT inflight->'merge_books'->>'atlas' FROM app.library_sort_wait"
+                ).fetch_one(&db.admin).await.unwrap();
+                let fresh=store.read(&ctx).await.unwrap().library_projects(&m).await.unwrap();
+                let expected=regroup::group_prompt(&fresh,&svc,&[]).2;
+                assert_eq!(saved,expected["atlas"],"pass {pass}");
+                assert_eq!(inv.merged,fresh.merged,"pass {pass}");
+            }
         }
         let title:String=sqlx::query_scalar("SELECT title FROM app.kb_books WHERE project_key='atlas'").fetch_one(&db.admin).await.unwrap();
         assert_eq!(title,"事项 · atlas-main");

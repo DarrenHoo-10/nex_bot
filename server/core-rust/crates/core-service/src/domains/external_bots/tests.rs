@@ -607,7 +607,13 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                 assert!(!self.stop.is_cancelled());
                 r.transmission.mark_sent();
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                if !self.redirect || self.missing_location {
+                if self.missing_location
+                    && let Some(revoke) = &self.revoke
+                {
+                    // No next DNS lookup can discover the lost grant.
+                    // Revoke while the first response is arriving.
+                    revoke().await?;
+                } else if !self.redirect || self.missing_location {
                     self.stop.cancel();
                 }
                 tokio::task::yield_now().await;
@@ -628,6 +634,7 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
         (true, true, false, true),
         (true, false, true, false),
         (true, true, true, false),
+        (true, true, true, true),
     ] {
         isolated(move |db| async move {
             let db = Arc::new(db);

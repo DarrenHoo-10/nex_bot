@@ -325,11 +325,15 @@ async fn fetch(
             // pending hop is not a completed fetch. Never replay the first
             // request or expose its intermediate body to the caller.
             let incomplete = || error(502, "请求未完成，未继续跟随重定向");
-            if run.stop.is_cancelled() {
-                return Err(incomplete());
-            }
-            // Shutdown can race the response itself, including a 302
-            // whose Location header is absent or empty.
+            // Revocation or shutdown can race the response itself. Check
+            // before inspecting Location (even when missing), and again
+            // after resolving the next address, before opening that hop.
+            let redirect_ready = async || match fetch_ready(run, job).await {
+                Ok(true) => Ok(()),
+                Err(CoreError::StaleFence) => Err(CoreError::StaleFence),
+                _ => Err(incomplete()),
+            };
+            redirect_ready().await?;
             let Some(loc) = res.location.as_deref().filter(|s| !s.is_empty()) else {
                 break (res, head);
             };
@@ -340,11 +344,7 @@ async fn fetch(
                 result = tokio::time::timeout_at(deadline, net::destinations(&*port.transport, &next)) =>
                     result.ok().and_then(Result::ok).ok_or_else(incomplete)?,
             };
-            match fetch_ready(run, job).await {
-                Ok(true) => {}
-                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
-                _ => return Err(incomplete()),
-            }
+            redirect_ready().await?;
             url = next;
             hops += 1;
         };
