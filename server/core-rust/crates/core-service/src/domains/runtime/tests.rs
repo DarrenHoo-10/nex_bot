@@ -1446,7 +1446,9 @@ async fn job_facts_trace_delegates_and_job_rounds_to_the_original_input() {
         assert_eq!(service.worker_tasks(&mut read).await.unwrap(),["t"]);
         let owner = service.context(&mut read,"t").await.unwrap();
         assert!(owner.private && !owner.from_external_bot);
-        assert!(service.facts(&mut read,"lost",Some("lost"),None).await.unwrap().from_external_bot);
+        let unknown=service.context(&mut read,"lost").await.unwrap();
+        assert!(!unknown.private && unknown.from_external_bot);
+        assert!(!service.facts(&mut read,"lost",Some("lost"),None).await.unwrap().from_external_bot);
         for id in ["job","delegate"] {
             assert!(!service.facts(&mut read,id,Some(id),None).await.unwrap().from_external_bot);
         }
@@ -1463,7 +1465,9 @@ async fn job_facts_trace_delegates_and_job_rounds_to_the_original_input() {
         drop(read);
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.agent_jobs SET origin_task_id='delegate' WHERE id='j'").await;
         let mut read=d.store.read(&d.ctx).await.unwrap();
-        assert!(service.facts(&mut read,"job",Some("job"),None).await.unwrap().from_external_bot);
+        let unknown=service.context(&mut read,"job").await.unwrap();
+        assert!(!unknown.private && unknown.from_external_bot);
+        assert!(!service.facts(&mut read,"job",Some("job"),None).await.unwrap().from_external_bot);
     }).await;
 }
 
@@ -1490,6 +1494,8 @@ async fn group_exclusions_cover_workers_and_late_device_receipts() {
         assert_eq!(hidden,["dev:pi:late","dev:pi:worker"]);
     }).await;
 }
+
+mod bridge_review;
 
 mod registration;
 

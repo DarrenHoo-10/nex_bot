@@ -793,17 +793,36 @@ async fn group_transfer_keeps_only_the_answer_revalidated_by_the_new_lead() {
         db.seed(&store,&ctx,&fence,&format!("{SEED}{GROUP}
             INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'next','local-owner','active','新负责人');
             UPDATE app.bot_cli_dispatches SET status='needs_user',answer_ref='a',answer_text='ok',answer_at=7,answered_id='q' WHERE id='d';
-            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,group_id,group_root_id,group_message_id,answer_ref)
-            VALUES(app.current_wid(),'d2','b','dev:pi:other','UI','needs_user',10,1,1,'g','root','m','withdrawn');")).await;
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,
+                group_id,group_root_id,group_message_id,answer_ref,answer_text,answer_at,answered_id,send_uncertain)
+            SELECT app.current_wid(),id,'b','dev:pi:'||id,'UI','needs_user',10,1,1,'g','root',
+                CASE WHEN id<>'orphan' THEN 'm' END,CASE WHEN id<>'unanswered' THEN 'original' END,'old',9,'q2',id='uncertain'
+            FROM unnest(ARRAY['withdrawn','wrong','unanswered','uncertain','orphan']) id;")).await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let rows=LOCAL.pending_answers(&mut tx,"g").await.unwrap();
-        assert_eq!(rows.len(),2);
-        assert_eq!((&*rows[0].id,&*rows[0].message,&*rows[0].answer),("d","m","a"));
+        assert_eq!(rows.iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),["d","withdrawn","wrong"]);
+        assert_eq!((&*rows[0].message,&*rows[0].answer),("m","a"));
         assert!(LOCAL.pending_answers(&mut tx,"other").await.unwrap().is_empty());
-        assert!(tx.team_group_dispatch("g","transfer",&json!({"leadId":"next","answers":[{"id":"d","answerRef":"a"},{"id":"d2","answerRef":null}]})).await.unwrap());
+        assert!(tx.team_group_dispatch("g","transfer",&json!({"leadId":"next","answers":[
+            {"id":"d","answerRef":"a"},{"id":"withdrawn","answerRef":null},{"id":"wrong","answerRef":"different"},
+            {"id":"unanswered","answerRef":"forged"},{"id":"uncertain","answerRef":"original"},{"id":"orphan","answerRef":"original"}
+        ]})).await.unwrap());
         let after=LOCAL.pending_answers(&mut tx,"g").await.unwrap();
         assert_eq!(after.len(),1);
         assert_eq!((&*after[0].bot,&*after[0].answer),("next","a"));
+        let rows:Vec<(String,String,String,V)>=sqlx::query_as("SELECT id,bot_id,status,
+            jsonb_build_array(answer_ref,answer_text,answer_at,answered_id)
+            FROM app.bot_cli_dispatches WHERE group_id='g' ORDER BY id").fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(rows.len(),6);
+        for (id,bot,status,columns) in rows {
+            if id=="uncertain" {
+                assert_eq!((bot.as_str(),status.as_str()),("b","cancelled"));
+            } else {
+                assert_eq!((bot.as_str(),status.as_str()),("next","needs_user"));
+            }
+            let expected=if id=="d" {json!(["a","ok",7,"q"])} else {json!([null,null,null,null])};
+            assert_eq!(columns,expected,"dispatch {id}");
+        }
         tx.commit().await.unwrap();
     }).await;
 }
