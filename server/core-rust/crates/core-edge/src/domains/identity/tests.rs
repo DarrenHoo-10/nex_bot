@@ -169,6 +169,13 @@ struct Counters {
     logout_started: tokio::sync::Notify,
     logout_response: AtomicUsize,
     registrations: AtomicUsize,
+    email_continue: AtomicUsize,
+    register_code: AtomicUsize,
+    email_continue_error: Mutex<Option<(u16, String)>>,
+    email_continue_response: Mutex<Option<(u16, Value)>>,
+    email_continue_404: std::sync::atomic::AtomicBool,
+    seen_email_continue_nonces: Mutex<std::collections::HashSet<String>>,
+    email_continue_attestations: Mutex<Vec<(String, String)>>,
     sms: AtomicUsize,
     exchange: AtomicUsize,
     code: AtomicUsize,
@@ -201,7 +208,7 @@ fn registration_reply(data: Value, code: bool) -> (axum::http::StatusCode, Json<
     let error = match email {
         "closed@example.org" => Some((503, "registration_unavailable")),
         "invited@example.org" => Some((403, "invalid_invite")),
-        "taken@example.org" => Some((409, "exists")),
+        "taken@example.org" if !code => Some((409, "exists")),
         "busy@example.org" => Some((429, "busy")),
         "broken@example.org" => Some((500, "other")),
         _ => None,
@@ -229,12 +236,28 @@ fn registration_reply(data: Value, code: bool) -> (axum::http::StatusCode, Json<
         );
     }
     (
-        StatusCode::OK,
+        if code {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::OK
+        },
         Json(json!({"status":if code{"accepted"}else{"registered"}})),
     )
 }
 async fn fixture(db: &Database) -> Fixture {
     fixture_with_receivers(db, Arc::new(Dependencies), None).await
+}
+async fn unattested_fixture(db: &Database) -> Fixture {
+    fixture_full(
+        db,
+        Arc::new(Dependencies),
+        None,
+        false,
+        None,
+        &[("GET", "/api/thing/{id}")],
+        None,
+    )
+    .await
 }
 async fn fixture_with_receivers(
     db: &Database,
@@ -271,6 +294,26 @@ async fn fixture_routes(
     workspace_router: Option<Router>,
     templates: &[(&'static str, &'static str)],
 ) -> Fixture {
+    fixture_full(
+        db,
+        receiver,
+        node_router,
+        phone_enabled,
+        workspace_router,
+        templates,
+        Some(&[9; 32]),
+    )
+    .await
+}
+async fn fixture_full(
+    db: &Database,
+    receiver: Arc<dyn IdentityChanges>,
+    node_router: Option<Router>,
+    phone_enabled: bool,
+    workspace_router: Option<Router>,
+    templates: &[(&'static str, &'static str)],
+    provider_secret: Option<&[u8]>,
+) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
     let (w, workspace_addr) = socket().await;
@@ -292,7 +335,7 @@ async fn fixture_routes(
     let legacy = Uuid::new_v4();
     sqlx::query("INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id) VALUES($1,'legacy','legacy','core')").bind(legacy).execute(&db.admin).await.unwrap();
 
-    let mut provider = ProviderClient::new(Some(&[9; 32])).unwrap();
+    let mut provider = ProviderClient::new(provider_secret).unwrap();
     provider.base = format!("http://{addr}");
     let counts = Arc::new(Counters::default());
     let counters = counts.clone();
@@ -402,8 +445,134 @@ async fn fixture_routes(
             get(|Extension(c):Stats| async move { ([("connection","close")],Json(json!({"google":true,"phone":true,"appleNative":c.apple_enabled.load(SeqCst)}))) }).layer(Extension(counts.clone())),
         )
         .route(
+            provider::EMAIL_CONTINUE,
+            post(|Extension(c): Stats, h: HeaderMap, body: axum::body::Bytes| async move {
+                use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+                c.email_continue.fetch_add(1, SeqCst);
+                if c.email_continue_404.load(SeqCst) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let secret = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &[9; 32]);
+                let header = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).unwrap_or("");
+                let ip = header("x-nexbot-client-ip");
+                let stamp = header("x-nexbot-client-timestamp");
+                let sig = header("x-nexbot-client-signature");
+                let nonce = header("x-nexbot-client-nonce");
+                let body_sig = header("x-nexbot-client-body-signature");
+                let stamp_ok = stamp
+                    .parse::<i64>()
+                    .ok()
+                    .is_some_and(|ts| (now() / 1000 - ts).abs() <= 300);
+                let client_msg = format!(
+                    "nexbot-client-v1\nPOST\n{}\n{ip}\n{stamp}",
+                    provider::EMAIL_CONTINUE
+                );
+                let base_ok = !ip.is_empty()
+                    && stamp_ok
+                    && sig
+                        == URL_SAFE_NO_PAD
+                            .encode(ring::hmac::sign(&secret, client_msg.as_bytes()));
+                let nonce_ok = nonce.len() == 32
+                    && nonce
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+                let body_hash = hex(&sha(&body));
+                let body_msg = format!(
+                    "nexbot-body-v1\nPOST\n{}\n{ip}\n{stamp}\n{nonce}\n{body_hash}",
+                    provider::EMAIL_CONTINUE
+                );
+                let body_ok = body_sig
+                    == URL_SAFE_NO_PAD.encode(ring::hmac::sign(&secret, body_msg.as_bytes()));
+                let unique_nonce = nonce_ok
+                    && c.seen_email_continue_nonces
+                        .lock()
+                        .await
+                        .insert(nonce.to_owned());
+                if !(base_ok && body_ok && unique_nonce) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error":"client_attestation_required"})),
+                    )
+                        .into_response();
+                }
+                c.email_continue_attestations
+                    .lock()
+                    .await
+                    .push((provider::EMAIL_CONTINUE.into(), ip.to_owned()));
+                if let Some((status, value)) = c.email_continue_response.lock().await.clone() {
+                    return (StatusCode::from_u16(status).unwrap(), Json(value)).into_response();
+                }
+                if let Some((status, code)) = c.email_continue_error.lock().await.clone() {
+                    return (
+                        StatusCode::from_u16(status).unwrap(),
+                        Json(json!({"error":code})),
+                    )
+                        .into_response();
+                }
+                let Ok(data) = serde_json::from_slice::<Value>(&body) else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"invalid_request"})),
+                    )
+                        .into_response();
+                };
+                let Some(obj) = data.as_object() else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"invalid_request"})),
+                    )
+                        .into_response();
+                };
+                let mail = obj.get("email").and_then(Value::as_str).unwrap_or_default();
+                if obj.len() != 1 || !email(mail) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"invalid_request"})),
+                    )
+                        .into_response();
+                }
+                match mail {
+                    "taken@example.org" | "owner@example.org" | "other@example.org" => {
+                        (StatusCode::OK, Json(json!({"status":"login"}))).into_response()
+                    }
+                    "closed@example.org" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error":"registration_unavailable"})),
+                    )
+                        .into_response(),
+                    "invited@example.org" => (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error":"invalid_invite"})),
+                    )
+                        .into_response(),
+                    "busy@example.org" => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error":"rate_limited"})),
+                    )
+                        .into_response(),
+                    "broken@example.org" => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error":"internal_error"})),
+                    )
+                        .into_response(),
+                    _ => (
+                        StatusCode::ACCEPTED,
+                        Json(json!({"status":"register","resendAfterSeconds":60})),
+                    )
+                        .into_response(),
+                }
+            })
+            .layer(Extension(counts.clone())),
+        )
+        .route(
             "/v1/nexbot/register/code",
-            post(|Json(data): Json<Value>| async move { registration_reply(data, true) }),
+            post(|Extension(c): Stats, h: HeaderMap, Json(data): Json<Value>| async move {
+                c.register_code.fetch_add(1, SeqCst);
+                assert!(!h.contains_key("x-nexbot-client-nonce"));
+                assert!(!h.contains_key("x-nexbot-client-body-signature"));
+                registration_reply(data, true)
+            })
+            .layer(Extension(counts.clone())),
         )
         .route(
             "/v1/nexbot/register",
@@ -1065,6 +1234,8 @@ async fn owner_link_requires_a_local_bootstrap_on_both_steps() {
         )
         .await;
         assert_eq!(branch, json!({"status":"login","email":"dev@example.org"}));
+        assert_eq!(f.counts.email_continue.load(SeqCst), 0);
+        assert_eq!(f.counts.register_code.load(SeqCst), 0);
         let account = json!({"account":"dev@example.org"});
         run(
             &f.public,

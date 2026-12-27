@@ -2,7 +2,7 @@ use super::*;
 use crate::http::LegacyJson;
 use axum::{body::Body, extract::FromRequest, http::HeaderValue};
 use core_domain::access::Session;
-use provider::{CODE, REGISTER, word};
+use provider::{CODE, EMAIL_CONTINUE, REGISTER, word};
 const CLEAR: &str = "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
 
 fn registration_email(data: &Value) -> Result<String> {
@@ -342,13 +342,32 @@ impl Gateway {
             Err(e) => return Err(e),
             Ok(_) => {}
         }
-        match self.request_registration_code(&mail, ip, call).await {
-            Ok(_) => Ok(reply(
+        match self
+            .external(
+                EMAIL_CONTINUE,
+                &self
+                    .bindings
+                    .index_key
+                    .routing_digest(EMAIL_CONTINUE, &mail),
+                call,
+                None,
+                self.provider
+                    .action(EMAIL_CONTINUE, &json!({"email":mail}), None, ip),
+            )
+            .await
+        {
+            Ok(next) if next["status"] == "register" => Ok(reply(
                 200,
-                json!({"status":"register","email":mail,"resendAfterSeconds":60}),
+                json!({
+                    "status":"register",
+                    "email":mail,
+                    "resendAfterSeconds":next["resendAfterSeconds"]
+                }),
             )),
+            Ok(next) if next["status"] == "login" => Ok(login()),
+            Ok(_) => Err(error(502, "用户中心返回了无效的邮箱验证结果")),
             Err(CoreError::Identity {
-                status: 409 | 503 | 404,
+                code: Some("email_continue_unavailable"),
                 ..
             }) => Ok(login()),
             Err(e) => Err(e),

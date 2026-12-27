@@ -7,12 +7,26 @@ fn form(email: &str) -> Value {
     json!({"email":email,"code":"123456","password":"synthetic","passwordConfirm":"synthetic","autoLogin":true})
 }
 
+fn peer_ip(octet: u8) -> Peer {
+    Peer {
+        ip: Some(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 40, octet))),
+        loopback: false,
+        private: false,
+    }
+}
+
+fn continue_req(mail: &str, octet: u8, token: &str) -> Request {
+    let mut r = req(CONTINUE, token, Some(json!({"email":mail,"invite":123})));
+    r.extensions_mut().insert(peer_ip(octet));
+    r
+}
+
 #[tokio::test]
 async fn continue_email_normalizes_branches_and_shares_the_login_budget() {
     isolated(|db| async move {
         let f = fixture(&db).await;
-        let send = |mail: &str| req(CONTINUE, "", Some(json!({"email":mail,"invite":123})));
-        let mut insecure = send("new@example.org");
+        // Remote HTTP (426) and CSRF protections (cross-origin, cross-site, non-JSON -> 403).
+        let mut insecure = continue_req("new@example.org", 1, "");
         // Exercise the real ingress. It derives the scheme from the trusted
         // host configuration and replaces any supplied origin extension.
         insecure
@@ -20,49 +34,240 @@ async fn continue_email_normalizes_branches_and_shares_the_login_budget() {
             .insert(header::HOST, "localhost:8800".parse().unwrap());
         let (_, body) = run(&f.public, insecure, 426).await;
         assert_eq!(body["error"], "远程账号登录须使用 HTTPS Core 地址");
-        run(&f.public, send("malformed"), 400).await;
-        let (_, v) = run(&f.public, send(" NEW@Example.Org "), 200).await;
+
+        let mut cross_origin = continue_req("new@example.org", 1, "");
+        cross_origin
+            .headers_mut()
+            .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        run(&f.public, cross_origin, 403).await;
+
+        let mut cross_site = continue_req("new@example.org", 1, "");
+        cross_site
+            .headers_mut()
+            .insert("sec-fetch-site", "cross-site".parse().unwrap());
+        run(&f.public, cross_site, 403).await;
+
+        let mut non_json = continue_req("new@example.org", 1, "");
+        non_json
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        run(&f.public, non_json, 403).await;
+
+        // Invalid emails reject locally with 400 without touching upstream.
+        for bad in ["", "malformed", "a\nb@example.org"] {
+            let (_, v) = run(&f.public, continue_req(bad, 1, ""), 400).await;
+            assert_eq!(v["error"], "请输入有效的邮箱地址");
+        }
+        assert_eq!(f.counts.email_continue.load(SeqCst), 0);
+        assert_eq!(f.counts.register_code.load(SeqCst), 0);
+
+        // Unregistered email routes to register via attested /v1/nexbot/email/continue.
+        let (_, v) = run(&f.public, continue_req(" NEW@Example.Org ", 2, ""), 200).await;
         assert_eq!(
             v,
             json!({"status":"register","email":"new@example.org","resendAfterSeconds":60})
         );
-        for mail in [
-            "taken@example.org",
-            "closed@example.org",
-            "invited@example.org",
-        ] {
-            let (_, v) = run(&f.public, send(mail), 200).await;
+        assert_eq!(
+            f.counts.email_continue_attestations.lock().await.last(),
+            Some(&(provider::EMAIL_CONTINUE.to_owned(), "10.0.40.2".to_owned()))
+        );
+        assert_eq!(f.counts.register_code.load(SeqCst), 0);
+
+        // Existing email routes to login via attested /v1/nexbot/email/continue even though
+        // /v1/nexbot/register/code returns 202 anti-enumeration (and sends no body-sig headers).
+        let (_, v) = run(&f.public, continue_req(" TAKEN@Example.Org ", 2, ""), 200).await;
+        assert_eq!(v, json!({"status":"login","email":"taken@example.org"}));
+        assert_eq!(f.counts.register_code.load(SeqCst), 0);
+
+        let mut existing_code = req(
+            "/api/auth/register/code",
+            "",
+            Some(json!({"email":"taken@example.org"})),
+        );
+        existing_code.extensions_mut().insert(peer_ip(2));
+        let (_, v) = run(&f.public, existing_code, 202).await;
+        assert_eq!(v, json!({"status":"accepted"}));
+        assert_eq!(f.counts.register_code.load(SeqCst), 1);
+
+        // Graceful degradation ONLY for email_continue_unavailable cases.
+        for mail in ["closed@example.org", "invited@example.org"] {
+            let (_, v) = run(&f.public, continue_req(mail, 3, ""), 200).await;
             assert_eq!(v, json!({"status":"login","email":mail}));
         }
-        run(&f.public, send("busy@example.org"), 429).await;
-        let (_, v) = run(&f.public, send("broken@example.org"), 502).await;
-        assert_eq!(v["error"], "用户中心服务异常，请稍后重试");
+        for (status, code, mail) in [
+            (403, "invite_required", "invite403@example.org"),
+            (409, "invite_required", "invite409@example.org"),
+        ] {
+            *f.counts.email_continue_error.lock().await = Some((status, code.into()));
+            let (_, v) = run(&f.public, continue_req(mail, 3, ""), 200).await;
+            assert_eq!(v, json!({"status":"login","email":mail}));
+        }
+        *f.counts.email_continue_error.lock().await = None;
+
+        f.counts.email_continue_404.store(true, SeqCst);
+        let (_, v) = run(&f.public, continue_req("old@example.org", 3, ""), 200).await;
+        assert_eq!(v, json!({"status":"login","email":"old@example.org"}));
+        f.counts.email_continue_404.store(false, SeqCst);
+
+        // Missing client IP -> no attestation headers -> 403 client_attestation_required -> login.
         let (_, v) = run(
             &f.public,
-            req(
-                "/api/auth/start",
-                "",
-                Some(json!({"method":"sms","account":"+1234567890"})),
-            ),
+            req(CONTINUE, "", Some(json!({"email":"no-ip@example.org"}))),
+            200,
+        )
+        .await;
+        assert_eq!(v, json!({"status":"login","email":"no-ip@example.org"}));
+
+        // Non-degrading upstream errors must propagate instead of falling back to login.
+        *f.counts.email_continue_error.lock().await = Some((503, "email_unavailable".into()));
+        let (_, v) = run(
+            &f.public,
+            continue_req("maildown@example.org", 4, ""),
             503,
         )
         .await;
-        assert_eq!(v["error"], "手机号登录暂未开放");
-        assert_eq!(f.counts.sms.load(SeqCst), 0);
-        for _ in 0..11 {
-            run(
+        assert_eq!(
+            v,
+            json!({"error":"邮件暂时无法发送，请稍后重试","code":"identity_unavailable"})
+        );
+
+        *f.counts.email_continue_error.lock().await = Some((503, "service_busy".into()));
+        let (_, v) = run(&f.public, continue_req("busy503@example.org", 4, ""), 503).await;
+        assert_eq!(
+            v,
+            json!({"error":"用户中心暂时不可用，请稍后重试","code":"identity_unavailable"})
+        );
+
+        for (status, code) in [
+            (403, "origin_rejected"),
+            (409, "exists"),
+            (500, "internal_error"),
+            (500, "registration_unavailable"),
+            (502, "bad_gateway"),
+            (504, "gateway_timeout"),
+        ] {
+            *f.counts.email_continue_error.lock().await = Some((status, code.into()));
+            let (_, v) = run(
                 &f.public,
-                req(
-                    "/api/auth/register/code",
-                    "",
-                    Some(json!({"email":"new@example.org"})),
-                ),
-                202,
+                continue_req(&format!("err{status}@example.org"), 4, ""),
+                502,
             )
             .await;
+            assert_eq!(v, json!({"error":"用户中心服务异常，请稍后重试"}));
         }
-        let (_, v) = run(&f.public, send("new@example.org"), 429).await;
+
+        for (status, code) in [
+            (429, "registration_unavailable"),
+            (429, "rate_limited"),
+        ] {
+            *f.counts.email_continue_error.lock().await = Some((status, code.into()));
+            let (_, v) = run(
+                &f.public,
+                continue_req("limited@example.org", 4, ""),
+                429,
+            )
+            .await;
+            assert_eq!(v["error"], "验证码发送太频繁，请稍后再试");
+        }
+        *f.counts.email_continue_error.lock().await = None;
+
+        // resendAfterSeconds bounds and malformed 2xx payload.
+        for (raw, expected) in [
+            (json!(120), 120),
+            (json!(1), 1),
+            (json!(600), 600),
+            (json!(0), 60),
+            (json!(-5), 60),
+            (json!(601), 60),
+            (json!(120.5), 60),
+            (json!("invalid"), 60),
+            (json!(null), 60),
+            (json!(true), 60),
+        ] {
+            *f.counts.email_continue_response.lock().await =
+                Some((202, json!({"status":"register","resendAfterSeconds":raw})));
+            let (_, v) = run(&f.public, continue_req("bounds@example.org", 5, ""), 200).await;
+            assert_eq!(
+                v,
+                json!({"status":"register","email":"bounds@example.org","resendAfterSeconds":expected})
+            );
+        }
+        *f.counts.email_continue_response.lock().await =
+            Some((200, json!({"status":"unexpected"})));
+        let (_, v) = run(&f.public, continue_req("badshape@example.org", 5, ""), 502).await;
+        assert_eq!(v, json!({"error":"用户中心返回了无效的邮箱验证结果"}));
+        *f.counts.email_continue_response.lock().await = None;
+
+        // SMS disabled check stays independent.
+        let mut sms = req(
+            "/api/auth/start",
+            "",
+            Some(json!({"method":"sms","account":"+1234567890"})),
+        );
+        sms.extensions_mut().insert(peer_ip(6));
+        let (_, v) = run(&f.public, sms, 503).await;
+        assert_eq!(v["error"], "手机号登录暂未开放");
+        assert_eq!(f.counts.sms.load(SeqCst), 0);
+
+        // Shared login rate-limit budget (20/min per IP across email/continue and register/code).
+        for _ in 0..9 {
+            run(&f.public, continue_req("taken@example.org", 7, ""), 200).await;
+        }
+        for _ in 0..11 {
+            let mut r = req(
+                "/api/auth/register/code",
+                "",
+                Some(json!({"email":"new@example.org"})),
+            );
+            r.extensions_mut().insert(peer_ip(7));
+            run(&f.public, r, 202).await;
+        }
+        let (_, v) = run(&f.public, continue_req("new@example.org", 7, ""), 429).await;
         assert_eq!(v["error"], "请求过于频繁，请稍后再试");
+    })
+    .await
+}
+
+#[tokio::test]
+async fn continue_email_without_secret_degrades_to_login() {
+    isolated(|db| async move {
+        let f = unattested_fixture(&db).await;
+        let (_, v) = run(&f.public, continue_req("no-secret@example.org", 5, ""), 200).await;
+        assert_eq!(v, json!({"status":"login","email":"no-secret@example.org"}));
+        assert_eq!(f.counts.email_continue.load(SeqCst), 1);
+        assert_eq!(f.counts.register_code.load(SeqCst), 0);
+        assert!(f.counts.email_continue_attestations.lock().await.is_empty());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn continue_email_unreachable_upstream_does_not_degrade_to_login() {
+    isolated(|db| async move {
+        let mut f = fixture(&db).await;
+        // Abort the upstream listener before any pooled keep-alive connection exists so
+        // the attempt deterministically fails before transmission (not_dispatched -> 503).
+        let issuer = f.servers.remove(0);
+        issuer.abort();
+        let _ = issuer.await;
+        let (_, v) = run(&f.public, continue_req("offline@example.org", 6, ""), 503).await;
+        assert_eq!(
+            v,
+            json!({"error":"用户中心暂时无法连接，请稍后重试","code":"identity_unavailable"})
+        );
+        let reference =
+            f.g.bindings
+                .index_key
+                .routing_digest(provider::EMAIL_CONTINUE, "offline@example.org");
+        let row: (String, Option<String>) = sqlx::query_as(
+            "SELECT state,resolution FROM control.identity_effect WHERE kind=$1 AND ref=$2",
+        )
+        .bind(provider::EMAIL_CONTINUE)
+        .bind(reference)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(row, ("failed".into(), Some("not_dispatched".into())));
     })
     .await
 }
@@ -314,6 +519,27 @@ async fn timed_out_enrollment_revokes_registration_before_any_legacy_accept() {
 async fn new_email_auto_login_enrolls_in_node_and_sets_a_secure_cookie() {
     isolated(|db| async move {
         let f = fixture(&db).await;
+        // Unauthenticated email/continue runs on primary even when an unrelated/child cookie is present.
+        let (_, existing) = run(
+            &f.public,
+            continue_req("other@example.org", 8, "synthetic"),
+            200,
+        )
+        .await;
+        assert_eq!(
+            existing,
+            json!({"status":"login","email":"other@example.org"})
+        );
+        let (_, cont) = run(
+            &f.public,
+            continue_req(" NEW@Example.org ", 8, "synthetic"),
+            200,
+        )
+        .await;
+        assert_eq!(
+            cont,
+            json!({"status":"register","email":"new@example.org","resendAfterSeconds":60})
+        );
         let mut data = form(" NEW@Example.org ");
         data["displayName"] = Value::Null;
         data["name"] = json!("  Auto device ");
