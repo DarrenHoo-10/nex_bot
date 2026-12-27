@@ -246,6 +246,71 @@ async fn refused_password_after_registration_does_not_request_revoke_without_a_c
 }
 
 #[tokio::test]
+async fn timed_out_enrollment_revokes_registration_before_any_legacy_accept() {
+    async fn scenario(db: Database) {
+        let enrolls = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let enrolled = enrolls.clone();
+        let accepted = accepts.clone();
+        let node = Router::new()
+            .route(
+                "/internal/legacy/enroll",
+                post(move || {
+                    enrolled.fetch_add(1, SeqCst);
+                    std::future::pending::<Json<Value>>()
+                }),
+            )
+            .route(
+                "/internal/legacy/accept",
+                post(move || {
+                    accepted.fetch_add(1, SeqCst);
+                    async { Json(json!({})) }
+                }),
+            );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let mail = "new@example.org";
+        let version = f.g.configuration().await.unwrap().version;
+        let mut request = call();
+        request.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let result =
+            f.g.auto_login(
+                &form(mail),
+                mail,
+                "synthetic",
+                version,
+                ClientRequest {
+                    ip: None,
+                    origin: &f.g.origin,
+                },
+                &request,
+            )
+            .await;
+        assert!(matches!(result, Err(CoreError::UnknownEffect)));
+        assert_eq!(enrolls.load(SeqCst), 1);
+        assert_eq!(accepts.load(SeqCst), 0);
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
+        delivery::edge_tick(&f, true).await;
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
+        let states = sqlx::query_as::<_,(String,String,Option<String>)>(
+            "SELECT kind,state,resolution FROM control.identity_effect
+             WHERE kind IN ('register_login','register_revoke','accept') OR starts_with(id,'grant_logout:')
+             ORDER BY kind").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(
+            states,
+            vec![
+                (
+                    "register_login".into(),
+                    "failed".into(),
+                    Some("auto_login_failed".into())
+                ),
+                ("register_revoke".into(), "done".into(), None)
+            ]
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn new_email_auto_login_enrolls_in_node_and_sets_a_secure_cookie() {
     isolated(|db| async move {
         let f = fixture(&db).await;
@@ -277,6 +342,304 @@ async fn new_email_auto_login_enrolls_in_node_and_sets_a_secure_cookie() {
         assert_eq!(f.counts.logout.load(SeqCst), 0);
     })
     .await
+}
+
+#[tokio::test]
+async fn unconfirmed_auto_grant_is_cleaned_up_without_a_second_login() {
+    async fn scenario(db: Database) {
+        use axum::http::StatusCode;
+        let granted = Arc::new(Mutex::new(None::<Value>));
+        let pending = granted.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let node = Router::new().route(
+            "/internal/legacy/accept",
+            post(move |Json(body): Json<Value>| {
+                let pending = pending.clone();
+                let count = count.clone();
+                async move {
+                    let mut saved = pending.lock().await;
+                    if body["cancel"] == true {
+                        assert_eq!(saved.as_ref(), Some(&body["grantId"]));
+                        if count.fetch_add(1, SeqCst) == 0 {
+                            return Err(StatusCode::FORBIDDEN);
+                        }
+                        saved.take();
+                        return Ok(Json(json!({"grantId":body["grantId"],"status":"revoked"})));
+                    }
+                    assert!(saved.is_none());
+                    *saved = Some(body["grantId"].clone());
+                    Err(StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }),
+        );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let (h, body) = run(
+            &f.public,
+            req(REGISTER, "", Some(form("refused@example.org"))),
+            201,
+        )
+        .await;
+        assert_eq!(body, json!({"status":"registered","autoLoginFailed":true}));
+        assert!(!h.contains_key("set-cookie"));
+        let states = || async {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT count(*) FILTER(WHERE state='unknown'),
+                count(*) FILTER(WHERE state='closed' AND resolution='grant_retired')
+                FROM control.identity_effect WHERE kind IN ('accept','register_login')",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap()
+        };
+        delivery::edge_tick(&f, false).await;
+        assert_eq!(states().await, (2, 0));
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        delivery::edge_tick(&f, true).await;
+        assert_eq!(states().await, (0, 2));
+        assert!(granted.lock().await.is_none());
+        delivery::edge_tick(&f, false).await;
+        assert_eq!(calls.load(SeqCst), 2);
+        assert_eq!(f.counts.registrations.load(SeqCst), 1);
+        assert_eq!(f.counts.password_exchanges.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn unconfirmed_auto_grant_needs_a_matching_cleanup_receipt_even_after_fresh_sign_in() {
+    async fn scenario(db: Database) {
+        let orphan = Arc::new(Mutex::new(None));
+        let state = orphan.clone();
+        let replies = Arc::new(AtomicUsize::new(0));
+        let calls = replies.clone();
+        let node = Router::new().route(
+            "/internal/legacy/accept",
+            post(move |Json(grant): Json<Value>| {
+                let orphan = state.clone();
+                let calls = calls.clone();
+                async move {
+                    if grant["cancel"] == true {
+                        assert_eq!(orphan.lock().await.as_ref(), Some(&grant["grantId"]));
+                        match calls.fetch_add(1, SeqCst) {
+                            0 => return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+                            1 => {
+                                return Ok(Json(
+                                    json!({"grantId":Uuid::new_v4(),"status":"revoked"}),
+                                ));
+                            }
+                            _ => {
+                                orphan.lock().await.take();
+                                return Ok(Json(
+                                    json!({"grantId":grant["grantId"],"status":"revoked"}),
+                                ));
+                            }
+                        }
+                    }
+                    if grant.get("options").is_some() {
+                        *orphan.lock().await = Some(grant["grantId"].clone());
+                        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(Json(json!({
+                        "coreId":"core", "protocol":"native-v1", "version":1,
+                        "sessionId":"fresh", "token":"fresh-login", "expiresAt":now()+60000
+                    })))
+                }
+            }),
+        );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let mail = "refused@example.org";
+        let (h, body) = run(&f.public, req(REGISTER, "", Some(form(mail))), 201).await;
+        assert_eq!(body, json!({"status":"registered","autoLoginFailed":true}));
+        assert!(!h.contains_key("set-cookie"));
+        let attempts = || async {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT count(*) FILTER(WHERE state='unknown'), count(*) FILTER(WHERE state='closed')
+                 FROM control.identity_effect WHERE kind IN ('register_login','accept')",
+            ).fetch_one(&db.admin).await.unwrap()
+        };
+        assert_eq!(attempts().await, (2, 0));
+        assert_eq!(password_login(&f, mail, 200).await["token"], "fresh-login");
+        for recover in [false, true] {
+            delivery::edge_tick(&f, recover).await;
+            assert_eq!(attempts().await, (2, 0));
+            assert!(orphan.lock().await.is_some());
+            assert_eq!(f.counts.logout.load(SeqCst), 0);
+            let delayed:bool=sqlx::query_scalar("SELECT due_ms>updated_at FROM control.identity_effect WHERE kind='legacy_logout' AND state='ready'")
+                .fetch_one(&db.admin).await.unwrap();
+            assert!(delayed);
+        }
+        delivery::edge_tick(&f, true).await;
+        assert_eq!(replies.load(SeqCst), 3);
+        assert!(orphan.lock().await.is_none());
+        assert_eq!(attempts().await, (0, 2));
+        assert_eq!(f.counts.registrations.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        f.counts.logout_response.store(503, SeqCst);
+        delivery::edge_tick(&f, false).await;
+        delivery::edge_tick(&f, true).await;
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM control.identity_effect WHERE kind='register_revoke'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(state, "unknown");
+        assert!(alive(&f, "fresh-login").await);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn failed_directory_write_and_invalid_login_retire_exactly_the_undelivered_grant() {
+    async fn scenario(db: Database) {
+        let grants = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let issued = grants.clone();
+        let node=Router::new().route("/internal/legacy/accept",post(move |Json(body):Json<Value>| {
+            let issued=issued.clone();
+            async move {
+                let mut ids=issued.lock().await;
+                if body["cancel"]==true {
+                    assert_eq!(ids.pop(),Some(body["grantId"].clone()));
+                    return Json(json!({"grantId":body["grantId"],"status":"revoked"}));
+                }
+                ids.push(body["grantId"].clone());
+                let invalid = body["name"]=="invalid";
+                Json(json!({"coreId":"core","protocol":"native-v1","version":if invalid{2}else{1},
+                    "sessionId":"orphan","token":"never-delivered","expiresAt":now()+60000}))
+            }
+        }));
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        for (index, mode) in ["busy", "invalid"].into_iter().enumerate() {
+            let mut data = form("refused@example.org");
+            data["name"] = json!(mode);
+            if mode == "busy" {
+                inject(&f, 18);
+            }
+            let (h, body) = run(&f.public, req(REGISTER, "", Some(data)), 201).await;
+            assert_eq!(body, json!({"status":"registered","autoLoginFailed":true}));
+            assert!(!h.contains_key("set-cookie"));
+            assert_eq!(grants.lock().await.len(), 1);
+            assert!(!alive(&f, "never-delivered").await);
+            delivery::edge_tick(&f, true).await;
+            assert!(grants.lock().await.is_empty());
+            delivery::edge_tick(&f, false).await;
+            assert_eq!(f.counts.logout.load(SeqCst), index + 1);
+        }
+        let secrets:i64=sqlx::query_scalar("SELECT count(*) FROM control.identity_secrets WHERE id LIKE 'identity-session:grant:%'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(secrets, 0);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn lost_commit_response_keeps_the_delivered_grant_and_requires_onboarding_ack() {
+    async fn scenario(db: Database) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = calls.clone();
+        let node=Router::new().route("/internal/legacy/accept",post(move |Json(body):Json<Value>| {
+            let i=requests.fetch_add(1,SeqCst);
+            async move {
+                assert_eq!(body["options"]["isNewAccount"],true);
+                let mut reply=json!({"coreId":"core","protocol":"native-v1","version":1,
+                    "sessionId":format!("kept-{i}"),"token":format!("token-{i}"),"expiresAt":now()+60000});
+                if i>0 {reply["needsNickname"]=json!(i==2);}
+                Json(reply)
+            }
+        }));
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        for i in 0..3 {
+            inject(&f, 19);
+            let (h, body) = run(
+                &f.public,
+                req(REGISTER, "", Some(form("refused@example.org"))),
+                201,
+            )
+            .await;
+            assert!(h.contains_key("set-cookie"));
+            assert_eq!(body["needsNickname"].as_bool(), (i == 2).then_some(true));
+            assert_eq!(body["token"], format!("token-{i}"));
+            delivery::edge_tick(&f, true).await;
+            assert!(alive(&f, &format!("token-{i}")).await);
+        }
+        assert_eq!(calls.load(SeqCst), 3);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        let pending:i64=sqlx::query_scalar("SELECT count(*) FROM control.identity_effect WHERE kind='legacy_logout' AND state<>'closed'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(pending, 0);
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
+async fn recovery_fences_a_late_accept_even_if_the_auto_login_future_was_dropped() {
+    async fn scenario(db: Database) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let ready = started.clone();
+        let grant = Arc::new(Mutex::new(None));
+        let offered = grant.clone();
+        let node = Router::new().route(
+            "/internal/legacy/accept",
+            post(move |Json(body): Json<Value>| {
+                let ready = ready.clone();
+                let grant = offered.clone();
+                async move {
+                    if body["cancel"] == true {
+                        assert_eq!(grant.lock().await.take(), Some(body["grantId"].clone()));
+                        return Json(json!({"grantId":body["grantId"],"status":"absent"}));
+                    }
+                    *grant.lock().await = Some(body["grantId"].clone());
+                    ready.notify_one();
+                    std::future::pending().await
+                }
+            }),
+        );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let mail = "refused@example.org";
+        let form = form(mail);
+        let request = call();
+        let version = f.g.configuration().await.unwrap().version;
+        {
+            let login = f.g.auto_login(
+                &form,
+                mail,
+                "synthetic",
+                version,
+                ClientRequest {
+                    ip: None,
+                    origin: &f.g.origin,
+                },
+                &request,
+            );
+            tokio::select! {
+                _=started.notified()=>{},
+                _=login=>panic!("N must be awaiting its response"),
+            }
+        }
+        let id = grant.lock().await.clone().unwrap();
+        let mut tx = f.g.write(&call()).await.unwrap();
+        assert!(tx.claim_identity_change().await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        delivery::edge_tick(&f, true).await;
+        assert!(grant.lock().await.is_none());
+        let mut late = f.g.write(&call()).await.unwrap();
+        assert_eq!(
+            late.disarm_grant_cleanup(id.as_str().unwrap()).await,
+            Err(CoreError::Conflict)
+        );
+        drop(late);
+        delivery::edge_tick(&f, false).await;
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM control.identity_effect WHERE resolution='grant_retired'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
+    }
+    isolated(scenario).await
 }
 
 #[tokio::test]
