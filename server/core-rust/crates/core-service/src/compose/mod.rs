@@ -56,7 +56,7 @@ pub struct Application {
     pub state: http::AppState,
     pub router: axum::Router,
 }
-const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 5] {
+const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 6] {
     [
         if apple {
             domains::sync_push::JOBS
@@ -66,6 +66,7 @@ const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 5] {
         domains::identity::JOBS,
         domains::dictation::JOBS,
         domains::devices::JOBS.split_at(1).0,
+        domains::devices::JOBS.split_at(2).1,
         domains::models::JOBS,
     ]
 }
@@ -196,6 +197,7 @@ fn unavailable() -> http::UnavailableRoutes {
     let mut map = HashMap::new();
     for (routes, why) in [
         (conversations::ROUTES, "D07 conversations / D08 runtime"),
+        (runtime::ROUTES, "D08 runtime"),
         (approvals::ROUTES, "D09 approvals / D08 runtime"),
         (todos::ROUTES, "D10 todos / D08 audit"),
         (routines::ROUTES, "D11 routines / D08 runtime"),
@@ -203,6 +205,7 @@ fn unavailable() -> http::UnavailableRoutes {
         (groups::ROUTES, "D13 groups / D08 runtime"),
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
+        (feishu::ROUTES, "D19 Feishu"),
         (finance::ROUTES, "D21 finance / Stock"),
         (domains::wecom::ROUTES, "D20 wecom / D07 D08"),
         (external_bots::ROUTES, "D22 external_bots"),
@@ -313,6 +316,7 @@ fn unavailable() -> http::UnavailableRoutes {
     // before opening an outbox transaction (hostDevice=false).
     for path in [
         "/api/devices/claim",
+        "/api/devices/clean-offline",
         "/api/devices/nexbot/status",
         "/api/devices/nexbot/upgrade",
     ] {

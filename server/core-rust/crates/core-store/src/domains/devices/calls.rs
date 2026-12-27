@@ -352,6 +352,37 @@ impl PgWrite {
         }
         Ok(())
     }
+    pub(super) async fn defer_device_interrupt(&mut self, device: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE app.device_calls SET recovery_after=$2 WHERE wid=app.current_wid()
+                AND device_id=$1 AND status IN ('delivered','running')",
+        )
+        .bind(device)
+        .bind(now_ms())
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.notify_on_commit("devices.recover");
+        Ok(())
+    }
+
+    /// Isolate task recovery from the socket generation change. Leave the
+    /// original attempt intact for devices.recover if D08 cannot settle it.
+    pub async fn interrupt_previous_calls(
+        &mut self,
+        device: &str,
+        runtime: &dyn Runtime<PgWrite>,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        self.begin_item().await?;
+        let interrupted = self
+            .mark_interrupted(Some(device), None, true, runtime)
+            .await;
+        if self.end_item(interrupted).await?.is_err() {
+            self.defer_device_interrupt(device).await?;
+        }
+        Ok(())
+    }
     pub async fn mark_interrupted(
         &mut self,
         device: Option<&str>,
@@ -422,7 +453,15 @@ impl PgWrite {
         let missing:Vec<String>=sqlx::query_scalar("SELECT c.id FROM app.device_calls c LEFT JOIN app.device_dispatch p USING(wid,id) WHERE c.wid=$1 AND c.device_id=$2 AND c.status='unknown' AND NOT c.legacy_unknown AND p.id IS NULL")
  .bind(w).bind(&link.device).fetch_all(self.connection()).await.map_err(db_error)?;
         for id in missing {
-            let op = runtime.prepare(self, &id).await?;
+            // Without the original policy port there is no proof to send.
+            // Keep the call unknown for review, never invent a dispatch or
+            // make the next hello fail on the same historical call.
+            self.begin_item().await?;
+            let prepared = runtime.prepare(self, &id).await;
+            let op = match self.end_item(prepared).await? {
+                Err(CoreError::MissingService) => continue,
+                result => result?,
+            };
             if op.device != link.device || op.id != id {
                 return Err(CoreError::Forbidden);
             }

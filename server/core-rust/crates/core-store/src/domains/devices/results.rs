@@ -192,3 +192,17 @@ impl Registration for UpgradeProgress<'_> {
         tx.device_upgrade(device, Some(&state)).await
     }
 }
+
+/// Fallback for a lost disconnect commit or a failure in an unrelated
+/// recovery callback. A replacement socket must never be cleared.
+pub struct DeviceDisconnected<'a>(pub &'a Link);
+impl sealed::Sealed for DeviceDisconnected<'_> {}
+impl Registration for DeviceDisconnected<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        if tx.device_disconnect(self.0).await? {
+            tx.defer_device_interrupt(&self.0.device).await?;
+        }
+        Ok(())
+    }
+}

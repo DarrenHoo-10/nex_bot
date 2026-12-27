@@ -13,10 +13,7 @@ use core_domain::{
     domains::{devices::*, sync_push::Pending},
     ports::Call,
 };
-use core_store::{
-    Store,
-    postgres::{PgRead, PgWrite},
-};
+use core_store::{Store, postgres::PgRead};
 use core_wire::domains::devices::WakeInfo;
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
@@ -42,7 +39,7 @@ pub(super) fn gateway(
         Ports {
             identity,
             finance: Arc::new(core_store::domains::finance::FinanceSessions),
-            runtime: blocked.clone(),
+            runtime: Arc::new(core_store::domains::runtime::bridge::DeviceRecovery),
             views: blocked.clone(),
             wake: blocked.clone(),
             auxiliary: Arc::new(super::domains::identity::RemoteDirectory {
@@ -57,36 +54,6 @@ pub(super) fn gateway(
 // Device directory publication has its own D02 transport. Other
 // operations must fail before a remote action is reserved.
 struct Unavailable;
-impl Runtime<PgWrite> for Unavailable {
-    fn task_label<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, String> {
-        not_connected()
-    }
-    fn prepare<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Operation> {
-        not_connected()
-    }
-    fn settle<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: &'a ReceiptProof<'a>,
-        _: MaskedResult<'a>,
-    ) -> Pending<'a, Settled> {
-        not_connected()
-    }
-    fn reviewed<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: &'a ReceiptReview,
-        _: Resolution,
-    ) -> Pending<'a, ()> {
-        not_connected()
-    }
-    fn unknown<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Pending<'a, ()> {
-        not_connected()
-    }
-    fn retired<'a>(&'a self, _: &'a mut PgWrite, _: &'a ReceiptProof<'a>) -> Pending<'a, bool> {
-        not_connected()
-    }
-}
 impl Views<PgRead> for Unavailable {
     fn preview<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Preview> {
         not_connected()

@@ -204,6 +204,10 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     )?;
     use axum::http::Method;
     let disabled = HashMap::from([
+        (
+            (Method::GET, "/api/feishu/accounts"),
+            "D19 Feishu directory",
+        ),
         ((Method::GET, "/api/client/downloads"), "D01 release mirror"),
         ((Method::GET, "/api/client/update"), "D01 release mirror"),
         (

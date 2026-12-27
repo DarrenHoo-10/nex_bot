@@ -135,3 +135,81 @@ async fn race(db: Database, when: StopAt) {
     stop.cancel();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn failed_runtime_does_not_pin_a_dead_socket_or_block_reconciliation() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (broken, old) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "defer").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(tx.device_disconnect(&old).await.unwrap());
+        tx.interrupt_previous_calls(&old.device, &broken)
+            .await
+            .unwrap();
+        assert!(tx.commit().await.unwrap().effects.is_empty());
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(
+            read.devices(&owner(), Some(&old.device)).await.unwrap()[0]
+                .connection
+                .is_none()
+        );
+        assert_eq!(
+            read.device_effect(&old.device, "defer").await.unwrap(),
+            Some(EffectState::Sending)
+        );
+        drop(read);
+        let mut next = old.clone();
+        next.socket = Uuid::new_v4();
+        let recovery = core_store::domains::runtime::bridge::DeviceRecovery;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.attach_device(&next).await.unwrap();
+        tx.interrupt_previous_calls(&next.device, &recovery)
+            .await
+            .unwrap();
+        let pending = tx.device_reconcile(&next, &recovery).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "defer");
+        tx.commit().await.unwrap();
+        store
+            .register_result(
+                &ctx,
+                &f,
+                &core_store::domains::devices::DeviceDisconnected(&old),
+            )
+            .await
+            .unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        read.check_device_connection(&next).await.unwrap();
+        assert_eq!(
+            read.device_effect(&next.device, "defer").await.unwrap(),
+            Some(EffectState::Unknown)
+        );
+        drop(read);
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "DELETE FROM app.device_dispatch WHERE id='defer'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        assert!(
+            tx.device_reconcile(&next, &recovery)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        tx.commit().await.unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM app.device_calls WHERE wid=$1 AND id='defer'")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(status, "unknown");
+    })
+    .await
+}

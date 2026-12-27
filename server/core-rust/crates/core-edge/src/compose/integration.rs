@@ -688,6 +688,7 @@ async fn scenario(db: Database, end: End) {
     );
     for (path, domain) in [
         ("/api/cancel", "D08"),
+        ("/api/devices/clean-offline", "D04"),
         ("/api/cli-agents/attach", "D25"),
         ("/api/cli-agents/images", "D25"),
         ("/api/feishu/stickers/import", "D19"),

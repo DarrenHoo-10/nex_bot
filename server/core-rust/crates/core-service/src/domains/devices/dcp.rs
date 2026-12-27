@@ -37,7 +37,7 @@ pub(super) async fn connect(
     let mut tx = app.store()?.write(&ctx, &fence).await?;
     tx.attach_device(&link).await?;
     let previous = g.connection(&link.device);
-    tx.mark_interrupted(Some(&link.device), None, true, g.ports.runtime.as_ref())
+    tx.interrupt_previous_calls(&link.device, g.ports.runtime.as_ref())
         .await?;
     tx.commit().await?;
     if let Some(old) = previous
@@ -174,15 +174,28 @@ impl Socket {
         }
         // device_disconnect compares the socket ID. This also releases
         // an attached socket whose HTTP upgrade failed during install.
-        if let Ok(mut tx) = self.tx().await
-            && tx.device_disconnect(l).await == Ok(true)
-            && tx
-                .mark_interrupted(Some(&l.device), None, true, self.g.ports.runtime.as_ref())
-                .await
-                .is_ok()
+        let record = async {
+            let mut tx = self.tx().await?;
+            if tx.device_disconnect(l).await? {
+                tx.interrupt_previous_calls(&l.device, self.g.ports.runtime.as_ref())
+                    .await?;
+                upgrade::disconnected(&mut tx, &self.g.owner, &l.device).await?;
+            }
+            tx.commit().await
+        };
+        if record.await.is_err()
+            && let Ok(store) = self.app.store()
         {
-            let _ = upgrade::disconnected(&mut tx, &self.g.owner, &l.device).await;
-            let _ = tx.commit().await;
+            let fallback = core_store::domains::devices::DeviceDisconnected(l);
+            if let Err(error) = store
+                .register_result(&self.ctx, &self.fence, &fallback)
+                .await
+            {
+                eprintln!(
+                    "Device disconnect registration failed ({:?})",
+                    error.public().code
+                );
+            }
         }
     }
     async fn check_phone(&self) -> Result<()> {
