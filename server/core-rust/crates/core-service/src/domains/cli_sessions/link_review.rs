@@ -38,6 +38,7 @@ async fn reconnect_missing(
     old: Uuid,
     op: &str,
     state: Option<&str>,
+    archived: Option<bool>,
     first_directory: bool,
 ) -> (String, String) {
     let source = if op == "stop_session" {
@@ -82,7 +83,10 @@ async fn reconnect_missing(
     let page = round.page(vec![(1, id.clone())]);
     let mut frames = IncomingFrames::new(round);
     let mut missing = json!({"type":"cli.reconcile.page.done","syncRoundId":round_id,"batchId":page["batchId"],"missingOps":[{"opId":id,"reason":"missing_local_record","status":"unknown"}]});
-    let items=state.map(|s|json!({"engine":"pi","nativeId":"test","cwd":"/tmp","configDir":"","state":s,"title":"test","lastActivityAt":2})).into_iter().collect::<Vec<_>>();
+    let mut items=state.map(|s|json!({"engine":"pi","nativeId":"test","cwd":"/tmp","configDir":"","state":s,"title":"test","lastActivityAt":2})).into_iter().collect::<Vec<_>>();
+    if let Some(flag) = archived {
+        items[0]["archived"] = json!(flag);
+    }
     let mut full = json!({"type":"cli.sessions","seq":2,"full":true,"removes":[],"upserts":items});
     let (first, last) = if first_directory {
         (&mut full, &mut missing)
@@ -97,12 +101,19 @@ async fn reconnect_missing(
 
 #[tokio::test]
 async fn missing_change_and_complete_directory_settle_only_proven_effects() {
-    async fn run(db: Database, op: &str, state: Option<&str>, first_directory: bool) {
+    async fn run(
+        db: Database,
+        op: &str,
+        state: Option<&str>,
+        archived: Option<bool>,
+        first_directory: bool,
+        failed: bool,
+    ) {
         let (h, socket) = linked(&db).await;
-        let (_, id) = reconnect_missing(&db, &h, socket, op, state, first_directory).await;
+        let (_, id) =
+            reconnect_missing(&db, &h, socket, op, state, archived, first_directory).await;
         let mut read = h.0.store.read(&h.0.job).await.unwrap();
         let status = read.cli_op_status(&id).await.unwrap();
-        let failed = state == Some("running");
         assert_eq!(
             status.as_deref(),
             Some(if failed { "failed" } else { "succeeded" }),
@@ -125,15 +136,24 @@ async fn missing_change_and_complete_directory_settle_only_proven_effects() {
             );
         }
         drop(read);
-        rename_after_change(&h).await.unwrap();
+        if failed && op == "archive" {
+            let new = h.links().unwrap()["d"].socket;
+            let (_, _, retry) = reserve_change(&h, new, op, "lifecycle:lost").await;
+            assert_ne!(retry, id);
+        } else {
+            rename_after_change(&h).await.unwrap();
+        }
     }
-    for (op, state, first) in [
-        ("stop_session", Some("stopped"), false),
-        ("archive", Some("stopped"), true),
-        ("delete", None, false),
-        ("stop_session", Some("running"), true),
+    for (op, state, archived, first, failed) in [
+        ("stop_session", Some("stopped"), None, false, false),
+        ("archive", Some("stopped"), Some(true), true, false),
+        ("archive", None, None, false, false),
+        ("archive", Some("stopped"), None, true, true),
+        ("archive", Some("stopped"), Some(false), false, true),
+        ("delete", None, None, false, false),
+        ("stop_session", Some("running"), None, true, true),
     ] {
-        isolated(move |db| run(db, op, state, first)).await;
+        isolated(move |db| run(db, op, state, archived, first, failed)).await;
     }
 }
 
@@ -160,7 +180,7 @@ async fn abandoned_pre_owner_guard_reaps_after_restart() {
 async fn ambiguous_directory_exposes_only_the_blocking_change_to_the_owner() {
     isolated(|db| async move {
         let (h, socket) = linked(&db).await;
-        let (_, id) = reconnect_missing(&db, &h, socket, "stop_session", Some("idle"), false).await;
+        let (_, id) = reconnect_missing(&db, &h, socket, "stop_session", Some("idle"), None, false).await;
         let mut read = h.0.store.read(&h.0.job).await.unwrap();
         assert_eq!(
             read.cli_op_status(&id).await.unwrap().as_deref(),
@@ -327,6 +347,19 @@ async fn terminal_stop_receipt_pressure_never_unlocks_a_sent_operation() {
 async fn full_conversation_history_persists_twenty_thousand_items_without_losing_the_lane() {
     async fn run(db: Database) {
         let (h, socket) = linked(&db).await;
+        history(&h,socket,json!({"type":"cli.items","view":"conversation","epoch":1,"reset":true,"items":[{"id":"previous","turnId":"old","seq":1,"ts":1,"kind":"assistant","text":"previous"}]})).await;
+        sqlx::raw_sql("CREATE FUNCTION app.block_second_history_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_advisory_xact_lock(53412); RETURN NEW; END $$;
+            CREATE TRIGGER block_second_batch BEFORE INSERT ON app.cli_agent_conversation
+            FOR EACH ROW WHEN (NEW.item_id='200') EXECUTE FUNCTION app.block_second_history_batch()")
+            .execute(&db.admin).await.unwrap();
+        let mut hold = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(53412)")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        // The device sends the raw reset before the compact reset.
+        history(&h,socket,json!({"type":"cli.items","epoch":2,"reset":true,"items":[{"id":"raw","seq":1,"ts":1,"kind":"assistant"}]})).await;
         let (send, rx) = mpsc::channel(100);
         let mut events = h.0.events.subscribe();
         for part in 0..100 {
@@ -337,9 +370,31 @@ async fn full_conversation_history_persists_twenty_thousand_items_without_losing
             send.try_send(json!({"type":"cli.items","view":"conversation","epoch":2,"reset":part==0,"continues":part!=99,"items":rows})).unwrap();
         }
         drop(send);
-        h.history(KEY, socket, rx, Arc::new(Semaphore::new(1)))
-            .await
-            .unwrap();
+        let run = h.history(KEY, socket, rx, Arc::new(Semaphore::new(1)));
+        let pressure = async {
+            timeout(Duration::from_secs(30),async {
+                while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=53412 AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))").fetch_one(&mut *hold).await.unwrap(){
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("second batch must reach PostgreSQL");
+            let staged:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_agent_conversation WHERE wid=$1 AND session_key=$2 AND epoch=2")
+                .bind(db.wid).bind(KEY).fetch_one(&mut *hold).await.unwrap();
+            assert_eq!(staged, 200);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let old =
+                h.0.store
+                    .read(&h.0.job)
+                    .await
+                    .unwrap()
+                    .cli_page(KEY, None, true, &h.0.cipher)
+                    .await
+                    .unwrap();
+            assert_eq!(old["epoch"], 1);
+            assert_eq!(old["items"][0]["id"], "previous");
+            hold.commit().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(run, pressure);
+        result.unwrap();
         assert_eq!(
             events.try_recv().unwrap()["items"]
                 .as_array()
@@ -350,6 +405,20 @@ async fn full_conversation_history_persists_twenty_thousand_items_without_losing
         let rows:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_agent_conversation WHERE wid=$1 AND session_key=$2 AND epoch=2")
             .bind(db.wid).bind(KEY).fetch_one(&db.admin).await.unwrap();
         assert_eq!(rows, 20000);
+        let current =
+            h.0.store
+                .read(&h.0.job)
+                .await
+                .unwrap()
+                .cli_page(KEY, None, true, &h.0.cipher)
+                .await
+                .unwrap();
+        assert_eq!(current["epoch"], 2);
+        assert_eq!(
+            current["items"].as_array().unwrap().last().unwrap()["id"],
+            "19999"
+        );
+        assert!(events.try_recv().is_err());
         assert!(h.current("d", socket));
     }
     isolated(run).await;
@@ -385,6 +454,150 @@ async fn a_busy_receipt_read_recovers_without_another_device_notification() {
         };
         let (result, ()) = tokio::join!(wait, release);
         assert_eq!(result.unwrap()["stopped"], true);
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn approval_survives_three_seconds_of_database_pressure_exactly_once() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let mut events = h.0.events.subscribe();
+        let mut frames = IncomingFrames::new(Round::default());
+        let mut hold = db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.cli_agent_requests IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let card = json!({"type":"cli.request","ref":"pi:test","id":"permission","tool":"Write","kind":"permission","summary":"test"});
+        let send = async {
+            h.receive_frame("d", socket, &mut frames, &mut card.clone())
+                .await
+                .unwrap();
+        };
+        let pressure = async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            hold.commit().await.unwrap();
+        };
+        timeout(Duration::from_secs(10), async {
+            tokio::join!(send, pressure)
+        })
+        .await
+        .unwrap();
+        let event = timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["type"], "requests");
+        assert_eq!(event["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(event["requests"][0]["id"], "permission");
+        h.receive_frame("d", socket, &mut frames, &mut card.clone())
+            .await
+            .unwrap();
+        frames.approvals.take().unwrap().finish().await.unwrap();
+        assert!(events.try_recv().is_err());
+        let cards =
+            h.0.store
+                .read(&h.0.job)
+                .await
+                .unwrap()
+                .cli_requests(Some(KEY), &h.0.cipher)
+                .await
+                .unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(h.current("d", socket));
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn exhausted_batch_retries_request_a_pinned_reset_and_reject_intervening_deltas() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["conversation".into()]);
+        let (send, rx) = mpsc::channel(4);
+        let (frames, mut ops) = mpsc::channel(2);
+        h.0.test_frames.set(frames).unwrap();
+        let mut events = h.0.events.subscribe();
+        let snapshot = |id: &str, reset: bool| json!({"type":"cli.items","view":"conversation","epoch":1,"reset":reset,"items":[{"id":id,"turnId":"turn","seq":1,"ts":1,"kind":"assistant"}]});
+        let mut hold = db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.cli_agent_conversation IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        send.try_send(snapshot("failed", true)).unwrap();
+        let run = h.history(KEY, socket, rx, Arc::new(Semaphore::new(1)));
+        let device = async {
+            let (d, target, op) = timeout(Duration::from_secs(15), ops.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((d.as_str(), target), ("d", socket));
+            assert_eq!(op["op"], "watch");
+            assert_eq!(op["args"], json!({"ref":"pi:test","view":"both"}));
+            hold.commit().await.unwrap();
+            send.try_send(snapshot("delta", false)).unwrap();
+            send.try_send(snapshot("recovered", true)).unwrap();
+            drop(send);
+        };
+        let (result, ()) = tokio::join!(run, device);
+        result.unwrap();
+        assert_eq!(events.try_recv().unwrap()["items"][0]["id"], "recovered");
+        assert!(events.try_recv().is_err());
+        assert!(ops.try_recv().is_err());
+        assert!(h.current("d", socket));
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn paged_reset_replaces_only_covered_turns_and_reclaims_an_abandoned_generation() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let base = json!({"type":"cli.items","view":"conversation","epoch":2,"reset":true,"items":[
+            {"id":"retain","turnId":"older","seq":1,"ts":1,"kind":"assistant"},
+            {"id":"remove","turnId":"current","seq":2,"ts":2,"kind":"assistant"}
+        ]});
+        history(&h, socket, base).await;
+        let mut items=(0..201).map(|i|json!({"id":format!("new-{i}"),"turnId":"current","ts":3,"seq":i+3,"kind":"assistant"})).collect::<Vec<_>>();
+        items[0]["turnInfo"] = json!({});
+        let mut page = json!({"type":"cli.items","view":"conversation","epoch":2,"more":true,"reset":true,"items":items});
+        let abandoned = PreparedHistory::prepare(page.clone(), &h.0.cipher).unwrap();
+        let mut tx = h.write(&h.0.job, &call()).await.unwrap();
+        tx.cli_connected("d", socket).await.unwrap();
+        assert_eq!(
+            tx.cli_history_batch(KEY, &abandoned, 0, None)
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        tx.commit().await.unwrap();
+        let old =
+            h.0.store
+                .read(&h.0.job)
+                .await
+                .unwrap()
+                .cli_page(KEY, None, true, &h.0.cipher)
+                .await
+                .unwrap();
+        assert_eq!(old["items"].as_array().unwrap().len(), 2);
+        page["items"][0]["id"] = json!("replacement");
+        h.persist_history("d", socket, KEY, page).await.unwrap();
+        let current =
+            h.0.store
+                .read(&h.0.job)
+                .await
+                .unwrap()
+                .cli_page(KEY, None, true, &h.0.cipher)
+                .await
+                .unwrap();
+        let rows = current["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 202);
+        assert_eq!(rows[0]["id"], "retain");
+        assert_eq!(rows[1]["id"], "replacement");
+        let generations:i64=sqlx::query_scalar("SELECT count(DISTINCT generation) FROM app.cli_agent_conversation WHERE wid=$1 AND session_key=$2")
+            .bind(db.wid).bind(KEY).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(generations, 1);
     }
     isolated(run).await;
 }
