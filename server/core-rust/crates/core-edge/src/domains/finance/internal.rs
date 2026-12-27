@@ -11,11 +11,18 @@ use core_domain::{
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Active {
-    session: Value,
-    issuer: Value,
-    subject: Value,
+    #[serde(deserialize_with = "required_session")]
+    session: Option<String>,
+    issuer: String,
+    subject: String,
     #[serde(default, deserialize_with = "explicit_delegation")]
     delegated: bool,
+}
+// No serde default here. Missing is malformed, explicit null is ordinary.
+fn required_session<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    serde::Deserialize::deserialize(d)
 }
 fn explicit_delegation<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -32,10 +39,15 @@ fn active_request(raw: &[u8]) -> Result<Active> {
         return Err(CoreError::Forbidden);
     }
     let req: Active = serde_json::from_str(text).map_err(|_| CoreError::Forbidden)?;
-    let valid = |v: &Value, max| field(v, max).is_ok_and(|s| !s.trim().is_empty());
+    let valid = |s: &str, max| {
+        !s.trim().is_empty() && s.encode_utf16().count() <= max && !s.chars().any(|c| c < ' ')
+    };
     if !valid(&req.issuer, 2048)
         || !valid(&req.subject, 250)
-        || ((req.delegated || !req.session.is_null()) && !valid(&req.session, 250))
+        || req
+            .session
+            .as_deref()
+            .map_or(req.delegated, |s| !valid(s, 250))
     {
         return Err(CoreError::Forbidden);
     }
@@ -58,14 +70,18 @@ pub(super) async fn active(
     call.check()?;
     let body = if req.delegated {
         let version = gateway
-            .active_finance_delegation(s(&req.session), s(&req.issuer), s(&req.subject))
+            .active_finance_delegation(
+                req.session.as_deref().ok_or(CoreError::Forbidden)?,
+                &req.issuer,
+                &req.subject,
+            )
             .await?;
         json!({"ok":true,"delegated":true,"version":version})
     } else {
         gateway
             .read()
             .await?
-            .finance_active(wid, req.session.as_str(), s(&req.issuer), s(&req.subject))
+            .finance_active(wid, req.session.as_deref(), &req.issuer, &req.subject)
             .await?;
         json!({"ok":true})
     };

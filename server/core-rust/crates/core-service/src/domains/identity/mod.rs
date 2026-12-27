@@ -327,7 +327,12 @@ fn parse_check(value: serde_json::Value) -> Result<(Principal, Option<Facts>)> {
 // Only an internally constructed delegated request carries this marker.
 #[derive(Clone)]
 struct DelegationReply;
-fn delegated_reply(raw: &[u8]) -> Result<serde_json::Value> {
+fn active_reply(raw: &[u8], delegated: bool) -> Result<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Ordinary {
+        ok: bool,
+    }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Proof {
@@ -335,7 +340,19 @@ fn delegated_reply(raw: &[u8]) -> Result<serde_json::Value> {
         delegated: bool,
         version: u64,
     }
-    if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+    let object = raw.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+    if !delegated {
+        if object
+            && matches!(
+                serde_json::from_slice::<Ordinary>(raw),
+                Ok(Ordinary { ok: true })
+            )
+        {
+            return Ok(serde_json::json!({"ok":true}));
+        }
+        return Err(CoreError::Forbidden);
+    }
+    if !object {
         return Err(CoreError::Unauthorized);
     }
     let p: Proof = serde_json::from_slice(raw).map_err(|_| CoreError::Unauthorized)?;
@@ -352,8 +369,8 @@ async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .await
         .map_err(|_| CoreError::Busy)?;
     let registry = request.uri().path() == services::REGISTRY;
-    let delegated = request.uri().path() == channel::ACTIVE
-        && request.extensions().get::<DelegationReply>().is_some();
+    let active = request.uri().path() == channel::ACTIVE;
+    let delegated = active && request.extensions().get::<DelegationReply>().is_some();
     let stock = !registry && channel::edge_path(request.uri().path());
     let receive = async move {
         let response = client
@@ -362,16 +379,29 @@ async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             .map_err(|_| CoreError::Busy)?;
         if stock {
             let status = response.status().as_u16();
+            if active && status != 200 {
+                return Err(match status {
+                    401 => CoreError::Unauthorized,
+                    409 => CoreError::Conflict,
+                    400 | 403 | 413 | 422 | 201..=299 => CoreError::Forbidden,
+                    _ => CoreError::Busy,
+                });
+            }
             let bytes = to_bytes(Body::new(response.into_body()), 128 * 1024)
                 .await
-                .map_err(|_| CoreError::Busy)?;
-            if delegated {
-                match status {
-                    200 => return delegated_reply(&bytes),
-                    401 => return Err(CoreError::Unauthorized),
-                    403 => return Err(CoreError::Forbidden),
-                    _ => (),
-                }
+                .map_err(|e| {
+                    use std::error::Error;
+                    if active
+                        && e.source()
+                            .is_some_and(|s| s.is::<http_body_util::LengthLimitError>())
+                    {
+                        CoreError::Forbidden
+                    } else {
+                        CoreError::Busy
+                    }
+                })?;
+            if active {
+                return active_reply(&bytes, delegated);
             }
             let data: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| CoreError::Busy)?;

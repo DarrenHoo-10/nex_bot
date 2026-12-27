@@ -996,8 +996,8 @@ impl Work<'_> {
             }
             Some(verified)
         } else {
-            self.recheck(row, proof.session.as_deref()).await?;
-            self.api.verify_binding(row).await?;
+            delegation::bounded(call, self.recheck(row, proof.session.as_deref())).await?;
+            delegation::bounded(call, self.api.verify_binding(row)).await?;
             None
         };
         if &self.tool_authority(req, row).await? != proof {
@@ -1034,7 +1034,7 @@ impl Finance {
             let row = if authority.delegation.is_some() {
                 initial
             } else {
-                w.live().await?
+                delegation::bounded(call, w.live()).await?
             };
             let generation = w.verify_tool(&req, &row, &authority, call).await?;
             store.validate(ctx, fence).await?;

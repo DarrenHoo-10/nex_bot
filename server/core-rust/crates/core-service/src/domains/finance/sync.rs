@@ -71,11 +71,22 @@ impl Work<'_> {
         if self.ctx.session().is_none() && !guard.due(&key) {
             return Err(error(503, "自动续期已暂缓，请稍后重试或手动检查连接器"));
         }
+        // Cancellation can drop the refresh future after its HTTP write.
+        // Preserve the existing refresh backoff in that case. It is independent
+        // of the still-unsent tools/call and never makes its result known.
+        struct Refresh<'a>(&'a mut Renewal, Option<String>);
+        impl Drop for Refresh<'_> {
+            fn drop(&mut self) {
+                if let Some(key) = self.1.take() {
+                    self.0.defer(key);
+                }
+            }
+        }
+        let mut refresh = Refresh(&mut guard, Some(key));
         let result = self.renew(&row).await;
-        if result.is_err() {
-            guard.defer(key)
-        } else {
-            *guard = Renewal::default()
+        if result.is_ok() {
+            refresh.1 = None;
+            *refresh.0 = Renewal::default();
         }
         result
     }

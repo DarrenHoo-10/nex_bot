@@ -132,16 +132,23 @@ impl VerifiedDelegation {
         if tx.fence() != &self.fence {
             return Err(CoreError::StaleFence);
         }
-        tx.lock_workflow().await?;
-        let p = &self.local;
-        if Snapshot::load(tx, &p.instance, &p.task, &p.session)
-            .await?
-            .local
-            != *p
-        {
-            return Err(CoreError::Conflict);
-        }
-        self.call.check()
+        // Consumers invoke this again in their own final write transaction.
+        // Cover time queued on the workflow and the gap before COMMIT too.
+        let call = self.call.clone();
+        tx.check_before_commit(Arc::new(move || call.check()));
+        bounded(&self.call, async {
+            tx.lock_workflow().await?;
+            let p = &self.local;
+            if Snapshot::load(tx, &p.instance, &p.task, &p.session)
+                .await?
+                .local
+                != *p
+            {
+                return Err(CoreError::Conflict);
+            }
+            Ok(())
+        })
+        .await
     }
     pub(super) fn same_local(&self, local: &LocalProof) -> bool {
         self.local == *local
@@ -175,15 +182,15 @@ impl Finance {
                     s(&snapshot.binding["subject"]),
                 )
             };
-            let generation = check().await?;
+            let generation = bounded(call, check()).await?;
             if generation == 0 {
                 return Err(CoreError::Unauthorized);
             }
-            self.verify_binding(&snapshot.original).await?;
+            bounded(call, self.verify_binding(&snapshot.original)).await?;
             if snapshot.original["lease"] != snapshot.binding["lease"] {
-                self.verify_binding(&snapshot.binding).await?;
+                bounded(call, self.verify_binding(&snapshot.binding)).await?;
             }
-            if check().await? != generation {
+            if bounded(call, check()).await? != generation {
                 return Err(CoreError::Unauthorized);
             }
             let proof = VerifiedDelegation {
