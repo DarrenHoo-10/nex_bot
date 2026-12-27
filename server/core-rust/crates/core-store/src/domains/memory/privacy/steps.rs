@@ -81,7 +81,6 @@ impl Step {
             "memory_content"
                 | "memory_documents"
                 | "assistant_memories"
-                | "message"
                 | "memory_document_versions"
         )
     }
@@ -96,23 +95,11 @@ impl Step {
         rule: &str,
         after: &str,
         limit: i64,
-        revisiting: bool,
     ) -> Result<(i64, String)> {
         // A cursor walks the indexed, stable target list. Each target
         // probes exactly one business PK. Avoid re-hashing or sorting 50k
         // candidates every eight writes, including the final partial slice.
-        let picked = if revisiting && self.table == "message" {
-            // A late message may sort before all previously erased rows.
-            // Walk the outstanding-message index instead of performing a
-            // fresh PK lookup for every already redacted row on that sweep.
-            r#"SELECT t.ctid AS pos,t.id AS k FROM app.message t
-                WHERE t.wid=app.current_wid() AND t.content IS DISTINCT FROM '[已遗忘]'
-                  AND t.id COLLATE "C">$3
-                  AND t.id IN (SELECT target_id FROM app.memory_pending_targets
-                    WHERE wid=app.current_wid() AND rule_id=$1 AND kind='messages')
-                ORDER BY t.id COLLATE "C" LIMIT $2 FOR UPDATE OF t"#
-                .to_owned()
-        } else if let Some(column) = self.key {
+        let picked = if let Some(column) = self.key {
             let (kind, rest) = self
                 .predicate
                 .strip_prefix(&format!("t.{column} IN (@"))
@@ -159,14 +146,11 @@ impl Step {
 }
 
 pub(super) const STEPS:&[Step]=&[
+    change("conversations","t.id IN (@conversations) AND t.title IS DISTINCT FROM '[已遗忘]'","title='[已遗忘]',version=t.version+1"),
     remove("conversation_note_item_history","t.bot_id IN (@bots)"),
     remove("conversation_note_item_history","jsonb_build_array(t.conversation_id,t.item_id)::text IN (@editors)").named("conversation_note_item_history_1"),
     remove("conversation_note_items","t.bot_id IN (@bots)"),
     remove("conversation_note_items","jsonb_build_array(t.conversation_id,t.id)::text IN (@editors)").named("conversation_note_items_1"),
-    remove("conversation_handovers","t.bot_id IN (@bots)"),
-    remove("conversation_handovers","t.conversation_id IN (@conversations)").named("conversation_handovers_1"),
-    remove("conversation_handovers","t.conversation_id IN (SELECT conversation_id FROM app.message WHERE id IN (@messages))").named("conversation_handovers_2"),
-    change("conversations","t.id IN (@conversations) AND t.title IS DISTINCT FROM '[已遗忘]'","title='[已遗忘]',version=t.version+1"),
     change("agent_routines","t.id IN (SELECT routine_id FROM app.routine_origins WHERE task_id IN (@tasks))
         AND (t.name<>'[已遗忘]' OR t.prompt<>'[已遗忘]' OR t.enabled<>0 OR t.next_due_at IS NOT NULL)",
         "name='[已遗忘]',prompt='[已遗忘]',enabled=0,next_due_at=NULL,version=t.version+1"),
@@ -226,7 +210,6 @@ pub(super) const STEPS:&[Step]=&[
     remove("assistant_memory_imports","t.bot_id IN (@bots)"),
     remove("assistant_memory_steps","t.bot_id IN (@bots)"),
     remove("memory_work","t.bot_id IN (@bots)"),
-    remove("context_checkpoints","t.bot_id IN (@bots)"),
     change("assistant_memory_settings","t.bot_id IN (@bots) AND (t.consolidated_at<>0 OR t.profile_at<>0)",
         "version=t.version+1,consolidated_at=0,profile_at=0"),
     change("workspace_memory_versions","t.memory_id IN (@workspaceMemories) AND (t.content<>'' OR t.title<>'[已遗忘]' OR t.tags_json<>'[]')",
@@ -253,31 +236,4 @@ pub(super) const STEPS:&[Step]=&[
         "title='[已遗忘]',description='',slug='redacted-'||substr(encode(sha256(convert_to(t.id,'UTF8')),'hex'),1,16),version=t.version+1,updated_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint").named("book_metadata"),
     change("kb_books","t.index_document_id IN (@documents)",
         "index_document_id=(SELECT id FROM app.memory_documents d WHERE d.wid=t.wid AND d.book_id=t.id AND d.status='active' AND d.id NOT IN (@documents) ORDER BY page_order,created_at,legacy_seq LIMIT 1),version=t.version+1,updated_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint").named("book_index"),
-    change("session_checkpoint","t.conversation_id IN (@conversations) AND (t.summary_id IS NOT NULL OR t.first_kept<>0
-        OR EXISTS(SELECT FROM app.conversation_inputs i WHERE i.id=ANY(t.pending_input_ids) AND i.task_id IN (@tasks)))",
-        "summary_id=NULL,first_kept=0,privacy_epoch=(SELECT privacy_epoch+1 FROM app.sync_head),
-         pending_input_ids=ARRAY(SELECT unnest(t.pending_input_ids) EXCEPT SELECT id FROM app.conversation_inputs WHERE task_id IN (@tasks))"),
-    change("chat_dispatch","t.task_id IN (@tasks) AND t.stream_text<>''","stream_text=''"),
-    change("tasks","t.id IN (@tasks) AND (t.objective IS DISTINCT FROM '[已遗忘]' OR t.result_summary IS DISTINCT FROM '[已遗忘]')",
-        "objective='[已遗忘]',result_summary='[已遗忘]'").key("id"),
-    change("runtime_input_deliveries","t.input_id IN (SELECT id FROM app.conversation_inputs WHERE task_id IN (@tasks)) AND (t.status<>'discarded' OR t.consumed_at IS NOT NULL)",
-        "status='discarded',consumed_at=NULL"),
-    change("conversation_inputs","t.task_id IN (@tasks) AND (t.status<>'discarded' OR t.content_json<>'{}' OR t.discarded_reason IS DISTINCT FROM 'privacy')",
-        "content_json='{}',status='discarded',discarded_reason='privacy'"),
-    change("transcript","t.task_id IN (@tasks) AND (t.content<>'[已遗忘]' OR t.stream_progress IS NOT NULL)","content='[已遗忘]',stream_progress=NULL"),
-    change("agent_journal","t.task_id IN (@tasks) AND (t.objective IS DISTINCT FROM '[已遗忘]' OR t.result IS DISTINCT FROM '[已遗忘]')",
-        "objective='[已遗忘]',result='[已遗忘]'"),
-    change("a2a_messages","(t.parent_task_id IN (@tasks) OR t.child_task_id IN (@tasks)) AND (t.payload<>'{}' OR t.result IS NOT NULL)",
-        "payload='{}',result=NULL"),
-    change("tool_calls","t.task_id IN (@tasks) AND (t.arguments_json<>'{}' OR t.canonical_envelope<>'{}' OR t.result_json IS DISTINCT FROM 'null'
-        OR t.authorization_snapshot_json IS NOT NULL OR t.result_artifact_id IS NOT NULL OR t.retention_stage<>2)",
-        "arguments_json='{}',canonical_envelope='{}',result_json='null',authorization_snapshot_json=NULL,result_artifact_id=NULL,retention_stage=2"),
-    change("agent_topic_inputs","(t.task_id IN (@tasks) OR t.message_id IN (@messages)) AND (t.content<>'[已遗忘]' OR t.status='pending')",
-        "content='[已遗忘]',status=CASE WHEN t.status='pending' THEN 'cancelled' ELSE t.status END"),
-    change("session_event","t.kind NOT IN ('session_start','branch','redaction') AND (t.source_ref IN (@messages) OR t.source_ref IN (SELECT 'message:'||v FROM (@messages) m(v))
-        OR EXISTS(SELECT FROM app.chat_provenance p WHERE p.task_id IN (@tasks) AND p.conversation_id=t.conversation_id AND p.event_id=t.event_id)
-        OR (t.conversation_id IN (@conversations) AND (t.kind IN ('summary','handover') OR NOT EXISTS(SELECT FROM app.chat_provenance p WHERE p.conversation_id=t.conversation_id AND p.event_id=t.event_id))))",
-        "source_ref=NULL,kind='redaction',payload=jsonb_build_object('event_ids',jsonb_build_array(t.event_id),'reason','forgotten','privacy_epoch',(SELECT privacy_epoch+1 FROM app.sync_head))"),
-    remove("pending_tool","t.conversation_id IN (@conversations) AND EXISTS(SELECT FROM app.session_event e WHERE e.wid=t.wid AND e.conversation_id=t.conversation_id AND e.event_id=t.event_id AND e.kind='redaction')"),
-    change("message","t.id IN (@messages) AND t.content IS DISTINCT FROM '[已遗忘]'","content='[已遗忘]'").key("id"),
 ];

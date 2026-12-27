@@ -15,7 +15,9 @@ ALTER TABLE app.memory_forget_retry ADD COLUMN last_failure bigint,
 -- Invalidate cached projections as soon as the barrier commits.
 CREATE TRIGGER memory_rule_private AFTER INSERT ON app.memory_forget_rules
  FOR EACH ROW EXECUTE FUNCTION app.privacy_event();
-CREATE INDEX memory_task_message_page ON app.message(wid,id COLLATE "C") WHERE content IS DISTINCT FROM '[已遗忘]';
+-- Bind the generation to its exact D07 receipts, never another bot's job.
+ALTER TABLE app.memory_forget_rules ADD COLUMN chat_jobs text[] NOT NULL DEFAULT '{}',
+ ADD COLUMN chat_bound boolean NOT NULL DEFAULT false;
 CREATE INDEX memory_erased_messages ON app.message(wid,task_id,id) WHERE task_id IS NOT NULL;
 
 
@@ -78,6 +80,9 @@ SELECT f.wid,f.id AS rule_id,g.kind,g.id AS target_id FROM app.memory_forget_rul
     UNION ALL SELECT 'episodes',id FROM episodes
     UNION ALL SELECT 'conversations',conversation_id FROM app.tasks
        WHERE wid=f.wid AND id IN (SELECT id FROM ids WHERE kind='tasks')
+    UNION ALL SELECT 'conversations',conversation_id FROM app.message
+       WHERE wid=f.wid AND id IN (SELECT target_id FROM app.memory_pending_targets
+         WHERE wid=f.wid AND rule_id=f.id AND kind='messages')
     UNION ALL SELECT 'editors',jsonb_build_array(conversation_id,item_id)::text FROM app.conversation_note_item_history
        WHERE wid=f.wid AND (task_id IN (SELECT id FROM ids WHERE kind='tasks') OR edited_by_task_id IN (SELECT id FROM ids WHERE kind='tasks'))
     UNION ALL SELECT 'editors',jsonb_build_array(conversation_id,id)::text FROM app.conversation_note_items
@@ -136,21 +141,6 @@ CREATE OR REPLACE VIEW app.memory_blocked WITH (security_invoker=true) AS
  WHERE wid=app.current_wid() AND kind NOT IN ('conversations','editors','mirrors')
  UNION ALL SELECT 'documents',target_id FROM app.memory_pending_targets
  WHERE wid=app.current_wid() AND kind='mirrors';
-
--- Read-side contract. A task can arrive after its rule during import. Bind
--- these edges at read time so neither import order nor a late message can
--- expose a task's content before the next independent freeze.
-CREATE VIEW app.memory_pending_keys WITH (security_invoker=true) AS
- SELECT CASE kind WHEN 'bots' THEN 'bot' WHEN 'tasks' THEN 'task' WHEN 'messages' THEN 'message'
-    WHEN 'editors' THEN 'editor' ELSE 'conversation' END AS kind,target_id AS id
- FROM app.memory_pending_targets WHERE wid=app.current_wid()
- AND kind IN ('bots','tasks','messages','conversations','editors')
- UNION ALL SELECT 'conversation',t.conversation_id FROM app.memory_pending_targets p
- JOIN app.tasks t ON t.wid=p.wid AND t.id=p.target_id
- WHERE p.wid=app.current_wid() AND p.kind='tasks'
- UNION ALL SELECT 'message',m.id FROM app.memory_pending_targets p
- JOIN app.message m ON m.wid=p.wid AND m.task_id=p.target_id
- WHERE p.wid=app.current_wid() AND p.kind='tasks';
 
 -- After the last page of a decision history, the next phase destroys
 -- the note text used to match individual lines. Seal that history until

@@ -59,7 +59,7 @@ async fn ten_thousand_automatic_memories_under_forced_rls() {
             if pending==1 {
                 let mut tx=store.write(&ctx,&fence).await.unwrap();
                 // One blocked source hides its leaf and the topic citing it.
-                tx.queue_forget(&JournalEntry{id:"blocked".into(),plan:ForgetPlan{messages:vec!["s2001".into()],..Default::default()}}).await.unwrap();
+                tx.queue_forget(&JournalEntry{id:"blocked".into(),plan:ForgetPlan{messages:vec!["s2001".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
                 tx.commit().await.unwrap();
             }
             let mut tx=store.read(&ctx).await.unwrap();
@@ -187,7 +187,7 @@ async fn fifty_thousand_dense_candidates_are_authorized_before_return() {
             store.renew(&ctx,&fence).await.unwrap();
             if pending{
                 let mut tx=store.write(&ctx,&fence).await.unwrap();
-                tx.queue_forget(&JournalEntry{id:"blocked".into(),plan:ForgetPlan{messages:vec!["s10001".into()],..Default::default()}}).await.unwrap();
+                tx.queue_forget(&JournalEntry{id:"blocked".into(),plan:ForgetPlan{messages:vec!["s10001".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
                 tx.commit().await.unwrap();
             }
             let mut tx=store.read(&ctx).await.unwrap();

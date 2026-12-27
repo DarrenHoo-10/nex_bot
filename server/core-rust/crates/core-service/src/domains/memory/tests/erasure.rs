@@ -30,6 +30,9 @@ impl Hooks<PgRead, PgWrite> for Local {
                 assert_eq!(ids, ["t1"]);
                 Box::pin(async { Ok(()) })
             }
+            Change::RevokeMessages { bot, ids, .. } => {
+                Box::pin(async move { tx.memory_revoke_messages(bot, ids).await })
+            }
             _ => panic!("unexpected chat effect"),
         }
     }
@@ -65,7 +68,7 @@ impl Hooks<PgRead, PgWrite> for Local {
         panic!("local export needs no external hook")
     }
     fn group_execution<'a>(&'a self, tx: &'a mut PgRead, conv: &'a str) -> Pending<'a, bool> {
-        panic!("local export needs no external hook")
+        Box::pin(async { Ok(false) })
     }
     fn external<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, bool> {
         panic!("local export needs no external hook")
@@ -95,6 +98,40 @@ impl Hooks<PgRead, PgWrite> for Local {
         content: &'a str,
     ) -> Pending<'a, String> {
         panic!("local export needs no external hook")
+    }
+}
+
+use core_domain::domains::jobs as job_domain;
+
+impl job_domain::Reader<PgRead> for Local {
+    fn context<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a str,
+    ) -> Pending<'a, job_domain::ToolContext> {
+        panic!("unexpected tool context")
+    }
+    fn worker_tasks<'a>(&'a self, _: &'a mut PgRead) -> Pending<'a, Vec<String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn facts<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+    ) -> Pending<'a, job_domain::Facts> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+    fn transcript<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a str,
+    ) -> Pending<'a, job_domain::Transcript> {
+        panic!("unexpected transcript")
+    }
+    fn visual<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<(String, Value)>> {
+        panic!("unexpected visual")
     }
 }
 
@@ -176,6 +213,19 @@ async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFenc
             "{pool:?}"
         );
     }
+    assert!(
+        !json!(read.routines().await.unwrap())
+            .to_string()
+            .contains("清除样本")
+    );
+    assert!(
+        !read
+            .job_snapshot(&Local)
+            .await
+            .unwrap()
+            .to_string()
+            .contains("清除样本")
+    );
     let context = read.memory_core(OWNER, "b").await.unwrap();
     assert!(!context.to_string().contains("清除样本"));
     let reader = LibraryBridge {
@@ -211,8 +261,55 @@ async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFenc
     };
     assert!(matches!(
         tx.message_action("export", selection, &Local).await,
-        Err(CoreError::Legacy { message, .. }) if message == "选中的消息已变化"
+        Err(CoreError::Legacy { message, .. }) if matches!(message.as_ref(),"选中的消息已变化"|"选中的消息已删除")
     ));
+}
+
+#[tokio::test]
+async fn chat_withdrawal_rolls_back_with_the_rule_and_survives_replay() {
+    isolated(|db|async move {
+        let store=db.store().await;
+        let auth=Auth(db.wid);
+        let parts=Request::get("/api/memory").header("authorization","owner").body(()).unwrap().into_parts().0;
+        let ctx=auth.authorize(RouteId("/api/memory"),&parts,&call()).await.unwrap();
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,r#"
+            INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
+            INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES(app.current_wid(),'b','local-owner',3);
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES(app.current_wid(),'chat','b','local-owner','open','旧标题');
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,objective,created_at,deadline_at,ended_at)
+              VALUES(app.current_wid(),'t','b','local-owner','chat','succeeded','旧正文',1,5,2);
+            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms,task_id)
+              VALUES(app.current_wid(),'m1','b','local-owner',1,'chat','user','message','src1','旧正文',1,'t'),
+                    (app.current_wid(),'m2','b','local-owner',2,'chat','user','message','src2','保留消息',2,NULL)"#).await;
+        let entry=JournalEntry{id:"j".into(),plan:ForgetPlan{messages:vec!["m1".into()],tasks:vec!["t".into()],..Default::default()}};
+        let cleanup=Cleanup::default();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.queue_forget(&entry,Some(&Local),Some(&cleanup)).await.unwrap();
+        drop(tx);
+        let mut read=store.read(&ctx).await.unwrap();
+        assert!(read.search_history("b","message:m1",&Local).await.unwrap().to_string().contains("旧正文"));
+        drop(read);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.queue_forget(&entry,Some(&Local),Some(&cleanup)).await.unwrap();
+        tx.commit().await.unwrap();
+        // Existing jobs must not use the supplied hooks again.
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.replay_memory_entry(&entry,None,None).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        assert_eq!(read.search_history("b","message:m1",&Local).await.unwrap(),json!([]));
+        assert!(read.search_history("b","message:m2",&Local).await.unwrap().to_string().contains("保留消息"));
+        let state:(i64,i64,i64,i64)=sqlx::query_as("SELECT
+            (SELECT count(*) FROM app.memory_forgotten_tasks WHERE task_id='t'),
+            (SELECT count(*) FROM app.message_deletion_jobs WHERE id LIKE 'memory:%' AND message_ids::jsonb ? 'm1'),
+            (SELECT count(*) FROM app.message_deletion_jobs WHERE id NOT LIKE 'memory:%'),
+            (SELECT count(*) FROM app.conversations WHERE title='旧标题')")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(state,(1,1,1,0));
+    }).await;
 }
 
 #[tokio::test]
@@ -273,13 +370,30 @@ async fn run_erasure(size: usize) {
               FROM generate_series({n},{end}) i",end=n+99)).await;
         }
         db.seed(&store,&ctx,&fence,r#"INSERT INTO app.session_event(wid,conversation_id,seq,event_id,schema_version,kind,payload,created_ms)
-            VALUES(app.current_wid(),'chat',1,'e1',1,'summary','{"summary":"清除样本"}',1)"#).await;
+            VALUES(app.current_wid(),'chat',0,'start',1,'session_start','{"model":"model"}',0);
+          INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref)
+            VALUES(app.current_wid(),'chat',1,'answer','start',1,'assistant','{"content":[{"type":"text","text":"清除样本"}]}',1,'message:m1'),
+                  (app.current_wid(),'chat',2,'e1','answer',1,'summary','{"from":1,"through":1,"content":[{"type":"text","text":"清除样本"}]}',2,NULL);
+          INSERT INTO app.session_branch VALUES(app.current_wid(),'chat','main','start','e1');
+          INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,summary_id,model,pending_input_ids)
+            VALUES(app.current_wid(),'chat',2,'e1','e1','model','{}');
+          INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+            VALUES(app.current_wid(),'routine','b','清除样本','清除样本','interval',600000,'UTC',0,NULL,1,1,'monitor');
+          INSERT INTO app.routine_origins VALUES(app.current_wid(),'routine','t2');
+          INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
+            VALUES(app.current_wid(),'job','b','chat','清除样本','{}','test',1);
+          INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
+            VALUES(app.current_wid(),'report','job','t2','ready','清除样本',1,'m2',1)"#).await;
         sqlx::query("ANALYZE app.tasks,app.message,app.assistant_memories,app.memory_documents,app.memory_content,app.memory_document_versions")
             .execute(&db.admin).await.unwrap();
         store.renew(&ctx,&fence).await.unwrap();
         let folder=std::env::temp_dir().join(format!("d27-pages-{}",Uuid::new_v4()));
         tokio::fs::create_dir(&folder).await.unwrap();
         let cfg=config(folder.join("journal"));
+        let mut before=store.read(&ctx).await.unwrap();
+        assert!(json!(before.routines().await.unwrap()).to_string().contains("清除样本"));
+        assert!(before.job_snapshot(&Local).await.unwrap().to_string().contains("清除样本"));
+        drop(before);
         let baseline=read_cost(&store,&ctx).await;
         let mut selector=json!({"botId":"b","query":"清除样本"});
         let started=Instant::now();
@@ -297,7 +411,8 @@ async fn run_erasure(size: usize) {
         let temp=background::prepare(&cfg,&vec![entry.clone()]).await.unwrap();
         let start=Instant::now();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.stage_reviewed_forget(&review).await.unwrap();
+        let cleanup=Cleanup::default();
+        tx.stage_reviewed_forget(&review,Some(&Local),Some(&cleanup)).await.unwrap();
         tx.commit().await.unwrap();
         durations.push(start.elapsed());
         let (guard,published)=background::publish(&cfg,guard,temp).await.unwrap();
@@ -310,7 +425,6 @@ async fn run_erasure(size: usize) {
         check_hidden(&store,&ctx,&fence).await;
         let pending=read_cost(&store,&ctx).await;
         eprintln!("D27 read size={size} median_ms (document, note, message, memory) idle={baseline:?} pending={pending:?}");
-        let cleanup=Cleanup::default();
         let mut interrupted=0;
         let mut late=false;
         let mut reads=1;
@@ -379,6 +493,11 @@ async fn run_erasure(size: usize) {
             if duration>Duration::from_millis(250){eprintln!("D27 slow size={size} page={committed} phase={last_phase} time={duration:?}");}
             if duration>peak.0 {peak=(duration,last_phase.to_string());}
             last_phase=state["phase"].clone();
+            // The old D07 finishes synchronously. On paged D07 let its
+            // independent worker finish before D27's terminal verification.
+            if state["phase"]=="chat" {
+                drain_chat(&store,&ctx,&fence).await;
+            }
             durations.push(duration);
             committed+=1;
             if committed==1 {
@@ -393,10 +512,14 @@ async fn run_erasure(size: usize) {
             }
             if committed%50==0 {eprintln!("D27 erasure pages={committed} phase={}",state["phase"]);}
             if state["status"]=="completed"{break}
-            if !late && state["phase"]=="message" {
+            if !late && committed==6 {
                 late=true;
-                // Sort the late arrival before the committed cursor. A
-                // second fresh message from this bot is outside the rule.
+                // A new run in the same conversation can also settle while
+                // erasure is still pending. Then simulate a late old write.
+                db.seed(&store,&ctx,&fence,"DO $$ BEGIN
+                    UPDATE app.tasks SET status='succeeded',ended_at=200 WHERE id='fresh-task' AND status='running';
+                    IF NOT FOUND THEN RAISE EXCEPTION 'fresh task lost'; END IF;
+                END $$").await;
                 let write=db.seed(&store,&ctx,&fence,"INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms,task_id)
                     VALUES(app.current_wid(),'0-late','b','local-owner',60002,'chat','user','message','late','清除样本',10001,'t1'),
                           (app.current_wid(),'new','b','local-owner',60003,'chat','user','message','new','新内容',10002,NULL)");
@@ -417,7 +540,7 @@ async fn run_erasure(size: usize) {
         assert_eq!(cleanup.0.load(std::sync::atomic::Ordering::Relaxed),2);
         let totals:(i64,i64,i64,i64,i64,i64,i64)=sqlx::query_as("SELECT
            (SELECT count(*) FROM app.message WHERE content='[已遗忘]'),
-           (SELECT count(*) FROM app.tasks WHERE objective='[已遗忘]' AND result_summary='[已遗忘]'),
+           (SELECT count(*) FROM app.tasks WHERE objective='[已遗忘]' AND result_summary IS NULL),
            (SELECT count(*) FROM app.assistant_memories),
            (SELECT count(*) FROM app.memory_content WHERE content<>''),
            (SELECT count(*) FROM app.memory_document_versions WHERE content<>''),
@@ -430,7 +553,11 @@ async fn run_erasure(size: usize) {
         db.seed(&store,&ctx,&fence,"DO $$ BEGIN
             IF EXISTS(SELECT FROM app.memory_pending_targets) OR EXISTS(SELECT FROM app.memory_vectors)
                 OR EXISTS(SELECT FROM app.assistant_topics) OR EXISTS(SELECT FROM app.workspace_memories WHERE content<>'')
-                OR EXISTS(SELECT FROM app.tool_calls WHERE arguments_json<>'{}') THEN RAISE EXCEPTION 'leftover material'; END IF;
+                OR EXISTS(SELECT FROM app.tool_calls WHERE arguments_json<>'{}')
+                OR EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%清除样本%')
+                OR EXISTS(SELECT FROM app.agent_routines WHERE prompt='清除样本')
+                OR EXISTS(SELECT FROM app.agent_job_reports WHERE summary='清除样本')
+                OR EXISTS(SELECT FROM app.agent_jobs WHERE title='清除样本') THEN RAISE EXCEPTION 'leftover material'; END IF;
         END $$").await;
         tokio::fs::remove_file(&cfg.journal).await.unwrap();
         tokio::fs::remove_dir(folder).await.unwrap();
@@ -473,4 +600,8 @@ async fn read_cost(store: &PgStore, ctx: &WorkspaceContext) -> Vec<f64> {
         medians.push(times[2].as_secs_f64() * 1000.);
     }
     medians
+}
+
+async fn drain_chat(_store: &PgStore, _ctx: &WorkspaceContext, _fence: &WriteFence) {
+    panic!("synchronous D07 left an unfinished withdrawal");
 }

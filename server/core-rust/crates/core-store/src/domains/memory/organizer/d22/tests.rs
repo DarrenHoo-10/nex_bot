@@ -214,7 +214,7 @@ async fn pending_forget_drops_material_and_never_submits_it_to_the_model() {
                 messages: vec!["msg".into()],
                 ..Default::default()
             },
-        })
+        },None,Some(&crate::domains::memory::tests::FixtureCleanup))
         .await
         .unwrap();
         tx.commit().await.unwrap();

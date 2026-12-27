@@ -5,6 +5,12 @@ bot_tasks AS (SELECT * FROM app.tasks WHERE owner_user_id=$1),
 messages AS MATERIALIZED (SELECT id,bot_id,task_id,source_key FROM app.message WHERE owner_id=$1),
 docs AS (SELECT * FROM app.memory_documents WHERE workspace_id='personal' AND owner_user_id=$1),
 target AS (SELECT lower(normalize($3,NFKC)) AS q),
+hits AS MATERIALIZED (SELECT unnest($5::text[]) id),
+kept AS MATERIALIZED (
+ SELECT j.kept_bot_id,m.id FROM app.agent_jobs j
+ CROSS JOIN LATERAL (VALUES ('job-kept:'||j.kept_bot_id),('job-kept-page:'||j.kept_bot_id)) source(k)
+ JOIN messages m ON m.source_key=source.k WHERE j.kept_bot_id IS NOT NULL
+),
 matched AS (
  SELECT m.id,m.kind,m.refs_json FROM app.assistant_memories m,target WHERE m.bot_id=$2 AND $4::text IS NULL
  AND (strpos(lower(normalize(title,NFKC)),q)>0 OR strpos(lower(normalize(content,NFKC)),q)>0)
@@ -14,7 +20,13 @@ matched AS (
    strpos(lower(normalize(concat_ws(E'\n',d.title,c.content,d.summary,d.page_slug),NFKC)),q)>0 OR
    EXISTS(SELECT FROM app.memory_document_versions v WHERE v.document_id=d.id AND
      strpos(lower(normalize(v.title||E'\n'||v.content,NFKC)),q)>0)))
- UNION SELECT 'msg',unnest($5::text[])
+ -- Hits were selected under this same owner/bot snapshot. Only
+ -- their outgoing edges participate in recursion. Keep their IDs in
+ -- the caller until the final merge, even for a taskless message.
+ UNION SELECT 'bot',$2 WHERE cardinality($5)>0
+ UNION SELECT 'task',m.task_id FROM messages m WHERE m.id IN (SELECT id FROM hits)
+ UNION SELECT 'task',u.task_id FROM app.assistant_memory_uses u
+   WHERE u.message_id NOT LIKE 'episode:%' AND u.message_id IN (SELECT id FROM hits)
  UNION SELECT 'episode','episode:'||id FROM app.conversation_episodes,target WHERE $4 IS NULL AND bot_id=$2
     AND strpos(lower(normalize(concat_ws(E'\n',title,summary,open_items),NFKC)),q)>0
  UNION SELECT 'topic',id FROM matched WHERE kind='topic'
@@ -25,11 +37,19 @@ matched AS (
    AND (strpos(lower(normalize(concat_ws(E'\n',n.title,n.content,n.tags_json),NFKC)),q)>0 OR
    EXISTS(SELECT FROM app.workspace_memory_versions v WHERE v.memory_id=n.id
    AND strpos(lower(normalize(concat_ws(E'\n',v.title,v.content,v.tags_json),NFKC)),q)>0))
+), named AS MATERIALIZED (
+ SELECT id,bot_id,task_id FROM messages
+ WHERE id IN (SELECT k FROM seeds WHERE kind='msg' UNION ALL SELECT id FROM kept)
 ), links(src,a,dst,b) AS MATERIALIZED (
- SELECT 'msg',id,'task',task_id FROM messages WHERE bot_id=$2
- UNION ALL SELECT 'msg',id,'bot',bot_id FROM messages
+ SELECT 'msg',id,'task',task_id FROM named WHERE bot_id=$2
+ UNION ALL SELECT 'msg',id,'bot',bot_id FROM named
  UNION ALL SELECT 'episode','episode:'||id,'bot',bot_id FROM app.conversation_episodes
- UNION ALL SELECT 'task',task_id,'msg',id FROM messages
+ -- Collapse task -> message -> bot / consumer. The only other
+ -- outbound edge returns to the same task. Expand the terminal
+ -- message IDs once, after the fixed point, not at every hop.
+ UNION ALL SELECT DISTINCT 'task',task_id,'bot',bot_id FROM messages WHERE task_id IS NOT NULL
+ UNION ALL SELECT 'task',m.task_id,'task',u.task_id FROM messages m JOIN app.assistant_memory_uses u
+   ON u.message_id=m.id WHERE m.task_id IS NOT NULL AND u.message_id NOT LIKE 'episode:%'
  UNION ALL SELECT 'task',id,'bot',bot_id FROM bot_tasks
  UNION ALL SELECT 'bot',bot_id,'task',id FROM bot_tasks WHERE ended_at IS NULL
  UNION ALL SELECT 'task',parent_task_id,'task',task_id FROM app.memory_task_dependencies
@@ -48,10 +68,12 @@ matched AS (
  UNION ALL SELECT 'job',id,'kept',kept_bot_id FROM app.agent_jobs
  UNION ALL SELECT 'task',m.task_id,'kept',j.kept_bot_id FROM app.agent_jobs j JOIN messages m ON m.source_key='job-keep:'||j.kept_bot_id
  UNION ALL SELECT 'kept',kept_bot_id,'bot',kept_bot_id FROM app.agent_jobs
- UNION ALL SELECT 'kept',j.kept_bot_id,'msg',m.id FROM app.agent_jobs j JOIN messages m
-   ON m.source_key IN ('job-kept:'||j.kept_bot_id,'job-kept-page:'||j.kept_bot_id)
+ UNION ALL SELECT 'kept',kept_bot_id,'msg',id FROM kept
 ), reached(kind,k) AS (
  SELECT * FROM seeds WHERE k IS NOT NULL UNION
  SELECT l.dst,l.b FROM links l JOIN reached r ON r.kind=l.src AND r.k=l.a WHERE l.b IS NOT NULL
 )
-SELECT kind,array_agg(k ORDER BY k COLLATE "C") FROM reached GROUP BY kind
+SELECT kind,array_agg(k ORDER BY k COLLATE "C") FROM (
+ SELECT kind,k FROM reached
+ UNION ALL SELECT 'msg',id FROM messages WHERE task_id IN (SELECT k FROM reached WHERE kind='task')
+) expanded GROUP BY kind

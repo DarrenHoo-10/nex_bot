@@ -251,7 +251,7 @@ async fn exact_source_policy_digest_and_forgetting_are_rechecked() {
                 messages: vec!["msg".into()],
                 ..Default::default()
             },
-        })
+        },None,Some(&crate::domains::memory::tests::FixtureCleanup))
         .await
         .unwrap();
         tx.commit().await.unwrap();

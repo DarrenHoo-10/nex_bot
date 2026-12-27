@@ -93,7 +93,7 @@ async fn journal_receipts_match_the_generation_and_never_emit_twice() {
         for published in [false, true] {
             entry.id = id();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.prepare_memory_intent("fixture", &v, &entry)
+            tx.prepare_memory_intent("fixture", &v, &entry, None, Some(&FixtureCleanup))
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
@@ -151,13 +151,16 @@ async fn journal_receipts_match_the_generation_and_never_emit_twice() {
             );
             if !published {
                 assert!(matches!(
-                    tx.queue_forget(&entry).await,
+                    tx.queue_forget(&entry, None, Some(&FixtureCleanup)).await,
                     Err(CoreError::Conflict)
                 ));
-                tx.replay_memory_entry(&entry).await.unwrap();
+                tx.replay_memory_entry(&entry, None, Some(&FixtureCleanup))
+                    .await
+                    .unwrap();
                 assert!(tx.pending_forget().await.unwrap().is_empty());
                 assert!(matches!(
-                    tx.replay_memory_entry(&bad).await,
+                    tx.replay_memory_entry(&bad, None, Some(&FixtureCleanup))
+                        .await,
                     Err(CoreError::Conflict)
                 ));
             }
@@ -184,7 +187,7 @@ async fn journal_and_causal_closure() {
     let cipher=WorkspaceCipher::from_workspace_key(&[7;32]).unwrap();
     let encrypted=cipher.encrypt_json(&vec![JournalEntry{id:"j".into(),plan:p}]).unwrap();
     let mut tx=store.write(&ctx,&fence).await.unwrap();
-    tx.import_forget_journal(&cipher,&encrypted).await.unwrap();
+    tx.import_forget_journal(&cipher,&encrypted,None,Some(&FixtureCleanup)).await.unwrap();
     tx.commit().await.unwrap();
     let reader=Reader{owner:"fixture",bot:"b",public:false,search_allowed:true};
     assert!(store.read(&ctx).await.unwrap().memory_index(&reader,None).await.unwrap().is_empty());
@@ -210,7 +213,7 @@ async fn journal_and_causal_closure() {
     tx.commit().await.unwrap();
     complete_rule(&store,&ctx,&fence,"j").await;
     let mut tx=store.write(&ctx,&fence).await.unwrap();
-    tx.import_forget_journal(&cipher,&encrypted).await.unwrap();
+    tx.import_forget_journal(&cipher,&encrypted,None,Some(&FixtureCleanup)).await.unwrap();
     assert!(tx.pending_forget().await.unwrap().is_empty());
     tx.commit().await.unwrap();
     let mut tx=store.read(&ctx).await.unwrap();
@@ -581,8 +584,39 @@ async fn complete_rule(
     panic!("small rule did not converge");
 }
 
-struct FixtureCleanup;
+pub(super) struct FixtureCleanup;
 impl ForgetHooks<PgWrite> for FixtureCleanup {
+    // Synthetic D07 for store fixtures, including orphan tasks from a
+    // historical journal. Service integration exercises the real port.
+    fn revoke_chat<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        scope: ChatScope<'a>,
+        _: Option<&'a crate::domains::conversations::Services>,
+    ) -> Reply<'a, Option<String>> {
+        Box::pin(async move {
+            let key = id();
+            exec!(
+                tx,
+                "INSERT INTO app.memory_forgotten_tasks(wid,task_id)
+              SELECT app.current_wid(),unnest($1::text[]) ON CONFLICT DO NOTHING",
+                scope.tasks
+            );
+            exec!(
+                tx,
+                "DELETE FROM app.conversation_handovers WHERE conversation_id=ANY($1)",
+                scope.conversations
+            );
+            exec!(
+                tx,
+                "UPDATE app.message SET content='[已遗忘]' WHERE id=ANY($1)",
+                scope.messages
+            );
+            exec!(tx,"INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at,completed_at)
+              VALUES(app.current_wid(),$1,$2,$3,1,2)",&key,scope.bot,json!(scope.messages).to_string());
+            Ok(Some(key))
+        })
+    }
     fn redact_page<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -665,10 +699,14 @@ async fn pending_plan_hides_only_affected_rows_and_mirrors() {
             messages: vec!["msg".into()],
             ..Default::default()
         };
-        tx.queue_forget(&JournalEntry {
-            id: "blocked".into(),
-            plan: p,
-        })
+        tx.queue_forget(
+            &JournalEntry {
+                id: "blocked".into(),
+                plan: p,
+            },
+            None,
+            Some(&FixtureCleanup),
+        )
         .await
         .unwrap();
         tx.commit().await.unwrap();
@@ -806,7 +844,7 @@ async fn library_note_headers_and_single_input_recheck_current_access() {
         tx.lock_workflow().await.unwrap();
         assert!(bridge.note_index_input(&mut tx,"sourced").await.unwrap().is_some());
         sqlx::query("UPDATE app.memory_documents SET status='deleted' WHERE id='doc'").execute(tx.connection()).await.unwrap();
-        tx.queue_forget(&JournalEntry{id:"note".into(),plan:ForgetPlan{workspace_memories:vec!["plain".into()],..Default::default()}}).await.unwrap();
+        tx.queue_forget(&JournalEntry{id:"note".into(),plan:ForgetPlan{workspace_memories:vec!["plain".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
         for id in ["sourced","plain"]{assert!(bridge.note_index_input(&mut tx,id).await.unwrap().is_none());}
         assert_eq!(bridge.catalog(&mut tx).await.unwrap().source.notes.len(),1);
         tx.commit().await.unwrap();
@@ -1106,7 +1144,7 @@ async fn legacy_book_mask_falls_back_only_when_match_list_is_missing() {
             let id=if old {"legacy"}else{"explicit-empty"};
             let encrypted=cipher.encrypt_json(&json!([{"id":id,"plan":plan}])).unwrap();
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.import_forget_journal(&cipher,&encrypted).await.unwrap();
+            tx.import_forget_journal(&cipher,&encrypted,None,Some(&FixtureCleanup)).await.unwrap();
             let masked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.memory_blocked WHERE kind='matchedKbBooks' AND id='book')")
                 .fetch_one(tx.connection()).await.unwrap();
             assert_eq!(masked,old);
@@ -1148,7 +1186,7 @@ async fn metadata_forget_keeps_live_pages_and_index_during_and_after_replay() {
         let p=tx.memory_preview("fixture",&json!({"botId":"a","query":"待清书名"})).await.unwrap();
         assert_eq!(p.kb_books,["empty"]);assert_eq!(p.matched_books(),["book","empty"]);
         assert!(p.documents.is_empty());
-        tx.queue_forget(&JournalEntry{id:"q".into(),plan:p}).await.unwrap();
+        tx.queue_forget(&JournalEntry{id:"q".into(),plan:p},None,Some(&FixtureCleanup)).await.unwrap();
         tx.commit().await.unwrap();
         let mut read=store.read(&ctx).await.unwrap();
         let rows=read.memory_rows(&Reader::owner("fixture"),Pool::Document,&Filter::default(),10).await.unwrap();
@@ -1180,7 +1218,7 @@ async fn erase_bot_notes_editor_history_and_taskless_handover() {
             SELECT app.current_wid(),k,CASE WHEN k='chat' THEN 'b' ELSE k END,'start','end',1,2,'交接','model','{}',2,2 FROM unnest(ARRAY['a','chat','z']) k").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let p=ForgetPlan{bots:vec!["a".into()],messages:vec!["msg".into()],tasks:vec!["edit".into()],..Default::default()};
-        tx.queue_forget(&JournalEntry{id:"q".into(),plan:p}).await.unwrap();
+        tx.queue_forget(&JournalEntry{id:"q".into(),plan:p},None,Some(&FixtureCleanup)).await.unwrap();
         tx.commit().await.unwrap();
         complete_rule(&store,&ctx,&fence,"q").await;
         let mut tx=store.read(&ctx).await.unwrap();
@@ -1590,13 +1628,17 @@ async fn library_vectors_require_matching_model_width_and_live_owner() {
         );
         drop(tx);
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.queue_forget(&JournalEntry {
-            id: "q".into(),
-            plan: ForgetPlan {
-                documents: vec!["doc".into()],
-                ..Default::default()
+        tx.queue_forget(
+            &JournalEntry {
+                id: "q".into(),
+                plan: ForgetPlan {
+                    documents: vec!["doc".into()],
+                    ..Default::default()
+                },
             },
-        })
+            None,
+            Some(&FixtureCleanup),
+        )
         .await
         .unwrap();
         assert!(
@@ -1651,7 +1693,7 @@ async fn library_whole_book_excludes_concurrent_members_and_stale_deletes() {
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         assert_eq!(bridge.lock_delete_target(&mut tx,"doc",false).await.unwrap(),[("doc".to_owned(),3)]);
         assert!(bridge.change(&mut tx,Change::Delete{page:&page},"owner",3).await.is_err());
-        tx.queue_forget(&JournalEntry{id:"pending".into(),plan:ForgetPlan{documents:vec!["doc".into()],..Default::default()}}).await.unwrap();
+        tx.queue_forget(&JournalEntry{id:"pending".into(),plan:ForgetPlan{documents:vec!["doc".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
         assert!(bridge.lock_delete_target(&mut tx,"book",true).await.is_err());
         assert!(bridge.lock_delete_target(&mut tx,"doc",false).await.is_err());
     }).await;
@@ -1671,7 +1713,7 @@ async fn forgotten_private_document_keeps_only_a_deleted_receipt_anchor() {
                 expected_version,committed_version,content_hash,storage_key,result_hash,committed_at)
             VALUES(app.current_wid(),'call','personal','fixture','b','doc',119,120,repeat('a',64),'memory/doc',repeat('c',64),1)"#).await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.queue_forget(&JournalEntry{id:"anchor".into(),plan:ForgetPlan{documents:vec!["doc".into()],..Default::default()}}).await.unwrap();
+        tx.queue_forget(&JournalEntry{id:"anchor".into(),plan:ForgetPlan{documents:vec!["doc".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
         tx.commit().await.unwrap();
         for page in 1..=12 {
             let mut tx=store.write(&ctx,&fence).await.unwrap();
@@ -1750,7 +1792,7 @@ async fn book_guard_checks_live_members_across_pages_and_rejects_orphans() {
         }
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let plan=ForgetPlan{documents:vec!["x99".into()],..Default::default()};
-        tx.queue_forget(&JournalEntry{id:"blocked".into(),plan}).await.unwrap();
+        tx.queue_forget(&JournalEntry{id:"blocked".into(),plan},None,Some(&FixtureCleanup)).await.unwrap();
         assert!(bridge.lock_delete_target(&mut tx,"book",true).await.is_err());
         drop(tx);
         let mut tx=store.write(&ctx,&fence).await.unwrap();

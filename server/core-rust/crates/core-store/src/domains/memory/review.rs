@@ -9,13 +9,18 @@ impl PgWrite {
         }
         self.lock_workflow().await?;
         self.check_internal()?;
+        let key = format!("memory:{}", hash(&canonical(&json!([bot, ids]))));
+        let messages = json!(ids).to_string();
+        if self.batch_memory_review(&key, bot, &messages) {
+            return Ok(());
+        }
         exec!(
             self,
             "INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at)
             VALUES(app.current_wid(),$1,$2,$3,$4) ON CONFLICT DO NOTHING",
-            format!("memory:{}", hash(&canonical(&json!([bot, ids])))),
+            key,
             bot,
-            json!(ids).to_string(),
+            messages,
             now()
         );
         self.notify_on_commit("memory.due");

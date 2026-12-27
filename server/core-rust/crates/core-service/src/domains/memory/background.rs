@@ -135,12 +135,11 @@ pub(super) async fn recover(
     // A restored database may predate some files. Rebuild missing barriers
     // independently of confirmations, without reopening completed work.
     if initial {
-        for chunk in entries[..on_disk].chunks(32) {
+        for entry in &entries[..on_disk] {
             let mut tx = store.write(ctx, fence).await?;
             tx.lock_workflow().await?;
-            for entry in chunk {
-                tx.replay_memory_entry(entry).await?;
-            }
+            tx.replay_memory_entry(entry, config.chat.as_deref(), config.erasers.as_deref())
+                .await?;
             tx.commit().await?;
         }
     }
@@ -164,7 +163,8 @@ pub async fn forget(
     let temp = prepare(config, &entries).await?;
     let staged = async {
         let mut tx = store.write(ctx, fence).await?;
-        tx.stage_reviewed_forget(&review).await?;
+        tx.stage_reviewed_forget(&review, config.chat.as_deref(), config.erasers.as_deref())
+            .await?;
         tx.commit().await
     }
     .await;
@@ -175,6 +175,14 @@ pub async fn forget(
     let guard = match publish(config, guard, temp).await {
         Ok((guard, true)) => guard,
         Ok((_guard, false)) => {
+            // D07 may already have destroyed content. Keep this intent
+            // for recovery rather than lifting the D27 fence on its own.
+            if !entry.plan.tasks.is_empty()
+                || !entry.plan.messages.is_empty()
+                || !entry.plan.bots.is_empty()
+            {
+                return Err(CoreError::UnknownEffect);
+            }
             store
                 .register_result(ctx, fence, &JournalResult::Unpublished(&entry))
                 .await?;
@@ -267,7 +275,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                     )
                     .await?;
                 tx.commit().await?;
-                Ok::<_, CoreError>(progress["status"] == "cleaning")
+                Ok::<_, CoreError>(progress["status"] == "cleaning" && progress["phase"] != "chat")
             }
             .await;
             match page {

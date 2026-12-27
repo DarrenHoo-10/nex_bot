@@ -205,7 +205,7 @@ async fn title_only_forget_hides_pending_decision_mirror_until_pruned() {
                 let plan=tx.memory_preview(OWNER,&json!({"botId":"a","query":"待清代号"})).await.unwrap();
                 assert!(plan.documents.is_empty());
                 assert_eq!(plan.workspace_memories.len(),1);
-                tx.queue_forget(&JournalEntry{id:"pending".into(),plan}).await.unwrap();
+                tx.queue_forget(&JournalEntry{id:"pending".into(),plan},None,None).await.unwrap();
                 tx.commit().await.unwrap();
             } else if phase=="completed" {
                 for page in 1..=12 {
@@ -369,7 +369,7 @@ async fn journal_io_failure_and_concurrent_replay_are_source_scoped() {
         let lock=cfg.journal_state.publisher.clone().lock_owned().await;
         let red=JournalEntry{id:"red-id".into(),plan};
         let mut tx=store.write(&ctx,&f).await.unwrap();
-        tx.prepare_memory_intent(OWNER,&v,&red).await.unwrap();
+        tx.prepare_memory_intent(OWNER,&v,&red,None,None).await.unwrap();
         tx.commit().await.unwrap();
         background::recover(&store,&ctx,&f,&cfg).await.unwrap();
         assert_eq!(visible().await,["blue","safe"]);
@@ -381,7 +381,7 @@ async fn journal_io_failure_and_concurrent_replay_are_source_scoped() {
         v["revision"]=json!(plan.revision);
         let blue=JournalEntry{id:"blue-id".into(),plan};
         let mut tx=store.write(&ctx,&f).await.unwrap();
-        tx.prepare_memory_intent(OWNER,&v,&blue).await.unwrap();
+        tx.prepare_memory_intent(OWNER,&v,&blue,None,None).await.unwrap();
         assert!(tx.pending_forget().await.unwrap().is_empty());
         tx.commit().await.unwrap();
         assert_eq!(visible().await,["safe"]);
@@ -405,7 +405,7 @@ async fn journal_io_failure_and_concurrent_replay_are_source_scoped() {
         v["revision"]=json!(plan.revision);
         let safe=JournalEntry{id:"safe-id".into(),plan};
         let mut tx=store.write(&ctx,&f).await.unwrap();
-        tx.prepare_memory_intent(OWNER,&v,&safe).await.unwrap();
+        tx.prepare_memory_intent(OWNER,&v,&safe,None,None).await.unwrap();
         tx.commit().await.unwrap();
         let mut entries=entries;
         entries.push(safe);

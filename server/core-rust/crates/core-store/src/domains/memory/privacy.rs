@@ -93,6 +93,9 @@ impl<M: Send> PgTx<M> {
                 _ => {}
             }
         }
+        p.messages.extend(matches);
+        p.messages.sort_unstable();
+        p.messages.dedup();
         if doc.is_some() && p.documents.is_empty() {
             return Err(error("记忆不存在"));
         }
@@ -393,17 +396,25 @@ impl PgWrite {
         &mut self,
         cipher: &WorkspaceCipher,
         encrypted: &str,
+        chat: Option<&Services>,
+        hooks: Option<&Erasers>,
     ) -> Result<usize> {
         let journal: Journal = cipher.decrypt_json(encrypted)?;
         self.lock_workflow().await?;
         self.check_internal()?;
         for entry in &journal {
-            self.queue_forget(entry).await?;
+            self.queue_forget(entry, chat, hooks).await?;
         }
         Ok(journal.len())
     }
-    pub async fn queue_forget(&mut self, entry: &JournalEntry) -> Result<()> {
+    pub async fn queue_forget(
+        &mut self,
+        entry: &JournalEntry,
+        chat: Option<&Services>,
+        hooks: Option<&Erasers>,
+    ) -> Result<()> {
         if self.insert_forget_rule(entry).await? {
+            self.bind_forget_chat(&entry.id, chat, hooks).await?;
             self.notify_on_commit("memory.due");
         }
         Ok(())
@@ -451,7 +462,12 @@ impl PgWrite {
     }
     /// A cancelled withdrawal can leave an old journal entry on disk.
     /// Ignore only an exact negative receipt. Mismatches remain conflicts.
-    pub async fn replay_memory_entry(&mut self, entry: &JournalEntry) -> Result<()> {
+    pub async fn replay_memory_entry(
+        &mut self,
+        entry: &JournalEntry,
+        chat: Option<&Services>,
+        hooks: Option<&Erasers>,
+    ) -> Result<()> {
         self.lock_workflow().await?;
         self.check_internal()?;
         let digest = RequestHash::of(canonical(&json!([false, entry.plan])).as_bytes());
@@ -463,7 +479,7 @@ impl PgWrite {
         ) {
             return Ok(());
         }
-        self.queue_forget(entry).await
+        self.queue_forget(entry, chat, hooks).await
     }
 
     pub async fn pending_forget(&mut self) -> Result<Vec<String>> {
@@ -483,6 +499,9 @@ impl PgWrite {
               LEFT JOIN app.memory_forget_retry r ON f.wid=r.wid AND f.id=r.rule_id
               LEFT JOIN app.memory_erasure_progress p ON f.wid=p.wid AND f.id=p.rule_id
               WHERE NOT EXISTS(SELECT FROM app.memory_journal_intents j WHERE j.rule_id=f.id)
+                AND (p.phase IS DISTINCT FROM 'chat' OR NOT EXISTS (
+                    SELECT FROM unnest(f.chat_jobs) x(id)
+                    JOIN app.message_deletion_jobs j ON j.wid=f.wid AND j.id=x.id WHERE j.completed_at IS NULL))
                 AND f.status<>'completed' AND coalesce(r.attempts,0)<8 AND coalesce(r.due,0)<=$1
               ORDER BY coalesce(p.updated_at,f.created_at),f.id LIMIT 16 FOR UPDATE OF f",
         )
@@ -532,6 +551,7 @@ impl PgWrite {
     }
 }
 
+mod chat;
 mod pages;
 mod steps;
 impl PgWrite {
@@ -613,7 +633,12 @@ impl PgRead {
     }
 }
 impl PgWrite {
-    pub async fn stage_reviewed_forget(&mut self, review: &ForgetReview) -> Result<()> {
+    pub async fn stage_reviewed_forget(
+        &mut self,
+        review: &ForgetReview,
+        chat: Option<&Services>,
+        hooks: Option<&Erasers>,
+    ) -> Result<()> {
         self.lock_workflow().await?;
         self.check_manager(&review.owner)?;
         if self.context().wid() != review.wid {
@@ -622,7 +647,7 @@ impl PgWrite {
         if self.forget_epoch().await? != review.epoch {
             return Err(error("清理范围已变化，请重新预览"));
         }
-        self.stage_memory_intent(&review.entry).await
+        self.stage_memory_intent(&review.entry, chat, hooks).await
     }
 
     /// Install a per-generation SQL barrier before publishing a journal.
@@ -632,6 +657,8 @@ impl PgWrite {
         owner: &str,
         selector: &Value,
         entry: &JournalEntry,
+        chat: Option<&Services>,
+        hooks: Option<&Erasers>,
     ) -> Result<()> {
         self.lock_workflow().await?;
         self.check_manager(owner)?;
@@ -641,13 +668,19 @@ impl PgWrite {
         {
             return Err(error("清理范围已变化，请重新预览"));
         }
-        self.stage_memory_intent(entry).await
+        self.stage_memory_intent(entry, chat, hooks).await
     }
 
-    async fn stage_memory_intent(&mut self, entry: &JournalEntry) -> Result<()> {
+    async fn stage_memory_intent(
+        &mut self,
+        entry: &JournalEntry,
+        chat: Option<&Services>,
+        hooks: Option<&Erasers>,
+    ) -> Result<()> {
         if !self.insert_forget_rule(entry).await? {
             return Err(CoreError::Conflict);
         }
+        self.bind_forget_chat(&entry.id, chat, hooks).await?;
         exec!(
             self,
             "INSERT INTO app.memory_journal_intents(wid,rule_id) VALUES(app.current_wid(),$1)",
@@ -700,6 +733,8 @@ impl Registration for JournalResult<'_> {
                 exec!(
                     tx,
                     "DELETE FROM app.memory_forget_rules f WHERE f.id=$1 AND f.status='pending'
+                    AND cardinality(f.chat_jobs)=0 AND NOT EXISTS(SELECT FROM app.memory_pending_targets t
+                        WHERE t.wid=f.wid AND t.rule_id=f.id AND t.kind IN ('bots','tasks','messages'))
                     AND EXISTS(SELECT FROM app.memory_journal_intents i WHERE i.rule_id=f.id)",
                     &entry.id
                 )

@@ -341,13 +341,43 @@ impl ForgetBatch {
         Ok(())
     }
 }
+/// Transaction-local D07 port. The caller supplies an immutable list of
+/// message and task identifiers, never a live conversation range.
+pub trait ForgetChat: Send {
+    type Chat: ?Sized + Sync;
+    fn withdraw<'a>(
+        &'a mut self,
+        scope: ChatScope<'a>,
+        chat: Option<&'a Self::Chat>,
+    ) -> Reply<'a, Option<String>>;
+}
+
+pub struct ChatScope<'a> {
+    pub bot: &'a str,
+    pub messages: &'a [String],
+    pub tasks: &'a [String],
+    /// Immutable conversation keys for session fences, including legacy
+    /// handovers without a message. Never delete the conversation itself.
+    pub conversations: &'a [String],
+}
+
 /// Each idempotent page cleans at most limit rows, checking tx.batch_full()
 /// before every item. Commit changes and the continuation in the same write.
 /// next must be a stable opaque key strictly greater than after in byte order,
 /// containing no titles or bodies. None ends this stage. Stalled / regressing
 /// cursors are errors. No external I/O. verify_forget only probes for late
 /// rows inside the final transaction. A false result counts as a rescan.
-pub trait ForgetHooks<W>: Send + Sync {
+pub trait ForgetHooks<W: ForgetChat>: Send + Sync {
+    /// Publish the read fence in the transaction inserting the rule.
+    /// Return the D07 job id, or None only if no work is outstanding.
+    fn revoke_chat<'a>(
+        &'a self,
+        tx: &'a mut W,
+        scope: ChatScope<'a>,
+        chat: Option<&'a W::Chat>,
+    ) -> Reply<'a, Option<String>> {
+        tx.withdraw(scope, chat)
+    }
     fn redact_page<'a>(&'a self, tx: &'a mut W, page: ForgetPage<'a>) -> Reply<'a, ForgetBatch>;
     fn verify_forget<'a>(
         &'a self,

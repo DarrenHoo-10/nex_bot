@@ -40,7 +40,7 @@ async fn backwards_or_dirty_pages_pause_and_allow_owner_retry() {
         for back in [true,false] {
             let key=if back{"cursor"}else{"dirty"};
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.queue_forget(&JournalEntry{id:key.into(),plan:ForgetPlan::default()}).await.unwrap();
+            tx.queue_forget(&JournalEntry{id:key.into(),plan:ForgetPlan::default()},None,Some(&FixtureCleanup)).await.unwrap();
             tx.commit().await.unwrap();
             let mut failed=0;
             let mut pages=0;
@@ -82,16 +82,13 @@ async fn rule_before_task_filters_late_conversation_and_message() {
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.queue_forget(&JournalEntry{id:"imported".into(),plan:ForgetPlan{tasks:vec!["later".into()],..Default::default()}}).await.unwrap();
+        tx.queue_forget(&JournalEntry{id:"imported".into(),plan:ForgetPlan{tasks:vec!["later".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
         tx.commit().await.unwrap();
         db.seed(&store,&ctx,&fence,"INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
          VALUES(app.current_wid(),'later','a','fixture','chat','succeeded',1,9,5);
          INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms,task_id)
          VALUES(app.current_wid(),'late','a','fixture',2,'chat','user','message','late','待清理',2,'later')").await;
         let mut read=store.read(&ctx).await.unwrap();
-        let covered:i64=sqlx::query_scalar("SELECT count(DISTINCT kind) FROM app.memory_pending_keys
-          WHERE (kind,id) IN (('task','later'),('message','late'),('conversation','chat'))").fetch_one(read.connection()).await.unwrap();
-        assert_eq!(covered,3);
         let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
         assert!(read.memory_rows(&reader,Pool::Message,&Filter{ids:&["late".into()],exact:true,..Default::default()},10).await.unwrap().is_empty());
         drop(read);
@@ -108,7 +105,7 @@ async fn assert_empty(store: &PgStore, ctx: &core_domain::access::WorkspaceConte
 }
 
 #[tokio::test]
-async fn first_batch_scrubs_six_projections_for_runtime() {
+async fn rule_commit_scrubs_six_projections_for_runtime() {
     isolated(|db|async move{
         let store=db.store().await;
         let ctx=workspace(db.wid,1).0;
@@ -131,11 +128,7 @@ async fn first_batch_scrubs_six_projections_for_runtime() {
           INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
             VALUES(app.current_wid(),'report','j','edit','ready','机密',1,'msg',1)"#).await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.queue_forget(&JournalEntry{id:"projections".into(),plan:ForgetPlan{tasks:vec!["edit".into()],..Default::default()}}).await.unwrap();
-        tx.commit().await.unwrap();
-        let mut tx=store.write(&ctx,&fence).await.unwrap();
-        let page=tx.apply_forget("fixture","projections",None,Some(&FixtureCleanup)).await.unwrap();
-        assert_eq!(page["status"],"cleaning");
+        tx.queue_forget(&JournalEntry{id:"projections".into(),plan:ForgetPlan{tasks:vec!["edit".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
         tx.commit().await.unwrap();
         let mut read=store.read(&ctx).await.unwrap();
         let leaks:Vec<bool>=sqlx::query_scalar("SELECT unnest(ARRAY[
@@ -180,7 +173,8 @@ async fn published_review_cannot_be_reused_after_an_edit() {
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(matches!(
-            tx.stage_reviewed_forget(&review).await,
+            tx.stage_reviewed_forget(&review, None, Some(&FixtureCleanup))
+                .await,
             Err(CoreError::Legacy { status: 400, .. })
         ));
         assert!(tx.pending_forget().await.unwrap().is_empty());
@@ -188,4 +182,60 @@ async fn published_review_cannot_be_reused_after_an_edit() {
         assert_empty(&store, &ctx).await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn only_bound_chat_receipts_release_the_rule_after_both_sides_finish() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        let entry=JournalEntry{id:"fence".into(),plan:ForgetPlan{messages:vec!["msg".into()],..Default::default()}};
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert_eq!(tx.queue_forget(&entry,None,None).await,Err(CoreError::MissingService));
+        drop(tx);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let leaks:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.memory_forget_rules) OR EXISTS(SELECT FROM app.memory_pending_targets)").fetch_one(tx.connection()).await.unwrap();
+        assert!(!leaks);
+        tx.queue_forget(&entry,None,Some(&FixtureCleanup)).await.unwrap();
+        tx.queue_forget(&entry,None,Some(&FixtureCleanup)).await.unwrap();
+        let jobs:Vec<String>=sqlx::query_scalar("SELECT chat_jobs FROM app.memory_forget_rules WHERE id='fence'").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(jobs.len(),1);
+        // Simulate D07 retaining its last physical page. Neither another
+        // job for the same bot nor a lost reply can acknowledge that page.
+        sqlx::query("UPDATE app.message_deletion_jobs SET completed_at=NULL WHERE id=$1").bind(&jobs[0]).execute(tx.connection()).await.unwrap();
+        sqlx::query("INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at,completed_at)
+            VALUES(app.current_wid(),'other','a','[]',1,2)").execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+        for n in 1..=15 {
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            let state=tx.apply_forget("fixture","fence",None,Some(&FixtureCleanup)).await.unwrap();
+            assert_eq!(state["status"],"cleaning");
+            if state["phase"]=="chat" {
+                assert!(tx.pending_forget_pages().await.unwrap().is_empty());
+                assert_eq!(tx.apply_forget("fixture","fence",None,Some(&FixtureCleanup)).await.unwrap()["pages"],state["pages"]);
+                let protected:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.memory_pending_targets WHERE rule_id='fence')
+                    AND NOT EXISTS(SELECT FROM app.memory_forget_retry)").fetch_one(tx.connection()).await.unwrap();
+                assert!(protected);
+                tx.commit().await.unwrap();
+                break;
+            }
+            tx.commit().await.unwrap();
+            assert!(n<15);
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query("UPDATE app.memory_forget_rules SET chat_jobs=ARRAY['lost'] WHERE id='fence'").execute(tx.connection()).await.unwrap();
+        assert_eq!(tx.pending_forget().await.unwrap(),["fence"]);
+        assert_eq!(tx.apply_forget("fixture","fence",None,Some(&FixtureCleanup)).await.unwrap_err(),CoreError::Conflict);
+        drop(tx);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query("UPDATE app.message_deletion_jobs SET completed_at=3 WHERE id=$1").bind(&jobs[0]).execute(tx.connection()).await.unwrap();
+        assert_eq!(tx.pending_forget().await.unwrap(),["fence"]);
+        tx.commit().await.unwrap();
+        complete_rule(&store,&ctx,&fence,"fence").await;
+        assert_empty(&store,&ctx).await;
+    }).await;
 }
