@@ -258,9 +258,41 @@ pub struct JournalEntry {
 }
 pub type Journal = Vec<JournalEntry>;
 
+/// Only explicit non-delivery permits a replacement. No receipt and a
+/// pending request both leave the original attempt outstanding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrganizerState {
+    Pending,
+    Accepted,
+    TaskUndelivered,
+    RequestDropped,
+}
+
+/// All methods run inside the caller's workflow transaction. The write-side
+/// policy must be evaluated again even if the earlier read was authorized.
+pub trait Organizer<W>: Send + Sync {
+    fn allowed<'a>(&'a self, tx: &'a mut W, bot: &'a str) -> Reply<'a, bool>;
+    fn enqueue<'a>(
+        &'a self,
+        tx: &'a mut W,
+        target: &'a str,
+        job: &'a Work,
+    ) -> Reply<'a, OrganizerState>;
+    fn receipt<'a>(
+        &'a self,
+        tx: &'a mut W,
+        id: &'a str,
+        version: i64,
+    ) -> Reply<'a, Option<OrganizerState>>;
+    fn cancel<'a>(&'a self, tx: &'a mut W) -> Reply<'a, ()>;
+}
+
 /// Model and inbox bindings are provided by D15 and D22. submit must only
 /// enqueue in the caller's transaction. The result is delivered by work id.
 pub trait MemoryPorts<R, W>: Send + Sync {
+    fn organizer(&self) -> Option<&dyn Organizer<W>> {
+        None
+    }
     fn finance<'a>(&'a self, tx: &'a mut R, session: &'a str) -> Reply<'a, bool>;
     fn allowed<'a>(&'a self, tx: &'a mut R, bot: &'a str) -> Reply<'a, bool>;
     fn reflect<'a>(&'a self, bot: &'a str, query: &'a str, facts: Vec<Value>) -> Reply<'a, Value>;

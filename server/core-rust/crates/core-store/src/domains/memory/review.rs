@@ -22,6 +22,16 @@ impl PgWrite {
         Ok(())
     }
     pub(super) async fn review_batch(&mut self, owner: &str, bot: &str) -> Result<Vec<Value>> {
+        self.review_sources(owner, bot, true).await
+    }
+    // Revalidation must not finish an unrelated deletion job while the
+    // organizer is merely reading (or resubmitting) a previous assignment.
+    pub(super) async fn review_sources(
+        &mut self,
+        owner: &str,
+        bot: &str,
+        advance: bool,
+    ) -> Result<Vec<Value>> {
         let sql = format!(
             r#"WITH RECURSIVE {TOPIC_CTES},{SOURCES}, job AS (
            SELECT j.* FROM app.message_deletion_jobs j WHERE j.bot_id=$3 AND j.completed_at IS NULL AND j.next_attempt<=$4
@@ -53,6 +63,9 @@ impl PgWrite {
         let data: Option<Value> = val!(self, &sql, owner, false, bot, now());
         let Some(mut v) = data else { return Ok(vec![]) };
         if v["type"] == "done" {
+            if !advance {
+                return Ok(vec![]);
+            }
             exec!(
                 self,
                 "UPDATE app.message_deletion_jobs SET completed_at=$2 WHERE id=$1",
@@ -86,7 +99,9 @@ impl PgWrite {
         let version = v["version"].as_i64().ok_or(CoreError::Conflict)?;
         match string(out, "action") {
             "retire" if doc => {
-                self.memory_document_delete(owner, key, version).await?;
+                // Both the id and the version come from the live review query.
+                // Never accept a document locator from the answer.
+                self.delete_authorized_document(owner, key, version).await?;
             }
             "retire" => self.retire_memories(&[key.to_owned()]).await?,
             "keep" if doc => {}

@@ -6,6 +6,7 @@ use crate::{
 };
 mod automatic;
 mod batch;
+pub(super) mod organizer_flow;
 const BASE: &str = r#"
 INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'fixture','active'),(app.current_wid(),'other','active');
@@ -260,7 +261,7 @@ async fn notes_versions_dedup_and_document_history() {
  }).await;
 }
 
-struct Inbox;
+pub(super) struct Inbox;
 impl MemoryPorts<PgRead, PgWrite> for Inbox {
     fn finance<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Reply<'a, bool> {
         Box::pin(async { Ok(false) })

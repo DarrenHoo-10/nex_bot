@@ -88,3 +88,4 @@
 保留	D21 scope_id 和 session_id 映射到本地会话，保留既有 deleted_at 防止整段历史复活。单条撤回不可连带清其他消息	stock_history_aliases
 清理	D21 删除覆盖命中消息的会话压缩行，包括 summary、source_hash、entry_id 和覆盖计数，同时撤回对应会话事件，禁止从旧摘要重建	stock_history_compactions
 清理	D21 消息映射须设置 deleted_at 并保留 external_id、source_cursor 和防重摘要，阻止更高游标再次写回已遗忘内容	stock_history_messages
+保留	D22 仅存排队坐标、时钟、材料与答案摘要、固定校验文案及确认结果，撤回后由 D27 拒绝重建正文	organizer_state organizer_tasks organizer_requests organizer_receipts

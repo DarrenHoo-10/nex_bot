@@ -313,7 +313,8 @@ async fn write(
                 }
                 "core" => tx.save_memory_core(OWNER, v).await?,
                 "settings" => {
-                    tx.save_memory_settings(OWNER, v).await?;
+                    tx.save_memory_settings_with_organizer(OWNER, v, config.ports.organizer())
+                        .await?;
                     Value::Null
                 }
                 "import" => tx.memory_import(OWNER, v).await?,

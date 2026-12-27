@@ -15,7 +15,7 @@ impl PgWrite {
     LEFT JOIN app.memory_schedule_cursor c ON c.wid=s.wid
     WHERE b.owner_user_id=$1 AND b.status='active' AND s.enabled=1 AND s.next_attempt<=$2
     AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE enabled=1)
-    AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.bot_id=s.bot_id)
+    AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.wid=s.wid AND w.bot_id=s.bot_id AND w.organizer IS NULL)
     AND s.bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')
     ORDER BY (s.bot_id COLLATE \"C\" <= coalesce(c.after_bot,'')),s.bot_id COLLATE \"C\"
     LIMIT 16 FOR UPDATE OF s SKIP LOCKED",
@@ -48,6 +48,17 @@ impl PgWrite {
         proposal: Option<&DedupeWindow>,
     ) -> Result<Result<bool>> {
         self.begin_item().await?;
+        if let Some(queue) = ports.organizer() {
+            match self.check_organizer(owner, bot, queue).await {
+                Ok(organizer::Progress::Waiting) => return self.end_item(Ok(false)).await,
+                Ok(organizer::Progress::Finished) => return self.end_item(Ok(true)).await,
+                Ok(organizer::Progress::Model(job)) => {
+                    return self.finish_dispatch(ports, *job).await;
+                }
+                Ok(organizer::Progress::Vacant) => {}
+                Err(error) => return self.end_item(Err(error)).await,
+            }
+        }
         match self.prepare_window(owner, bot, proposal).await {
             Ok(Scheduled::Done(moved)) => self.end_item(Ok(moved)).await,
             Ok(Scheduled::Dispatch(job)) => self.finish_dispatch(ports, *job).await,
@@ -181,7 +192,11 @@ impl PgWrite {
             self.begin_item().await?;
             let submitted = ports.submit(self, &job).await;
             let result = match self.end_item(submitted).await? {
-                Err(CoreError::NotFound) if job.organizer.is_some() => {
+                // Legacy inbox implementations use NotFound for definite rejection.
+                // A D22 transport error never means TaskUndelivered.
+                Err(CoreError::NotFound)
+                    if job.organizer.is_some() && ports.organizer().is_none() =>
+                {
                     job.organizer = None;
                     match sqlx::query("UPDATE app.memory_work SET organizer=NULL WHERE id=$1")
                         .bind(&job.id)
@@ -192,7 +207,9 @@ impl PgWrite {
                         Err(error) => Err(db_error(error)),
                     }
                 }
-                Err(CoreError::UnknownEffect | CoreError::Timeout) => {
+                Err(CoreError::UnknownEffect | CoreError::Timeout)
+                    if job.organizer.is_none() || ports.organizer().is_none() =>
+                {
                     sqlx::query("UPDATE app.memory_work SET uncertain=true WHERE id=$1")
                         .bind(&job.id)
                         .execute(self.connection())
@@ -292,6 +309,17 @@ impl PgWrite {
         {
             return Ok(false);
         }
+        // A D22 request is settled only by its bound source callback or
+        // terminal receipt, never by a generic model completion.
+        if ports.organizer().is_some()
+            && val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.memory_work WHERE id=$1 AND organizer IS NOT NULL)",
+                key
+            )
+        {
+            return Ok(false);
+        }
         if output["pending"] == true || output["unknown"] == true {
             exec!(
                 self,
@@ -312,39 +340,10 @@ impl PgWrite {
         );
         let Some(w) = work else { return Ok(false) };
         let bot = required(&w, "bot_id", 100)?;
-        if !self.memory_enabled(owner, bot).await?
-            || self.memory_settings(owner).await?["version"] != w["config_version"]
-        {
+        let Some(current) = self.current_work(owner, &w).await? else {
             return Ok(false);
-        }
-        let ids: Vec<String> =
-            serde_json::from_value(w["source_ids"].clone()).map_err(|_| CoreError::Internal)?;
-        let kind = string(&w, "kind");
-        let sources: Vec<Value> = if matches!(kind, "topic" | "topic-correction" | "migrate") {
-            self.topic_batch(owner, bot, kind).await?
-        } else if matches!(kind, "classes-v1" | "dedupe-v1") {
-            self.cleanup_batch(owner, bot, kind, &ids).await?
-        } else if kind == "message-deletion" {
-            self.review_batch(owner, bot).await?
-        } else if kind == "retain" {
-            let state: Option<(i64, i64, i64)> = if let Some(key) = w["import_id"].as_str() {
-                sqlx::query_as(r#"SELECT from_seq-1,to_seq,"offset" FROM app.assistant_memory_imports WHERE id=$1 AND bot_id=$2"#).bind(key).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?
-            } else {
-                sqlx::query_as("SELECT cursor_seq,9223372036854775807::bigint,cursor_offset FROM app.assistant_memory_settings WHERE bot_id=$1").bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?
-            };
-            let Some((start, end, offset)) = state else {
-                return Ok(false);
-            };
-            self.retain_sources(bot, start, end, offset, w["import_id"].is_string(), &ids)
-                .await?
-                .0
-        } else {
-            vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
-       FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
         };
-        if sources.is_empty() || hash(&canonical(&json!(sources))) != w["source_hash"] {
-            return Ok(false);
-        }
+        let kind = current.kind.as_str();
         let ts = now();
         let correction = output["failed"] != true
             && kind == "topic"
@@ -358,7 +357,7 @@ impl PgWrite {
                 self.memory_job_failed(bot, kind).await?;
                 return Ok(false);
             }
-            let mut settings = self.memory_settings(owner).await?;
+            let mut settings = current.settings;
             if correction {
                 settings["correction"] =
                     json!("上次主题正文超过 400 Token，请精简正文，或把无关内容拆成子主题。");
@@ -376,9 +375,11 @@ impl PgWrite {
                 } else {
                     None
                 },
-                input: json!(sources),
+                input: current.input,
                 settings,
             };
+            let ids: Vec<String> =
+                serde_json::from_value(w["source_ids"].clone()).map_err(|_| CoreError::Internal)?;
             // The original receipt is settled before this savepoint. Only
             // the attempted replacement can roll back on definite failure.
             self.begin_item().await?;
@@ -396,16 +397,102 @@ impl PgWrite {
             }
             return Ok(false);
         }
+        self.apply_memory_answer(owner, &w, &current, output)
+            .await?;
+        Ok(true)
+    }
+
+    /// Rebuild exactly the authorized input. Neither the queue nor a receipt
+    /// supplies content, settings, or authority to read an additional row.
+    pub(super) async fn current_work(&mut self, owner: &str, w: &Value) -> Result<Option<Work>> {
+        let bot = required(w, "bot_id", 100)?;
+        let settings = self.memory_settings(owner).await?;
+        if settings["enabled"] != 1 || settings["version"] != w["config_version"]
+            || w["organizer"].is_string() && settings["organizerBotId"] != w["organizer"]
+            || !val!(self, "SELECT EXISTS(SELECT FROM app.assistant_memory_settings a
+                JOIN app.bots b ON b.wid=a.wid AND b.id=a.bot_id
+                WHERE a.wid=app.current_wid() AND a.enabled=1 AND b.id=$1 AND b.status='active' AND b.owner_user_id=$2
+                AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id IN ($1,$3)))",
+                bot,owner,w["organizer"].as_str())
+        {
+            return Ok(None);
+        }
+        let ids: Vec<String> =
+            serde_json::from_value(w["source_ids"].clone()).map_err(|_| CoreError::Internal)?;
+        let kind = string(w, "kind");
+        let sources: Vec<Value> = if matches!(kind, "topic" | "topic-correction" | "migrate") {
+            self.topic_batch(owner, bot, kind).await?
+        } else if matches!(kind, "classes-v1" | "dedupe-v1") {
+            self.cleanup_batch(owner, bot, kind, &ids).await?
+        } else if kind == "message-deletion" {
+            self.review_sources(owner, bot, false).await?
+        } else if kind == "retain" {
+            let state: Option<(i64, i64, i64)> = if let Some(key) = w["import_id"].as_str() {
+                sqlx::query_as(r#"SELECT from_seq-1,to_seq,"offset" FROM app.assistant_memory_imports WHERE id=$1 AND bot_id=$2"#).bind(key).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?
+            } else {
+                sqlx::query_as("SELECT cursor_seq,9223372036854775807::bigint,cursor_offset FROM app.assistant_memory_settings WHERE bot_id=$1").bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?
+            };
+            let Some((start, end, offset)) = state else {
+                return Ok(None);
+            };
+            self.retain_sources(bot, start, end, offset, w["import_id"].is_string(), &ids)
+                .await?
+                .0
+        } else if kind == "episode" {
+            vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
+       FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
+        } else {
+            return Err(CoreError::Internal);
+        };
+        if sources.is_empty()
+            || !sources
+                .iter()
+                .map(|s| string(s, "id"))
+                .eq(ids.iter().map(String::as_str))
+        {
+            return Ok(None);
+        }
+        let input = Value::Array(sources);
+        if hash(&canonical(&input)) != w["source_hash"] || validate_outbound(&input).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Work {
+            id: required(w, "id", 128)?.to_owned(),
+            bot: bot.into(),
+            kind: kind.into(),
+            organizer: w["organizer"].as_str().map(str::to_owned),
+            settings,
+            input,
+        }))
+    }
+
+    /// Business validation and writes only. No scheduling, replacement
+    /// requests, or receipt control fields are accepted on this path.
+    pub(super) async fn apply_memory_answer(
+        &mut self,
+        owner: &str,
+        w: &Value,
+        job: &Work,
+        output: &Value,
+    ) -> Result<()> {
+        let bot = job.bot.as_str();
+        let kind = job.kind.as_str();
+        let sources = job
+            .input
+            .as_array()
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::Internal)?;
+        let ts = now();
         if kind == "message-deletion" {
             self.review_result(owner, &sources[0], output).await?;
         } else if kind == "classes-v1" {
-            self.reclassify(bot, &sources, output).await?;
+            self.reclassify(bot, sources, output).await?;
         } else if kind == "dedupe-v1" {
-            self.fold_pair(bot, &sources, output).await?;
+            self.fold_pair(bot, sources, output).await?;
         } else if kind == "migrate" {
-            self.triage(bot, &sources, output).await?;
+            self.triage(bot, sources, output).await?;
         } else if matches!(kind, "topic" | "topic-correction") {
-            self.merge_topics(bot, &sources, output).await?;
+            self.merge_topics(bot, sources, output).await?;
         } else if kind == "episode" {
             let first = &sources[0];
             let last = &sources[sources.len() - 1];
@@ -415,7 +502,7 @@ impl PgWrite {
             validate_content(title, summary)?;
             exec!(self,"INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json)
       VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING",
-       id(),bot,conv,string(first,"id"),string(last,"id"),first["time"].as_i64(),last["time"].as_i64(),title,summary,string(output,"openItems"),json!(ids).to_string(),tokens(summary) as i64,ts,clip(summary,200),output["detail"].to_string());
+       id(),bot,conv,string(first,"id"),string(last,"id"),first["time"].as_i64(),last["time"].as_i64(),title,summary,string(output,"openItems"),w["source_ids"].to_string(),tokens(summary) as i64,ts,clip(summary,200),output["detail"].to_string());
             self.advance_episode(conv, last["seq"].as_i64().ok_or(CoreError::Internal)?)
                 .await?;
         } else {
@@ -497,7 +584,7 @@ impl PgWrite {
             if kind == "topic" { ts + 60000 } else { 0 }
         );
         self.notify_on_commit("memory.due");
-        Ok(true)
+        Ok(())
     }
 }
 

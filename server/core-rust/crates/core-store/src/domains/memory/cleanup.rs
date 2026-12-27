@@ -405,6 +405,7 @@ impl PgRead {
     pub async fn dedupe_window(&mut self, owner: &str, bot: &str) -> Result<Option<DedupeWindow>> {
         self.check_manager(owner)?;
         let current:Option<(i64,i64)>=sqlx::query_as("SELECT triaged_rowid,scan_after FROM app.assistant_memory_migrations WHERE bot_id=$1 AND name='dedupe-v1' AND state='running'
+         AND NOT EXISTS(SELECT FROM app.memory_work WHERE bot_id=$1)
          AND EXISTS(SELECT FROM app.assistant_memory_migrations WHERE bot_id=$1 AND name='topics-v1' AND state='done')").bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(prev) = current else { return Ok(None) };
         let mut pair = DedupeWindow {

@@ -120,6 +120,7 @@ mod stats;
 mod topics;
 
 mod embedding;
+pub mod organizer;
 mod privacy;
 mod settings;
 #[cfg(all(test, feature = "test-support"))]

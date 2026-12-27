@@ -273,6 +273,15 @@ impl PgWrite {
         Ok(())
     }
     pub async fn save_memory_settings(&mut self, owner: &str, v: &Value) -> Result<()> {
+        self.save_memory_settings_with_organizer(owner, v, None)
+            .await
+    }
+    pub async fn save_memory_settings_with_organizer(
+        &mut self,
+        owner: &str,
+        v: &Value,
+        queue: Option<&dyn Organizer<PgWrite>>,
+    ) -> Result<()> {
         self.lock_workflow().await?;
         self.check_manager(owner)?;
         let actions = ["resumeBotId", "closeWorkId", "retryForgetId"]
@@ -355,6 +364,15 @@ impl PgWrite {
         };
         if let Some(bot) = get("organizerBotId") {
             self.memory_bot(owner, bot).await?;
+        }
+        if get("organizerBotId") != old["organizerBotId"].as_str()
+            || enabled == 0 && old["enabled"] == 1
+        {
+            if let Some(queue) = queue {
+                queue.cancel(self).await?;
+            } else if get("organizerBotId").is_some() || old["organizerBotId"].is_string() {
+                return Err(CoreError::MissingService);
+            }
         }
         exec!(
             self,
