@@ -167,6 +167,49 @@ async fn broker_and_search_follow_every_reviewed_source_cell() {
 }
 
 #[tokio::test]
+async fn shared_directories_do_not_publish_peer_responsibilities() {
+    for (source, channel) in [
+        (PublicTopic, None),
+        (ChannelOther, Some("feishu")),
+        (Group, None),
+    ] {
+        isolated(move |db| async move {
+            let (d, ports) = fixture(&db).await;
+            let (run, intent) = proposal_args(&d, json!({"action":"agent.directory"})).await;
+            let sql = format!(
+                "{};
+                INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status)
+                  VALUES(app.current_wid(),'peer','personal','local-owner','active');
+                INSERT INTO app.bot_policies VALUES(app.current_wid(),'peer','personal','local-owner','{{}}','allow_scoped',1);
+                INSERT INTO app.bot_public_profiles(wid,bot_id,workspace_id,owner_user_id)
+                  VALUES(app.current_wid(),'peer','personal','local-owner')",
+                seed(source, channel)
+            );
+            db.seed(&d.store, &d.ctx, &d.fence, &sql).await;
+            let mut tx = d.tx().await;
+            assert!(matches!(
+                tx.propose(&run, &intent, &ports).await.unwrap(),
+                Reply::Pending(PendingState::Executing)
+            ));
+            tx.commit().await.unwrap();
+            let (mut tx, attempt) = claim(&d).await;
+            assert!(tx.begin_effect(&attempt, &ports).await.unwrap().is_none());
+            tx.commit().await.unwrap();
+            let mut read = d.store.read(&d.ctx).await.unwrap();
+            let Reply::Result(result) = read.lookup_tool(&run, "call").await.unwrap() else {
+                panic!("directory did not settle for {source:?}");
+            };
+            assert_eq!(result.outcome, ToolOutcome::Succeeded);
+            let agents = result.result["agents"].as_array().unwrap();
+            assert_eq!(agents.len(), 1);
+            assert_eq!(agents[0]["id"], "peer");
+            assert!(agents[0].get("responsibilities").is_none());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn topic_metadata_preserves_channel_without_granting_owner_privileges() {
     for channel in ["feishu", "wecom"] {
         isolated(move |db| async move {
