@@ -67,7 +67,13 @@ impl PgWrite {
 
     // The source matrix is the outer gate. A financial grant is historical
     // evidence, so also check the current session and connector before use.
-    async fn bot_audience(&mut self, task: &str, session: &str, action: &str) -> Result<bool> {
+    async fn bot_audience(
+        &mut self,
+        task: &str,
+        session: &str,
+        action: &str,
+        in_group: bool,
+    ) -> Result<bool> {
         let caller = self.tool_caller(task).await?;
         if caller.source == Source::Group && action == "cli.approve" {
             return Err(invalid("群协作的权限请求只能由主人处理"));
@@ -75,7 +81,8 @@ impl PgWrite {
         if caller.external
             || caller.source == Source::Unknown
             || !caller.permits(action)
-            || (caller.role == Origin::Group && caller.source != Source::Group)
+            || (caller.role == Origin::Group) != in_group
+            || (caller.source == Source::Group) != in_group
         {
             return Err(CoreError::Forbidden);
         }
@@ -144,7 +151,7 @@ impl PgWrite {
         let session_id = s(&row, "sessionId").to_owned();
         let group_id = self.bot_group_origin(port, &task_id).await?;
         let public_topic = self
-            .bot_audience(&task_id, &session_id, s(&row, "action"))
+            .bot_audience(&task_id, &session_id, s(&row, "action"), group_id.is_some())
             .await?;
         let defaults = self.team_defaults().await?;
         let team_settings = self.team_settings().await?;
@@ -235,7 +242,6 @@ impl PgWrite {
     ) -> Result<BotListScope> {
         trusted(self.context())?;
         self.lock_workflow().await?;
-        self.bot_audience(task, session_id, "cli.list").await?;
         let input = match device_filter {
             Some(d) => json!({"deviceId": d}),
             None => json!({}),
@@ -247,6 +253,8 @@ impl PgWrite {
             return Err(invalid(reason));
         }
         let group_id = self.bot_group_origin(port, task).await?;
+        self.bot_audience(task, session_id, "cli.list", group_id.is_some())
+            .await?;
         let keys: Vec<String> = if let Some(group) = group_id.as_deref() {
             sqlx::query_scalar(
                 "SELECT session_key FROM app.group_cli_sessions WHERE wid=app.current_wid() AND group_id=$1",
@@ -362,6 +370,11 @@ impl PgWrite {
             return Err(invalid(reason));
         }
         let group = self.bot_group_origin(port, task).await?;
+        if (caller.role == Origin::Group) != group.is_some()
+            || (caller.source == Source::Group) != group.is_some()
+        {
+            return Err(CoreError::Forbidden);
+        }
         let origin = s(&meta, "origin");
         let main = group.is_none() && origin == "owner" && meta["main"].as_str() == Some(conv);
         let topic = meta["topic"].is_string() && origin == "owner";

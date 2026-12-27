@@ -587,6 +587,11 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             .unwrap_err();
         assert_eq!(err.public().status, 403);
 
+        // A group conversation without an execution origin has no private fallback.
+        h.seed("INSERT INTO app.group_conversations(wid,group_id,bot_id,conversation_id,through_seq)
+            VALUES(app.current_wid(),'grp-a','bot-a','conv-a',0)").await;
+        assert_eq!(h.run_local("bot-a","conv-a","owner-sess",&priv_op).await.unwrap_err(),CoreError::Forbidden);
+
         // An unprojected or revoked finance session cannot use the device.
         h.seed(
             "INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,url,transport,created_at)
