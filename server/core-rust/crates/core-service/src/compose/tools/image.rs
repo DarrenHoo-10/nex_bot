@@ -1530,7 +1530,9 @@ mod tests {
                 &job,
                 &fence,
                 &format!(
-                    "INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+                    "INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,enabled,created_at)
+                     VALUES(app.current_wid(),'conn-fin','Stock','','http','stock-finance',1,1);
+                     INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
                      VALUES(app.current_wid(),'inst-1','https://id.example.invalid','sub-owner','grant-1','{stock_lease}',{far_future},'conn-fin')"
                 ),
             )
@@ -1625,6 +1627,526 @@ mod tests {
             img_srv.abort();
             edge_srv.abort();
             stock_srv.abort();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shared_feishu_stock_renewal_midflight_and_unreachable_preserve_paid_image() {
+        use axum::http::{HeaderMap, StatusCode};
+        use core_domain::domains::{
+            finance::{self, Stock},
+            shared_feishu::Link,
+        };
+        use core_wire::domains::shared_feishu::COMMAND;
+        use std::sync::atomic::AtomicU8;
+
+        struct StubChannels;
+        impl domains::feishu::Channels for StubChannels {
+            fn private(&self, _: &str) -> Result<CancellationToken> {
+                Err(CoreError::Forbidden)
+            }
+            fn scan<'a>(&'a self, _: &'a str, _: i64) -> Pending<'a, ()> {
+                Box::pin(async { Err(CoreError::Forbidden) })
+            }
+            fn profile<'a>(&'a self, _: &'a str) -> Pending<'a, String> {
+                Box::pin(async { Err(CoreError::Forbidden) })
+            }
+            fn profile_asset<'a>(&'a self, _: &'a str) -> Pending<'a, Option<Vec<u8>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn configured(&self) -> bool {
+                false
+            }
+            fn judge<'a>(&'a self, _: &'a Value) -> Pending<'a, Value> {
+                Box::pin(async { Err(CoreError::Forbidden) })
+            }
+        }
+        struct OkFinanceIdentity;
+        impl finance::Identity for OkFinanceIdentity {
+            fn active<'a>(
+                &'a self,
+                _: Uuid,
+                _: Option<&'a str>,
+                _: &'a str,
+                _: &'a str,
+            ) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn revoke<'a>(&'a self, _: Uuid, _: &'a str) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct NoFinanceAssistant;
+        impl finance::Assistant<PgRead, PgWrite> for NoFinanceAssistant {
+            fn projection<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Value> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+            fn summarize<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Value,
+                _: i64,
+            ) -> Pending<'a, String> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+            fn compact<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+            ) -> Pending<'a, String> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+            fn invalidate<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct NoFinanceReports;
+        impl finance::Reports<PgWrite> for NoFinanceReports {
+            fn stage<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: &'a str,
+                _: &'a Value,
+            ) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct NoFinanceManaged;
+        impl finance::Managed for NoFinanceManaged {
+            fn ownership<'a>(&'a self, _: &'a str) -> Pending<'a, Value> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+            fn quiesce<'a>(&'a self, _: &'a str) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn resume<'a>(&'a self, _: &'a str) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn transfer<'a>(&'a self, _: &'a str, _: i64, _: &'a str) -> Pending<'a, Value> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+        }
+
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let job = ctx_for(db.wid, Principal::Job("workspace".into()), None).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let root = [25u8; 32];
+            let cipher = WorkspaceCipher::from_root(&root, None).unwrap();
+            let vault = Arc::new(VaultKey::from_root(&root, None).unwrap());
+            let api_key = cipher.encrypt("fixture-image-key-5").unwrap();
+            let expired_lease = cipher.encrypt("expired-stock-lease").unwrap();
+            let refresh_tok = cipher.encrypt("fixture-refresh-token").unwrap();
+            let bg_renewed_lease = cipher.encrypt("background-renewed-lease").unwrap();
+            let far_future = i64::MAX / 2;
+
+            // Mock image provider with optional pause gate for mid-flight tests.
+            let pause_img = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pause_img_srv = pause_img.clone();
+            let (img_started_tx, mut img_started_rx) = tokio::sync::mpsc::channel(4);
+            let img_release = Arc::new(tokio::sync::Notify::new());
+            let img_rel_srv = img_release.clone();
+            let img_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let img_endpoint = format!("http://{}", img_listener.local_addr().unwrap());
+            let img_app = Router::new().route(
+                "/images/generations",
+                post(move || {
+                    let pause = pause_img_srv.clone();
+                    let started = img_started_tx.clone();
+                    let rel = img_rel_srv.clone();
+                    async move {
+                        if pause.load(Ordering::SeqCst) {
+                            let _ = started.send(()).await;
+                            rel.notified().await;
+                        }
+                        Json(json!({"data": [{"b64_json": "iVBORw0KGgo="}]}))
+                    }
+                }),
+            );
+            let img_srv =
+                tokio::spawn(async move { axum::serve(img_listener, img_app).await.unwrap() });
+
+            // Mock G (shared Feishu COMMAND::Check -> ok).
+            let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let edge_addr = edge_listener.local_addr().unwrap();
+            let edge_app = Router::new().route(
+                COMMAND,
+                post(|| async { (StatusCode::OK, Json(json!({"ok": true}))) }),
+            );
+            let edge_srv =
+                tokio::spawn(async move { axum::serve(edge_listener, edge_app).await.unwrap() });
+
+            // Mock Stock (delegations/renew + delegations/verify with pause & status modes).
+            let renew_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let renew_hits_srv = renew_hits.clone();
+            let pause_verify = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let pause_verify_srv = pause_verify.clone();
+            let (ver_started_tx, mut ver_started_rx) = tokio::sync::mpsc::channel(4);
+            let ver_release = Arc::new(tokio::sync::Notify::new());
+            let ver_rel_srv = ver_release.clone();
+            // 0 = 200 ok, 1 = 401 revoked
+            let verify_mode = Arc::new(AtomicU8::new(0));
+            let verify_mode_srv = verify_mode.clone();
+
+            let stock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stock_addr = stock_listener.local_addr().unwrap();
+            let stock_app = Router::new()
+                .route(
+                    "/api/v1/finance/delegations/renew",
+                    post(move || {
+                        let hits = renew_hits_srv.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": "https://id.example.invalid",
+                                    "subject": "sub-owner",
+                                    "delegationId": "grant-1",
+                                    "instanceId": "inst-1",
+                                    "coreId": "core-1",
+                                    "delegationToken": "fresh-renewed-lease",
+                                    "expiresAt": far_future,
+                                })),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/finance/delegations/verify",
+                    post(move |headers: HeaderMap| {
+                        let pause = pause_verify_srv.clone();
+                        let started = ver_started_tx.clone();
+                        let rel = ver_rel_srv.clone();
+                        let mode = verify_mode_srv.clone();
+                        async move {
+                            if pause.swap(false, Ordering::SeqCst) {
+                                let _ = started.send(()).await;
+                                rel.notified().await;
+                            }
+                            let lease = headers
+                                .get("x-finance-delegation")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if mode.load(Ordering::SeqCst) == 1 || lease == "expired-stock-lease" {
+                                (
+                                    StatusCode::UNAUTHORIZED,
+                                    [("connection", "close")],
+                                    Json(json!({"error": "revoked"})),
+                                )
+                            } else {
+                                (
+                                    StatusCode::OK,
+                                    [("connection", "close")],
+                                    Json(json!({
+                                        "issuer": "https://id.example.invalid",
+                                        "subject": "sub-owner",
+                                        "delegationId": "grant-1",
+                                        "instanceId": "inst-1",
+                                        "coreId": "core-1",
+                                        "expiresAt": far_future,
+                                    })),
+                                )
+                            }
+                        }
+                    }),
+                );
+            let stock_srv =
+                tokio::spawn(async move { axum::serve(stock_listener, stock_app).await.unwrap() });
+
+            let p2p_scope = r#"{"appId":"app-shared","tenantKey":"t-1","chatId":"chat-p2p","actorOpenId":"ou_owner","group":false,"bindingVersion":1,"identityVersion":1}"#;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                     INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,version,expires_at,revoked_at) VALUES
+                         (app.current_wid(),'desktop-owner','personal','local-owner','local',1,{far_future},NULL);
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+                         VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+                         VALUES(app.current_wid(),'b1','local-owner',1);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at) VALUES
+                         (app.current_wid(),'c-ren','b1','local-owner','personal','Ren','open',1),
+                         (app.current_wid(),'c-mid','b1','local-owner','personal','Mid','open',1),
+                         (app.current_wid(),'c-rev','b1','local-owner','personal','Rev','open',1),
+                         (app.current_wid(),'c-down','b1','local-owner','personal','Down','open',1);
+                     INSERT INTO app.runtime_sessions(wid,id,conversation_id,bot_id,owner_user_id,workspace_id,storage_key,sdk_version,format_version,status,created_at) VALUES
+                         (app.current_wid(),'rs-ren','c-ren','b1','local-owner','personal','k1','1','1','active',1),
+                         (app.current_wid(),'rs-mid','c-mid','b1','local-owner','personal','k2','1','1','active',1),
+                         (app.current_wid(),'rs-rev','c-rev','b1','local-owner','personal','k3','1','1','active',1),
+                         (app.current_wid(),'rs-down','c-down','b1','local-owner','personal','k4','1','1','active',1);
+                     INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id) VALUES
+                         (app.current_wid(),'t-ren','personal','b1','local-owner','c-ren','running',1,1,{far_future},'desktop-owner'),
+                         (app.current_wid(),'t-mid','personal','b1','local-owner','c-mid','running',1,1,{far_future},'desktop-owner'),
+                         (app.current_wid(),'t-rev','personal','b1','local-owner','c-rev','running',1,1,{far_future},'desktop-owner'),
+                         (app.current_wid(),'t-down','personal','b1','local-owner','c-down','running',1,1,{far_future},'desktop-owner');
+                     INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id,version,enabled,binding)
+                         VALUES(app.current_wid(),'app-shared','chat-p2p','p2p','ou_owner',1,1,'{p2p_scope}'::jsonb);
+                     INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,task_id,created_at,state,conversation_id,legacy_seq,binding) VALUES
+                         (app.current_wid(),'app-shared','chat-p2p','m-ren','p2p','ou_owner','t-ren',1,'routed','c-ren',1,'{p2p_scope}'::jsonb),
+                         (app.current_wid(),'app-shared','chat-p2p','m-mid','p2p','ou_owner','t-mid',2,'routed','c-mid',2,'{p2p_scope}'::jsonb),
+                         (app.current_wid(),'app-shared','chat-p2p','m-rev','p2p','ou_owner','t-rev',3,'routed','c-rev',3,'{p2p_scope}'::jsonb),
+                         (app.current_wid(),'app-shared','chat-p2p','m-down','p2p','ou_owner','t-down',4,'routed','c-down',4,'{p2p_scope}'::jsonb);
+                     INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,enabled,created_at)
+                         VALUES(app.current_wid(),'conn-fin','Stock','','http','stock-finance',1,1);
+                     INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id,renewal)
+                         VALUES(app.current_wid(),'inst-1','https://id.example.invalid','sub-owner','grant-1','{expired_lease}',1,'conn-fin','{refresh_tok}');
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at) VALUES
+                         (app.current_wid(),'r-ren','t-ren','personal','local-owner','c-ren','b1','rs-ren',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-mid','t-mid','personal','local-owner','c-mid','b1','rs-mid',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-rev','t-rev','personal','local-owner','c-rev','b1','rs-rev',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-down','t-down','personal','local-owner','c-down','b1','rs-down',1,'w1','c1',1,'gpt-test','active',1,NULL);
+                     INSERT INTO app.secrets(wid,id,ciphertext) VALUES(app.current_wid(),'model:c1','{api_key}');
+                     INSERT INTO app.model_connections(wid,id,workspace_id,owner_user_id,display_name,provider_id,endpoint,credential_ref,default_model,status,created_at,enabled,is_default,version)
+                         VALUES(app.current_wid(),'c1','personal','local-owner','OpenAI','openai','{img_endpoint}','model:c1','gpt-test','active',1,true,true,1);
+                     INSERT INTO app.image_model_selections(wid,provider,endpoint,models_json,version)
+                         VALUES(app.current_wid(),'openai','{img_endpoint}','[\"gpt-image-1\"]',1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,delivery_run) VALUES
+                         (app.current_wid(),'call-ren','t-ren','r-ren','personal','local-owner','c-ren','b1','rs-ren','e1','p1','image.generate','1','connector','b1','{{}}','{{}}',repeat('a',64),'executing',1,'r-ren'),
+                         (app.current_wid(),'call-mid','t-mid','r-mid','personal','local-owner','c-mid','b1','rs-mid','e2','p2','image.generate','1','connector','b1','{{}}','{{}}',repeat('b',64),'executing',1,'r-mid'),
+                         (app.current_wid(),'call-rev','t-rev','r-rev','personal','local-owner','c-rev','b1','rs-rev','e3','p3','image.generate','1','connector','b1','{{}}','{{}}',repeat('c',64),'executing',1,'r-rev'),
+                         (app.current_wid(),'call-down','t-down','r-down','personal','local-owner','c-down','b1','rs-down','e4','p4','image.generate','1','connector','b1','{{}}','{{}}',repeat('d',64),'executing',1,'r-down');"
+                ),
+            )
+            .await;
+
+            let ws = dummy_workspace(&root, cipher);
+            let auth = Arc::new(WorkspaceAuth {
+                store: store.clone(),
+                wid: db.wid,
+                epoch: 1,
+                incoming: Key::new(&[35u8; 32]).unwrap(),
+                outgoing: Key::new(&[36u8; 32]).unwrap(),
+                endpoint: domains::identity::EdgeEndpoint::Loopback(edge_addr),
+            });
+            let shared_link = Link::new(
+                RouteTarget {
+                    wid: db.wid,
+                    target: Target::Workspace,
+                },
+                1,
+                auth.outgoing.clone(),
+                auth.incoming.clone(),
+                &edge_addr.to_string(),
+            )
+            .unwrap();
+            let feishu = Arc::new(domains::feishu::Feishu {
+                shared: Some(domains::feishu::SharedApp {
+                    app: "app-shared".into(),
+                    bot: "b1".into(),
+                    open_id: "ou_bot".into(),
+                    link: shared_link,
+                }),
+                cipher: WorkspaceCipher::from_root(&root, None).unwrap(),
+                vault: VaultKey::from_root(&root, None).unwrap(),
+                hooks: Arc::new(ws.clone()),
+                channels: Arc::new(StubChannels),
+                auth: auth.clone(),
+            });
+            let finance = Arc::new(domains::finance::Finance {
+                stock: Stock::new(
+                    &format!("http://{stock_addr}"),
+                    "fixture-stock-service-token-0123456789abcdef".into(),
+                    "inst-1".into(),
+                    "core-1".into(),
+                    None,
+                )
+                .unwrap(),
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                identity: Arc::new(OkFinanceIdentity),
+                assistant: Arc::new(NoFinanceAssistant),
+                chat: Arc::new(ws.clone()),
+                reports: Arc::new(NoFinanceReports),
+                managed: Arc::new(NoFinanceManaged),
+                channel: Default::default(),
+                renewal: Default::default(),
+                history: Default::default(),
+                verification: Default::default(),
+                report_status: Default::default(),
+            });
+            let checks = super::super::models::ChannelChecks::default();
+            checks.bind_feishu(&feishu);
+            checks.bind_finance(&finance);
+
+            let refs = Arc::new(StubRefs);
+            let files = Arc::new(domains::attachments::Files {
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                objects: None,
+                root: None,
+                auth: refs.clone(),
+                references: refs,
+            });
+            let links = ModelLinks {
+                auth: Arc::new(super::super::models::session_check(
+                    auth,
+                    store.clone(),
+                    checks,
+                )),
+                events: super::super::models::events(files.clone()),
+                network: Network::Local,
+            };
+            let models = Arc::new(domains::models::Models::new(
+                Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
+                Arc::new(links),
+                true,
+            ));
+            let reg = Registry::new().unwrap();
+            reg.bind_services(Services {
+                store: store.clone(),
+                shutdown: CancellationToken::new(),
+                job: job.clone(),
+                files,
+                pdf: None,
+                models: Arc::downgrade(&models),
+                connectors: std::sync::Weak::new(),
+                feishu: Some(Arc::downgrade(&feishu)),
+                finance: Some(Arc::downgrade(&finance)),
+                vault,
+            })
+            .unwrap();
+            let make_op = |call_id: &str, task: &str| Operation {
+                call_id: call_id.into(),
+                task: task.into(),
+                action: "image.generate".into(),
+                args: json!({"action": "image.generate", "prompt": "a mountain"})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                hash: "a".repeat(64),
+                target: "b1".into(),
+                version: 1,
+            };
+
+            // 1. Expired Stock lease is NOT treated as revoked: renews via Work::live and saves image.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-ren", "t-ren"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                panic!("expected renewed stock binding to succeed");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert_eq!(renew_hits.load(Ordering::SeqCst), 1);
+
+            // 2. Background renewal updates lease/expires_at mid-verification while keeping the
+            //    same (grant_id, issuer, subject): still valid and saves the paid image.
+            pause_verify.store(true, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-mid", "t-mid"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let inflight = send(call());
+            let bg_renew = async {
+                tokio::time::timeout(Duration::from_secs(5), ver_started_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                db.seed(
+                    &store,
+                    &job,
+                    &fence,
+                    &format!(
+                        "UPDATE app.stock_finance_bindings
+                         SET lease='{bg_renewed_lease}', expires_at={}
+                         WHERE wid=app.current_wid() AND instance_id='inst-1'",
+                        far_future + 60_000
+                    ),
+                )
+                .await;
+                ver_release.notify_one();
+            };
+            let (res, _) = tokio::join!(inflight, bg_renew);
+            let Dispatch::Delivered(res) = res.unwrap() else {
+                panic!("expected background lease renewal mid-verify to succeed");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+
+            // 3. Explicit revocation (Stock verify 401 mid-flight) discards via RevokedImage.
+            pause_img.store(true, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-rev", "t-rev"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let inflight = send(call());
+            let revoke_mid = async {
+                tokio::time::timeout(Duration::from_secs(5), img_started_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                verify_mode.store(1, Ordering::SeqCst);
+                img_release.notify_one();
+            };
+            let (res, _) = tokio::join!(inflight, revoke_mid);
+            let Dispatch::Delivered(res) = res.unwrap() else {
+                panic!("expected explicit Stock revocation to discard");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            let rev_reason: String = sqlx::query_scalar(
+                "SELECT details_json::jsonb->>'reason' FROM app.audit_records WHERE wid=$1 AND action='model.image.discarded' AND entity_id='call-rev'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(rev_reason, "session_revoked");
+
+            // 4. Stock becomes unreachable mid-flight after image is billed: MUST NOT discard
+            //    as Unauthorized; preserves paid effect as Dispatch::Unknown (0 discard audits).
+            verify_mode.store(0, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-down", "t-down"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let inflight = send(call());
+            let drop_stock = async {
+                tokio::time::timeout(Duration::from_secs(5), img_started_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                stock_srv.abort();
+                let _ = stock_srv.await;
+                img_release.notify_one();
+            };
+            let (res, _) = tokio::join!(inflight, drop_stock);
+            assert!(
+                matches!(res.unwrap(), Dispatch::Unknown),
+                "unreachable Stock after paid image must preserve effect as Unknown, not discard"
+            );
+            let key = EffectKey::new("models.image", "call-down", "provider", 0).unwrap();
+            let mut read = store.read(&job).await.unwrap();
+            assert_eq!(read.effect_state(&key).await.unwrap(), Some(EffectState::Unknown));
+            let discard_cnt: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.audit_records WHERE wid=$1 AND action='model.image.discarded' AND entity_id='call-down'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(discard_cnt, 0);
+
+            img_srv.abort();
+            edge_srv.abort();
         })
         .await;
     }

@@ -90,7 +90,6 @@ impl models::SessionCheck for SessionAuth {
                     CoreError::Forbidden
                     | CoreError::Unauthorized
                     | CoreError::NotFound
-                    | CoreError::Conflict
                     | CoreError::MissingService,
                 ) => return Err(transient.unwrap_or(CoreError::Unauthorized)),
                 Err(e) => return Err(e),
@@ -108,19 +107,8 @@ impl models::SessionCheck for SessionAuth {
             };
             match finance.authorize_bound_owner(&self.store, ctx).await {
                 Ok(true) => Ok(()),
-                Ok(false)
-                | Err(
-                    CoreError::Unauthorized
-                    | CoreError::Forbidden
-                    | CoreError::Identity {
-                        status: 401 | 403,
-                        ..
-                    }
-                    | CoreError::Legacy {
-                        status: 401 | 403,
-                        ..
-                    },
-                ) => Err(transient.unwrap_or(CoreError::Unauthorized)),
+                Ok(false) => Err(transient.unwrap_or(CoreError::Unauthorized)),
+                Err(CoreError::Unauthorized | CoreError::Forbidden) => Err(CoreError::Busy),
                 Err(e) => Err(e),
             }
         })
