@@ -25,6 +25,23 @@ impl Work {
             cipher,
             job: self,
             result,
+            unsent: None,
+        }
+    }
+
+    /// A rejected socket admission must release the D25 reservation and the
+    /// corresponding D23 claim together, even if the caller's deadline elapsed.
+    pub fn bot_registration<'a>(
+        &'a self,
+        cipher: &'a WorkspaceCipher,
+        result: &'a V,
+        unsent: Option<(&'a str, Uuid)>,
+    ) -> impl Registration<Output = ()> + 'a {
+        TeamResult {
+            cipher,
+            job: self,
+            result,
+            unsent,
         }
     }
 }
@@ -33,6 +50,7 @@ struct TeamResult<'a> {
     cipher: &'a WorkspaceCipher,
     job: &'a Work,
     result: &'a V,
+    unsent: Option<(&'a str, Uuid)>,
 }
 
 impl sealed::Sealed for TeamResult<'_> {}
@@ -40,6 +58,9 @@ impl Registration for TeamResult<'_> {
     type Output = ();
 
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        if let Some((id, socket)) = self.unsent {
+            tx.cli_unsent(id, socket, self.cipher).await?;
+        }
         tx.team_settle(self.cipher, self.job, self.result).await
     }
 }

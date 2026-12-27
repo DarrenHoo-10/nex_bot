@@ -91,28 +91,63 @@ impl<M: Send> PgTx<M> {
     }
     /// A tool-supplied URL is not authority. Only an existing visible chat
     /// link, generated transcript or assigned live todo authorizes the bytes.
-    pub async fn bot_cli_file(&mut self, id: &str, bot: &str) -> Result<Option<Record>> {
+    pub async fn bot_cli_file(
+        &mut self,
+        id: &str,
+        bot: &str,
+        task: &str,
+    ) -> Result<Option<Record>> {
         let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.chat_attachments a
-            WHERE a.wid=app.current_wid() AND a.id=$1 AND (
-              (a.bot_id=$2 AND (
+            JOIN app.tasks t ON t.wid=a.wid AND t.bot_id=$2 AND t.id=$3
+            WHERE a.wid=app.current_wid() AND a.id=$1 AND t.ended_at IS NULL
+              AND t.workspace_id='personal' AND t.owner_user_id='local-owner'
+              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))
+              AND (
+              (a.bot_id=t.bot_id AND (
                 EXISTS(SELECT FROM app.chat_visible m WHERE m.id=a.message_id AND m.bot_id=a.bot_id
-                 AND strpos(m.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(
-                   SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=a.wid AND f.task_id=m.task_id))
+                  AND m.conversation_id=t.conversation_id AND (m.task_id=t.id OR a.session_id=t.authorized_session_id)
+                  AND m.content ~ ('/api/attachments/'||a.id||'([^A-Za-z0-9_-]|$)') AND NOT EXISTS(
+                    SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=a.wid AND f.task_id=m.task_id))
                 OR (a.message_id IS NULL AND EXISTS(SELECT FROM app.transcript r
-                  JOIN app.tasks t ON (t.wid,t.id,t.conversation_id)=(r.wid,r.task_id,r.conversation_id)
-                  WHERE r.wid=a.wid AND t.bot_id=a.bot_id AND r.role='assistant'
+                  WHERE (r.wid,r.task_id,r.conversation_id)=(t.wid,t.id,t.conversation_id) AND r.role='assistant'
                     AND (r.source_key LIKE 'image:%' OR r.source_key LIKE 'attachment:%')
-                    AND strpos(r.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(
-                       SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))))))
+                    AND r.content ~ ('/api/attachments/'||a.id||'([^A-Za-z0-9_-]|$)')))))
               OR EXISTS(SELECT FROM app.todo_attachments l JOIN app.todos d ON (d.wid,d.id)=(l.wid,l.todo_id)
+                JOIN app.agent_jobs j ON (j.wid,j.todo_id)=(d.wid,d.id)
                 WHERE (l.wid,l.attachment_id)=(a.wid,a.id) AND d.deleted_at IS NULL
-                AND d.workspace_id='personal' AND d.owner_user_id='local-owner' AND (a.bot_id=$2 OR d.bot_id=$2))))")
-            .bind(id).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
+                AND (j.bot_id,j.conversation_id)=(t.bot_id,t.conversation_id)
+                AND (d.workspace_id,d.owner_user_id)=(t.workspace_id,t.owner_user_id)
+                AND (d.bot_id=t.bot_id OR (d.bot_id IS NULL AND a.bot_id=t.bot_id)))))")
+            .bind(id).bind(bot).bind(task).fetch_one(self.connection()).await.map_err(db_error)?;
         if valid {
             self.attachment(id).await
         } else {
             Ok(None)
         }
+    }
+
+    /// A private path is not a grant. A native image must still belong to
+    /// this session and a user input or a dispatch for this assistant task.
+    pub async fn bot_cli_image(
+        &mut self,
+        id: &str,
+        key: &str,
+        bot: &str,
+        task: &str,
+    ) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_images i
+            JOIN app.cli_agent_sessions s ON (s.wid,s.device_id)=(i.wid,i.device_id)
+            JOIN app.tasks t ON t.wid=i.wid AND t.id=$4 AND t.bot_id=$3
+            WHERE i.wid=app.current_wid() AND i.id=$1 AND i.published=1 AND s.key=$2 AND s.hidden=0
+              AND t.ended_at IS NULL AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))
+              AND ((EXISTS(SELECT FROM app.cli_history_images h WHERE (h.wid,h.file_id,h.session_key)=(i.wid,i.id,s.key))
+                AND EXISTS(SELECT FROM app.chat_visible m WHERE (m.bot_id,m.task_id,m.conversation_id)=(t.bot_id,t.id,t.conversation_id)
+                  AND m.role='user' AND strpos(m.content,'/api/cli-agents/images/'||i.id)>0))
+                OR EXISTS(SELECT FROM app.bot_cli_dispatches d,
+                  LATERAL jsonb_array_elements(d.shots_json::jsonb) shot
+                  WHERE (d.wid,d.session_key,d.bot_id,d.conversation_id,d.delivery_task_id)=(t.wid,s.key,t.bot_id,t.conversation_id,t.id)
+                    AND d.group_id IS NULL AND i.id IN (shot->'before'->>'id',shot->'after'->>'id'))))")
+          .bind(id).bind(key).bind(bot).bind(task).fetch_one(self.connection()).await.map_err(db_error)
     }
 
     pub async fn bot_cli_context_ids(&mut self, task: &str, bot: &str) -> Result<Vec<String>> {

@@ -11,8 +11,12 @@ static LINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"!?\[([^\]\n]*)\]\(\s*(?:https?://[^\s/()]+)?/api/attachments/([A-Za-z0-9_-]{1,100})(?:\?[^)\s]*)?\s*\)").unwrap()
 });
-static IMAGE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"/api/cli-agents/images/([0-9a-f-]{36})").unwrap());
+static IMAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"!\[[^\]\n]*\]\(/api/cli-agents/images/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)",
+    )
+    .unwrap()
+});
 
 fn reference(name: &str, path: &str) -> String {
     let clean = name.replace(['[', ']', '\\', '\r', '\n'], "_");
@@ -73,6 +77,7 @@ pub(super) fn instructions(workers: &[TeamRole]) -> String {
 pub(super) struct Prompt {
     pub text: String,
     pub ids: Vec<String>,
+    pub existing: HashSet<String>,
 }
 async fn bridge(
     s: &Services,
@@ -85,7 +90,7 @@ async fn bridge(
     let (row, blob) = {
         let mut tx = s.store.read(&s.job).await?;
         let row = tx
-            .bot_cli_file(id, &info.bot_id)
+            .bot_cli_file(id, &info.bot_id, &info.task_id)
             .await?
             .ok_or_else(|| invalid("附件不存在或不可访问"))?;
         if row.file.size > 25 * 1024 * 1024 {
@@ -116,6 +121,9 @@ pub(super) async fn prepare(
         .get("attachmentIds")
         .map(normalize_cli_attachment_ids)
         .transpose()?;
+    if text.matches("/api/cli-agents/images/").count() != IMAGE.find_iter(text).count() {
+        return Err(invalid("请提供可访问的会话图片或原始附件"));
+    }
     let existing = IMAGE
         .captures_iter(text)
         .map(|m| m[1].to_owned())
@@ -130,6 +138,7 @@ pub(super) async fn prepare(
         return Ok(Prompt {
             text: text.into(),
             ids: vec![],
+            existing,
         });
     }
     let mut files = HashMap::new();
@@ -232,5 +241,6 @@ pub(super) async fn prepare(
     Ok(Prompt {
         text: body,
         ids: files.into_keys().collect(),
+        existing,
     })
 }

@@ -1151,7 +1151,11 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
     .await;
 }
 
-struct LocalImages(std::sync::atomic::AtomicUsize);
+#[derive(Default)]
+struct LocalImages {
+    count: std::sync::atomic::AtomicUsize,
+    fail: std::sync::atomic::AtomicBool,
+}
 impl crate::domains::cli_sessions::Resources for LocalImages {
     fn register<'a>(
         &'a self,
@@ -1161,8 +1165,15 @@ impl crate::domains::cli_sessions::Resources for LocalImages {
         _: i64,
         _: &'a Call,
     ) -> Pending<'a, ()> {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let fail = self.fail.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if fail {
+                Err(CoreError::UnknownEffect)
+            } else {
+                Ok(())
+            }
+        })
     }
     fn origin(&self, device: &str) -> Result<String> {
         assert_eq!(device, "dev-1");
@@ -1200,7 +1211,7 @@ async fn team_lead_uses_private_media_once_and_group_cannot_borrow_it() {
         let h=Harness::new(db).await;
         h.seed_bot("bot-a","Alpha","conv-a").await;
         h.seed_bot("bot-b","Beta","conv-b").await;
-        let images=Arc::new(LocalImages(Default::default()));
+        let images=Arc::new(LocalImages::default());
         h.hub.bind_files(crate::domains::cli_sessions::Files::new(images.clone(),&[7;32]).unwrap()).unwrap();
         h.seed_sessions(json!([{"engine":"pi","nativeId":"lead","cwd":"/demo","configDir":"","title":"Lead","state":"idle","lastActivityAt":500}]),HashMap::new()).await;
         let start=h.seed_task_and_call("bot-a","conv-a","task-a","owner-sess","lead-start","cli.start",
@@ -1233,6 +1244,71 @@ async fn team_lead_uses_private_media_once_and_group_cannot_borrow_it() {
         assert!(wire.contains("--review codex") && wire.contains("https://media.invalid/api/cli-agents/images/"));
         assert!(!wire.contains("/api/attachments/"));
         assert_eq!(wire.matches("?ticket=").count(),1);
-        assert_eq!(images.0.load(std::sync::atomic::Ordering::SeqCst),1);
+        assert_eq!(images.count.load(std::sync::atomic::Ordering::SeqCst),1);
+    }).await;
+}
+
+#[tokio::test]
+async fn private_media_binding_failure_and_replay_do_not_resend() {
+    use std::sync::atomic::Ordering::SeqCst;
+    isolated(|db|async move {
+        let h=Harness::new(db).await;
+        h.seed_bot("bot-a","Alpha","conv-a").await;
+        let key="dev-1:pi:lead";
+        h.seed_sessions(json!([{"engine":"pi","nativeId":"lead","cwd":"/demo","configDir":"","title":"Lead","state":"idle","lastActivityAt":500}]),HashMap::new()).await;
+        let args=json!({"action":"cli.send","key":key,"text":"inspect","attachmentIds":["pic"],"title":"show"});
+        let send=h.seed_task_and_call("bot-a","conv-a","task-a","owner-sess","media","cli.send",&args,Some("owner")).await;
+        let ct=h.registry.services().unwrap().files.key.encrypt("iVBORw0KGgo=").unwrap();
+        h.seed(&format!("INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at)
+          VALUES(app.current_wid(),'pic','bot-a','owner-sess','demo.png','image/png',8,1);
+          INSERT INTO app.attachment_bytes(wid,id,ciphertext) VALUES(app.current_wid(),'pic','{ct}');
+          INSERT INTO app.transcript(wid,id,conversation_id,task_id,role,content,source_key,created_at)
+          VALUES(app.current_wid(),'pic-msg','conv-a','task-a','assistant','![picture](/api/attachments/pic)','image:pic',1)")).await;
+        assert!(matches!(h.registry.dispatch(&send,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        assert!(h.sender.frames().is_empty());
+        let images=Arc::new(LocalImages::default());
+        images.fail.store(true,SeqCst);
+        h.hub.bind_files(crate::domains::cli_sessions::Files::new(images.clone(),&[8;32]).unwrap()).unwrap();
+        for _ in 0..2 {
+            let Dispatch::Delivered(r)=h.registry.dispatch(&send,&call()).await.unwrap() else{panic!("registration failed before admission")};
+            assert_eq!(r.outcome,ToolOutcome::Failed,"{}",r.result);
+        }
+        assert_eq!(images.count.load(SeqCst),1);
+        assert!(h.sender.frames().is_empty());
+        h.seed("DO $$ BEGIN IF EXISTS(SELECT FROM app.outbox WHERE kind='cli.team' AND state IN ('ready','sending','unknown','claimed'))
+           OR EXISTS(SELECT FROM app.bot_cli_dispatches WHERE status='running')
+           OR NOT EXISTS(SELECT FROM app.cli_agent_outbox WHERE status='withdrawn' AND error_code='not_sent')
+           OR NOT EXISTS(SELECT FROM app.attachment_bytes WHERE id='pic')
+           THEN RAISE EXCEPTION 'unsettled or lost attachment'; END IF; END $$").await;
+        images.fail.store(false,SeqCst);
+        let next=h.seed_task_and_call("bot-a","conv-a","task-a","owner-sess","media-next","cli.send",&args,Some("owner")).await;
+        h.sender.push(SendBehavior::Unknown);
+        for _ in 0..2 {
+            assert!(matches!(h.registry.dispatch(&next,&call()).await.unwrap(),Dispatch::Unknown));
+        }
+        assert_eq!(images.count.load(SeqCst),2);
+        let frames=h.sender.frames();
+        assert_eq!(frames.len(),1);
+        let wire=frames[0].2["args"]["text"].as_str().unwrap();
+        assert!(wire.contains("?ticket="));
+        let mut read=h.store.read(&h.job).await.unwrap();
+        let q=read.cli_queue(key,&h.cipher).await.unwrap();
+        drop(read);
+        let private=q["entries"][0]["text"].as_str().unwrap();
+        assert!(private.contains("](/api/cli-agents/images/") && !private.contains("?ticket="));
+        // An arbitrary model path, including a previously signed one, is not proof of ownership.
+        for (id,text) in [("raw",private),("signed",wire)] {
+            let op=h.seed_task_and_call("bot-a","conv-a","task-a","owner-sess",id,"cli.send",
+                &json!({"action":"cli.send","key":key,"text":text}),Some("owner")).await;
+            let Dispatch::Delivered(r)=h.registry.dispatch(&op,&call()).await.unwrap() else{panic!()};
+            assert_eq!(r.outcome,ToolOutcome::Failed);
+            assert!(r.result["error"].as_str().unwrap().contains("会话图片"),"{}",r.result);
+        }
+        h.seed("DELETE FROM app.transcript WHERE id='pic-msg'").await;
+        let removed=h.seed_task_and_call("bot-a","conv-a","task-a","owner-sess","removed","cli.send",&args,Some("owner")).await;
+        let Dispatch::Delivered(r)=h.registry.dispatch(&removed,&call()).await.unwrap() else{panic!()};
+        assert_eq!(r.result["error"],"附件不存在或不可访问");
+        assert_eq!(h.sender.frames().len(),1);
+        assert_eq!(images.count.load(SeqCst),2);
     }).await;
 }

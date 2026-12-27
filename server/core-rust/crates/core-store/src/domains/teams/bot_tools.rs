@@ -25,6 +25,7 @@ pub struct BotCallInfo {
     pub task_objective: String,
     pub defaults: V,
     pub team_settings: V,
+    pub replay: Option<V>,
 }
 
 pub struct BotListDevice {
@@ -153,6 +154,23 @@ impl PgWrite {
         let public_topic = self
             .bot_audience(&task_id, &session_id, s(&row, "action"), group_id.is_some())
             .await?;
+        // Do not rebuild or upload media to answer a replay. A previously
+        // staged but unclaimed effect still needs the normal claim checks.
+        let replay = if matches!(s(&row, "action"), "cli.send" | "cli.review") {
+            let caller = format!("bot:{}:{}", s(&row, "botId"), conversation_id);
+            let receipt = self.team_cache(&caller, "bot-tool", call_id).await?;
+            if receipt.is_null() || receipt["status"]=="in_progress" && one!(self,
+                "SELECT to_jsonb(true) FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+                 WHERE e.wid=app.current_wid() AND e.caller_key=$1 AND e.command='bot-tool'
+                 AND e.request_id=$2 AND e.operation='bot-send' AND o.state='ready' LIMIT 1",
+                 &caller,call_id)==true {
+                None
+            } else {
+                Some(stored(&receipt,call_id))
+            }
+        } else {
+            None
+        };
         let defaults = self.team_defaults().await?;
         let team_settings = self.team_settings().await?;
         Ok(BotCallInfo {
@@ -171,6 +189,7 @@ impl PgWrite {
             task_objective: s(&row, "objective").to_owned(),
             defaults,
             team_settings,
+            replay,
         })
     }
 

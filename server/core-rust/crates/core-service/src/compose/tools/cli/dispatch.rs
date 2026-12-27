@@ -149,8 +149,14 @@ async fn send_confirmed_and_wait(
     call: &Call,
     notify: tokio::sync::watch::Receiver<u64>,
 ) -> ConfirmedOutcome {
+    let team_effect = matches!(frame["op"].as_str(), Some("send" | "steer" | "answer"));
     let publish = if matches!(frame["op"].as_str(), Some("send" | "steer")) {
-        services.hub.register_images(&frame["args"]).await
+        tokio::select! {
+            biased;
+            _=call.cancel.cancelled()=>Err(CoreError::Busy),
+            _=tokio::time::sleep_until(call.deadline)=>Err(CoreError::Timeout),
+            r=services.hub.register_images(&frame["args"])=>r,
+        }
     } else {
         Ok(())
     };
@@ -184,7 +190,9 @@ async fn send_confirmed_and_wait(
         }
         Err(err) => {
             // Definite pre-send rejection: release the D25 reservation cleanly.
-            if let Ok(fence) = services.job.claim(&services.store, call).await
+            // D23 operations release both claims in bot_registration.
+            if !team_effect
+                && let Ok(fence) = services.job.claim(&services.store, call).await
                 && let Ok(mut tx) = services.store.write(&services.job, &fence).await
                 && tx.cli_unsent(op_id, socket, &services.cipher).await.is_ok()
             {
@@ -212,6 +220,22 @@ async fn load_call_info(services: &Services, op: &Operation, call: &Call) -> Res
     }
     let port = services.workspace.bridge();
     let info = tx.team_bot_call_info(&port, &op.call_id).await?;
+    if matches!(op.action.as_str(), "cli.send" | "cli.review") {
+        let input = Value::Object(op.args.clone());
+        let key = input["key"].as_str().ok_or(CoreError::Invalid)?;
+        if session_key(key).map(|(device, _)| device) != Some(op.target.as_str()) {
+            return Err(CoreError::Forbidden);
+        }
+        // Never stage a private file for a group session, even on an
+        // operation which would subsequently fail D23 authorization.
+        if let core_store::domains::groups::ToolPermission::ConsentRequired(reason) = tx
+            .check_group_tool(&port, &op.task, &op.action, &input)
+            .await?
+        {
+            tx.commit().await?;
+            return Err(invalid(reason));
+        }
+    }
     tx.commit().await?;
     Ok(info)
 }
@@ -805,6 +829,7 @@ async fn deliver_bot_effect(
         }
     };
     let notify = services.hub.subscribe_receipts();
+    let fence = tx.fence().clone();
     tx.commit().await?;
     let outcome = send_confirmed_and_wait(
         services,
@@ -816,6 +841,8 @@ async fn deliver_bot_effect(
         notify,
     )
     .await;
+    let unsent = matches!(outcome, ConfirmedOutcome::PreSendFailed(_))
+        .then_some((prepared.id.as_str(), prepared.socket));
     let reply = match outcome {
         ConfirmedOutcome::Ok(mut v) => {
             v["ok"] = json!(true);
@@ -835,12 +862,14 @@ async fn deliver_bot_effect(
         }
         ConfirmedOutcome::Unknown => json!({"ok":false,"uncertain":true,"status":"unknown"}),
     };
-    let fence = services.job.claim(&services.store, call).await?;
-    let record = work.registration(c, &reply);
+    let record = work.bot_registration(c, &reply, unsent);
     services
         .store
         .register_result(&services.job, &fence, &record)
         .await?;
+    if unsent.is_some() {
+        services.hub.notify_receipts();
+    }
     let mut read = services.store.read(&services.job).await?;
     Ok(bot_outcome(id, &read.team_bot_outcome(scope).await?))
 }
@@ -864,6 +893,9 @@ pub(super) async fn send_or_review(
     let engine = rest.split(':').next().unwrap_or("");
     let is_send = action == "cli.send";
     let verdict = args["verdict"].as_str().unwrap_or("");
+    if let Some(reply) = &info.replay {
+        return Ok(bot_outcome(&op.call_id, reply));
+    }
     let needs_delivery = is_send || verdict == "rework";
     let mut team = None;
     if is_send && args.get("team").is_some_and(|v| !v.is_null()) {
@@ -944,8 +976,23 @@ pub(super) async fn send_or_review(
             }
         }
         if let Some(prompt) = prepared.as_ref() {
+            for id in &prompt.existing {
+                if !tx
+                    .bot_cli_image(id, key, &info.bot_id, &info.task_id)
+                    .await?
+                {
+                    return Ok(error_to_dispatch(
+                        &op.call_id,
+                        invalid("会话图片不存在或不可访问"),
+                    ));
+                }
+            }
             for id in &prompt.ids {
-                if tx.bot_cli_file(id, &info.bot_id).await?.is_none() {
+                if tx
+                    .bot_cli_file(id, &info.bot_id, &info.task_id)
+                    .await?
+                    .is_none()
+                {
                     return Ok(error_to_dispatch(
                         &op.call_id,
                         invalid("附件不存在或不可访问"),
