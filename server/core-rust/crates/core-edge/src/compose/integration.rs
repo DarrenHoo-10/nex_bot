@@ -803,7 +803,6 @@ async fn scenario(db: Database, end: End) {
         ("/api/cli-agents/images", "D25"),
         ("/api/wecom/save", "D20"),
         ("/api/bots/lifecycle/preview", "D06"),
-        ("/api/connections/save", "D15"),
     ] {
         let missing = post(path)
             .bearer_auth(token)
@@ -814,6 +813,26 @@ async fn scenario(db: Database, end: End) {
         assert_eq!(missing.status(), 503, "{path}");
         assert!(missing.text().await.unwrap().contains(domain), "{path}");
     }
+    for path in ["/api/connections/save", "/api/connectors/save"] {
+        assert_eq!(
+            post(path)
+                .bearer_auth(token)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400,
+            "{path}"
+        );
+    }
+    let secrets = get("/api/secrets")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(secrets.status(), 200);
+    assert_eq!(secrets.json::<Value>().await.unwrap()["items"], json!([]));
     assert_eq!(
         get("/api/agents/skills")
             .bearer_auth(token)
