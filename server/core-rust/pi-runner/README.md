@@ -17,7 +17,7 @@
 
 五项时限都必须大于零，失联时限必须长于心跳周期。用户停止必须调用 `handle.cancel.cancel()`。只给 `commands` 排入 `Message::Cancel` 无法打断阻塞中的写管道和事件交付。
 
-首进程退出后继续读完 stdout，交付已收到的事件，保留 Usage 和终止 Failure 的分类。只有管道读不到新字节时才计 350 毫秒的空闲上限，避免孙进程继承 stdout 让整组挂住。等待 Core 接收事件仍受消费时限约束，取消和绝对截止时间始终优先。
+首进程退出后继续读完 stdout，交付已收到的事件，保留 Usage 和终止 Failure 的分类。初始化或运行中写管道断开时同样排空标准输出。退出后，读取空闲上限为 350 毫秒，跨帧累计读取时间最多 5 秒，防止孙进程继承 stdout 后持续慢写占用名额。等待 Core 接收事件仍受消费时限约束，取消和绝对截止时间始终优先。
 
 Windows 用 Job Object。Linux 用 waitid(WNOWAIT)，macOS 用 kqueue 的 EVFILT_PROC/NOTE_EXIT 监听首进程退出。注册时遇到 ESRCH 说明尚未回收的首进程已经退出，其他注册错误只记录错误号，回收时至多等待配置的宽限期。Unix 只在首进程仍占用 PID 时对组发一次终止信号，后续只探测组是否仍存在。任务被丢弃时立即移交后台线程。超时的组默认每秒复查一次，确认退出后才清目录、退还槽位。`supervisor.reaper.quarantined()` 供上层告警。停机应先停止接单，取消并等待所有在途运行，再调用 `supervisor.reaper.shutdown().await`。停机最后一轮仍未证实退出的组保留目录，名额隔离到该服务销毁。
 
@@ -26,10 +26,11 @@ Windows 用 Job Object。Linux 用 waitid(WNOWAIT)，macOS 用 kqueue 的 EVFILT
 - D06、D08 和导入器以 `kind` 决定角色。`source_ref` 只是来源标识，值为 `message:...` 的 input 仍按输入 ID、序号和请求哈希幂等还原，assistant 仍为助手。旧 history 需要按引用展示时显式写 `notice`，payload 中的 `role` 选 user、assistant 或 system，`content` 为内容块，`source_ref` 保留原 ref。该类型不参与输入消费。
 - 裁剪和恢复均跳过 session_start、branch、excerpt、删除墓碑及不指向自身的独立 redaction。遗忘、替换的自身墓碑仍还原占位文字。节选仅替换模型视图，原条目中的文字和结构化结果仍供分页使用，已替代的图片不取回。仅在助手文本直接紧邻独立工具请求且该助手尚无调用时才合并，引用合并前的请求 ID 会解析到保留条目。
 - `handover` 的 `from`、`through` 表示本次话题范围。以 `source_first_id`、`source_first_ms`、`source_last_id`、`source_last_ms` 保留原始两端，时间为 Unix 毫秒。无 episode 时保留原始起点，已关闭 episode 时从其覆盖终点后的新内容开始。原始前缀即使裁掉，退避和预备交接复用的边界也不得改成摘要事件自身。
-- 每个 handover 的 `merged_summary_ids` 列出生成时实际读入的直接前序交接和摘要 ID，没有则传空数组。范围 summary 的 content 每个直接前序放一个 `{"type":"summary_ref","eventId":"h1"}` 块。该块只表达依赖，不发送给模型。引用必须指向同一父链上更早且有效的交接或摘要。无引用时，只有从规范原文重做且范围包含此前每个交接和摘要的起点才可信，已失效的前序也计入检查。此规则同时适用于预备交接，以生成水位为准。严禁扩大话题范围代替引用。
-- D08 导入旧 Pi 交接时，先按父在子前的顺序还原单个会话的全部分支、原始边界和事件 ID。未知的 `merged_summary_ids` 填空数组，投影和入库前调用 `core_domain::session::v1::link_legacy_handovers(&mut events)?`。该函数只补旧交接缺失的引用，沿 parent_id 连接最近的交接或范围摘要，保留已有明确引用。不要对新协议事件自动补链。旧版 sourceFirst、sourceLast、episode 只表示话题边界，不能证明读入了哪些摘要。
-- 父端按真实撤回序号传播失效，工具配对、节选和多级摘要也遵守该水位。已失效的前序不得再次引用。较晚从干净历史重建的交接不会受旧撤回影响。预备交接允许用生成时已可见的遗忘、替换占位条目作边界，生成后该范围内新增的撤回会使它失效。
-- D08 在保存 Compact.prepare 时持久化 `historyThrough`、`privacyEpoch`、`mergedSummaryIds`，连同两端 ID、原始时间、正文和创建时间一起填入 StartRun.preparedHandover。用完整规范历史调用 `Snapshot::project_for`，在裁剪之前核对水位、隐私代次、相关撤回和前序有效性。无关撤回不影响复用，缺少证据时丢弃。恢复重发的已应用输入在父端核对身份后去重。一个运行同一时刻只能有一个待答复或在途的模型许可。
+- Rust 在一致读取快照时记录整个会话的最后序号 W。启动时传原始历史，禁止给 Supervisor::start 传带 anchor 的已裁剪快照。投影收集全会话的撤回，再沿当前分支的 parent_id 顺序计算命中祖先事件的最大撤回序号。只有该序号大于生成水位，摘要、交接或预备交接才因祖先撤回失效。即使被撤回条目不在本次话题范围内，也按此处理。其他分支独有事件的撤回不计入。工具调用与结果仍一起隐藏。
+- 投影前的原始父链用于校验来源边界。保留起点和节选目标按投影后的可见集合校验。禁止撤回 session_start。撤回任一工具半边时先计算两边各自的隐藏与剥离，再扫描父链。节选指向完全隐藏的目标或墓碑时始终失效，提交时也拒绝。助手只剥离了某些工具且仍有内容时，剥离之后新建的节选有效。
+- 预备交接相当于生成时分支头之后的虚拟节点。Rust 持久化 branchHead、historyThrough、privacyEpoch。只有生成时的分支头仍在当前父链内且整条父链命中的最大撤回序号不超过该准备的水位时才能携带。覆盖范围和时间仅用于协议和激活校验。维护运行不携带旧准备。
+- 父端在投影及过滤准备后，固定本次运行的生成水位。全会话 checkpoint.through 包含兄弟分支的最新序号。新摘要和交接取这个序号与有效准备的 historyThrough 的较小值，无准备时使用全会话序号。新节选和新准备直接使用全会话序号。父端在交付前覆写每个事件的 payload.history_through，缺失按 0。Compact 的证明字段只由 Rust 赋值。增量 Ack 只推进提交游标。
+- 旧数据按父在子前的顺序还原。先核对 agent_messages、memory_forgotten_tasks 和群聊清理队列。旧删除和遗忘在原位置写自身墓碑。旧交接、范围摘要、节选水位统一为 0，墓碑之后的后继交接与摘要失效。没有占位时才可导入旧准备，绑定导入后的分支头。之后发生的撤回追加独立 redaction。详见上级 README 的组 9 切换步骤。
 
 ## 旧 IPC 字段对照
 

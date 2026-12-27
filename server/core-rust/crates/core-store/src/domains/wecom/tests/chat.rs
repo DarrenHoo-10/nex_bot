@@ -125,6 +125,9 @@ impl Hooks<PgRead, PgWrite> for Chat {
     ) -> Pending<'a, core_wire::domains::conversations::Sent> {
         unreachable!("unexpected D07 callback")
     }
+    fn export_group<'a>(&'a self, _: &'a mut PgRead, _: &'a Selection) -> Pending<'a, Value> {
+        unreachable!("unexpected D07 callback")
+    }
     fn groups<'a>(
         &'a self,
         _: &'a mut PgWrite,
@@ -137,9 +140,8 @@ impl Hooks<PgRead, PgWrite> for Chat {
         &'a self,
         _: &'a mut PgWrite,
         _: &'a str,
-        _: &'a str,
-        _: &'a str,
-    ) -> Pending<'a, String> {
+        _: &'a mut [(String, String)],
+    ) -> Pending<'a, ()> {
         unreachable!("unexpected D07 callback")
     }
 }

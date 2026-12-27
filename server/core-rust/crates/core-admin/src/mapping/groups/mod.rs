@@ -279,6 +279,8 @@ INSERT INTO group_handoffs VALUES('r','b','c');"#).expect("schema");
                 secrets: Some(&secrets),
                 seal: false,
             };
+            crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, TABLES)
+                .await;
             for seal in [false, true] {
                 plan.seal = seal;
                 let report = plan

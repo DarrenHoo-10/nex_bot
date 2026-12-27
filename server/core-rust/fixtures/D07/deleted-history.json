@@ -1,0 +1,119 @@
+[
+  {
+    "conversation_id": "c",
+    "seq": 0,
+    "event_id": "s",
+    "parent_id": null,
+    "schema_version": 1,
+    "kind": "session_start",
+    "payload": {
+      "model": ""
+    },
+    "source_ref": null,
+    "created_ms": 1735689600000
+  },
+  {
+    "conversation_id": "c",
+    "seq": 1,
+    "event_id": "old",
+    "parent_id": "s",
+    "schema_version": 1,
+    "kind": "redaction",
+    "payload": {
+      "event_ids": [
+        "old"
+      ],
+      "reason": "deleted",
+      "privacy_epoch": 0
+    },
+    "source_ref": null,
+    "created_ms": 1735689600000
+  },
+  {
+    "conversation_id": "c",
+    "seq": 2,
+    "event_id": "safe",
+    "parent_id": "old",
+    "schema_version": 1,
+    "kind": "notice",
+    "payload": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "SURVIVING-MESSAGE"
+        }
+      ]
+    },
+    "source_ref": "message:z",
+    "created_ms": 1735689600000
+  },
+  {
+    "conversation_id": "c",
+    "seq": 3,
+    "event_id": "h",
+    "parent_id": "safe",
+    "schema_version": 1,
+    "kind": "redaction",
+    "payload": {
+      "event_ids": [
+        "h"
+      ],
+      "reason": "deleted",
+      "privacy_epoch": 0
+    },
+    "source_ref": null,
+    "created_ms": 1735689600000
+  },
+  {
+    "conversation_id": "c",
+    "seq": 4,
+    "event_id": "x",
+    "parent_id": "h",
+    "schema_version": 1,
+    "kind": "redaction",
+    "payload": {
+      "event_ids": [
+        "x"
+      ],
+      "reason": "deleted",
+      "privacy_epoch": 0
+    },
+    "source_ref": null,
+    "created_ms": 1735689600000
+  },
+  {
+    "conversation_id": "c",
+    "seq": 5,
+    "event_id": "unmatched",
+    "parent_id": "x",
+    "schema_version": 1,
+    "kind": "redaction",
+    "payload": {
+      "event_ids": [
+        "unmatched"
+      ],
+      "reason": "deleted",
+      "privacy_epoch": 0
+    },
+    "source_ref": null,
+    "created_ms": 1735689600000
+  },
+  {
+    "conversation_id": "c",
+    "seq": 6,
+    "event_id": "stock",
+    "parent_id": "unmatched",
+    "schema_version": 1,
+    "kind": "redaction",
+    "payload": {
+      "event_ids": [
+        "stock"
+      ],
+      "reason": "deleted",
+      "privacy_epoch": 0
+    },
+    "source_ref": null,
+    "created_ms": 1735689600000
+  }
+]

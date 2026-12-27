@@ -351,6 +351,7 @@ async fn loopback() -> tokio::net::TcpListener {
 
 async fn model(spec: &mut RunSpec, propose: bool) -> tokio::task::JoinHandle<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let compact = spec.start.maintain_reason.is_some();
     let listener = loopback().await;
     spec.start.endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -385,6 +386,11 @@ async fn model(spec: &mut RunSpec, propose: bool) -> tokio::task::JoinHandle<Str
                 "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\n",
                 "data: [DONE]\n\n"
             )
+        };
+        let body = if compact {
+            body.replace(r#""content":"ok""#, r###""content":"## Note\nKeep""###)
+        } else {
+            body.to_owned()
         };
         let wire = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -501,7 +507,7 @@ fn revoked_tool_pairs_and_deleted_handover_boundary_keep_visible_tail() {
         append(
             &mut history,
             "note",
-            json!({"kind":"handover","payload":{"from":0,"through":0,"source_first_id":"root","source_last_id":"root","source_first_ms":0,"source_last_ms":0,"merged_summary_ids":[],"keep_from":"keep","summary":"clean","checkpoint":"c"}}),
+            json!({"kind":"handover","payload":{"from":0,"through":0,"source_first_id":"root","source_last_id":"root","source_first_ms":0,"source_last_ms":0,"keep_from":"keep","summary":"clean","checkpoint":"c"}}),
         );
         append(
             &mut history,
@@ -515,9 +521,21 @@ fn revoked_tool_pairs_and_deleted_handover_boundary_keep_visible_tail() {
         };
         full.project().unwrap();
         assert!(!serde_json::to_string(&full).unwrap().contains("removed"));
+        let mut old = history.clone();
+        old.project().unwrap();
+        assert!(old.checkpoint.summary_id.is_none());
+        append(
+            &mut history,
+            "rebuilt",
+            json!({"kind":"handover","payload":{"history_through":6,"from":1,"through":4,
+            "source_first_id":"request","source_last_id":"visible","source_first_ms":0,"source_last_ms":0,"keep_from":"keep","summary":"clean","checkpoint":"c"}}),
+        );
         history.project().unwrap();
         assert!(
-            matches!(&history.events[1].event, Event::Handover{keep_from,..} if keep_from=="visible")
+            history
+                .events
+                .iter()
+                .any(|e| matches!(&e.event, Event::Handover{keep_from,..} if keep_from=="visible"))
         );
         assert_eq!(history.events[0].event_id, "visible");
         history.validate_anchor().unwrap();
@@ -553,7 +571,7 @@ fn large_history_uses_only_the_verified_tail() {
     append(
         &mut history,
         "summary",
-        json!({"kind":"handover","payload":{"from":1,"through":count,"source_first_id":"old0","source_last_id":"old47","source_first_ms":0,"source_last_ms":0,"merged_summary_ids":[],"keep_from":"tail","summary":"retained context","checkpoint":"c"}}),
+        json!({"kind":"handover","payload":{"from":1,"through":count,"source_first_id":"old0","source_last_id":"old47","source_first_ms":0,"source_last_ms":0,"keep_from":"tail","summary":"retained context","checkpoint":"c"}}),
     );
     let start = Instant::now();
     history.project().unwrap();
@@ -1151,7 +1169,7 @@ fn projected_history() -> RunSpec {
         "h",
         json!({"kind":"handover","payload":{
             "from":2,"through":3,"source_first_id":"i","source_last_id":"keep","source_first_ms":0,"source_last_ms":0,
-            "merged_summary_ids":[],"keep_from":"keep","summary":"earlier","checkpoint":"cp"
+            "keep_from":"keep","summary":"earlier","checkpoint":"cp"
         }}),
     );
     append(
@@ -1163,7 +1181,7 @@ fn projected_history() -> RunSpec {
     run.start.prepared_handover = Some(
         serde_json::from_value(json!({
             "firstEntry":"i","lastEntry":"continued","startedAt":0,"endedAt":0,"createdAt":100,
-            "body":"prepared","historyThrough":5,"privacyEpoch":1,"mergedSummaryIds":["h"]
+            "body":"prepared","branchHead":"continued","historyThrough":5,"privacyEpoch":1
         }))
         .unwrap(),
     );
@@ -1243,7 +1261,7 @@ fn independent_redaction_never_becomes_the_first_retained_entry() {
             "s",
             json!({"kind":kind,"payload":{"from":1,"through":1,"content":[{"type":"text","text":"body"}],
           "source_first_id":"first","source_last_id":"first","source_first_ms":0,"source_last_ms":0,
-          "merged_summary_ids":[],"keep_from":"hide","summary":"body","checkpoint":"cp"}}),
+          "keep_from":"hide","summary":"body","checkpoint":"cp"}}),
         );
         history.project().unwrap();
         assert_eq!(history.events[0].event_id, "tail");
@@ -1256,7 +1274,7 @@ fn independent_redaction_never_becomes_the_first_retained_entry() {
 fn chained_history(target: &str, episodes: bool) -> RunSpec {
     let mut run = spec();
     let snapshot = &mut run.history;
-    let mut merged = Vec::<String>::new();
+
     for index in 1..=3 {
         let source = format!("source-{index}");
         let tail = format!("tail-{index}");
@@ -1283,10 +1301,9 @@ fn chained_history(target: &str, episodes: bool) -> RunSpec {
             &note,
             json!({"kind":"handover","payload":{
                 "from":through-1,"through":through,"source_first_id":source,"source_first_ms":0,"source_last_id":tail,"source_last_ms":0,
-                "merged_summary_ids":merged,"episode":episodes.then_some("episode"),"keep_from":tail,"checkpoint":"cp","summary":summary
+                "history_through":through,"episode":episodes.then_some("episode"),"keep_from":tail,"checkpoint":"cp","summary":summary
             }}),
         );
-        merged = vec![note];
     }
     append(
         snapshot,
@@ -1297,7 +1314,7 @@ fn chained_history(target: &str, episodes: bool) -> RunSpec {
         snapshot,
         "s-4",
         json!({"kind":"summary","payload":{"from":10,"through":10,"content":[
-        {"type":"summary_ref","eventId":"h-3"},{"type":"text","text":"origin-only middle-only"}]}}),
+        {"type":"text","text":"origin-only middle-only"}]}}),
     );
     append(
         snapshot,
@@ -1319,7 +1336,7 @@ async fn three_handovers_and_a_summary_cannot_reintroduce_forgotten_text_into_mo
             projected.checkpoint.summary_id.as_deref(),
             if target == "h-2" { Some("h-1") } else { None }
         );
-        let payload = lineage::model_payload(&supervisor, run).await;
+        let payload = watermark::model_payload(&supervisor, run).await;
         assert!(!payload.contains("middle-only"));
         assert_eq!(payload.contains("origin-only"), target == "h-2");
         assert!(payload.contains("newer"));
@@ -1377,20 +1394,61 @@ async fn terminal_usage_and_failure_survive_exit_and_consumer_backpressure() {
 }
 
 #[tokio::test]
-async fn inherited_stdout_cannot_hold_an_exited_runner_open() {
-    let supervisor = runner("inherited-output");
-    let mut handle = supervisor.start(spec(), &call()).await.unwrap();
-    assert!(
-        matches!(handle.events.recv().await, Some(RunEvent::Message(f)) if matches!(f.message,Message::TextDelta{..}))
-    );
+async fn inherited_stdout_is_bounded_at_idle_even_mid_prefix_and_under_trickle() {
+    for mode in [
+        "inherited-output",
+        "inherited-prefix",
+        "inherited-half",
+        "inherited-trickle",
+    ] {
+        let supervisor = runner(mode);
+        let mut handle = supervisor.start(spec(), &call()).await.unwrap();
+        assert!(
+            matches!(handle.events.recv().await,Some(RunEvent::Message(f)) if matches!(f.message,Message::TextDelta{..}))
+        );
+        let started = Instant::now();
+        assert_eq!(
+            timeout(Duration::from_secs(9), handle.outcome)
+                .await
+                .unwrap()
+                .unwrap(),
+            RunOutcome::Recoverable(FailureCode::Disconnected),
+            "{mode}"
+        );
+        let elapsed = started.elapsed();
+        let min = if mode == "inherited-trickle" {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_millis(320)
+        };
+        assert!(
+            elapsed >= min,
+            "{mode} returned at {elapsed:?} instead of exercising timeout"
+        );
+        assert_eq!(supervisor.chat_slots.available_permits(), 1);
+    }
+}
+
+#[tokio::test]
+async fn initialization_broken_stdin_drains_buffered_failure() {
+    let mut h = runner("init-failure").start(spec(), &call()).await.unwrap();
+    let Some(RunEvent::Message(f)) = h.events.recv().await else {
+        panic!()
+    };
+    assert!(matches!(f.message, Message::MediaRead { .. }));
+    let _ = h
+        .commands
+        .send(RunCommand {
+            request_id: f.request_id,
+            message: Message::Failure {
+                code: FailureCode::MediaUnavailable,
+            },
+        })
+        .await;
     assert_eq!(
-        timeout(Duration::from_secs(8), handle.outcome)
-            .await
-            .unwrap()
-            .unwrap(),
-        RunOutcome::Recoverable(FailureCode::Disconnected)
+        h.outcome.await.unwrap(),
+        RunOutcome::Recoverable(FailureCode::AuthFailed)
     );
-    assert_eq!(supervisor.chat_slots.available_permits(), 1);
 }
 
 #[tokio::test]
@@ -1412,5 +1470,5 @@ async fn rejects_each_zero_timeout_before_starting_a_process() {
     }
 }
 
-#[path = "supervisor/lineage.rs"]
-mod lineage;
+#[path = "supervisor/watermark.rs"]
+mod watermark;
