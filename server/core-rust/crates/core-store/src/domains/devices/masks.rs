@@ -48,7 +48,14 @@ impl PgRead {
 impl DeviceMasks {
     /// Consumed on a blocking worker after releasing the read snapshot.
     pub fn prepare(self, value: &Value) -> Result<PreparedDeviceResult> {
-        let (masked, _) = self.masks.mask_deep(value);
+        let (mut masked, count) = self.masks.mask_deep(value);
+        if count > 0
+            && let Some(object) = masked.as_object_mut()
+        {
+            // Match the device's JSON number semantics and preserve key order.
+            let prior = object.get("masked").and_then(Value::as_f64).unwrap_or(0.0);
+            object.insert("masked".into(), json!(prior + count as f64));
+        }
         let encoded = masked_device_json(&masked)?;
         let digest = hash(&encoded);
         Ok(PreparedDeviceResult {

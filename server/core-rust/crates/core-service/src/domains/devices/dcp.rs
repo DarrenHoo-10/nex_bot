@@ -727,7 +727,9 @@ pub(super) fn decode_frame(text: &str) -> Result<(Value, Option<DecodedReceipt>)
     let value: Value = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
     let receipt = if value["type"] == "result" {
         let receipt: Receipt = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
-        let wire = hash(&device_result_json(receipt.result.get())?);
+        // Receipt validates required and duplicate fields. Hash the tree
+        // already decoded above instead of parsing the large body again.
+        let wire = hash(&masked_device_json(&value["result"])?);
         if wire != receipt.result_hash || receipt.call_id.is_empty() || receipt.call_id.len() > 100
         {
             return Err(CoreError::Invalid);

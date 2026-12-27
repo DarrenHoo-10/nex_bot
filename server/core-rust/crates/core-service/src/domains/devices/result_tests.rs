@@ -198,7 +198,7 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored, r#"{"text":"[已隐藏]"}"#);
+        assert_eq!(stored, r#"{"text":"[已隐藏]","masked":1}"#);
         assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
     }
     isolated(run).await;

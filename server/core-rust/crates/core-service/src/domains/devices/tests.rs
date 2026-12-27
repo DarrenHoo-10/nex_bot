@@ -1324,7 +1324,7 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
         );
         tx.commit().await.unwrap();
         add_mask(&store, &ctx, &f, "redact").await;
-        let masked = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]"}"#);
+        let masked = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]","masked":1}"#);
         db.seed(&store,&ctx,&f,&format!("DELETE FROM app.device_dispatch WHERE id='op'; UPDATE app.device_calls SET wire_hash=NULL,result_hash='{masked}' WHERE id='op'")).await;
         let result = prepared(
             &store,
