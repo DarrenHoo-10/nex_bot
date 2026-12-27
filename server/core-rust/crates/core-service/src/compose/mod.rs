@@ -5,6 +5,8 @@ pub use channels::{ChannelKeys, Shared};
 pub mod admission;
 mod legacy;
 #[cfg(test)]
+mod regression;
+#[cfg(test)]
 mod routing;
 mod runtime;
 mod teams;
