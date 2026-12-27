@@ -154,6 +154,7 @@ impl Identity for Fixture {
             Ok(Login {
                 client: Some("test phone".into()),
                 phone_grant_allowed: self.device != "cookie",
+                local_node: self.device == "local-owner",
                 ..Default::default()
             })
         })
@@ -168,6 +169,16 @@ impl Identity for Fixture {
     }
 }
 impl AuxiliaryPort for Fixture {
+    fn available(&self) -> Result<()> {
+        if self.device == "missing-node" {
+            return Err(CoreError::Legacy {
+                status: 503,
+                message: "D04 auxiliary 服务不可用".into(),
+                code: Some("domain_unavailable"),
+            });
+        }
+        Ok(())
+    }
     fn directory_applied<'a>(
         &'a self,
         _: &'a WorkspaceContext,
@@ -1114,6 +1125,14 @@ fn device_app(
     ctx: &WorkspaceContext,
     device: &str,
 ) -> AppState {
+    device_app_with_auxiliary(store, ctx, device, None)
+}
+fn device_app_with_auxiliary(
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    device: &str,
+    auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+) -> AppState {
     let s = Arc::new(Fixture {
         ctx: ctx.clone(),
         device: device.into(),
@@ -1138,11 +1157,71 @@ fn device_app(
             runtime: s.clone(),
             views: s.clone(),
             wake: s.clone(),
-            auxiliary: s.clone(),
+            auxiliary: auxiliary.unwrap_or_else(|| s.clone()),
             updates: s,
             cli: None,
         },
     ))
+}
+
+#[tokio::test]
+async fn missing_node_with_available_directory_returns_503_without_outbox() {
+    use crate::domains::identity::{EdgeEndpoint, RemoteDirectory, WorkspaceAuth};
+    use core_domain::domains::identity::Key;
+    use tower::ServiceExt;
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let directory = RemoteDirectory {
+            auth: Arc::new(WorkspaceAuth {
+                store: store.clone(),
+                wid: db.wid,
+                epoch: 1,
+                incoming: Key::new(&[1; 32]).unwrap(),
+                outgoing: Key::new(&[2; 32]).unwrap(),
+                endpoint: EdgeEndpoint::Loopback(([127, 0, 0, 1], 1).into()),
+            }),
+            nodes: Arc::new(Fixture {
+                ctx: ctx.clone(),
+                device: "missing-node".into(),
+                count: AtomicUsize::new(0),
+            }),
+        };
+        // The caller is authorized and directory operations are installed.
+        // Only the delegated local node service is unavailable.
+        directory.available().unwrap();
+        directory
+            .available_for(&Auxiliary::Rename {
+                session: Some("fixture".into()),
+                machine: None,
+                name: "local".into(),
+            })
+            .unwrap();
+        let app = device_app_with_auxiliary(&store, &ctx, "local-owner", Some(Arc::new(directory)));
+        let req = axum::http::Request::post("/api/node")
+            .header("host", "fixture.test")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let response = http::router(&[ROUTES], app).oneshot(req).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.outbox WHERE wid=$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((status, count), (503, 0), "{body}");
+        assert_eq!(body["code"], "domain_unavailable");
+        assert_eq!(body["error"], "D04 auxiliary 服务不可用");
+    })
+    .await
 }
 
 #[tokio::test]

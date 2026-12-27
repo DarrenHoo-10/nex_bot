@@ -106,6 +106,12 @@ impl RemoteDirectory {
     }
 }
 impl AuxiliaryPort for RemoteDirectory {
+    fn available_for(&self, op: &Auxiliary) -> Result<()> {
+        match op {
+            Auxiliary::Bootstrap { .. } | Auxiliary::Node { .. } => self.nodes.available_for(op),
+            _ => self.available(),
+        }
+    }
     fn directory_applied<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,

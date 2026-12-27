@@ -302,6 +302,14 @@ pub enum Auxiliary {
     },
 }
 pub trait AuxiliaryPort: Send + Sync {
+    /// Reject unavailable capabilities before reserving a delivery key.
+    fn available(&self) -> crate::Result<()> {
+        Ok(())
+    }
+    /// A directory can be online before local node services are installed.
+    fn available_for(&self, _op: &Auxiliary) -> crate::Result<()> {
+        self.available()
+    }
     /// Read the directory's durable receipt for this effect key. False requires
     /// proof of non-execution. Inconclusive lookups must return an error.
     fn directory_applied<'a>(
