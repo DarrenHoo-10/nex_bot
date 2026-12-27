@@ -170,6 +170,16 @@ impl PgRead {
         op: &str,
         input: &Value,
     ) -> Result<Value> {
+        self.group_query(port, Some(svc), op, input).await
+    }
+    /// HTTP files are opened separately from a sealed snapshot.
+    pub async fn group_query(
+        &mut self,
+        port: &dyn Reader<Self>,
+        svc: Option<&Services<'_>>,
+        op: &str,
+        input: &Value,
+    ) -> Result<Value> {
         let session = match self.context().principal() {
             Principal::User(id) if id == "local-owner" => self
                 .context()
@@ -195,7 +205,16 @@ impl PgRead {
                 let joined = room.access(&a, false)?;
                 match op {
                     "get" => self.group_view(&room, joined).await,
-                    "file" => self.group_file(svc, &room, &a, input, joined).await,
+                    "file" => {
+                        self.group_file(
+                            svc.ok_or(CoreError::MissingService)?,
+                            &room,
+                            &a,
+                            input,
+                            joined,
+                        )
+                        .await
+                    }
                     _ => self.group_history(&room, input, joined, true).await,
                 }
             }

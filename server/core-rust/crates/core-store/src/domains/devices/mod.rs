@@ -413,3 +413,14 @@ impl<M: Send> PgTx<M> {
         Ok((out, relink))
     }
 }
+
+impl crate::postgres::PgRead {
+    pub async fn state_devices(&mut self) -> Result<Vec<Value>> {
+        sqlx::query_scalar("SELECT jsonb_build_object('id',d.id,'name',d.name,'status',d.status,
+            'capabilities_json',d.capabilities_json,'credential_id',(SELECT c.id FROM app.device_credentials c
+            WHERE c.device_id=d.id AND c.status='active' ORDER BY c.generation DESC LIMIT 1))
+            FROM app.devices d WHERE d.workspace_id='personal' AND d.owner_user_id='local-owner'
+            ORDER BY d.created_at,d.id")
+            .fetch_all(self.connection()).await.map_err(db_error)
+    }
+}

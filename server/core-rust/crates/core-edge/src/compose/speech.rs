@@ -115,7 +115,7 @@ impl Proxy for BackendSpeech {
                 .max_message_size(Some(FRAME_LIMIT));
             let (ws, _) = client_async_with_config(req, stream, Some(config))
                 .await
-                .map_err(|_| CoreError::Busy)?;
+                .map_err(handshake_error)?;
             call.check()?;
             Ok(Box::new(SpeechRelay {
                 ws,
@@ -124,6 +124,18 @@ impl Proxy for BackendSpeech {
         })
     }
 }
+fn handshake_error(error: tokio_tungstenite::tungstenite::Error) -> CoreError {
+    if let tokio_tungstenite::tungstenite::Error::Http(response) = error {
+        match response.status().as_u16() {
+            401 => return CoreError::Unauthorized,
+            403 => return CoreError::Forbidden,
+            429 => return CoreError::RateLimited,
+            _ => {}
+        }
+    }
+    CoreError::Busy
+}
+
 trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
 struct SpeechRelay {
@@ -179,4 +191,61 @@ async fn stalled_frame_expires_in_five_seconds() {
         Err(CoreError::Timeout)
     );
     assert_eq!(started.elapsed(), Duration::from_secs(5));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_domain::domains::dictation::Permits;
+
+    #[test]
+    fn rejected_upgrade_preserves_access_and_quota_errors() {
+        for (status, expected) in [
+            (401, CoreError::Unauthorized),
+            (403, CoreError::Forbidden),
+            (429, CoreError::RateLimited),
+            (500, CoreError::Busy),
+        ] {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(None)
+                .unwrap();
+            assert_eq!(
+                handshake_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                    response
+                ))),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn nonreading_peer_returns_the_last_slot() {
+        let pool = Permits::default();
+        let wid = Uuid::new_v4();
+        let (stream, _stalled_peer) = tokio::io::duplex(8);
+        let mut ws = WebSocketStream::from_raw_socket(
+            stream,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        let ticket = pool.acquire(wid, "session", Uuid::new_v4(), 1).unwrap();
+        ticket.activate().unwrap();
+        assert!(matches!(
+            pool.acquire(wid, "other", Uuid::new_v4(), 1),
+            Err(CoreError::RateLimited)
+        ));
+        let blocked = async move {
+            let _hold = ticket;
+            send_frame(ws.send(Message::Binary(vec![1; 256].into()))).await
+        };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(7), blocked)
+                .await
+                .unwrap(),
+            Err(CoreError::Timeout)
+        );
+        assert!(pool.acquire(wid, "other", Uuid::new_v4(), 1).is_ok());
+    }
 }

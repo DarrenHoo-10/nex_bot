@@ -250,31 +250,68 @@ async fn scenario(db: Database, end: End) {
         )
         .route("/v1/nexbot/logout", post(|| async { Json(json!({})) }));
     let legacy_key = Key::load(&cfg.g_to_n).unwrap();
-    let node = Router::new().route(
-        "/api/todos",
-        get(move |h: HeaderMap| async move {
-            let proof = Proof::decode(
-                h[ENVELOPE].to_str().unwrap(),
-                h[SIGNATURE].to_str().unwrap(),
-            )
-            .unwrap();
-            let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
-            legacy_key
-                .verify(
-                    proof.signed(),
-                    &env,
-                    RouteTarget {
-                        target: Target::Legacy,
-                        wid: old,
-                    },
-                    1,
-                    "/api/todos",
+    let speech_key = legacy_key.clone();
+    let node = Router::new()
+        .route(
+            "/api/todos",
+            get(move |h: HeaderMap| async move {
+                let proof = Proof::decode(
+                    h[ENVELOPE].to_str().unwrap(),
+                    h[SIGNATURE].to_str().unwrap(),
                 )
                 .unwrap();
-            assert_eq!(env.route, "GET /api/todos");
-            Json(json!({"legacy":true}))
-        }),
-    );
+                let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
+                legacy_key
+                    .verify(
+                        proof.signed(),
+                        &env,
+                        RouteTarget {
+                            target: Target::Legacy,
+                            wid: old,
+                        },
+                        1,
+                        "/api/todos",
+                    )
+                    .unwrap();
+                assert_eq!(env.route, "GET /api/todos");
+                Json(json!({"legacy":true}))
+            }),
+        )
+        .route(
+            "/api/dictation/stream",
+            get(
+                move |h: HeaderMap, upgrade: axum::extract::WebSocketUpgrade| async move {
+                    let proof = Proof::decode(
+                        h[ENVELOPE].to_str().unwrap(),
+                        h[SIGNATURE].to_str().unwrap(),
+                    )
+                    .unwrap();
+                    let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
+                    speech_key
+                        .verify(
+                            proof.signed(),
+                            &env,
+                            RouteTarget {
+                                target: Target::Legacy,
+                                wid: old,
+                            },
+                            1,
+                            "/api/dictation/stream",
+                        )
+                        .unwrap();
+                    assert_eq!(env.route, "GET /api/dictation/stream");
+                    assert_eq!(env.session_id.as_deref(), Some("old"));
+                    assert_eq!(env.session_version, Some(1));
+                    assert!(!h.contains_key("cookie"));
+                    assert!(h.get("authorization").is_some());
+                    upgrade.on_upgrade(|mut socket| async move {
+                        if let Some(Ok(frame)) = socket.recv().await {
+                            socket.send(frame).await.unwrap();
+                        }
+                    })
+                },
+            ),
+        );
     let upstream = tokio::spawn(async move { axum::serve(provider, issuer).await.unwrap() });
     let old_server = tokio::spawn(async move { axum::serve(legacy, node).await.unwrap() });
     let gstore = db.edge_store().await;
@@ -472,6 +509,16 @@ async fn scenario(db: Database, end: End) {
         .unwrap();
     let edge_log = ProtectionLog::path(&dir.0, db.cut, None);
     assert!(!edge_log.exists());
+    let edge_gateway = edge
+        .public
+        .service::<std::sync::Arc<crate::domains::identity::Gateway>>()
+        .unwrap();
+    let speech_pool = edge
+        .public
+        .service::<crate::domains::dictation::Gate>()
+        .unwrap()
+        .permits
+        .clone();
     let wtask = tokio::spawn(worker.serve(workspace));
     let gtask = tokio::spawn(edge.serve(public, internal));
     let client = reqwest::Client::builder()
@@ -514,6 +561,24 @@ async fn scenario(db: Database, end: End) {
         .unwrap();
     // D02 rejects a plain GET before looking up either account.
     assert_eq!(old_d05.status(), 404);
+    let legacy_socket = || {
+        let mut request = format!("ws://{addr}/api/dictation/stream")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", "Bearer old-token".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("cookie", "nex-bootstrap=ignored".parse().unwrap());
+        request
+    };
+    let mut rejected = legacy_socket();
+    rejected
+        .headers_mut()
+        .insert("origin", "https://other.example".parse().unwrap());
+    assert!(matches!(tokio_tungstenite::connect_async(rejected).await,
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 403));
     assert_eq!(
         get("/api/dictation/stream").send().await.unwrap().status(),
         404
@@ -554,6 +619,50 @@ async fn scenario(db: Database, end: End) {
     assert_eq!(login.status(), 200);
     let login = login.json::<Value>().await.unwrap();
     let token = login["token"].as_str().unwrap();
+    // Leave exactly one global slot for N. The W handshake must see it
+    // as occupied, then succeed as soon as a different slot is released.
+    let mut occupied = Vec::new();
+    if matches!(end, End::Logout) {
+        for _ in 1..core_domain::domains::dictation::GLOBAL_LIMIT {
+            let ticket = speech_pool
+                .acquire(Uuid::new_v4(), "other", Uuid::new_v4(), 2)
+                .unwrap();
+            ticket.activate().unwrap();
+            occupied.push(ticket);
+        }
+    }
+    let (mut legacy_stream, response) = tokio_tungstenite::connect_async(legacy_socket())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 101);
+    if matches!(end, End::Logout) {
+        let primary_socket = || {
+            let mut request = format!("ws://{addr}/api/dictation/stream")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+        };
+        assert!(
+            matches!(primary_socket().await, Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==429)
+        );
+        drop(occupied.pop().unwrap());
+        let (main, response) = primary_socket().await.unwrap();
+        assert_eq!(response.status(), 101);
+        drop(main);
+        drop(occupied);
+    }
+    let frame = Message::Binary(vec![1, 2, 3, 4].into());
+    legacy_stream.send(frame.clone()).await.unwrap();
+    let echo = tokio::time::timeout(Duration::from_secs(5), legacy_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo, frame);
+    drop(legacy_stream);
     if let End::Compare(peer) = &end {
         compare::replay(&client, &peer.origin, &origin, token).await;
     }
@@ -619,6 +728,43 @@ async fn scenario(db: Database, end: End) {
     .fetch_one(&db.admin)
     .await
     .unwrap();
+    if matches!(end, End::Logout) {
+        let list = || get("/api/secrets").bearer_auth(token).send();
+        assert_eq!(list().await.unwrap().status(), 200);
+        db.seed(&db.other, &wctx, &wf, &format!(
+            "INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+            VALUES(app.current_wid(),'fixture','local','fixture','g','fixture',4102444800000,'local');
+            INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease)
+            VALUES(app.current_wid(),'{sid}','fixture','g','fixture')"
+        )).await;
+        assert_eq!(list().await.unwrap().status(), 403);
+        for path in ["/api/agents/skills", "/api/cli-agents/dispatch-defaults"] {
+            assert_eq!(
+                get(path).bearer_auth(token).send().await.unwrap().status(),
+                403,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            post("/api/bots/model")
+                .bearer_auth(token)
+                .json(&json!({"id":"other"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        db.seed(
+            &db.other,
+            &wctx,
+            &wf,
+            "DELETE FROM app.stock_finance_sessions WHERE instance_id='fixture';
+            DELETE FROM app.stock_finance_bindings WHERE instance_id='fixture'",
+        )
+        .await;
+        assert_eq!(list().await.unwrap().status(), 200);
+    }
     let file = Uuid::new_v4();
     db.seed(&db.other,&wctx,&wf,&format!("INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
         INSERT INTO app.chat_attachments(wid,id,name,mime,size,session_id,bot_id,created_at) VALUES(app.current_wid(),'{file}','fixture.txt','text/plain',4,'{sid}','b',1);
@@ -650,21 +796,39 @@ async fn scenario(db: Database, end: End) {
     let list = get("/api/todos").bearer_auth(token).send().await.unwrap();
     assert_eq!(list.status(), 200);
     assert_eq!(list.json::<Value>().await.unwrap(), json!({"items":[]}));
+    // A workspace request without settings does not need the D17 catalog.
+    let scoped = get("/api/state?view=workspace&page=chat&bot=b")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scoped.status(), 200, "{}", scoped.text().await.unwrap());
+    assert!(scoped.json::<Value>().await.unwrap()["bots"].is_array());
     let state = get("/api/state?view=summary")
         .bearer_auth(token)
         .send()
         .await
         .unwrap();
-    assert_eq!(state.status(), 503);
-    assert!(state.text().await.unwrap().contains("D03"));
+    assert_eq!(state.status(), 200, "{}", state.text().await.unwrap());
+    let snapshot = state.json::<Value>().await.unwrap();
+    assert!(snapshot["bots"].is_array());
+    assert!(snapshot["connectorCatalog"].is_array());
+    assert!(snapshot["userProfile"].is_object());
     let denied = post("/api/todos/save")
         .json(&json!({}))
         .send()
         .await
         .unwrap();
     assert_eq!(denied.status(), 401);
+    // D01 rejects a missing platform locally, before fetching any manifest.
+    let update = get("/api/client/update")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status(), 400);
+    assert!(update.text().await.unwrap().contains("不支持的平台"));
     for (path, domain) in [
-        ("/api/client/update", "D01"),
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),
         ("/api/finance/channel", "D21"),
@@ -712,6 +876,8 @@ async fn scenario(db: Database, end: End) {
             "{path}"
         );
     }
+    let clients = get("/api/clients").bearer_auth(token).send().await.unwrap();
+    assert_eq!(clients.status(), 200);
     let supervision = get("/api/cli-agents/supervision")
         .bearer_auth(token)
         .send()
@@ -748,7 +914,7 @@ async fn scenario(db: Database, end: End) {
         );
         let response = req().bearer_auth(token).send().await.unwrap();
         if matches!(path, "/api/cli-agents/supervision" | "/api/cli-agents/hide") {
-            // A missing settings object reaches D25 validation after auth and CSRF.
+            // Invalid local commands reach D25 validation after auth and CSRF.
             assert_eq!(response.status(), 400);
             assert!(response.json::<Value>().await.unwrap()["error"].is_string());
         } else {
@@ -908,6 +1074,51 @@ async fn scenario(db: Database, end: End) {
         assert_eq!(result["error"], "not_configured");
         assert_eq!(collector::counts(&db, primary).await, (0, 0, 0, 0));
     }
+    if matches!(end, End::Logout) {
+        let id = &device.device_id;
+        let issued = now();
+        let expires = issued + 30_000;
+        db.seed(&db.other,&wctx,&wf,&format!(
+            "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+             VALUES(app.current_wid(),'device-conv','b','local-owner','open');
+             INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+             VALUES(app.current_wid(),'device-session','personal','local-owner','device-conv','b','fixture','1','1','active',1);
+             INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+             VALUES(app.current_wid(),'device-task','personal','b','local-owner','device-conv','awaiting_approval',1,4102444800000);
+             INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+             VALUES(app.current_wid(),'device-run','device-task','personal','local-owner','device-conv','b','device-session',1,'worker','connection',1,'model','active',1);
+             INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+             VALUES(app.current_wid(),'pending','device-task','device-run','personal','local-owner','device-conv','b','device-session','entry','pending','device.exec','1','device','{id}','{{}}','{{}}',repeat('a',64),'unknown',2);
+             INSERT INTO app.device_local_grants VALUES(app.current_wid(),'{id}','local','personal','local-owner',1,'{{}}','active',1);
+             INSERT INTO app.device_grants VALUES(app.current_wid(),'test-grant','personal','local-owner','b','{id}','local',1,'{{}}','active',1,1000,1);
+             INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,local_grant_id,grant_version,local_policy_version,status,delivery_count,lease_seq,lease_issued_at,lease_expires_at,deadline_at,created_at,version,result_in_tool)
+             VALUES(app.current_wid(),'pending','personal','local-owner','b','device','{id}','test-grant','local',1,1,'running',1,1,{issued},{expires},{expires},{issued},1,false)"
+        )).await;
+        socket.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let detached: bool = sqlx::query_scalar(
+                    "SELECT connection IS NULL FROM app.devices WHERE wid=$1 AND id=$2",
+                )
+                .bind(primary)
+                .bind(id)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+                if detached {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("task adapter failure retained a disconnected socket");
+        // This workspace includes DeviceRecovery. A disconnected call cannot be reissued.
+        let intact:bool = sqlx::query_scalar("SELECT d.status='bound' AND d.connection IS NULL AND c.status='unknown'
+            FROM app.devices d JOIN app.device_calls c ON d.wid=c.wid AND d.id=c.device_id WHERE d.wid=$1 AND d.id=$2 AND c.id='pending'")
+            .bind(primary).bind(id).fetch_one(&db.admin).await.unwrap();
+        assert!(intact);
+    }
     match end {
         End::Collector => {}
         End::Occupied | End::Processes(_) | End::Flows | End::ToolFlow => unreachable!(),
@@ -956,6 +1167,18 @@ async fn scenario(db: Database, end: End) {
             return;
         }
         End::Logout | End::Compare(_) => {
+            // No W stream owns these tickets. Only a G-side post-commit
+            // revocation can release them, independent of delivery retries.
+            let _active = edge_gateway.subscribe_fixture(&speech_pool, db.wid, &sid, token);
+            let _other = edge_gateway.subscribe_fixture(&speech_pool, db.wid, "unrelated", "other");
+            let active = speech_pool
+                .acquire(db.wid, &sid, Uuid::new_v4(), 2)
+                .unwrap();
+            active.activate().unwrap();
+            let other = speech_pool
+                .acquire(db.wid, "unrelated", Uuid::new_v4(), 2)
+                .unwrap();
+            other.activate().unwrap();
             let logout = post("/api/auth/logout")
                 .bearer_auth(token)
                 .json(&json!({}))
@@ -963,6 +1186,13 @@ async fn scenario(db: Database, end: End) {
                 .await
                 .unwrap();
             assert_eq!(logout.status(), 200);
+            tokio::time::timeout(Duration::from_secs(1), active.cancelled.cancelled())
+                .await
+                .unwrap();
+            assert!(!other.cancelled.is_cancelled());
+            let _replacement = speech_pool
+                .acquire(db.wid, "replacement", Uuid::new_v4(), 2)
+                .unwrap();
             assert_eq!(
                 get("/api/todos")
                     .bearer_auth(token)

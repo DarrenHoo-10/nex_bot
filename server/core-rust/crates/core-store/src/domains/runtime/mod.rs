@@ -41,6 +41,7 @@ macro_rules! val {
 }
 
 mod batch;
+pub mod state;
 pub use batch::BatchProgress;
 mod effects;
 mod registration;

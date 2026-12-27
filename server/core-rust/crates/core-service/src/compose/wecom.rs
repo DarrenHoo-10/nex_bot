@@ -44,7 +44,16 @@ async fn list(
 ) -> Result<Response, ApiError> {
     owner(&ctx)?;
     let key = state.service::<WorkspaceCipher>()?;
-    let body = state.store()?.read(&ctx).await?.wecom_state(&key).await?;
+    let mut body = state.store()?.read(&ctx).await?.wecom_state(&key).await?;
+    // This composition has no receiver. A prior process's socket state is
+    // not a live connection. Do not overwrite the stored configuration.
+    if let Some(apps) = body["apps"].as_array_mut() {
+        for app in apps {
+            if app["enabled"] == true {
+                app["connection"] = Value::from("idle");
+            }
+        }
+    }
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
 async fn toggle(

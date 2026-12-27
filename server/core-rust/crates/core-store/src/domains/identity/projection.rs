@@ -134,3 +134,16 @@ impl PgWrite {
         Ok(true)
     }
 }
+
+impl crate::postgres::PgRead {
+    pub async fn state_avatar(&mut self) -> Result<Option<(serde_json::Value, i64)>> {
+        core_domain::domains::todos::owner(self.context())?;
+        sqlx::query_as(
+            "SELECT coalesce(value_json::jsonb->'appearance','null'::jsonb),version
+            FROM app.user_preferences WHERE wid=app.current_wid() AND key='user.avatar'",
+        )
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)
+    }
+}

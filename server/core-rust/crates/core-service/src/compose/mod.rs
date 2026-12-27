@@ -22,6 +22,7 @@ mod devices;
 mod external;
 mod feishu_interaction;
 mod group_dispatch;
+mod group_views;
 mod models;
 pub mod push;
 mod push_channels;
@@ -110,6 +111,54 @@ const JOBS: &[&[http::jobs::Job]] = &jobs(false, false);
 const APPLE_JOBS: &[&[http::jobs::Job]] = &jobs(true, false);
 const FINANCE_JOBS: &[&[http::jobs::Job]] = &jobs(false, true);
 const BOTH_JOBS: &[&[http::jobs::Job]] = &jobs(true, true);
+// Check the services used by enabled routes and jobs before opening the writer.
+// Stock and push have their own conditional registries. The D27 routes remain
+// explicitly unavailable until their memory provider is installed.
+fn verify_services(state: &http::AppState) -> io::Result<()> {
+    use domains::*;
+    state.require::<sync_push::Sync>()?;
+    state.require::<http::jobs::Authorization>()?;
+    state.require::<identity::Publisher>()?;
+    state.require::<identity::ChangeReceiver>()?;
+    state.require::<identity::Avatars>()?;
+    state.require::<core_store::domains::identity::protection::ProtectionLog>()?;
+    state.require::<devices::Gateway>()?;
+    state.require::<dictation::Dictation>()?;
+    state.require::<bots::Bots>()?;
+    state.require::<conversations::Links>()?;
+    state.require::<domains::runtime::Engine>()?;
+    state.require::<approvals::Execution>()?;
+    state.require::<approvals::SettingsModel>()?;
+    state.require::<todos::Services>()?;
+    state.require::<routines::Services>()?;
+    state.require::<domains::jobs::Services>()?;
+    state.require::<groups::Groups>()?;
+    state.require::<attachments::Files>()?;
+    state.require::<domains::models::Models>()?;
+    state.require::<VaultKey>()?;
+    state.require::<core_domain::domains::vault::Identity>()?;
+    state.require::<domains::vault::Wakeups>()?;
+    state.require::<domains::connectors::Connectors>()?;
+    state.require::<feishu::Feishu>()?;
+    state.require::<domains::wecom::Wecom>()?;
+    state.require::<external_bots::External>()?;
+    state.require::<domains::teams::Teams>()?;
+    state.require::<domains::teams::BotTeams>()?;
+    state.require::<domains::teams::TeamLogins>()?;
+    state.require::<cli_environment::Services>()?;
+    state.require::<cli_environment::dcp::Router>()?;
+    state.require::<cli_sessions::Hub>()?;
+    state.require::<Arc<tools::Registry>>()
+}
+
+#[cfg(test)]
+#[test]
+fn missing_workspace_dependency_names_the_service_before_serving() {
+    let state = http::AppState::locked(CancellationToken::new());
+    let error = verify_services(&state).unwrap_err();
+    assert!(error.to_string().contains("sync_push::Sync"));
+}
+
 impl Application {
     #[cfg(feature = "compose-fixtures")]
     pub async fn serve(self, listener: tokio::net::TcpListener) -> io::Result<()> {
@@ -134,6 +183,7 @@ impl Application {
         L: axum::serve::Listener,
         L::Addr: std::fmt::Debug,
     {
+        verify_services(&self.state)?;
         let server = http::serve(listener, self.router, self.state.shutdown.clone());
         let apple = self
             .state
@@ -276,12 +326,12 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/agents/topics",
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
+        "/api/cli-agents/auto-approval",
         "/api/todos",
         "/dcp/v1/connect",
     ] {
         map.remove(&(Method::GET, path));
     }
-    map.remove(&(Method::POST, "/api/cli-agents/hide"));
     map.remove(&(Method::POST, "/api/wecom/toggle"));
     // Lifecycle work requires a complete cleanup and object ownership graph.
     for path in [
@@ -319,6 +369,10 @@ fn unavailable() -> http::UnavailableRoutes {
         map.remove(&(Method::GET, path));
     }
     for path in [
+        "/api/cli-agents/seen",
+        "/api/cli-agents/hide",
+        "/api/cli-agents/sessions/rename",
+        "/api/cli-agents/sessions/reorder",
         "/api/cli-agents/notes",
         "/api/cli-agents/notes/update",
         "/api/cli-agents/notes/delete",
@@ -441,7 +495,7 @@ async fn compose(
         .collect();
     let missing: std::collections::BTreeSet<_> = unavailable.values().copied().collect();
     eprintln!(
-        "W unavailable: {} / D03 state projections / D09 Feishu approval / D15 SummaryModel / D27 memory",
+        "W unavailable: {} / D09 Feishu approval / D27 memory",
         missing.into_iter().collect::<Vec<_>>().join(", ")
     );
     let state = http::AppState::new(
@@ -492,6 +546,12 @@ async fn compose(
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
         .with_service(domains::identity::Publisher(links.auth.clone()))
+        .with_service(domains::groups::Directory(|| {
+            Box::<group_views::Directory>::default()
+        }))
+        .with_service(domains::approvals::SettingsModel(Box::new(
+            (*links).clone(),
+        )))
         .with_service(gateway)
         .with_service(sync)
         .with_service(domains::dictation::Dictation {
@@ -512,6 +572,7 @@ async fn compose(
         .inspect_err(|_| eprintln!("W missing or invalid D19/D21 dependencies"))?;
     let state = vault::install(state, auth.clone())?;
     let state = connectors::install(state, origin.clone(), auth.clone())?;
+    adapters::sync_state::install(&state, &hub, &links)?;
     let state = bridge::install(state, job.clone(), auth.clone())?;
     let state = external::install(state, origin)?;
     // D27 is deliberately not in candidate M. D26 must never fall back

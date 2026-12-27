@@ -135,13 +135,13 @@ async fn deletion_receipt_requires_the_original_three_identifiers() {
     use std::io::Write;
     let (cut, target, op) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let dir = std::env::temp_dir().join(format!("deletion-{cut}"));
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     }
-    builder.create(&dir).unwrap();
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir).unwrap();
     let verifier = open(&dir, cut).unwrap();
     let call = Call {
         deadline: tokio::time::Instant::now() + Duration::from_secs(5),

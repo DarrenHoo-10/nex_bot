@@ -66,10 +66,16 @@ impl Permits {
         })
     }
     pub fn revoke(&self, wid: Uuid, session: &str) {
+        self.revoke_matching(wid, Some(session))
+    }
+    pub fn revoke_workspace(&self, wid: Uuid) {
+        self.revoke_matching(wid, None)
+    }
+    fn revoke_matching(&self, wid: Uuid, session: Option<&str>) {
         if let Ok(slots) = self.0.lock() {
             for slot in slots
                 .values()
-                .filter(|s| s.wid == wid && s.session == session)
+                .filter(|s| s.wid == wid && session.is_none_or(|id| s.session == id))
             {
                 slot.cancel.cancel()
             }

@@ -155,7 +155,9 @@ async fn setup(
     let ctx = core_store::test_support::workspace(primary, 1).0;
     let fence = ctx.claim(&db.other, &call()).await.unwrap();
     db.seed(&db.other,&ctx,&fence,&format!(
-        "INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+        "INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'assistant','local-owner','active');
+         INSERT INTO app.agent_roles VALUES(app.current_wid(),'personal','local-owner','finance_assistant','assistant');
+         INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
          VALUES(app.current_wid(),'fixture','issuer','one','grant','lease',{},'connector');
          INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease)
          VALUES(app.current_wid(),'{SID}','fixture','grant','lease')",now()+MONTH)).await;

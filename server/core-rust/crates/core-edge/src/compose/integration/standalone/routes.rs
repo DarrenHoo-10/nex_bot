@@ -222,7 +222,9 @@ impl Programs {
             "/api/todos",
             "/api/feishu/accounts",
             "/api/agents/skills",
+            "/api/cli-agents",
             "/api/cli-agents/auto-approval/history",
+            "/api/cli-agents/auto-approval",
         ] {
             pair.compare("GET", path, owner, 200).await;
         }

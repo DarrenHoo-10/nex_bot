@@ -20,6 +20,7 @@ pub(super) struct Links {
     cipher: Arc<WorkspaceCipher>,
     store: PgStore,
     workspace_core: Arc<std::sync::OnceLock<String>>,
+    live: Arc<std::sync::OnceLock<sync_state::Live>>,
     pub runtime:
         Arc<std::sync::OnceLock<std::sync::Weak<core_store::domains::runtime::bridge::Workspace>>>,
 }
@@ -53,6 +54,7 @@ impl Links {
             cipher,
             store,
             workspace_core: Arc::new(std::sync::OnceLock::new()),
+            live: Default::default(),
             runtime: Default::default(),
         })
     }
@@ -100,6 +102,32 @@ impl Links {
             auth: self.clone(),
             references: self.clone(),
         }
+    }
+}
+impl domains::approvals::Availability for Links {
+    fn check<'a>(&'a self, tx: &'a mut PgRead, selection: &'a Value) -> Pending<'a, bool> {
+        Box::pin(async move {
+            // Old auto-approval calls modelConfig(undefined, selection ?? {}).
+            // Use the owner default, never a bot's saved model or reasoning.
+            let owner = models::Bot {
+                id: "",
+                connection: None,
+                external: false,
+            };
+            let default = json!({});
+            let input = if selection.is_null() {
+                &default
+            } else {
+                selection
+            };
+            match tx.task_model(&self.cipher, &owner, None, Some(input)).await {
+                Ok(m) => Ok(selection.is_null()
+                    || (selection["connectionId"] == m.selection.connection_id
+                        && selection["model"] == m.selection.model)),
+                Err(CoreError::Legacy { status: 400, .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
     }
 }
 impl sync::Access for Links {
@@ -151,6 +179,9 @@ impl sync::Access for Links {
         })
     }
 }
+#[path = "sync_state.rs"]
+pub(super) mod sync_state;
+
 impl sync::Projection<PgRead> for Links {
     fn origin_for(&self, host: &str) -> Option<String> {
         (host == self.host).then(|| self.origin.clone())
@@ -174,27 +205,11 @@ impl sync::Projection<PgRead> for Links {
     fn read<'a>(
         &'a self,
         tx: &'a mut PgRead,
-        _: &'a sync::Selection,
-        _: &'a sync::Client,
+        selection: &'a sync::Selection,
+        client: &'a sync::Client,
         section: sync::Section,
     ) -> Pending<'a, Value> {
-        use sync::Section::*;
-        Box::pin(async move {
-            Ok(match section {
-                Approvals => json!({"approvals":tx.pending_approvals().await?}),
-                Work => {
-                    json!({"routines":tx.routines().await?,"occurrences":tx.recent_occurrences().await?})
-                }
-                Roster => return Err(missing("D03 state / D06 D07 D22 roster")),
-                Models => return Err(missing("D03 state / D15 model status")),
-                Overview => return Err(missing("D03 state / D19 D20 D25 overview")),
-                Owner => return Err(missing("D03 state / D02 owner")),
-                Conversations | History => return Err(missing("D03 state / D07 history")),
-                Tasks | Journal => return Err(missing("D03 state / D08 tasks")),
-                Chat => return Err(missing("D03 state / D27 memory")),
-                Settings => return Err(missing("D03 state / D17 connectors")),
-            })
-        })
+        sync_state::project(self, tx, selection, client, section)
     }
 }
 impl domains::identity::CustomAvatars for Links {
@@ -291,7 +306,7 @@ async fn bot_session<M: Send>(tx: &mut PgTx<M>, lock: bool) -> Result<Option<Str
     {
         return Err(CoreError::Busy);
     }
-    Ok(None)
+    tx.session_finance_bot(&session.id).await
 }
 
 impl bots::ReadLinks<PgRead> for Links {
@@ -430,8 +445,8 @@ pub(super) struct TeamOwner;
 impl core_domain::domains::teams::LoginSource for TeamOwner {
     fn classify(&self, ctx: &WorkspaceContext) -> Result<core_domain::domains::teams::Login> {
         use core_domain::domains::teams::Login;
-        // Only D02-confirmed local-owner grants arrive here. Finance is
-        // served by its own signed route and cannot inherit owner access.
+        // D02 identifies the owner. Team routes also verify the D21 session
+        // binding inside the transaction that reads or changes the team.
         Ok(
             if matches!(ctx.principal(),Principal::User(id) if id=="local-owner")
                 && ctx.session().is_some()

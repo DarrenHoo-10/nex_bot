@@ -262,6 +262,12 @@ async fn workspace_push_client_verifies_global_binding_and_replacement() {
         b.version = Uuid::new_v4();
         f.auth.bind(&b, &call()).await.unwrap();
         assert!(!f.auth.current(&old, &call()).await.unwrap());
+        // A stale delivery check must not transfer ownership back. Verify
+        // directly through G rather than trusting the client's next reply.
+        let mut read = f.g.read().await.unwrap();
+        assert!(read.current_push_binding(&b).await.unwrap());
+        assert!(!read.current_push_binding(&old).await.unwrap());
+        drop(read);
         b.target = db.wid;
         assert_eq!(f.auth.bind(&b, &call()).await, Err(CoreError::Forbidden));
         assert_eq!(f.auth.current(&b, &call()).await, Err(CoreError::Forbidden));
@@ -269,8 +275,100 @@ async fn workspace_push_client_verifies_global_binding_and_replacement() {
         assert!(f.auth.current(&b, &call()).await.unwrap());
         let cancelled = call();
         cancelled.cancel.cancel();
+        assert_eq!(f.auth.current(&b, &cancelled).await, Err(CoreError::Busy));
         assert_eq!(f.auth.bind(&old, &cancelled).await, Err(CoreError::Busy));
         assert!(f.auth.current(&b, &call()).await.unwrap());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn registry_endpoint_serves_verified_pages_and_checks_ownership() {
+    use core_domain::domains::wecom::{DUPLICATE, Registration};
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let wid = f.auth.wid;
+        let items = (0..65)
+            .map(|n| Registration {
+                bot: format!("bot-{n:03}-{}", "a".repeat(90)),
+                connector: format!("config-{n:03}"),
+                created_at: 1,
+                verified: true,
+            })
+            .collect();
+        let inventory = Inventory {
+            cut_id: db.cut,
+            cut_epoch: 1,
+            accounts: BTreeMap::from([(wid, items)]),
+        };
+        f.g.write(&call())
+            .await
+            .unwrap()
+            .install_wecom_inventory(&BTreeSet::from([wid]), &inventory)
+            .await
+            .unwrap();
+        let query = |body: Value| request(REGISTRY, &signed(&f.g, REGISTRY, "wecom", &body), &body);
+        let verified = |after: &str| query(json!({"action":"verified","after":after}));
+        let (_, first) = run(&f.private, verified(""), 200).await;
+        let page = first["items"].as_array().unwrap();
+        assert_eq!(page.len(), 64);
+        let (_, last) = run(&f.private, verified(page[63][0].as_str().unwrap()), 200).await;
+        assert_eq!(last["items"].as_array().unwrap().len(), 1);
+        let op =
+            |action: &str, id: &str| query(json!({"action":action,"botId":"z","connectorId":id}));
+        run(&f.private, op("unknown", "app"), 400).await;
+        for action in ["available", "claim", "verify", "held"] {
+            run(&f.private, op(action, "app"), 200).await;
+        }
+        let (_, conflict) = run(&f.private, op("available", "other"), 400).await;
+        assert_eq!(conflict["error"], DUPLICATE);
+        assert_eq!(
+            run(&f.private, verified("y"), 200).await.1["items"],
+            json!([["z", "app"]])
+        );
+        run(&f.private, op("release", "app"), 200).await;
+        assert_eq!(
+            run(&f.private, verified("y"), 200).await.1["items"],
+            json!([])
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn collector_only_reads_the_connected_primary_owner() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let wid = f.auth.wid;
+        let req = |v: &Value| {
+            request(
+                COLLECTOR_OWNER,
+                &signed(&f.g, COLLECTOR_OWNER, "collector", v),
+                v,
+            )
+        };
+        run(&f.private, req(&json!({"target": db.wid})), 403).await;
+        run(
+            &f.private,
+            req(&json!({"target":wid,"subject":"other"})),
+            403,
+        )
+        .await;
+        let owner = f.auth.collector_owner(&call()).await.unwrap().unwrap();
+        assert_eq!(owner.subject, "one");
+        let proof = signed(&f.g, COLLECTOR_OWNER, "collector", &json!({"target":wid}));
+        let query = || request(COLLECTOR_OWNER, &proof, &json!({"target":wid}));
+        run(&f.private, query(), 200).await;
+        run(&f.private, query(), 503).await;
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "UPDATE control.identity_provider SET connected=false WHERE wid=app.current_wid()",
+        )
+        .await;
+        assert!(f.auth.collector_owner(&call()).await.unwrap().is_none());
     })
     .await
 }
@@ -325,44 +423,6 @@ async fn workspace_registry_client_checks_ownership_and_reads_full_pages() {
         );
         f.auth.update(wid, "release", "z", "app").await.unwrap();
         assert!(f.auth.verified(wid, "y").await.unwrap().is_empty());
-    })
-    .await
-}
-
-#[tokio::test]
-async fn collector_only_reads_the_connected_primary_owner() {
-    isolated(|db| async move {
-        let f = fixture(&db).await;
-        let wid = f.auth.wid;
-        let req = |v: &Value| {
-            request(
-                COLLECTOR_OWNER,
-                &signed(&f.g, COLLECTOR_OWNER, "collector", v),
-                v,
-            )
-        };
-        run(&f.private, req(&json!({"target": db.wid})), 403).await;
-        run(
-            &f.private,
-            req(&json!({"target":wid,"subject":"other"})),
-            403,
-        )
-        .await;
-        let owner = f.auth.collector_owner(&call()).await.unwrap().unwrap();
-        assert_eq!(owner.subject, "one");
-        let proof = signed(&f.g, COLLECTOR_OWNER, "collector", &json!({"target":wid}));
-        let query = || request(COLLECTOR_OWNER, &proof, &json!({"target":wid}));
-        run(&f.private, query(), 200).await;
-        run(&f.private, query(), 503).await;
-        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
-        db.seed(
-            &f.g.store,
-            &f.g.ctx,
-            &fence,
-            "UPDATE control.identity_provider SET connected=false WHERE wid=app.current_wid()",
-        )
-        .await;
-        assert!(f.auth.collector_owner(&call()).await.unwrap().is_none());
     })
     .await
 }

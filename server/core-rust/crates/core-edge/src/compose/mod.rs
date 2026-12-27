@@ -55,6 +55,18 @@ pub struct Application {
     pub public: http::AppState,
     pub internal: http::AppState,
 }
+fn verify_services(public: &http::AppState, internal: &http::AppState) -> io::Result<()> {
+    for state in [public, internal] {
+        state.require::<Arc<Gateway>>()?;
+        state.require::<http::jobs::Authorization>()?;
+        state.require::<Arc<crate::composition::feishu::SharedFeishu>>()?;
+    }
+    public.require::<ProtectionLog>()?;
+    public.require::<identity::DeletionVerifier>()?;
+    public.require::<Assets>()?;
+    public.require::<crate::domains::dictation::Gate>()
+}
+
 impl Application {
     #[cfg(test)]
     async fn serve(self, public: TcpListener, internal: TcpListener) -> io::Result<()> {
@@ -83,6 +95,7 @@ impl Application {
         L: axum::serve::Listener,
         L::Addr: std::fmt::Debug,
     {
+        verify_services(&self.public, &self.internal)?;
         let shutdown = self.public.shutdown.clone();
         let server = serve_pair(
             shutdown.clone(),
@@ -314,6 +327,13 @@ async fn serve_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_gateway_names_the_service_before_serving() {
+        let state = http::AppState::locked(CancellationToken::new());
+        let error = verify_services(&state, &state).unwrap_err();
+        assert!(error.to_string().contains("identity::Gateway"));
+    }
+
     #[test]
     fn legacy_and_workspace_templates_are_complete() {
         let paths = core_service::compose::workspace_paths();

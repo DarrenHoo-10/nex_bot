@@ -24,8 +24,16 @@ impl Peer {
     ) {
         if !self.external.is_empty() {
             db.seed(&db.other,ctx,fence,"INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'team','personal','local-owner','active','Team fixture');
+                INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,local_time,time_zone,enabled,next_due_at,version,created_at,task_kind)
+                VALUES(app.current_wid(),'r','team','Fixture','x','daily','10:00','Asia/Shanghai',0,NULL,1,1,'report');
+                INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
+                VALUES(app.current_wid(),'o','r',1,1792137600000,'skipped',1,'Fixture','x','report','schedule',0,5);
+                INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at)
+                VALUES(app.current_wid(),'room','Room','{}',1,0,0,1);
+                INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES(app.current_wid(),'room','team',1,0);
+                INSERT INTO app.personal_connectors(wid,id,name,kind,transport,url,created_at) VALUES(app.current_wid(),'local-mcp','Fixture','mcp','http','https://example.invalid/mcp',1);
                 INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,name,kind,transport,url,created_at) VALUES(app.current_wid(),'local-wecom','personal','local-owner','Local','wecom','http','https://example.invalid',1);
-                INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,name,bot_id,connection,created_at) VALUES(app.current_wid(),'local-wecom','offline','unused','Local','team','idle',1);
+                INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,name,bot_id,connection,created_at) VALUES(app.current_wid(),'local-wecom','offline','unused','Local','team','connected',1);
                 INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at) VALUES
                 (app.current_wid(),'approve','team','dev:pi:approve','Offline','needs_user',1,1,1),
                 (app.current_wid(),'cancel','team','dev:pi:cancel','Offline','running',1,1,1)").await;

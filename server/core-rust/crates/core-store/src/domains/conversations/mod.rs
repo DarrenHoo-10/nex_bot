@@ -43,6 +43,7 @@ mod forward;
 mod history;
 mod input;
 mod privacy;
+mod state;
 pub use input::{Publication, Submission};
 #[cfg(all(test, feature = "test-support"))]
 mod tests;

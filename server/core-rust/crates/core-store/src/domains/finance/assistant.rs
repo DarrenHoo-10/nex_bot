@@ -19,8 +19,16 @@ impl<M: Send> PgTx<M> {
     pub async fn finance_bot(&mut self) -> Result<Option<String>> {
         Ok(self.finance_profile().await?.map(|p| p.0))
     }
-}
 
+    /// A delegated session without a bound assistant must remain restricted.
+    pub async fn session_finance_bot(&mut self, id: &str) -> Result<Option<String>> {
+        use core_domain::domains::devices::FinanceSessions as _;
+        if FinanceSessions.has_session(self, id).await? {
+            return Ok(Some(self.finance_bot().await?.unwrap_or_default()));
+        }
+        Ok(None)
+    }
+}
 impl PgRead {
     /// Read the selected connection and the public directory in one snapshot.
     pub async fn finance_models(&mut self, expected: &str) -> Result<Value> {

@@ -128,7 +128,7 @@ impl Projection<PgRead> for Sample {
                 }
                 Section::Work => json!({"routines":[{"bot_id":"b"}],"occurrences":[]}),
                 Section::Owner => {
-                    json!({"todoSummary":{},"userAvatar":{},"userProfile":{},"activityItems":[]})
+                    json!({"todoSummary":{},"userAvatar":{},"activityItems":[]})
                 }
             })
         })

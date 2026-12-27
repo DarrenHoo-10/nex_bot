@@ -20,6 +20,7 @@ pub(crate) const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub mod errors;
 mod extract;
+mod finance;
 pub mod jobs;
 mod lease;
 pub use lease::{supervise, supervise_with};
@@ -319,6 +320,18 @@ async fn dispatch(
             *verified_id = Some(trusted);
         }
         Some(ctx)
+    };
+    // Check the actual URI before route-specific errors, service gates, or
+    // write claims. This includes HEAD, upgrades and streaming downloads.
+    let body = if crate::OWNER == jobs::Owner::Workspace
+        && let Some(ctx) = context.as_ref()
+    {
+        match finance::admit(state, ctx, &parts, body, route.limit).await {
+            Ok(body) => body,
+            Err(err) => return Ok(errors::api(err)),
+        }
+    } else {
+        body
     };
     if mutating && let Some(policy) = route.csrf {
         let cross_site = parts

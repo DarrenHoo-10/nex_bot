@@ -94,6 +94,18 @@ impl AppState {
         self.services.get::<Arc<T>>().cloned()
     }
 
+    /// Used by the process composition roots before acquiring the write lease.
+    #[cfg(feature = "local-compose")]
+    pub(crate) fn require<T: Send + Sync + 'static>(&self) -> std::io::Result<()> {
+        if self.services.get::<Arc<T>>().is_none() {
+            return Err(std::io::Error::other(format!(
+                "missing application service {}",
+                std::any::type_name::<T>()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn service<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {
         self.optional_service::<T>().ok_or_else(|| {
             eprintln!(

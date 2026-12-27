@@ -1,5 +1,6 @@
 //! D06. Cross-domain writers take the workflow lock before locking the
 //! bot row. A lifecycle ticket is checked under that same row lock.
+mod directory;
 #[cfg(feature = "test-support")]
 pub mod fixture;
 mod lifecycle;
@@ -39,11 +40,12 @@ pub struct Profile {
     pub status: String,
     pub connection: Option<String>,
 }
-impl PgWrite {
-    pub async fn lock_bot(&mut self, id: &str) -> Result<Profile> {
-        let (name,version,status,connection)=sqlx::query_as::<_,(String,i64,String,Option<String>)>(
+impl<M: Send> PgTx<M> {
+    async fn scoped_profile(&mut self, id: &str, lock: bool) -> Result<Profile> {
+        let suffix = if lock { " FOR UPDATE" } else { "" };
+        let (name,version,status,connection)=sqlx::query_as::<_,(String,i64,String,Option<String>)>(&format!(
             "SELECT name,version,status,model_connection_id FROM app.bots
-            WHERE wid=app.current_wid() AND id=$1 AND workspace_id='personal' AND owner_user_id='local-owner' AND status<>'deleted' FOR UPDATE")
+            WHERE wid=app.current_wid() AND id=$1 AND workspace_id='personal' AND owner_user_id='local-owner' AND status<>'deleted'{suffix}"))
             .bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(missing)?;
         Ok(Profile {
             id: id.to_owned(),
@@ -52,6 +54,17 @@ impl PgWrite {
             status,
             connection,
         })
+    }
+}
+
+impl crate::postgres::PgRead {
+    pub async fn bot_profile(&mut self, id: &str) -> Result<Profile> {
+        self.scoped_profile(id, false).await
+    }
+}
+impl PgWrite {
+    pub async fn lock_bot(&mut self, id: &str) -> Result<Profile> {
+        self.scoped_profile(id, true).await
     }
     async fn bot_change(
         &mut self,

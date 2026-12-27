@@ -95,7 +95,7 @@ impl Hub {
         Ok(http::select(&answer, &["outcome"]))
     }
 
-    pub(super) fn overview_devices(&self) -> Result<(Vec<String>, Vec<String>)> {
+    pub(crate) fn overview_devices(&self) -> Result<(Vec<String>, Vec<String>)> {
         let mut online = Vec::new();
         let mut archived = Vec::new();
         for (device, link) in self.links()?.iter().filter(|(_, l)| l.ready) {

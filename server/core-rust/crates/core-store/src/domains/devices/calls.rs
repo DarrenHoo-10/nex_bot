@@ -392,6 +392,25 @@ impl PgWrite {
         }
         Ok(())
     }
+    /// Check under the same workflow lock as attach/revoke/pair. No live
+    /// device should be made to retry a hello awaiting a missing runtime.
+    pub async fn require_device_settlement(
+        &mut self,
+        device: &str,
+        runtime: &dyn Runtime<PgWrite>,
+    ) -> Result<()> {
+        let Err(unavailable) = runtime.settlement_available() else {
+            return Ok(());
+        };
+        self.lock_workflow().await?;
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.device_calls WHERE wid=$1 AND device_id=$2
+             AND status IN ('queued','running','delivered','unknown'))
+             OR EXISTS(SELECT FROM app.device_receipt_reviews WHERE wid=$1 AND device_id=$2 AND decision IS NULL)")
+            .bind(self.context().wid()).bind(device)
+            .fetch_one(self.connection()).await.map_err(db_error)?;
+        if pending { Err(unavailable) } else { Ok(()) }
+    }
     pub async fn mark_interrupted(
         &mut self,
         device: Option<&str>,
