@@ -135,6 +135,7 @@ struct Inner {
     cards: nex::Cards,
     nex_scope: nex::Scope,
     boot_ms: i64,
+    queue_recovered: OnceLock<()>,
     dropped_frames: std::sync::atomic::AtomicU64,
     segment_ids: Mutex<segments::ShortIds>,
     queries: Mutex<queries::PendingReads>,
@@ -215,6 +216,7 @@ impl Hub {
             cards: Mutex::default(),
             nex_scope: OnceLock::new(),
             boot_ms: now_ms(),
+            queue_recovered: OnceLock::new(),
             dropped_frames: Default::default(),
             segment_ids: Mutex::default(),
             queries: Mutex::default(),
@@ -995,6 +997,8 @@ macro_rules! worker {
         }
     };
 }
+/// The workspace can run the durable queue without the six assistance workers.
+pub const QUEUE_JOBS: &[jobs::Job] = JOBS.split_at(6).1;
 pub const JOBS: &[jobs::Job] = &[
     worker!("summary", 30),
     worker!("translation", 15),
@@ -1096,6 +1100,7 @@ pub const JOBS: &[jobs::Job] = &[
                         let Some(after) = next else { break };
                         cursor = after;
                     }
+                    let _ = h.0.queue_recovered.set(());
                 }
                 h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 let (devices, archived) = h.overview_devices()?;

@@ -88,7 +88,7 @@ const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 18] {
         domains::feishu::JOBS,
         domains::groups::JOBS,
         domains::cli_environment::JOBS,
-        domains::cli_sessions::JOBS.split_at(6).1.split_at(2).0,
+        domains::cli_sessions::QUEUE_JOBS,
         if finance { domains::finance::JOBS } else { &[] },
     ]
 }

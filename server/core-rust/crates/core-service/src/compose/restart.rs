@@ -44,6 +44,33 @@ async fn run(db: core_store::postgres::fixture::Database) {
         .pop()
         .unwrap();
     tx.commit().await.unwrap();
+    let root = random::<32>().unwrap();
+    let cipher = WorkspaceCipher::from_root(&root, None).unwrap();
+    let socket = Uuid::new_v4();
+    db.seed(&old,&ctx,&fence,&format!("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+        VALUES(app.current_wid(),'d','personal','local-owner','test','linux','1','bound','[]',1,1,'{socket}')")).await;
+    let mut tx = old.write(&ctx, &fence).await.unwrap();
+    tx.lock_workflow().await.unwrap();
+    tx.cli_link("d", socket).await.unwrap();
+    let key = "d:pi:sample";
+    use serde_json::json;
+    tx.cli_directory("d",&json!({"full":true,"seq":1,"upserts":[{"engine":"pi","nativeId":"sample","cwd":"/tmp/cli","configDir":"","state":"idle","title":"team","lastActivityAt":1}],"removes":[]})).await.unwrap();
+    let a = json!({"op":"send","id":"team-msg","key":key,"actor":"team:run","sentAt":13});
+    let queued=tx.cli_submit(key,&json!({"requestId":"team-msg","clientMessageId":"team-msg","text":"synthetic","delivery":"send","actor":a["actor"],"noQueueFallback":true}),&cipher).await.unwrap();
+    let id = queued["messageId"].as_str().unwrap();
+    let op = tx
+        .cli_claim_for(key, socket, Some("rpc"), &cipher, Some(id))
+        .await
+        .unwrap()
+        .unwrap();
+    tx.cli_bind_team_effect(&a, Some(&op.id), Some(id), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        tx.cli_team_evidence(&a, &cipher).await.unwrap()["status"],
+        "queued"
+    );
+    tx.commit().await.unwrap();
     old.revoke();
     sqlx::query(
         "UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1",
@@ -55,7 +82,6 @@ async fn run(db: core_store::postgres::fixture::Database) {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let root = random::<32>().unwrap();
     let secret = || Key::new(&random::<32>().unwrap()).unwrap();
     let next = db.fresh_store().await;
     let dir = std::env::temp_dir().join(format!("compose-restart-{}", Uuid::new_v4()));
@@ -91,6 +117,15 @@ async fn run(db: core_store::postgres::fixture::Database) {
     };
     let stop = CancellationToken::new();
     let application = compose(next.clone(), settings, stop.clone()).await.unwrap();
+    let team = application
+        .state
+        .service::<domains::teams::Teams>()
+        .unwrap();
+    let job = application
+        .state
+        .service::<http::jobs::Authorization>()
+        .unwrap();
+    assert!(matches!(team.0.snapshot(&job.0), Err(CoreError::Busy)));
     let path = ProtectionLog::path(&dir, db.cut, Some(db.wid));
     let log = application.state.service::<ProtectionLog>().unwrap();
     assert!(!path.exists());
@@ -125,7 +160,28 @@ async fn run(db: core_store::postgres::fixture::Database) {
     assert!(path.is_file());
     log.check("session").unwrap();
     drop(log);
+    timeout(Duration::from_secs(8), async {
+        while matches!(team.0.snapshot(&job.0), Err(CoreError::Busy)) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("team job never passed CLI recovery");
+    team.0.snapshot(&job.0).unwrap();
+    let status: Vec<(String, String)> = sqlx::query_as(
+        "SELECT o.status,q.status FROM app.cli_agent_ops o JOIN app.cli_agent_outbox q
+         ON (q.wid,q.op_id)=(o.wid,o.id) WHERE q.wid=$1 AND q.request_id='team-msg'",
+    )
+    .bind(db.wid)
+    .fetch_all(&db.admin)
+    .await
+    .unwrap();
+    assert_eq!(status, vec![("unknown".to_owned(), "uncertain".to_owned())]);
     let mut read = next.read(&ctx).await.unwrap();
+    let proof = read.cli_team_evidence(&a, &cipher).await.unwrap();
+    assert_eq!(proof["status"], "unknown");
+    assert_eq!(proof["ok"], false);
+    assert_eq!(proof["uncertain"], true);
     assert_eq!(
         read.effect_state(&sending.key).await.unwrap(),
         Some(EffectState::Unknown)

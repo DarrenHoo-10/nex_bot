@@ -8,6 +8,11 @@ use core_domain::{
 
 impl TeamSessions for Hub {
     fn snapshot(&self, ctx: &WorkspaceContext) -> Result<Snapshot> {
+        // Jobs start concurrently. Never reconcile a team delivery against
+        // a previous boot's claimed entry while D25 is still recovering it.
+        if matches!(ctx.principal(), Principal::Job(_)) && self.0.queue_recovered.get().is_none() {
+            return Err(CoreError::Busy);
+        }
         let mut live = self.team_snapshot(ctx)?;
         let devices: Vec<Value> =
             serde_json::from_value(live["devices"].take()).map_err(|_| CoreError::Internal)?;
