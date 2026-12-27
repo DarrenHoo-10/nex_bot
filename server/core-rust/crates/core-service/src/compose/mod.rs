@@ -2,6 +2,7 @@
 mod adapters;
 mod attachments;
 mod channels;
+mod connectors;
 pub use channels::{ChannelKeys, Shared};
 pub mod admission;
 mod legacy;

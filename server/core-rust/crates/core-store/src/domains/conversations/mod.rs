@@ -72,13 +72,25 @@ impl PgWrite {
             bot
         );
         let (owner,) = found.ok_or_else(|| error(404, "助手不存在"))?;
-        match self.context().principal() {
+        match self.context().principal().clone() {
             Principal::Job(_) => (),
+            Principal::Callback(name) if name.starts_with("github.hook:") => {
+                let mid = name.strip_prefix("github.hook:").unwrap_or_default();
+                let allowed: bool = val!(
+                    self,
+                    "SELECT EXISTS(SELECT FROM app.personal_connector_monitors WHERE wid=app.current_wid() AND id=$1 AND bot_id=$2 AND enabled=1 AND secret_enc IS NOT NULL)",
+                    mid,
+                    bot
+                );
+                if !allowed {
+                    return Err(CoreError::Forbidden);
+                }
+            }
             Principal::ExternalBot(actor) if external => {
                 let allowed: bool = val!(
                     self,
                     "SELECT EXISTS(SELECT FROM app.bots WHERE id=$1 AND owner_user_id=$2 AND status='active')",
-                    actor.clone(),
+                    actor,
                     &owner
                 );
                 if !allowed {

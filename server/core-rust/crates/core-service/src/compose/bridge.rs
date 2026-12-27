@@ -171,14 +171,8 @@ async fn execute(link: &Channel, headers: HeaderMap, body: Bytes) -> Result<Json
     }
 }
 
-use core_domain::domains::{
-    connectors::Delivery,
-    identity::{Change, IdentityChanges, Pending},
-};
-use core_store::{
-    domains::identity::{ConnectorEvents, ConnectorLinks},
-    postgres::PgWrite,
-};
+use core_domain::domains::identity::{Change, IdentityChanges, Pending};
+use core_store::domains::identity::ConnectorLinks;
 
 pub(super) fn install(
     state: http::AppState,
@@ -191,7 +185,7 @@ pub(super) fn install(
         context: job.clone(),
         devices: state.service::<domains::devices::Gateway>()?,
         connectors: Arc::new(ConnectorLinks {
-            events: ConnectorDependencies,
+            events: super::connectors::dependencies(&state)?,
             auth,
         }),
         downstream: Arc::new(Notifications {
@@ -200,21 +194,6 @@ pub(super) fn install(
         }),
     };
     Ok(state.with_service(ChangeReceiver(Arc::new(receiver))))
-}
-
-// D02 implements the session check and callback withdrawal used by logout.
-// No D17 tool delivery or finance probe is installed by this binding.
-struct ConnectorDependencies;
-impl ConnectorEvents for ConnectorDependencies {
-    fn deliver<'a>(&'a self, _: &'a mut PgWrite, _: Delivery<'a>) -> Pending<'a, Option<String>> {
-        Box::pin(async { Err(missing("D17 delivery")) })
-    }
-    fn audit<'a>(&'a self, _: &'a mut PgWrite, _: &'static str, _: &'a str) -> Pending<'a, ()> {
-        Box::pin(async { Err(missing("D08 audit")) })
-    }
-    fn finance_test<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Pending<'a, Value> {
-        Box::pin(async { Err(missing("D21 finance")) })
-    }
 }
 
 struct Notifications {

@@ -174,7 +174,21 @@ async fn write(
             .await?;
         tx.commit().await?;
         let refresh = match answer {
-            Answer::Done(v) => return Ok(ok(v)),
+            Answer::Done(v) => {
+                if action == "test"
+                    && let Some(target) = v.get("__financeTest").and_then(Value::as_object)
+                    && let (Some(id), Some(version)) = (
+                        target.get("id").and_then(Value::as_str),
+                        target.get("version").and_then(Value::as_i64),
+                    )
+                {
+                    return Ok(ok(crate::domains::finance::test_connector(
+                        &state, &ctx, &f, id, version,
+                    )
+                    .await?));
+                }
+                return Ok(ok(v));
+            }
             Answer::Pending(id) => {
                 let v = wait(&state, &ctx, &id).await?;
                 if let Some(ticket) = v["refresh"].as_str() {

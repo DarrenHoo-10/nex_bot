@@ -375,6 +375,16 @@ fn values(v: Vec<(Value,)>) -> Vec<Value> {
 }
 
 impl<M: Send> crate::postgres::PgTx<M> {
+    /// Deduplication lookup for routine/connector task deliveries keyed by `source_key`.
+    pub async fn task_by_source(&mut self, source_key: &str) -> Result<Option<String>> {
+        let found: Option<(String,)> = get!(
+            self,
+            "SELECT task_id FROM app.agent_task_links WHERE wid=app.current_wid() AND source_key=$1",
+            source_key
+        );
+        Ok(found.map(|(id,)| id))
+    }
+
     /// Whether a Core-generated `image:`/`attachment:` transcript references this attachment.
     /// `assistant_task_only` matches legacy `ChatFiles::authorize` (visibility); `false` matches
     /// legacy `ChatFiles::pruneUnbound` (retention).
