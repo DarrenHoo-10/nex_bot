@@ -1,7 +1,48 @@
 use super::*;
 use core_store::domains::devices::{DeviceReceipt, DeviceUnknown, UpgradeProgress};
 use core_wire::domains::devices::Outstanding;
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const RESULT_WINDOW: Duration = Duration::from_secs(60);
+const MASK_RETRIES: usize = 3;
+
+pub(super) enum Incoming {
+    Text(Value, Option<DecodedReceipt>),
+    Binary(Bytes),
+}
+
+impl Incoming {
+    pub(super) async fn decode(frame: Message, call: &mut Call) -> Result<Self> {
+        let start = Instant::now();
+        let text = match frame {
+            Message::Binary(bytes) => return Ok(Self::Binary(bytes)),
+            Message::Text(text) => text,
+            _ => return Err(CoreError::Invalid),
+        };
+        let (body, receipt) = if text.len() > 16 * 1024 {
+            // Count decoding against the total budget. Only a verified result
+            // gets more time for masking and durable registration.
+            timeout(
+                Duration::from_secs(15),
+                tokio::task::spawn_blocking(move || decode_frame(&text)),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)?
+            .map_err(|_| CoreError::Internal)??
+        } else {
+            decode_frame(&text)?
+        };
+        if receipt.is_some() {
+            call.deadline = start + RESULT_WINDOW;
+        }
+        call.check()?;
+        Ok(Self::Text(body, receipt))
+    }
+}
+
 const OFFLINE: &str = "设备离线，请确认设备上的 NexBot 已登录并在线";
 const INTERRUPTED: &str = "设备连接中断，结果未知。请重连原设备，或在设备页移除它。";
 const UNCERTAIN: &str = "设备未返回确认，结果未知，不会自动重试。请重连原设备，或在设备页移除它。";
@@ -224,10 +265,11 @@ impl Socket {
         // Keep reading heartbeats and complete DCP pages while a previous
         // receipt commits. The worker owns protocol ordering; inbound bytes
         // and frame count are independently bounded.
-        let alive = std::sync::atomic::AtomicBool::new(true);
+        let alive = AtomicBool::new(true);
+        let processing_result = AtomicBool::new(false);
         let pump = async {
             while let Some(Ok(frame)) = source.next().await {
-                alive.store(true, std::sync::atomic::Ordering::Relaxed);
+                alive.store(true, Ordering::Relaxed);
                 let bytes = match &frame {
                     Message::Close(_) => break,
                     Message::Text(v) => v.len(),
@@ -285,10 +327,23 @@ impl Socket {
                         Some(frame)=data.recv(), if bound=>Some(frame),
                         next=queue.recv()=>{
                             let Some((frame,_permit))=next else{break};
-                            let call=self.stream.operation();
-                            match timeout_at(call.deadline,self.receive(frame,&mut control,&mut round,&mut bound,&call)).await{
-                                Ok(Ok(()))=>None,
-                                Ok(Err(CoreError::Invalid|CoreError::Forbidden|CoreError::Conflict|CoreError::Unauthorized))=>{
+                            let mut call=self.stream.operation();
+                            let outcome = async {
+                                let input=Incoming::decode(frame,&mut call).await?;
+                                let result=matches!(input, Incoming::Text(_,Some(_)));
+                                processing_result.store(result, Ordering::Relaxed);
+                                let outcome=timeout_at(call.deadline,self.receive(input,&mut control,&mut round,&mut bound,&call)).await;
+                                if result {
+                                    // The writer was occupied with this receipt, so a
+                                    // queued ping may not have reached the peer yet.
+                                    alive.store(true, Ordering::Relaxed);
+                                    processing_result.store(false, Ordering::Relaxed);
+                                }
+                                outcome.map_err(|_| CoreError::Timeout)?
+                            }.await;
+                            match outcome {
+                                Ok(())=>None,
+                                Err(CoreError::Invalid|CoreError::Forbidden|CoreError::Conflict|CoreError::Unauthorized)=>{
                                     let _=timeout(Duration::from_secs(5),sink.send(close(1008,"Invalid DCP message"))).await;
                                     break
                                 }
@@ -315,7 +370,9 @@ impl Socket {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                if !alive.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                if !alive.swap(false, Ordering::Relaxed)
+                    && !processing_result.load(Ordering::Relaxed)
+                {
                     break;
                 }
                 self.check_phone().await?;
@@ -462,7 +519,7 @@ impl Socket {
     }
     async fn receive(
         &self,
-        frame: Message,
+        frame: Incoming,
         control: &mut VecDeque<Message>,
         round: &mut Option<Round>,
         bound: &mut bool,
@@ -480,19 +537,11 @@ impl Socket {
                 .filter(|_| self.c.live.lock().is_ok_and(|s| s.cli))
                 .ok_or(CoreError::Invalid)
         };
-        let text = match frame {
-            Message::Text(v) => v,
-            Message::Binary(bytes) => {
+        let (mut v, receipt) = match frame {
+            Incoming::Text(v, receipt) => (v, receipt),
+            Incoming::Binary(bytes) => {
                 return cli()?.message(&link.device, link.socket, None, Some(&bytes));
             }
-            _ => return Ok(()),
-        };
-        let (mut v, receipt) = if text.len() > 16 * 1024 {
-            tokio::task::spawn_blocking(move || decode_frame(&text))
-                .await
-                .map_err(|_| CoreError::Internal)??
-        } else {
-            decode_frame(&text)?
         };
         let kind = v["type"].as_str().ok_or(CoreError::Invalid)?;
         self.check_phone().await?;
@@ -520,9 +569,9 @@ impl Socket {
                     &self.ctx,
                     &self.fence,
                     link,
-                    &proof,
-                    v["result"].take(),
+                    (&proof, v["result"].take()),
                     self.g.ports.runtime.as_ref(),
+                    call,
                 )
                 .await?;
                 control.push_back(message(json!({"type":"ack","callId":id,"resultHash":wire})));
@@ -681,9 +730,9 @@ pub(super) async fn register_device_result(
     ctx: &WorkspaceContext,
     fence: &WriteFence,
     link: &Link,
-    proof: &ReceiptProof<'_>,
-    raw: Value,
+    (proof, raw): (&ReceiptProof<'_>, Value),
     runtime: &dyn Runtime<PgWrite>,
+    call: &Call,
 ) -> Result<ReceiptStatus> {
     let store = app.store()?;
     let key = app.service::<core_domain::domains::vault::VaultKey>()?;
@@ -701,17 +750,20 @@ pub(super) async fn register_device_result(
         .get(&cache_key)
         .cloned();
     let raw = Arc::new(raw);
-    for pass in 0..=3 {
+    for pass in 0..=MASK_RETRIES {
+        call.check()?;
         let masks = {
             let mut read = store.read(ctx).await?;
             read.check_device_connection(link).await?;
             read.device_call_masks(&key, proof, injected.as_deref())
                 .await?
         };
+        call.check()?;
         let input = raw.clone();
         let result = tokio::task::spawn_blocking(move || masks.prepare(&input))
             .await
             .map_err(|_| CoreError::Internal)??;
+        call.check()?;
         let receipt = DeviceReceipt {
             link,
             proof,
@@ -720,7 +772,7 @@ pub(super) async fn register_device_result(
         };
         let outcome = store.register_result(ctx, fence, &receipt).await;
         // A vault edit invalidates only the CPU work, never the original call.
-        if pass < 3
+        if pass < MASK_RETRIES
             && matches!(
                 outcome,
                 Err(CoreError::Vault {
@@ -1129,6 +1181,29 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_validated_receipts_get_the_longer_window() {
+        let mut call = Call {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancel: CancellationToken::new(),
+        };
+        let short = call.deadline;
+        Incoming::decode(message(json!({"type":"hello"})), &mut call)
+            .await
+            .unwrap();
+        assert_eq!(short, call.deadline);
+        let mut frame = json!({"type":"result","callId":"c","argumentHash":hash("{}"),"resultHash":"bad","result":{}});
+        assert!(
+            Incoming::decode(message(frame.clone()), &mut call)
+                .await
+                .is_err()
+        );
+        assert_eq!(short, call.deadline);
+        frame["resultHash"] = json!(hash("{}"));
+        Incoming::decode(message(frame), &mut call).await.unwrap();
+        assert!(call.deadline >= short + Duration::from_secs(55));
+    }
 
     #[test]
     fn handshake_drains_full_cancel_pages_without_cli_channel() {

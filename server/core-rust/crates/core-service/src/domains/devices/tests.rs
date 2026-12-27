@@ -1375,9 +1375,9 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
                 &ctx,
                 &f,
                 &fresh,
-                &proof,
-                json!({"z":-0.0,"10":2,"2":1.0,"private":"redact"}),
-                &fixture
+                (&proof, json!({"z":-0.0,"10":2,"2":1.0,"private":"redact"})),
+                &fixture,
+                &call()
             )
             .await
             .unwrap(),

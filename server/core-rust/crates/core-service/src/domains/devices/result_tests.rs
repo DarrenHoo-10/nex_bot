@@ -185,8 +185,9 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
             }).await.expect("receipt did not contend on the workflow lock");
             edit.commit().await.unwrap();
         };
+        let budget = call();
         let (outcome, ()) = tokio::join!(
-            dcp::register_device_result(&app, &ctx, &f, &link, &proof, data, &fixture),
+            dcp::register_device_result(&app, &ctx, &f, &link, (&proof, data), &fixture, &budget),
             rotate
         );
         assert_eq!(outcome.unwrap(), ReceiptStatus::Settled);
@@ -285,6 +286,108 @@ async fn tool_owns_one_large_body_and_duplicate_ack_reuses_the_digest() {
 }
 
 #[tokio::test]
+async fn incompressible_35_mib_tool_result_reaches_disk_once() {
+    isolated(|db| large_tool_result(db, true)).await;
+}
+
+#[tokio::test]
+async fn structured_35_mib_tool_result_is_prepared_before_writing() {
+    isolated(|db| large_tool_result(db, false)).await;
+}
+
+async fn large_tool_result(db: Database, binary: bool) {
+    const SIZE: usize = 35 * 1024 * 1024;
+    let store = db.single_store().await;
+    let (ctx, _) = workspace(db.wid, 1);
+    let f = ctx.claim(&store, &call()).await.unwrap();
+    db.seed(&store, &ctx, &f, SEED).await;
+    let (fixture, link) = pending_call(&store, &ctx, &f, &"c".repeat(64), "large-tool").await;
+    db.seed(&store, &ctx, &f, TOOL).await;
+    add_mask(&store, &ctx, &f, "fixture-absent-mask").await;
+    let (frame, size) = tokio::task::spawn_blocking(move || {
+        use std::fmt::Write;
+        let mut body = String::with_capacity(SIZE+256);
+        if binary {
+            use base64::{Engine,engine::general_purpose::STANDARD};
+            use ring::rand::{SecureRandom,SystemRandom};
+            let mut bytes = vec![0;SIZE/4*3];
+            SystemRandom::new().fill(&mut bytes).unwrap();
+            body.push('"');
+            STANDARD.encode_string(&bytes,&mut body);
+            body.push('"');
+        } else {
+            body.push('[');
+            let text = "structured-row".repeat(11);
+            let mut i = 0;
+            while body.len() < SIZE {
+                write!(body,r#"{{"id":{i},"value":"{text}","ok":true}},"#).unwrap();
+                i+=1;
+            }
+            body.pop();
+            body.push(']');
+        }
+        let frame=format!(r#"{{"type":"result","callId":"large-tool","argumentHash":"{}","resultHash":"{}","result":{body}}}"#,hash("{}"), hash(&body));
+        (Message::Text(frame.into()),body.len())
+    }).await.unwrap();
+    let mut budget = call();
+    let received = Instant::now();
+    let dcp::Incoming::Text(mut frame, Some((id, digest, wire, failed))) =
+        dcp::Incoming::decode(frame, &mut budget).await.unwrap()
+    else {
+        panic!("missing receipt")
+    };
+    let proof = ReceiptProof {
+        id: &id,
+        device: &link.device,
+        digest: &digest,
+        wire_hash: &wire,
+        failed,
+    };
+    let masks = store
+        .read(&ctx)
+        .await
+        .unwrap()
+        .device_call_masks(&vault_key(), &proof, None)
+        .await
+        .unwrap();
+    let result = tokio::task::spawn_blocking(move || masks.prepare(&frame["result"].take()))
+        .await
+        .unwrap()
+        .unwrap();
+    let receipt = DeviceReceipt {
+        link: &link,
+        proof: &proof,
+        result: &result,
+        runtime: &fixture,
+    };
+    let writing = Instant::now();
+    let status = store.register_result(&ctx, &f, &receipt).await;
+    let elapsed = writing.elapsed();
+    let total = received.elapsed();
+    let kind = if binary {
+        "incompressible"
+    } else {
+        "structured"
+    };
+    eprintln!(
+        "D04 {kind} 35 MiB receive through commit {total:?}, registration including commit {elapsed:?}"
+    );
+    assert_eq!(status.unwrap(), ReceiptStatus::Settled);
+    budget.check().unwrap();
+    let (single,len,disk):(bool,i32,i32)=sqlx::query_as(
+        "SELECT d.result_in_tool AND d.result_json='null' AND d.result_hash=t.result_hash
+         AND d.wire_hash=$1 AND t.result_hash=$1, octet_length(t.result_json),pg_column_size(t.result_json)
+         FROM app.device_calls d JOIN app.tool_calls t USING(wid,id) WHERE d.id='large-tool'")
+        .bind(&wire).fetch_one(&db.admin).await.unwrap();
+    assert!(single);
+    assert_eq!(len as usize, size);
+    eprintln!("D04 {kind} payload {len} bytes, stored {disk} bytes");
+    if binary {
+        assert!(disk as usize > SIZE / 10 * 9);
+    }
+}
+
+#[tokio::test]
 async fn stopped_task_receipt_settles_once_without_reopening_the_task() {
     async fn run(db: Database) {
         let store = db.store().await;
@@ -317,9 +420,9 @@ async fn stopped_task_receipt_settles_once_without_reopening_the_task() {
                 &ctx,
                 &f,
                 &link,
-                &proof,
-                json!({"z":-0.0,"2":1.0}),
+                (&proof, json!({"z":-0.0,"2":1.0})),
                 &fixture,
+                &call(),
             )
             .await
             .unwrap();
@@ -481,9 +584,9 @@ async fn injected_result(db: Database, edit: bool, restart: bool, legacy: bool) 
             &ctx,
             &f,
             &c.link,
-            &proof,
-            body.clone(),
+            (&proof, body.clone()),
             g.ports.runtime.as_ref(),
+            &call(),
         )
         .await
         .unwrap();
