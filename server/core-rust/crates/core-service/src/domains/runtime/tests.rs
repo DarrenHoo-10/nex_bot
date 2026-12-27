@@ -1346,15 +1346,7 @@ async fn check_stopped_read(remove: bool) {
         "SELECT status,version,result_json::text FROM app.tool_calls WHERE id='call'";
     isolated(move |db| async move {
         let d = driver(&db).await;
-        let (run, attempt, op) = registration::sending(&d).await;
-        let mut tx = d.tx().await;
-        tx.settle_tool_effect(&attempt, &op, Dispatch::Unknown, &Fake)
-            .await
-            .unwrap();
-        tx.interrupt_run(&run, RunOutcome::UnknownEffect, &Fake)
-            .await
-            .unwrap();
-        tx.commit().await.unwrap();
+        let op = late_device::send_read_only(&d).await;
         db.seed(
             &d.store,
             &d.ctx,
@@ -1362,16 +1354,13 @@ async fn check_stopped_read(remove: bool) {
             include_str!("../../../../../fixtures/D08/device-review.sql"),
         )
         .await;
-        // The state stop_tasks leaves behind for a read-only call.
-        db.seed(
-            &d.store,
-            &d.ctx,
-            &d.fence,
-            "UPDATE app.tool_calls SET tool_name='device.read',status='cancelled',version=version+1
-             WHERE id='call'",
-        )
-        .await;
+        let mut tx = d.tx().await;
+        tx.stop_tasks(std::slice::from_ref(&op.task), "stop", &Local)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
         let before: Tool = sqlx::query_as(TOOL).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(before.0, "cancelled");
         let owner = devices::Owner {
             workspace: "personal".into(),
             user: "fixture".into(),
