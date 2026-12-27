@@ -2136,3 +2136,149 @@ async fn all_domains_mappings_pass_plan_checks_without_duplicates_or_omissions()
     }
     isolated(check_pg).await;
 }
+
+#[tokio::test]
+async fn import_backfills_missing_bot_inboxes_on_seal_and_survives_resume() {
+    use core_store::{postgres::fixture::call, test_support::workspace};
+
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        let copy = CopyDb::new(
+            "CREATE TABLE users(
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                nickname TEXT,
+                email TEXT
+             );
+             CREATE TABLE bots(
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL,
+                owner_user_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                instructions TEXT NOT NULL,
+                model_connection_id TEXT,
+                model_id TEXT,
+                status TEXT NOT NULL,
+                legacy_id TEXT,
+                created_at INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                memory_epoch INTEGER NOT NULL
+             );
+             CREATE TABLE agent_inboxes(
+                bot_id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL,
+                owner_user_id TEXT NOT NULL,
+                active_task_id TEXT,
+                read_seq INTEGER NOT NULL,
+                next_seq INTEGER NOT NULL
+             );
+             CREATE TABLE agent_routines(
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                schedule_kind TEXT NOT NULL,
+                interval_ms INTEGER,
+                local_time TEXT,
+                time_zone TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                next_due_at INTEGER,
+                version INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                task_kind TEXT NOT NULL,
+                run_at INTEGER,
+                deleted_at INTEGER
+             );
+             INSERT INTO users VALUES('local-owner','Owner','active',1,1,NULL,NULL);
+             INSERT INTO bots VALUES
+                ('b1','personal','local-owner','HasInbox','',NULL,NULL,'active',NULL,10,1,0),
+                ('b2','personal','local-owner','NoInbox','',NULL,NULL,'active',NULL,11,1,0);
+             INSERT INTO agent_inboxes VALUES
+                ('b1','personal','local-owner',NULL,3,9);
+             INSERT INTO agent_routines VALUES
+                ('r-legacy','b2','daily','check','interval',60000,NULL,'UTC',1,100,1,1,'monitor',NULL,NULL);",
+        );
+        let users_map = *crate::mapping::identity::WORKSPACE
+            .iter()
+            .find(|m| m.source == "users")
+            .unwrap();
+        let bots_map = *crate::mapping::bots::TABLES
+            .iter()
+            .find(|m| m.source == "bots")
+            .unwrap();
+        let inbox_map = *crate::mapping::conversations::TABLES
+            .iter()
+            .find(|m| m.source == "agent_inboxes")
+            .unwrap();
+        let routines_map = *crate::mapping::routines::TABLES
+            .iter()
+            .find(|m| m.source == "agent_routines")
+            .unwrap();
+        let tables = [users_map, bots_map, inbox_map, routines_map];
+        let snap = [Snapshot {
+            path: &copy.0,
+            tables: &tables,
+        }];
+
+        db.phase("IMPORTING").await;
+
+        // First pass unsealed: backfills b2's inbox right after app.inbox so b2's legacy
+        // agent_routines row satisfies cross_agent_routines_bot_id, and passes exact verify.
+        let mut plan = Plan {
+            wid: db.wid,
+            version: "bot-inbox-backfill",
+            chunk_size: 8,
+            secrets: None,
+            seal: false,
+        };
+        let unsealed = plan.run(&db.import, &snap, |_| true).await.unwrap();
+        assert!(!unsealed.sealed);
+        assert_eq!(unsealed.verified_tables, 4);
+
+        // Second pass seals: resumes idempotently without re-inserting or failing verify.
+        plan.seal = true;
+        let sealed = plan.run(&db.import, &snap, |_| true).await.unwrap();
+        assert!(sealed.sealed);
+        assert_eq!(sealed.inserted, 0);
+
+        let rows: Vec<(String, String, String, i64, i64)> = sqlx::query_as(
+            "SELECT bot_id,owner_id,workspace_id,read_seq,next_seq
+             FROM app.inbox WHERE wid=$1 ORDER BY bot_id",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("b1".into(), "local-owner".into(), "personal".into(), 3, 9),
+                ("b2".into(), "local-owner".into(), "personal".into(), 0, 1),
+            ]
+        );
+        let events: i64 = sqlx::query_scalar("SELECT count(*) FROM app.sync_event WHERE wid=$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(events, 0);
+
+        // Activate and verify b2 can immediately receive a new agent_routines row without chatting.
+        db.phase("RUST_ACTIVE").await;
+        let store = db.fresh_store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()) ON CONFLICT DO NOTHING;
+             INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+             VALUES(app.current_wid(),'r-b2','b2','daily','check','interval',60000,'UTC',1,100,1,1,'monitor')",
+        )
+        .await;
+    }
+    isolated(scenario).await;
+}

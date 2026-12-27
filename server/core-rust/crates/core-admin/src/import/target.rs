@@ -34,6 +34,9 @@ pub(super) async fn lock_workspace(conn: &mut PgConnection, wid: Uuid) -> Result
     Ok(key)
 }
 
+pub(super) const BOTS_TABLE: &str = "app.\"bots\"";
+pub(super) const INBOX_TABLE: &str = "app.\"inbox\"";
+
 pub(super) struct Destination {
     wid: Uuid,
     pub batch: Uuid,
@@ -171,6 +174,24 @@ impl Destination {
         if counts != (chunks, watermarks) {
             return Err(Error::Integrity);
         }
+        Ok(())
+    }
+
+    pub async fn ensure_bot_inboxes(&self, tx: &mut PgConnection) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id)
+             SELECT b.wid,b.id,b.owner_user_id,b.workspace_id
+             FROM app.bots b
+             WHERE b.wid=$1
+               AND NOT EXISTS (
+                   SELECT 1 FROM app.inbox i WHERE i.wid=b.wid AND i.bot_id=b.id
+               )
+             ON CONFLICT(wid,bot_id) DO NOTHING",
+        )
+        .bind(self.wid)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
         Ok(())
     }
 
@@ -472,6 +493,7 @@ impl Table {
         dst: &Destination,
         m: &Mapping,
         verified: i64,
+        backfill_bot_inboxes: bool,
     ) -> Result<()> {
         if verified != self.total {
             return Err(Error::Integrity);
@@ -487,8 +509,41 @@ impl Table {
                 .bind(dst.wid)
                 .fetch_one(&mut *tx)
                 .await?;
-        if pair != (self.total, self.max.unwrap_or(0)) {
+        if table == INBOX_TABLE && backfill_bot_inboxes {
+            let (bots, defaults): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM app.bots WHERE wid=$1),
+                        (SELECT count(*) FROM app.inbox i
+                         JOIN app.bots b ON (b.wid,b.id)=(i.wid,i.bot_id)
+                         WHERE i.wid=$1
+                           AND i.owner_id=b.owner_user_id
+                           AND i.workspace_id=b.workspace_id
+                           AND i.active_task_id IS NULL
+                           AND i.read_seq=0
+                           AND i.next_seq=1)",
+            )
+            .bind(dst.wid)
+            .fetch_one(&mut *tx)
+            .await?;
+            let added = bots.checked_sub(self.total).ok_or(Error::Integrity)?;
+            if pair != (bots, self.max.unwrap_or(0)) || defaults < added {
+                return Err(Error::Integrity);
+            }
+        } else if pair != (self.total, self.max.unwrap_or(0)) {
             return Err(Error::Integrity);
+        }
+        if table == BOTS_TABLE && backfill_bot_inboxes {
+            let missing_inbox: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT FROM app.bots b WHERE b.wid=$1
+                      AND NOT EXISTS(SELECT FROM app.inbox i WHERE i.wid=b.wid AND i.bot_id=b.id)
+                )",
+            )
+            .bind(dst.wid)
+            .fetch_one(&mut *tx)
+            .await?;
+            if missing_inbox {
+                return Err(Error::Integrity);
+            }
         }
         // Also audit pre-existing rows and NOT VALID foreign keys. Any
         // nullable component exempts a MATCH SIMPLE reference.

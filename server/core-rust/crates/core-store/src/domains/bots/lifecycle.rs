@@ -378,6 +378,8 @@ impl PgWrite {
         .fetch_one(self.connection())
         .await
         .map_err(db_error)?;
+        // create_bot initializes app.inbox for the replacement bot in this same
+        // transaction; never reassign the retired bot's inbox row.
         let id = self
             .create_bot(
                 links,

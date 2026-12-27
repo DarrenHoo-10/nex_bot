@@ -59,6 +59,8 @@ impl<A: Send + Sync, M: Send> routines::Reader<PgTx<M>> for Bridge<A> {
 impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
     fn ensure<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
+            // Keep the global lock order: workflow -> bot -> inbox (same as D06/D07).
+            tx.lock_workflow().await?;
             let profile = self
                 .adjacent
                 .profile(tx, bot)
@@ -67,6 +69,7 @@ impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
             if profile.external || !profile.ready {
                 return Err(CoreError::Forbidden);
             }
+            tx.lock_inbox(bot).await?;
             self.chat.selection(tx, bot).await?;
             Ok(())
         })

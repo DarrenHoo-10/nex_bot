@@ -548,8 +548,7 @@ async fn new_messages_and_even_finished_tasks_invalidate_confirmation() {
     let store=state.store().unwrap();
     let id=create(&app,"guard").await;
     let other=create(&app,"other").await;
-    db.seed(store,&ctx,&fence,&format!("INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'{id}','local-owner');
-      INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'c','{id}','local-owner','open');")).await;
+    db.seed(store,&ctx,&fence,&format!("INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'c','{id}','local-owner','open');")).await;
     let ticket=preview(&app,&id,"delete").await;
     let archive=preview(&app,&id,"archive").await;
     db.seed(store,&ctx,&fence,&format!("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
@@ -1052,7 +1051,7 @@ async fn bulk_changes_keep_per_child_counts_and_reject_a_retired_destination() {
         .fetch_all(&db.admin)
         .await
         .unwrap();
-        assert_eq!(revisions, [7, 6]); // Plus policy and public profile on create.
+        assert_eq!(revisions, [8, 7]); // Plus policy, inbox and public profile on create.
         // The net child count is zero, but an old ticket must still be invalid.
         assert_eq!(execute(&app, &old, "old").await.0, 409);
         let ticket = preview(&app, &first, "delete").await;
@@ -1203,7 +1202,7 @@ async fn scope_writers_share_the_bot_but_retirement_fences_children() {
         tokio::join!(add_chat,add_todo);
         let revision:i64=sqlx::query_scalar("SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=$1 AND bot_id=$2")
             .bind(db.wid).bind(&bot).fetch_one(&db.admin).await.unwrap();
-        assert_eq!(revision,4); // Includes both profile rows created by D06.
+        assert_eq!(revision,5); // Includes policy, inbox and public profile created by D06.
         let ticket=preview(&app,&bot,"delete").await;
         let mut retire=state.store().unwrap().write(&ctx,&fence).await.unwrap();
         retire.execute_bot(partners.as_ref(),&state.service::<Bots>().unwrap().protection,"retire",ticket["previewId"].as_str().unwrap(),None).await.unwrap();
@@ -1377,7 +1376,6 @@ async fn late_domain_writes_invalidate_tickets_and_only_d14_deletes_attachment_o
         let app=crate::http::router(&[ROUTES],state.clone());
         let store=state.store().unwrap();
         let bot=create(&app,"scope").await;
-        db.seed(store,&ctx,&fence,&format!("INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'{bot}','local-owner')")).await;
         let ticket=preview(&app,&bot,"delete").await;
         db.seed(store,&ctx,&fence,&format!("INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
             VALUES(app.current_wid(),'a','a.txt','text/plain',1,'{bot}','s',1);

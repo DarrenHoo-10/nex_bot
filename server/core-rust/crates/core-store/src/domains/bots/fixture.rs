@@ -32,6 +32,18 @@ impl Cleaner<PgWrite> for FixtureCleaner {
                 CleanupOwner::D11 => &[
                     "UPDATE app.agent_routines SET enabled=0,deleted_at=1,name='[已遗忘]',prompt='[已遗忘]' WHERE wid=app.current_wid() AND bot_id=$1",
                 ],
+                CleanupOwner::D12 => &[
+                    "DELETE FROM app.agent_job_reports WHERE wid=app.current_wid()
+                      AND job_id IN (SELECT id FROM app.agent_jobs WHERE wid=app.current_wid() AND bot_id=$1)",
+                    "DELETE FROM app.agent_jobs WHERE wid=app.current_wid() AND bot_id=$1",
+                    "DELETE FROM app.job_splits WHERE wid=app.current_wid() AND bot_id=$1",
+                    "DELETE FROM app.job_archive_batches WHERE wid=app.current_wid() AND bot_id=$1",
+                ],
+                CleanupOwner::D10 => &[
+                    "DELETE FROM app.todo_events WHERE wid=app.current_wid()
+                      AND todo_id IN (SELECT id FROM app.todos WHERE wid=app.current_wid() AND bot_id=$1)",
+                    "DELETE FROM app.todos WHERE wid=app.current_wid() AND bot_id=$1",
+                ],
                 CleanupOwner::D07 => &[
                     "DELETE FROM app.conversation_inputs WHERE wid=app.current_wid() AND bot_id=$1",
                     "DELETE FROM app.conversation_note_items WHERE wid=app.current_wid() AND bot_id=$1",
