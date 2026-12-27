@@ -399,7 +399,14 @@ async fn archive_cleanup_uses_indexes_at_ten_thousand_rows() {
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let plan = tx.explain_archive_cleanup("b").await.unwrap();
         eprintln!("{plan}");
-        assert!(plan.contains("archive_cleanup_bot") && plan.contains("chat_attachments_pkey"));
+        // When every row belongs to the target bot, either ordered index
+        // can supply the whole page. Check the scan on u, not the DELETE on a.
+        assert!(plan.lines().any(|line| {
+            (line.contains("Index Scan using archive_cleanup_bot on archive_upload u")
+                || line.contains("Index Scan using archive_upload_pkey on archive_upload u"))
+                && line.contains("rows=64 ")
+        }));
+        assert!(plan.contains("chat_attachments_pkey"));
         assert!(
             !plan.contains("Seq Scan on chat_attachments")
                 && !plan.contains("Seq Scan on archive_upload")
