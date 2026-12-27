@@ -1756,11 +1756,13 @@ mod tests {
                     .is_some()
             );
             // Once a new turn starts (state='running'), even exact turn_ended_at=2000 is suppressed.
-            sqlx::query("UPDATE app.cli_agent_sessions SET state='running' WHERE wid=$1 AND key='dev1:pi:turn'")
-                .bind(db.wid)
-                .execute(&db.admin)
-                .await
-                .unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.cli_agent_sessions SET state='running' WHERE wid=app.current_wid() AND key='dev1:pi:turn'",
+            )
+            .await;
             assert!(
                 reader
                     .current(

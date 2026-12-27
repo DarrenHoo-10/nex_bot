@@ -309,11 +309,13 @@ mod tests {
 
             // 2. Once open task ends, archive_bot invokes codex-31's archive_peer (retires group lead, cancels dispatch, stops jobs & routines).
             drop(tx);
-            sqlx::query("UPDATE app.tasks SET status='succeeded', ended_at=2 WHERE wid=$1 AND id='t1'")
-                .bind(db.wid)
-                .execute(&db.admin)
-                .await
-                .unwrap();
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                "UPDATE app.tasks SET status='succeeded', ended_at=2 WHERE wid=app.current_wid() AND id='t1'",
+            )
+            .await;
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             tx.archive_bot(links.as_ref(), &log, "b1", &json!({"version": 1}), "arch-ok").await.unwrap();
             tx.commit().await.unwrap();
@@ -1425,15 +1427,15 @@ mod tests {
 
             // 3. Once t-late is stopped (tool_call transitions to unknown; device_call stays running),
             //    preview_bot is unblocked and full bot deletion completes without mutating device_calls.status.
-            sqlx::query(
-                "UPDATE app.tasks SET status='cancelled', ended_at=2 WHERE wid=$1 AND id='t-late';
-                 UPDATE app.task_runs SET status='interrupted', ended_at=2 WHERE wid=$1 AND id='run-late';
-                 UPDATE app.tool_calls SET status='unknown', version=version+1 WHERE wid=$1 AND id='dc-late';",
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                "UPDATE app.tasks SET status='cancelled', ended_at=2 WHERE wid=app.current_wid() AND id='t-late';
+                 UPDATE app.task_runs SET status='interrupted', ended_at=2 WHERE wid=app.current_wid() AND id='run-late';
+                 UPDATE app.tool_calls SET status='unknown', version=version+1 WHERE wid=app.current_wid() AND id='dc-late';",
             )
-            .bind(db.wid)
-            .execute(&db.admin)
-            .await
-            .unwrap();
+            .await;
             let history = store
                 .read(&ctx)
                 .await

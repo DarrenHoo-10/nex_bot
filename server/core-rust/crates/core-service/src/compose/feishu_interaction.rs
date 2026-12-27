@@ -1005,13 +1005,13 @@ mod tests {
             assert_eq!(r2.response, Some(json!({"toast": {"type": "success", "content": "已同意"}})));
 
             // 3. Grant version drift (3 -> 4) rejects approval and keeps it pending.
-            sqlx::query(
-                "UPDATE app.device_local_grants SET policy_version=4 WHERE wid=$1 AND device_id='dev-1'",
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                "UPDATE app.device_local_grants SET policy_version=4 WHERE wid=app.current_wid() AND device_id='dev-1'",
             )
-            .bind(db.wid)
-            .execute(&db.admin)
-            .await
-            .unwrap();
+            .await;
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             let r3 = tx
                 .accept_feishu(

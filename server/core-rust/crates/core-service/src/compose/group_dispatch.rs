@@ -317,15 +317,16 @@ mod tests {
             assert_eq!(ext_content, "开始：协作任务");
 
             // 2. Owner answers a needs_user group dispatch via team_bot_command("decide").
-            sqlx::query(
-                "INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,question,question_id,sent_at,created_at,updated_at,group_id,group_root_id,group_message_id,team_runs_json)
-                 VALUES($1,'disp-1','b','dev:pi:1','修复登录页样式','needs_user','需要改配色吗？','q-1',10,1,1,'g-local','r-local',$2,'[]')",
+            db.seed(
+                &store,
+                &owner,
+                &fence,
+                &format!(
+                    "INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,question,question_id,sent_at,created_at,updated_at,group_id,group_root_id,group_message_id,team_runs_json)
+                     VALUES(app.current_wid(),'disp-1','b','dev:pi:1','修复登录页样式','needs_user','需要改配色吗？','q-1',10,1,1,'g-local','r-local','{card_local}','[]')"
+                ),
             )
-            .bind(db.wid)
-            .bind(&card_local)
-            .execute(&db.admin)
-            .await
-            .unwrap();
+            .await;
 
             let mut tx = store.write(&owner, &fence).await.unwrap();
             let res = tx
@@ -387,12 +388,15 @@ mod tests {
             assert_eq!(queued, 1);
 
             // 3. Deleted card or archived group rejects answering with 409 unavailable message.
-            sqlx::query("UPDATE app.group_messages SET deleted_at=100 WHERE wid=$1 AND id=$2")
-                .bind(db.wid)
-                .bind(&card_ext)
-                .execute(&db.admin)
-                .await
-                .unwrap();
+            db.seed(
+                &store,
+                &owner,
+                &fence,
+                &format!(
+                    "UPDATE app.group_messages SET deleted_at=100 WHERE wid=app.current_wid() AND id='{card_ext}'"
+                ),
+            )
+            .await;
             let mut tx = store.write(&owner, &fence).await.unwrap();
             let err = inputs
                 .answer(
