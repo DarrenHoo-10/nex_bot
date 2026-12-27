@@ -118,7 +118,7 @@ impl sync::Access for Links {
         call: &'a Call,
     ) -> Pending<'a, sync::Client> {
         Box::pin(async move {
-            owner(ctx)?;
+            let session = owner(ctx)?;
             self.auth.recheck(ctx, call).await?;
             if !bot.is_empty() || !conversation.is_empty() {
                 let mut read = self.store.read(ctx).await?;
@@ -135,11 +135,25 @@ impl sync::Access for Links {
                     return Err(CoreError::Forbidden);
                 }
             }
+            let device_id = if ctx.capabilities().contains("native-bearer") {
+                let login = self
+                    .store
+                    .read(ctx)
+                    .await?
+                    .verified_login(false, None)
+                    .await?;
+                login
+                    .client
+                    .filter(|name| !name.is_empty())
+                    .map(|_| login.machine.unwrap_or_else(|| session.to_owned()))
+            } else {
+                None
+            };
             Ok(sync::Client {
                 owner: true,
                 user_id: "local-owner".into(),
                 workspace_id: "personal".into(),
-                device_id: None,
+                device_id,
             })
         })
     }

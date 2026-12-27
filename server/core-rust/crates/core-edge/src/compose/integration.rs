@@ -519,16 +519,29 @@ async fn scenario(db: Database, end: End) {
             .status(),
         403
     );
-    assert_eq!(
-        post("/api/client/push/register")
-            .bearer_auth(token)
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        503
-    );
+    let registration = post("/api/client/push/register")
+        .bearer_auth(token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    if std::env::var_os("NEXBOT_APNS_TOPIC").is_some() {
+        assert_eq!(registration.status(), 503);
+        assert!(registration.text().await.unwrap().contains("D03"));
+    } else {
+        assert_eq!(registration.status(), 200);
+        assert_eq!(
+            registration.json::<Value>().await.unwrap(),
+            json!({"enabled":false})
+        );
+    }
+    let browser = post("/api/client/push/register")
+        .header("cookie", format!("nex={token}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browser.status(), 403);
     let sid: String = sqlx::query_scalar(
         "SELECT id FROM control.user_sessions WHERE wid=$1 AND revoked_at IS NULL",
     )

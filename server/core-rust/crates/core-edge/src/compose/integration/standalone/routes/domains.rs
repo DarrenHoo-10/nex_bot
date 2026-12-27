@@ -58,6 +58,31 @@ impl Pair<'_> {
         session: &str,
     ) {
         self.devices(user, db, wid).await;
+        for path in ["/api/client/push/register", "/api/client/push/unregister"] {
+            self.fields(user, "POST", path, json!({}), 200, &["/enabled"])
+                .await;
+        }
+        let cross = |origin: &str, token: &str| {
+            self.client
+                .post(format!("{origin}/api/client/push/register"))
+                .bearer_auth(token)
+                .header("sec-fetch-site", "cross-site")
+                .json(&json!({}))
+                .send()
+        };
+        let (a, b) = tokio::join!(cross(self.legacy, user.0), cross(self.rust, user.1));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        eprintln!(
+            "DOMAIN POST /api/client/push/register {} {}",
+            a.status().as_u16(),
+            b.status().as_u16()
+        );
+        assert_eq!((a.status().as_u16(), b.status().as_u16()), (403, 403));
+        assert_eq!(
+            a.json::<Value>().await.unwrap()["error"],
+            b.json::<Value>().await.unwrap()["error"]
+        );
+
         self.fields(
             user,
             "GET",

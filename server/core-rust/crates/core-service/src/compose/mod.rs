@@ -243,14 +243,17 @@ fn unavailable() -> http::UnavailableRoutes {
         (Method::POST, "/api/bots/collaborations/decide"),
         "D23 teams / D08 D13",
     );
-    map.insert(
-        (Method::POST, "/api/client/push/register"),
-        "D03 APNs / D02",
-    );
-    map.insert(
-        (Method::POST, "/api/client/push/unregister"),
-        "D03 APNs / D02",
-    );
+    // With no APNs configuration D03 returns the legacy disabled
+    // response. Never advertise active delivery without the global directory
+    // and the notification sources needed to recheck each payload.
+    if std::env::var_os("NEXBOT_APNS_TOPIC").is_some() {
+        for path in ["/api/client/push/register", "/api/client/push/unregister"] {
+            map.insert(
+                (Method::POST, path),
+                "D03 APNs / D02 directory / D25 notifications",
+            );
+        }
+    }
     for path in [
         "/api/node",
         "/api/node/reconcile",
