@@ -6,17 +6,20 @@ use core_domain::{CoreError, domains::bots};
 
 type Links = dyn References<PgRead, PgWrite>;
 
-// Keep the 64-row lock limit stable on a DELETE rescan. A NOT EXISTS under
-// OR can hash every attachment even when only a handful of uploads are due.
-// Pass the bounded IDs as a single array so DELETE also uses the primary
-// key instead of hashing this page and scanning the entire upload table.
-const CLEAN_ARCHIVES: &str = "WITH page AS MATERIALIZED (
-    SELECT u.id FROM app.archive_upload u
-    LEFT JOIN app.chat_attachments c ON c.wid=u.wid AND c.id=u.id
-    WHERE u.wid=$1 AND u.bot_id=$2 AND u.id>$3 AND (NOT u.complete OR c.id IS NULL)
-    ORDER BY u.id LIMIT $4 FOR UPDATE OF u)
-    DELETE FROM app.archive_upload a
-    WHERE a.wid=$1 AND a.id=ANY(ARRAY(SELECT id FROM page)) RETURNING a.id";
+// Bound the scan before checking for live attachments. A full page of
+// retained uploads must advance the cursor even if DELETE removes nothing.
+const CLEAN_ARCHIVES: &str = "WITH scan AS MATERIALIZED (
+    SELECT u.id,u.complete FROM app.archive_upload u
+    WHERE u.wid=$1 AND u.bot_id=$2 AND u.id>$3
+    ORDER BY u.id LIMIT $4 FOR UPDATE OF u),
+    live AS MATERIALIZED (
+      SELECT c.id FROM app.chat_attachments c WHERE c.wid=$1
+        AND c.id=ANY(ARRAY(SELECT id FROM scan WHERE complete))),
+    due AS MATERIALIZED (
+      SELECT id FROM scan WHERE NOT complete OR id<>ALL(ARRAY(SELECT id FROM live))),
+    removed AS (
+      DELETE FROM app.archive_upload a WHERE a.wid=$1 AND a.id=ANY(ARRAY(SELECT id FROM due)))
+    SELECT id FROM scan ORDER BY id";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentProgress {
@@ -291,7 +294,7 @@ impl PgWrite {
             if remaining == 0 {
                 return Ok(Some(format!(
                     "archive:{}",
-                    archives.into_iter().max().ok_or(CoreError::Internal)?
+                    archives.last().ok_or(CoreError::Internal)?
                 )));
             }
             after = "";

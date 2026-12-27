@@ -1,7 +1,109 @@
 use super::*;
 use core_store::domains::devices::{DeviceReceipt, DeviceUnknown, UpgradeProgress};
 use core_wire::domains::devices::Outstanding;
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const RESULT_WINDOW: Duration = Duration::from_secs(60);
+const MASK_RETRIES: usize = 3;
+
+#[derive(serde::Deserialize)]
+struct FrameHeader<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: std::borrow::Cow<'a, str>,
+}
+
+fn decode_deadline(text: &str, start: Instant, normal: Instant) -> Result<Instant> {
+    // Inspect the top-level discriminator only. No prefix assumptions, and
+    // duplicate type fields cannot grant extra time to another message.
+    let header: FrameHeader<'_> = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
+    Ok(if header.kind == "result" {
+        start + Duration::from_secs(15)
+    } else {
+        normal
+    })
+}
+
+struct Heartbeat {
+    alive: AtomicBool,
+    processing: AtomicBool,
+}
+
+impl Heartbeat {
+    fn new() -> Self {
+        Self {
+            alive: AtomicBool::new(true),
+            processing: AtomicBool::new(false),
+        }
+    }
+    fn received(&self) {
+        self.alive.store(true, Ordering::Relaxed);
+    }
+    fn tick(&self) -> bool {
+        self.alive.swap(false, Ordering::Relaxed) || self.processing.load(Ordering::Relaxed)
+    }
+    fn begin(&self) -> Processing<'_> {
+        self.processing.store(true, Ordering::Relaxed);
+        Processing(self)
+    }
+}
+
+struct Processing<'a>(&'a Heartbeat);
+impl Drop for Processing<'_> {
+    fn drop(&mut self) {
+        // The single writer could not send a queued ping during this frame.
+        self.0.received();
+        self.0.processing.store(false, Ordering::Relaxed);
+    }
+}
+
+pub(super) enum Incoming {
+    Text(Value, Option<DecodedReceipt>),
+    Binary(Bytes),
+}
+
+impl Incoming {
+    pub(super) async fn decode(frame: Message, call: &mut Call) -> Result<Self> {
+        let start = Instant::now();
+        let text = match frame {
+            Message::Binary(bytes) => return Ok(Self::Binary(bytes)),
+            Message::Text(text) => text,
+            _ => return Err(CoreError::Invalid),
+        };
+        let (body, receipt) = if text.len() > 16 * 1024 {
+            // Classification itself is bounded by the original frame budget.
+            let normal = call.deadline;
+            let (text, deadline) = timeout_at(
+                normal,
+                tokio::task::spawn_blocking(move || {
+                    let deadline = decode_deadline(&text, start, normal)?;
+                    Ok::<_, CoreError>((text, deadline))
+                }),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)?
+            .map_err(|_| CoreError::Internal)??;
+            call.check()?;
+            timeout_at(
+                deadline,
+                tokio::task::spawn_blocking(move || decode_frame(&text)),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)?
+            .map_err(|_| CoreError::Internal)??
+        } else {
+            decode_frame(&text)?
+        };
+        if receipt.is_some() {
+            call.deadline = start + RESULT_WINDOW;
+        }
+        call.check()?;
+        Ok(Self::Text(body, receipt))
+    }
+}
+
 const OFFLINE: &str = "设备离线，请确认设备上的 NexBot 已登录并在线";
 const INTERRUPTED: &str = "设备连接中断，结果未知。请重连原设备，或在设备页移除它。";
 const UNCERTAIN: &str = "设备未返回确认，结果未知，不会自动重试。请重连原设备，或在设备页移除它。";
@@ -43,7 +145,8 @@ pub(super) async fn connect(
     if let Some(old) = previous
         && old.link.socket != link.socket
     {
-        old.stop.cancel()
+        old.stop.cancel();
+        g.forget_socket(&old.link, None);
     }
     // Own cancellation here. The shared wrapper drops the callback on
     // cancellation, before DCP can detach CLI/preview and interrupt calls.
@@ -61,6 +164,8 @@ pub(super) async fn connect(
                 reconcile_stop: Default::default(),
                 preview: watch::channel(None).0,
                 cli_data,
+                cli_eof: CancellationToken::new(),
+                shutdown: app.shutdown.clone(),
                 cli_done: watch::channel(None).0,
                 ping: Default::default(),
                 live: Mutex::default(),
@@ -127,6 +232,7 @@ impl Socket {
             };
             if let Some(old) = previous {
                 old.stop.cancel();
+                self.g.forget_socket(&old.link, None);
                 self.g.preview.disconnect(&old.link.device, old.link.socket);
                 if let Some(cli) = &self.g.ports.cli {
                     cli.offline(&old.link.device, old.link.socket)
@@ -147,6 +253,7 @@ impl Socket {
     async fn cleanup(&self) {
         let l = &self.c.link;
         self.c.stop.cancel();
+        self.g.forget_socket(l, None);
         let current = if let Ok(mut map) = self.g.links.lock() {
             if map
                 .get(&l.device)
@@ -187,26 +294,18 @@ impl Socket {
     }
     async fn check_phone(&self) -> Result<()> {
         let l = &self.c.link;
-        if l.phone {
-            let call = self.stream.operation();
-            if !timeout_at(
-                call.deadline,
-                self.g.ports.identity.phone_active(
-                    &self.ctx,
-                    l.session.as_deref().ok_or(CoreError::Unauthorized)?,
-                    &call,
-                ),
-            )
-            .await
-            .map_err(|_| CoreError::Timeout)??
-            {
-                let mut tx = self.tx().await?;
-                tx.guard_connection(l).await?;
-                tx.revoke_device(&self.g.owner, &l.device, &Value::Null)
-                    .await?;
-                tx.commit().await?;
-                return Err(CoreError::Unauthorized);
-            }
+        if l.phone
+            && !self
+                .g
+                .phone_active(&self.ctx, l, &self.stream.operation())
+                .await?
+        {
+            let mut tx = self.tx().await?;
+            tx.guard_connection(l).await?;
+            tx.revoke_device(&self.g.owner, &l.device, &Value::Null)
+                .await?;
+            tx.commit().await?;
+            return Err(CoreError::Unauthorized);
         }
         Ok(())
     }
@@ -215,7 +314,7 @@ impl Socket {
         ws: &mut WebSocket,
         rx: &mut mpsc::Receiver<Outbound>,
         stops: &mut mpsc::Receiver<Message>,
-        data: &mut mpsc::Receiver<Message>,
+        data: &mut mpsc::Receiver<cli_write::Frame>,
     ) -> Result<()> {
         use futures_util::{SinkExt, StreamExt};
         let (mut sink, mut source) = ws.split();
@@ -224,10 +323,10 @@ impl Socket {
         // Keep reading heartbeats and complete DCP pages while a previous
         // receipt commits. The worker owns protocol ordering; inbound bytes
         // and frame count are independently bounded.
-        let alive = std::sync::atomic::AtomicBool::new(true);
+        let liveness = Heartbeat::new();
         let pump = async {
             while let Some(Ok(frame)) = source.next().await {
-                alive.store(true, std::sync::atomic::Ordering::Relaxed);
+                liveness.received();
                 let bytes = match &frame {
                     Message::Close(_) => break,
                     Message::Text(v) => v.len(),
@@ -245,7 +344,9 @@ impl Socket {
                     .await
                     .map_err(|_| CoreError::Busy)?;
             }
-            // Preserve the last received result even if the peer then closes.
+            // Stop CLI admission immediately while still draining the final
+            // inbound device receipt before detaching this connection.
+            self.c.cli_eof.cancel();
             drop(send);
             std::future::pending::<Result<()>>().await
         };
@@ -282,13 +383,22 @@ impl Socket {
                             None
                         },
                         ()=self.c.ping.notified(), if bound=>Some(Message::Ping(Bytes::new())),
-                        Some(frame)=data.recv(), if bound=>Some(frame),
+                        Some(item)=data.recv(), if bound && !self.c.cli_eof.is_cancelled()=>{
+                            if !self.g.write_cli(&self.c,item,&mut sink).await { break; }
+                            None
+                        },
                         next=queue.recv()=>{
                             let Some((frame,_permit))=next else{break};
-                            let call=self.stream.operation();
-                            match timeout_at(call.deadline,self.receive(frame,&mut control,&mut round,&mut bound,&call)).await{
-                                Ok(Ok(()))=>None,
-                                Ok(Err(CoreError::Invalid|CoreError::Forbidden|CoreError::Conflict|CoreError::Unauthorized))=>{
+                            let mut call=self.stream.operation();
+                            let outcome = async {
+                                let _processing = liveness.begin();
+                                let input=Incoming::decode(frame,&mut call).await?;
+                                timeout_at(call.deadline,self.receive(input,&mut control,&mut round,&mut bound,&call))
+                                    .await.map_err(|_| CoreError::Timeout)?
+                            }.await;
+                            match outcome {
+                                Ok(())=>None,
+                                Err(CoreError::Invalid|CoreError::Forbidden|CoreError::Conflict|CoreError::Unauthorized)=>{
                                     let _=timeout(Duration::from_secs(5),sink.send(close(1008,"Invalid DCP message"))).await;
                                     break
                                 }
@@ -315,7 +425,8 @@ impl Socket {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                if !alive.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                self.g.prune_injections();
+                if !liveness.tick() {
                     break;
                 }
                 self.check_phone().await?;
@@ -332,6 +443,7 @@ impl Socket {
         tokio::select! {
             biased;
             ()=self.c.stop.cancelled()=>Ok(()),
+            ()=self.c.shutdown.cancelled()=>Ok(()),
             ()=self.stream.cancelled()=>Ok(()),
             result=work=>result,
             result=heartbeat=>result,
@@ -396,10 +508,7 @@ impl Socket {
             .collect();
         tx.commit().await?;
         if let Some(receipt) = upgrade_ack {
-            self.app
-                .store()?
-                .register_result(&self.ctx, &self.fence, &receipt)
-                .await?;
+            upgrade::register_reconnect(&self.app, &self.ctx, &self.fence, &receipt).await?;
         }
         let mut frame = json!({"type":"bound","coreId":self.g.owner.core,"deviceId":link.device,"ownerId":self.g.owner.user});
         if !link.phone
@@ -465,7 +574,7 @@ impl Socket {
     }
     async fn receive(
         &self,
-        frame: Message,
+        frame: Incoming,
         control: &mut VecDeque<Message>,
         round: &mut Option<Round>,
         bound: &mut bool,
@@ -483,19 +592,11 @@ impl Socket {
                 .filter(|_| self.c.live.lock().is_ok_and(|s| s.cli))
                 .ok_or(CoreError::Invalid)
         };
-        let text = match frame {
-            Message::Text(v) => v,
-            Message::Binary(bytes) => {
+        let (mut v, receipt) = match frame {
+            Incoming::Text(v, receipt) => (v, receipt),
+            Incoming::Binary(bytes) => {
                 return cli()?.message(&link.device, link.socket, None, Some(&bytes));
             }
-            _ => return Ok(()),
-        };
-        let (mut v, receipt) = if text.len() > 16 * 1024 {
-            tokio::task::spawn_blocking(move || decode_frame(&text))
-                .await
-                .map_err(|_| CoreError::Internal)??
-        } else {
-            decode_frame(&text)?
         };
         let kind = v["type"].as_str().ok_or(CoreError::Invalid)?;
         self.check_phone().await?;
@@ -523,9 +624,9 @@ impl Socket {
                     &self.ctx,
                     &self.fence,
                     link,
-                    &proof,
-                    v["result"].take(),
+                    (&proof, v["result"].take()),
                     self.g.ports.runtime.as_ref(),
+                    call,
                 )
                 .await?;
                 control.push_back(message(json!({"type":"ack","callId":id,"resultHash":wire})));
@@ -543,6 +644,7 @@ impl Socket {
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 100)
                     .ok_or(CoreError::Invalid)?;
+                self.g.forget_socket(link, Some(id));
                 let record = DeviceUnknown {
                     link,
                     id,
@@ -601,6 +703,7 @@ impl Socket {
                 )
                 .await?;
                 tx.commit().await?;
+                self.g.forget_socket(link, None);
                 self.c.stop.cancel();
             }
             "collector.identity" => {
@@ -684,23 +787,29 @@ pub(super) async fn register_device_result(
     ctx: &WorkspaceContext,
     fence: &WriteFence,
     link: &Link,
-    proof: &ReceiptProof<'_>,
-    raw: Value,
+    (proof, raw): (&ReceiptProof<'_>, Value),
     runtime: &dyn Runtime<PgWrite>,
+    call: &Call,
 ) -> Result<ReceiptStatus> {
     let store = app.store()?;
     let key = app.service::<core_domain::domains::vault::VaultKey>()?;
+    let gateway = app.service::<Gateway>()?;
+    let injected = gateway.take_injection(ctx.wid(), link, proof);
     let raw = Arc::new(raw);
-    for pass in 0..2 {
+    for pass in 0..=MASK_RETRIES {
+        call.check()?;
         let masks = {
             let mut read = store.read(ctx).await?;
             read.check_device_connection(link).await?;
-            read.device_masks(&key).await?
+            read.device_call_masks(&key, proof, injected.as_ref())
+                .await?
         };
+        call.check()?;
         let input = raw.clone();
         let result = tokio::task::spawn_blocking(move || masks.prepare(&input))
             .await
             .map_err(|_| CoreError::Internal)??;
+        call.check()?;
         let receipt = DeviceReceipt {
             link,
             proof,
@@ -709,7 +818,7 @@ pub(super) async fn register_device_result(
         };
         let outcome = store.register_result(ctx, fence, &receipt).await;
         // A vault edit invalidates only the CPU work, never the original call.
-        if pass == 0
+        if pass < MASK_RETRIES
             && matches!(
                 outcome,
                 Err(CoreError::Vault {
@@ -726,11 +835,13 @@ pub(super) async fn register_device_result(
 }
 
 type DecodedReceipt = (String, String, String, bool);
-fn decode_frame(text: &str) -> Result<(Value, Option<DecodedReceipt>)> {
+pub(super) fn decode_frame(text: &str) -> Result<(Value, Option<DecodedReceipt>)> {
     let value: Value = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
     let receipt = if value["type"] == "result" {
         let receipt: Receipt = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
-        let wire = hash(&device_result_json(receipt.result.get())?);
+        // Receipt validates required and duplicate fields. Hash the tree
+        // already decoded above instead of parsing the large body again.
+        let wire = hash(&masked_device_json(&value["result"])?);
         if wire != receipt.result_hash || receipt.call_id.is_empty() || receipt.call_id.len() > 100
         {
             return Err(CoreError::Invalid);
@@ -752,12 +863,38 @@ fn bootstrap_response(response: Result<Value>) -> Value {
         }
     }
 }
+pub(super) fn command_frame(op: &mut Operation, at: i64, admission: Result<()>) -> Result<Message> {
+    let result = admission.and_then(|()| {
+        let cmd = Command {
+            kind: "call",
+            call_id: &op.id,
+            canonical_envelope: &op.envelope,
+            argument_hash: &op.digest,
+            local_policy_version: op.policy,
+            lease_seq: 1,
+            lease_ms: 30000,
+            lease_expires_at: at + 30000,
+            deadline_at: at + 120000,
+            args: &op.args,
+            secret_material: op.secret.as_ref(),
+        };
+        serde_json::to_string(&cmd)
+            .map(|text| Message::Text(text.into()))
+            .map_err(|_| CoreError::Internal)
+    });
+    op.clear_secret();
+    result
+}
+
 struct PendingCall<'a> {
+    gateway: &'a Gateway,
     connection: &'a Connection,
     id: &'a str,
 }
 impl Drop for PendingCall<'_> {
     fn drop(&mut self) {
+        self.gateway
+            .forget_socket(&self.connection.link, Some(self.id));
         if let Ok(mut live) = self.connection.live.lock() {
             live.pending.remove(self.id);
         }
@@ -772,6 +909,27 @@ fn previous_dispatch(id: &str, state: Option<EffectState>) -> Result<Option<Valu
     }
 }
 impl Gateway {
+    pub(super) async fn phone_active(
+        &self,
+        ctx: &WorkspaceContext,
+        link: &Link,
+        call: &Call,
+    ) -> Result<bool> {
+        let result = match link.session.as_deref() {
+            Some(id) => timeout_at(
+                call.deadline,
+                self.ports.identity.phone_active(ctx, id, call),
+            )
+            .await
+            .unwrap_or(Err(CoreError::Timeout)),
+            None => Err(CoreError::Unauthorized),
+        };
+        if !matches!(result, Ok(true)) {
+            self.forget_socket(link, None);
+        }
+        result
+    }
+
     /// Wait for the committed result, not just for the socket send. D08 owns
     /// the masked result. The return value is an acknowledgement only.
     pub async fn execute(
@@ -817,17 +975,7 @@ impl Gateway {
         if !c.ready() {
             return Err(bad("设备正在同步状态，请稍后重试"));
         }
-        if c.link.phone
-            && !g
-                .ports
-                .identity
-                .phone_active(
-                    ctx,
-                    c.link.session.as_deref().ok_or(CoreError::Forbidden)?,
-                    call,
-                )
-                .await?
-        {
+        if c.link.phone && !g.phone_active(ctx, &c.link, call).await? {
             return Err(bad("手机未授权或登录已失效"));
         }
         let mut tx = r.write().await?;
@@ -872,16 +1020,27 @@ impl Gateway {
             {
                 return Err(CoreError::InputMismatch);
             }
+            let issued = Instant::now();
             let at = tx.begin_device_call(&c.link, &attempt, &op).await?;
+            let injection = if op.secret.is_some() {
+                let key = app.service::<core_domain::domains::vault::VaultKey>()?;
+                Some(tx.capture_device_injection(&op, &key).await?)
+            } else {
+                None
+            };
             call.check()?;
             if !c.ready() {
                 return Err(CoreError::Busy);
             }
+            let notices = injection
+                .as_ref()
+                .map(|_| app.store().map(|s| s.subscribe()))
+                .transpose()?;
             tx.commit().await?;
-            Ok((at, op))
+            Ok((at, op, injection, issued, notices))
         }
         .await;
-        let (at, op) = match started {
+        let (at, mut op, injection, issued, mut notices) = match started {
             Ok(op) => op,
             Err(error) => {
                 // Compare the attempt and state: a lost COMMIT reply may
@@ -892,53 +1051,63 @@ impl Gateway {
                 return Err(error);
             }
         };
-        let cmd = Command {
-            kind: "call",
-            call_id: id,
-            canonical_envelope: &op.envelope,
-            argument_hash: &op.digest,
-            local_policy_version: op.policy,
-            lease_seq: 1,
-            lease_ms: 30000,
-            lease_expires_at: at + 30000,
-            deadline_at: at + 120000,
-            args: &op.args,
-            secret_material: op.secret.as_ref(),
-        };
         let (sender, mut rx) = oneshot::channel();
         c.live
             .lock()
             .map_err(|_| CoreError::Internal)?
             .pending
             .insert(id.into(), sender);
-        let _pending = PendingCall { connection: &c, id };
+        let pending = PendingCall {
+            gateway: &g,
+            connection: &c,
+            id,
+        };
         let admission = app
             .store()?
             .validate(ctx, fence)
             .await
-            .and_then(|()| call.check());
-        if admission.is_err() || !c.ready() || c.send.is_closed() {
-            let mut tx = app.store()?.write(ctx, fence).await?;
-            tx.mark_interrupted(Some(device), Some(id), true, g.ports.runtime.as_ref())
-                .await?;
-            tx.close_unsent_device_call(&g.owner, device, id, g.ports.runtime.as_ref())
-                .await?;
-            tx.commit().await?;
-            return Err(admission.err().unwrap_or(CoreError::Busy));
+            .and_then(|()| call.check())
+            .and_then(|()| {
+                (c.ready() && !c.send.is_closed())
+                    .then_some(())
+                    .ok_or(CoreError::Busy)
+            });
+        let frame = match command_frame(&mut op, at, admission) {
+            Ok(frame) => frame,
+            Err(error) => {
+                // Neither copy should survive even the rollback bookkeeping.
+                drop(injection);
+                let mut tx = app.store()?.write(ctx, fence).await?;
+                tx.mark_interrupted(Some(device), Some(id), true, g.ports.runtime.as_ref())
+                    .await?;
+                tx.close_unsent_device_call(&g.owner, device, id, g.ports.runtime.as_ref())
+                    .await?;
+                tx.commit().await?;
+                return Err(error);
+            }
+        };
+        if let Some(injection) = injection {
+            g.remember_injection(ctx.wid(), &c.link, &op, injection, issued);
         }
         slot.send(Outbound {
-            frame: message(json!(cmd)),
+            frame,
             _order: Some(order),
         });
-        {
+        let deadline = call.deadline.min(issued + Duration::from_secs(125));
+        let store = app.store()?;
+        loop {
             tokio::select! {
-            result=&mut rx=>return result.map_err(|_|bad(INTERRUPTED))?,
-            ()=tokio::time::sleep_until(call.deadline.min(Instant::now()+Duration::from_secs(125)))=>{},
-            ()=c.stop.cancelled()=>{},
-            ()=call.cancel.cancelled()=>{}
+                result=&mut rx=>return result.map_err(|_|bad(INTERRUPTED))?,
+                ()=tokio::time::sleep_until(deadline)=>break,
+                ()=c.stop.cancelled()=>break,
+                ()=call.cancel.cancelled()=>break,
+                ()=injections::invalidated(store,ctx,&c.link,id,&mut notices), if notices.is_some()=>{
+                    g.forget_socket(&c.link,Some(id));
+                    notices=None;
+                }
             }
         }
-        drop(_pending);
+        drop(pending);
         let mut tx = app.store()?.write(ctx, fence).await?;
         tx.mark_interrupted(Some(device), Some(id), true, g.ports.runtime.as_ref())
             .await?;
@@ -966,11 +1135,15 @@ impl Gateway {
         let mut after = None;
         let mut error = None;
         loop {
+            if app.shutdown.is_cancelled() {
+                return Err(CoreError::Busy);
+            }
             let mut tx = store.write(ctx, fence).await?;
             let page = tx
                 .cancel_device_task(task, gateway.ports.runtime.as_ref(), after)
                 .await?;
             tx.commit().await?;
+            gateway.forget_task(ctx.wid(), task);
             error = error.or(page.error);
             gateway.deliver_stops(app, ctx, fence, page.targets).await?;
             after = page.next;
@@ -1073,6 +1246,53 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn large_frames_keep_their_decode_budget_and_heartbeat_during_work() {
+        let start = Instant::now();
+        let normal = start + Duration::from_secs(5);
+        let pad = "z".repeat(20 * 1024);
+        let info = json!({"inner":{"type":"result"}, "data":pad, "type":"nexbot.info"}).to_string();
+        let receipt = json!({"data":pad,"type":"result"}).to_string();
+        assert_eq!(decode_deadline(&info, start, normal).unwrap(), normal);
+        assert_eq!(
+            decode_deadline(&receipt, start, normal).unwrap(),
+            start + Duration::from_secs(15)
+        );
+        assert!(decode_deadline(r#"{"type":"result","type":"other"}"#, start, normal).is_err());
+
+        let heartbeat = Heartbeat::new();
+        assert!(heartbeat.tick());
+        let work = heartbeat.begin();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assert!(heartbeat.tick());
+        drop(work);
+        assert!(heartbeat.tick());
+        assert!(!heartbeat.tick());
+    }
+
+    #[tokio::test]
+    async fn only_validated_receipts_get_the_longer_window() {
+        let mut call = Call {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancel: CancellationToken::new(),
+        };
+        let short = call.deadline;
+        Incoming::decode(message(json!({"type":"hello"})), &mut call)
+            .await
+            .unwrap();
+        assert_eq!(short, call.deadline);
+        let mut frame = json!({"type":"result","callId":"c","argumentHash":hash("{}"),"resultHash":"bad","result":{}});
+        assert!(
+            Incoming::decode(message(frame.clone()), &mut call)
+                .await
+                .is_err()
+        );
+        assert_eq!(short, call.deadline);
+        frame["resultHash"] = json!(hash("{}"));
+        Incoming::decode(message(frame), &mut call).await.unwrap();
+        assert!(call.deadline >= short + Duration::from_secs(55));
+    }
 
     #[test]
     fn handshake_drains_full_cancel_pages_without_cli_channel() {

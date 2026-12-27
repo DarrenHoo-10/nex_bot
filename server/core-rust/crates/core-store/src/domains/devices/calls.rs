@@ -94,12 +94,21 @@ impl PgWrite {
             payload_ref,
         })
     }
-    async fn save_proof(&mut self, link: &Link, op: &Operation) -> Result<()> {
+    async fn save_proof(&mut self, link: &Link, op: &Operation, legacy: bool) -> Result<()> {
         let f = self.fence().clone();
-        sqlx::query("INSERT INTO app.device_dispatch(wid,id,device_id,credential_id,connection,cut_id,cut_epoch,owner_epoch,task_id,conversation_id,tool,operation,argument_hash,read_only)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
+        // A reconstructed journal entry cannot tell us what was originally
+        // injected. Only a fresh dispatch can prove that there was no secret.
+        let refs = (!legacy).then(|| {
+            if op.secret.is_some() {
+                json!([])
+            } else {
+                Value::Bool(false)
+            }
+        });
+        sqlx::query("INSERT INTO app.device_dispatch(wid,id,device_id,credential_id,connection,cut_id,cut_epoch,owner_epoch,task_id,conversation_id,tool,operation,argument_hash,read_only,mask_refs)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)")
  .bind(f.wid()).bind(&op.id).bind(&link.device).bind(&link.credential).bind(link.socket).bind(f.cut_id()).bind(f.cut_epoch() as i64).bind(f.epoch() as i64)
- .bind(&op.task).bind(&op.conversation).bind(&op.tool).bind(op.operation()).bind(&op.digest).bind(op.read_only()).execute(self.connection()).await.map_err(db_error)?;
+ .bind(&op.task).bind(&op.conversation).bind(&op.tool).bind(op.operation()).bind(&op.digest).bind(op.read_only()).bind(refs).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn screen_conflict(
@@ -269,7 +278,7 @@ impl PgWrite {
         sqlx::query("INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,local_grant_id,grant_version,local_policy_version,status,delivery_count,lease_seq,lease_issued_at,lease_expires_at,deadline_at,created_at,version,result_in_tool)
  SELECT wid,$3,workspace_id,owner_user_id,$4,'device',id,$5,'shared',1,$6,'delivered',1,1,$7,$8,$9,$10,1,false FROM app.devices WHERE wid=$1 AND id=$2")
  .bind(w).bind(&op.device).bind(&op.id).bind(&op.bot).bind(&grant).bind(policy).bind(at).bind(at+30000).bind(at+120000).bind(at-1).execute(self.connection()).await.map_err(db_error)?;
-        self.save_proof(link, op).await?;
+        self.save_proof(link, op, false).await?;
         if op.tool == "device.computer" {
             self.notify_on_commit("device.steps")
         }
@@ -426,7 +435,7 @@ impl PgWrite {
             if op.device != link.device || op.id != id {
                 return Err(CoreError::Forbidden);
             }
-            self.save_proof(link, &op).await?
+            self.save_proof(link, &op, true).await?
         }
         self.register_device_reviews(Some(&link.device), None, 32)
             .await?;
@@ -478,7 +487,7 @@ impl PgWrite {
         result: &PreparedDeviceResult,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<ReceiptStatus> {
-        result.verify(self).await?;
+        result.verify(self, proof).await?;
         self.guard_connection(link).await?;
         let f = self.fence().clone();
         if link.device != proof.device {
@@ -597,7 +606,10 @@ impl PgWrite {
                 };
             }
             let stored: String = row.try_get("result_hash").map_err(db_error)?;
-            if stored != proof.wire_hash && stored != result.digest {
+            if stored != proof.wire_hash
+                && stored != result.digest
+                && result.legacy_digest.as_ref() != Some(&stored)
+            {
                 return Err(CoreError::Conflict);
             }
             return Ok(ReceiptStatus::Duplicate);
@@ -647,10 +659,10 @@ impl PgWrite {
           .bind(f.wid()).bind(proof.id).bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         }
         self.notify_on_commit("device.steps");
-        // Bind the large field last so appending metadata cannot cause a
-        // second full-size allocation and copy inside the workflow lock.
+        // This ledger retains only proof. If no tool owns the body, discard
+        // it rather than creating a copy outside the tool's privacy lifecycle.
         sqlx::query(
-            "UPDATE app.device_calls SET status=$3,result_json=$8,result_in_tool=$4,
+            "UPDATE app.device_calls SET status=$3,result_in_tool=$4,
             result_hash=$5,wire_hash=$6,received_at=$7,version=version+1 WHERE wid=$1 AND id=$2",
         )
         .bind(f.wid())
@@ -660,7 +672,6 @@ impl PgWrite {
         .bind(&result.digest)
         .bind(proof.wire_hash)
         .bind(now_ms())
-        .bind(if shared { "null" } else { &result.encoded })
         .execute(self.connection())
         .await
         .map_err(db_error)?;
@@ -738,8 +749,10 @@ impl PgWrite {
         let mut more = rows.len() == 32;
         let mut error = None;
         let mut targets = vec![];
-        for (device, id, digest) in rows {
-            if self.batch_full() {
+        for (index, (device, id, digest)) in rows.into_iter().enumerate() {
+            // Waiting for the workflow lock can already spend the page budget.
+            // Always attempt one stop so the next transaction advances.
+            if index > 0 && self.batch_full() {
                 more = true;
                 break;
             }

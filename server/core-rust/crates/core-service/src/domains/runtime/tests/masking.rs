@@ -27,6 +27,21 @@ pub(super) fn owner() -> devices::Owner {
     }
 }
 
+async fn tool_result(db: &Database) -> String {
+    sqlx::query_scalar(
+        "SELECT t.result_json FROM app.tool_calls t JOIN app.device_calls d USING(wid, id)
+         WHERE t.wid=$1 AND t.id='call' AND t.workspace_id='personal' AND t.owner_user_id='fixture'
+           AND t.target_kind='device' AND t.target_id='d' AND t.retention_stage=0
+           AND d.workspace_id=t.workspace_id AND d.owner_user_id=t.owner_user_id AND d.bot_id=t.bot_id
+           AND d.device_id=t.target_id AND d.received_at IS NOT NULL AND d.status IN ('succeeded','failed')
+           AND d.result_in_tool AND d.result_json='null' AND t.result_hash=d.result_hash",
+    )
+    .bind(db.wid)
+    .fetch_one(&db.admin)
+    .await
+    .unwrap()
+}
+
 // Bind an actual D04 connection to the tool attempt created by the D08 driver.
 pub(super) async fn device(db: &Database, d: &Driver) -> Link {
     let link = Link {
@@ -138,7 +153,7 @@ async fn device_policy_change_rejects_both_ledgers_until_remasked() {
         .unwrap();
         tx.commit().await.unwrap();
         reject(register(&d, &link, &p, &masked).await);
-        let untouched:bool=sqlx::query_scalar("SELECT (SELECT received_at IS NULL AND result_json IS NULL AND result_hash IS NULL AND wire_hash IS NULL FROM app.device_calls)
+        let untouched:bool=sqlx::query_scalar("SELECT (SELECT received_at IS NULL AND result_json='null' AND NOT result_in_tool AND result_hash IS NULL AND wire_hash IS NULL FROM app.device_calls)
            AND (SELECT status='executing' AND result_json IS NULL AND result_hash IS NULL FROM app.tool_calls)
            AND (SELECT state='sending' FROM app.outbox WHERE kind='runtime.tool')
            AND NOT EXISTS(SELECT FROM app.runtime_receipt WHERE kind='tool')
@@ -149,15 +164,7 @@ async fn device_policy_change_rejects_both_ledgers_until_remasked() {
             register(&d, &link, &p, &fresh).await,
             Ok(ReceiptStatus::Settled)
         );
-        let text = d
-            .store
-            .read(&d.ctx)
-            .await
-            .unwrap()
-            .device_call_result(&owner(), "d", "call")
-            .await
-            .unwrap()
-            .unwrap();
+        let text = tool_result(&db).await;
         let body: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(body["text"], "[已隐藏]");
         assert!(!text.contains("fixture-canary"));
@@ -237,12 +244,7 @@ async fn large_device_result_is_written_once_by_the_runtime_bridge() {
             .bind(&wire).fetch_one(&db.admin).await.unwrap();
         assert!(only_copy);
         assert_eq!(length as usize, size + "\"[已隐藏]\"".len());
-        let mut read = d.store.read(&d.ctx).await.unwrap();
-        let saved = read
-            .device_call_result(&owner(), "d", "call")
-            .await
-            .unwrap()
-            .unwrap();
+        let saved = tool_result(&db).await;
         assert_eq!(saved.len(), length as usize);
         assert!(saved.ends_with("[已隐藏]\"") && !saved.contains("fixture-canary"));
         let stored: String =
@@ -252,7 +254,6 @@ async fn large_device_result_is_written_once_by_the_runtime_bridge() {
                 .unwrap();
         assert_eq!(hash(&saved), stored);
         assert_ne!(stored, wire);
-        drop(read);
         eprintln!("D04/D08 tool result compression={compression:?}");
         let lz4: bool = sqlx::query_scalar(
             "SELECT 'lz4'=ANY(enumvals) FROM pg_settings WHERE name='default_toast_compression'",

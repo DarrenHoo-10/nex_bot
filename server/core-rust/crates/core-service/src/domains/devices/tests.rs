@@ -84,18 +84,32 @@ impl Runtime<PgWrite> for Fixture {
     fn task_label<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, String> {
         Box::pin(async move { Ok(id.into()) })
     }
-    fn prepare<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, Operation> {
-        self.operation(id)
+    fn prepare<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, Operation> {
+        Box::pin(async move {
+            let mut op = self.operation(id).await?;
+            if id == "literal" {
+                op.envelope = result_tests::LITERAL.into();
+                op.args = serde_json::from_str(&op.envelope).unwrap();
+                op.digest = hash(&op.envelope);
+            }
+            if matches!(id, "injected" | "injected-read") {
+                result_tests::inject(tx, &mut op).await?;
+                if id == "injected-read" {
+                    op.tool = "device.info".into();
+                }
+            }
+            Ok(op)
+        })
     }
     fn settle<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a ReceiptProof<'a>,
-        _: MaskedResult<'a>,
+        tx: &'a mut PgWrite,
+        proof: &'a ReceiptProof<'a>,
+        masked: MaskedResult<'a>,
     ) -> Pending<'a, Settled> {
         Box::pin(async move {
             self.count.fetch_add(1, Ordering::SeqCst);
-            Ok(Settled::Kept)
+            tx.fixture_store_tool_result(proof, masked).await
         })
     }
     fn reviewed<'a>(
@@ -145,6 +159,7 @@ impl Identity for Fixture {
             Ok(Login {
                 client: Some("test phone".into()),
                 phone_grant_allowed: self.device != "cookie",
+                local_node: self.device == "local-owner",
                 ..Default::default()
             })
         })
@@ -159,6 +174,16 @@ impl Identity for Fixture {
     }
 }
 impl AuxiliaryPort for Fixture {
+    fn available(&self) -> Result<()> {
+        if self.device == "missing-node" {
+            return Err(CoreError::Legacy {
+                status: 503,
+                message: "D04 auxiliary 服务不可用".into(),
+                code: Some("domain_unavailable"),
+            });
+        }
+        Ok(())
+    }
     fn directory_applied<'a>(
         &'a self,
         _: &'a WorkspaceContext,
@@ -304,6 +329,13 @@ const CALL_PARENTS: &str = "INSERT INTO app.users(wid,id,status) VALUES(app.curr
     VALUES(app.current_wid(),'run','task','w','u','c','b','session',1,'worker','conn',1,'model','active',1) ON CONFLICT DO NOTHING";
 
 fn tool_parent(device: &str, id: &str) -> String {
+    tool_parent_with_args(device, id, "device.info", "{}")
+}
+
+fn tool_parent_with_args(device: &str, id: &str, tool: &str, args: &str) -> String {
+    assert!(matches!(tool, "device.info" | "device.exec"));
+    let digest = hash(args);
+    let args = args.replace('\'', "''");
     let device = Uuid::parse_str(device).unwrap();
     assert!(
         id.bytes()
@@ -313,8 +345,8 @@ fn tool_parent(device: &str, id: &str) -> String {
         runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
         target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
         VALUES(app.current_wid(),'{id}','task','run','w','u','c','b','session','entry','{id}',
-           'device.info','1','device','{device}','{{}}','{{}}','{}','ready',1)
-        ON CONFLICT DO NOTHING",hash("{}"))
+           '{tool}','1','device','{device}','{args}','{args}','{digest}','ready',1)
+        ON CONFLICT DO NOTHING")
 }
 
 #[tokio::test]
@@ -1142,7 +1174,7 @@ fn device_app(
     ctx: &WorkspaceContext,
     device: &str,
 ) -> AppState {
-    device_app_with_runtime(store, ctx, device, owner(), None)
+    device_app_with(store, ctx, device, owner(), None, None, None)
 }
 
 pub(crate) fn device_app_with_runtime(
@@ -1151,6 +1183,28 @@ pub(crate) fn device_app_with_runtime(
     device: &str,
     owner: Owner,
     runtime: Option<Arc<dyn Runtime<PgWrite>>>,
+) -> AppState {
+    device_app_with(store, ctx, device, owner, runtime, None, None)
+}
+
+fn device_app_with_ports(
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    device: &str,
+    auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
+) -> AppState {
+    device_app_with(store, ctx, device, owner(), None, auxiliary, cli)
+}
+
+fn device_app_with(
+    store: &core_store::postgres::PgStore,
+    ctx: &WorkspaceContext,
+    device: &str,
+    owner: Owner,
+    runtime: Option<Arc<dyn Runtime<PgWrite>>>,
+    auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
 ) -> AppState {
     let s = Arc::new(Fixture {
         ctx: ctx.clone(),
@@ -1168,7 +1222,25 @@ pub(crate) fn device_app_with_runtime(
     )
     .with_service(vault_key())
     .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
-    .with_service(Gateway::new(
+    .with_service(gateway_with(s, owner, runtime, auxiliary, cli))
+}
+
+fn fixture_gateway(
+    s: Arc<Fixture>,
+    auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
+) -> Gateway {
+    gateway_with(s, owner(), None, auxiliary, cli)
+}
+
+fn gateway_with(
+    s: Arc<Fixture>,
+    owner: Owner,
+    runtime: Option<Arc<dyn Runtime<PgWrite>>>,
+    auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
+) -> Gateway {
+    Gateway::new(
         owner,
         Ports {
             identity: s.clone(),
@@ -1176,11 +1248,72 @@ pub(crate) fn device_app_with_runtime(
             runtime: runtime.unwrap_or_else(|| s.clone()),
             views: s.clone(),
             wake: s.clone(),
-            auxiliary: s.clone(),
+            auxiliary: auxiliary.unwrap_or_else(|| s.clone()),
             updates: s,
-            cli: None,
+            cli,
         },
-    ))
+    )
+}
+
+#[tokio::test]
+async fn missing_node_with_available_directory_returns_503_without_outbox() {
+    use crate::domains::identity::{EdgeEndpoint, RemoteDirectory, WorkspaceAuth};
+    use core_domain::domains::identity::Key;
+    use tower::ServiceExt;
+
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let directory = RemoteDirectory {
+            auth: Arc::new(WorkspaceAuth {
+                store: store.clone(),
+                wid: db.wid,
+                epoch: 1,
+                incoming: Key::new(&[1; 32]).unwrap(),
+                outgoing: Key::new(&[2; 32]).unwrap(),
+                endpoint: EdgeEndpoint::Loopback(([127, 0, 0, 1], 1).into()),
+            }),
+            nodes: Arc::new(Fixture {
+                ctx: ctx.clone(),
+                device: "missing-node".into(),
+                count: AtomicUsize::new(0),
+            }),
+        };
+        // The caller is authorized and directory operations are installed.
+        // Only the delegated local node service is unavailable.
+        directory.available().unwrap();
+        directory
+            .available_for(&Auxiliary::Rename {
+                session: Some("fixture".into()),
+                machine: None,
+                name: "local".into(),
+            })
+            .unwrap();
+        let app =
+            device_app_with_ports(&store, &ctx, "local-owner", Some(Arc::new(directory)), None);
+        let req = axum::http::Request::post("/api/node")
+            .header("host", "fixture.test")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let response = http::router(&[ROUTES], app).oneshot(req).await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.outbox WHERE wid=$1")
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((status, count), (503, 0), "{body}");
+        assert_eq!(body["code"], "domain_unavailable");
+        assert_eq!(body["error"], "D04 auxiliary 服务不可用");
+    })
+    .await
 }
 
 #[tokio::test]
@@ -1296,7 +1429,13 @@ async fn pending_call(
         .unwrap();
     tx.commit().await.unwrap();
     db.seed(store, ctx, f, CALL_PARENTS).await;
-    db.seed(store, ctx, f, &tool_parent(&link.device, id)).await;
+    db.seed(
+        store,
+        ctx,
+        f,
+        &tool_parent_with_args(&link.device, id, &op.tool, &op.envelope),
+    )
+    .await;
     let mut tx = store.write(ctx, f).await.unwrap();
     tx.lock_workflow().await.unwrap();
     let attempt = tx.device_claim(&key).await.unwrap();
@@ -1375,7 +1514,7 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
         );
         tx.commit().await.unwrap();
         add_mask(&store, &ctx, &f, "redact").await;
-        let masked = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]"}"#);
+        let masked = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]","masked":1}"#);
         db.seed(&store,&ctx,&f,&format!("DELETE FROM app.device_dispatch WHERE id='op'; UPDATE app.device_calls SET wire_hash=NULL,result_hash='{masked}' WHERE id='op'")).await;
         let result = prepared(
             &store,
@@ -1402,6 +1541,33 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
         );
         assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
         tx.commit().await.unwrap();
+
+        // A pre-counter import may have hashed the masked object without
+        // the counter. It still gets the same ACK, never a second settle.
+        let old = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]"}"#);
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &format!("UPDATE app.device_calls SET result_hash='{old}' WHERE id='op'"),
+        )
+        .await;
+        let app = device_app(&store, &ctx, &fresh.device);
+        assert_eq!(
+            dcp::register_device_result(
+                &app,
+                &ctx,
+                &f,
+                &fresh,
+                (&proof, json!({"z":-0.0,"10":2,"2":1.0,"private":"redact"})),
+                &fixture,
+                &call()
+            )
+            .await
+            .unwrap(),
+            ReceiptStatus::Duplicate
+        );
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
     }
     isolated(run).await
 }
@@ -1465,7 +1631,7 @@ async fn imported_unissued_or_cancelled_calls_only_record_late_receipts() {
             );
             tx.commit().await.unwrap();
             let row: (String, bool, i64) = sqlx::query_as(
-                "SELECT status,received_at IS NULL AND result_hash IS NULL AND result_json IS NULL,
+                "SELECT status,received_at IS NULL AND result_hash IS NULL AND result_json='null',
                 (SELECT count(*) FROM app.device_late_receipts WHERE call_id=$1 AND wire_hash=$2)
                 FROM app.device_calls WHERE id=$1",
             )
@@ -1786,6 +1952,8 @@ fn connection(link: Link) -> (Arc<Connection>, mpsc::Receiver<Outbound>) {
             cancel: mpsc::channel(1).0,
             reconcile_stop: Default::default(),
             cli_data: mpsc::channel(256).0,
+            cli_eof: Default::default(),
+            shutdown: Default::default(),
             cli_done: watch::channel(None).0,
             ping: Default::default(),
             stop: Default::default(),
@@ -1972,6 +2140,38 @@ async fn upgrade_failed_queue_and_newer_reconnect() {
                 .unwrap()["phase"],
             "succeeded"
         );
+
+        // Replace the operation after hello has taken its snapshot. Only
+        // this conflict is benign. A stale socket must still fail the check.
+        let mut replacement = active;
+        replacement["requestId"] = json!("new-upgrade");
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.device_upgrade(id, Some(&replacement)).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &f, &receipt).await,
+            Err(CoreError::Conflict)
+        );
+        upgrade::register_reconnect(&app, &ctx, &f, &receipt)
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.guard_connection(&c.link).await.unwrap();
+        assert_eq!(
+            tx.devices(&g.owner, Some(id))
+                .await
+                .unwrap()
+                .pop()
+                .unwrap()
+                .upgrade,
+            Some(replacement)
+        );
+        assert!(tx.device_disconnect(&c.link).await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(
+            upgrade::register_reconnect(&app, &ctx, &f, &receipt).await,
+            Err(CoreError::Forbidden)
+        );
     }
     isolated(run).await
 }
@@ -2074,6 +2274,8 @@ pub(crate) async fn connect_device(addr: std::net::SocketAddr, token: &str) -> C
     node
 }
 
+#[path = "cli_write_tests.rs"]
+mod cli_write_tests;
 #[path = "result_tests.rs"]
 mod result_tests;
 use result_tests::{add_mask, prepared, vault_key};
