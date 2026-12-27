@@ -1,8 +1,81 @@
 //! D19 mutations share the workflow transaction with the connector, session
 //! projection, D07 inbox and D21 publication. No calls to the edge here.
 use super::*;
-use core_domain::domains::feishu::{Connector, Hooks};
+use core_domain::domains::{
+    approvals::{self, Decision, Via},
+    feishu::{self, Connector, Hooks},
+};
 use core_wire::domains::feishu::{Approval, Report};
+
+impl<M: Send> ToolPolicy<PgTx<M>> for Workspace {
+    fn policy<'a>(
+        &'a self,
+        tx: &'a mut PgTx<M>,
+        op: &'a Operation,
+        _remember: bool,
+    ) -> Pending<'a, Policy> {
+        Box::pin(async move {
+            type Row = (String, String, Option<String>, i64);
+            let row: Option<Row> = get!(
+                tx,
+                "SELECT c.target_kind,c.target_id,c.authorization_snapshot_json,p.version
+                 FROM app.tool_calls c
+                 JOIN app.bot_policies p ON (p.wid,p.bot_id)=(c.wid,c.bot_id)
+                 WHERE c.wid=app.current_wid() AND c.id=$1",
+                &op.call_id
+            );
+            let (target_kind, target_id, raw_snapshot, bot_version) =
+                row.ok_or(CoreError::NotFound)?;
+            let snapshot: Value = raw_snapshot
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            let local_snapshot = snapshot["localPolicyVersion"].as_i64();
+            let mismatch = snapshot["secretOriginMismatch"] == true;
+            let remember_disabled = snapshot["rememberDisabled"] == true;
+            let (local_active, resource_version) =
+                if target_kind == "device" && !op.action.starts_with("cli.") {
+                    let local: Option<(i64, String)> = get!(
+                        tx,
+                        "SELECT policy_version,status FROM app.device_local_grants
+                         WHERE wid=app.current_wid() AND device_id=$1 AND local_grant_id='shared'",
+                        &target_id
+                    );
+                    let active = local.filter(|(_, s)| s == "active").map(|(v, _)| v);
+                    (active, active.unwrap_or(1))
+                } else if op.action == "connector.call" {
+                    let version: Option<(i64,)> = get!(
+                        tx,
+                        "SELECT version FROM app.personal_connectors
+                         WHERE wid=app.current_wid() AND id=$1",
+                        &target_id
+                    );
+                    (None, version.map_or(1, |(v,)| v))
+                } else {
+                    (None, 1)
+                };
+            Ok(Policy {
+                bot_version,
+                resource_version,
+                local_active,
+                local_snapshot,
+                remember_disabled,
+                mismatch,
+                phone_allowed: false,
+            })
+        })
+    }
+
+    fn secret<'a>(&'a self, _: &'a mut PgTx<M>, op: &'a Operation) -> Pending<'a, Option<Value>> {
+        Box::pin(async move {
+            let args = Value::Object(op.args.clone()).to_string();
+            if approvals::app_only(&op.action, &args, false) {
+                return Err(workspace::dependency("D16 tool secrets"));
+            }
+            Ok(None)
+        })
+    }
+}
 
 impl Workspace {
     pub async fn channel_profile(&self, tx: &mut PgRead, bot: &str) -> Result<String> {
@@ -87,28 +160,156 @@ impl Hooks<PgWrite, PgRead> for Workspace {
     }
     fn pending<'a>(&'a self, tx: &'a mut PgWrite, limit: usize) -> Pending<'a, Vec<Approval>> {
         Box::pin(async move {
-            // Never export arguments or approve on a bearer card until D09
-            // supplies the channel-specific policy and validated action.
-            let rows:Vec<(String,String,String)>=rows!(tx,"SELECT a.id,a.argument_hash,c.task_id FROM app.approvals a
-                JOIN app.tool_calls c ON (c.wid,c.id)=(a.wid,a.tool_call_id)
-                WHERE a.wid=app.current_wid() AND a.workspace_id='personal' AND a.owner_user_id='local-owner'
-                AND a.status='pending' AND a.expires_at>$1 AND NOT EXISTS(SELECT FROM app.approval_reviews r
-                WHERE r.wid=a.wid AND r.source='NexBot' AND r.request_id=a.id AND r.deadline>$1)
-                ORDER BY a.created_at,a.legacy_seq LIMIT $2",now(),limit.min(16) as i64);
+            type Row = (
+                String,
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+            );
+            let rows: Vec<Row> = rows!(
+                tx,
+                "SELECT a.id,a.argument_hash,c.task_id,c.tool_name,c.arguments_json,
+                        c.authorization_snapshot_json,j.title
+                 FROM app.approvals a
+                 JOIN app.tool_calls c ON (c.wid,c.id)=(a.wid,a.tool_call_id)
+                 JOIN app.tasks t ON (t.wid,t.id)=(c.wid,c.task_id)
+                 LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id)=(t.wid,t.conversation_id)
+                 WHERE a.wid=app.current_wid() AND a.workspace_id='personal' AND a.owner_user_id='local-owner'
+                   AND a.status='pending' AND a.expires_at>$1
+                   AND NOT EXISTS(SELECT FROM app.personal_feishu_outbound o
+                     WHERE o.wid=a.wid AND o.source_key='approval:'||a.id)
+                   AND NOT EXISTS(SELECT FROM app.approval_reviews r
+                     WHERE r.wid=a.wid AND r.source='NexBot' AND r.request_id=a.id AND r.deadline>$1)
+                 ORDER BY a.created_at,a.legacy_seq LIMIT $2",
+                now(),
+                limit.min(16) as i64
+            );
             Ok(rows
                 .into_iter()
-                .map(|(id, digest, task)| Approval {
-                    id,
-                    digest,
-                    task,
-                    label: "请在 NexBot 应用内审批".into(),
-                    app_only: true,
+                .map(|(id, digest, task, tool, args, raw_snapshot, job_title)| {
+                    let snapshot = raw_snapshot
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let blocked = snapshot.as_ref().is_none_or(|v| {
+                        !v.is_object()
+                            || v["secretOriginMismatch"] == true
+                            || v["rememberDisabled"] == true
+                    });
+                    let app_only = approvals::app_only(&tool, &args, blocked)
+                        || approvals::sensitive(&tool)
+                        || approvals::sensitive(&args);
+                    let label = if app_only {
+                        "请在 NexBot 应用内审批".into()
+                    } else {
+                        let prefix = job_title
+                            .as_deref()
+                            .filter(|t| !t.is_empty())
+                            .map(|t| format!("后台任务「{t}」\n"))
+                            .unwrap_or_default();
+                        let preview = feishu::clip(&args, 800);
+                        format!("{prefix}请求批准：{tool}\n{preview}")
+                    };
+                    Approval {
+                        id,
+                        digest,
+                        task,
+                        label,
+                        app_only,
+                    }
                 })
                 .collect())
         })
     }
-    fn decide<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a Value) -> Pending<'a, Value> {
-        Box::pin(async { Err(workspace::dependency("D09 Feishu approval")) })
+    fn decide<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        task: &'a str,
+        action: &'a Value,
+    ) -> Pending<'a, Value> {
+        Box::pin(async move {
+            tx.lock_workflow().await?;
+            match action["kind"].as_str() {
+                Some("approval") => {
+                    let id = action["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or(CoreError::Invalid)?;
+                    let digest = action["hash"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or(CoreError::Invalid)?;
+                    let allow = match action["decision"].as_str() {
+                        Some("allow") => true,
+                        Some("deny") => false,
+                        _ => return Err(CoreError::Invalid),
+                    };
+                    let belongs: bool = val!(
+                        tx,
+                        "SELECT EXISTS(SELECT FROM app.approvals a
+                         JOIN app.tool_calls c ON (c.wid,c.id)=(a.wid,a.tool_call_id)
+                         WHERE a.wid=app.current_wid() AND a.id=$1 AND c.task_id=$2)",
+                        id,
+                        task
+                    );
+                    if !belongs {
+                        return Ok(json!({"toast":{"type":"error","content":"审批已失效"}}));
+                    }
+                    let bridge = self.bridge();
+                    match tx
+                        .decide_approval(
+                            &bridge,
+                            &Decision {
+                                id,
+                                hash: digest,
+                                allow,
+                                remember: false,
+                                discuss: false,
+                                session: "desktop-owner",
+                                via: Via::Channel,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(()) => Ok(json!({
+                            "toast": {
+                                "type": "success",
+                                "content": if allow { "已同意" } else { "已拒绝" }
+                            }
+                        })),
+                        Err(CoreError::Legacy { message, .. }) => Ok(json!({
+                            "toast": {
+                                "type": "error",
+                                "content": message
+                            }
+                        })),
+                        Err(CoreError::Forbidden) => Ok(json!({
+                            "toast": {
+                                "type": "error",
+                                "content": "涉及密钥的审批请在 NexBot 应用内处理"
+                            }
+                        })),
+                        Err(err) => Err(err),
+                    }
+                }
+                Some("stop") => {
+                    if action["taskId"].as_str() != Some(task) {
+                        return Err(CoreError::Forbidden);
+                    }
+                    let bridge = self.bridge();
+                    if !tx
+                        .stop_todo_job(&bridge, task, "主人已在飞书停止后台任务")
+                        .await?
+                    {
+                        super::cancel(tx, self, task, "主人已在飞书停止任务").await?;
+                    }
+                    Ok(json!({"toast":{"type":"success","content":"已停止"}}))
+                }
+                _ => Err(CoreError::Forbidden),
+            }
+        })
     }
     fn report_topic<'a>(
         &'a self,

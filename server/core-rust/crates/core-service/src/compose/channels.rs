@@ -39,6 +39,7 @@ struct Ports {
     store: PgStore,
     job: WorkspaceContext,
     link: Link,
+    interaction: feishu_interaction::FeishuInteraction,
 }
 
 impl Channels for Ports {
@@ -82,10 +83,10 @@ impl Channels for Ports {
         })
     }
     fn configured(&self) -> bool {
-        false
+        self.interaction.configured()
     }
-    fn judge<'a>(&'a self, _: &'a Value) -> Reply<'a, Value> {
-        Box::pin(async { Err(missing("D19 feishuInteraction")) })
+    fn judge<'a>(&'a self, input: &'a Value) -> Reply<'a, Value> {
+        self.interaction.judge(input)
     }
 }
 struct Summary(summary::Summary);
@@ -129,11 +130,16 @@ pub(super) fn install(
         )
     };
     let workspace = state.service::<Arc<Workspace>>()?.as_ref().clone();
+    let interaction = feishu_interaction::FeishuInteraction::from_env(
+        &workspace.public_core,
+        &workspace.workspace_core,
+    );
     let ports = Arc::new(Ports {
         store: state.store()?.clone(),
         job: state.service::<http::jobs::Authorization>()?.0.clone(),
         workspace: workspace.clone(),
         link: link()?,
+        interaction,
     });
     let shared = match shared {
         Some(Shared { app, bot, open_id }) => {
