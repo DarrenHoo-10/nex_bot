@@ -109,7 +109,9 @@ async fn dispatch_link(r: &Run, cfg: &Shared, link: &Link, card: bool) -> Result
         let Some((d, attempt)) = d else { break };
         let send = async {
             cfg.guard(&d.scope.app_id)?;
-            if !d.scope.group && !cfg.authority.authorized(link.target).await? {
+            if (!d.scope.group || link.target.target == Target::Legacy)
+                && !cfg.authority.authorized(link.target).await?
+            {
                 return Err(CoreError::Unauthorized);
             }
             store

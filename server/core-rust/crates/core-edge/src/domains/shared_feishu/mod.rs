@@ -256,7 +256,9 @@ async fn command(
         return Ok(ok(o));
     }
     let lease = cfg.guard(&scope.app_id)?;
-    if !scope.group && !cfg.authority.authorized(target).await? {
+    if (!scope.group || target.target == Target::Legacy)
+        && !cfg.authority.authorized(target).await?
+    {
         return Err(CoreError::Forbidden.into());
     }
     let send = match &cmd {

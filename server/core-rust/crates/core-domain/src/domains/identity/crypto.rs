@@ -104,6 +104,19 @@ impl Key {
         file.read_exact(&mut *key).map_err(|_| CoreError::Invalid)?;
         Self::new(&*key)
     }
+    /// The frozen N roster shares one process key. D18 uses separate
+    /// subkeys for each workspace and direction, never the D02 key itself.
+    pub fn legacy_feishu_keys(&self, wid: Uuid) -> Result<(Self, Self)> {
+        if wid.is_nil() {
+            return Err(CoreError::Invalid);
+        }
+        let derive = |direction: &str| {
+            let label = format!("core/feishu/legacy/v1/{wid}/{direction}");
+            Self::new(hmac::sign(&self.0, label.as_bytes()).as_ref())
+        };
+        Ok((derive("g-to-n")?, derive("n-to-g")?))
+    }
+
     pub fn routing_digest(&self, kind: &str, secret: &str) -> String {
         hex(hmac::sign(&self.0, format!("resource/v1/{kind}/{secret}").as_bytes()).as_ref())
     }
