@@ -11,8 +11,10 @@ mod calls;
 mod masking;
 pub use masking::{DeviceMaskPlan, DeviceSettlement, MaskedDeviceResult};
 mod collaboration;
+mod origin;
 mod wake;
 mod work;
+use origin::external_origin;
 pub trait DevicePorts: Dependencies<PgWrite> + ToolRecheck<PgRead> {}
 impl<T: Dependencies<PgWrite> + ToolRecheck<PgRead>> DevicePorts for T {}
 
@@ -76,12 +78,6 @@ pub trait Jobs: Admission {
 /// D13/D14 own group dispatch state, roster, attachment processing and
 /// deletion. D08 owns cancellation and generation fencing for their tasks.
 pub trait GroupState: Admission {
-    fn pending_answers<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        group: &'a str,
-    ) -> Pending<'a, Vec<groups::PendingAnswer>>;
-    fn joined<'a>(&'a self, tx: &'a mut PgWrite, group: &'a str, bot: &'a str) -> Pending<'a, i64>;
     fn membership<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -210,6 +206,7 @@ pub trait JobFacts<T>: Send + Sync {
         waiting: Option<&'a str>,
     ) -> Pending<'a, (bool, bool, bool)>;
 }
+mod mail;
 mod messages;
 mod review;
-pub use messages::{FileServices, MailServices, TodoServices};
+pub use messages::{FileServices, MailQueries, MailServices, TodoServices};

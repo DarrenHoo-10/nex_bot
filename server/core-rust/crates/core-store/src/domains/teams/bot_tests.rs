@@ -70,10 +70,10 @@ impl Reader<PgWrite> for TestPorts {
 impl Runtime<PgWrite> for TestPorts {
     fn pending_answers<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
+        tx: &'a mut PgWrite,
+        group: &'a str,
     ) -> Pending<'a, Vec<PendingAnswer>> {
-        unreachable!()
+        Box::pin(tx.team_pending_answers(group))
     }
     fn membership<'a>(
         &'a self,
@@ -782,4 +782,28 @@ async fn queued_bot_send_survives_offline_and_owner_cancellation_frees_only_its_
         tx.commit().await.unwrap();
     }
     isolated(scenario).await
+}
+
+#[tokio::test]
+async fn group_transfer_keeps_only_the_answer_revalidated_by_the_new_lead() {
+    isolated(|db| async move {
+        let ctx=test_context(db.wid,Principal::Job("teams".into())).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,&format!("{SEED}{GROUP}
+            INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'next','local-owner','active','新负责人');
+            UPDATE app.bot_cli_dispatches SET status='needs_user',answer_ref='a',answer_text='ok',answer_at=7,answered_id='q' WHERE id='d';
+            INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,group_id,group_root_id,group_message_id,answer_ref)
+            VALUES(app.current_wid(),'d2','b','dev:pi:other','UI','needs_user',10,1,1,'g','root','m','withdrawn');")).await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let rows=LOCAL.pending_answers(&mut tx,"g").await.unwrap();
+        assert_eq!(rows.len(),2);
+        assert_eq!((&*rows[0].id,&*rows[0].message,&*rows[0].answer),("d","m","a"));
+        assert!(LOCAL.pending_answers(&mut tx,"other").await.unwrap().is_empty());
+        assert!(tx.team_group_dispatch("g","transfer",&json!({"leadId":"next","answers":[{"id":"d","answerRef":"a"},{"id":"d2","answerRef":null}]})).await.unwrap());
+        let after=LOCAL.pending_answers(&mut tx,"g").await.unwrap();
+        assert_eq!(after.len(),1);
+        assert_eq!((&*after[0].bot,&*after[0].answer),("next","a"));
+        tx.commit().await.unwrap();
+    }).await;
 }
