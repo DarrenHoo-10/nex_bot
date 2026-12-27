@@ -746,7 +746,6 @@ async fn scenario(db: Database, end: End) {
     for (path, domain) in [
         ("/api/client/update", "D01"),
         ("/api/cli-agents/stream", "D25"),
-        ("/api/cli-agents", "D25"),
         ("/api/cli-agents/dirs", "D24"),
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),
@@ -818,8 +817,8 @@ async fn scenario(db: Database, end: End) {
             403
         );
         let response = req().bearer_auth(token).send().await.unwrap();
-        if path == "/api/cli-agents/supervision" {
-            // A missing settings object reaches D25 validation after auth and CSRF.
+        if matches!(path, "/api/cli-agents/supervision" | "/api/cli-agents/hide") {
+            // Invalid local commands reach D25 validation after auth and CSRF.
             assert_eq!(response.status(), 400);
             assert!(response.json::<Value>().await.unwrap()["error"].is_string());
         } else {

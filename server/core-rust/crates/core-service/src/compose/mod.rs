@@ -232,6 +232,7 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
         "/api/todos",
+        "/api/cli-agents",
         "/api/connectors/oauth/status",
         "/api/jobs/detail",
         "/api/jobs/history",
@@ -323,6 +324,10 @@ fn unavailable() -> http::UnavailableRoutes {
         map.remove(&(Method::GET, path));
     }
     for path in [
+        "/api/cli-agents/seen",
+        "/api/cli-agents/hide",
+        "/api/cli-agents/sessions/rename",
+        "/api/cli-agents/sessions/reorder",
         "/api/cli-agents/notes",
         "/api/cli-agents/notes/update",
         "/api/cli-agents/notes/delete",

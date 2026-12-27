@@ -218,14 +218,13 @@ impl Programs {
         for path in [
             "/api/todos",
             "/api/agents/skills",
+            "/api/cli-agents",
             "/api/cli-agents/auto-approval/history",
             "/api/cli-agents/auto-approval",
         ] {
             pair.compare("GET", path, owner, 200).await;
         }
         for (method, path) in [
-            ("GET", "/api/cli-agents"),
-            ("POST", "/api/cli-agents/hide"),
             ("POST", "/api/cli-agents/teams/run1/pause"),
             ("POST", "/api/cli-agents/teams/run1/resume"),
             ("POST", "/api/cli-agents/teams/run1/cancel"),
@@ -240,6 +239,8 @@ impl Programs {
         pair.compare("GET", "/api/routines/occurrence", owner, 400)
             .await;
         pair.compare("GET", "/api/jobs/detail", owner, 400).await;
+        pair.compare("POST", "/api/cli-agents/hide", owner, 400)
+            .await;
         pair.compare("GET", "/api/cli-agents/supervision", owner, 200)
             .await;
         pair.compare("PUT", "/api/cli-agents/supervision", owner, 400)

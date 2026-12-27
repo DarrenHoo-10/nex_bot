@@ -264,6 +264,49 @@ impl Pair<'_> {
             )
             .await;
         }
+        self.fields(
+            user,
+            "POST",
+            "/api/cli-agents/hide",
+            json!({}),
+            400,
+            &["/code"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/cli-agents/seen",
+            json!({"all":true}),
+            200,
+            &["/ok"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/cli-agents/seen",
+            json!({}),
+            400,
+            &["/code"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/cli-agents",
+            Value::Null,
+            200,
+            &[
+                "/sessions",
+                "/workbench",
+                "/deletedKeys",
+                "/requests",
+                "/queues",
+                "/paused",
+            ],
+        )
+        .await;
         self.speech(user).await;
         self.devices(user, db, wid).await;
         for path in ["/api/node", "/api/node/reconcile"] {

@@ -44,7 +44,7 @@ pub(super) fn gateway(
             finance: Arc::new(core_store::domains::finance::FinanceSessions),
             runtime: blocked.clone(),
             views: blocked.clone(),
-            wake: blocked.clone(),
+            wake: Arc::new(Directory),
             auxiliary: Arc::new(super::domains::identity::RemoteDirectory {
                 auth: links.auth.clone(),
                 nodes,
@@ -122,13 +122,36 @@ impl Updates for Unavailable {
         unavailable("D04 devices / release directory")
     }
 }
-impl WakePort<PgRead> for Unavailable {
+struct Directory;
+impl WakePort<PgRead> for Directory {
     fn info<'a>(
         &'a self,
-        _: &'a mut PgRead,
-        _: &'a [String],
+        tx: &'a mut PgRead,
+        ids: &'a [String],
     ) -> Pending<'a, HashMap<String, WakeInfo>> {
-        unavailable("D04 devices / D22 wake")
+        use core_wire::domains::devices::WakeState;
+        Box::pin(async move {
+            let mut out = HashMap::new();
+            for id in ids {
+                if let Some(info) = tx.external_device_wake_info(id).await? {
+                    let wake_state = match info.wake_state {
+                        "idle" => WakeState::Idle,
+                        "waking" => WakeState::Waking,
+                        "failed" => WakeState::Failed,
+                        _ => return Err(CoreError::Internal),
+                    };
+                    out.insert(
+                        id.clone(),
+                        WakeInfo {
+                            wakeable: info.wakeable,
+                            wake_state,
+                            wake_error: info.wake_error,
+                        },
+                    );
+                }
+            }
+            Ok(out)
+        })
     }
     fn request<'a>(
         &'a self,
@@ -137,7 +160,7 @@ impl WakePort<PgRead> for Unavailable {
         _: &'a str,
         _: &'a Call,
     ) -> Pending<'a, WakeAck> {
-        unavailable("D04 devices / D22 wake")
+        Box::pin(async { Err(missing("D04 devices / D22 wake")) })
     }
 }
 struct LocalServices {
