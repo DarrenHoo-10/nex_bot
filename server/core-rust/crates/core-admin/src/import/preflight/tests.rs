@@ -505,3 +505,18 @@ fn posted_parts_project_to_reconciliation_even_when_source_returns_to_pending() 
         .map(|s| Value::Text(s.into()))
     );
 }
+
+#[test]
+fn only_pending_personal_deletions_can_resume() {
+    let db = CopyDb::new("CREATE TABLE message_deletion_jobs(id TEXT,bot_id TEXT,group_id TEXT,completed_at INTEGER);
+        INSERT INTO message_deletion_jobs VALUES('pending','b',NULL,NULL),('settled','b',NULL,5),('native',NULL,'g',NULL);");
+    let report = inspect(&options(&db), None);
+    assert_eq!(count(&report, "unfinished_forget"), 1);
+    assert!(report.output().to_string().contains("还有 1 条群消息"));
+    assert!(
+        report
+            .carry
+            .iter()
+            .any(|v| v["check"] == "resume_deletion" && v["count"] == 1)
+    );
+}

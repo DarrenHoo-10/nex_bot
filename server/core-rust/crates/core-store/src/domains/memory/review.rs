@@ -32,7 +32,7 @@ impl PgWrite {
     ) -> Result<Vec<Value>> {
         let sql = format!(
             r#"WITH RECURSIVE {TOPIC_CTES},{SOURCES}, job AS (
-           SELECT j.* FROM app.message_deletion_jobs j WHERE j.bot_id=$3 AND j.completed_at IS NULL AND j.next_attempt<=$4
+           SELECT j.* FROM app.message_deletion_jobs j WHERE j.bot_id=$3 AND starts_with(j.id,'memory:') AND j.completed_at IS NULL AND j.next_attempt<=$4
              AND NOT EXISTS(SELECT FROM app.message x WHERE j.message_ids::jsonb ? x.id AND
               (EXISTS(SELECT FROM app.tasks k WHERE k.id=x.task_id AND k.ended_at IS NULL)
                OR EXISTS(SELECT FROM app.agent_topic_inputs i WHERE i.message_id=x.id AND i.status='pending')))
@@ -66,7 +66,7 @@ impl PgWrite {
             }
             exec!(
                 self,
-                "UPDATE app.message_deletion_jobs SET completed_at=$2 WHERE id=$1",
+                "UPDATE app.message_deletion_jobs SET completed_at=$2 WHERE id=$1 AND starts_with(id,'memory:') AND completed_at IS NULL",
                 string(&v, "job"),
                 now()
             );
@@ -92,6 +92,9 @@ impl PgWrite {
         v: &Value,
         out: &Value,
     ) -> Result<()> {
+        if !string(v, "job").starts_with("memory:") {
+            return Err(CoreError::Conflict);
+        }
         let key = string(v, "id");
         let doc = v["type"] == "document";
         let version = v["version"].as_i64().ok_or(CoreError::Conflict)?;
@@ -178,7 +181,7 @@ impl PgWrite {
         if exec!(
             self,
             &format!(
-                "UPDATE app.message_deletion_jobs SET {field}=$3,attempts=0,next_attempt=0 WHERE id=$1 AND {field}=$2 AND completed_at IS NULL"
+                "UPDATE app.message_deletion_jobs SET {field}=$3,attempts=0,next_attempt=0 WHERE id=$1 AND starts_with(id,'memory:') AND {field}=$2 AND completed_at IS NULL"
             ),
             string(v, "job"),
             v["cursor"].as_i64(),

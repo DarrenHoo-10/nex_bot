@@ -57,7 +57,7 @@ impl Findings {
         self.counts.retain(|(db,table,column,code),count|{
             let list=match *code {
                 "non_ascii_json_key"|"unverifiable_json"=> &mut self.review,
-                "device_resync"|"resume_team"|"unstopped_revoked"|"unstopped_deleted"=> &mut self.carry,
+                "resume_deletion"|"device_resync"|"resume_team"|"unstopped_revoked"|"unstopped_deleted"=> &mut self.carry,
                 "usage_unknown"=> &mut self.stale,
                 _=>return true
             };
@@ -85,6 +85,10 @@ impl Findings {
                 "unknown_domain_gap" => {
                     item["domain"] = history::owner(table).into();
                     "等待对应 Rust 域接入映射并验证恢复和调度不会重发，再重新预检。保留原状态和回执。"
+                }
+                "unfinished_forget" if table=="message_deletion_jobs" => {
+                    item["next_step"] = format!("还有 {count} 条群消息或归属不明确的删除作业。请等旧 Core 跑完再切换，正常停机后重新取快照。").into();
+                    return item;
                 }
                 "unfinished_forget" | "projection_cleanup" | "unfinished_lifecycle" | "privacy_maintenance" =>
                     "重新启动旧 Core，等删除、遗忘或清理完成后正常停机，重新取快照。",

@@ -378,3 +378,70 @@ async fn withdrawing_unlinked_main_inbox_message_fences_legacy_handover_only_the
         assert!(fenced);
     }).await;
 }
+
+#[tokio::test]
+async fn import_partial_deletion_restarts_both_cursors_and_replays_the_same_pages() {
+    isolated(|db| async move {
+        let main = Copy::create(include_str!("../../../../../../fixtures/D07/chat.sql"));
+        let conn = Connection::open(&main.0).unwrap();
+        conn.execute_batch(include_str!("../../../../../../fixtures/D08/legacy.sql")).unwrap();
+        conn.execute_batch(r#"UPDATE agent_messages SET deleted_at=10 WHERE id='z';
+            INSERT INTO message_deletion_jobs VALUES('legacy','b',NULL,'["z"]',41,13,7,10,99,2,NULL),
+                ('settled','b',NULL,'["x"]',2,3,4,1,5,6,9);"#).unwrap();
+        drop(conn);
+        let runtime = Copy::create("CREATE TABLE projections(id TEXT PRIMARY KEY,entries TEXT);
+            CREATE TABLE projection_entries(runtime_id TEXT,seq INTEGER,entry_id TEXT,json TEXT,PRIMARY KEY(runtime_id,seq));");
+        let tables = [ROOTS, crate::mapping::conversations::TABLES, TABLES].concat();
+        let files = [Snapshot{path:&main.0,tables:&tables}, Snapshot{path:&runtime.0,tables:PROJECTIONS}];
+        db.phase("IMPORTING").await;
+        let mut plan = Plan {wid:db.wid,version:"split",chunk_size:1,secrets:None,seal:false};
+        let first = plan.run(&db.import,&files,|_|true).await.unwrap();
+        let jobs = first.sources.iter().find(|s|s.source=="message_deletion_jobs").unwrap();
+        assert_eq!((jobs.source_rows,jobs.matched_unique_rows,jobs.additional_copies),(2,2,1));
+        plan.seal=true;
+        let again = plan.run(&db.import,&files,|_|true).await.unwrap();
+        assert_eq!((again.batch,again.inserted),(first.batch,0));
+        let valid:bool=sqlx::query_scalar("SELECT count(*)=3 AND count(*) FILTER(WHERE id IN ('legacy','memory:legacy')
+             AND cursor=0 AND document_cursor=0 AND ledger_cursor=0 AND next_attempt=0 AND attempts=0 AND completed_at IS NULL)=2
+             AND count(*) FILTER(WHERE id='settled' AND cursor=2 AND completed_at=9)=1 FROM app.message_deletion_jobs")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(valid);
+        db.phase("RUST_ACTIVE").await;
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()) ON CONFLICT DO NOTHING").await;
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        assert!(tx.drain_erasure().await.unwrap());
+        assert!(!tx.drain_erasure().await.unwrap());
+        tx.commit().await.unwrap();
+        let pending:Vec<String>=sqlx::query_scalar("SELECT id FROM app.message_deletion_jobs WHERE completed_at IS NULL")
+            .fetch_all(&db.admin).await.unwrap();
+        assert_eq!(pending,["memory:legacy"]);
+        let erased:bool=sqlx::query_scalar("SELECT content='[已遗忘]' FROM app.message WHERE id='z'").fetch_one(&db.admin).await.unwrap();
+        assert!(erased);
+    }).await;
+}
+
+#[tokio::test]
+async fn group_deletion_cannot_scrub_personal_message_with_the_same_id() {
+    isolated(|db| async move {
+        let main = Copy::create(include_str!("../../../../../../fixtures/D07/chat.sql"));
+        let conn = Connection::open(&main.0).unwrap();
+        conn.execute_batch(include_str!("../../../../../../fixtures/D08/legacy.sql")).unwrap();
+        conn.execute_batch(r#"CREATE TABLE group_messages(id TEXT PRIMARY KEY, group_id TEXT, deleted_at INTEGER);
+            INSERT INTO group_messages VALUES('z','g',1);
+            INSERT INTO message_deletion_jobs VALUES('old',NULL,'g','["z"]',0,0,0,5,0,0,NULL);"#).unwrap();
+        drop(conn);
+        let runtime = Copy::create("CREATE TABLE projections(id TEXT PRIMARY KEY,entries TEXT);
+            CREATE TABLE projection_entries(runtime_id TEXT,seq INTEGER,entry_id TEXT,json TEXT,PRIMARY KEY(runtime_id,seq));");
+        let tables = [ROOTS,crate::mapping::conversations::TABLES,TABLES,&[Mapping::omit("group_messages",Disposition::Rebuild)]].concat();
+        let files = [Snapshot{path:&main.0,tables:&tables},Snapshot{path:&runtime.0,tables:PROJECTIONS}];
+        db.phase("IMPORTING").await;
+        let plan = Plan {wid:db.wid,version:"reject-group",chunk_size:1,secrets:None,seal:true};
+        assert!(matches!(plan.run(&db.import,&files,|_|true).await,Err(crate::import::Error::Invalid)));
+        let empty:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.chat_erase_batch)
+            AND NOT EXISTS(SELECT FROM app.message_deletion_jobs)").fetch_one(&db.admin).await.unwrap();
+        assert!(empty);
+    }).await;
+}

@@ -48,6 +48,14 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
         }
     };
     let result = match table {
+        "message_deletion_jobs"
+            if null("completed_at")
+                && null("group_id")
+                && !text("bot_id").is_empty()
+                && !text("id").is_empty() =>
+        {
+            Some(("completed_at", "resume_deletion"))
+        }
         "message_deletion_jobs" if null("completed_at") => {
             Some(("completed_at", "unfinished_forget"))
         }

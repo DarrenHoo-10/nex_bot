@@ -7,7 +7,7 @@ impl PgWrite {
         self.lock_workflow().await?;
         let next: Option<(String,)> = get!(
             self,
-            "SELECT job_id FROM app.chat_erase_batch
+            "SELECT job_id FROM app.chat_erase_batch WHERE NOT starts_with(job_id,'memory:')
             ORDER BY job_id,part LIMIT 1 FOR UPDATE"
         );
         let Some((job,)) = next else { return Ok(false) };
@@ -18,7 +18,7 @@ impl PgWrite {
 
     pub(super) async fn finish_erasure(&mut self, job: &str) -> Result<bool> {
         Ok(exec!(self,"UPDATE app.message_deletion_jobs SET completed_at=$2
-          WHERE id=$1 AND completed_at IS NULL AND NOT EXISTS(SELECT FROM app.chat_erase_batch WHERE job_id=$1)",
+          WHERE id=$1 AND NOT starts_with(id,'memory:') AND completed_at IS NULL AND NOT EXISTS(SELECT FROM app.chat_erase_batch WHERE job_id=$1)",
           job,now())==1)
     }
 
@@ -79,7 +79,7 @@ impl PgWrite {
             );
             exec!(
                 self,
-                "UPDATE app.message_deletion_jobs SET cursor=$2 WHERE id=$1",
+                "UPDATE app.message_deletion_jobs SET cursor=$2 WHERE id=$1 AND NOT starts_with(id,'memory:')",
                 job,
                 part
             );
@@ -87,7 +87,7 @@ impl PgWrite {
         Ok(!more)
     }
 
-    async fn scrub_events(
+    pub(super) async fn scrub_events(
         &mut self,
         conv: &str,
         ids: &[String],

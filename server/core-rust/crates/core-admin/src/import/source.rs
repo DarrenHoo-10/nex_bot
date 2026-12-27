@@ -496,7 +496,11 @@ impl Source {
                 }
                 carried_unknown.push(history::timestamp(&self.0, m.source, row)?);
             }
-            rows.push(converted);
+            if erasure::mapped(m) {
+                erasure::project(m, converted, &mut rows)?;
+            } else {
+                rows.push(converted);
+            }
         }
         Ok(Page {
             routes,

@@ -1,6 +1,7 @@
 //! Offline import of closed SQLite backup copies. No SQL, row values,
 //! credential material or paths are retained in errors or progress reports.
 mod catalog;
+mod erasure;
 mod history;
 mod order;
 mod parents;
@@ -390,6 +391,7 @@ struct Input<'a> {
     key: String,
     count: u64,
     routed_missing_parent: u64,
+    extra_rows: u64,
 }
 
 impl Plan<'_> {
@@ -529,6 +531,7 @@ impl<'a> Import<'a> {
                     key,
                     count,
                     routed_missing_parent: 0,
+                    extra_rows: 0,
                 });
                 // Keep the audit in declaration order even when the graph
                 // interleaves contributions from several snapshots.
@@ -619,7 +622,7 @@ impl<'a> Import<'a> {
                     .entry(audit.filter_reason)
                     .or_default() += other;
             }
-            summary.written_rows += audit.scanned - audit.filtered;
+            summary.written_rows += audit.scanned - audit.filtered + input.extra_rows;
             summary.inserted_this_run += audit.inserted_this_run;
             if m.renumbered && !m.omitted() {
                 summary.renumbered_tables.insert(m.target);
@@ -640,6 +643,11 @@ impl<'a> Import<'a> {
     ) -> Result<()> {
         self.verify(conn, dst, progress).await?;
         self.summarize()?;
+        if self.inputs.iter().any(|i| erasure::mapped(i.mapping)) {
+            let mut tx = dst.transaction(conn).await?;
+            erasure::recover_pages(&mut tx).await?;
+            tx.commit().await?;
+        }
         self.rebuild_sessions(conn, dst, progress).await?;
         // Check every companion journal before re-hashing any snapshot.
         // Both the ordinary and empty/filtered batch paths finish here.
@@ -722,7 +730,7 @@ impl<'a> Import<'a> {
             for name in group.tables {
                 let table = self.targets.get_mut(&name).ok_or(Error::Mapping)?;
                 for index in table.inputs.clone() {
-                    let input = &self.inputs[index];
+                    let input = &mut self.inputs[index];
                     let m = input.mapping;
                     table.prepare(&mut tx, m).await?;
                     let db = &mut self.sources[input.snapshot].0;
@@ -730,7 +738,11 @@ impl<'a> Import<'a> {
                         let page = page?;
                         let audit = &mut self.report.mappings[index];
                         audit.scanned += page.scanned;
-                        let filtered = page.scanned - page.rows.len() as u64;
+                        let matched = page.routes.iter().filter(|r| r.accepted).count() as u64;
+                        let filtered = page.scanned - matched;
+                        input.extra_rows += (page.rows.len() as u64)
+                            .checked_sub(matched)
+                            .ok_or(Error::Integrity)?;
                         audit.filtered += filtered;
                         audit.missing_parent +=
                             page.routes.iter().filter(|r| r.missing_parent).count() as u64;
@@ -902,9 +914,10 @@ impl<'a> Import<'a> {
                 after = last;
             }
             if audit.matched_unique_rows + audit.dropped_rows != first.count
-                || indexes
-                    .iter()
-                    .any(|&i| verified[i] as u64 + self.report.mappings[i].filtered != first.count)
+                || indexes.iter().any(|&i| {
+                    verified[i] as u64 + self.report.mappings[i].filtered
+                        != first.count + self.inputs[i].extra_rows
+                })
             {
                 return Err(Error::Integrity);
             }

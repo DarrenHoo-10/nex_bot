@@ -5,6 +5,7 @@ use crate::{
     test_support::workspace,
 };
 mod automatic;
+mod deletion;
 mod batch;
 mod library_ports;
 const BASE: &str = r#"
