@@ -1,3 +1,4 @@
+mod memory;
 use super::*;
 use crate::postgres::PgStore;
 use organizer::{Domain, Material, Receipt::*, Source, Sources};

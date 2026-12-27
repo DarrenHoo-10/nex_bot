@@ -15,7 +15,10 @@ impl PgWrite {
     LEFT JOIN app.memory_schedule_cursor c ON c.wid=s.wid
     WHERE b.owner_user_id=$1 AND b.status='active' AND s.enabled=1 AND s.next_attempt<=$2
     AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE enabled=1)
-    AND NOT EXISTS(SELECT FROM app.memory_work w WHERE w.bot_id=s.bot_id)
+    AND (NOT EXISTS(SELECT FROM app.memory_work w WHERE w.bot_id=s.bot_id)
+       OR EXISTS(SELECT FROM app.memory_work w JOIN app.organizer_requests r
+         ON (r.wid,r.domain,r.source_id,r.version,r.bot_id)=(w.wid,'memory',w.id,w.config_version,w.organizer)
+         WHERE w.bot_id=s.bot_id AND r.status IN ('dropped','failed','skipped')))
     AND s.bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')
     ORDER BY (s.bot_id COLLATE \"C\" <= coalesce(c.after_bot,'')),s.bot_id COLLATE \"C\"
     LIMIT 16 FOR UPDATE OF s SKIP LOCKED",
@@ -48,6 +51,11 @@ impl PgWrite {
         proposal: Option<&DedupeWindow>,
     ) -> Result<Result<bool>> {
         self.begin_item().await?;
+        match self.reconcile_organizer(owner, bot, ports).await {
+            Ok(Some(handled)) => return self.end_item(Ok(handled)).await,
+            Ok(None) => (),
+            Err(e) => return self.end_item(Err(e)).await,
+        }
         match self.prepare_window(owner, bot, proposal).await {
             Ok(Scheduled::Done(moved)) => self.end_item(Ok(moved)).await,
             Ok(Scheduled::Dispatch(job)) => self.finish_dispatch(ports, *job).await,
@@ -311,40 +319,13 @@ impl PgWrite {
             key
         );
         let Some(w) = work else { return Ok(false) };
-        let bot = required(&w, "bot_id", 100)?;
-        if !self.memory_enabled(owner, bot).await?
-            || self.memory_settings(owner).await?["version"] != w["config_version"]
-        {
+        let Some(sources) = self.work_sources(owner, &w).await? else {
             return Ok(false);
-        }
+        };
+        let bot = required(&w, "bot_id", 100)?;
         let ids: Vec<String> =
             serde_json::from_value(w["source_ids"].clone()).map_err(|_| CoreError::Internal)?;
         let kind = string(&w, "kind");
-        let sources: Vec<Value> = if matches!(kind, "topic" | "topic-correction" | "migrate") {
-            self.topic_batch(owner, bot, kind).await?
-        } else if matches!(kind, "classes-v1" | "dedupe-v1") {
-            self.cleanup_batch(owner, bot, kind, &ids).await?
-        } else if kind == "message-deletion" {
-            self.review_batch(owner, bot).await?
-        } else if kind == "retain" {
-            let state: Option<(i64, i64, i64)> = if let Some(key) = w["import_id"].as_str() {
-                sqlx::query_as(r#"SELECT from_seq-1,to_seq,"offset" FROM app.assistant_memory_imports WHERE id=$1 AND bot_id=$2"#).bind(key).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?
-            } else {
-                sqlx::query_as("SELECT cursor_seq,9223372036854775807::bigint,cursor_offset FROM app.assistant_memory_settings WHERE bot_id=$1").bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?
-            };
-            let Some((start, end, offset)) = state else {
-                return Ok(false);
-            };
-            self.retain_sources(bot, start, end, offset, w["import_id"].is_string(), &ids)
-                .await?
-                .0
-        } else {
-            vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
-       FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
-        };
-        if sources.is_empty() || hash(&canonical(&json!(sources))) != w["source_hash"] {
-            return Ok(false);
-        }
         let ts = now();
         let correction = output["failed"] != true
             && kind == "topic"
@@ -396,16 +377,78 @@ impl PgWrite {
             }
             return Ok(false);
         }
+        self.apply_work_output(owner, &w, &sources, output).await
+    }
+
+    /// Rebuild the same source set for a model receipt or an organizer.
+    /// Never use text supplied by the caller as the original evidence.
+    pub(super) async fn work_sources(
+        &mut self,
+        owner: &str,
+        w: &Value,
+    ) -> Result<Option<Vec<Value>>> {
+        let bot = required(w, "bot_id", 100)?;
+        if !self.memory_enabled(owner, bot).await?
+            || self.memory_settings(owner).await?["version"] != w["config_version"]
+        {
+            return Ok(None);
+        }
+        let ids: Vec<String> =
+            serde_json::from_value(w["source_ids"].clone()).map_err(|_| CoreError::Internal)?;
+        let kind = string(w, "kind");
+        let sources: Vec<Value> = if matches!(kind, "topic" | "topic-correction" | "migrate") {
+            self.topic_batch(owner, bot, kind).await?
+        } else if matches!(kind, "classes-v1" | "dedupe-v1") {
+            self.cleanup_batch(owner, bot, kind, &ids).await?
+        } else if kind == "message-deletion" {
+            self.review_sources(owner, bot, false).await?
+        } else if kind == "retain" {
+            let state: Option<(i64, i64, i64)> = if let Some(key) = w["import_id"].as_str() {
+                sqlx::query_as(r#"SELECT from_seq-1,to_seq,"offset" FROM app.assistant_memory_imports WHERE id=$1 AND bot_id=$2"#).bind(key).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?
+            } else {
+                sqlx::query_as("SELECT cursor_seq,9223372036854775807::bigint,cursor_offset FROM app.assistant_memory_settings WHERE bot_id=$1").bind(bot).fetch_optional(self.connection()).await.map_err(db_error)?
+            };
+            let Some((start, end, offset)) = state else {
+                return Ok(None);
+            };
+            self.retain_sources(bot, start, end, offset, w["import_id"].is_string(), &ids)
+                .await?
+                .0
+        } else if kind == "episode" {
+            vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
+       FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
+        } else {
+            return Err(CoreError::Invalid);
+        };
+        if sources.is_empty() || hash(&canonical(&json!(sources))) != w["source_hash"] {
+            return Ok(None);
+        }
+        Ok(Some(sources))
+    }
+
+    /// Both callers have checked the exact locked work item. Keep this
+    /// function private to the memory domain. It cannot submit follow-ups.
+    pub(super) async fn apply_work_output(
+        &mut self,
+        owner: &str,
+        w: &Value,
+        sources: &[Value],
+        output: &Value,
+    ) -> Result<bool> {
+        let bot = required(w, "bot_id", 100)?;
+        let kind = string(w, "kind");
+        let ids = &w["source_ids"];
+        let ts = now();
         if kind == "message-deletion" {
             self.review_result(owner, &sources[0], output).await?;
         } else if kind == "classes-v1" {
-            self.reclassify(bot, &sources, output).await?;
+            self.reclassify(bot, sources, output).await?;
         } else if kind == "dedupe-v1" {
-            self.fold_pair(bot, &sources, output).await?;
+            self.fold_pair(bot, sources, output).await?;
         } else if kind == "migrate" {
-            self.triage(bot, &sources, output).await?;
+            self.triage(bot, sources, output).await?;
         } else if matches!(kind, "topic" | "topic-correction") {
-            self.merge_topics(bot, &sources, output).await?;
+            self.merge_topics(bot, sources, output).await?;
         } else if kind == "episode" {
             let first = &sources[0];
             let last = &sources[sources.len() - 1];
@@ -415,7 +458,7 @@ impl PgWrite {
             validate_content(title, summary)?;
             exec!(self,"INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json)
       VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING",
-       id(),bot,conv,string(first,"id"),string(last,"id"),first["time"].as_i64(),last["time"].as_i64(),title,summary,string(output,"openItems"),json!(ids).to_string(),tokens(summary) as i64,ts,clip(summary,200),output["detail"].to_string());
+       id(),bot,conv,string(first,"id"),string(last,"id"),first["time"].as_i64(),last["time"].as_i64(),title,summary,string(output,"openItems"),ids.to_string(),tokens(summary) as i64,ts,clip(summary,200),output["detail"].to_string());
             self.advance_episode(conv, last["seq"].as_i64().ok_or(CoreError::Internal)?)
                 .await?;
         } else {

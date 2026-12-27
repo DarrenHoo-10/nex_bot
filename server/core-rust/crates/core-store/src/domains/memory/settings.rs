@@ -356,6 +356,11 @@ impl PgWrite {
         if let Some(bot) = get("organizerBotId") {
             self.memory_bot(owner, bot).await?;
         }
+        if old["organizerBotId"].as_str() != get("organizerBotId")
+            || (old["enabled"] == 1 && enabled == 0)
+        {
+            self.organizer_cancel(None).await?;
+        }
         exec!(
             self,
             "DELETE FROM app.memory_work WHERE NOT uncertain AND bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",

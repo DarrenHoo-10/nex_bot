@@ -120,10 +120,12 @@ mod stats;
 mod topics;
 
 mod embedding;
+mod organizer;
 mod privacy;
 mod settings;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
+pub use organizer::MemoryOrganizer;
 mod work;
 mod writes;
 pub use embedding::EmbeddingResult;

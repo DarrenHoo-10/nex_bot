@@ -32,15 +32,43 @@ pub struct WorkspaceLibrary {
     pub publisher: Box<dyn reminders::Publisher<PgWrite>>,
 }
 
-pub struct ExternalRuntime<A> {
+pub struct ExternalRuntime<A, O = OrganizerSources> {
     pub bridge: Bridge<A>,
-    pub organizers: OrganizerSources,
+    pub organizers: O,
     pub transport: Box<dyn Transport>,
     pub origin: String,
     pub groups: Option<Arc<Groups>>,
 }
 
 impl WorkspaceState {
+    /// Install the real D27 resolver and route submissions to the same
+    /// registered D22 service. The resolver owns no outgoing port.
+    pub fn with_memory_organizer<A: MailServices + MailQueries<PgRead> + 'static>(
+        self,
+        wid: WorkspaceId,
+        runtime: ExternalRuntime<
+            A,
+            Arc<dyn core_domain::domains::external_bots::organizer::Sources<PgWrite>>,
+        >,
+        config: crate::domains::memory::Config,
+    ) -> core_domain::Result<Self> {
+        let state = self.with_external_runtime(
+            wid,
+            ExternalRuntime {
+                bridge: runtime.bridge,
+                origin: runtime.origin,
+                groups: runtime.groups,
+                transport: runtime.transport,
+                organizers: OrganizerSources {
+                    library: runtime.organizers,
+                    memory: Arc::new(core_store::domains::memory::MemoryOrganizer { wid }),
+                },
+            },
+        );
+        let external = state.service::<External>()?;
+        Ok(state.with_service(config.with_organizer(external)))
+    }
+
     pub fn with_external_runtime<A: MailServices + MailQueries<PgRead> + 'static>(
         self,
         wid: WorkspaceId,
