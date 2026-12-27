@@ -13,7 +13,7 @@ pub fn operation_key(kind: &str, op: &str, device: &str) -> Result<EffectKey> {
 impl PgWrite {
     pub async fn device_intent(&mut self, kind: &str, op: &str, device: &str) -> Result<EffectKey> {
         let key = operation_key(kind, op, device)?;
-        if kind == "device.call" && self.legacy_device_effect(op).await?.is_some() {
+        if kind == "device.call" && self.recorded_device_effect(op).await?.is_some() {
             return Err(CoreError::Conflict);
         }
         self.enqueue(Effect {
@@ -523,11 +523,12 @@ impl PgWrite {
     }
 }
 impl<M: Send> PgTx<M> {
-    // Legacy calls have no Rust outbox row. Check by workspace and call id
-    // before waking a device, including when a caller changes the destination.
-    async fn legacy_device_effect(&mut self, call: &str) -> Result<Option<EffectState>> {
+    // Imported calls have no Rust outbox row regardless of terminal status.
+    // Check native outbox state first, then fall back to device_calls by
+    // workspace and call id, including when a caller changes the destination.
+    async fn recorded_device_effect(&mut self, call: &str) -> Result<Option<EffectState>> {
         let status = sqlx::query_scalar::<_, String>(
-            "SELECT status FROM app.device_calls WHERE wid=$1 AND id=$2 AND legacy_unknown",
+            "SELECT status FROM app.device_calls WHERE wid=$1 AND id=$2",
         )
         .bind(self.context().wid())
         .bind(call)
@@ -542,11 +543,13 @@ impl<M: Send> PgTx<M> {
     }
 
     pub async fn device_effect(&mut self, device: &str, call: &str) -> Result<Option<EffectState>> {
-        if let Some(state) = self.legacy_device_effect(call).await? {
+        if let Some(state) = self
+            .effect_state(&operation_key("device.call", call, device)?)
+            .await?
+        {
             return Ok(Some(state));
         }
-        self.effect_state(&operation_key("device.call", call, device)?)
-            .await
+        self.recorded_device_effect(call).await
     }
 }
 
