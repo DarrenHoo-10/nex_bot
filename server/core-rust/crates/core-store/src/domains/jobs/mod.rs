@@ -17,6 +17,7 @@ mod archive;
 mod recovery;
 mod rounds;
 mod settlement;
+mod state;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 mod tool;

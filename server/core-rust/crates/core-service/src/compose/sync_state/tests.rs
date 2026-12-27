@@ -13,7 +13,10 @@ async fn project(tx: &mut PgRead, section: sync::Section, query: Query) -> Value
     let client = sync::Client {
         owner: true,
         device_id: None,
-        user_id: "fixture".into(),
+        user_id: match tx.context().principal() {
+            Principal::User(s) => s.clone(),
+            _ => unreachable!(),
+        },
         workspace_id: "personal".into(),
     };
     let cipher = WorkspaceCipher::from_workspace_key(&[17; 32]).unwrap();
@@ -55,5 +58,84 @@ async fn conversation_visibility_and_history_share_the_sync_snapshot() {
         let mut tx=store.read(&ctx).await.unwrap();
         assert_eq!(project(&mut tx,History,q()).await["historySeq"],1);
         assert!(tx.sync_head("core","personal",3).await.unwrap().snapshot.cursor>before);
+    }).await;
+}
+
+use core_domain::{
+    access::{Grant, GrantVerifier, Session, SignedEnvelope, Verification},
+    ports::Authorize,
+};
+use core_wire::{
+    internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+    public::RouteId,
+};
+struct FixtureOwner(Uuid, Principal);
+impl GrantVerifier for FixtureOwner {
+    async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+        Ok(req.grant(
+            RouteTarget {
+                wid: self.0,
+                target: Target::Workspace,
+            },
+            self.1.clone(),
+            Default::default(),
+            1,
+            matches!(self.1, Principal::User(_)).then_some(Session {
+                id: "owner".into(),
+                version: 1,
+            }),
+        ))
+    }
+}
+async fn context(wid: Uuid, principal: Principal) -> WorkspaceContext {
+    let owner = matches!(principal, Principal::User(_));
+    let raw = serde_json::to_vec(&RouteEnvelope {
+        version: ROUTE_VERSION,
+        wid,
+        target: Target::Workspace,
+        route: "POST /fixture".into(),
+        session_id: owner.then_some("owner".into()),
+        session_version: owner.then_some(1),
+        cut_epoch: 1,
+        request_id: Uuid::new_v4(),
+        deadline: i64::MAX,
+        nonce: "test".into(),
+    })
+    .expect("request");
+    FixtureOwner(wid, principal)
+        .check(
+            SignedEnvelope {
+                raw: &raw,
+                signature: b"fixture",
+            },
+            "POST",
+            RouteId("/fixture"),
+            &call(),
+        )
+        .await
+        .expect("authorized")
+}
+
+#[tokio::test]
+async fn cards_and_plans_match_workspace_selection() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = context(db.wid,Principal::User("local-owner".into())).await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,&SEED.replace("'fixture'","'local-owner'")).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,objective)
+          VALUES(app.current_wid(),'t','b','local-owner','c','running',1,2,'test')").await;
+        let mut tx=store.read(&ctx).await.unwrap();
+        let tasks=project(&mut tx,Tasks,Query::default()).await["tasks"].take();
+        assert_eq!(tasks.as_array().unwrap().len(),1);
+        assert_eq!(tasks[0]["root_conversation_id"],"c");
+        assert!(tasks[0]["computer_device_id"].is_null());
+        let cards=project(&mut tx,Chat,Query::default()).await;
+        assert_eq!(cards,json!({"plans":[],"jobs":[],"jobHistoryBotIds":[],"memories":[],"delegations":[]}));
+        let plans=core_store::domains::runtime::state::task_plans(tasks.as_array().unwrap(),vec![
+            json!({"task":"t","id":"p","bot":"b","tool":"plan.propose","args":{"title":"T","steps":[{"text":"one"},{"text":"two"}]},"start":1,"status":"succeeded"}),
+            json!({"task":"t","tool":"plan.update","status":"succeeded","args":{"steps":[{"done":true}],"note":"ok"}})
+        ]).unwrap();
+        assert_eq!(plans[0]["steps"],json!([{"title":"one","state":"done","note":"ok"},{"title":"two","state":"running"}]));
     }).await;
 }

@@ -28,8 +28,8 @@ pub(super) async fn read(
         Models => return Err(missing("D03 state / D15 model status")),
         Overview => return Err(missing("D03 state / D19 D20 D25 overview")),
         Owner => return Err(missing("D03 state / D02 owner")),
-        Tasks => return Err(missing("D03 state / D08 tasks")),
-        Chat => return Err(missing("D03 state / D27 memory")),
+        Tasks => json!({"tasks":tx.state_tasks().await?}),
+        Chat => chat(tx, selection).await?,
         Settings => return Err(missing("D03 state / D17 connectors")),
     })
 }
@@ -37,3 +37,33 @@ pub(super) async fn read(
 #[cfg(test)]
 #[path = "sync_state/tests.rs"]
 mod tests;
+
+// D27's filtered memory reader is still pending. Never read imported, unfiltered
+// memory rows to fill this section.
+fn pending_d27_memories() -> Value {
+    json!([])
+}
+
+async fn chat(tx: &mut PgRead, selection: &sync::Selection) -> Result<Value> {
+    let mut out = tx.state_jobs().await?;
+    out["memories"] = pending_d27_memories();
+    out["delegations"] = json!(tx.state_delegations().await?);
+    // Reuse the same bounded task projection and the workspace rule applied
+    // to Tasks. Never include plans from an unselected assistant.
+    let mut cards = json!({"tasks":tx.state_tasks().await?});
+    selection.filter(&mut cards);
+    let mut tasks = cards["tasks"].take();
+    let tasks = tasks.as_array_mut().ok_or(CoreError::Internal)?;
+    if selection.view == sync::View::Workspace && !selection.bot.is_empty() {
+        tasks.retain(|v| v["bot_id"] == selection.bot);
+    }
+    let ids = tasks
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect::<Vec<_>>();
+    let calls = tx.state_plan_calls(&ids).await?;
+    out["plans"] = json!(core_store::domains::runtime::state::task_plans(
+        tasks, calls
+    )?);
+    Ok(out)
+}
