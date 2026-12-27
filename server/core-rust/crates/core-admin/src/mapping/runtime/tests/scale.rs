@@ -7,6 +7,14 @@ fn indexed(node: &Value) {
         Some("tasks" | "message" | "conversation_inputs")
     ) && node["Actual Loops"].as_f64().unwrap_or(0.) > 0.
     {
+        eprintln!(
+            "D08 evidence relation={} index={} rows={} filtered={} loops={}",
+            node["Relation Name"],
+            node["Index Name"],
+            node["Actual Rows"],
+            node["Rows Removed by Filter"],
+            node["Actual Loops"]
+        );
         assert_ne!(
             node["Node Type"], "Seq Scan",
             "whole relation scanned: {}",
@@ -142,8 +150,8 @@ async fn skewed_evidence_uses_projection_keys_and_respects_other_inputs() {
                 Some(if conv == "c_main" { "i1" } else { "i121701" })
             );
             assert_eq!(plan[0]["Plan"]["Temp Written Blocks"], 0);
-            assert!(ms < 1000.);
             indexed(&plan[0]["Plan"]);
+            assert!(ms < 1000.);
         }
     })
     .await;

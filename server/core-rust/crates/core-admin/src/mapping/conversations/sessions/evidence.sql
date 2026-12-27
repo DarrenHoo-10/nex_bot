@@ -11,10 +11,11 @@ WITH scope AS MATERIALIZED (
 ), candidates AS MATERIALIZED (
     SELECT unnest($2::text[]) AS id
     UNION
-    SELECT m.id FROM scope s CROSS JOIN LATERAL (
-        SELECT id FROM app.message WHERE bot_id=s.bot_id AND role IN ('user','peer')
-          AND hashtext(content)=ANY(ARRAY(SELECT hashtext(body) FROM unnest($3::text[]) body))
-          AND content=ANY($3) OFFSET 0
+    SELECT m.id FROM scope s CROSS JOIN unnest($3::text[]) notice(body)
+    CROSS JOIN LATERAL (
+        SELECT id FROM app.message WHERE wid=app.current_wid() AND bot_id=s.bot_id
+          AND role IN ('user','peer') AND md5(content)=md5(notice.body)
+          AND content=notice.body OFFSET 0
     ) m
     UNION
     SELECT m.id FROM inputs i CROSS JOIN LATERAL (
@@ -35,10 +36,13 @@ FROM candidates k CROSS JOIN scope s CROSS JOIN LATERAL (
     SELECT id,task_id,bot_id,role,content,source_key,deleted_ms,conversation_id
       FROM app.message WHERE id=k.id AND bot_id=s.bot_id LIMIT 1
 ) m
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN starts_with(m.source_key,'agent-input:'||m.bot_id||':')
+        THEN substr(m.source_key,length('agent-input:'||m.bot_id||':')+1) END AS client OFFSET 0
+) link
 LEFT JOIN LATERAL (
     SELECT id,conversation_id FROM app.conversation_inputs
-     WHERE bot_id=m.bot_id AND client_message_id=substr(m.source_key,length(m.bot_id)+14)
-       AND m.source_key='agent-input:'||m.bot_id||':'||client_message_id
+     WHERE wid=app.current_wid() AND bot_id=m.bot_id AND client_message_id=link.client
      ORDER BY (conversation_id=$1) DESC,id LIMIT 1
 ) i ON true
 LEFT JOIN app.memory_forgotten_tasks f ON f.task_id=m.task_id
