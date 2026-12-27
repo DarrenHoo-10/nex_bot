@@ -54,6 +54,76 @@ impl<M: Send> PgTx<M> {
             },
         })
     }
+    /// Verifies that a task carrying a non-session `authorized_session_id`
+    /// (`routine` or `external-bot`) genuinely originates from that source,
+    /// walking `a2a_messages` and `agent_jobs` via `runtime::bridge::origin::lineage`.
+    pub(crate) async fn verify_non_session_origin(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        if !matches!(session_id, "routine" | "external-bot") {
+            return Ok(false);
+        }
+        let Some(conv_id): Option<String> = sqlx::query_scalar(
+            "SELECT conversation_id FROM app.tasks WHERE wid = app.current_wid() AND id = $1",
+        )
+        .bind(task_id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        else {
+            return Ok(false);
+        };
+        let (trace, ids) =
+            crate::domains::runtime::bridge::origin::lineage(self, &conv_id, task_id).await?;
+        match session_id {
+            "routine" => {
+                if trace != crate::domains::runtime::bridge::origin::Origin::Local {
+                    return Ok(false);
+                }
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(
+                        SELECT FROM app.tasks t
+                        JOIN app.agent_task_links l
+                          ON (l.wid, l.task_id, l.bot_id) = (t.wid, t.id, t.bot_id)
+                        WHERE t.wid = app.current_wid()
+                          AND t.id = ANY($1)
+                          AND l.origin = 'routine'
+                    )",
+                )
+                .bind(&ids)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)
+            }
+            "external-bot" => {
+                if trace != crate::domains::runtime::bridge::origin::Origin::External {
+                    return Ok(false);
+                }
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(
+                        SELECT FROM app.conversation_inputs
+                        WHERE wid = app.current_wid()
+                          AND task_id = ANY($1)
+                          AND client_message_id LIKE 'ext-bot:%'
+                    ) OR EXISTS(
+                        SELECT FROM app.message
+                        WHERE wid = app.current_wid()
+                          AND task_id = ANY($1)
+                          AND role = 'user'
+                          AND sender_bot_id IS NOT NULL
+                    )",
+                )
+                .bind(&ids)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Resolves the remote verification requirement for a workspace task, matching
     /// legacy `identity.ts:977-992`: bound WeCom tasks follow `wecom_authorization`;
     /// `native-v1` tasks bind to their exact session; `local`/`routine`/`external-bot`
@@ -104,25 +174,7 @@ impl<M: Send> PgTx<M> {
                 }
             }
             None => {
-                let verified_non_session = match session_id {
-                    "routine" => sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT FROM app.agent_task_links WHERE wid = app.current_wid() AND task_id = $1 AND origin = 'routine')",
-                    )
-                    .bind(task_id)
-                    .fetch_one(self.connection())
-                    .await
-                    .map_err(db_error)?,
-                    "external-bot" => sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT FROM app.conversation_inputs WHERE wid = app.current_wid() AND task_id = $1 AND client_message_id LIKE 'ext-bot:%')
-                         OR EXISTS(SELECT FROM app.message WHERE wid = app.current_wid() AND task_id = $1 AND role = 'user' AND sender_bot_id IS NOT NULL)",
-                    )
-                    .bind(task_id)
-                    .fetch_one(self.connection())
-                    .await
-                    .map_err(db_error)?,
-                    _ => false,
-                };
-                if !verified_non_session {
+                if !self.verify_non_session_origin(task_id, session_id).await? {
                     return Err(CoreError::Forbidden);
                 }
             }

@@ -904,4 +904,210 @@ mod tests {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn derived_routine_and_external_bot_jobs_and_a2a_follow_lineage() {
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let job = ctx_for(db.wid, Principal::Job("workspace".into()), None).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let root = [23u8; 32];
+            let cipher = WorkspaceCipher::from_root(&root, None).unwrap();
+            let vault = Arc::new(VaultKey::from_root(&root, None).unwrap());
+            let api_key = cipher.encrypt("fixture-image-key-3").unwrap();
+
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().route(
+                "/images/generations",
+                post(move || {
+                    let hits_srv = hits_srv.clone();
+                    async move {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"data": [{"b64_json": "iVBORw0KGgo="}]}))
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let far_future = i64::MAX / 2;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                     INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,version,expires_at,revoked_at) VALUES
+                         (app.current_wid(),'native-ok','personal','local-owner','native-v1',1,{far_future},NULL);
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status) VALUES
+                         (app.current_wid(),'b1','personal','local-owner','Helper','active'),
+                         (app.current_wid(),'b2','personal','local-owner','Peer','active');
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES
+                         (app.current_wid(),'b1','local-owner',1),
+                         (app.current_wid(),'b2','local-owner',1);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at) VALUES
+                         (app.current_wid(),'c-rt','b1','local-owner','personal','Rt','open',1),
+                         (app.current_wid(),'c-rt-job','b1','local-owner','personal','RtJob','open',1),
+                         (app.current_wid(),'c-rt-a2a','b2','local-owner','personal','RtA2A','open',1),
+                         (app.current_wid(),'c-ext','b1','local-owner','personal','Ext','open',1),
+                         (app.current_wid(),'c-ext-job','b1','local-owner','personal','ExtJob','open',1),
+                         (app.current_wid(),'c-ext-a2a','b2','local-owner','personal','ExtA2A','open',1),
+                         (app.current_wid(),'c-forge-rt','b1','local-owner','personal','ForgeRt','open',1),
+                         (app.current_wid(),'c-forge-ext','b1','local-owner','personal','ForgeExt','open',1);
+                     INSERT INTO app.runtime_sessions(wid,id,conversation_id,bot_id,owner_user_id,workspace_id,storage_key,sdk_version,format_version,status,created_at) VALUES
+                         (app.current_wid(),'rs-rt','c-rt','b1','local-owner','personal','k-rt','1','1','active',1),
+                         (app.current_wid(),'rs-ext','c-ext','b1','local-owner','personal','k-ext','1','1','active',1),
+                         (app.current_wid(),'rs-rt-job','c-rt-job','b1','local-owner','personal','k1','1','1','active',1),
+                         (app.current_wid(),'rs-rt-a2a','c-rt-a2a','b2','local-owner','personal','k2','1','1','active',1),
+                         (app.current_wid(),'rs-ext-job','c-ext-job','b1','local-owner','personal','k3','1','1','active',1),
+                         (app.current_wid(),'rs-ext-a2a','c-ext-a2a','b2','local-owner','personal','k4','1','1','active',1),
+                         (app.current_wid(),'rs-forge-rt','c-forge-rt','b1','local-owner','personal','k5','1','1','active',1),
+                         (app.current_wid(),'rs-forge-ext','c-forge-ext','b1','local-owner','personal','k6','1','1','active',1);
+                     INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,ended_at,authorized_session_id) VALUES
+                         (app.current_wid(),'t-rt','personal','b1','local-owner','c-rt','succeeded',1,1,{far_future},2,'routine'),
+                         (app.current_wid(),'t-rt-job','personal','b1','local-owner','c-rt-job','running',1,1,{far_future},NULL,'routine'),
+                         (app.current_wid(),'t-rt-a2a','personal','b2','local-owner','c-rt-a2a','running',1,1,{far_future},NULL,'routine'),
+                         (app.current_wid(),'t-ext','personal','b1','local-owner','c-ext','succeeded',1,1,{far_future},2,'external-bot'),
+                         (app.current_wid(),'t-ext-job','personal','b1','local-owner','c-ext-job','running',1,1,{far_future},NULL,'external-bot'),
+                         (app.current_wid(),'t-ext-a2a','personal','b2','local-owner','c-ext-a2a','running',1,1,{far_future},NULL,'external-bot'),
+                         (app.current_wid(),'t-forge-rt','personal','b1','local-owner','c-forge-rt','running',1,1,{far_future},NULL,'routine'),
+                         (app.current_wid(),'t-forge-ext','personal','b1','local-owner','c-forge-ext','running',1,1,{far_future},NULL,'external-bot');
+                     INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES
+                         (app.current_wid(),'t-rt','b1','routine','rt-root'),
+                         (app.current_wid(),'t-rt-job','b1','job','rt-job-link'),
+                         (app.current_wid(),'t-ext-job','b1','job','ext-job-link'),
+                         (app.current_wid(),'t-forge-rt','b1','job','forge-job-link');
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,todo_id,title,brief_json,source_key,created_at,legacy_seq) VALUES
+                         (app.current_wid(),'job-rt','b1','c-rt-job','t-rt',NULL,'Rt Job','{{}}','src-job-rt',1,1),
+                         (app.current_wid(),'job-ext','b1','c-ext-job','t-ext',NULL,'Ext Job','{{}}','src-job-ext',1,2),
+                         (app.current_wid(),'job-forge','b1','c-forge-rt',NULL,NULL,'Unanchored','{{}}','src-job-forge',1,3);
+                     INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+                         VALUES(app.current_wid(),'in-ext','personal','local-owner','b1','c-ext','t-ext','external-bot','ext-bot:root',1,'start','{{}}',repeat('e',64),'accepted',1);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at) VALUES
+                         (app.current_wid(),'r-rt','t-rt','personal','local-owner','c-rt','b1','rs-rt',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-ext','t-ext','personal','local-owner','c-ext','b1','rs-ext',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-rt-job','t-rt-job','personal','local-owner','c-rt-job','b1','rs-rt-job',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-rt-a2a','t-rt-a2a','personal','local-owner','c-rt-a2a','b2','rs-rt-a2a',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-ext-job','t-ext-job','personal','local-owner','c-ext-job','b1','rs-ext-job',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-ext-a2a','t-ext-a2a','personal','local-owner','c-ext-a2a','b2','rs-ext-a2a',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-forge-rt','t-forge-rt','personal','local-owner','c-forge-rt','b1','rs-forge-rt',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-forge-ext','t-forge-ext','personal','local-owner','c-forge-ext','b1','rs-forge-ext',1,'w1','c1',1,'gpt-test','active',1,NULL);
+                     INSERT INTO app.secrets(wid,id,ciphertext) VALUES(app.current_wid(),'model:c1','{api_key}');
+                     INSERT INTO app.model_connections(wid,id,workspace_id,owner_user_id,display_name,provider_id,endpoint,credential_ref,default_model,status,created_at,enabled,is_default,version)
+                         VALUES(app.current_wid(),'c1','personal','local-owner','OpenAI','openai','{endpoint}','model:c1','gpt-test','active',1,true,true,1);
+                     INSERT INTO app.image_model_selections(wid,provider,endpoint,models_json,version)
+                         VALUES(app.current_wid(),'openai','{endpoint}','[\"gpt-image-1\"]',1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,delivery_run) VALUES
+                         (app.current_wid(),'a2a-call-rt','t-rt','r-rt','personal','local-owner','c-rt','b1','rs-rt','ea1','pa1','agent.delegate','1','connector','b2','{{}}','{{}}',repeat('1',64),'executing',1,'r-rt'),
+                         (app.current_wid(),'a2a-call-ext','t-ext','r-ext','personal','local-owner','c-ext','b1','rs-ext','ea2','pa2','agent.delegate','1','connector','b2','{{}}','{{}}',repeat('2',64),'executing',1,'r-ext'),
+                         (app.current_wid(),'call-rt-job','t-rt-job','r-rt-job','personal','local-owner','c-rt-job','b1','rs-rt-job','e1','p1','image.generate','1','connector','b1','{{}}','{{}}',repeat('a',64),'executing',1,'r-rt-job'),
+                         (app.current_wid(),'call-rt-a2a','t-rt-a2a','r-rt-a2a','personal','local-owner','c-rt-a2a','b2','rs-rt-a2a','e2','p2','image.generate','1','connector','b2','{{}}','{{}}',repeat('b',64),'executing',1,'r-rt-a2a'),
+                         (app.current_wid(),'call-ext-job','t-ext-job','r-ext-job','personal','local-owner','c-ext-job','b1','rs-ext-job','e3','p3','image.generate','1','connector','b1','{{}}','{{}}',repeat('c',64),'executing',1,'r-ext-job'),
+                         (app.current_wid(),'call-ext-a2a','t-ext-a2a','r-ext-a2a','personal','local-owner','c-ext-a2a','b2','rs-ext-a2a','e4','p4','image.generate','1','connector','b2','{{}}','{{}}',repeat('d',64),'executing',1,'r-ext-a2a'),
+                         (app.current_wid(),'call-forge-rt','t-forge-rt','r-forge-rt','personal','local-owner','c-forge-rt','b1','rs-forge-rt','e5','p5','image.generate','1','connector','b1','{{}}','{{}}',repeat('e',64),'executing',1,'r-forge-rt'),
+                         (app.current_wid(),'call-forge-ext','t-forge-ext','r-forge-ext','personal','local-owner','c-forge-ext','b1','rs-forge-ext','e6','p6','image.generate','1','connector','b1','{{}}','{{}}',repeat('f',64),'executing',1,'r-forge-ext');
+                     INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,created_at) VALUES
+                         (app.current_wid(),'a2a-rt','a2a-call-rt','t-rt','b1','b2','c-rt-a2a','t-rt-a2a','t-rt',1,'running','{{}}',1),
+                         (app.current_wid(),'a2a-ext','a2a-call-ext','t-ext','b1','b2','c-ext-a2a','t-ext-a2a','t-ext',1,'running','{{}}',1);"
+                ),
+            )
+            .await;
+
+            let refs = Arc::new(StubRefs);
+            let files = Arc::new(domains::attachments::Files {
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                objects: None,
+                root: None,
+                auth: refs.clone(),
+                references: refs,
+            });
+            let auth = Arc::new(StubSessionCheck::new(db.wid));
+            let links = ModelLinks {
+                auth: auth.clone(),
+                events: super::super::models::events(files.clone()),
+                network: Network::Local,
+            };
+            let models = Arc::new(domains::models::Models::new(
+                Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
+                Arc::new(links),
+                true,
+            ));
+            let reg = Registry::new().unwrap();
+            reg.bind_services(Services {
+                store: store.clone(),
+                shutdown: CancellationToken::new(),
+                job: job.clone(),
+                files,
+                pdf: None,
+                models: Arc::downgrade(&models),
+                connectors: std::sync::Weak::new(),
+                feishu: None,
+                finance: None,
+                vault,
+            })
+            .unwrap();
+            let ws = dummy_workspace(&root, cipher);
+            let make_op = |call_id: &str, task: &str, bot: &str| Operation {
+                call_id: call_id.into(),
+                task: task.into(),
+                action: "image.generate".into(),
+                args: json!({"action": "image.generate", "prompt": "a star"})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                hash: "a".repeat(64),
+                target: bot.into(),
+                version: 1,
+            };
+
+            // 1. Background jobs and A2A subtasks derived from routine and external-bot
+            //    succeed when a live native-v1 owner session exists.
+            for (cid, tid, bot) in [
+                ("call-rt-job", "t-rt-job", "b1"),
+                ("call-rt-a2a", "t-rt-a2a", "b2"),
+                ("call-ext-job", "t-ext-job", "b1"),
+                ("call-ext-a2a", "t-ext-a2a", "b2"),
+            ] {
+                let mut tx = store.write(&job, &fence).await.unwrap();
+                let send = reg
+                    .outbound(&ws, &mut tx, &make_op(cid, tid, bot))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tx.commit().await.unwrap();
+                let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                    panic!("expected succeeded derived delivery for {cid}");
+                };
+                assert_eq!(res.outcome, ToolOutcome::Succeeded, "{cid}");
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+            // 2. Unanchored job claiming routine and forged external-bot without provenance
+            //    are still rejected before hitting provider.
+            for (cid, tid) in [
+                ("call-forge-rt", "t-forge-rt"),
+                ("call-forge-ext", "t-forge-ext"),
+            ] {
+                let mut tx = store.write(&job, &fence).await.unwrap();
+                let send = reg
+                    .outbound(&ws, &mut tx, &make_op(cid, tid, "b1"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tx.commit().await.unwrap();
+                let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                    panic!("expected rejected forged delivery for {cid}");
+                };
+                assert_eq!(res.outcome, ToolOutcome::Failed, "{cid}");
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 4);
+
+            server.abort();
+        })
+        .await;
+    }
 }

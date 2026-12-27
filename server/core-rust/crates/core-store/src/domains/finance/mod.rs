@@ -218,30 +218,7 @@ impl<M: Send> PgTx<M> {
                 Ok(Some(session_id))
             }
             None => {
-                let verified_non_session = match session_id.as_str() {
-                    "routine" => sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT FROM app.agent_task_links
-                                       WHERE wid = $1 AND task_id = $2 AND origin = 'routine')",
-                    )
-                    .bind(self.context().wid())
-                    .bind(task)
-                    .fetch_one(self.connection())
-                    .await
-                    .map_err(db_error)?,
-                    "external-bot" => sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT FROM app.conversation_inputs
-                                       WHERE wid = $1 AND task_id = $2 AND client_message_id LIKE 'ext-bot:%')
-                         OR EXISTS(SELECT FROM app.message
-                                   WHERE wid = $1 AND task_id = $2 AND role = 'user' AND sender_bot_id IS NOT NULL)",
-                    )
-                    .bind(self.context().wid())
-                    .bind(task)
-                    .fetch_one(self.connection())
-                    .await
-                    .map_err(db_error)?,
-                    _ => false,
-                };
-                if !verified_non_session {
+                if !self.verify_non_session_origin(task, &session_id).await? {
                     return Err(error(401, "登录已失效，请重新登录"));
                 }
                 Ok(None)

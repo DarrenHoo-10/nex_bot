@@ -7,7 +7,7 @@ use super::*;
 // permission for an external caller to control a target. A job without an
 // initiating task is local only when the owner started it from a todo.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Origin {
+pub(crate) enum Origin {
     Local,
     External,
     Unknown,
@@ -24,7 +24,7 @@ pub(super) async fn external_origin<M: Send>(
     Ok(lineage(tx, conversation, task).await?.0)
 }
 
-pub(super) async fn lineage<M: Send>(
+pub(crate) async fn lineage<M: Send>(
     tx: &mut PgTx<M>,
     conversation: &str,
     task: &str,
