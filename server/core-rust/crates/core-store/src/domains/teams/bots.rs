@@ -454,7 +454,13 @@ impl PgWrite {
         let caller = format!("bot:{bot}:{conversation}");
         let cached = self.team_cache(&caller, "bot-tool", request).await?;
         if !cached.is_null() {
-            return Ok(stored(&cached, request));
+            return Ok(
+                if cached["status"] == "in_progress" && action != "cli.approve" {
+                    parse(&cached, "result_json")
+                } else {
+                    stored(&cached, request)
+                },
+            );
         }
         if call["state"] != "executing" || call["taskStatus"] != "running" {
             return Err(CoreError::Forbidden);
@@ -683,7 +689,7 @@ impl PgWrite {
                     task
                 );
             }
-            self.team_stage(cipher,json!({"id":format!("bot:{}",hash(&json!([bot,conversation,request]).to_string())),"op":"bot-send","sessionKey":session,"text":sender(s(&call,"name"),&prompt),"actor":format!("bot:{bot}"),"toolCallId":request,"dispatchId":dispatch,"sentAt":now}),now).await?;
+            self.team_stage(cipher,json!({"id":format!("bot:{}",hash(&json!([bot,conversation,request]).to_string())),"op":"bot-send","sessionKey":session,"text":sender(s(&call,"name"),&prompt),"actor":format!("bot:{bot}"),"toolCallId":request,"dispatchId":dispatch,"sentAt":now,"receipt":{"caller":caller,"command":"bot-tool","request":request},"completion":output}),now).await?;
             output["queued"] = true.into()
         }
         exec!(
@@ -704,18 +710,38 @@ impl PgWrite {
             },
             now
         );
-        let result = success("", output);
+        let pending = output["queued"] == true;
+        let result = if pending {
+            json!({"ok":false,"uncertain":true,"data":output})
+        } else {
+            success("", output)
+        };
         exec!(
             self,
-            "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,result_json,created_at,updated_at) VALUES(app.current_wid(),$1,'bot-tool',$2,'done',$3,$4,$4)",
+            "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,result_json,created_at,updated_at) VALUES(app.current_wid(),$1,'bot-tool',$2,$5,$3,$4,$4)",
             caller,
             request,
             result.to_string(),
-            now
+            now,
+            if pending { "in_progress" } else { "done" }
         );
         self.team_changed(now).await?;
         Ok(result)
     }
+}
+impl<M: Send> PgTx<M> {
+    /// Re-read the durable result after a claim (including stale cancellation).
+    pub async fn team_bot_outcome(&mut self, scope: &BotScope<'_>) -> Result<V> {
+        trusted(self.context())?;
+        let caller = format!("bot:{}:{}", scope.bot, scope.conversation);
+        let row = self.team_cache(&caller, "bot-tool", scope.request).await?;
+        if row.is_null() {
+            return Err(CoreError::Conflict);
+        }
+        Ok(stored(&row, scope.request))
+    }
+}
+impl PgWrite {
     /// D25 calls this on a completed turn, including replay after sync.
     pub async fn team_bot_result(
         &mut self,

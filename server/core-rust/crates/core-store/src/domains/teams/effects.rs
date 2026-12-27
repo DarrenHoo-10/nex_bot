@@ -450,6 +450,10 @@ impl PgWrite {
                         now
                     );
                 }
+                if op["op"] == "bot-send" && op["receipt"].is_object() {
+                    self.team_finish_call(&op["receipt"], &fail("派活已结束，未发送"), now)
+                        .await?;
+                }
                 if bot_approval {
                     self.team_bot_handoff(
                         cipher,
@@ -822,7 +826,11 @@ impl PgWrite {
                         now
                     );
                 }
-                reply.clone()
+                if ok && !uncertain && op["completion"].is_object() {
+                    success("", op["completion"].clone())
+                } else {
+                    reply.clone()
+                }
             }
             "wake-start" if ok && !uncertain => {
                 if one!(

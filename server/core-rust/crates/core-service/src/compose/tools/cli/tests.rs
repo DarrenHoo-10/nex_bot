@@ -793,6 +793,22 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         )
         .await;
 
+        // If the staged dispatch closes before claim, the durable failure
+        // must survive re-entry and the device must not see a frame.
+        let args=json!({"action":"cli.send","key":"dev-1:pi:s1","title":"stale","text":"never delivered"});
+        let stale=h.seed_task_and_call("bot-a","conv-a","task-1","owner-sess","call-stale","cli.send",&args,Some("owner")).await;
+        let fence=h.job.claim(&h.store,&call()).await.unwrap();
+        let mut tx=h.store.write(&h.job,&fence).await.unwrap();
+        let scope=core_domain::domains::teams::BotScope{bot:"bot-a",session:"dev-1:pi:s1",conversation:"conv-a",request:"call-stale",turn:1,base_turn:Some(1),base_ended_at:None,git_base:None};
+        let staged=tx.team_bot_tool(&h.cipher,h.registry.services.get().unwrap().bots.0.as_ref(),&scope,&args).await.unwrap();
+        assert_eq!(staged["uncertain"],true);
+        tx.commit().await.unwrap();
+        h.seed("UPDATE app.bot_cli_dispatches SET status='cancelled' WHERE title='stale'").await;
+        for _ in 0..2 {
+            assert!(matches!(h.registry.dispatch(&stale,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        }
+        assert!(h.sender.frames().is_empty());
+
         // 1. cli.send opens dispatch + delivers via cli_send_confirmed.
         h.sender.push(SendBehavior::ConfirmReply(
             json!({"ok":true,"result":{"started":true,"turn":2,"delivery":"confirmed"}}),
@@ -872,6 +888,25 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         };
         assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["approved"], true);
+        let seen=h.sender.frames().len();
+        let Dispatch::Delivered(replay)=h.registry.dispatch(&ok_approve,&call()).await.unwrap() else { panic!() };
+        assert_eq!(replay.result,res.result);
+        assert_eq!(replay.result["requestId"],"req-allow");
+        assert_eq!(replay.result["verdict"],"allow");
+        assert_eq!(h.sender.frames().len(),seen);
+
+        // The D23 lease still exists, but D25 can no longer accept this card.
+        h.seed(&format!("INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,team_held,created_at,expires_at)
+            VALUES(app.current_wid(),'req-expired','dev-1:pi:s1','permission','Bash','{sum_enc}','pending',true,1,2);
+            INSERT INTO app.bot_cli_approvals VALUES(app.current_wid(),'dev-1:pi:s1','req-expired','bot-a','conv-a','{dispatch_id}','Bash',false,9999999999999,1,'held')")).await;
+        let expired=h.seed_task_and_call("bot-a","conv-a","task-1","owner-sess","call-expired","cli.approve",
+            &json!({"action":"cli.approve","key":"dev-1:pi:s1","requestId":"req-expired","verdict":"allow"}),Some("owner")).await;
+        for _ in 0..2 {
+            assert!(matches!(h.registry.dispatch(&expired,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        }
+        assert_eq!(h.sender.frames().len(),seen);
+        h.seed("DO $$ BEGIN IF NOT EXISTS(SELECT FROM app.bot_cli_approvals WHERE request_id='req-expired' AND state='visible')
+          THEN RAISE EXCEPTION 'lost handoff'; END IF; END $$").await;
 
         let esc_approve = h
             .seed_task_and_call(
@@ -891,6 +926,8 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["escalated"], true);
 
+        let idle=json!([{"engine":"pi","nativeId":"s1","cwd":"/repo/1","configDir":"","state":"idle","title":"Work","lastActivityAt":500}]);
+        h.seed_sessions(idle.clone(), HashMap::from([("dev-1:pi:s1".into(),2)])).await;
         // 3. cli.review: rework sends via cli_send_confirmed; accepted closes dispatch.
         h.seed(&format!(
             "UPDATE app.bot_cli_dispatches SET status='reviewing' WHERE wid=app.current_wid() AND id='{dispatch_id}';
@@ -917,6 +954,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         };
         assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["reworks"], 1);
+        h.seed_sessions(idle,HashMap::from([("dev-1:pi:s1".into(),3)])).await;
 
         h.seed(&format!(
             "UPDATE app.bot_cli_dispatches SET status='reviewing' WHERE wid=app.current_wid() AND id='{dispatch_id}';"
@@ -958,6 +996,9 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
             h.registry.dispatch(&send_unk, &call()).await.unwrap(),
             Dispatch::Unknown
         ));
+        let attempts=h.sender.frames().len();
+        assert!(matches!(h.registry.dispatch(&send_unk,&call()).await.unwrap(),Dispatch::Unknown));
+        assert_eq!(attempts,h.sender.frames().len());
         let send_after_unk = h
             .seed_task_and_call(
                 "bot-a",

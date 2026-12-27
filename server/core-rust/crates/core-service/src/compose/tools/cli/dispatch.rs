@@ -605,318 +605,220 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
     Ok(err_dispatch(&op.call_id, message, None))
 }
 
-async fn deliver_bot_effect(
+struct PreparedDelivery {
+    device: String,
+    socket: Uuid,
+    id: String,
+    frame: Value,
+    timeout: i64,
+}
+
+async fn prepare_delivery(
     services: &Services,
-    work: core_store::domains::teams::Work,
-    base_output: Value,
-    call: &Call,
-) -> Result<Dispatch> {
-    let call_id = work.operation["toolCallId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let kind = work.operation["op"].as_str().unwrap_or_default().to_owned();
-    let action = team_request(&work.operation);
-    let session_key_str = work.operation["sessionKey"]
-        .as_str()
-        .ok_or(CoreError::Invalid)?;
-    let (device, _) = session_key(session_key_str).ok_or(CoreError::Invalid)?;
+    tx: &mut core_store::postgres::PgWrite,
+    action: &Value,
+    key: &str,
+    send: bool,
+) -> Result<PreparedDelivery> {
+    let (device, _) = session_key(key).ok_or(CoreError::Invalid)?;
     let live = services.hub.team_snapshot(&services.job)?;
-    let link = match services.hub.live_link(device)? {
-        Some(l) if l.ready && l.installed => l,
-        _ => {
-            let reply = json!({"ok":false,"notExecuted":true,"code":"device_offline","error":cli_error_text(CliErrorCode::DeviceOffline)});
-            let fence = services.job.claim(&services.store, call).await?;
-            let record = work.registration(&services.cipher, &reply);
-            services
-                .store
-                .register_result(&services.job, &fence, &record)
-                .await?;
-            return Ok(err_dispatch(
-                &call_id,
-                cli_error_text(CliErrorCode::DeviceOffline),
-                Some("device_offline"),
-            ));
-        }
-    };
-    let via = live["sessions"][session_key_str]["sendVia"]
-        .as_str()
-        .map(str::to_owned);
-    let fence = services.job.claim(&services.store, call).await?;
-    let mut tx = services.store.write(&services.job, &fence).await?;
-    tx.lock_workflow().await?;
-    let intent = match tx.cli_team_intent(&action, &services.cipher).await {
-        Ok(i) => i,
-        Err(e) => {
-            drop(tx);
-            let reply = json!({"ok":false,"notExecuted":true,"error":e.public().message});
-            let record = work.registration(&services.cipher, &reply);
-            services
-                .store
-                .register_result(&services.job, &fence, &record)
-                .await?;
-            return Ok(error_to_dispatch(&call_id, e));
-        }
-    };
-    if let Err(e) = tx.team_authorize(&intent, &action, &live).await {
-        drop(tx);
-        let reply = json!({"ok":false,"notExecuted":true,"error":e.public().message});
-        let record = work.registration(&services.cipher, &reply);
-        services
-            .store
-            .register_result(&services.job, &fence, &record)
-            .await?;
-        return Ok(error_to_dispatch(&call_id, e));
-    }
-    if tx.cli_team_bound(&action).await? {
-        let proof = tx.cli_team_evidence(&action, &services.cipher).await?;
-        tx.commit().await?;
-        let record = work.registration(&services.cipher, &proof);
-        services
-            .store
-            .register_result(&services.job, &fence, &record)
-            .await?;
-        return Ok(if proof["ok"] == true {
-            ok_dispatch(&call_id, base_output)
-        } else if proof["uncertain"] == true || proof["status"] == "unknown" {
-            Dispatch::Unknown
-        } else {
-            err_dispatch(
-                &call_id,
-                proof["error"].as_str().unwrap_or("发送失败"),
-                proof["code"].as_str(),
-            )
+    let link = services
+        .hub
+        .live_link(device)?
+        .filter(|l| l.ready && l.installed)
+        .ok_or(CoreError::Cli {
+            code: CliErrorCode::DeviceOffline,
+            message: "".into(),
+        })?;
+    let via = live["sessions"][key]["sendVia"].as_str();
+    let c = &services.cipher;
+    let intent = tx.cli_team_intent(action, c).await?;
+    tx.team_authorize(&intent, action, &live).await?;
+    if tx.cli_paused().await? {
+        return Err(CoreError::Cli {
+            code: CliErrorCode::Paused,
+            message: AUTOMATION_PAUSED_ERROR.into(),
         });
     }
-    if kind == "bot-send" && tx.cli_paused().await? {
-        drop(tx);
-        let reply =
-            json!({"ok":false,"notExecuted":true,"code":"paused","error":AUTOMATION_PAUSED_ERROR});
-        let record = work.registration(&services.cipher, &reply);
-        services
-            .store
-            .register_result(&services.job, &fence, &record)
-            .await?;
-        return Ok(err_dispatch(
-            &call_id,
-            AUTOMATION_PAUSED_ERROR,
-            Some("paused"),
-        ));
-    }
-    if let Err(e) = tx.cli_connected(device, link.socket).await {
-        drop(tx);
-        let reply = json!({"ok":false,"notExecuted":true,"code":"device_offline","error":e.public().message});
-        let record = work.registration(&services.cipher, &reply);
-        services
-            .store
-            .register_result(&services.job, &fence, &record)
-            .await?;
-        return Ok(error_to_dispatch(&call_id, e));
-    }
-    let (op_id, op_name, op_args, timeout_ms) = if kind == "bot-send" {
+    let (id, op, args, timeout) = if send {
         let mut body = action["body"].clone();
         body["actor"] = action["actor"].clone();
         body["noQueueFallback"] = json!(true);
-        let (entry, created) = tx
-            .cli_submit_once(session_key_str, &body, &services.cipher)
-            .await?;
-        let outbox = entry["messageId"].as_str().ok_or(CoreError::Invalid)?;
+        let (entry, created) = tx.cli_submit_once(key, &body, c).await?;
         if !created
             || entry["operationId"].is_string()
             || entry["status"] != "pending"
             || entry["version"] != 1
         {
-            tx.commit().await?;
-            let reply = json!({"ok":false,"status":"unknown","uncertain":true});
-            let record = work.registration(&services.cipher, &reply);
-            services
-                .store
-                .register_result(&services.job, &fence, &record)
-                .await?;
-            return Ok(Dispatch::Unknown);
+            return Err(CoreError::UnknownEffect);
         }
-        let claimed = match tx
-            .cli_claim_for(
-                session_key_str,
-                link.socket,
-                via.as_deref(),
-                &services.cipher,
-                Some(outbox),
-            )
+        let outbox = entry["messageId"].as_str().ok_or(CoreError::Invalid)?;
+        let claimed = tx
+            .cli_claim_for(key, link.socket, via, c, Some(outbox))
             .await?
-        {
-            Some(c) if matches!(c.op.as_str(), "send" | "steer") => c,
-            _ => {
-                drop(tx);
-                let reply = json!({"ok":false,"notExecuted":true,"code":"busy","error":cli_error_text(CliErrorCode::Busy)});
-                let record = work.registration(&services.cipher, &reply);
-                services
-                    .store
-                    .register_result(&services.job, &fence, &record)
-                    .await?;
-                return Ok(err_dispatch(
-                    &call_id,
-                    cli_error_text(CliErrorCode::Busy),
-                    Some("busy"),
-                ));
-            }
-        };
-        tx.cli_bind_team_effect(&action, Some(&claimed.id), Some(outbox), false)
+            .filter(|v| matches!(v.op.as_str(), "send" | "steer"))
+            .ok_or(CoreError::Cli {
+                code: CliErrorCode::Busy,
+                message: "".into(),
+            })?;
+        tx.cli_bind_team_effect(action, Some(&claimed.id), Some(outbox), false)
             .await?;
         (claimed.id, claimed.op, claimed.args, claimed.timeout)
     } else {
-        let req_id = action["requestId"].as_str().ok_or(CoreError::Invalid)?;
-        let card = match tx.cli_card(req_id, &services.cipher).await {
-            Ok(c) => c,
-            Err(e) => {
-                drop(tx);
-                let reply = json!({"ok":false,"notExecuted":true,"error":e.public().message});
-                let record = work.registration(&services.cipher, &reply);
-                services
-                    .store
-                    .register_result(&services.job, &fence, &record)
-                    .await?;
-                return Ok(error_to_dispatch(&call_id, e));
-            }
-        };
+        let rid = action["requestId"].as_str().ok_or(CoreError::Invalid)?;
+        let card = tx.cli_card(rid, c).await?;
         if card["key"] != intent["sessionKey"]
             || card["tool"] != intent["tool"]
             || card["kind"] != "permission"
         {
-            drop(tx);
-            let reply = json!({"ok":false,"notExecuted":true,"error":"审批请求已变化"});
-            let record = work.registration(&services.cipher, &reply);
-            services
-                .store
-                .register_result(&services.job, &fence, &record)
-                .await?;
-            return Ok(err_dispatch(&call_id, "审批请求已变化", Some("conflict")));
+            return Err(CoreError::Conflict);
         }
-        let mut answer = json!({
-            "id": req_id,
-            "decision": action["decision"],
-            "always": action["always"] == true,
-        });
+        let mut answer =
+            json!({"id":rid,"decision":action["decision"],"always":action["always"]==true});
         if let Some(reason) = action["reason"].as_str().filter(|s| !s.is_empty()) {
             answer["message"] = json!(reason);
         }
-        let native_args = Hub::native_answer_args(&card, &answer)?;
-        Hub::validate_launch(&services.job, &link.cap, "answer", &native_args)?;
-        let timeout_ms: i64 = 10_000;
-        let source = format!("team:answer:{}", action["id"].as_str().unwrap_or_default());
+        let args = Hub::native_answer_args(&card, &answer)?;
+        Hub::validate_launch(&services.job, &link.cap, "answer", &args)?;
+        let source = format!(
+            "team:answer:{}",
+            action["id"].as_str().ok_or(CoreError::Invalid)?
+        );
         let req = CliOp {
             source: &source,
             device,
-            actor: action["actor"].as_str().unwrap_or("team"),
+            actor: action["actor"].as_str().ok_or(CoreError::Invalid)?,
             op: "answer",
-            args: &native_args,
+            args: &args,
             socket: link.socket,
-            via: via.as_deref(),
-            timeout: timeout_ms,
+            via,
+            timeout: 10_000,
         };
-        let Reservation::New(op_id) = tx.cli_reserve(&req, &services.cipher).await? else {
-            tx.commit().await?;
-            let reply = json!({"ok":false,"status":"unknown","uncertain":true});
-            let record = work.registration(&services.cipher, &reply);
-            services
-                .store
-                .register_result(&services.job, &fence, &record)
-                .await?;
-            return Ok(Dispatch::Unknown);
+        let Reservation::New(id) = tx.cli_reserve(&req, c).await? else {
+            return Err(CoreError::UnknownEffect);
         };
-        tx.cli_bind_team_effect(&action, Some(&op_id), None, false)
+        tx.cli_bind_team_effect(action, Some(&id), None, false)
             .await?;
-        (op_id, "answer".into(), native_args, timeout_ms)
+        (id, "answer".into(), args, 10_000)
+    };
+    let frame = json!({"type":"cli.op","opId":id,"op":op,"args":args,"deadlineMs":timeout});
+    Ok(PreparedDelivery {
+        device: device.to_owned(),
+        socket: link.socket,
+        id,
+        frame,
+        timeout,
+    })
+}
+
+fn bot_outcome(id: &str, reply: &Value) -> Dispatch {
+    if reply["uncertain"] == true
+        || matches!(
+            reply["status"].as_str(),
+            Some("queued" | "unknown" | "uncertain")
+        )
+    {
+        Dispatch::Unknown
+    } else if reply["ok"] == true {
+        ok_dispatch(id, reply["data"].clone())
+    } else {
+        err_dispatch(
+            id,
+            reply["error"].as_str().unwrap_or("操作失败"),
+            reply["code"].as_str(),
+        )
+    }
+}
+
+async fn deliver_bot_effect(
+    services: &Services,
+    mut tx: core_store::postgres::PgWrite,
+    scope: &BotScope<'_>,
+    work: Option<core_store::domains::teams::Work>,
+    call: &Call,
+) -> Result<Dispatch> {
+    let id = scope.request;
+    let c = &services.cipher;
+    let Some(work) = work else {
+        // A stale claim can close its request, while another attempt can
+        // still be pending. Only the stored receipt distinguishes the two.
+        let result = tx.team_bot_outcome(scope).await?;
+        tx.commit().await?;
+        return Ok(bot_outcome(id, &result));
+    };
+    let action = team_request(&work.operation);
+    if tx.cli_team_bound(&action).await? {
+        let proof = tx.cli_team_evidence(&action, c).await?;
+        tx.team_settle(c, &work, &proof).await?;
+        let result = tx.team_bot_outcome(scope).await?;
+        tx.commit().await?;
+        return Ok(bot_outcome(id, &result));
+    }
+    // D23 claim and D25 reservation commit together. Roll back partial D25
+    // state before releasing a dispatch or handing an approval to the owner.
+    tx.begin_item().await?;
+    let prepared = prepare_delivery(
+        services,
+        &mut tx,
+        &action,
+        scope.session,
+        work.operation["op"] == "bot-send",
+    )
+    .await;
+    let prepared = match tx.end_item(prepared).await? {
+        Ok(delivery) => delivery,
+        Err(err) => {
+            let result = error_to_dispatch(id, err);
+            let reply = match &result {
+                Dispatch::Delivered(r) => {
+                    json!({"ok":false,"notExecuted":true,"error":r.result["error"],"code":r.result["code"]})
+                }
+                _ => json!({"ok":false,"uncertain":true,"status":"unknown"}),
+            };
+            tx.team_settle(c, &work, &reply).await?;
+            tx.commit().await?;
+            return Ok(result);
+        }
     };
     let notify = services.hub.subscribe_receipts();
     tx.commit().await?;
-    let frame = json!({
-        "type": "cli.op",
-        "opId": op_id,
-        "op": op_name,
-        "args": op_args,
-        "deadlineMs": timeout_ms,
-    });
     let outcome = send_confirmed_and_wait(
         services,
-        (device, link.socket),
-        &op_id,
-        frame,
-        timeout_ms,
+        (&prepared.device, prepared.socket),
+        &prepared.id,
+        prepared.frame,
+        prepared.timeout,
         call,
         notify,
     )
     .await;
-    let fence = services.job.claim(&services.store, call).await?;
-    match outcome {
-        ConfirmedOutcome::Ok(v) => {
-            let mut reply = v;
-            reply["ok"] = json!(true);
-            let record = work.registration(&services.cipher, &reply);
-            services
-                .store
-                .register_result(&services.job, &fence, &record)
-                .await?;
-            let mut out = base_output;
-            if kind == "approve" {
-                out = json!({
-                    "approved": work.operation["decision"] == "allow",
-                    "key": session_key_str,
-                    "requestId": work.operation["requestId"],
-                    "verdict": work.operation["decision"],
-                });
-                if !work.operation["dispatchId"].is_null() {
-                    out["dispatchId"] = work.operation["dispatchId"].clone();
-                }
-            } else if let Some(obj) = out.as_object_mut() {
-                obj.remove("queued");
-            }
-            Ok(ok_dispatch(&call_id, out))
+    let reply = match outcome {
+        ConfirmedOutcome::Ok(mut v) => {
+            v["ok"] = json!(true);
+            v
         }
         ConfirmedOutcome::Rejected { code, message } => {
-            let msg = if !message.trim().is_empty() && message != cli_error_code_str(code) {
-                message
-            } else {
+            let msg = if message.trim().is_empty() || message == cli_error_code_str(code) {
                 cli_error_text(code).to_owned()
+            } else {
+                message
             };
-            let reply = json!({
-                "ok": false,
-                "status": "failed",
-                "code": cli_error_code_str(code),
-                "error": msg,
-            });
-            let record = work.registration(&services.cipher, &reply);
-            services
-                .store
-                .register_result(&services.job, &fence, &record)
-                .await?;
-            Ok(err_dispatch(&call_id, msg, Some(cli_error_code_str(code))))
+            json!({"ok":false,"status":"failed","error":msg,"code":cli_error_code_str(code)})
         }
-        ConfirmedOutcome::PreSendFailed(err) => {
-            let public = err.public();
-            let reply = json!({
-                "ok": false,
-                "notExecuted": true,
-                "code": public.code,
-                "error": public.message,
-            });
-            let record = work.registration(&services.cipher, &reply);
-            services
-                .store
-                .register_result(&services.job, &fence, &record)
-                .await?;
-            Ok(err_dispatch(&call_id, public.message, public.code))
+        ConfirmedOutcome::PreSendFailed(e) => {
+            let p = e.public();
+            json!({"ok":false,"notExecuted":true,"error":p.message,"code":p.code})
         }
-        ConfirmedOutcome::Unknown => {
-            let reply = json!({"ok": false, "status": "unknown", "uncertain": true});
-            let record = work.registration(&services.cipher, &reply);
-            services
-                .store
-                .register_result(&services.job, &fence, &record)
-                .await?;
-            Ok(Dispatch::Unknown)
-        }
-    }
+        ConfirmedOutcome::Unknown => json!({"ok":false,"uncertain":true,"status":"unknown"}),
+    };
+    let fence = services.job.claim(&services.store, call).await?;
+    let record = work.registration(c, &reply);
+    services
+        .store
+        .register_result(&services.job, &fence, &record)
+        .await?;
+    let mut read = services.store.read(&services.job).await?;
+    Ok(bot_outcome(id, &read.team_bot_outcome(scope).await?))
 }
 
 pub(super) async fn send_or_review(
@@ -1011,17 +913,9 @@ pub(super) async fn send_or_review(
         Ok(v) => v,
         Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
     };
-    if res["ok"] != true {
-        // E.g. ConsentRequired wait committed by check_group_tool or uncertain cache.
+    if res["ok"] != true && res["data"]["queued"] != true {
         tx.commit().await?;
-        if res["uncertain"] == true || res["status"] == "unknown" {
-            return Ok(Dispatch::Unknown);
-        }
-        return Ok(err_dispatch(
-            &op.call_id,
-            res["error"].as_str().unwrap_or("操作失败"),
-            None,
-        ));
+        return Ok(bot_outcome(&op.call_id, &res));
     }
     let audit_detail = if is_send {
         let mut d = json!({
@@ -1051,7 +945,11 @@ pub(super) async fn send_or_review(
         audit_detail,
     )
     .await?;
-    let claimed = if needs_delivery {
+    if !needs_delivery || res["data"]["queued"] != true {
+        tx.commit().await?;
+        return Ok(bot_outcome(&op.call_id, &res));
+    }
+    let claimed = {
         tx.team_claim_bot_tool(
             &services.cipher,
             &info.bot_id,
@@ -1061,15 +959,8 @@ pub(super) async fn send_or_review(
             paused,
         )
         .await?
-    } else {
-        None
     };
-    tx.commit().await?;
-    let output = res["data"].clone();
-    match claimed {
-        Some(work) => deliver_bot_effect(services, work, output, call).await,
-        None => Ok(ok_dispatch(&op.call_id, output)),
-    }
+    deliver_bot_effect(services, tx, &scope, claimed, call).await
 }
 
 pub(super) async fn approve(services: &Services, op: &Operation, call: &Call) -> Result<Dispatch> {
@@ -1118,8 +1009,12 @@ pub(super) async fn approve(services: &Services, op: &Operation, call: &Call) ->
         Ok(v) => v,
         Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
     };
-    let claimed = if verdict != "escalate" {
-        tx.team_claim_bot_tool(
+    if res["uncertain"] != true || verdict == "escalate" {
+        tx.commit().await?;
+        return Ok(bot_outcome(&op.call_id, &res));
+    }
+    let claimed = tx
+        .team_claim_bot_tool(
             &services.cipher,
             &info.bot_id,
             &info.conversation_id,
@@ -1127,25 +1022,8 @@ pub(super) async fn approve(services: &Services, op: &Operation, call: &Call) ->
             "approve",
             paused,
         )
-        .await?
-    } else {
-        None
-    };
-    tx.commit().await?;
-    if let Some(work) = claimed {
-        return deliver_bot_effect(services, work, res["data"].clone(), call).await;
-    }
-    if res["ok"] == true {
-        return Ok(ok_dispatch(&op.call_id, res["data"].clone()));
-    }
-    if res["uncertain"] == true || res["status"] == "unknown" {
-        return Ok(Dispatch::Unknown);
-    }
-    Ok(err_dispatch(
-        &op.call_id,
-        res["error"].as_str().unwrap_or("审批失败"),
-        None,
-    ))
+        .await?;
+    deliver_bot_effect(services, tx, &scope, claimed, call).await
 }
 
 pub(super) async fn interrupt(
