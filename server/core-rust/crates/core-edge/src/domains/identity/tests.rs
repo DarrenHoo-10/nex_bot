@@ -20,6 +20,7 @@ mod contention;
 mod csp;
 mod delivery;
 mod resolution;
+mod service_auth;
 struct Dependencies;
 impl Devices for Dependencies {
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {

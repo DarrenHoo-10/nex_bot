@@ -8,9 +8,11 @@ use core_store::{Store, WriteTx};
 use core_wire::{domains::sync_push::Binding, public::LegacyResponse};
 
 pub const ROUTES: &[Route] = &[];
+pub(crate) const BIND: &str = "/internal/push/bind";
+pub(crate) const CHECK: &str = "/internal/push/check";
 pub const INTERNAL_ROUTES: &[Route] = &[
-    Route::new("/internal/push/bind", Timeout::Normal, || post(binding)),
-    Route::new("/internal/push/check", Timeout::Normal, || post(check)).authenticate_only(),
+    Route::new(BIND, Timeout::Normal, || post(binding)),
+    Route::new(CHECK, Timeout::Normal, || post(check)).authenticate_only(),
 ];
 async fn binding(
     State(state): State<AppState>,
@@ -18,8 +20,8 @@ async fn binding(
     Required(fence): Required<WriteFence>,
     input: LegacyJson<Binding>,
 ) -> Result<Response, ApiError> {
+    authorize(&ctx, &input)?;
     let b = input.value;
-    authorize(&ctx, &b)?;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
     let current = tx.push_binding(&b, true).await?;
     tx.commit().await?;
@@ -30,7 +32,7 @@ async fn check(
     Required(ctx): Required<WorkspaceContext>,
     input: LegacyJson<Binding>,
 ) -> Result<Response, ApiError> {
-    authorize(&ctx, &input.value)?;
+    authorize(&ctx, &input)?;
     let current = state
         .store()?
         .read(&ctx)
@@ -39,7 +41,9 @@ async fn check(
         .await?;
     answer(current)
 }
-fn authorize(ctx: &WorkspaceContext, b: &Binding) -> Result<(), ApiError> {
+fn authorize(ctx: &WorkspaceContext, input: &LegacyJson<Binding>) -> Result<(), ApiError> {
+    super::identity::check_service_body(ctx, &input.raw)?;
+    let b = &input.value;
     // D02 derives this capability from the signed sending workspace, never the body.
     if !ctx.capabilities().contains(&format!("push:{}", b.target)) {
         return Err(CoreError::Forbidden.into());

@@ -18,17 +18,16 @@ pub struct Cutover {
 }
 
 pub const ROUTES: &[Route] = &[];
+pub(crate) const REGISTRY: &str = "/internal/wecom/registry";
 pub const INTERNAL_ROUTES: &[Route] =
-    &[Route::new("/internal/wecom/registry", Timeout::Normal, || {
-        post(registry)
-    })
-    .authenticate_only()];
+    &[Route::new(REGISTRY, Timeout::Normal, || post(registry)).authenticate_only()];
 async fn registry(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     Required(call): Required<Call>,
     input: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
+    super::identity::check_service_body(&ctx, &input.raw)?;
     let Principal::Callback(peer) = ctx.principal() else {
         return Err(CoreError::Forbidden.into());
     };
