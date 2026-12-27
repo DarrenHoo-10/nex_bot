@@ -988,98 +988,55 @@ async fn bridge_round_and_routine_reads_scope_the_requested_transcript() {
 
 use contracts::external_bots as external;
 #[allow(unused_variables)]
-impl bridge::MailServices for Fake {
-    fn directory<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        change: external::Directory<'a>,
-    ) -> Pending<'a, ()> {
+impl<T: Send> bridge::MailQueries<T> for Fake {
+    fn organization_task<'a>(&'a self, _: &'a mut T, _: &'a str) -> Pending<'a, Option<String>> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
-    fn lifecycle<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        change: external::Lifecycle<'a>,
-    ) -> Pending<'a, Option<external::Created>> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn machine<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        hashed: &'a str,
-    ) -> Pending<'a, Option<(String, String)>> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn device<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        id: &'a str,
-    ) -> Pending<'a, Option<external::Device>> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn group_workers<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        roots: &'a [String],
-    ) -> Pending<'a, Vec<String>> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn organization_task<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-    ) -> Pending<'a, Option<String>> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn attachment_name<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        session: &'a str,
-        id: &'a str,
-    ) -> Pending<'a, Option<String>> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn files<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        ids: &'a [String],
-    ) -> Pending<'a, HashMap<String, Vec<external::DmFile>>> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn bind<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        id: &'a str,
-        files: &'a [String],
-    ) -> Pending<'a, ()> {
-        Box::pin(async { Err(CoreError::MissingService) })
-    }
-    fn organize<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        chat: &'a str,
-        limit: i64,
-        answer: Option<&'a Value>,
-    ) -> Pending<'a, Value> {
+    fn device<'a>(&'a self, tx: &'a mut T, id: &'a str) -> Pending<'a, Option<external::Device>> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
     fn resource<'a>(
         &'a self,
-        tx: &'a mut PgWrite,
-        r: external::Resource<'a>,
+        _: &'a mut T,
+        _: external::Resource<'a>,
     ) -> Pending<'a, external::Response> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
     fn result<'a>(
         &'a self,
-        tx: &'a mut PgWrite,
-        actor: &'a external::Bot,
-        receipt: &'a str,
+        _: &'a mut T,
+        _: &'a external::Bot,
+        _: &'a str,
     ) -> Pending<'a, external::Response> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+}
+impl bridge::MailServices for Fake {
+    fn directory<'a>(&'a self, _: &'a mut PgWrite, _: external::Directory<'a>) -> Pending<'a, ()> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn lifecycle<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: external::Lifecycle<'a>,
+    ) -> Pending<'a, Option<external::Created>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn machine<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+    ) -> Pending<'a, Option<(String, String)>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn organize<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: i64,
+        _: Option<&'a Value>,
+    ) -> Pending<'a, Value> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
 }
@@ -1094,7 +1051,7 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
         internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
         public::RouteId,
     };
-    use external::{Mail as _, MailReader as _};
+    use external::{DmRole, ExternalReader, Mail, MailReader, Publish};
     struct Fixture(WorkspaceId);
     impl GrantVerifier for Fixture {
         async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
@@ -1112,7 +1069,9 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
     }
     isolated(|db|async move{
         let d=driver(&db).await;
-        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'outside','personal','fixture','active')").await;
+        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'outside','personal','fixture','active');
+            INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,created_at,name,mime,size)
+             VALUES(app.current_wid(),'file','outside','ext-bot:outside',1,'test.txt','text/plain',12)").await;
         let raw=serde_json::to_vec(&RouteEnvelope{version:ROUTE_VERSION,wid:db.wid,target:Target::Workspace,route:"POST /fixture".into(),session_id:None,
             session_version:None,cut_epoch:1,request_id:uuid::Uuid::new_v4(),deadline:i64::MAX,nonce:"test".into()}).unwrap();
         let ctx=Fixture(db.wid).check(SignedEnvelope{raw:&raw,signature:b"fixture"},"POST",RouteId("/fixture"),&call()).await.unwrap();
@@ -1121,14 +1080,46 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
         let service=bridge();
         assert!(tx.lock_inbox("b").await.is_err());
         assert!(matches!(service.unread(&mut tx,"b",0).await,Err(CoreError::Forbidden)));
+        assert!(matches!(service.read(&mut tx,"b",0,10).await,Err(CoreError::Forbidden)));
         let unread=service.unread(&mut tx,"outside",0).await.unwrap();
-        assert_eq!(unread.count,0);
+        assert_eq!((unread.count,unread.seq),(0,0));
+        assert!(matches!(service.start_mail(&mut tx,"outside","peer:source","外部消息").await, Err(CoreError::Forbidden)));
         let first=service.start_mail(&mut tx,"b","peer:source","外部消息").await.unwrap();
         let next=service.start_mail(&mut tx,"b","peer:source","外部消息").await.unwrap();
         assert_eq!(first.task_id,next.task_id);
+        assert_eq!(first.message_id,next.message_id);
+        assert_eq!(first.conversation_id,next.conversation_id);
         assert_ne!(first.task_id,"t");
         assert_ne!(first.conversation_id,"c");
+        assert!(matches!(service.start_mail(&mut tx,"b","peer:source","其他消息").await,Err(CoreError::InputMismatch)));
+        assert_eq!(service.attachment_name(&mut tx,"outside","ext-bot:b","file").await.unwrap(),None);
+        assert_eq!(service.attachment_name(&mut tx,"outside","ext-bot:outside","file").await.unwrap().as_deref(),Some("test.txt"));
+        let files=["file".into()];
+        let reply=||Publish{role:DmRole::Assistant,source:"ext-bot-reply:outside:1",content:"[test.txt](/api/attachments/file)",sender:Some("outside"),files:&files,session:Some("ext-bot:outside")};
+        assert!(matches!(service.publish(&mut tx,"b",reply()).await,Err(CoreError::Forbidden)));
+        let sent=service.publish(&mut tx,"outside",reply()).await.unwrap();
+        assert!(!sent.duplicate);
+        let duplicate=service.publish(&mut tx,"outside",reply()).await.unwrap();
+        assert!(duplicate.duplicate);
+        assert_eq!(sent.message_id,duplicate.message_id);
+        assert_eq!(sent.conversation_id,duplicate.conversation_id);
+        let rows=service.read(&mut tx,"outside",0,10).await.unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].content,"[test.txt](/api/attachments/file)");
+        assert_eq!(rows[0].files.len(),1);
+        assert_eq!(rows[0].files[0].id,"file");
+        assert_eq!(service.attachment_name(&mut tx,"outside","ext-bot:outside","file").await.unwrap(),None);
+        assert!(matches!(rows[0].role,DmRole::Assistant));
+        assert!(service.group_workers(&mut tx,&["unrelated".into()]).await.unwrap().is_empty());
         tx.commit().await.unwrap();
+        let mut read=d.store.read(&ctx).await.unwrap();
+        assert!(matches!(service.unread(&mut read,"b",0).await,Err(CoreError::Forbidden)));
+        assert_eq!(service.unread(&mut read,"outside",0).await.unwrap().count,0);
+        drop(read);
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        use core_domain::domains::jobs::Reader as _;
+        assert!(service.facts(&mut read,&first.conversation_id,Some(&first.task_id),None).await.unwrap().from_external_bot);
+        drop(read);
         let links:i64=sqlx::query_scalar("SELECT count(*) FROM app.agent_task_links WHERE origin='owner'").fetch_one(&db.admin).await.unwrap();
         assert_eq!(links,1);
     }).await;
@@ -1426,6 +1417,77 @@ async fn real_pi_does_not_receive_forwarded_topic_while_erasure_is_pending() {
         assert!(!request.contains("WITHDRAWN-PI"));
         assert!(request.contains("NEW-QUESTION"));
         assert_eq!(outcome.unwrap(),RunOutcome::Completed);
+    }).await;
+}
+
+#[tokio::test]
+async fn job_facts_trace_delegates_and_job_rounds_to_the_original_input() {
+    use contracts::jobs::Reader as _;
+    isolated(|db| async move {
+        let d=driver(&db).await;
+        let service=bridge();
+        d.claim(false).await;
+        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id)
+            SELECT app.current_wid(),c,'b','fixture','open','personal' FROM unnest(ARRAY['job','delegate','lost']) c;
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+            SELECT app.current_wid(),c,'b','fixture',c,'queued',100,101,'personal' FROM unnest(ARRAY['job','delegate','lost']) c;
+            INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
+             VALUES(app.current_wid(),'j','b','job','t','job','{}','job',1);
+            INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+                run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+             VALUES(app.current_wid(),'job-run','job','personal','fixture','job','b','job-session',1,'worker','model',1,'model','active',100);
+            INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+                assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+             VALUES(app.current_wid(),'call','job','job-run','personal','fixture','job','b','job-session','entry','provider',
+                'agent.delegate','1','connector','b','{}','{}',repeat('a',64),'executing',100);
+            INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,created_at)
+             VALUES(app.current_wid(),'a','call','job','b','b','delegate','delegate','job',1,'running','{}',1);").await;
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        assert_eq!(service.worker_tasks(&mut read).await.unwrap(),["t"]);
+        let owner = service.context(&mut read,"t").await.unwrap();
+        assert!(owner.private && !owner.from_external_bot);
+        assert!(service.facts(&mut read,"lost",Some("lost"),None).await.unwrap().from_external_bot);
+        for id in ["job","delegate"] {
+            assert!(!service.facts(&mut read,id,Some(id),None).await.unwrap().from_external_bot);
+        }
+        drop(read);
+        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+             SELECT wid,'external',workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,'ext-bot:peer:request',2,'steer',content_json,request_hash,'accepted',101
+             FROM app.conversation_inputs WHERE id='i'").await;
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        let external = service.context(&mut read,"t").await.unwrap();
+        assert!(!external.private && external.from_external_bot);
+        for id in ["job","delegate"] {
+            assert!(service.facts(&mut read,id,Some(id),None).await.unwrap().from_external_bot);
+        }
+        drop(read);
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.agent_jobs SET origin_task_id='delegate' WHERE id='j'").await;
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        assert!(service.facts(&mut read,"job",Some("job"),None).await.unwrap().from_external_bot);
+    }).await;
+}
+
+#[tokio::test]
+async fn group_exclusions_cover_workers_and_late_device_receipts() {
+    use external::ExternalReader as _;
+    isolated(|db| async move {
+        let d=driver(&db).await;
+        let service=bridge();
+        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+            VALUES(app.current_wid(),'r','dev:pi:lead','dev','work','/src','{}','active',1,50);
+            INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+            VALUES(app.current_wid(),'w','r','pi-1','pi','dev','dev:pi:worker','/src','default','active',2,30);
+            INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,title,spec,status,created_at,updated_at)
+            VALUES(app.current_wid(),'sub','r','w','title','spec','running',3,4);
+            INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,start_op_id,status,created_at,updated_at)
+            VALUES(app.current_wid(),'send','sub','w','op','running',3,4);
+            INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+            VALUES(app.current_wid(),'op','dev','dev:pi:late','start','{}','succeeded','fixture',3);").await;
+        let mut read=d.store.read(&d.ctx).await.unwrap();
+        assert!(service.group_workers(&mut read,&["dev:pi:other".into()]).await.unwrap().is_empty());
+        let mut hidden=service.group_workers(&mut read,&["dev:pi:lead".into()]).await.unwrap();
+        hidden.sort();
+        assert_eq!(hidden,["dev:pi:late","dev:pi:worker"]);
     }).await;
 }
 
