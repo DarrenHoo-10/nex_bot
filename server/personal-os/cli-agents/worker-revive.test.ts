@@ -87,6 +87,7 @@ function seed(
     dispatchStatus?: string;
     replaced?: boolean;
     gatePhase?: string;
+    gatePending?: string;
     gateRole?: "implementer" | "reviewer";
     failedAtMsAgo?: number;
   } = {},
@@ -122,8 +123,8 @@ function seed(
     const implementer = opts.gateRole === "reviewer" ? "w2" : "w1";
     const reviewer = opts.gateRole === "reviewer" ? "w1" : "w2";
     store.run(
-      "INSERT INTO cli_team_reviews (run_id, implementer, reviewer, phase, round, max_rounds, updated_at) VALUES ('run1', ?, ?, ?, 1, 3, ?)",
-      implementer, reviewer, opts.gatePhase, now,
+      "INSERT INTO cli_team_reviews (run_id, implementer, reviewer, phase, pending_phase, round, max_rounds, updated_at) VALUES ('run1', ?, ?, ?, ?, 1, 3, ?)",
+      implementer, reviewer, opts.gatePhase, opts.gatePending ?? null, now,
     );
   }
 }
@@ -228,6 +229,19 @@ describe("sweep reconciliation of failed workers", () => {
     syncSession(implementing, WORKER_REF, freshRunning());
     sweep(implementing);
     expect(workerStatus(implementing)).toBe("active");
+  });
+
+  it("a terminal gate with a lingering pending_phase never revives", async () => {
+    const sweepCase = await fixture();
+    seed(sweepCase, { gatePhase: "failed", gatePending: "implementing" });
+    syncSession(sweepCase, WORKER_REF, freshRunning());
+    sweep(sweepCase);
+    expect(workerStatus(sweepCase)).toBe("failed");
+
+    const selfOpCase = await fixture();
+    seed(selfOpCase, { gatePhase: "cancelled", gatePending: "implementing" });
+    await teams(selfOpCase).handleCall(DEV, WORKER_REF, "note", { text: "还在" });
+    expect(workerStatus(selfOpCase)).toBe("failed");
   });
 
   it("never revives stopped workers or rows of finished runs", async () => {

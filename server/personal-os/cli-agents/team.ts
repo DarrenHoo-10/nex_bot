@@ -8552,12 +8552,14 @@ export class CliAgentTeamScheduler {
     return this.store.transaction(() => {
       const gate = reviewFor(this.store, workerId);
       if (gate) {
+        // A terminal gate is history even when `pending_phase` still names a live stage
+        // (endReviewTx does not clear it): only decide/accept/replace settle those rows.
+        if (terminal(gate)) return false;
         // Only the member whose turn it currently is may follow liveness evidence back:
         // the implementer while implementing/fixing, the reviewer while reviewing.
-        // Waiting, needs_decision (a failed reviewer awaiting the lead's call) and
-        // terminal phases belong to the review state machine — decide/accept/replace
-        // must settle those rows, or `nex done` deadlocks on a running orphan task.
-        const phase = String(gate.pending_phase ?? gate.phase);
+        // Waiting and needs_decision (a failed reviewer awaiting the lead's call) belong
+        // to the review state machine, so `pending_phase` only counts on needs_decision.
+        const phase = String(gate.phase === "needs_decision" ? gate.pending_phase ?? gate.phase : gate.phase);
         const mine = String(gate.implementer) === workerId
           ? phase === "implementing" || phase === "fixing"
           : String(gate.reviewer) === workerId && phase === "reviewing";
@@ -8633,7 +8635,8 @@ export class CliAgentTeamScheduler {
            AND w.session_key IS NOT NULL
            AND (NOT EXISTS (SELECT 1 FROM cli_team_reviews g WHERE g.implementer=w.id OR g.reviewer=w.id)
                 OR EXISTS (SELECT 1 FROM cli_team_reviews g
-                           WHERE (g.implementer=w.id AND COALESCE(g.pending_phase, g.phase) IN ('implementing','fixing'))
+                           WHERE (g.implementer=w.id AND (g.phase IN ('implementing','fixing')
+                                   OR (g.phase='needs_decision' AND g.pending_phase IN ('implementing','fixing'))))
                               OR (g.reviewer=w.id AND g.phase='reviewing')))`);
       const revivedRuns = new Set<string>();
       for (const row of stale) {
