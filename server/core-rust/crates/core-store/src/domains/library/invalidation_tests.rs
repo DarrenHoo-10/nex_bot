@@ -320,7 +320,8 @@ async fn nested_d27_chunk_cleanup_preserves_chapter_keys_for_source_withdrawal()
               source_json,status,created_at,updated_at,version,book_id,summary,access_level)
               SELECT app.current_wid(),k,'personal','local-owner','workspace','title',k,repeat('a',64),
               '{}','active',1,1,1,'book','prior','L1'
-              FROM unnest(ARRAY['keep','one','two','hard','archive']) k;
+              FROM unnest(ARRAY['keep','one','two','hard','recoverable']) k;
+            INSERT INTO app.memory_content VALUES(app.current_wid(),'recoverable','original body');
             INSERT INTO app.document_chunks SELECT wid,id,0,'',1,1,'body','h',1 FROM app.memory_documents;
             INSERT INTO app.library_page_catalog SELECT wid,id,book_id,scope,version,
               jsonb_build_object('chapters',jsonb_build_array(jsonb_build_object('id','prev:'||id))) FROM app.memory_documents;
@@ -328,14 +329,17 @@ async fn nested_d27_chunk_cleanup_preserves_chapter_keys_for_source_withdrawal()
               SELECT wid,'prev:'||id,book_id,true FROM app.memory_documents;
             DELETE FROM app.memory_documents WHERE id='hard';
             UPDATE app.memory_documents SET status='deleted' WHERE id='one';
-            UPDATE app.memory_documents SET status=CASE WHEN id='two' THEN 'deleted' ELSE 'archived' END
-              WHERE id IN ('two','archive');
+            UPDATE app.memory_documents SET status='deleted' WHERE id IN ('two','recoverable');
         ").await;
         let counts:(i64,i64,i64,String)=sqlx::query_as(
             "SELECT (SELECT count(*) FROM app.library_page_catalog),
               (SELECT count(*) FROM app.document_chunks),count(*),min(chapter_id) FROM app.library_reading")
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(counts,(1,1,1,"prev:keep".into()));
+        // D27 has only active/deleted. Recovery depends on the retained body.
+        let original:String=sqlx::query_scalar("SELECT content FROM app.memory_content WHERE document_id='recoverable'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(original,"original body");
         db.seed(&store,&ctx,&fence,"DELETE FROM app.document_chunks WHERE document_id='keep'").await;
         let left:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_page_catalog")
             .fetch_one(&db.admin).await.unwrap();

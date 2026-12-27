@@ -1,18 +1,11 @@
 use super::*;
 
-/// The baseline D26 Snapshot still lacks owner_user_id. Ship the owner and
-/// data together so the caller never needs to infer it from the first page.
+/// Retain the original D27 snapshot envelope for existing memory clients.
 pub struct LibrarySnapshot {
     pub owner_user_id: String,
     pub source: Snapshot,
 }
-pub struct PageVector {
-    pub id: String,
-    pub model: String,
-    pub dims: usize,
-    pub digest: String,
-    pub bytes: Vec<u8>,
-}
+pub use lib::search::PageVector;
 
 pub(super) fn page_visibility(device: bool) -> String {
     let device = if device {
