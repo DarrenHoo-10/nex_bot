@@ -116,19 +116,14 @@ pub(super) fn stopped_accounts(
 pub(super) fn tombstones(data: &Path, issuer: &str) -> Result<BTreeSet<String>> {
     let path = data.join("core.db");
     files::live_database(&path)?;
-    let core = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    tombstones_mode(data, issuer, true)
+}
+pub(super) fn tombstones_mode(data: &Path, issuer: &str, closed: bool) -> Result<BTreeSet<String>> {
+    node_db::query(
+        &data.join("core.db"),
+        node_db::Query::Deleted(issuer.into()),
+        closed,
     )
-    .map_err(|_| Failure::Restore)?;
-    let mut stmt = core
-        .prepare("SELECT subject FROM deleted_subjects WHERE issuer=?")
-        .map_err(|_| Failure::Restore)?;
-    let rows = stmt
-        .query_map([issuer], |row| row.get::<_, String>(0))
-        .map_err(|_| Failure::Restore)?;
-    rows.map(|row| workspace_key(issuer, &row.map_err(|_| Failure::Restore)?))
-        .collect()
 }
 fn intent(p: &Path, id: &str, issuer: &str) -> Result<bool> {
     let value: Value = files::json(p)?;
@@ -167,7 +162,10 @@ fn checked_marker<'a>(
     Ok((id, confirmed))
 }
 pub(super) fn check_accounts(data: &Path, issuer: &str) -> Result<()> {
-    let deleted = tombstones(data, issuer)?;
+    check_accounts_mode(data, issuer, true)
+}
+pub(super) fn check_accounts_mode(data: &Path, issuer: &str, closed: bool) -> Result<()> {
+    let deleted = tombstones_mode(data, issuer, closed)?;
     let live = data.join("account-workspaces");
     let trash = data.join("deleted-workspaces");
     for name in entries(&live)? {
@@ -213,7 +211,12 @@ fn publish(src: &Path, dst: &Path, owner: &Path) -> Result<()> {
     if regular(dst)? && files::hash(src)? == files::live_hash(dst)? {
         return Ok(());
     }
-    let stage = parent.join(Uuid::new_v4().to_string());
+    // Prepare outside the GUI-owned data tree and transfer ownership before
+    // atomic publication. A cross-volume install must fail without a partial file.
+    let stage = src
+        .parent()
+        .ok_or(Failure::Permission)?
+        .join(Uuid::new_v4().to_string());
     let _cleanup = files::Temporary::file(stage.clone());
     files::copy(src, &stage)?;
     match_owner(owner, &stage)?;
@@ -254,8 +257,7 @@ fn process_intents(candidate: &Path, data: &Path, issuer: &str, apply: bool) -> 
         return Err(Failure::Isolation);
     }
     if !real_dir(&trash)? && apply {
-        files::directory(&trash)?;
-        match_owner(data, &trash)?;
+        node_db::query::<()>(&data.join("core.db"), node_db::Query::Trash, false)?;
     }
     let deleted = tombstones(candidate, issuer)?;
     for name in entries(&intents)? {
@@ -289,18 +291,7 @@ pub(crate) fn check_db(path: &Path) -> Result<()> {
     integrity(path)
 }
 fn integrity(path: &Path) -> Result<()> {
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        if regular(Path::new(&name))? {
-            return Err(Failure::Restore);
-        }
-    }
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| Failure::Restore)?;
+    let db = node_db::immutable(path)?;
     let ok: String = db
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .map_err(|_| Failure::Restore)?;

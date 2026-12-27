@@ -114,10 +114,7 @@ fn source(path: &Path, full_check: bool) -> Result<Connection> {
             return Err(Error::Source);
         }
     }
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let db = crate::switch::node_db::immutable(path).map_err(|_| Error::Source)?;
     db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN")?;
     if full_check && db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? != "ok"
     {

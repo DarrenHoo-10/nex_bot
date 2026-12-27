@@ -101,7 +101,19 @@ pub(crate) fn write_as(dest: &Path, source: &Path, data: &[u8]) -> Result<()> {
             return Err(Failure::Stale);
         }
     }
-    let stage = parent.join(Uuid::new_v4().to_string());
+    let staging =
+        if source.parent().is_some_and(|p| p.ends_with("legacy")) && !node_db::local(source)? {
+            let control = source
+                .parent()
+                .and_then(Path::parent)
+                .ok_or(Failure::Permission)?
+                .join("control");
+            files::private(&control, true)?;
+            control
+        } else {
+            parent.to_owned()
+        };
+    let stage = staging.join(Uuid::new_v4().to_string());
     let _temp = files::Temporary::file(stage.clone());
     let mut f = files::create(&stage)?;
     f.write_all(data).map_err(|_| Failure::Disk)?;

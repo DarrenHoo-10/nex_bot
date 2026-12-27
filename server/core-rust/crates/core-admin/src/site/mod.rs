@@ -296,7 +296,7 @@ impl Operations {
             && !s.accounts.is_empty()
             && matches!(s.next, Step::Backup | Step::Preflight)
         {
-            accounts::remaining(&self.data, &self.issuer, &s.accounts)?
+            accounts::online_remaining(&self.data, &self.issuer, &s.accounts)?
         } else {
             s.expected_accounts().clone()
         };
@@ -316,6 +316,11 @@ pub(crate) fn returned_accounts(
     s: &State,
 ) -> Result<Accounts> {
     let ops = Operations::load(root, site)?;
+    if candidate == ops.data {
+        for name in ["core.db", "runtime.db"] {
+            backup::checkpoint(&candidate.join(name))?;
+        }
+    }
     accounts::remaining(candidate, &ops.issuer, &s.accounts)
 }
 
@@ -395,6 +400,9 @@ fn execute(args: &[OsString]) -> Result<Value> {
     session.dispatch()
 }
 fn entry(args: &[OsString]) -> ExitCode {
+    if matches!(args, [verb] if verb=="node-sqlite") {
+        return node_db::worker();
+    }
     match execute(args) {
         Ok(value) => {
             println!("{value}");

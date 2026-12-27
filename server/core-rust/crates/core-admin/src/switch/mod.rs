@@ -8,6 +8,7 @@ mod engine;
 mod evidence;
 pub(crate) mod files;
 mod journal;
+pub(crate) mod node_db;
 pub mod postgres;
 pub mod protections;
 pub use protections::{ProtectionDir, ProtectionDirs};

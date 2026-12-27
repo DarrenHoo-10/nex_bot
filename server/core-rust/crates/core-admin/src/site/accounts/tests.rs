@@ -300,3 +300,44 @@ fn projection_removes_only_checkpointed_sidecars() {
     projection_source(&db).unwrap();
     assert!(!wal.exists() && !shm.exists());
 }
+
+#[test]
+fn wal_sources_are_read_after_checkpoint_without_new_sidecars() {
+    let x = Sample::new();
+    x.add(3);
+    let dirs = [x.data(), x.dir(3)];
+    for dir in &dirs {
+        for name in ["core.db", "runtime.db"] {
+            let file = dir.join(name);
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE wal_probe(k); INSERT INTO wal_probe VALUES(7)").unwrap();
+            assert!(node_db::immutable(&file).is_err());
+        }
+    }
+    let mut s = x.prepared();
+    x.stop(&mut s).unwrap();
+    let before = |dir: &Path| -> BTreeSet<_> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    };
+    for dir in &dirs {
+        let list = before(dir);
+        for name in ["core.db", "runtime.db"] {
+            let file = dir.join(name);
+            let db = node_db::immutable(&file).unwrap();
+            assert_eq!(
+                db.query_row("SELECT k FROM wal_probe", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                7
+            );
+            let backup = x.tmp.path().join(Uuid::new_v4().to_string());
+            backup::copy_database(&file, &backup, true).unwrap();
+            for ext in ["-wal", "-shm", "-journal"] {
+                assert!(!dir.join(format!("{name}{ext}")).exists());
+            }
+        }
+        assert_eq!(list, before(dir));
+    }
+}

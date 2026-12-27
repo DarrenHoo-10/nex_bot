@@ -85,6 +85,9 @@ pub fn space(root: &Path) -> Result<(u64, u64)> {
 /// handles are gone. Do not silently take a stale main-file-only snapshot.
 pub(crate) fn checkpoint(path: &Path) -> Result<()> {
     live_database(path)?;
+    if !node_db::local(path)? {
+        return node_db::delegated(path, node_db::Query::Checkpoint, None).map(|_| ());
+    }
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
     let wal = Path::new(&wal);
@@ -121,8 +124,7 @@ pub(crate) fn checkpoint(path: &Path) -> Result<()> {
 }
 fn integrity(file: &Path) -> Result<()> {
     private(file, false)?;
-    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| Failure::Restore)?;
+    let db = node_db::immutable(file)?;
     let ok: String = db
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .map_err(|_| Failure::Restore)?;
@@ -140,16 +142,20 @@ fn integrity(file: &Path) -> Result<()> {
 }
 pub fn sqlite(src: &Path, dst: &Path) -> Result<()> {
     private(src, false)?;
-    copy_database(src, dst)
+    copy_database(src, dst, false)
 }
-fn copy_database(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_database(src: &Path, dst: &Path, closed: bool) -> Result<()> {
+    if !closed && !node_db::local(src)? {
+        node_db::delegated(src, node_db::Query::Copy, Some(dst))?;
+        return integrity(dst);
+    }
     create(dst)?;
     {
-        let from = Connection::open_with_flags(
-            src,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|_| Failure::Backup)?;
+        let from = if closed {
+            node_db::immutable(src)?
+        } else {
+            node_db::online(src)?
+        };
         from.busy_timeout(Duration::from_secs(2))
             .map_err(|_| Failure::Backup)?;
         let mut to = Connection::open_with_flags(dst, OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -351,10 +357,10 @@ impl Inventory {
                 if id.ends_with(".db") {
                     if **path == self.main || **path == self.runtime {
                         live_database(path)?;
-                        copy_database(path, &target)?;
+                        copy_database(path, &target, !full)?;
                     } else if let Some(id) = self.account_for(path) {
                         live_database(path)
-                            .and_then(|()| copy_database(path, &target))
+                            .and_then(|()| copy_database(path, &target, !full))
                             .map_err(|_| Failure::Account(id))?;
                     } else {
                         sqlite(path, &target)?

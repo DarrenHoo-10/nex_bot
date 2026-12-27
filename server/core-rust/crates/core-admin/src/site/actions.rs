@@ -40,7 +40,11 @@ impl Armed {
 impl Session<'_> {
     fn readiness(&self, dir: &Path) -> Result<()> {
         install::check_node_keys(&self.ops.data, &self.ops.vault, &self.ops.edge_root)?;
-        install::check_accounts(&self.ops.data, &self.ops.issuer)?;
+        if self.req.state.next == Preflight {
+            install::check_accounts_mode(&self.ops.data, &self.ops.issuer, false)?;
+        } else {
+            install::check_accounts(&self.ops.data, &self.ops.issuer)?;
+        }
         let mut ctx = self.context();
         ctx["candidate"] = json!(dir);
         ctx["vault"] = json!(self.ops.vault);

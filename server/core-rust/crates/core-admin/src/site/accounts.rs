@@ -1,7 +1,8 @@
 //! Enumerate only at preparation and after the Node stop proof. Later consumers
 //! must not infer approval by rediscovering directories on the live volume.
 use super::*;
-use rusqlite::{Connection, OpenFlags};
+#[cfg(test)]
+use rusqlite::Connection;
 use std::fs;
 
 fn legacy_id(key: &str) -> Uuid {
@@ -51,43 +52,29 @@ fn readable(dir: &Path, _uid: u32) -> Result<()> {
 }
 
 // Include committed WAL pages during preparation. Never create a missing DB.
-fn identity(dir: &Path, issuer: &str, key: &str, uid: u32) -> Result<String> {
+fn identity(dir: &Path, issuer: &str, key: &str, uid: u32, closed: bool) -> Result<String> {
     readable(dir, uid)?;
-    let db = Connection::open_with_flags(
-        dir.join("core.db"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|_| Failure::Isolation)?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
-        .map_err(|_| Failure::Isolation)?;
-    let mut query = db
-        .prepare(
-            "SELECT e.subject,w.core_id FROM identity_provider p
-        JOIN external_identities e ON p.external_identity_id=e.id AND p.base_url=e.issuer
-        JOIN workspaces w ON w.owner_user_id=e.user_id WHERE p.connected=1 AND e.status='active'
-        AND e.revoked_at IS NULL AND e.issuer=? AND w.status='active' AND w.id='personal'",
-        )
-        .map_err(|_| Failure::Isolation)?;
-    let mut rows = query
-        .query_map([issuer], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|_| Failure::Isolation)?;
-    let (subject, public) = rows
-        .next()
-        .ok_or(Failure::Isolation)?
-        .map_err(|_| Failure::Isolation)?;
-    if rows.next().is_some() {
-        return Err(Failure::Isolation);
+    if closed {
+        for db in ["core.db", "runtime.db"] {
+            backup::checkpoint(&dir.join(db))?;
+        }
     }
-    if public.is_empty() || subject.is_empty() || install::workspace_key(issuer, &subject)? != key {
+    let (actual, public): (String, String) = node_db::query(
+        &dir.join("core.db"),
+        node_db::Query::Owner(issuer.to_owned()),
+        closed,
+    )?;
+    if actual != key {
         return Err(Failure::Isolation);
     }
     Ok(public)
 }
 
 pub(super) fn scan(data: &Path, issuer: &str, primary: &str, uid: u32) -> Result<Accounts> {
-    let mut owners = BTreeSet::from([identity(data, issuer, primary, uid)?]);
+    scan_mode(data, issuer, primary, uid, false)
+}
+fn scan_mode(data: &Path, issuer: &str, primary: &str, uid: u32, closed: bool) -> Result<Accounts> {
+    let mut owners = BTreeSet::from([identity(data, issuer, primary, uid, closed)?]);
     let base = data.join("account-workspaces");
     directory(&base, uid)?;
     let mut found = Accounts::new();
@@ -102,7 +89,7 @@ pub(super) fn scan(data: &Path, issuer: &str, primary: &str, uid: u32) -> Result
         }
         let id = legacy_id(&key);
         let public =
-            identity(&entry.path(), issuer, &key, uid).map_err(|_| Failure::Account(id))?;
+            identity(&entry.path(), issuer, &key, uid, closed).map_err(|_| Failure::Account(id))?;
         if !owners.insert(public) || found.insert(id, key).is_some() {
             return Err(Failure::Account(id));
         }
@@ -111,7 +98,7 @@ pub(super) fn scan(data: &Path, issuer: &str, primary: &str, uid: u32) -> Result
 }
 
 pub(super) fn stopped(ops: &Operations, s: &mut State, dir: &Path) -> Result<()> {
-    let current = scan(&ops.data, &ops.issuer, &ops.primary_account, ops.uid)?;
+    let current = scan_mode(&ops.data, &ops.issuer, &ops.primary_account, ops.uid, true)?;
     // A vanished folder without a confirmed retirement is data loss, not
     // a valid change of membership. Never silently drop such a workspace.
     let active = remaining(&ops.data, &ops.issuer, s.preflight_accounts())?;
@@ -134,6 +121,12 @@ pub(super) fn require(data: &Path, uid: u32, accounts: &Accounts) -> Result<()> 
     Ok(())
 }
 
+pub(super) fn online_remaining(data: &Path, issuer: &str, accounts: &Accounts) -> Result<Accounts> {
+    let confirmed = install::tombstones_mode(data, issuer, false)?;
+    let mut expected = accounts.clone();
+    expected.retain(|_, key| !confirmed.contains(key));
+    Ok(expected)
+}
 pub(super) fn remaining(candidate: &Path, issuer: &str, accounts: &Accounts) -> Result<Accounts> {
     let confirmed = install::tombstones(candidate, issuer)?;
     let mut expected = accounts.clone();
