@@ -413,13 +413,17 @@ impl Run<'_> {
         }
         if matches!(r.op, Op::SendChat | Op::ReadChat) && r.object.starts_with("task:") {
             let auth = hash.ok_or(CoreError::Forbidden)?;
-            let view = self
-                .state
-                .store()?
-                .read(self.ctx)
-                .await?
-                .external_task_view(&self.svc, auth, r)
-                .await?;
+            // The first D25 read may collect ciphertext. Release its entire
+            // snapshot before decoding, then repeat the grant and task checks.
+            let view = core_store::domains::cli_sessions::TurnPass::read(|| async {
+                self.state
+                    .store()?
+                    .read(self.ctx)
+                    .await?
+                    .external_task_view(&self.svc, auth, r)
+                    .await
+            })
+            .await?;
             let mut tx = self.write().await?;
             let answer = tx.external_task_chat(&self.svc, auth, r, view).await?;
             tx.commit().await?;

@@ -1,6 +1,7 @@
 use super::*;
 use crate::http::jobs::{Job, Owner, Run, Schedule, Stop};
 use core_domain::domains::library::work::*;
+use core_store::domains::cli_sessions::TurnPass;
 use core_store::domains::library::{EmbeddingResult, PageOutcome, Ticket};
 use std::{
     collections::HashSet,
@@ -633,7 +634,8 @@ pub(super) async fn matters_write(
     mut inv: Inventory,
 ) -> Result<Option<Instant>> {
     let mut prep = Preparation::default();
-    let next = matters_pass(&r, revision, &mut inv, &mut prep).await?;
+    let turns = TurnPass::default();
+    let next = materialize(&turns, &r, revision, &mut inv, &mut prep).await?;
     let Some((stamp, batch)) = prep.request.take() else {
         return Ok(next);
     };
@@ -648,7 +650,25 @@ pub(super) async fn matters_write(
     let ids = loose_candidates(&mut read, &svc, &mut fresh, &batch).await?;
     drop(read);
     prep.loose = Some((stamp, ids));
-    matters_pass(&r, revision, &mut fresh, &mut prep).await
+    materialize(&turns, &r, revision, &mut fresh, &mut prep).await
+}
+
+// The pass commits any completed prefix and returns before D25 decrypts.
+// Re-enter through the normal workflow, authority and visibility checks.
+async fn materialize(
+    turns: &TurnPass,
+    r: &Run,
+    revision: (Uuid, i64),
+    inv: &mut Inventory,
+    prep: &mut Preparation,
+) -> Result<Option<Instant>> {
+    for _ in 0..=WRITE_BATCH {
+        let next = turns.scope(matters_pass(r, revision, inv, prep)).await?;
+        if !turns.finish().await? {
+            return Ok(next);
+        }
+    }
+    Ok(matters_next(true))
 }
 async fn matters_pass(
     r: &Run,
@@ -749,7 +769,22 @@ async fn matters_pass(
                     again = true;
                     break;
                 }
-                match organize(&mut tx, &svc, &w, inv, &c, (at, budget), prep).await? {
+                let outcome = match organize(&mut tx, &svc, &w, inv, &c, (at, budget), prep).await {
+                    Err(CoreError::Legacy {
+                        code: Some("cli_turn_preparation"),
+                        ..
+                    }) => Outcome::More,
+                    Err(CoreError::Legacy {
+                        code: Some("cli_turns_changed"),
+                        ..
+                    }) => {
+                        let flight = c.flight.as_ref().ok_or(CoreError::Invalid)?;
+                        tx.library_drop_flight(&c.key, flight, at).await?;
+                        Outcome::Idle
+                    }
+                    result => result?,
+                };
+                match outcome {
                     Outcome::Idle => break,
                     Outcome::Waiting(attempted) => {
                         budget -= attempted;
@@ -906,8 +941,7 @@ async fn organize(
     };
     let Some(mut batch) = w.0.turns(tx, &bounded).await? else {
         if reply.is_some() {
-            tx.library_progress(c, flight.end, at, false, Some("整理来源已撤回".into()))
-                .await?;
+            tx.library_drop_flight(&c.key, &flight, at).await?;
         }
         return Ok(Outcome::Idle);
     };
@@ -919,12 +953,17 @@ async fn organize(
             || batch.end(&bounded)? != flight.end
             || source_hash(&c.bot, &batch) != flight.source_hash
         {
-            tx.library_progress(c, flight.end, at, false, Some("整理来源已变化".into()))
-                .await?;
+            tx.library_drop_flight(&c.key, &flight, at).await?;
             return Ok(Outcome::Idle);
         }
     }
-    batch.end(c)?;
+    let end = batch.end(c)?;
+    if batch.turns.is_empty() {
+        // Advancing a filtered prefix is not a successful model run.
+        tx.library_progress(c, end, c.last_success, false, None)
+            .await?;
+        return Ok(Outcome::Applied(0));
+    }
     if prep.changed.contains(&batch.project)
         || (batch.project.is_empty() && !prep.changed.is_empty())
     {

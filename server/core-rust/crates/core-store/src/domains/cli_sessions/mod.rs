@@ -274,10 +274,12 @@ mod registration;
 pub use registration::{
     DeviceReply, RecordedReply, ResolvedRequest, StoppedAbandoned, TeamReceipts, TeamWake,
 };
+mod organizer;
 mod steering;
 mod teams;
 mod turns;
 pub use ops::*;
+pub use organizer::{OrganizerTurns, TurnPass};
 mod queue;
 pub use queue::*;
 mod events;
