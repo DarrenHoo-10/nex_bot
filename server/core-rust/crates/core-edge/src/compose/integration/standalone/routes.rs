@@ -348,6 +348,137 @@ impl Programs {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires the two local-compose binaries, PostgreSQL and Node 24"]
+async fn four_workspace_flows() {
+    isolated(|db| scenario(db, End::Flows)).await
+}
+
+impl Programs {
+    pub(in crate::compose::integration) async fn flows(
+        mut self,
+        public: SocketAddr,
+        internal: SocketAddr,
+        workspace: SocketAddr,
+    ) {
+        let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../pi-runner/test/substitute.ts");
+        let mut worker = self.worker.env("CORE_PI_RUNNER", script).spawn().unwrap();
+        listening(&mut worker, workspace).await;
+        let mut edge = self.edge.spawn().unwrap();
+        listening(&mut edge, internal).await;
+        listening(&mut edge, public).await;
+        let origin = format!("http://{public}");
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap();
+        let token = login(&client, &origin).await;
+        let post = |path: &str| client.post(format!("{origin}{path}")).bearer_auth(&token);
+        let get = |path: &str| client.get(format!("{origin}{path}")).bearer_auth(&token);
+        let bot = post("/api/bots")
+            .json(&json!({"name":"Standalone","instructions":"Reply to messages"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let bot = bot["id"].as_str().unwrap();
+        eprintln!("FLOW login ok");
+        let upload = post("/api/attachments")
+            .json(&json!({"name":"ping.txt","botId":bot,"data":"cGluZw=="}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let id = upload["id"].as_str().unwrap();
+        let file = get(&format!("/api/attachments/{id}"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(file.bytes().await.unwrap().as_ref(), b"ping");
+        eprintln!("FLOW attachment ok");
+        let mut events = get("/api/events")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut pending = Vec::new();
+        let before = change_cursor(&mut events, &mut pending).await;
+        let todo=post("/api/todos/save").json(&json!({"id":"exercise","version":0,"title":"Observe event","priority":"普通","owner":"me","date":null,"steps":[]}))
+            .send().await.unwrap().error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(todo["id"], "exercise");
+        timeout(Duration::from_secs(10), async {
+            while change_cursor(&mut events, &mut pending).await <= before {}
+        })
+        .await
+        .unwrap();
+        let list = get("/api/todos")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["id"] == "exercise")
+        );
+        eprintln!("FLOW todo and SSE ok");
+        let send = post("/api/agents/input")
+            .json(&json!({"botId":bot,"text":"Fixture message","clientId":"flow-1"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(send.status(), 202);
+        let submitted = send.json::<Value>().await.unwrap();
+        assert!(submitted["taskId"].is_string());
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let history = get(&format!("/api/agents/messages?bot={bot}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                if history["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["role"] == "assistant" && v["content"] == "stub after start")
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("runner reply unavailable");
+        eprintln!("FLOW message and runner reply ok");
+        edge.kill().await.unwrap();
+        worker.kill().await.unwrap();
+    }
+}
+
 fn expected_external(path: &str) -> u16 {
     let path = path.strip_prefix("/api/ext/v1/").unwrap();
     match path {

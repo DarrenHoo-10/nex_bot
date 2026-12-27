@@ -175,6 +175,7 @@ mod standalone;
 enum End {
     Collector,
     Occupied,
+    Flows,
     Processes(compare::Peer),
     Compare(compare::Peer),
     Logout,
@@ -405,6 +406,20 @@ async fn scenario(db: Database, end: End) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    if matches!(end, End::Flows) {
+        let key = std::fs::read(dir.key("workspace")).unwrap();
+        let cipher = WorkspaceCipher::from_root(&key, None).unwrap();
+        let encrypted = cipher.encrypt(&Uuid::new_v4().to_string()).unwrap();
+        db.seed(&db.other,&wctx,&wf,&format!("INSERT INTO app.secrets(wid,id,ciphertext) VALUES(app.current_wid(),'fixture-model','{encrypted}');
+            INSERT INTO app.model_connections(wid,id,workspace_id,owner_user_id,display_name,provider_id,endpoint,default_model,credential_ref,status,is_default,created_at)
+            VALUES(app.current_wid(),'fixture','personal','local-owner','Model test','openai','https://model.example.invalid/v1','mock','fixture-model','active',true,1)")).await;
+        drop((public, internal, workspace));
+        let programs = standalone::Programs::new(&db, &dir, &cfg, addr, callback).await;
+        programs.flows(addr, callback, w).await;
+        old_server.abort();
+        upstream.abort();
+        return;
+    }
     if let End::Processes(peer) = &end {
         let programs = standalone::Programs::new(&db, &dir, &cfg, addr, callback).await;
         drop((public, internal, workspace));
@@ -873,7 +888,7 @@ async fn scenario(db: Database, end: End) {
     }
     match end {
         End::Collector => {}
-        End::Occupied | End::Processes(_) => unreachable!(),
+        End::Occupied | End::Processes(_) | End::Flows => unreachable!(),
         End::Rotate => {
             // Simulate losing the wake after the receipt was committed. Only
             // the repeated control message should prompt an immediate recheck.

@@ -65,13 +65,19 @@ impl Programs {
     ) -> Self {
         let edge_file = dir.0.join("edge.json");
         let worker_file = dir.0.join("worker.json");
+        let key = dir.0.join("workspace");
+        let key = if key.exists() {
+            key
+        } else {
+            dir.key("workspace")
+        };
         std::fs::write(&edge_file, serde_json::to_vec(cfg).unwrap()).unwrap();
         std::fs::write(
             &worker_file,
             json!({
                 "wid":cfg.primary, "cut_id":db.cut, "cut_epoch":1, "core_id":cfg.core_id,
                 "workspace_core_id":"personal","origin":cfg.origin,"incoming":cfg.g_to_w,
-                "outgoing":cfg.w_to_g,"bridge":cfg.bridge,"workspace_key":dir.key("workspace"),
+                "outgoing":cfg.w_to_g,"bridge":cfg.bridge,"workspace_key":key,
                 "edge_internal":internal, "protection":cfg.protection,
             })
             .to_string(),
