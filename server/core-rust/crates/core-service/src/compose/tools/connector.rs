@@ -608,6 +608,8 @@ mod tests {
     #[derive(Default)]
     struct FakeTransport {
         fail_after_dispatch: AtomicBool,
+        next_status: std::sync::atomic::AtomicU16,
+        non_object_body: AtomicBool,
         seen: Mutex<Vec<String>>,
     }
     impl Transport for FakeTransport {
@@ -617,6 +619,21 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(format!("{} {}", req.method, req.url));
+                let status = self.next_status.swap(0, Ordering::SeqCst);
+                if status != 0 {
+                    return Ok(Reply {
+                        status,
+                        body: Value::Null,
+                        modified: String::new(),
+                    });
+                }
+                if self.non_object_body.swap(false, Ordering::SeqCst) {
+                    return Ok(Reply {
+                        status: 200,
+                        body: Value::Null,
+                        modified: String::new(),
+                    });
+                }
                 if req.method != "GET" && self.fail_after_dispatch.load(Ordering::SeqCst) {
                     return Err(CoreError::UnknownEffect);
                 }
@@ -739,14 +756,23 @@ mod tests {
 
             // Spin up a local loopback fixture Stock HTTP server for D21 Stock Finance test.
             let drop_finance = Arc::new(AtomicBool::new(false));
+            let stock_mode = Arc::new(Mutex::new(None::<(u16, &'static str)>));
             let drop_clone = drop_finance.clone();
+            let mode_clone = stock_mode.clone();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let stock_app = Router::new().route(
                 "/api/v1/finance/tools/call",
                 post(move |headers: HeaderMap, Json(body): Json<Value>| {
                     let drop_flag = drop_clone.clone();
+                    let mode = mode_clone.clone();
                     async move {
+                        if let Some((status, raw)) = mode.lock().unwrap().take() {
+                            return (
+                                axum::http::StatusCode::from_u16(status).unwrap(),
+                                raw.to_owned(),
+                            );
+                        }
                         let lease = headers
                             .get("x-finance-delegation")
                             .and_then(|v| v.to_str().ok())
@@ -760,13 +786,17 @@ mod tests {
                         if drop_flag.load(Ordering::SeqCst) {
                             tokio::time::sleep(Duration::from_secs(60)).await;
                         }
-                        Json(json!({
-                            "ok": true,
-                            "tool": body["name"],
-                            "op": body["operationId"],
-                            "audience": audience,
-                            "echoLease": lease,
-                        }))
+                        (
+                            axum::http::StatusCode::OK,
+                            json!({
+                                "ok": true,
+                                "tool": body["name"],
+                                "op": body["operationId"],
+                                "audience": audience,
+                                "echoLease": lease,
+                            })
+                            .to_string(),
+                        )
                     }
                 }),
             );
@@ -965,6 +995,52 @@ mod tests {
             tx.commit().await.unwrap();
             assert!(matches!(mcp_unk(call()).await.unwrap(), Dispatch::Unknown));
             assert!(matches!(gh_unk(call()).await.unwrap(), Dispatch::Unknown));
+            fake_transport.fail_after_dispatch.store(false, Ordering::SeqCst);
+
+            // P1-4: GitHub write 5xx / unreadable 2xx and Stock Finance 5xx / non-JSON -> Unknown;
+            // GitHub read 5xx and Stock Finance deterministic 400 -> Failed.
+            for (idx, status) in [500u16, 502, 504].into_iter().enumerate() {
+                fake_transport.next_status.store(status, Ordering::SeqCst);
+                let mut tx = store.write(&job, &fence).await.unwrap();
+                let op = reg.outbound(&ws, &mut tx, &make_op(&format!("c-gh-5xx-{idx}"), "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"github.comment","parameters":{"repo":"org/repo","number":1,"body":"hi"}}))).await.unwrap().unwrap();
+                tx.commit().await.unwrap();
+                assert!(matches!(op(call()).await.unwrap(), Dispatch::Unknown), "gh write {status}");
+            }
+            fake_transport.non_object_body.store(true, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let gh_bad_body = reg.outbound(&ws, &mut tx, &make_op("c-gh-bad-body", "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"github.comment","parameters":{"repo":"org/repo","number":1,"body":"hi"}}))).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            assert!(matches!(gh_bad_body(call()).await.unwrap(), Dispatch::Unknown));
+
+            fake_transport.next_status.store(502, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let gh_read_502 = reg.outbound(&ws, &mut tx, &make_op("c-gh-get-502", "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"github.me"}))).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = gh_read_502(call()).await.unwrap() else { panic!("expected delivered read failure") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+
+            for (idx, (status, body)) in [
+                (500u16, "{\"error\":\"boom\"}"),
+                (502, "<html>bad gateway</html>"),
+                (504, ""),
+                (200, "not-json-at-all"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                *stock_mode.lock().unwrap() = Some((status, body));
+                let mut tx = store.write(&job, &fence).await.unwrap();
+                let fin_unk = reg.outbound(&ws, &mut tx, &make_op(&format!("c-fin-unk-{idx}"), "connector.call", "fin1", json!({"action":"connector.call","connectorId":"fin1","connectorVersion":3,"tool":"quote","parameters":{"symbol":"TEST"}}))).await.unwrap().unwrap();
+                tx.commit().await.unwrap();
+                assert!(matches!(fin_unk(call()).await.unwrap(), Dispatch::Unknown), "stock {status} {body}");
+            }
+
+            *stock_mode.lock().unwrap() = Some((400, "{\"error\":\"bad_param\"}"));
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let fin_400 = reg.outbound(&ws, &mut tx, &make_op("c-fin-400", "connector.call", "fin1", json!({"action":"connector.call","connectorId":"fin1","connectorVersion":3,"tool":"quote","parameters":{"symbol":"TEST"}}))).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = fin_400(call()).await.unwrap() else { panic!("expected delivered finance 400") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
 
             server.abort();
         })

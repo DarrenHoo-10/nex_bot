@@ -888,7 +888,20 @@ impl Finance {
             timed = timeout(Duration::from_secs(45), call_fut) => match timed {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) if is_unsent(&e) => return Err(CoreError::Busy),
-                Ok(Err(CoreError::Identity { status: 503, .. } | CoreError::TooLarge)) => {
+                Ok(Err(
+                    CoreError::Identity {
+                        status: 408 | 500..=599,
+                        ..
+                    }
+                    | CoreError::Legacy {
+                        status: 408 | 500..=599,
+                        ..
+                    }
+                    | CoreError::TooLarge
+                    | CoreError::Invalid
+                    | CoreError::Timeout
+                    | CoreError::UnknownEffect,
+                )) => {
                     return Err(CoreError::UnknownEffect);
                 }
                 Ok(Err(e)) => return Err(e),

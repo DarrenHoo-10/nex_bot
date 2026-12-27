@@ -4,7 +4,7 @@ use super::{
     monitor::{self, failed as check_failed},
     provider::{Reply, Request, Transport},
 };
-use crate::{Result, domains::todos::invalid};
+use crate::{CoreError, Result, domains::todos::invalid};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use ring::digest::{SHA256, digest};
@@ -264,13 +264,14 @@ fn build_request(method: &'static str, path: &str, token: &str, body: Value) -> 
     }
 }
 
-fn map_reply(reply: Reply) -> Result<Value> {
+fn map_reply(reply: Reply, is_write: bool) -> Result<Value> {
     match reply.status {
         200..=299 => Ok(reply.body),
         401 => Err(invalid("GitHub 授权已失效，请重新连接")),
         404 => Err(invalid("GitHub 上没有这个资源")),
         422 => Err(invalid("GitHub 拒绝了这个操作（参数或当前状态不允许）")),
         403 | 429 => Err(invalid("GitHub 拒绝了这个请求（权限不足或请求过于频繁）")),
+        408 | 500..=599 if is_write => Err(CoreError::UnknownEffect),
         _ => Err(invalid("GitHub 请求失败，请稍后重试")),
     }
 }
@@ -284,11 +285,12 @@ async fn send(
     dispatched: &AtomicBool,
 ) -> Result<Value> {
     let req = build_request(method, path, token, body);
-    if method != "GET" {
+    let is_write = method != "GET";
+    if is_write {
         dispatched.store(true, Ordering::SeqCst);
     }
     let reply = t.request(req).await?;
-    map_reply(reply)
+    map_reply(reply, is_write)
 }
 
 fn tail_log(raw: String) -> Value {
@@ -541,9 +543,7 @@ pub async fn call(
                 dispatched,
             )
             .await?;
-            let hook_id = hook["id"]
-                .as_i64()
-                .ok_or_else(|| invalid("GitHub 未返回有效的 Webhook 编号，请查询仓库 Webhook"))?;
+            let hook_id = hook["id"].as_i64().ok_or(CoreError::UnknownEffect)?;
             json!({"hookId": hook_id})
         }
         "github.webhook.ping" => {
@@ -863,6 +863,9 @@ pub async fn call(
                 dispatched,
             )
             .await?;
+            if !created.is_object() {
+                return Err(CoreError::UnknownEffect);
+            }
             json!({"id": created["id"], "htmlUrl": clipped(&created["html_url"], 300)})
         }
         "github.review" => {
@@ -879,6 +882,9 @@ pub async fn call(
                 dispatched,
             )
             .await?;
+            if !review.is_object() {
+                return Err(CoreError::UnknownEffect);
+            }
             json!({
                 "id": review["id"],
                 "state": clipped(&review["state"], 40),
@@ -895,6 +901,9 @@ pub async fn call(
                 dispatched,
             )
             .await?;
+            if !merged.is_object() {
+                return Err(CoreError::UnknownEffect);
+            }
             json!({
                 "merged": merged["merged"] == true,
                 "sha": clipped(&merged["sha"], 100),
@@ -915,6 +924,9 @@ pub async fn call(
                 dispatched,
             )
             .await?;
+            if !created.is_object() {
+                return Err(CoreError::UnknownEffect);
+            }
             json!({"number": created["number"], "htmlUrl": clipped(&created["html_url"], 300)})
         }
         _ => return Err(invalid("该工具需要 NexBot 监视上下文")),
@@ -969,5 +981,27 @@ mod tests {
         assert!(!s.contains("github_pat_"));
         assert!(s.contains("[redacted]"));
         assert!(s.contains("[token]"));
+    }
+
+    #[test]
+    fn write_5xx_maps_to_unknown_effect_while_read_5xx_keeps_legacy_error() {
+        let mk = |status| Reply {
+            status,
+            body: Value::Null,
+            modified: String::new(),
+        };
+        for status in [408, 500, 502, 503, 504] {
+            assert_eq!(map_reply(mk(status), true), Err(CoreError::UnknownEffect));
+            assert!(matches!(
+                map_reply(mk(status), false),
+                Err(CoreError::Legacy { status: 400, .. })
+            ));
+        }
+        for status in [401, 403, 404, 422, 429] {
+            assert!(matches!(
+                map_reply(mk(status), true),
+                Err(CoreError::Legacy { status: 400, .. })
+            ));
+        }
     }
 }
