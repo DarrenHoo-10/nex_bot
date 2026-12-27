@@ -1,6 +1,9 @@
 use super::*;
 use core_wire::domains::identity::Challenge;
 
+#[cfg(test)]
+mod expiry_tests;
+
 // Closed browser challenges must stop the client's poll loop, even for
 // historical rows that persisted 5xx, 429 or a missing/invalid status.
 fn terminal_reason(status: Option<u64>, message: &str) -> (u16, String) {
@@ -242,21 +245,38 @@ impl PgWrite {
         secret: &Challenge,
         vault: &Vault,
     ) -> Result<()> {
-        let sql = "UPDATE control.identity_secrets k SET ciphertext=$3 FROM control.login_transactions t
-                   WHERE t.wid=$1 AND k.wid=t.wid AND t.secret_ref=k.id AND t.id=$2 AND t.status='pending'
-                   AND t.expires_at>$4 AND t.version=$5 AND t.attempts=$6 AND t.attempts>0 AND t.client_binding_hash=$7";
-        let n = sqlx::query(sql)
-            .bind(self.context().wid())
-            .bind(&p.id)
-            .bind(vault.seal(secret)?)
-            .bind(now())
-            .bind(p.version)
-            .bind(p.attempts)
-            .bind(&p.binding)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?
-            .rows_affected();
+        // For an existing challenge: owner (if needed), login row, login
+        // secret, then grant/effects. UPDATE ... FROM only locks its target.
+        // Keep the login row locked through the grant reservation and commit.
+        let wid = self.context().wid();
+        let (reference, expires) = sqlx::query_as::<_, (String, i64)>(
+            "SELECT secret_ref,expires_at FROM control.login_transactions
+             WHERE wid=$1 AND id=$2 AND status='pending' AND expires_at>$3
+               AND version=$4 AND attempts=$5 AND attempts>0 AND client_binding_hash=$6
+             FOR UPDATE",
+        )
+        .bind(wid)
+        .bind(&p.id)
+        .bind(now())
+        .bind(p.version)
+        .bind(p.attempts)
+        .bind(&p.binding)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or_else(invalid_challenge)?;
+        if expires <= now() {
+            return Err(invalid_challenge());
+        }
+        let n =
+            sqlx::query("UPDATE control.identity_secrets SET ciphertext=$3 WHERE wid=$1 AND id=$2")
+                .bind(wid)
+                .bind(reference)
+                .bind(vault.seal(secret)?)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?
+                .rows_affected();
         if n != 1 {
             return Err(invalid_challenge());
         }
@@ -310,8 +330,11 @@ impl PgWrite {
         if n != 1 {
             return Err(error(401, "登录事务已使用，请重新登录"));
         }
+        self.drop_login_secret(id).await
+    }
+    async fn drop_login_secret(&mut self, id: &str) -> Result<()> {
         sqlx::query("DELETE FROM control.identity_secrets WHERE wid=$1 AND id=$2")
-            .bind(w)
+            .bind(self.context().wid())
             .bind(format!("identity-login:{id}"))
             .execute(self.connection())
             .await
@@ -329,6 +352,66 @@ impl PgWrite {
             .bind(self.context().wid()).bind(id).bind(serde_json::json!({"errorStatus":status,"errorMessage":message}))
             .execute(self.connection()).await.map_err(db_error)?;
         Ok((status, message))
+    }
+    async fn expire_logins(&mut self, at: i64) -> Result<()> {
+        let w = self.context().wid();
+        let expired: Vec<String> = sqlx::query_scalar(
+            "UPDATE control.login_transactions SET status='expired',secret_ref=NULL
+             WHERE wid=$1 AND status='pending' AND expires_at<=$2 RETURNING id",
+        )
+        .bind(w)
+        .bind(at)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for id in expired {
+            // A separate statement sees the reservation even if the UPDATE
+            // waited for a concurrent freeze. Ordinary expiry still needs the
+            // login secret; a grant has its own encrypted upstream session.
+            let reserved: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM control.identity_effect
+                 WHERE wid=$1 AND id=$2 AND kind='grant_pending' AND state='ready')",
+            )
+            .bind(w)
+            .bind(format!("grant_logout:{id}"))
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if reserved {
+                self.drop_login_secret(&id).await?;
+                self.retire_interactive_grant(&id).await?;
+            } else {
+                self.queue_identity("expire_login", &id).await?;
+            }
+        }
+        Ok(())
+    }
+    // Earlier writers could commit a paused reservation after expiry had
+    // already run. Reconcile these only on startup, never on each tick.
+    async fn recover_orphan_grants(&mut self) -> Result<()> {
+        let w = self.context().wid();
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT substr(f.id,length('grant_logout:')+1) FROM control.identity_effect f
+             WHERE f.wid=$1 AND f.kind='grant_pending' AND f.state='ready'
+               AND starts_with(f.id,'grant_logout:')
+               AND NOT EXISTS (SELECT FROM control.login_transactions t WHERE t.wid=f.wid
+                    AND t.id=substr(f.id,length('grant_logout:')+1) AND t.status='pending')",
+        )
+        .bind(w)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for id in ids {
+            self.drop_login_secret(&id).await?;
+            if self.retire_interactive_grant(&id).await? {
+                // The reservation now owns cleanup, including upstream revoke.
+                sqlx::query("UPDATE control.identity_effect SET state='closed',resolution='grant_cleanup',updated_at=$3
+                    WHERE wid=$1 AND id=$2 AND kind='expire_login' AND state IN ('ready','sending','unknown')")
+                    .bind(w).bind(format!("expire_login:{id}")).bind(now())
+                    .execute(self.connection()).await.map_err(db_error)?;
+            }
+        }
+        Ok(())
     }
     pub async fn maintain_identity(
         &mut self,
@@ -352,6 +435,12 @@ impl PgWrite {
         }
         let w = self.context().wid();
         let at = now();
+        // Acquire expired login rows before touching effects, in the same
+        // order as hold_login, freeze_legacy_grant and close_login.
+        self.expire_logins(at).await?;
+        if recover {
+            self.recover_orphan_grants().await?;
+        }
         sqlx::query("DELETE FROM control.refresh_receipt WHERE wid=$1 AND expires<=$2")
             .bind(w)
             .bind(at)
@@ -438,28 +527,6 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        let sql = "UPDATE control.login_transactions SET status='expired',secret_ref=NULL
-                   WHERE wid=$1 AND status='pending' AND expires_at<=$2
-                   RETURNING id";
-        let expired: Vec<String> = sqlx::query_scalar(sql)
-            .bind(w)
-            .bind(at)
-            .fetch_all(self.connection())
-            .await
-            .map_err(db_error)?;
-        for id in expired {
-            if self.retire_interactive_grant(&id).await? {
-                // The reservation already owns the encrypted upstream session.
-                sqlx::query("DELETE FROM control.identity_secrets WHERE wid=$1 AND id=$2")
-                    .bind(w)
-                    .bind(format!("identity-login:{id}"))
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-            } else {
-                self.queue_identity("expire_login", &id).await?;
-            }
-        }
         let sql = "INSERT INTO control.identity_effect SELECT wid,'logout:'||session_id,'logout',session_id,'ready',$2 FROM control.identity_revocations
                    WHERE wid=$1 AND next_attempt_at<=$2
                    ON CONFLICT DO NOTHING";

@@ -482,6 +482,103 @@ async fn interactive_legacy_grant_is_retired_only_after_denial_or_expiry() {
 }
 
 #[tokio::test]
+async fn recovery_alone_retires_a_grant_left_paused_after_the_login_ended() {
+    async fn scenario(db: Database) {
+        let held = Arc::new(Mutex::new(None));
+        let saved = held.clone();
+        let cancels = Arc::new(AtomicUsize::new(0));
+        let calls = cancels.clone();
+        let node = Router::new().route(
+            "/internal/legacy/accept",
+            post(move |Json(body): Json<Value>| {
+                let saved = saved.clone();
+                let calls = calls.clone();
+                async move {
+                    let mut grant = saved.lock().await;
+                    if body["cancel"] == true {
+                        assert_eq!(grant.take(), Some(body["grantId"].clone()));
+                        calls.fetch_add(1, SeqCst);
+                        return Ok(Json(json!({"grantId":body["grantId"],"status":"revoked"})));
+                    }
+                    assert!(grant.replace(body["grantId"].clone()).is_none());
+                    Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }),
+        );
+        let f = fixture_with_receivers(&db, Arc::new(Dependencies), Some(node)).await;
+        let (p, url) = browser(&f, "old-account-12345").await;
+        run(&f.public, req(&url, "", None), 200).await;
+        run(&f.public, poll(&p), 503).await;
+        let id = p["transactionId"].as_str().unwrap();
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        // The pre-fix expiry writer committed without seeing the reservation.
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "UPDATE control.login_transactions SET status='expired',secret_ref=NULL,
+             created_at=1,expires_at=2 WHERE status='pending'",
+        )
+        .await;
+        delivery::edge_tick(&f, false).await;
+        assert_eq!(cancels.load(SeqCst), 0);
+        assert!(
+            f.g.read()
+                .await
+                .unwrap()
+                .matches_pending_grant(id, *f.g.network.legacy.iter().next().unwrap())
+                .await
+                .unwrap()
+        );
+        let mut legacy = f.g.write(&call()).await.unwrap();
+        legacy.queue_identity("expire_login", id).await.unwrap();
+        legacy.commit().await.unwrap();
+        delivery::edge_tick(&f, true).await;
+        assert!(held.lock().await.is_none());
+        assert_eq!(cancels.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 0);
+        delivery::edge_tick(&f, false).await;
+        delivery::edge_tick(&f, true).await;
+        assert_eq!(cancels.load(SeqCst), 1);
+        assert_eq!(f.counts.logout.load(SeqCst), 1);
+        let residual: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM control.identity_secrets
+            WHERE id IN ('identity-login:'||$1,'identity-session:grant:'||$1)",
+        )
+        .bind(id)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(residual, 0);
+        let effects = sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT kind,state,resolution FROM control.identity_effect
+             WHERE ref=$1 AND kind IN ('accept','expire_login','register_revoke') ORDER BY kind",
+        )
+        .bind(id)
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            effects,
+            vec![
+                (
+                    "accept".into(),
+                    "closed".into(),
+                    Some("grant_retired".into())
+                ),
+                (
+                    "expire_login".into(),
+                    "closed".into(),
+                    Some("grant_cleanup".into())
+                ),
+                ("register_revoke".into(), "done".into(), None)
+            ]
+        );
+    }
+    isolated(scenario).await
+}
+
+#[tokio::test]
 async fn abandoned_password_grant_waits_for_the_frozen_target_before_revoking_once() {
     async fn scenario(db: Database) {
         let held = Arc::new(Mutex::new(None));
