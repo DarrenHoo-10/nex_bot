@@ -152,3 +152,44 @@ async fn gateway_wires_two_listeners_and_commits_delivery_receipt() {
     }
     isolated(run).await
 }
+
+// D01 legacy-public.tsv c2fd00f8f. Each account handler must require
+// credentials, including in the absence of a browser cookie.
+#[tokio::test]
+async fn legacy_shared_feishu_routes_reach_the_account_handler() {
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        let (public, _) = f.g.clone().install(CancellationToken::new());
+        let target = f.g.network.main();
+        let state = public
+            .with_shared_feishu(Arc::new(SharedFeishu {
+                primary: target.wid,
+                app: Some("app".into()),
+                managed: true,
+                links: vec![Link::new(target, 1, key(11), key(12), "127.0.0.1:1").unwrap()],
+                cipher: WorkspaceCipher::from_root(&[8; 32], None).unwrap(),
+                authority: Arc::new(Permit(target)),
+            }))
+            .unwrap();
+        let router = crate::http::router(crate::domains::REGISTRY, state);
+        for (method, path) in [
+            ("GET", "/api/feishu/accounts"),
+            ("POST", "/api/feishu/accounts/bind"),
+            ("POST", "/api/feishu/accounts/claim"),
+            ("POST", "/api/feishu/accounts/unbind"),
+        ] {
+            let req = HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                401,
+                "{method} {path}"
+            );
+        }
+    }
+    isolated(scenario).await
+}

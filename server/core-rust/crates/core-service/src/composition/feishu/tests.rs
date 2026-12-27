@@ -433,3 +433,103 @@ async fn dedicated_socket_accepts_and_acknowledges_message() {
 async fn dedicated_socket_reconnects_after_disconnect() {
     isolated(|db| socket_rounds(db, 2)).await;
 }
+
+// Method/path pairs from D01 legacy-public.tsv c2fd00f8f. Require the
+// domain-specific response even when the caller lacks owner privileges.
+#[tokio::test]
+async fn legacy_feishu_routes_reach_the_owner_check_or_scan() {
+    use crate::http::RequestAuth;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, request::Parts},
+    };
+    use core_domain::ports::Call;
+    use core_wire::public::RouteId;
+    use tower::ServiceExt;
+    struct Member(WorkspaceContext);
+    impl RequestAuth for Member {
+        fn authorize<'a>(
+            &'a self,
+            _: RouteId,
+            _: &'a Parts,
+            _: &'a Call,
+        ) -> Reply<'a, WorkspaceContext> {
+            Box::pin(async move { Ok(self.0.clone()) })
+        }
+    }
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let ctx = core_store::test_support::workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let router = crate::router(WorkspaceState::new(
+            CancellationToken::new(),
+            Config {
+                core_id: "test".into(),
+                now: SystemTime::now,
+            },
+            store,
+            Arc::new(Member(ctx)),
+        ));
+        for (method, path) in [
+            ("POST", "/api/feishu/bind/start"),
+            ("POST", "/api/feishu/delete"),
+            ("GET", "/api/feishu/deliveries"),
+            ("POST", "/api/feishu/deliveries/reconcile"),
+            ("GET", "/api/feishu/destinations"),
+            ("GET", "/api/feishu/group-avatar"),
+            ("GET", "/api/feishu/groups"),
+            ("POST", "/api/feishu/groups/save"),
+            ("GET", "/api/feishu/jev/decisions"),
+            ("GET", "/api/feishu/jev/defaults"),
+            ("POST", "/api/feishu/jev/defaults"),
+            ("POST", "/api/feishu/receiver"),
+            ("POST", "/api/feishu/register/cancel"),
+            ("POST", "/api/feishu/register/start"),
+            ("POST", "/api/feishu/save"),
+            ("GET", "/api/feishu/stickers"),
+            ("POST", "/api/feishu/stickers/create"),
+            ("POST", "/api/feishu/stickers/delete"),
+            ("GET", "/api/feishu/stickers/image"),
+            ("HEAD", "/api/feishu/stickers/image"),
+            ("POST", "/api/feishu/stickers/import"),
+            ("POST", "/api/feishu/stickers/update"),
+            ("GET", "/api/feishu/subscriptions"),
+            ("POST", "/api/feishu/subscriptions"),
+            ("POST", "/api/feishu/toggle"),
+            ("POST", "/api/feishu/user-auth/cancel"),
+            ("POST", "/api/feishu/user-auth/start"),
+            ("GET", "/feishu/s/{token}"),
+            ("HEAD", "/feishu/s/{token}"),
+        ] {
+            let body = json!({"id":"unknown","action":"cancel","evidence":"test"});
+            let req = Request::builder()
+                .method(method)
+                .uri(path.replace("{token}", "expired"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = router.clone().oneshot(req).await.unwrap();
+            let scan = path.starts_with("/feishu/s/");
+            assert_eq!(
+                response.status(),
+                if scan { 410 } else { 403 },
+                "{method} {path}"
+            );
+            if !scan && method != "HEAD" {
+                let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&bytes).contains("仅主人可"),
+                    "{method} {path}"
+                );
+            }
+        }
+    }
+    isolated(scenario).await
+}
