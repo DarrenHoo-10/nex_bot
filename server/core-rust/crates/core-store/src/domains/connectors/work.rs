@@ -3,6 +3,9 @@ use crate::{
     events::RequestHash,
     postgres::registration::{Registration, sealed},
 };
+/// How long one attempt may stay `sending`. The worker asserts that its
+/// request, the session recheck and the registration fit inside.
+pub const SENDING: std::time::Duration = std::time::Duration::from_secs(80);
 /// Only the database session checks and audit hooks are used for settlement.
 /// Transport calls and monitor task admission are outside the retry scope.
 pub struct ConnectorResult<'a> {
@@ -275,6 +278,13 @@ where
                 return Ok(false);
             }
         }
+        if op == "identify" {
+            let current:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2 AND connector_id=$3 AND enabled=1 AND secret_enc IS NOT NULL)")
+                .bind(wid).bind(get(r,"monitor_id")?).bind(target).fetch_one(self.connection()).await.map_err(db_error)?;
+            if !current {
+                return Ok(false);
+            }
+        }
         let (cid, version) = if op == "scan" {
             let active:Option<String>=sqlx::query_scalar("SELECT connector_id FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2 AND enabled=1 AND version=$3").bind(wid).bind(target).bind(num(r,"version")?).fetch_optional(self.connection()).await.map_err(db_error)?;
             let Some(cid) = active else { return Ok(false) };
@@ -331,8 +341,7 @@ impl PgWrite {
     ) -> Result<Option<Task>> {
         let now = self.connector_lock().await?;
         let row = self.work_row(a, true).await?;
-        self.sending_for(a, std::time::Duration::from_secs(60))
-            .await?;
+        self.sending_for(a, SENDING).await?;
         let op = get(&row, "operation")?;
         let target = get(&row, "target")?;
         if !self
@@ -390,7 +399,7 @@ impl PgWrite {
             "UPDATE app.outbox SET state='ready',claim_epoch=NULL,attempt_id=NULL,
             claim_until=NULL,due_at=clock_timestamp()+interval '1 second'
             WHERE wid=$1 AND kind=$2 AND effect_key=$3 AND attempt_id=$4 AND claim_epoch=$5
-              AND state IN ('claimed','sending')",
+              AND state='claimed'",
         )
         .bind(self.context().wid())
         .bind(WORK)
@@ -471,6 +480,12 @@ impl PgWrite {
         if !self.valid_work(svc, Some(verified), &r, now, true).await? {
             if auth(op) {
                 self.oauth_error(target, STALE).await?;
+            }
+            // GitHub may have rotated the token even though nobody can use
+            // this reply. The update still matches the exact credential.
+            if matches!(completion, Completion::Unknown) && p == "github" && op == "refresh" {
+                self.warn_github_refresh(target, version, get(&r, "stamp")?)
+                    .await?;
             }
             return self.end_work(a, &json!({"error":CHANGED}), outcome).await;
         }

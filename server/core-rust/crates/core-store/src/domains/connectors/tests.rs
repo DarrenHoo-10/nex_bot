@@ -604,6 +604,17 @@ async fn hook_poll_delivery_once_after_takeover() {
         let identify = tx.claim_due(WORK, 1).await.expect("due").remove(0);
         tx.commit().await.expect("claim");
         let checked = verify_work(&store, &worker, &svc, &identify).await;
+        // Nobody asks GitHub for a monitor that was switched off meanwhile.
+        let off = "UPDATE app.personal_connector_monitors SET enabled=0";
+        let mut tx = store.write(&worker, &f).await.expect("start");
+        tx.lock_workflow().await.expect("workflow");
+        sqlx::query(off)
+            .execute(tx.connection())
+            .await
+            .expect("off");
+        let started = tx.start_connector(&svc, &checked, &identify).await;
+        assert!(started.expect("start").is_none());
+        drop(tx);
         let mut tx = store.write(&worker, &f).await.expect("start");
         let task = tx
             .start_connector(&svc, &checked, &identify)
@@ -612,6 +623,23 @@ async fn hook_poll_delivery_once_after_takeover() {
             .expect("task");
         tx.commit().await.expect("sending");
         let result = provider::execute(&mock, svc.config, &task).await;
+        let mut tx = store.write(&worker, &f).await.expect("finish");
+        tx.lock_workflow().await.expect("workflow");
+        sqlx::query(off)
+            .execute(tx.connection())
+            .await
+            .expect("off");
+        tx.settle_connector(&svc, &checked, &identify, result.clone())
+            .await
+            .expect("settle");
+        let saved: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.personal_connector_monitors WHERE state_json::jsonb ? 'accountLogin')",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .expect("state");
+        assert!(!saved);
+        drop(tx);
         let mut tx = store.write(&worker, &f).await.expect("finish");
         tx.settle_connector(&svc, &checked, &identify, result)
             .await
@@ -773,7 +801,7 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
             config: &config(),
             key: &VaultKey::from_root(&[3; 32], None).expect("key"),
         };
-        for mode in ["expires", "wrong_session", "cancel"] {
+        for mode in ["expires", "wrong_session", "changed_after_check", "cancel"] {
             let mut tx = store.write(&ctx, &fence).await.expect("tx");
             let Answer::Done(start) = tx
                 .connector_command(&svc, "oauth/start", &json!({"provider":"gmail"}))
@@ -790,7 +818,7 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                 .expect("state")
                 .1;
             let query = vec![("state".into(), state), ("code".into(), "test".into())];
-            if mode != "cancel" {
+            if matches!(mode, "expires" | "wrong_session") {
                 let sql = if mode == "expires" {
                     "UPDATE app.connector_oauth SET expires_at=0 WHERE wid=$1 AND id=$2"
                 } else {
@@ -804,7 +832,7 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                     .expect("change");
             }
             tx.commit().await.expect("saved");
-            if mode != "cancel" {
+            if matches!(mode, "expires" | "wrong_session") {
                 assert!(
                     store
                         .read(&ctx)
@@ -823,6 +851,15 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                 .await
                 .expect("projection");
             approved.recheck(&cb, svc.port).await.expect("callback");
+            if mode == "changed_after_check" {
+                db.seed(
+                    &store,
+                    &ctx,
+                    &fence,
+                    "UPDATE app.connector_oauth SET session_version=2 WHERE status='pending'",
+                )
+                .await;
+            }
             let mut tx = store.write(&cb, &fence).await.expect("tx");
             let ticket = tx
                 .connector_callback(&svc, &approved, "gmail", &query)
