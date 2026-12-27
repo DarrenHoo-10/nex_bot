@@ -131,6 +131,15 @@ mod tests {
         ) -> Reply<'a> {
             unreachable!()
         }
+        fn perform_device<'a>(
+            &'a self,
+            _: &'a WorkspaceContext,
+            _: &'a WriteFence,
+            _: uuid::Uuid,
+            _: &'a Value,
+        ) -> Reply<'a> {
+            unreachable!()
+        }
         fn reconcile<'a>(&'a self, _: &'a WorkspaceContext, _: &'a Value) -> Reply<'a> {
             unreachable!()
         }

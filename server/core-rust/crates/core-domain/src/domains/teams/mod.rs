@@ -211,6 +211,15 @@ pub trait Sessions: Send + Sync {
         fence: &'a crate::access::WriteFence,
         operation: &'a Value,
     ) -> Reply<'a>;
+    /// Inline team calls must use the original DCP socket even if the
+    /// directory changes while the operation waits for its workflow lock.
+    fn perform_device<'a>(
+        &'a self,
+        ctx: &'a crate::access::WorkspaceContext,
+        fence: &'a crate::access::WriteFence,
+        socket: uuid::Uuid,
+        operation: &'a Value,
+    ) -> Reply<'a>;
     fn reconcile<'a>(
         &'a self,
         ctx: &'a crate::access::WorkspaceContext,
