@@ -347,6 +347,9 @@ impl Plan<'_> {
             return Err(Error::Mapping);
         }
         let _running = target::Running::enter(self.wid)?;
+        core_store::postgres::migrate(pool, core_store::postgres::Migration::VerifyImport)
+            .await
+            .map_err(|_| Error::Integrity)?;
         // Temporary relations outlive page commits. Never lend a session
         // with staging data to another caller, even after cancellation.
         let mut conn = pool.acquire().await?;
@@ -616,6 +619,10 @@ impl<'a> Import<'a> {
 
 pub const COMMANDS: &[Command] = &[
     Command {
+        name: "migrate",
+        run: migrate_schema,
+    },
+    Command {
         name: "verify-secrets",
         run: verify_secrets,
     },
@@ -624,6 +631,47 @@ pub const COMMANDS: &[Command] = &[
         run: import_preferences,
     },
 ];
+
+// Usage: core-admin migrate <migration-directory>. The owner connection
+// must never be handed to an importer, runtime process or HTTP handler.
+fn migrate_schema(args: &[OsString]) -> ExitCode {
+    let [dir] = args else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(url) = std::env::var("CORE_RUST_MIGRATION_DATABASE_URL") else {
+        return ExitCode::FAILURE;
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return ExitCode::FAILURE;
+    };
+    rt.block_on(async {
+        let Ok(pool) = PgPool::connect(&url).await else {
+            return ExitCode::FAILURE;
+        };
+        let result = core_store::postgres::migrate(
+            &pool,
+            core_store::postgres::Migration::Apply(Path::new(dir)),
+        )
+        .await;
+        match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(
+                sqlx::migrate::MigrateError::Execute(sqlx::Error::Database(e))
+                | sqlx::migrate::MigrateError::ExecuteMigration(sqlx::Error::Database(e), _),
+            ) if e.message().starts_with("unregistered bot_id tables:") => {
+                eprintln!("{}", e.message());
+                ExitCode::FAILURE
+            }
+            Err(_) => {
+                eprintln!("Schema migration failed");
+                ExitCode::FAILURE
+            }
+        }
+    })
+}
 
 fn verify_secrets(args: &[OsString]) -> ExitCode {
     let key = match args {

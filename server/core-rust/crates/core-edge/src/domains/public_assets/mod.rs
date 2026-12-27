@@ -16,7 +16,7 @@ pub(crate) mod compression;
 mod updates;
 pub use updates::{Downloads, Mirror};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 type Answer = std::result::Result<Response, http::ApiError>;
 
 pub struct Assets {

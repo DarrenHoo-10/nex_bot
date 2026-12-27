@@ -755,10 +755,10 @@ async fn missing_context_and_services_have_safe_diagnostics() {
             HttpRequest::get(path).body(Body::empty()).expect("request"),
         )
         .await;
-        assert_eq!(response.status(), 500);
+        assert_eq!(response.status(), 503);
         assert_eq!(
             body(response).await,
-            json!({"error":"服务出错了，请稍后重试"})
+            json!({"error":"服务暂时不可用，可能正在更新，请稍后重试"})
         );
     }
     let state = AppState::locked(CancellationToken::new())

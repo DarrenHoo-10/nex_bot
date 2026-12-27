@@ -1,4 +1,4 @@
-//! Shared by D07 and D08 scoped PostgreSQL fixtures.
+//! Shared synthetic chat ports for isolated PostgreSQL domain fixtures.
 use super::*;
 pub struct Local;
 #[allow(unused_variables)]

@@ -82,6 +82,18 @@ pub trait Links<W, R>: Send + Sync {
         old: Option<&'a str>,
         new: Option<&'a str>,
     ) -> Pending<'a, ()>;
+    /// Resolve D08's authorized tool operation to its durable task ID.
+    fn image_task<'a>(&'a self, tx: &'a mut W, operation: &'a str) -> Pending<'a, String>;
+    /// Persist the authorized D08/D14 business result inside the receipt
+    /// transaction. No external I/O. Return a stable, non-secret result id.
+    fn save_image<'a>(
+        &'a self,
+        tx: &'a mut W,
+        operation: &'a str,
+        model_id: &'a str,
+        mime: &'a str,
+        bytes: &'a [u8],
+    ) -> Pending<'a, String>;
     fn changed<'a>(&'a self, tx: &'a mut W, change: Change<'a>) -> Pending<'a, ()>;
 }
 pub struct Change<'a> {
@@ -107,6 +119,7 @@ pub enum Action {
     Refresh,
     List,
     Retired,
+    Operations,
 }
 impl Action {
     pub fn check(self, owner: bool) -> Result<()> {

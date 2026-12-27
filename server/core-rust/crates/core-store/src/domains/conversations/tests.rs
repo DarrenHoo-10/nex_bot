@@ -193,7 +193,7 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
             collect_indexes(root,&mut indexes);
             eprintln!("D07 page plan analyzed={analyzed} rows={} indexes={indexes:?} ms={}",root["Actual Rows"],plan[0]["Execution Time"]);
             if analyzed {
-                assert!(indexes.iter().any(|s|s.starts_with("message_")));
+                assert!(bounded_message_page(root));
             }
         }
         macro_rules! measured {($name:literal,$r:ident.$method:ident($($arg:expr),*))=>{{let mut $r=store.read(&c).await.unwrap();let t=Instant::now();let v=$r.$method($($arg),*).await.unwrap();eprintln!("D07 10001 {} {:?}",$name,t.elapsed());v}}}
@@ -248,7 +248,7 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
         collect_indexes(&plan[0]["Plan"],&mut indexes);
         eprintln!("D07 sparse 50/10051 page indexes={indexes:?} ms={}",plan[0]["Execution Time"]);
         assert_eq!(plan[0]["Plan"]["Actual Rows"],41);
-        assert!(indexes.iter().any(|s|s.starts_with("message_")||*s=="chat_message_scope"));
+        assert!(bounded_message_page(&plan[0]["Plan"]));
     }).await;
 }
 
@@ -493,6 +493,27 @@ async fn history_entry_projects_withdrawals_and_omits_group_executions() {
             INSERT INTO app.group_task_origins SELECT wid,id,'root','dissolved',1 FROM app.tasks").await;
         assert_eq!(store.read(&c).await.unwrap().search_history("b","entry:res",&Local).await.unwrap(),json!([]));
     }).await;
+}
+
+// Several indexes can satisfy this page. Check the executed message
+// scan itself, so an index on a visibility subquery cannot mask a scan
+// of the entire inbox. The sparse fixture has only 50 matching rows.
+fn bounded_message_page(node: &Value) -> bool {
+    let loops = node["Actual Loops"].as_u64().unwrap_or(0);
+    if node["Relation Name"] == "message" && loops > 0 {
+        let visited = (node["Actual Rows"].as_u64().unwrap()
+            + node["Rows Removed by Filter"].as_u64().unwrap_or(0)
+            + node["Rows Removed by Index Recheck"].as_u64().unwrap_or(0))
+            * loops;
+        eprintln!("D07 message page inspected {visited} rows");
+        return matches!(
+            node["Node Type"].as_str(),
+            Some("Index Scan" | "Index Only Scan" | "Bitmap Heap Scan")
+        ) && visited <= 50;
+    }
+    node["Plans"]
+        .as_array()
+        .is_some_and(|plans| plans.iter().any(bounded_message_page))
 }
 
 fn collect_indexes<'a>(node: &'a Value, out: &mut Vec<&'a str>) {

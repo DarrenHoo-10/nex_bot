@@ -65,6 +65,29 @@ pub fn default_name(display: &str, mail: &str) -> String {
         name.trim().into()
     }
 }
+pub fn suggested_nickname(raw: &str) -> Option<String> {
+    if email(raw) {
+        return None;
+    }
+    let cleaned = raw
+        .replace(|c: char| c.is_ascii_control(), " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(32)
+        .collect::<String>();
+    let name = cleaned.trim();
+    if name.is_empty()
+        || email(name)
+        || name.eq_ignore_ascii_case("owner")
+        || name == "NexorAI 用户"
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 pub fn nickname(value: &Value) -> Result<&str> {
     let s = value.as_str().ok_or(error(400, "请输入有效昵称"))?;
     if s.chars().any(|c| c.is_ascii_control()) {
@@ -104,6 +127,8 @@ pub struct LegacyGrant<'a> {
     pub id: &'a str,
     pub target: Uuid,
     pub upstream: &'a Upstream,
+    /// Some means a verified new account, including an empty suggestion for email.
+    pub new_account: Option<&'a str>,
     pub instance: Option<&'a str>,
     pub name: &'a str,
 }
@@ -164,13 +189,118 @@ pub trait LegacyAccounts: Send + Sync {
 
 /// G publishes committed references. Consumers use (wid, id) for durable
 /// deduplication and acknowledge only after committing the W/N transaction.
+/// Scoped projection carried only by the private G -> W channel.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Facts {
+    pub session: String,
+    pub version: i64,
+    pub expires: i64,
+    pub revoked: Option<i64>,
+    pub name: Option<String>,
+    pub machine: Option<String>,
+    pub internal: bool,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Change {
+    pub facts: Option<Facts>,
     pub id: String,
     pub kind: String,
     pub reference: String,
     pub session_version: Option<i64>,
     pub instance: Option<String>,
 }
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct CallbackRoute {
+    pub kind: String,
+    pub digest: String,
+    pub principal: String,
+    pub version: i64,
+    pub expires: i64,
+}
+pub const DIRECTORY: &str = "/internal/identity/directory";
+pub const CHANGES: &str = "/internal/identity/changes";
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum DirectoryOp {
+    Device {
+        key: String,
+        device: String,
+        version: i64,
+        digest: Option<String>,
+    },
+    Applied {
+        key: String,
+    },
+    Callback(CallbackRoute),
+    Rename {
+        session: Option<String>,
+        machine: Option<String>,
+        name: String,
+    },
+    Revoke {
+        session: String,
+    },
+}
+pub trait CallbackSink: Send + Sync {
+    fn publish<'a>(
+        &'a self,
+        target: Uuid,
+        epoch: u64,
+        route: &'a CallbackRoute,
+        call: &'a Call,
+    ) -> Pending<'a, ()>;
+}
 pub trait IdentityChanges: Send + Sync {
     fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()>;
+}
+
+/// Only deterministic, item-specific refusals count against a delivery.
+/// Never persist a peer's free-form error, or infer a refusal from an HTTP
+/// status, a failed envelope check, a lost ack or a database conflict.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rejection {
+    Invalid,
+    Mismatch,
+    TooLarge,
+}
+impl Rejection {
+    pub fn from_error(error: &CoreError) -> Option<Self> {
+        match error {
+            CoreError::Invalid => Some(Self::Invalid),
+            CoreError::InputMismatch => Some(Self::Mismatch),
+            CoreError::TooLarge => Some(Self::TooLarge),
+            _ => None,
+        }
+    }
+    pub fn error(self) -> CoreError {
+        match self {
+            Self::Invalid => CoreError::Invalid,
+            Self::Mismatch => CoreError::InputMismatch,
+            Self::TooLarge => CoreError::TooLarge,
+        }
+    }
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Mismatch => "mismatch",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
+// GrantVerifier::check also uses Unauthorized for malformed/expired internal
+// envelopes. Only explicit session failures may cross that boundary as 401.
+pub fn confirmed_failure(e: CoreError) -> CoreError {
+    if e == CoreError::Unauthorized {
+        expired()
+    } else {
+        CoreError::Busy
+    }
+}
+pub fn private_failure(e: CoreError) -> CoreError {
+    if matches!(e, CoreError::Identity { status: 401, .. }) {
+        CoreError::Unauthorized
+    } else {
+        CoreError::Busy
+    }
 }

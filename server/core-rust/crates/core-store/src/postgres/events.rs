@@ -165,7 +165,7 @@ impl PgWrite {
         mut self,
         commit_error: fn(sqlx::Error) -> CoreError,
     ) -> Result<Committed> {
-        if !self.mode.items.is_empty() {
+        if self.mode.broken || !self.mode.items.is_empty() {
             return Err(CoreError::Internal);
         }
         if !self.mode.pending.is_empty() {
@@ -173,11 +173,17 @@ impl PgWrite {
         }
         let wid = self.context.wid();
         // No further business DML after flushing the deferred events.
-        sqlx::query("SELECT control.check_writer($1)")
+        if let Err(error) = sqlx::query("SELECT control.check_writer($1)")
             .bind(wid)
             .execute(&mut *self.sql)
             .await
-            .map_err(db_error)?;
+        {
+            let error = db_error(error);
+            if error == CoreError::StaleFence {
+                self.mode.revoked.cancel();
+            }
+            return Err(error);
+        }
         sqlx::query("SET CONSTRAINTS ALL IMMEDIATE")
             .execute(&mut *self.sql)
             .await
@@ -185,6 +191,9 @@ impl PgWrite {
         let cursor = self.cursor().await?;
         if self.mode.revoked.is_cancelled() {
             return Err(CoreError::StaleFence);
+        }
+        for check in &self.mode.commit_checks {
+            check()?;
         }
         self.sql.commit().await.map_err(commit_error)?;
         self.mode.topics.insert("state");
