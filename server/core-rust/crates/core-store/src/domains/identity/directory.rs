@@ -1,27 +1,5 @@
 use super::*;
 use core_wire::internal::{RouteTarget, Target};
-impl crate::postgres::PgRead {
-    /// Use the same scoped owner function as the writer without taking
-    /// ownership or making a write claim for a delivery check.
-    pub async fn current_push_binding(
-        &mut self,
-        b: &core_wire::domains::sync_push::Binding,
-    ) -> Result<bool> {
-        if b.hashes.is_empty() || b.hashes.len() > 2 || b.target.is_nil() || b.version.is_nil() {
-            return Err(CoreError::Invalid);
-        }
-        sqlx::query_scalar(
-            "SELECT bool_and(control.push_binding(app.current_wid(),d,$2,$3,false))
-            FROM unnest($1::text[]) AS u(d)",
-        )
-        .bind(&b.hashes)
-        .bind(b.target)
-        .bind(b.version)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)
-    }
-}
 impl PgWrite {
     pub async fn rename_device_session(
         &mut self,

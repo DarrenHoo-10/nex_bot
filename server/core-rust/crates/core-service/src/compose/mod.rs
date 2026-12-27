@@ -181,6 +181,8 @@ fn unavailable() -> http::UnavailableRoutes {
         (dictation::ROUTES, "D05 dictation"),
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
+        (finance::ROUTES, "D21 finance / Stock"),
+        (wecom::ROUTES, "D20 wecom / D07 D08"),
         (external_bots::ROUTES, "D22 external_bots"),
         (teams::ROUTES, "D23 teams / D25 cli_sessions"),
         (
