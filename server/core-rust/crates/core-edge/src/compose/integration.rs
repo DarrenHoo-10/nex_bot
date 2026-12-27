@@ -760,6 +760,12 @@ async fn scenario(db: Database, end: End) {
         assert_eq!(missing.status(), 503, "{path}");
         assert!(missing.text().await.unwrap().contains(domain), "{path}");
     }
+    let clients = get("/api/clients").bearer_auth(token).send().await.unwrap();
+    assert_eq!(clients.status(), 503);
+    assert_eq!(
+        clients.json::<Value>().await.unwrap()["code"],
+        "domain_unavailable"
+    );
     let supervision = get("/api/cli-agents/supervision")
         .bearer_auth(token)
         .send()

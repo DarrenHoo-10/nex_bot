@@ -120,7 +120,13 @@ impl Devices for Bridge {
         })
     }
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
-        Box::pin(async { Err(identity::error(503, "D04 devices / D22 wake 服务不可用")) })
+        Box::pin(async {
+            Err(CoreError::Legacy {
+                status: 503,
+                message: "D04 devices / D22 wake 服务不可用".into(),
+                code: Some("domain_unavailable"),
+            })
+        })
     }
 }
 // Public control events may belong to another account. Keep them queued
