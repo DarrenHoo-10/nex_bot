@@ -2,6 +2,7 @@
 //! credential material or paths are retained in errors or progress reports.
 mod order;
 pub mod preferences;
+pub mod return_export;
 mod secrets;
 mod source;
 mod target;
@@ -585,6 +586,10 @@ impl<'a> Import<'a> {
 }
 
 pub const COMMANDS: &[Command] = &[
+    Command {
+        name: "export-return",
+        run: return_export::run,
+    },
     Command {
         name: "migrate",
         run: migrate_schema,

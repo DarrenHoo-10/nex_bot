@@ -6,7 +6,7 @@ use uuid::Uuid;
 pub mod backup;
 mod engine;
 mod evidence;
-mod files;
+pub(crate) mod files;
 mod journal;
 pub mod postgres;
 pub mod protections;

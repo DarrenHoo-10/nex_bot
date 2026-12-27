@@ -503,7 +503,7 @@ async fn expected_hash(tx: &mut PgConnection, m: &Mapping, page: &Page) -> Resul
     Ok(expected.finish().as_ref().to_vec())
 }
 
-fn read(row: &PgRow, i: usize, kind: Kind) -> Result<Value> {
+pub(super) fn read(row: &PgRow, i: usize, kind: Kind) -> Result<Value> {
     let cell = match kind {
         Kind::Text
         | Kind::Ciphertext
