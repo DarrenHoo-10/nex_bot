@@ -1164,6 +1164,42 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
         );
         drop(revoke);
         write.commit().await.expect("unlock");
+
+        // Rotate the very same session while the old read snapshot is open.
+        let mut rotate = store.write(&ctx, &f).await.expect("rotate");
+        rotate.lock_workflow().await.expect("lock");
+        let next = core_domain::domains::identity::Facts {
+            session: "owner".into(),
+            version: 2,
+            expires: 9007199254740991,
+            revoked: None,
+            name: None,
+            machine: None,
+            internal: false,
+        };
+        assert!(
+            rotate
+                .project_session(&next)
+                .await
+                .expect("project next version")
+        );
+        rotate.commit().await.expect("rotated");
+        drop(read);
+
+        let mut read = store.read(&ctx).await.expect("rotated snapshot");
+        let mut write = store.write(&ctx, &f).await.expect("rotated write");
+        write.lock_workflow().await.expect("lock");
+        for (version, expected) in [(1, false), (2, true)] {
+            assert_eq!(
+                port.check_session(&mut read, "owner", version).await,
+                Ok(expected)
+            );
+            assert_eq!(
+                port.session(&mut write, "owner", version).await,
+                Ok(expected)
+            );
+        }
+        write.commit().await.expect("unlock");
         let mut revoke = store.write(&ctx, &f).await.expect("revoke");
         sqlx::query(update)
             .bind(db.wid)
@@ -1175,13 +1211,13 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
         let mut read = store.read(&ctx).await.expect("new snapshot");
         assert!(
             !port
-                .check_session(&mut read, "owner", 1)
+                .check_session(&mut read, "owner", 2)
                 .await
                 .expect("revoked")
         );
         let mut write = store.write(&ctx, &f).await.expect("new write");
         write.lock_workflow().await.expect("lock");
-        assert!(!port.session(&mut write, "owner", 1).await.expect("revoked"));
+        assert!(!port.session(&mut write, "owner", 2).await.expect("revoked"));
     }
     isolated(scenario).await;
 }
