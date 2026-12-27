@@ -1,10 +1,10 @@
 use super::*;
 pub(super) const ENTRIES: &[Entry] = &[
-    local("routine.list", ToolScope::Owner, Direct, run),
-    local("routine.save", ToolScope::Owner, Direct, run),
-    local("routine.toggle", ToolScope::Owner, Direct, run),
-    local("routine.delete", ToolScope::Owner, Direct, run),
-    local("routine.run", ToolScope::Owner, Direct, run),
+    local("routine.list", Task, Direct, run),
+    local("routine.save", Task, Direct, run),
+    local("routine.toggle", Task, Direct, run),
+    local("routine.delete", Task, Direct, run),
+    local("routine.run", Task, Direct, run),
 ];
 fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {
