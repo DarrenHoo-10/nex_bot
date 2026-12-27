@@ -39,6 +39,7 @@ mod login;
 mod uploads;
 use uploads::UPLOADS;
 mod exchange;
+mod finance;
 mod proxy;
 mod routes;
 mod routing;
@@ -108,6 +109,7 @@ pub struct Gateway {
     origin: String,
     bindings: Bindings,
     speech: speech::Sessions,
+    finance: finance::InFlight,
     security: Security,
     checked: Mutex<HashMap<String, (u64, i64, std::time::Instant)>>,
     budgets: limits::Budgets,
@@ -149,6 +151,7 @@ impl Gateway {
             security: Security::new(origin, &[], None, None)?,
             bindings,
             speech: Default::default(),
+            finance: Default::default(),
             checking: Mutex::default(),
             callbacks: Mutex::default(),
             exchanged: Mutex::default(),

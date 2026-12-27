@@ -449,6 +449,16 @@ impl Network {
         };
         let session = match check {
             Check::Session { session, .. } => Some(session),
+            Check::Finance { session, .. } => {
+                if target != self.main()
+                    || parts.headers.contains_key(header::UPGRADE)
+                    || parts.headers.contains_key(header::COOKIE)
+                    || parts.headers.contains_key(header::AUTHORIZATION)
+                {
+                    return Err(CoreError::Forbidden);
+                }
+                Some(session)
+            }
             _ => None,
         };
         let mut env = envelope(
@@ -459,6 +469,9 @@ impl Network {
             format!("{} {template}", parts.method),
             uri.as_str(),
         )?;
+        if let Check::Finance { scope, .. } = check {
+            bind_finance_scope(&mut env.nonce, scope)?;
+        }
         if let Check::Resource {
             kind,
             digest,

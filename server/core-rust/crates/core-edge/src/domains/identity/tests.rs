@@ -19,6 +19,7 @@ use tower::ServiceExt;
 mod contention;
 mod csp;
 mod delivery;
+mod finance_proxy;
 mod login_recovery;
 mod resolution;
 mod route_inventory;
@@ -498,10 +499,12 @@ async fn fixture_settings(
         db.other.clone(),
         auth.clone(),
     )
-    .with_service(core_service::domains::identity::ChangeReceiver(receiver));
+    .with_service(core_service::domains::identity::ChangeReceiver(receiver))
+    .with_service(auth.clone());
     let workspace = wh::router(
         &[
             core_service::domains::identity::ROUTES,
+            finance_proxy::WORKSPACE,
             &[
                 wh::Route::new("/api/devices/claim", wh::Timeout::Normal, || {
                     post(

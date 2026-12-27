@@ -37,6 +37,13 @@ impl Resolved {
     }
 }
 pub fn credential(headers: &HeaderMap) -> Result<&str> {
+    let selected = selected(headers)?;
+    if selected.is_empty() || selected.encode_utf16().count() > 200 {
+        return Err(CoreError::Unauthorized);
+    }
+    Ok(selected)
+}
+pub(super) fn selected(headers: &HeaderMap) -> Result<&str> {
     // IncomingMessage keeps the first Authorization, including an empty
     // value. Only the absence of that field enables Cookie selection.
     let selected = if let Some(v) = headers.get("authorization") {
@@ -46,9 +53,6 @@ pub fn credential(headers: &HeaderMap) -> Result<&str> {
     } else {
         cookie(headers, "nex").ok_or(CoreError::Unauthorized)?
     };
-    if selected.is_empty() || selected.encode_utf16().count() > 200 {
-        return Err(CoreError::Unauthorized);
-    }
     Ok(selected)
 }
 pub(super) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -76,6 +80,10 @@ impl Gateway {
     }
     pub async fn resolve_token(&self, token: &str, fresh: bool, call: &Call) -> Result<Resolved> {
         call.check()?;
+        // Never promote a financial delegation to a native/legacy login.
+        if token.starts_with("stock_") {
+            return Err(error(403, core_domain::domains::finance::FORBIDDEN));
+        }
         if token.is_empty() || token.encode_utf16().count() > 200 {
             return Err(CoreError::Unauthorized);
         }
@@ -368,6 +376,30 @@ impl GrantVerifier for InternalAuth {
         )?;
         let salt = e.nonce.split_once('.').ok_or(CoreError::Busy)?.0;
         let mut caps = BTreeSet::new();
+        if let Some(scope) = finance_scope(salt)? {
+            if directory {
+                return Err(CoreError::Forbidden);
+            }
+            let session = Session {
+                id: e.session_id.clone().ok_or(CoreError::Unauthorized)?,
+                version: e.session_version.ok_or(CoreError::Unauthorized)?,
+            };
+            let mut tx = g.write(call).await?;
+            tx.consume_nonce(&e.nonce, e.deadline).await?;
+            tx.commit().await?;
+            g.finance
+                .recheck(g, e.request_id, &session, scope)
+                .await
+                .map_err(confirmed_failure)?;
+            caps.insert(finance_capability(scope));
+            return Ok(v.grant(
+                dest,
+                Principal::User("local-owner".into()),
+                caps,
+                g.network.epoch,
+                Some(session),
+            ));
+        }
         if directory {
             let (_, body) = salt.split_once("~directory~").ok_or(CoreError::Busy)?;
             if body.len() != 64 {
@@ -427,6 +459,15 @@ pub(super) async fn check(
     Ok(match ctx.principal() {
         Principal::User(owner) => {
             let s = ctx.session().ok_or(CoreError::Busy)?;
+            if finance_capability_scope(&ctx).is_some() {
+                let f = app
+                    .service::<Arc<Gateway>>()?
+                    .read()
+                    .await?
+                    .finance_facts(s)
+                    .await?;
+                return Ok(reply(200, json!({"owner":owner,"session":f})));
+            }
             let f = app
                 .service::<Arc<Gateway>>()?
                 .read()
