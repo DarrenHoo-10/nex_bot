@@ -84,6 +84,22 @@ async fn send(r: Run) -> Next {
 async fn perform(r: &Run, cfg: &Feishu, p: &Part) -> Result<Outcome> {
     let store = r.state.store()?;
     let s = request(p);
+    if r.stop.is_cancelled() {
+        return Err(CoreError::StaleFence);
+    }
+    let shared_bot = if p.binding.is_some() {
+        Some(cfg.shared(&p.app_id)?.bot.as_str())
+    } else {
+        None
+    };
+    if !store
+        .read(&r.context)
+        .await?
+        .feishu_bound(&p.app_id, shared_bot)
+        .await?
+    {
+        return Err(CoreError::Forbidden);
+    }
     let upload = if p.msg_type == "upload_image" {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let meta: Value = serde_json::from_str(&p.content).map_err(|_| CoreError::Invalid)?;
@@ -121,6 +137,9 @@ async fn perform(r: &Run, cfg: &Feishu, p: &Part) -> Result<Outcome> {
             },
             None => Command::Send(s.clone()),
         };
+        if r.stop.is_cancelled() {
+            return Err(CoreError::StaleFence);
+        }
         return Ok(link.dispatch(&command).await);
     }
     let permit = cfg.permit(&p.app_id)?;
@@ -149,7 +168,7 @@ async fn perform(r: &Run, cfg: &Feishu, p: &Part) -> Result<Outcome> {
     }
     drop(read);
     store.validate(&r.context, &r.fence).await?;
-    if permit.is_cancelled() {
+    if permit.is_cancelled() || r.stop.is_cancelled() {
         return Err(CoreError::StaleFence);
     }
     let sent = if let Some(body) = upload {
@@ -299,7 +318,23 @@ async fn authorize(r: Run) -> Next {
                 None
             };
         if let (Some(t), Ok(Step::Wait { until, .. })) = (&token, &step) {
-            cfg.channels.scan(t, *until).await?
+            if let Some(shared) = &cfg.shared {
+                let ack: Value = shared
+                    .link
+                    .post(
+                        REGISTER_SCAN,
+                        &ScanRoute {
+                            digest: core_domain::legacy_digest::hash(t),
+                            expires: *until,
+                        },
+                    )
+                    .await?;
+                if ack["ok"] != true {
+                    return Err(CoreError::Busy);
+                }
+            } else {
+                cfg.channels.scan(t, *until).await?;
+            }
         }
         store
             .register_result(
@@ -515,6 +550,10 @@ async fn private(r: Run) -> Next {
         Some(app)=sockets.next()=>{active.remove(&app);}
         notice=changed.recv()=>{if notice.is_ok_and(|n|n.topic!=PRIVATE||n.wid!=r.context.wid()){continue}}
         }
+        if r.stop.is_cancelled() {
+            while sockets.next().await.is_some() {}
+            return Ok(None);
+        }
         let ids = store.read(&r.context).await?.feishu_private_ids().await?;
         for (app, cancel) in &active {
             if !ids.contains(app) {
@@ -638,6 +677,10 @@ async fn private_event(r: &Run, cfg: &Feishu, app: &str, v: Value) -> Result<Opt
     };
     d.digest = channel::digest(&d);
     let mut tx = write(r).await?;
+    tx.lock_workflow().await?;
+    if !tx.feishu_bound(app, None).await? {
+        return Err(CoreError::Forbidden);
+    }
     let receipt = tx.accept_feishu(None, &d, &*cfg.hooks).await?;
     tx.commit().await?;
     Ok(receipt.response)

@@ -19,6 +19,7 @@ use tower::ServiceExt;
 mod contention;
 mod csp;
 mod delivery;
+mod feishu;
 mod login_recovery;
 mod resolution;
 struct Dependencies;

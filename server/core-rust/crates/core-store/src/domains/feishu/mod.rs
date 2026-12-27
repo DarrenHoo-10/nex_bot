@@ -73,6 +73,16 @@ impl<M: Send> PgTx<M> {
             secret: cipher.decrypt(&secret)?,
         })
     }
+    /// Check the live binding even when a signed packet or an open socket
+    /// predates bot retirement. Never recreate a destination during cleanup.
+    pub async fn feishu_bound(&mut self, app: &str, shared_bot: Option<&str>) -> Result<bool> {
+        let w = self.context().wid();
+        Ok(val!(self,"SELECT EXISTS(SELECT FROM app.bots b JOIN (
+            SELECT wid,bot_id FROM app.personal_feishu_apps WHERE wid=$1 AND app_id=$2 AND connection<>'disabled' AND $3::text IS NULL
+            UNION ALL SELECT wid,bot_id FROM app.feishu_shared_apps WHERE wid=$1 AND app_id=$2 AND bot_id=$3
+        ) x ON (b.wid,b.id)=(x.wid,x.bot_id) WHERE b.status='active'
+        AND NOT EXISTS(SELECT FROM app.feishu_cleanup WHERE wid=$1 AND app_id=$2))",w,app,shared_bot))
+    }
     pub async fn feishu_binding(&mut self, app: &str, chat: &str) -> Result<Option<Scope>> {
         let w = self.context().wid();
         let binding:Option<Value>=opt!(self,"SELECT binding FROM app.feishu_destinations WHERE wid=$1 AND app_id=$2 AND chat_id=$3 AND enabled=1",w,app,chat).flatten();

@@ -508,6 +508,10 @@ async fn receive(
     let store = state.store()?;
     let fence = local.0.claim(store, &call).await?;
     let mut tx = store.write(&local.0, &fence).await?;
+    tx.lock_workflow().await?;
+    if !tx.feishu_bound(&shared.app, Some(&shared.bot)).await? {
+        return Err(CoreError::Forbidden.into());
+    }
     let receipt = tx.accept_feishu(Some(&env), &d, &*cfg.hooks).await?;
     tx.commit().await?;
     Ok(ok(receipt))
