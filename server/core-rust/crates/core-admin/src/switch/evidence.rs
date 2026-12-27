@@ -139,6 +139,8 @@ pub struct Evidence {
     pub facts: BTreeSet<Fact>,
     pub stop: Option<StopProof>,
     pub installed: Option<return_check::Candidate>,
+    #[serde(default)]
+    pub restart: Option<return_check::Restart>,
     pub other_accounts: BTreeSet<Uuid>,
     pub report_hash: Option<String>,
     pub report: Option<ImportProof>,
@@ -238,7 +240,16 @@ impl Evidence {
         if s.next == PrepareCandidate && !has(&[Sanitized, QueriesPassed])
             || s.next == StartNode
                 && (self.report_hash != s.report_hash
-                    || self.installed != s.candidate
+                    || match &self.restart {
+                        None => self.installed != s.candidate,
+                        Some(measured) => {
+                            self.installed.is_some()
+                                || !measured.valid()
+                                || s.rollback_ms.is_none_or(|t| {
+                                    measured.observed_ms < t.saturating_sub(limits::SKEW_MS)
+                                })
+                        }
+                    }
                     || s.switched && s.candidate.is_none())
         {
             return Err(Failure::Ledger);

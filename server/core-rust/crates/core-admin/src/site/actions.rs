@@ -23,6 +23,8 @@ struct Armed {
     attempt: Option<Uuid>,
     report: Option<String>,
     installed: Option<return_check::Candidate>,
+    #[serde(default)]
+    restart: Option<return_check::Restart>,
 }
 impl Armed {
     fn load(path: &Path, s: &State) -> Result<Self> {
@@ -40,10 +42,14 @@ impl Armed {
 impl Session<'_> {
     fn readiness(&self, dir: &Path) -> Result<()> {
         install::check_node_keys(&self.ops.data, &self.ops.vault, &self.ops.edge_root)?;
-        if self.req.state.next == Preflight {
-            install::check_accounts_mode(&self.ops.data, &self.ops.issuer, false)?;
+        if dir == self.ops.data || self.req.state.next == Preflight {
+            if self.req.state.next == Preflight {
+                install::check_accounts_mode(&self.ops.data, &self.ops.issuer, false)?;
+            } else {
+                install::check_accounts(&self.ops.data, &self.ops.issuer)?;
+            }
         } else {
-            install::check_accounts(&self.ops.data, &self.ops.issuer)?;
+            install::preflight_candidate(dir, &self.ops.data, &self.ops.issuer)?;
         }
         let mut ctx = self.context();
         ctx["candidate"] = json!(dir);
@@ -226,6 +232,7 @@ impl Session<'_> {
         if accounts != s.accounts {
             return Err(Failure::Isolation);
         }
+        install::retain_retirements(&dir, &self.ops.data, &self.ops.issuer)?;
         for (kind, name) in [("sanitize", "report.json"), ("verify", "verify.json")] {
             self.current(false)?;
             let mut ctx = self.cleaner_context(&dir, &dir.join(name));
@@ -240,7 +247,6 @@ impl Session<'_> {
             }
         }
         self.readiness(&dir)?;
-        install::preflight_candidate(&dir, &self.ops.data, &self.ops.issuer)?;
         let (_, hash) = return_check::verify(&dir, &inputs)?;
         files::save(&dir.join("done.json"), &hash)?;
         Ok(hash)
@@ -260,13 +266,7 @@ impl Session<'_> {
                 {
                     return Err(Failure::Restore);
                 }
-                if !dir
-                    .join("published.json")
-                    .try_exists()
-                    .map_err(|_| Failure::Disk)?
-                {
-                    self.readiness(&dir)?;
-                }
+                self.readiness(&dir)?;
                 self.current(false)?;
                 install::publish_candidate(&dir, &self.ops.data, &self.ops.issuer)?;
             } else {
@@ -289,22 +289,25 @@ impl Session<'_> {
                     attempt: s.attempt,
                     report: s.report_hash.clone(),
                     installed,
+                    restart: None,
                 },
             )?;
         } else {
             // A crash between enabling and bootstrapping the job cannot
             // authorize a second publication. Re-prove isolation first.
-            if !self.stopped()? {
-                self.stop_gui()?;
-                if !self.stopped()? {
-                    return Err(Failure::SingleWriter);
-                }
-            }
-            Armed::load(&armed, s)?;
+            let mut receipt = Armed::load(&armed, s)?;
+            // If the GUI was enabled but never started, revoke it, capture any
+            // surviving process family, and wait for the asynchronous unload.
+            self.stop_gui()?;
+            self.wait_stopped(true)?;
             // There may be new Node writes since the first launch. Checkpoint
             // those databases in place, never copy the original candidate again.
             install::original(&self.ops.data)?;
             self.readiness(&self.ops.data)?;
+            install::clear_closed(&self.ops.data)?;
+            receipt.restart = Some(return_check::Restart::measure(&self.ops.data)?);
+            self.current(false)?;
+            files::save(&armed, &receipt)?;
         }
         self.start_gui()
     }
@@ -362,6 +365,7 @@ impl Session<'_> {
             facts: BTreeSet::new(),
             stop: None,
             installed: None,
+            restart: None,
             other_accounts: s.expected_accounts().keys().copied().collect(),
             report_hash: s.report_hash.clone(),
             report: None,
@@ -457,7 +461,11 @@ impl Session<'_> {
                 }
                 let receipt = Armed::load(&armed, s)?;
                 self.ready(Traffic::Node, true)?;
-                proof.installed = receipt.installed;
+                if let Some(restart) = receipt.restart {
+                    proof.restart = Some(restart);
+                } else {
+                    proof.installed = receipt.installed;
+                }
                 proof.facts.extend([
                     NodeOnly,
                     NodeProbed,

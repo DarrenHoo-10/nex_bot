@@ -96,6 +96,22 @@ mod drill;
 #[cfg(test)]
 mod tests;
 
+/// The installer may update its templates only after a completed return and
+/// preservation. Errors, including a malformed journal, are not an idle site.
+pub fn installation_in_progress(root: &Path) -> Result<bool> {
+    match root.join("handoff.db").symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(meta) if meta.is_file() => {
+            let s = Journal::read(root)?;
+            Ok(s.pending
+                || s.next != Step::Complete
+                || s.rollback_id.is_none()
+                || s.needs_preservation())
+        }
+        _ => Err(Failure::Journal),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct KeyPrefix([u8; 12]);

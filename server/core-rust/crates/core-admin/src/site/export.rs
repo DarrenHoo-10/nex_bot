@@ -123,7 +123,12 @@ impl Session<'_> {
             &self.ops.pg_data,
             &self.ops.export_key,
         )?;
-        let config = json!({"scope":self.scope(),"cluster":self.reader_cluster()?,
+        let cluster = self.reader_cluster()?;
+        postgres::run(async {
+            target::verify(&self.site.postgres.source.pool().await?, s).await?;
+            target::verify_reader(&cluster.pool().await?, s).await
+        })?;
+        let config = json!({"scope":self.scope(),"cluster":cluster,
             "directory":self.ops.export_directory,"key_file":self.ops.export_key});
         let dir = files::Temporary::dir(&self.dir)?;
         let path = dir.path().join("export.json");

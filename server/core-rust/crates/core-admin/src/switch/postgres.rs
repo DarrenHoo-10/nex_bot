@@ -93,6 +93,8 @@ pub async fn status(pool: &PgPool, s: &State) -> Result<DbStatus> {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScopedSeals {
+    pub cursor: i64,
+    pub privacy: i64,
     /// Sealed event_id -> operation_id from control.protection_commit (edge scope).
     pub edge: std::collections::BTreeMap<String, String>,
     /// Sealed event_id -> operation_id from app.protection_commit (workspace scope).
@@ -111,6 +113,9 @@ impl ScopedSeals {
     }
 }
 pub async fn seals(pool: &PgPool, s: &State) -> Result<ScopedSeals> {
+    if s.database_oid.is_some() {
+        target::verify(pool, s).await?;
+    }
     let mut tx = pool.begin().await.map_err(pg)?;
     sqlx::query("SET LOCAL row_security=off")
         .execute(&mut *tx)
@@ -157,8 +162,20 @@ pub async fn seals(pool: &PgPool, s: &State) -> Result<ScopedSeals> {
     .fetch_all(&mut *tx)
     .await
     .map_err(pg)?;
+    let floor: Option<(i64, i64)> =
+        sqlx::query_as("SELECT cursor_value,privacy_epoch FROM app.sync_head WHERE wid=$1")
+            .bind(s.wid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(pg)?;
+    if floor.is_none() && s.work_live_ms.is_some() {
+        return Err(Failure::Ledger);
+    }
+    let (cursor, privacy) = floor.unwrap_or_default();
     tx.commit().await.map_err(pg)?;
     Ok(ScopedSeals {
+        cursor,
+        privacy,
         edge: edge_rows.into_iter().collect(),
         workspace: work_rows.into_iter().collect(),
     })
@@ -194,9 +211,11 @@ pub(crate) async fn disconnect_writers(pool: &PgPool) -> Result<()> {
 }
 pub(crate) fn pg(error: sqlx::Error) -> Failure {
     match error {
-        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
-            Failure::Postgres
-        }
+        sqlx::Error::Io(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::Protocol(_)
+        | sqlx::Error::WorkerCrashed => Failure::Postgres,
         sqlx::Error::Database(ref db)
             if db
                 .code()
@@ -207,17 +226,12 @@ pub(crate) fn pg(error: sqlx::Error) -> Failure {
         sqlx::Error::Database(ref db)
             if db.code().is_some_and(|code| {
                 code.starts_with("08")
+                    || code.starts_with("53")
+                    || code.starts_with("58")
+                    || code.starts_with("XX")
                     || matches!(
                         code.as_ref(),
-                        "53100"
-                            | "53200"
-                            | "53300"
-                            | "55P03"
-                            | "57014"
-                            | "57P01"
-                            | "57P02"
-                            | "57P03"
-                            | "58030"
+                        "55P03" | "57014" | "57P01" | "57P02" | "57P03"
                     )
             }) =>
         {
@@ -366,6 +380,9 @@ pub async fn analyze(
     remaining_ms: u64,
 ) -> Result<Analysis> {
     let start = std::time::Instant::now();
+    if s.database_oid.is_some() {
+        target::verify(pool, s).await?;
+    }
     if remaining_ms == 0 {
         return Err(Failure::Window);
     }

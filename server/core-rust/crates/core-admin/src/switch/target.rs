@@ -52,7 +52,7 @@ pub(super) async fn empty(pool: &PgPool, s: &State) -> Result<()> {
         "SELECT current_setting('default_transaction_read_only')='off'
         AND NOT EXISTS(SELECT FROM control.import_batch)
         AND NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname='app' AND c.relkind IN ('m','f'))",
+            WHERE n.nspname IN ('control','app') AND c.relkind IN ('m','f'))",
     )
     .fetch_one(&mut *tx)
     .await
@@ -63,7 +63,9 @@ pub(super) async fn empty(pool: &PgPool, s: &State) -> Result<()> {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT format('%I.%I',n.nspname,c.relname)
         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid
-        WHERE n.nspname='app' AND c.relkind IN ('r','p') AND NOT c.relispartition ORDER BY 1",
+        WHERE (n.nspname='app' OR (n.nspname='control' AND c.relname NOT IN
+            ('workspace','authority','principal','legacy_binding','bot_table_policy')))
+        AND c.relkind IN ('r','p') AND NOT c.relispartition ORDER BY 1",
     )
     .fetch_all(&mut *tx)
     .await
@@ -266,4 +268,15 @@ pub(super) fn retained(site: &Site, s: &State) -> Result<bool> {
 pub(super) fn stopped(root: &Path, site: &Site, s: &State) -> Result<()> {
     owner::reconcile(root, site, s)?;
     crate::site::legacy_config(root, site, s)
+}
+
+/// The export role intentionally lacks pg_control_system(). Check the actual
+/// database OID on its own socket as well as the controller's cluster binding.
+pub(crate) async fn verify_reader(pool: &PgPool, s: &State) -> Result<()> {
+    let (db,oid):(String,i64)=sqlx::query_as("SELECT current_database()::text,oid::bigint FROM pg_database WHERE datname=current_database()")
+        .fetch_one(pool).await.map_err(postgres::pg)?;
+    if db != name(s.cut_id) || Some(oid) != s.database_oid {
+        return Err(Failure::Stale);
+    }
+    Ok(())
 }

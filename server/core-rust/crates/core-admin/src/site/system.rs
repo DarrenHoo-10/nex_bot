@@ -380,8 +380,7 @@ impl Session<'_> {
     }
     pub(super) fn stop_gui(&self) -> Result<()> {
         self.current(false)?;
-        self.capture()?;
-        self.unload_jobs()
+        self.capture()
     }
     pub(super) fn gui_absent(&self) -> Result<bool> {
         Ok(job(self.machine, &self.gui())?.unwrap_or(0) == 0 && listeners(self.machine)?.is_none())

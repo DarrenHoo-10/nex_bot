@@ -219,12 +219,30 @@ pub(crate) fn prepare(dirs: &ProtectionDirs, s: &State) -> Result<()> {
 /// Read-only validation. Never repair a torn tail in place. The offline
 /// program receives the original records and the separate PG supplement.
 pub fn read(dirs: &ProtectionDirs, s: &State) -> Result<Vec<Record>> {
+    let (records, broken) = assess(dirs, s)?;
+    if !broken.is_empty() {
+        return Err(Failure::Ledger);
+    }
+    Ok(records)
+}
+
+/// Account for each log separately. One bad log must not skip the checks for
+/// the other scope. An invalid prefix never supplies an authorization.
+pub(crate) fn assess(
+    dirs: &ProtectionDirs,
+    s: &State,
+) -> Result<(Vec<Record>, BTreeSet<&'static str>)> {
     let mut records = Vec::new();
-    let present = dirs.distinct_dirs(s.emergency)?;
+    let mut broken = BTreeSet::new();
+    let present = dirs.distinct_dirs(
+        s.emergency || !s.pg_offline && s.supplement.as_ref().is_some_and(|m| m.frozen),
+    )?;
     #[cfg(unix)]
     let owners = resolve_owners(dirs)?;
     for (i, workspace) in [None, Some(s.wid)].into_iter().enumerate() {
+        let scope = if i == 0 { "edge" } else { "workspace" };
         if !present[i] {
+            broken.insert(scope);
             continue;
         }
         let entry = dirs.entry(workspace);
@@ -238,7 +256,11 @@ pub fn read(dirs: &ProtectionDirs, s: &State) -> Result<Vec<Record>> {
         }
         let path = ProtectionLog::path(&entry.dir, s.cut_id, workspace);
         let wid = workspace.unwrap_or(s.edge);
-        let mut file = open_readonly(&path, expected_uid)?;
+        let Ok(mut file) = open_readonly(&path, expected_uid) else {
+            broken.insert(scope);
+            continue;
+        };
+        let count = records.len();
         let tail = scan(&mut file, s.cut_id, |record| {
             if record.action.edge() != workspace.is_none()
                 || record.wid.is_some_and(|id| id != wid)
@@ -248,13 +270,13 @@ pub fn read(dirs: &ProtectionDirs, s: &State) -> Result<Vec<Record>> {
             }
             records.push(record);
             Ok(())
-        })
-        .map_err(|_| Failure::Ledger)?;
-        if !matches!(tail, Tail::Complete) {
-            return Err(Failure::Ledger);
+        });
+        if !matches!(tail, Ok(Tail::Complete)) {
+            broken.insert(scope);
+            records.truncate(count);
         }
     }
-    Ok(records)
+    Ok((records, broken))
 }
 
 #[cfg(test)]

@@ -302,13 +302,16 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 };
                 let inputs = return_check::inputs(s, self.protection, seals.as_ref())?;
                 let proof = self.confirm(s)?;
-                let (files, hash) = return_check::verify(&candidate, &inputs)?;
+                let (_, broken) = protections::assess(self.protection, s)?;
+                let (files, hash, issues) =
+                    return_check::verified(&candidate, &inputs, seals.as_ref(), &broken)?;
                 if proof.report_hash.as_ref() != Some(&hash)
                     || inputs != return_check::inputs(s, self.protection, seals.as_ref())?
                 {
                     return Err(Failure::Ledger);
                 }
                 s.returned_accounts = Some(action!(self.platform.returning(s, &candidate))?);
+                s.log_issues = issues;
                 s.report_hash = Some(hash);
                 s.candidate = Some(files);
             }
@@ -358,6 +361,7 @@ pub fn rollback(j: &mut Journal, s: &mut State) -> Result<()> {
         retry.supplement = None;
         retry.candidate = None;
         retry.returned_accounts = None;
+        retry.log_issues.clear();
         retry.report_hash = None;
         j.append(&retry)?;
         *s = retry;
@@ -371,22 +375,25 @@ pub fn rollback(j: &mut Journal, s: &mut State) -> Result<()> {
 }
 pub fn drive(j: &mut Journal, s: &mut State, d: &mut impl Driver) -> Result<()> {
     while s.next != Complete {
-        let uncertain_primary = s.next == ActivatePrimary && s.pending;
+        let first_primary_check = s.next == ActivatePrimary && !s.pending;
         if let Err(e) = advance(j, s, d) {
+            // Failure::Window is emitted only by the pre-grant guard. Once a
+            // primary grant may have been attempted, even a new kind of error
+            // from the driver must leave the decision to the operator.
+            let expired_before_grant = first_primary_check && e == Failure::Window;
             if s.rollback_id.is_none()
-                && !uncertain_primary
-                && matches!(
-                    s.next,
-                    StopNode
-                        | Snapshot
-                        | ImportPublic
-                        | AnalyzePublic
-                        | ActivatePublic
-                        | StartPublic
-                        | ImportPrimary
-                        | AnalyzePrimary
-                        | ActivatePrimary
-                )
+                && (expired_before_grant
+                    || matches!(
+                        s.next,
+                        StopNode
+                            | Snapshot
+                            | ImportPublic
+                            | AnalyzePublic
+                            | ActivatePublic
+                            | StartPublic
+                            | ImportPrimary
+                            | AnalyzePrimary
+                    ))
                 && !matches!(
                     e,
                     Failure::Journal | Failure::Locked | Failure::Stale | Failure::GrantUncertain

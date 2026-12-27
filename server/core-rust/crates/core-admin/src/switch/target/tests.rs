@@ -101,8 +101,15 @@ async fn exercise_database(
     s.database_oid = Some(oid);
     s.pg_system_id = Some(system);
     empty(&pool, &s).await.unwrap();
+    verify_reader(&pool, &s).await.unwrap();
+    pool.execute("CREATE TABLE control.test_live(id int);INSERT INTO control.test_live VALUES(1)")
+        .await
+        .unwrap();
+    assert_eq!(empty(&pool, &s).await, Err(Failure::NotEmpty));
+    pool.execute("DELETE FROM control.test_live").await.unwrap();
     let mut other = s.clone();
     other.database_oid = Some(oid + 1);
+    assert_eq!(verify_reader(&pool, &other).await, Err(Failure::Stale));
     assert_eq!(empty(&pool, &other).await, Err(Failure::Stale));
     other = s.clone();
     other.cut_id = Uuid::new_v4();

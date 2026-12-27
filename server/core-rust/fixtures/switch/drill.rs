@@ -188,7 +188,7 @@ impl Sandbox {
             protection: &self.log,
             inventory: &self.source,
             supervisor_sha256: &self.supervisor_sha256,
-            public_timeout_ms: 60_000,
+            public_timeout_ms: limits::PUBLIC_MS,
         }
     }
     fn deny(&self, s: &State) {
@@ -429,6 +429,7 @@ impl Node {
                 disabled_jobs: 5,
             }),
             installed: s.candidate.clone(),
+            restart: None,
             audit: Some(Audit {
                 backup_hash: s.backup_hash.clone().unwrap_or_default(),
                 pg_hash: s.before_pg.clone().unwrap_or_default(),
@@ -538,7 +539,7 @@ impl Platform for Node {
                     db.execute("UPDATE user_sessions SET revoked_at=1", [])
                         .unwrap();
                 } else {
-                    for r in protections::read(&self.log, s)? {
+                    for r in protections::assess(&self.log, s)?.0 {
                         if r.action.name() == "session" {
                             db.execute(
                                 "UPDATE user_sessions SET revoked_at=1 WHERE token_hash=?",
@@ -558,6 +559,20 @@ impl Platform for Node {
                             ok: true,
                             input: return_check::inputs(s, &self.log, None)?,
                             files: return_check::Candidate::measure(path)?,
+                            log_issues: protections::assess(&self.log, s)?
+                                .1
+                                .into_iter()
+                                .map(|scope| {
+                                    (
+                                        scope.to_string(),
+                                        return_check::LogIssue {
+                                            issue: "corrupt".into(),
+                                            retained: 0,
+                                            untrusted_from_ms: 0,
+                                        },
+                                    )
+                                })
+                                .collect(),
                             violations: return_check::CHECKS
                                 .iter()
                                 .map(|v| (v.to_string(), 0))
@@ -1000,7 +1015,7 @@ fn expired_window_and_failed_verify_never_start_an_unchecked_node() {
     let x = Sandbox::new();
     let (mut n, mut j, mut s) = start(&x);
     until(StartPublic, &x, &mut n, &mut j, &mut s);
-    s.stopped_ms = Some(now() - 60_001);
+    s.stopped_ms = Some(now() - limits::PUBLIC_MS - 1);
     n.fail = Some(PrepareCandidate);
     assert_eq!(
         drive(&mut j, &mut s, &mut x.engine(&mut n)),
@@ -1352,7 +1367,7 @@ fn statistics_share_the_original_outage_deadline() {
     assert_eq!(s.stopped_ms, clock);
     assert!(s.analysis_for(true).is_ok());
     assert_eq!(s.next, ActivatePublic);
-    s.stopped_ms = Some(now() - 60_001);
+    s.stopped_ms = Some(now() - limits::PUBLIC_MS - 1);
     assert_eq!(
         drive(&mut j, &mut s, &mut x.engine(&mut n)),
         Err(Failure::Window)
@@ -1570,4 +1585,47 @@ fn cut_and_rollback_bind_each_stopped_workspace_even_if_count_is_unchanged() {
         assert!(n.original && s.expected_accounts().keys().eq(n.accounts.iter()));
         n.check();
     }
+}
+
+#[test]
+fn clock_slip_and_missing_the_service_goal_do_not_reverse_a_valid_cut() {
+    for elapsed in [-4000, 61000] {
+        let x = Sandbox::new();
+        let (mut n, mut j, mut s) = start(&x);
+        until(AnalyzePublic, &x, &mut n, &mut j, &mut s);
+        s.stopped_ms = Some(now() - elapsed);
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        assert!(s.rollback_id.is_none() && n.primary && n.gateway);
+    }
+}
+
+#[test]
+fn online_bad_log_reports_must_match_and_must_respect_both_pg_floors() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    fs::write(x.log.path(s.cut_id, None), [1, 2]).unwrap();
+    until(StartNode, &x, &mut n, &mut j, &mut s);
+    assert_eq!(s.log_issues["edge"].issue, "corrupt");
+    assert!(return_check::warnings(&s.log_issues)[0].contains("起点未知"));
+    let copy = s.candidate_dir(&x.root.join(s.cut_id.to_string())).unwrap();
+    let inputs = return_check::inputs(&s, &x.log, None).unwrap();
+    let broken = BTreeSet::from(["edge"]);
+    for (cursor, privacy) in [(8, 3), (7, 4)] {
+        let floor = postgres::ScopedSeals {
+            cursor,
+            privacy,
+            ..Default::default()
+        };
+        assert_eq!(
+            return_check::verified(&copy, &inputs, Some(&floor), &broken),
+            Err(Failure::Ledger)
+        );
+    }
+    let file = copy.join("verify.json");
+    let mut report: return_check::Report = files::json(&file).unwrap();
+    report.log_issues.get_mut("edge").unwrap().retained = 2;
+    files::save(&file, &report).unwrap();
+    assert!(return_check::verify(&copy, &inputs).is_err());
 }

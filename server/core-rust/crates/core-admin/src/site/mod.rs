@@ -273,7 +273,7 @@ impl Session<'_> {
         let s = &self.req.state;
         json!({"version":2,"root":self.req.root,"cut_id":s.cut_id,"cut_epoch":s.cut_epoch,"wid":s.wid,
           "edge":s.edge,"release":s.release,"batch_root":self.dir,"rollback_id":s.rollback_id,"epoch":s.epoch(),
-          "accounts":s.expected_accounts(),"step":s.next,"pg_system_id":s.pg_system_id,"primary_started":s.work_live_ms.is_some(),"snapshot":s.primary})
+          "accounts":s.expected_accounts(),"step":s.next,"database_oid":s.database_oid,"pg_system_id":s.pg_system_id,"primary_started":s.work_live_ms.is_some(),"snapshot":s.primary})
     }
 }
 

@@ -12,6 +12,39 @@ pub struct Candidate {
     pub forget: Option<String>,
     pub intents: BTreeMap<String, String>,
 }
+/// Hash the live files only after a fresh stop proof, WAL checkpoint and
+/// integrity checks. These may contain writes accepted after first launch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Restart {
+    pub observed_ms: i64,
+    pub core: String,
+    pub runtime: String,
+    pub forget: Option<String>,
+}
+impl Restart {
+    pub fn measure(data: &Path) -> Result<Self> {
+        let log = data.join("forget-journal.json");
+        Ok(Self {
+            core: files::live_hash(&data.join("core.db"))?,
+            runtime: files::live_hash(&data.join("runtime.db"))?,
+            forget: log
+                .try_exists()
+                .map_err(|_| Failure::Restore)?
+                .then(|| files::live_hash(&log))
+                .transpose()?,
+            observed_ms: now(),
+        })
+    }
+    pub fn valid(&self) -> bool {
+        self.observed_ms > 0
+            && self.observed_ms <= now().saturating_add(limits::SKEW_MS)
+            && valid_hash(&self.core)
+            && valid_hash(&self.runtime)
+            && self.forget.as_deref().is_none_or(valid_hash)
+    }
+}
+
 impl Candidate {
     pub fn measure(path: &Path) -> Result<Self> {
         let journal = path.join("forget-journal.json");
@@ -94,27 +127,35 @@ pub fn inputs(
             sums[i] = Some(files::hash(&path)?);
         }
     }
-    match protections::read(dirs, s) {
-        Ok(records) => {
-            if let Some(seals) = seals {
-                for (scope, ids) in [(None, &seals.edge), (Some(s.wid), &seals.workspace)] {
-                    let present: BTreeSet<_> = records
-                        .iter()
-                        .filter(|r| r.action.edge() == scope.is_none())
-                        .map(|r| (&r.event_id, r.operation_id.as_ref()))
-                        .collect();
-                    if ids
-                        .iter()
-                        .any(|(event, op)| !present.contains(&(event, Some(op))))
-                    {
-                        return Err(Failure::Ledger);
-                    }
-                }
+    let (records, broken) = protections::assess(dirs, s)?;
+    if !broken.is_empty() {
+        if !s.emergency && (s.pg_offline || !s.supplement.as_ref().is_some_and(|v| v.frozen)) {
+            return Err(Failure::ProtectionUnavailable);
+        }
+        for scope in &broken {
+            eprintln!("保护日志异常，等待核对整理报告。区域 {scope}");
+        }
+    }
+    if let Some(seals) = seals {
+        for (scope, edge, ids) in [
+            ("edge", true, &seals.edge),
+            ("workspace", false, &seals.workspace),
+        ] {
+            if broken.contains(scope) {
+                continue;
+            }
+            let present: BTreeSet<_> = records
+                .iter()
+                .filter(|r| r.action.edge() == edge)
+                .map(|r| (&r.event_id, r.operation_id.as_ref()))
+                .collect();
+            if ids
+                .iter()
+                .any(|(event, op)| !present.contains(&(event, Some(op))))
+            {
+                return Err(Failure::Ledger);
             }
         }
-        Err(Failure::Ledger) if s.emergency || !s.pg_offline => (),
-        Err(Failure::Ledger) => return Err(Failure::ProtectionUnavailable),
-        Err(e) => return Err(e),
     }
     Ok(Inputs {
         cut_id: s.cut_id,
@@ -162,6 +203,8 @@ pub const CHECKS: &[&str] = &[
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub log_issues: BTreeMap<String, LogIssue>,
     pub kind: String,
     pub ok: bool,
     pub input: Inputs,
@@ -171,6 +214,42 @@ pub struct Report {
     pub privacy_base: i64,
     pub cursor: i64,
     pub privacy: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LogIssue {
+    pub issue: String,
+    pub retained: u64,
+    pub untrusted_from_ms: u64,
+}
+pub type Issues = BTreeMap<String, LogIssue>;
+
+pub(crate) fn warnings(issues: &Issues) -> Vec<String> {
+    issues
+        .iter()
+        .map(|(area, issue)| {
+            let area = if area == "edge" {
+                "公共域"
+            } else {
+                "主区"
+            };
+            let reason = match issue.issue.as_str() {
+                "missing" => "缺失",
+                "corrupt" => "损坏",
+                "incomplete" => "不完整",
+                _ => "不可读",
+            };
+            let time = if issue.untrusted_from_ms == 0 {
+                "起点未知".to_owned()
+            } else {
+                format!("从 {} 毫秒起不可信", issue.untrusted_from_ms)
+            };
+            format!(
+                "{area}保护日志{reason}，保留 {} 条，{time}。请核对期间的退出与删除。",
+                issue.retained
+            )
+        })
+        .collect()
 }
 pub fn reports_hash(dir: &Path) -> Result<String> {
     let sums = [
@@ -188,6 +267,16 @@ fn sync(core: &Path) -> Result<(i64, i64)> {
     db.query_row("SELECT (SELECT coalesce(max(seq),0) FROM sync_events),privacy_epoch FROM sync_state WHERE id=1",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|_|Failure::Restore)
 }
 pub fn verify(dir: &Path, input: &Inputs) -> Result<(Candidate, String)> {
+    let (files, hash, _) = verified(dir, input, None, &BTreeSet::new())?;
+    Ok((files, hash))
+}
+pub(crate) fn verified(
+    dir: &Path,
+    input: &Inputs,
+    seals: Option<&postgres::ScopedSeals>,
+    broken: &BTreeSet<&str>,
+) -> Result<(Candidate, String, Issues)> {
+    let original = reports_hash(dir)?;
     let candidate = Candidate::measure(dir)?;
     let source = dir
         .parent()
@@ -205,14 +294,33 @@ pub fn verify(dir: &Path, input: &Inputs) -> Result<(Candidate, String)> {
     if !reset || cursor > 9_007_199_254_740_991 || privacy > 9_007_199_254_740_991 {
         return Err(Failure::Ledger);
     }
+    let mut expected = None;
     for (name, kind) in [("report.json", "sanitize"), ("verify.json", "verify")] {
         let r: Report = files::json(&dir.join(name)).map_err(|_| Failure::Ledger)?;
-        if r.kind != kind
+        if (input.offline && !input.emergency && !r.log_issues.is_empty())
+            || r.log_issues.iter().any(|(scope, issue)| {
+                !matches!(scope.as_str(), "edge" | "workspace")
+                    || !matches!(
+                        issue.issue.as_str(),
+                        "incomplete" | "corrupt" | "unreadable" | "missing"
+                    )
+                    || (issue.issue == "missing" && issue.retained != 0)
+                    || issue.retained > 9_007_199_254_740_991
+                    || issue.untrusted_from_ms > 9_007_199_254_740_991
+            })
+            || expected
+                .as_ref()
+                .is_some_and(|issues| issues != &r.log_issues)
+            || r.kind != kind
             || !r.ok
             || r.input != *input
             || r.files != candidate
             || CHECKS.iter().any(|k| r.violations.get(*k) != Some(&0))
             || r.violations.values().any(|v| *v != 0)
+            || broken
+                .iter()
+                .any(|scope| !r.log_issues.contains_key(*scope))
+            || seals.is_some_and(|pg| r.cursor_base < pg.cursor || r.privacy_base < pg.privacy)
             || r.cursor_base < old_cursor
             || r.privacy_base < old_epoch
             || r.cursor_base.checked_add(1_000_000_000) != Some(cursor)
@@ -221,9 +329,13 @@ pub fn verify(dir: &Path, input: &Inputs) -> Result<(Candidate, String)> {
         {
             return Err(Failure::Ledger);
         }
+        expected = Some(r.log_issues);
     }
     for name in ["core.db", "runtime.db"] {
         crate::site::install::check_db(&dir.join(name))?;
     }
-    Ok((candidate, reports_hash(dir)?))
+    if reports_hash(dir)? != original {
+        return Err(Failure::Ledger);
+    }
+    Ok((candidate, original, expected.ok_or(Failure::Ledger)?))
 }

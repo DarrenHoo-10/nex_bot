@@ -9,6 +9,20 @@ impl Driver for Stop {
 }
 
 #[test]
+fn unclassified_primary_activation_error_never_begins_a_return() {
+    let dir = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+    let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), "a".repeat(64), 7).unwrap();
+    s.next = Step::ActivatePrimary;
+    s.switched = true;
+    let mut j = Journal::init(dir.path(), &s).unwrap();
+    for _ in 0..2 {
+        assert_eq!(drive(&mut j, &mut s, &mut Stop), Err(Failure::Uncertain));
+        assert!(s.pending && s.rollback_id.is_none());
+        assert_eq!(s.next, Step::ActivatePrimary);
+    }
+}
+
+#[test]
 fn lost_activation_is_treated_as_a_write() {
     let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
     std::fs::create_dir(&dir).unwrap();
@@ -323,7 +337,7 @@ async fn controller_role_requires_bypassrls_and_permission_error_is_never_offlin
             "GRANT CONNECT ON DATABASE \"{db_name}\" TO {role};
              GRANT USAGE ON SCHEMA app, control TO {role};
              GRANT SELECT ON control.authority, control.lease, control.protection_commit,
-                             control.identity_effect, app.protection_commit, app.tasks, app.outbox TO {role};"
+                             control.identity_effect, app.sync_head, app.protection_commit, app.tasks, app.outbox TO {role};"
         );
         db.admin.execute(grant_sql.as_str()).await.unwrap();
 
@@ -449,4 +463,29 @@ async fn frozen_target_evicts_registered_writers_without_disconnect_of_controlle
         assert_eq!(alive,vec![admin_pid]);
         for mut client in clients {assert!(client.execute("SELECT 1").await.is_err());}
     }).await;
+}
+
+#[test]
+fn installer_observation_does_not_create_or_update_handoff_files() {
+    let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+    assert!(!installation_in_progress(root.path()).unwrap());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"r"), 1).unwrap();
+    let mut j = Journal::init(root.path(), &s).unwrap();
+    for (step, returned, preserved, expected) in [
+        (Step::Backup, false, false, true),
+        (Step::Complete, false, false, true),
+        (Step::Complete, true, false, true),
+        (Step::Complete, true, true, false),
+    ] {
+        s.next = step;
+        s.switched = true;
+        s.rollback_id = returned.then(Uuid::new_v4);
+        s.preserved = preserved;
+        j.append(&s).unwrap();
+        let file = root.path().join("handoff.db");
+        let old = files::hash(&file).unwrap();
+        assert_eq!(installation_in_progress(root.path()).unwrap(), expected);
+        assert_eq!(files::hash(&file).unwrap(), old);
+    }
 }

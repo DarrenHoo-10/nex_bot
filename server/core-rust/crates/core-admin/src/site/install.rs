@@ -257,28 +257,88 @@ fn publish(src: &Path, dst: &Path, owner: &Path) -> Result<()> {
     files::sync_dir(parent)
 }
 
-pub(super) fn original(data: &Path) -> Result<()> {
+pub(super) fn clear_closed(data: &Path) -> Result<()> {
     for name in ["core.db", "runtime.db"] {
-        let db = data.join(name);
-        backup::checkpoint(&db)?;
         for suffix in ["-wal", "-shm"] {
             let path = data.join(format!("{name}{suffix}"));
             if regular(&path)? {
                 files::live_database(&path)?;
-                fs::remove_file(path).map_err(|_| Failure::Disk)?;
+                if suffix == "-wal" && path.metadata().map_err(|_| Failure::Restore)?.len() != 0 {
+                    return Err(Failure::SingleWriter);
+                }
+                fs::remove_file(&path).map_err(|_| Failure::Disk)?;
             }
         }
-        integrity(&db)?;
     }
     files::sync_dir(data)
 }
+
+pub(super) fn original(data: &Path) -> Result<()> {
+    for name in ["core.db", "runtime.db"] {
+        let db = data.join(name);
+        backup::checkpoint(&db)?;
+    }
+    clear_closed(data)?;
+    for name in ["core.db", "runtime.db"] {
+        integrity(&data.join(name))?;
+    }
+    clear_closed(data)
+}
+/// A failed C may already have moved some workspaces. Carry only these
+/// confirmed tombstones into the fresh private copy *before* sanitization.
+/// The cleaner then produces and verifies its usual markers and final reset.
+pub(super) fn retain_retirements(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
+    let trash = data.join("deleted-workspaces");
+    if !real_dir(&trash)? {
+        return Ok(());
+    }
+    files::live_directory(&trash)?;
+    let mut subjects = Vec::new();
+    for file in entries(&trash)? {
+        let Some(key) = file.strip_suffix(".json") else {
+            continue;
+        };
+        let marker = trash.join(&file);
+        if !valid_hash(key) {
+            return Err(Failure::Isolation);
+        }
+        if intent(&marker, key, issuer, true)? {
+            let value: Value = files::live_json(&marker)?;
+            let subject = value["subject"].as_str().ok_or(Failure::Isolation)?;
+            if workspace_key(issuer, subject)? != key {
+                return Err(Failure::Isolation);
+            }
+            subjects.push(subject.to_owned());
+        }
+    }
+    if subjects.is_empty() {
+        return Ok(());
+    }
+    let file = candidate.join("core.db");
+    files::private(&file, false)?;
+    let mut db = Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| Failure::Restore)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON;")
+        .map_err(|_| Failure::Restore)?;
+    let tx = db.transaction().map_err(|_| Failure::Restore)?;
+    for subject in subjects {
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_subjects(issuer,subject,deleted_at) VALUES(?1,?2,?3)",
+            rusqlite::params![issuer, subject, now()],
+        )
+        .map_err(|_| Failure::Isolation)?;
+    }
+    tx.commit().map_err(|_| Failure::Restore)
+}
+
 // Check the entire plan before renaming either database. Recheck on
 // application so an interrupted move can be resumed from either location.
 fn process_intents(candidate: &Path, data: &Path, issuer: &str, apply: bool) -> Result<()> {
     let intents = candidate.join("deleted-workspaces");
-    if !real_dir(&intents)? {
-        return Ok(());
-    }
+    let have_intents = real_dir(&intents)?;
     let live = data.join("account-workspaces");
     let trash = data.join("deleted-workspaces");
     if !real_dir(&live)? {
@@ -288,6 +348,45 @@ fn process_intents(candidate: &Path, data: &Path, issuer: &str, apply: bool) -> 
         node_db::query::<()>(&data.join("core.db"), node_db::Query::Trash, false)?;
     }
     let deleted = tombstones(candidate, issuer)?;
+    // Resolve the final directory layout before any publication, including
+    // old markers and interrupted moves that this candidate will not replace.
+    if !apply {
+        for key in entries(&live)? {
+            if !valid_hash(&key) || !real_dir(&live.join(&key))? {
+                return Err(Failure::Isolation);
+            }
+            if deleted.contains(&key) && !regular(&intents.join(format!("{key}.json")))? {
+                return Err(Failure::Isolation);
+            }
+        }
+        if real_dir(&trash)? {
+            files::live_directory(&trash)?;
+            for file in entries(&trash)? {
+                if let Some(key) = file.strip_suffix(".json") {
+                    if !valid_hash(key) {
+                        return Err(Failure::Isolation);
+                    }
+                    if !regular(&intents.join(&file))? {
+                        let (_, done) = checked_marker(&trash, &file, issuer, &deleted, true)?;
+                        if real_dir(&live.join(key))? == done {
+                            return Err(Failure::Isolation);
+                        }
+                    }
+                } else if !valid_hash(&file)
+                    || !deleted.contains(&file)
+                    || !real_dir(&trash.join(&file))?
+                    || real_dir(&live.join(&file))?
+                    || !(regular(&trash.join(format!("{file}.json")))?
+                        || regular(&intents.join(format!("{file}.json")))?)
+                {
+                    return Err(Failure::Isolation);
+                }
+            }
+        }
+    }
+    if !have_intents {
+        return Ok(());
+    }
     for name in entries(&intents)? {
         let (id, confirmed) = checked_marker(&intents, &name, issuer, &deleted, false)?;
         let marker = trash.join(&name);
@@ -360,14 +459,14 @@ pub(super) fn preflight_candidate(candidate: &Path, data: &Path, issuer: &str) -
             }
         }
     }
+    for name in ["core.db", "runtime.db"] {
+        check_db(&candidate.join(name))?;
+    }
     process_intents(candidate, data, issuer, false)
 }
 
 pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
     preflight_candidate(candidate, data, issuer)?;
-    for name in ["core.db", "runtime.db"] {
-        check_db(&candidate.join(name))?;
-    }
     let progress = candidate.join("published.json");
     let mut published: BTreeMap<String, String> = if regular(&progress)? {
         files::json(&progress)?
@@ -715,4 +814,39 @@ mod tests {
             Err(Failure::Isolation)
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retired_workspace_is_carried_to_a_new_candidate_before_the_final_reset() {
+    let tmp = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+    let data = tmp.path().join("data");
+    let copy = tmp.path().join("copy");
+    let trash = data.join("deleted-workspaces");
+    let key = workspace_key("issuer", "gone").unwrap();
+    for dir in [
+        &data,
+        &copy,
+        &trash,
+        &trash.join(&key),
+        &data.join("account-workspaces"),
+    ] {
+        files::directory(dir).unwrap();
+    }
+    files::save(
+        &trash.join(format!("{key}.json")),
+        &json!({"key":key,"state":"confirmed","subject":"gone"}),
+    )
+    .unwrap();
+    files::create(&copy.join("core.db")).unwrap();
+    Connection::open(copy.join("core.db")).unwrap().execute_batch(
+       "CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMARY KEY(issuer,subject))").unwrap();
+    for _ in 0..2 {
+        retain_retirements(&copy, &data, "issuer").unwrap();
+        assert!(tombstones(&copy, "issuer").unwrap().contains(&key));
+        process_intents(&copy, &data, "issuer", false).unwrap();
+        process_intents(&copy, &data, "issuer", true).unwrap();
+    }
+    assert!(trash.join(&key).exists());
+    assert!(!data.join("account-workspaces").join(key).exists());
 }

@@ -113,8 +113,8 @@ fn guidance(state: Option<&State>, failure: Option<Failure>) -> serde_json::Valu
                 "旧 Node 已接管主区和所有旧账号。PG 恢复后补做封存。",
             ),
             Complete => (
-                "next",
-                "旧 Node 已接管主区和所有旧账号。仅在准备下一轮时运行此命令。",
+                "status",
+                "旧 Node 已接管主区和所有旧账号。查看状态后，按需准备下一轮。",
             ),
         },
     };
@@ -125,6 +125,11 @@ fn guidance(state: Option<&State>, failure: Option<Failure>) -> serde_json::Valu
         });
     let mut help = json!({"next_command":command(action),"availability":message,
         "emergency_command":emergency.then(||format!("{} --confirm-emergency",command("rollback")))});
+    if state
+        .is_some_and(|s| s.next == Complete && s.rollback_id.is_some() && !s.needs_preservation())
+    {
+        help["next_cut_command"] = json!(command("next"));
+    }
     if emergency {
         help["emergency_effect"] = json!(
             "仅在确认后使用。主账号全部登录和设备凭据将失效，主账号和共享飞书的对外通道将关闭。"
@@ -156,24 +161,62 @@ fn guidance(state: Option<&State>, failure: Option<Failure>) -> serde_json::Valu
     }
     help
 }
+fn recovery_help(root: &std::path::Path, s: &State, error: Option<Failure>) -> serde_json::Value {
+    let mut help = guidance(Some(s), error);
+    if s.next == Step::StartNode && s.switched && s.pending {
+        let marker = root
+            .join(s.cut_id.to_string())
+            .join(format!("armed-{}.json", s.epoch()));
+        if matches!(marker.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+            && !matches!(
+                error,
+                Some(Failure::Locked | Failure::Journal | Failure::Usage)
+            )
+        {
+            let mut previous = s.clone();
+            previous.next = Step::PrepareCandidate;
+            previous.candidate = None;
+            previous.report_hash = None;
+            let retry = guidance(Some(&previous), None);
+            help["emergency_command"] = retry["emergency_command"].clone();
+            help["emergency_effect"] = retry["emergency_effect"].clone();
+        } else {
+            help["emergency_command"] = serde_json::Value::Null;
+        }
+    }
+    help
+}
 pub(super) fn request_return(j: &mut Journal, s: &mut State, emergency: bool) -> Result<()> {
-    // Once the launch receipt exists, a retry must never copy over live
-    // writes. Before it exists a damaged candidate can be rebuilt safely.
-    if s.next == Step::StartNode && s.switched {
+    // Before the first launch, no Node write is possible. Re-enter A even
+    // when the candidate hash is good: an OS/preflight failure also needs a
+    // fresh stop proof and a new, independently constructed candidate.
+    if s.next == Step::StartNode {
         let dir = j.root().join(s.cut_id.to_string());
         let armed = dir.join(format!("armed-{}.json", s.epoch()));
-        let candidate = s.candidate_dir(&dir)?;
-        if !armed.try_exists().map_err(|_| Failure::Disk)?
-            && ((s.emergency && !emergency)
-                || (!s.emergency
-                    && !s.pg_offline
-                    && !s.supplement.as_ref().is_some_and(|export| export.frozen))
-                || !return_check::Candidate::measure(&candidate)
-                    .is_ok_and(|c| s.candidate.as_ref() == Some(&c))
-                || !return_check::reports_hash(&candidate)
-                    .is_ok_and(|hash| s.report_hash.as_ref() == Some(&hash)))
-        {
-            s.next = Step::PrepareCandidate;
+        if !armed.try_exists().map_err(|_| Failure::Disk)? {
+            let rebuild = s.pending
+                || s.switched && {
+                    let candidate = s.candidate_dir(&dir)?;
+                    (s.emergency && !emergency)
+                        || (!s.emergency
+                            && !s.pg_offline
+                            && !s.supplement.as_ref().is_some_and(|export| export.frozen))
+                        || !return_check::Candidate::measure(&candidate)
+                            .is_ok_and(|c| s.candidate.as_ref() == Some(&c))
+                        || !return_check::reports_hash(&candidate)
+                            .is_ok_and(|hash| s.report_hash.as_ref() == Some(&hash))
+                };
+            if rebuild {
+                s.pending = true;
+                s.next = if s.switched {
+                    Step::PrepareCandidate
+                } else {
+                    Step::StopAll
+                };
+                s.candidate = None;
+                s.report_hash = None;
+                s.returned_accounts = None;
+            }
         }
     }
     if emergency && !s.emergency && !may_escalate(s) {
@@ -272,10 +315,10 @@ fn status(host: &Local<'_>, s: &State) -> Option<Health> {
     let traffic = processes.as_ref().map_or(Traffic::Unknown, |h| h.traffic);
     println!(
         "{}",
-        json!({"guidance":guidance(Some(s),health_error.or(pg_error)),"cleaner_logs":crate::site::diagnostics::paths(host.root,s.cut_id),"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
+        json!({"guidance":recovery_help(host.root,s,None),"cleaner_logs":crate::site::diagnostics::paths(host.root,s.cut_id),"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
         "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"health_error":health_error,"pg":db,"pg_error":pg_error,
         "disk":capacity,"daily":latest,"backup_ms":s.backup_ms,"emergency":s.emergency,
-        "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.needs_preservation(),"database_attempted":s.database_attempted,"target_database":(s.database_attempted || s.database_oid.is_some()).then(||target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),
+        "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.needs_preservation(),"database_attempted":s.database_attempted,"target_database":(s.database_attempted || s.database_oid.is_some()).then(||target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),"log_issues":s.log_issues,"warnings":return_check::warnings(&s.log_issues),
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
         "primary_window_ms":s.stopped_ms.map(|t|s.work_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t)),
         "public_window_ms":s.stopped_ms.map(|t|s.public_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t))})
@@ -619,8 +662,8 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"traffic":health.map(|h|h.traffic),
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
         "recorded_route":s.traffic(),"error":result.err().or(health_error),"next_step":s.next,
-        "pg_preservation_pending":s.needs_preservation(),"database_attempted":s.database_attempted,"target_database":(s.database_attempted || s.database_oid.is_some()).then(||target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),
-        "guidance":guidance(Some(&s),result.err().or(health_error)),"cleaner_logs":crate::site::diagnostics::paths(&root,s.cut_id),"exit":code})
+        "pg_preservation_pending":s.needs_preservation(),"database_attempted":s.database_attempted,"target_database":(s.database_attempted || s.database_oid.is_some()).then(||target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),"log_issues":s.log_issues,"warnings":return_check::warnings(&s.log_issues),
+        "guidance":recovery_help(&root,&s,result.err().or(health_error)),"cleaner_logs":crate::site::diagnostics::paths(&root,s.cut_id),"exit":code})
     );
     Ok(code)
 }
@@ -659,7 +702,13 @@ mod tests {
         }
         expect(&s, "preserve");
         s.preserved = true;
-        expect(&s, "next");
+        expect(&s, "status");
+        assert!(
+            guidance(Some(&s), None)["next_cut_command"]
+                .as_str()
+                .unwrap()
+                .contains(" next ")
+        );
     }
 
     #[test]
@@ -716,7 +765,7 @@ mod tests {
         );
         s.preserved = true;
         assert!(
-            guidance(Some(&s), None)["next_command"]
+            guidance(Some(&s), None)["next_cut_command"]
                 .as_str()
                 .unwrap()
                 .contains(" next ")
@@ -756,5 +805,27 @@ mod tests {
         confirmed.preserved = true;
         j.append(&confirmed).unwrap();
         assert!(!Journal::read(tmp.path()).unwrap().needs_preservation());
+    }
+
+    #[test]
+    fn unarmed_start_failure_reenters_stop_even_if_candidate_was_valid() {
+        for (switched, emergency) in [(false, false), (true, false), (true, true)] {
+            let tmp = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+            let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"r"), 1).unwrap();
+            s.switched = switched;
+            s.begin_return();
+            s.next = Step::StartNode;
+            s.pending = true;
+            s.frozen_ms = Some(now());
+            if switched {
+                s.attempt = Some(Uuid::new_v4());
+                s.report_hash = Some(digest(b"verified"));
+            }
+            let mut j = Journal::init(tmp.path(), &s).unwrap();
+            request_return(&mut j, &mut s, emergency).unwrap();
+            assert_eq!(s.next, Step::StopAll);
+            assert!(!s.pending && s.attempt.is_none() && s.frozen_ms.is_none());
+            assert_eq!(s.emergency, emergency);
+        }
     }
 }

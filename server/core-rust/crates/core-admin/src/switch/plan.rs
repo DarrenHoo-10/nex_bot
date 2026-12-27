@@ -100,6 +100,8 @@ pub struct State {
     pub before_pg: Option<String>,
     pub backup_hash: Option<String>,
     pub report_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub log_issues: return_check::Issues,
     pub preserved: bool,
     pub pg_backup: Option<String>,
     pub primary_import: Option<ImportProof>,
@@ -197,6 +199,7 @@ impl State {
             before_pg: None,
             backup_hash: None,
             report_hash: None,
+            log_issues: Default::default(),
             preserved: false,
             pg_backup: None,
             primary_import: None,

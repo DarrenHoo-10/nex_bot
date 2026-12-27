@@ -24,6 +24,8 @@ probe 只读。已完成返回 result=applied 和当次 Evidence。确认未启�
 - 旧区每轮独占 legacy/cuts/<cut_id>/ 下的 config.json、legacy-directory.db、legacy.sock 和 keys。旧轮只读保留。入口使用同一轮套接字，仅有目录穿越和套接字读写权。WAL 验收见[跨用户检查](wal-check.md)。
 - inspect、observe 的 accounts 仅含本次需要健康的工作区。quarantined_accounts 使用同一映射格式，单独验证拒读写和目录保留，注销账号不进这两项。inspect 的 other_accounts_healthy 和 quarantined_accounts_denied 分别与两份名单长度精确核对。导入和整理仍用完整停稳名单。
 - 钩子失败返回 20，标准输出最多 4096 字节，只能有 error 字段，未知结构或超长输出按结果不明处理。账号故障报告工作区 UUID 和目录名前 12 位。
+- 旧端启动标记落盘之前可重做 A、B 段。已确认的注销在重新整理前继承，最终同步重置之后不修改候选数据库。启动标记之后只检查已接管的文件，不再覆盖。重启验收单独记录检查时刻与本次文件的摘要。
+- 在线以冻结事务的导出为准，同时核实 PG 两个同步下界。损坏日志按区写入两份报告的 log_issues，记录 issue、retained、untrusted_from_ms。两份须一致，无告警时省略。起点为 0 显示“起点未知”。离线非应急遇到损坏日志不得启动。
 
 ## 停机与限时
 
@@ -49,7 +51,7 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 - `operations.json` 只指定 `primary_account`，拒绝手填 `accounts`。准备时扫描 `data/account-workspaces/`，从每个真实目录的双库核对可读性，按已连接的身份验证签发方、目录摘要和唯一工作区。工作区编号沿用安装程序的派生规则。预检、全量备份和演练使用准备名单。已获主库确认的注销跳过在线探测，保留原演练依据。
 - 取得旧端停机证明后再扫描一次。以此时的名单为准。控制器在批次目录固定 `stopped-accounts.json`，在交接链保存 `prepared_accounts`、`accounts` 和 `accounts_sha256`。摘要是无空白 JSON 数组 `[cut_id,cut_epoch,accounts]` 的 SHA-256，账号按工作区 UUID 升序。重试核对同一份名单。状态只报告数量、摘要和变化的工作区编号。
 - 公共导入前，在 `additions/` 单独补备新账号的两个库。只在本轮空库、未开写时同步 PG 的工作区登记。旧区启动使用 `legacy/cuts/<cut_id>/config.json`，沿用既有根密钥，逐个校验已存在的派生密钥。发现不匹配即停下。禁止复用安装时的静态名单。
-- 导入、探针、整理、核对的请求顶层都带 `accounts`，形如 `{"<工作区 UUID>":"<64 位目录摘要>"}`，不含主区。无其他账号时传 `{}`。整理与核对使用完整停稳名单，不因切换后注册或注销而重扫。切回探测按停稳名单扣除候选主库已确认注销的账号，保留隔离账号，允许切换后新注册的合法目录。每个必查工作区独立验证，返回的 `other_accounts_healthy` 须等于必查名单长度。目录缺失或双库打不开时以工作区编号定位，不用同数量的其他账号替代。
+- 导入、探针、整理、核对的请求顶层都带 `accounts`，形如 `{"<工作区 UUID>":"<64 位目录摘要>"}`，不含主区。无其他账号时传 `{}`。整理与核对使用完整停稳名单，不因切换后注册或注销而重扫。切回探测按停稳名单扣除候选主库已确认注销的账号，对隔离账号单独验证拒绝访问，允许切换后新注册的合法目录。每个必查工作区独立验证，返回的 `other_accounts_healthy` 须等于必查名单长度。目录缺失或双库打不开时以工作区编号定位，不用同数量的其他账号替代。
 
 每次启动原 Node 前（包括直接恢复和中断重试），控制器均检查以下条件。任一项失败，保持作业停用，核对原文件并修复后重跑同一命令。
 
@@ -59,7 +61,7 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 
 cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结构，指向 return-cleaner.mjs，并随 operations.json 固定。整理和核对共用交接记录中的停稳名单，并与已固定摘要的 edge-routes.sqlite 逐项比对。
 
-下表是与其他交付件的接口。每个程序配置绝对 path 和 sha256，要求 root 0700，stdin 只接收本次 JSON，argv 只传固定动作名（export-return 另传私有配置路径），stdout 只写指定结果，失败返回非零。不得用恒真脚本、示例报告或缺项的映射代替。若相应交付件的入口不同，在受信安装目录放同版适配程序。所有输入都绑定 root、cut_id、cut_epoch、epoch、wid、edge、release、pg_system_id、batch_root、step、rollback_id、snapshot。旧库副本与运行时配置不得对外发送。
+下表是与其他交付件的接口。每个程序配置绝对 path 和 sha256，要求 root 0700，stdin 只接收本次 JSON，argv 只传固定动作名（export-return 另传私有配置路径），stdout 只写指定结果，失败返回非零。不得用恒真脚本、示例报告或缺项的映射代替。若相应交付件的入口不同，在受信安装目录放同版适配程序。所有输入都绑定 root、cut_id、cut_epoch、epoch、wid、edge、release、pg_system_id、database_oid、batch_root、step、rollback_id、snapshot。旧库副本与运行时配置不得对外发送。
 
 | 配置名与动作 | 输入与成功输出 |
 |---|---|
@@ -154,5 +156,5 @@ cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结�
 - 控制器只对固定安装根的专用 PG17 实例建库。安装器预先提供本机 peer 映射、control/grants.sql、current/bin/core-admin 和 current/migrations。管理命令切换到系统用户 _nex_pg，使用 nex_bootstrap，应用和导入器不接收管理连接。
 - 目标库名使用 nexbot_ 和切换号的 32 位小写十六进制串。首次分配始终从 template0 创建，默认不接受连接。只对创建成功的本轮库启用已安装的本地 peer 角色、迁移和授权。没有本轮回执就不接受已存在的库。安装器授权模板中的库名只在该轮的内存副本中替换。
 - 控制器、导入器与导出器从 control/site.json 读取同一目标。core-launch 按许可中的切换号选择 config/edge-{切换号}.json 和 config/workspace-{切换号}.json，保留原有配置模板。演练和正式切换的安装配置摘要相同，数据库身份按切换号、OID 和 PG 集群编号另行绑定。
-- 预检和导入前都在 REPEATABLE READ READ ONLY 事务中设置 row_security=off，拒绝任何导入批次、app 内的存量行、不可验证的数据源及已封存库。已开始导入的合法断点从对应导入步骤继续，不重做初始化。
+- 预检和导入前都在 REPEATABLE READ READ ONLY 事务中设置 row_security=off，拒绝任何导入批次、app 内的存量行及 control 中初始化表之外的存量行、不可验证的数据源及已封存库。已开始导入的合法断点从对应导入步骤继续，不重做初始化。
 - 切回或停旧前的准备失败只保留旧库。封存前先核对身份和写权，撤销业务角色与导入角色的连接权和控制角色的写权限，强制默认只读并排空写连接。离线时把未完成的封存记入交接记录，重新联网后执行 preserve。封存未完成时禁止进入下一轮。
