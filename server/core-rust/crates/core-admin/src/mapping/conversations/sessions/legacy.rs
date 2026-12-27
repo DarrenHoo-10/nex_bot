@@ -129,34 +129,64 @@ impl Groups {
     }
 }
 
-/// Apply the same frozen group lineage during both page copy and replay.
-/// Filtering here preserves the original row hash and the scanned count,
-/// without ever writing a withdrawn notebook through the append-only role.
+/// Use the same frozen lineage and decisions on copy and verification.
+/// The import writer is append-only: never stage the private body and
+/// attempt to erase it after the destination has already been verified.
 #[derive(Default)]
-pub(crate) struct NoteScope(HashSet<String>);
-impl NoteScope {
+pub(crate) struct GroupPrivacy {
+    blocked_notes: HashSet<String>,
+    unfinished: HashSet<String>,
+}
+
+impl GroupPrivacy {
     pub(crate) fn read(db: &Connection, mappings: &[Mapping]) -> Result<Self> {
         let tables: HashSet<String> = mappings.iter().map(|m| m.source.to_owned()).collect();
-        if !tables.contains("group_messages") || !mappings.iter().any(Self::notes) {
+        if !tables.contains("group_messages")
+            || !mappings.iter().any(|m| {
+                Self::notes(m)
+                    || matches!(m.source, "conversation_inputs" | "runtime_input_deliveries")
+            })
+        {
             return Ok(Self::default());
         }
         let groups = Groups::read(db, &tables)?;
-        let blocked = groups
-            .sessions
-            .into_iter()
-            .filter_map(|(conv, ids)| {
-                ids.iter()
-                    .any(|id| {
-                        groups.deleted.contains(id)
-                            || groups
-                                .remaining
-                                .as_ref()
-                                .is_some_and(|live| !live.contains(id))
-                    })
-                    .then_some(conv)
-            })
-            .collect();
-        Ok(Self(blocked))
+        let mut scope = Self::default();
+        let mut withdrawn = HashSet::new();
+        for (conv, ids) in groups.sessions {
+            let removed = groups
+                .remaining
+                .as_ref()
+                .is_some_and(|live| ids.iter().any(|id| !live.contains(id)));
+            let dirty = ids.iter().any(|id| groups.deleted.contains(id));
+            if dirty {
+                withdrawn.insert(conv.clone());
+            }
+            if dirty || removed {
+                scope.blocked_notes.insert(conv);
+            }
+        }
+        if withdrawn.is_empty() || !tables.contains("conversation_inputs") {
+            return Ok(scope);
+        }
+        // A pending prompt or an applied steer may still contain quotes
+        // from the previous group projection. Even a terminal task can
+        // have an incomplete delivery. Missing delivery is not a receipt.
+        let query = if tables.contains("runtime_input_deliveries") {
+            "SELECT i.id,i.conversation_id FROM conversation_inputs i
+             LEFT JOIN runtime_input_deliveries d ON d.input_id=i.id
+             WHERE d.status IN ('pending','applied','blocked')
+                OR (d.input_id IS NULL AND i.status='accepted')"
+        } else {
+            "SELECT id,conversation_id FROM conversation_inputs WHERE status='accepted'"
+        };
+        let mut statement = db.prepare(query)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            if withdrawn.contains(&row.get::<_, String>(1)?) {
+                scope.unfinished.insert(row.get(0)?);
+            }
+        }
+        Ok(scope)
     }
 
     fn notes(mapping: &Mapping) -> bool {
@@ -167,13 +197,55 @@ impl NoteScope {
     }
 
     pub(crate) fn keep(&self, mapping: &Mapping, row: crate::import::RowView<'_>) -> Result<bool> {
-        if self.0.is_empty() || !Self::notes(mapping) {
+        if self.blocked_notes.is_empty() || !Self::notes(mapping) {
             return Ok(true);
         }
         let rusqlite::types::Value::Text(id) = row.get("conversation_id")? else {
             return Err(Error::Invalid);
         };
-        Ok(!self.0.contains(id))
+        Ok(!self.blocked_notes.contains(id))
+    }
+
+    pub(crate) fn discard_input(
+        &self,
+        mapping: &Mapping,
+        row: crate::import::RowView<'_>,
+        values: &mut [rusqlite::types::Value],
+    ) -> Result<()> {
+        use rusqlite::types::Value as Cell;
+        if self.unfinished.is_empty() {
+            return Ok(());
+        }
+        let key = match mapping.source {
+            "conversation_inputs" => "id",
+            "runtime_input_deliveries" => "input_id",
+            _ => return Ok(()),
+        };
+        let Cell::Text(id) = row.get(key)? else {
+            return Err(Error::Invalid);
+        };
+        if !self.unfinished.contains(id) {
+            return Ok(());
+        }
+        let mut set = |field: &str, value: Cell| -> Result<()> {
+            let idx = mapping
+                .columns
+                .iter()
+                .position(|c| c.target == field)
+                .ok_or(Error::Mapping)?;
+            values[idx] = value;
+            Ok(())
+        };
+        set("status", Cell::Text("discarded".into()))?;
+        if mapping.source == "conversation_inputs" {
+            set("content_json", Cell::Text("{}".into()))?;
+            set("discarded_reason", Cell::Text("privacy".into()))?;
+        } else {
+            set("runtime_entry_id", Cell::Null)?;
+            set("applied_at", Cell::Null)?;
+            set("consumed_at", Cell::Null)?;
+        }
+        Ok(())
     }
 }
 

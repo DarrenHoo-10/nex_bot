@@ -363,7 +363,7 @@ impl Source {
             if !(m.filter)(view)? || !self.1.keep(m, view)? {
                 continue;
             }
-            let converted = m
+            let mut converted = m
                 .columns
                 .iter()
                 .map(|c| {
@@ -390,6 +390,7 @@ impl Source {
                 names: &outputs,
                 values: &converted,
             })?;
+            self.1.discard_input(m, view, &mut converted)?;
             rows.push(converted);
         }
         Ok(Page {

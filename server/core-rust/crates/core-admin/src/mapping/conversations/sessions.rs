@@ -98,7 +98,7 @@ fn discarded_counts(source: &Connection, runtime: &str) -> Result<(u64, u64)> {
 }
 
 mod legacy;
-pub(crate) use legacy::NoteScope;
+pub(crate) use legacy::GroupPrivacy as NoteScope;
 use legacy::{SessionPrivacy, Sources};
 
 /// Counts only. No message ID, task ID, body or database path is reported.
