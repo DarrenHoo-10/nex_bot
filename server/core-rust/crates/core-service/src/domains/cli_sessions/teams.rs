@@ -124,6 +124,7 @@ impl Hub {
             devices.push(json!({"id":device,"online":true,"syncing":!link.ready,"generation":link.socket,"engines":link.cap.engines,"accountApi":link.cap.has("accounts")}));
             for (key, s) in &link.sessions {
                 let mut v = s.clone();
+                v["turn"] = json!(link.turns.get(key).copied().unwrap_or(0));
                 v["generation"] = json!(link.socket);
                 v["sessionGeneration"] = json!(link.generations.get(key));
                 v["online"] = json!(true);
@@ -229,6 +230,17 @@ impl Hub {
                 tx.commit().await?;
                 let _ = self.publish_queue(k).await;
             }
+            "settle-steer" => {
+                let k = key.ok_or(CoreError::Invalid)?;
+                if !tx.cli_settle_steer(a, c).await? {
+                    return Err(CoreError::Conflict);
+                }
+                tx.cli_bind_team_effect(a, None, Some(string(a, "outboxId")?), true)
+                    .await?;
+                recheck()?;
+                tx.commit().await?;
+                let _ = self.publish_queue(k).await;
+            }
             "publish-requests" => {
                 let k = key.ok_or(CoreError::Invalid)?;
                 let request = string(a, "requestId")?;
@@ -293,7 +305,7 @@ impl Hub {
                         if live["sessions"][k]["sessionGeneration"] != json!(l.generations.get(k))
                             || live["sessions"][k]["generation"] != json!(l.socket)
                             || s["accountId"] != live["sessions"][k]["accountId"]
-                            || s["turn"] != live["sessions"][k]["turn"]
+                            || live["sessions"][k]["turn"] != l.turns.get(k).copied().unwrap_or(0)
                         {
                             return Err(err(CliErrorCode::Busy));
                         }
@@ -311,7 +323,7 @@ impl Hub {
                         l.socket,
                         s["sendVia"].as_str().map(str::to_owned),
                         l.cap.clone(),
-                        s["turn"].clone(),
+                        key.and_then(|k| l.turns.get(k)).copied().unwrap_or(0),
                     )
                 };
                 tx.cli_connected(device, target).await?;
@@ -405,7 +417,7 @@ impl Hub {
                         && l.ready
                         && key.is_none_or(|k| {
                             l.sessions.get(k).is_some_and(|s| {
-                                s["turn"] == turn
+                                l.turns.get(k).copied().unwrap_or(0) == turn
                                     && s["accountId"] == live["sessions"][k]["accountId"]
                                     && live["sessions"][k]["sessionGeneration"]
                                         == json!(l.generations.get(k))

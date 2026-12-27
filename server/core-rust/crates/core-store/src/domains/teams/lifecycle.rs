@@ -1,7 +1,6 @@
 //! D25 holds the workflow lock from planning through acquiring the board
 //! guards. They persist across the device round trip, including a lost reply.
 use super::*;
-use std::collections::BTreeSet;
 
 impl PgWrite {
     pub(super) async fn team_can_assign(&mut self, run: &str) -> Result<()> {
@@ -15,66 +14,53 @@ impl PgWrite {
         Ok(())
     }
 
+    pub(super) async fn team_can_use_key(&mut self, key: &str) -> Result<()> {
+        if one!(self,"SELECT to_jsonb(true) FROM app.cli_agent_workbench b
+            WHERE b.wid=app.current_wid() AND (b.session_key=$1 OR EXISTS(
+              SELECT FROM app.cli_agent_workbench_segments s WHERE (s.wid,s.workbench_id,s.session_key)=(b.wid,b.id,$1)))
+            AND (b.deleted_at IS NOT NULL OR EXISTS(SELECT FROM app.cli_board_changes c
+                WHERE (c.wid,c.workbench_id)=(b.wid,b.id))) LIMIT 1",key)==true {
+            return Err(CoreError::Busy)
+        }
+        Ok(())
+    }
+    pub(super) async fn team_session_available(&mut self, key: &str) -> Result<bool> {
+        Ok(one!(self,"SELECT to_jsonb(true) FROM app.cli_agent_sessions x
+          WHERE x.wid=app.current_wid() AND x.key=$1 AND x.hidden=0 AND x.state<>'stopped'
+            AND NOT EXISTS(SELECT FROM app.cli_agent_workbench b WHERE b.wid=x.wid
+              AND (b.session_key=x.key OR EXISTS (SELECT FROM app.cli_agent_workbench_segments g
+                  WHERE (g.wid,g.workbench_id,g.session_key)=(b.wid,b.id,x.key)))
+              AND (b.deleted_at IS NOT NULL OR b.archived<>0 OR b.session_key IS DISTINCT FROM x.key
+                OR b.active_account_id IS NOT NULL AND b.active_account_id IS DISTINCT FROM x.account_id
+                OR EXISTS(SELECT FROM app.cli_board_changes c WHERE (c.wid,c.workbench_id)=(b.wid,b.id))))",key)==true)
+    }
     /// Include prior assignments and explicit child boards, even if the team
     /// has finished. Being in the same directory never establishes ownership.
     pub async fn team_workers(&mut self, leads: &[String], delete: bool) -> Result<Vec<String>> {
+        const LIMIT: usize = 1000;
         if leads.is_empty() || leads.iter().any(String::is_empty) {
             return Err(CoreError::Invalid);
         }
-        if delete && one!(self,"SELECT to_jsonb(true) FROM app.cli_team_runs r
-            JOIN app.cli_team_workers w ON (w.wid,w.run_id)=(r.wid,r.id)
-            JOIN app.cli_team_dispatches d ON (d.wid,d.worker_id)=(w.wid,w.id)
-            WHERE r.wid=app.current_wid() AND r.lead_key=ANY($1) AND d.status IN ('starting','unknown') LIMIT 1",leads)==true {
-            return Err(CoreError::Busy)
+        if leads.len() > LIMIT {
+            return Err(CoreError::TooLarge);
         }
-        let mut targets:BTreeSet<String>=sqlx::query_scalar::<_,String>(
-            "SELECT DISTINCT w.session_key FROM app.cli_team_workers w
-             JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
-             WHERE r.wid=app.current_wid() AND r.lead_key=ANY($1) AND w.session_key IS NOT NULL
-             AND NOT EXISTS(SELECT FROM app.cli_agent_workbench b WHERE b.wid=w.wid AND b.deleted_at IS NOT NULL
-                AND (b.session_key=w.session_key OR EXISTS (SELECT FROM app.cli_agent_workbench_segments s
-                  WHERE (s.wid,s.workbench_id,s.session_key)=(b.wid,b.id,w.session_key)))
-                AND NOT EXISTS(SELECT FROM app.cli_agent_sessions x WHERE (x.wid,x.key)=(w.wid,w.session_key)))")
-            .bind(leads).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().collect();
-        let parent = self
-            .cli_resolve_board(leads.last().ok_or(CoreError::Invalid)?)
-            .await?;
-        if let Some(b) = &parent {
-            let mut actual = self.cli_board_keys(b).await?;
-            actual.sort();
-            let mut given = leads.to_vec();
-            given.sort();
-            if given != actual {
-                return Err(CoreError::Conflict);
-            }
-            for child in rows!(
-                self,
-                "SELECT to_jsonb(b) FROM app.cli_agent_workbench b WHERE wid=app.current_wid()
-                AND parent_id=$1 AND kind='worker' AND deleted_at IS NULL",
-                s(b, "id")
-            ) {
-                targets.extend(self.cli_board_keys(&child).await?);
-            }
+        self.lock_workflow().await?;
+        let (keys, conflict, busy): (Vec<String>, bool, bool) =
+            sqlx::query_as(include_str!("workers.sql"))
+                .bind(leads)
+                .bind(leads.last())
+                .bind(delete)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+        if keys.len() > LIMIT {
+            return Err(CoreError::TooLarge);
         }
-        let mut all = BTreeSet::new();
-        for k in &targets {
-            if let Some(b) = self.cli_resolve_board(k).await? {
-                if matches!(s(&b, "kind"), "fork" | "side")
-                    || b["parent_id"].is_string()
-                        && parent.as_ref().is_none_or(|p| p["id"] != b["parent_id"])
-                {
-                    return Err(CoreError::Conflict);
-                }
-                all.extend(self.cli_board_keys(&b).await?);
-            }
-            all.insert(k.clone());
+        if conflict {
+            return Err(CoreError::Conflict);
         }
-        let keys = all.into_iter().collect::<Vec<_>>();
-        if keys.iter().any(|k|leads.contains(k)) || one!(self,
-            "SELECT to_jsonb(EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=app.current_wid() AND r.lead_key=ANY($1))
-              OR EXISTS(SELECT FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
-                WHERE w.wid=app.current_wid() AND w.session_key=ANY($1) AND NOT r.lead_key=ANY($2)))", &keys,leads)==true {
-            return Err(CoreError::Conflict)
+        if busy {
+            return Err(CoreError::Busy);
         }
         Ok(keys)
     }
@@ -102,7 +88,43 @@ impl PgWrite {
             self.team_cancel(cipher, run.as_str().ok_or(CoreError::Invalid)?, now)
                 .await?;
         }
-        if !runs.is_empty() {
+        // A direct child deletion has no lead in deletedKeys. Release its
+        // holds before retiring it, and leave the lead and its other seats live.
+        let holds=rows!(self,"SELECT jsonb_build_array(session_key,request_id) FROM (
+            SELECT session_key,request_id FROM app.cli_team_approvals WHERE wid=app.current_wid() AND session_key=ANY($1) AND state<>'closed'
+            UNION SELECT session_key,request_id FROM app.bot_cli_approvals WHERE wid=app.current_wid() AND session_key=ANY($1) AND state<>'closed'
+            ) a",&keys);
+        for h in holds {
+            self.team_request_closed(
+                h[0].as_str().ok_or(CoreError::Invalid)?,
+                h[1].as_str().ok_or(CoreError::Invalid)?,
+            )
+            .await?;
+        }
+        let workers=rows!(self,"SELECT to_jsonb(w) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
+            WHERE w.wid=app.current_wid() AND w.session_key=ANY($1) AND w.status<>'stopped' AND r.status IN ('active','paused')
+            ORDER BY w.id FOR UPDATE OF w",&keys);
+        for w in &workers {
+            self.team_retire(cipher, w, now).await?;
+            self.team_notice(
+                cipher,
+                s(w, "run_id"),
+                &format!("工人 {} 的会话已删除，已停止派工。", s(w, "name")),
+                now,
+            )
+            .await?;
+        }
+        let cancelled=rows!(self,"UPDATE app.bot_cli_dispatches SET status='cancelled',send_uncertain=false,
+            answer_ref=NULL,answer_text=NULL,answer_at=NULL,answered_id=NULL,shots_off=1,shots_json=NULL,updated_at=$2
+            WHERE wid=app.current_wid() AND session_key=ANY($1) AND status IN ('running','needs_user','reviewing')
+            RETURNING to_jsonb(id)",&keys,now);
+        for id in &cancelled {
+            let id = id.as_str().ok_or(CoreError::Invalid)?;
+            self.team_close_scope(closure::Scope::Dispatch(id), now)
+                .await?;
+            self.team_release_dispatch(cipher, id, now).await?;
+        }
+        if !runs.is_empty() || !workers.is_empty() || !cancelled.is_empty() {
             self.team_changed(now).await?
         }
         Ok(())

@@ -442,3 +442,24 @@ case!(self_op_only_reopens_the_newest_dispatch, |tx, c| {
     .await?;
     assert_eq!(status(tx).await?["dispatch"], json!(["failed", "running"]));
 });
+
+case!(asking_marks_the_open_turn_and_cancels_its_nudge, |tx, c| {
+    for turn in [1, 2] {
+        let result = tx
+            .team_call(
+                &command(KEY, "ask", json!({"text":format!("question {turn}")})),
+                &facts(KEY, "running"),
+                c,
+            )
+            .await?;
+        assert_eq!(result["ok"], true, "{result:?}");
+        let event = json!({"turn":turn,"endedAt":turn*100,"reason":"end"});
+        assert!(tx.cli_accept_end(KEY, &event).await?);
+        tx.team_turn(c, KEY, &event).await?;
+        let state = one!(
+            tx,
+            "SELECT jsonb_build_array(last_action_turn,nudge_due) FROM app.cli_team_dispatches WHERE id='a'"
+        );
+        assert_eq!(state, json!([turn, null]));
+    }
+});

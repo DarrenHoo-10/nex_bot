@@ -67,7 +67,7 @@ impl PgWrite {
                 row["delivery_request_id"].as_str()
             ) != true
         {
-            self.team_stage(c.cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":row["outbox_id"],"sessionKey":c.key,"requestId":row["delivery_request_id"]}),c.now).await?
+            self.team_stage(c.cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":row["outbox_id"],"sessionKey":c.key,"requestId":row["delivery_request_id"].as_str().map(str::to_owned).unwrap_or_else(||format!("team-mail:{mid}"))}),c.now).await?
         }
         Ok(())
     }
@@ -528,6 +528,8 @@ impl PgWrite {
         now: i64,
     ) -> Result<String> {
         self.team_can_assign(s(task, "run_id")).await?;
+        let member = self.team_member(w).await?;
+        self.team_can_use_key(s(&member, "session_key")).await?;
         let assignment = id();
         exec!(
             self,

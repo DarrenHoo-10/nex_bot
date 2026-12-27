@@ -140,6 +140,7 @@ async fn bad_frames_do_not_kill_lane_and_unsent_dispatch_is_released() {
                 socket,
                 round: None,
                 generations: HashMap::new(),
+                turns: HashMap::new(),
                 installed: true,
                 ready: true,
                 cap,
@@ -253,6 +254,7 @@ async fn linked(db: &Database) -> (Hub, Uuid) {
         tx: mpsc::channel(2).0,
         sessions: HashMap::new(),
         generations: HashMap::new(),
+        turns: HashMap::new(),
     };
     link.cap.features = Some(vec!["search".into()]);
     h.links().unwrap().insert("d".into(), link);
@@ -1281,3 +1283,6 @@ async fn fresh_queue_notice_resets_retries_and_success_cancels_the_pending_notic
     })
     .await;
 }
+
+#[path = "team_hub_tests.rs"]
+mod team_hub;

@@ -15,6 +15,13 @@ impl PgWrite {
     ) -> Result<()> {
         let turn = event["turn"].as_i64().ok_or(CoreError::Invalid)?;
         let end = event["endedAt"].as_i64().ok_or(CoreError::Invalid)?;
+        // End timestamps are from the device. Use server reception time
+        // for dispatch age and grace periods, and the device tuple for dedup.
+        let now = self.team_time().await?;
+        if !self.team_session_available(key).await? {
+            return Ok(());
+        }
+        self.team_queue_bot_result(key, turn, end, now).await?;
         let candidates=rows!(self,"SELECT to_jsonb(w)||jsonb_build_object('run_status',r.status,'assignment',d.id)
             FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (r.wid,r.id)=(w.wid,w.run_id)
             JOIN app.cli_turn_end e ON (e.wid,e.session_key)=(w.wid,w.session_key)
@@ -23,12 +30,14 @@ impl PgWrite {
             WHERE w.wid=app.current_wid() AND w.session_key=$1 AND e.turn=$2 AND e.ended_at=$3
               AND r.status IN ('active','paused') AND w.status='active' AND d.status='running'
               AND (d.last_action_turn IS NULL OR d.last_action_turn<$2)
-              AND d.created_at <= $3 LIMIT 2",key,turn,end);
+              AND d.created_at <= coalesce((SELECT a.turn_ended_at FROM app.cli_session_attention a
+                WHERE (a.wid,a.session_key)=(e.wid,e.session_key) AND a.turn_device_ended_at=e.ended_at),$4)
+              LIMIT 2",key,turn,end,now);
         let [w] = candidates.as_slice() else {
             return Ok(());
         };
         let run = s(w, "run_id");
-        let now = self.team_time().await?;
+
         let error = s(event, "error");
         if event["reason"] == "error" && supervision::backoff(error, 1).is_none() {
             let gate = self.team_gate(s(w, "id")).await?;
@@ -75,7 +84,10 @@ impl PgWrite {
         if session["state"] != "idle"
             || session["online"] != true
             || session["synced"] != true
+            || session["hidden"] == true
+            || session["archived"] == true
             || !session["pendingRequest"].is_null()
+            || !self.team_session_available(key).await?
         {
             return Ok(false);
         }
@@ -132,8 +144,13 @@ impl PgWrite {
                 turn,
                 now
             );
+            let body = if gate.is_null() {
+                NUDGE.to_owned()
+            } else {
+                format!("{NUDGE} Include --assignment {assignment} in your review report.")
+            };
             self.team_mail(cipher,run,json!({"sender":"nex","recipient":format!("worker:{worker}"),"type":"notice",
-                "subject":"请汇报任务结果","body":NUDGE,"payload":{"cardKind":"nudge","workerName":w["name"]}}),now).await?;
+                "subject":"请汇报任务结果","body":body,"payload":{"cardKind":"nudge","workerName":w["name"],"assignmentId":assignment}}),now).await?;
         }
         Ok(true)
     }
