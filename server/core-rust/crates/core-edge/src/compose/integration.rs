@@ -462,6 +462,12 @@ async fn scenario(db: Database, end: End) {
     let edge = assemble(gstore.clone(), cfg, shutdown.child_token())
         .await
         .unwrap();
+    let speech_pool = edge
+        .public
+        .service::<crate::domains::dictation::Gate>()
+        .unwrap()
+        .permits
+        .clone();
     let wtask = tokio::spawn(worker.serve(workspace));
     let gtask = tokio::spawn(edge.serve(public, internal));
     let client = reqwest::Client::builder()
@@ -520,19 +526,6 @@ async fn scenario(db: Database, end: End) {
         .insert("origin", "https://other.example".parse().unwrap());
     assert!(matches!(tokio_tungstenite::connect_async(rejected).await,
         Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 403));
-    let (mut legacy_stream, response) = tokio_tungstenite::connect_async(legacy_socket())
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 101);
-    let frame = Message::Binary(vec![1, 2, 3, 4].into());
-    legacy_stream.send(frame.clone()).await.unwrap();
-    let echo = tokio::time::timeout(Duration::from_secs(5), legacy_stream.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(echo, frame);
-    drop(legacy_stream);
     assert_eq!(
         get("/api/dictation/stream").send().await.unwrap().status(),
         401
@@ -568,6 +561,50 @@ async fn scenario(db: Database, end: End) {
     assert_eq!(login.status(), 200);
     let login = login.json::<Value>().await.unwrap();
     let token = login["token"].as_str().unwrap();
+    // Leave exactly one global slot for N. The W handshake must see it
+    // as occupied, then succeed as soon as a different slot is released.
+    let mut occupied = Vec::new();
+    if matches!(end, End::Logout) {
+        for _ in 1..core_domain::domains::dictation::GLOBAL_LIMIT {
+            let ticket = speech_pool
+                .acquire(Uuid::new_v4(), "other", Uuid::new_v4(), 2)
+                .unwrap();
+            ticket.activate().unwrap();
+            occupied.push(ticket);
+        }
+    }
+    let (mut legacy_stream, response) = tokio_tungstenite::connect_async(legacy_socket())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 101);
+    if matches!(end, End::Logout) {
+        let primary_socket = || {
+            let mut request = format!("ws://{addr}/api/dictation/stream")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+        };
+        assert!(
+            matches!(primary_socket().await, Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==429)
+        );
+        drop(occupied.pop().unwrap());
+        let (main, response) = primary_socket().await.unwrap();
+        assert_eq!(response.status(), 101);
+        drop(main);
+        drop(occupied);
+    }
+    let frame = Message::Binary(vec![1, 2, 3, 4].into());
+    legacy_stream.send(frame.clone()).await.unwrap();
+    let echo = tokio::time::timeout(Duration::from_secs(5), legacy_stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(echo, frame);
+    drop(legacy_stream);
     if let End::Compare(peer) = &end {
         compare::replay(&client, &peer.origin, &origin, token).await;
     }
