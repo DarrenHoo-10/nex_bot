@@ -131,6 +131,31 @@ impl Pair<'_> {
             &["/error"],
         )
         .await;
+        for path in [
+            "/api/routines/occurrence?id=missing",
+            "/api/routines/occurrence?id=",
+        ] {
+            self.fields(user, "GET", path, Value::Null, 400, &["/error"])
+                .await;
+        }
+        self.fields(
+            user,
+            "GET",
+            "/api/routines/occurrence?id=o",
+            Value::Null,
+            200,
+            &[
+                "/occurrence/id",
+                "/occurrence/status",
+                "/occurrence/name",
+                "/attempts",
+                "/task",
+                "/messages",
+                "/steps",
+                "/streaming",
+            ],
+        )
+        .await;
         self.speech(user).await;
         self.devices(user, db, wid).await;
         for path in ["/api/node", "/api/node/reconcile"] {

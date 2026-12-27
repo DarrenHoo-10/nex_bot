@@ -235,10 +235,11 @@ impl Programs {
             ("GET", "/api/memory/library/book"),
             ("GET", "/api/feishu/accounts"),
             ("GET", "/api/jobs/detail"),
-            ("GET", "/api/routines/occurrence"),
         ] {
             pair.compare(method, path, owner, 503).await;
         }
+        pair.compare("GET", "/api/routines/occurrence", owner, 400)
+            .await;
         pair.compare("GET", "/api/cli-agents/supervision", owner, 200)
             .await;
         pair.compare("PUT", "/api/cli-agents/supervision", owner, 400)

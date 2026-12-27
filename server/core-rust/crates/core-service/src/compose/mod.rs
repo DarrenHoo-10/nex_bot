@@ -11,6 +11,7 @@ mod devices;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
+mod tasks;
 mod wecom;
 use crate::{
     domains::{
@@ -229,6 +230,7 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
         "/api/todos",
+        "/api/routines/occurrence",
         "/api/cli-agents/auto-approval",
         "/dcp/v1/connect",
     ] {
@@ -460,6 +462,9 @@ async fn compose(
             provider: domains::dictation::configured_provider(),
             account_workspaces: true,
         })
+        .with_service(domains::routines::Occurrences(Box::new(
+            tasks::PendingRuntime,
+        )))
         .with_service(links.models())
         .with_service(domains::approvals::SettingsModel(Box::new(
             (*links).clone(),

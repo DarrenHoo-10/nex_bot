@@ -754,7 +754,6 @@ async fn scenario(db: Database, end: End) {
         ("/api/feishu/accounts", "D19"),
         ("/api/finance/channel", "D21"),
         ("/api/jobs/detail", "D12"),
-        ("/api/routines/occurrence", "D11"),
     ] {
         let missing = get(path).bearer_auth(token).send().await.unwrap();
         assert_eq!(missing.status(), 503, "{path}");
@@ -765,6 +764,15 @@ async fn scenario(db: Database, end: End) {
     assert_eq!(
         clients.json::<Value>().await.unwrap()["code"],
         "domain_unavailable"
+    );
+    assert_eq!(
+        get("/api/routines/occurrence")
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
     );
     let supervision = get("/api/cli-agents/supervision")
         .bearer_auth(token)
@@ -847,6 +855,7 @@ async fn scenario(db: Database, end: End) {
         ("/api/secret-requests/fixture/submit", "D16"),
         ("/api/secret-requests/fixture/dismiss", "D16"),
         ("/api/jobs/input", "D12"),
+        ("/api/routines/run", "D11"),
         ("/api/groups/list", "D13"),
         ("/api/connections/save", "D15"),
     ] {
