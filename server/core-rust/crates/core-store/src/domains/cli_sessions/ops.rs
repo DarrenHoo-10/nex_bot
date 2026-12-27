@@ -459,6 +459,29 @@ impl PgWrite {
         Ok(())
     }
 
+    /// Preserve the receipt and queue binding for the next directory round.
+    /// The device may already have replied while the writer was flushing.
+    pub async fn cli_write_unknown(&mut self, id: &str, socket: Uuid) -> Result<()> {
+        self.lock_workflow().await?;
+        let key: Option<Option<String>> = sqlx::query_scalar(
+            "UPDATE app.cli_agent_ops o SET status='unknown',finished_at=$3
+             FROM app.cli_op_receipts r WHERE o.wid=app.current_wid() AND o.id=$1
+             AND o.status='sent' AND r.wid=o.wid AND r.op_id=o.id
+             AND r.socket=$2 AND r.reply IS NULL RETURNING o.session_key",
+        )
+        .bind(id)
+        .bind(socket)
+        .bind(now_ms())
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if let Some(key) = key {
+            self.cli_mark_uncertain(id, None).await?;
+            self.cli_unstop_empty(key.as_deref()).await?;
+        }
+        Ok(())
+    }
+
     /// Only the producer which observed rejection before D04 admission may
     /// release this reservation. Timeouts after admission never call this.
     pub async fn cli_unsent(&mut self, id: &str, socket: Uuid, c: &WorkspaceCipher) -> Result<()> {

@@ -268,6 +268,62 @@ async fn linked(db: &Database) -> (Hub, Uuid) {
     (h, socket)
 }
 
+#[tokio::test]
+async fn lost_writer_preserves_queue_until_the_original_receipt_arrives() {
+    async fn run(db: Database) {
+        let (h, socket) = linked(&db).await;
+        let key = "d:pi:test";
+        let c = &h.0.cipher;
+        let job = &h.0.job;
+        let mut tx = h.write_workflow(job, &call()).await.unwrap();
+        tx.cli_submit(key,&json!({"delivery":"queue","text":"synthetic","clientMessageId":"one","requestId":"one"}),c).await.unwrap();
+        let op = tx.cli_claim(key, socket, None, c).await.unwrap().unwrap();
+        let id = op.id.clone();
+        // Replacement after reservation must never make this queue entry claimable again.
+        h.links().unwrap().remove("d");
+        assert_eq!(
+            h.commit_dispatch(tx, op, socket, &call()).await,
+            Err(CoreError::UnknownEffect)
+        );
+        let mut tx = h.write_workflow(job, &call()).await.unwrap();
+        assert_eq!(
+            tx.cli_op_status(&id).await.unwrap().as_deref(),
+            Some("unknown")
+        );
+        // The legacy client sees claimed while the store retains uncertain.
+        assert_eq!(
+            tx.cli_queue(key, c).await.unwrap()["entries"][0]["status"],
+            "claimed"
+        );
+        assert!(tx.cli_claim(key, socket, None, c).await.unwrap().is_none());
+        assert_eq!(
+            tx.cli_receipt_by_op(&id, c).await,
+            Err(CoreError::UnknownEffect)
+        );
+        assert!(
+            tx.cli_reply(
+                "d",
+                &json!({"type":"cli.reply","opId":id,"ok":true,
+            "result":{"turn":1,"started":true,"delivery":"confirmed"}}),
+                c
+            )
+            .await
+            .unwrap()
+        );
+        tx.cli_write_unknown(&id, socket).await.unwrap();
+        assert_eq!(
+            tx.cli_op_status(&id).await.unwrap().as_deref(),
+            Some("succeeded")
+        );
+        assert_eq!(
+            tx.cli_receipt_by_op(&id, c).await.unwrap().unwrap()["turn"],
+            1
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
+
 async fn history(h: &Hub, socket: Uuid, v: Value) {
     let (tx, rx) = mpsc::channel(2);
     tx.try_send(v).unwrap();

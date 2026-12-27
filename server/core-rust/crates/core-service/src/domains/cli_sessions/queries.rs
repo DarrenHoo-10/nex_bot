@@ -83,7 +83,8 @@ impl Hub {
                 timeout,
             },
             socket,
-        )?;
+        )
+        .await?;
         let reply = tokio::select! {
         _=call.cancel.cancelled()=>return Err(CoreError::Busy),
         _=tokio::time::sleep_until(call.deadline.min(Instant::now()+Duration::from_millis(timeout as u64)))=>return Err(CoreError::Timeout),
