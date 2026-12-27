@@ -859,17 +859,22 @@ impl Finance {
         if row["connector_id"] != req.connector {
             return Err(error(401, "金融服务未绑定"));
         }
-        {
+        let session = {
             let mut read = store.read(ctx).await?;
-            if !read.connector_task_live(req.task).await? {
-                return Err(error(403, "金融任务已失效"));
-            }
+            let session = read
+                .finance_task_session(req.task, &self.stock.instance, s(&row["grant_id"]))
+                .await?;
             let meta = read.assistant_connector(req.connector).await?;
             if meta["version"].as_i64() != Some(req.version) {
                 return Err(error(409, "金融连接器已变化"));
             }
+            session
+        };
+        w.recheck(&row, session.as_deref()).await?;
+        self.verify_binding(&row).await?;
+        if cancel.is_cancelled() {
+            return Err(CoreError::Busy);
         }
-        w.recheck(&row, None).await?;
         let lease = zeroize::Zeroizing::new(self.key.decrypt(s(&row["lease"]))?);
         let body = json!({
             "name": req.tool,
@@ -909,9 +914,12 @@ impl Finance {
             }
         };
         let recheck = async {
-            w.recheck(&row, None).await?;
+            w.recheck(&row, session.as_deref()).await?;
             let mut read = store.read(ctx).await?;
-            if !read.connector_task_live(req.task).await? {
+            let post_session = read
+                .finance_task_session(req.task, &self.stock.instance, s(&row["grant_id"]))
+                .await?;
+            if post_session != session {
                 return Err(CoreError::Forbidden);
             }
             let meta = read.assistant_connector(req.connector).await?;

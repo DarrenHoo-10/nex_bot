@@ -80,6 +80,130 @@ impl<M: Send> PgTx<M> {
     pub async fn finance_session(&mut self, session: &str) -> Result<Value> {
         one!(self,"SELECT to_jsonb(b)-'wid'||jsonb_build_object('lease',f.lease) FROM app.stock_finance_sessions f JOIN app.stock_finance_bindings b ON b.wid=f.wid AND b.instance_id=f.instance_id AND b.grant_id=f.grant_id WHERE f.wid=$1 AND f.session_id=$2",session).ok_or(error(401,"历史委托已撤销"))
     }
+    /// Verifies that `task` is live under an active owner membership/user and
+    /// resolves the session id for `identity.active` / `recheck`. Matches legacy
+    /// `stock-finance.ts:261-271`: finance sessions require an unrevoked
+    /// `app.user_sessions` row matching the active `(instance_id, grant_id)`
+    /// binding; browser/local sessions require an active `app.user_sessions` row;
+    /// verified non-session origins (`routine`, `external-bot`) return `Ok(None)`.
+    pub async fn finance_task_session(
+        &mut self,
+        task: &str,
+        instance: &str,
+        grant_id: &str,
+    ) -> Result<Option<String>> {
+        let Some((session_id, is_finance)): Option<(String, bool)> = sqlx::query_as(
+            "SELECT t.authorized_session_id,
+                    EXISTS(SELECT FROM app.stock_finance_sessions f
+                           WHERE (f.wid, f.session_id) = (t.wid, t.authorized_session_id))
+             FROM app.tasks t
+             JOIN app.bots b ON (b.wid, b.id) = (t.wid, t.bot_id)
+             JOIN app.memberships m
+               ON (m.wid, m.workspace_id, m.user_id) = (t.wid, t.workspace_id, t.owner_user_id)
+             JOIN app.users u ON (u.wid, u.id) = (m.wid, m.user_id)
+             WHERE t.wid = $1
+               AND t.id = $2
+               AND t.ended_at IS NULL
+               AND t.workspace_id = 'personal'
+               AND t.owner_user_id = 'local-owner'
+               AND b.status = 'active'
+               AND m.status = 'active'
+               AND u.status = 'active'
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f
+                              WHERE (f.wid, f.task_id) = (t.wid, t.id))",
+        )
+        .bind(self.context().wid())
+        .bind(task)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        else {
+            return Err(error(403, "金融任务已失效"));
+        };
+        if session_id.is_empty() {
+            return Err(error(403, "金融任务已失效"));
+        }
+        if is_finance {
+            let valid = one!(
+                self,
+                "SELECT to_jsonb(true)
+                 FROM app.stock_finance_bindings b
+                 JOIN app.stock_finance_sessions f
+                   ON (f.wid, f.instance_id, f.grant_id) = (b.wid, b.instance_id, b.grant_id)
+                 JOIN app.user_sessions s ON (s.wid, s.id) = (f.wid, f.session_id)
+                 JOIN app.memberships m
+                   ON (m.wid, m.workspace_id, m.user_id) = (s.wid, s.workspace_id, s.user_id)
+                 JOIN app.users u ON (u.wid, u.id) = (m.wid, m.user_id)
+                 WHERE b.wid = $1
+                   AND b.instance_id = $2
+                   AND b.grant_id = $3
+                   AND s.id = $4
+                   AND s.workspace_id = 'personal'
+                   AND s.user_id = 'local-owner'
+                   AND s.revoked_at IS NULL
+                   AND m.status = 'active'
+                   AND u.status = 'active'",
+                instance,
+                grant_id,
+                &session_id
+            );
+            if valid.is_none() {
+                return Err(error(401, "历史委托已撤销"));
+            }
+            return Ok(Some(session_id));
+        }
+        let projected: Option<(String, bool)> = sqlx::query_as(
+            "SELECT s.protocol, s.revoked_at IS NULL AND s.expires_at > $3
+             FROM app.user_sessions s
+             WHERE s.wid = $1
+               AND s.id = $2
+               AND s.workspace_id = 'personal'
+               AND s.user_id = 'local-owner'",
+        )
+        .bind(self.context().wid())
+        .bind(&session_id)
+        .bind(now())
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        match projected {
+            Some((protocol, active)) => {
+                if !active || !matches!(protocol.as_str(), "native-v1" | "local") {
+                    return Err(error(401, "登录已失效，请重新登录"));
+                }
+                Ok(Some(session_id))
+            }
+            None => {
+                let verified_non_session = match session_id.as_str() {
+                    "routine" => sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM app.agent_task_links
+                                       WHERE wid = $1 AND task_id = $2 AND origin = 'routine')",
+                    )
+                    .bind(self.context().wid())
+                    .bind(task)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?,
+                    "external-bot" => sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM app.conversation_inputs
+                                       WHERE wid = $1 AND task_id = $2 AND client_message_id LIKE 'ext-bot:%')
+                         OR EXISTS(SELECT FROM app.message
+                                   WHERE wid = $1 AND task_id = $2 AND role = 'user' AND sender_bot_id IS NOT NULL)",
+                    )
+                    .bind(self.context().wid())
+                    .bind(task)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?,
+                    _ => false,
+                };
+                if !verified_non_session {
+                    return Err(error(401, "登录已失效，请重新登录"));
+                }
+                Ok(None)
+            }
+        }
+    }
     pub async fn finance_sessions(&mut self, instance: &str, after: &str) -> Result<Vec<Value>> {
         Ok(all!(
             self,
