@@ -210,6 +210,9 @@ impl PgRead {
             }
             return Ok(plan);
         }
+        if saved == Some(Value::Bool(false)) {
+            return Ok(plan);
+        }
         let sources = if let Some(saved) = saved {
             let refs: Vec<Source> =
                 serde_json::from_value(saved).map_err(|_| CoreError::Invalid)?;

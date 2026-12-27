@@ -634,6 +634,56 @@ pub(super) async fn inject(tx: &mut PgWrite, op: &mut Operation) -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_literal_reference_in_uninjected_arguments_does_not_suppress_the_result() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (fixture, link) = pending_call(&store, &ctx, &f, &"b".repeat(64), "literal").await;
+        db.seed(&store, &ctx, &f, TOOL).await;
+        // This is ordinary text that looks like a missing old vault reference.
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            r#"UPDATE app.tool_calls SET arguments_json='{"text":"sec_abcdefghijkl.field"}'"#,
+        )
+        .await;
+        let raw = json!({"text":"ordinary result"});
+        let proof = ReceiptProof {
+            id: "literal",
+            device: &link.device,
+            digest: &hash("{}"),
+            wire_hash: &hash(&raw.to_string()),
+            failed: false,
+        };
+        let app = device_app(&store, &ctx, &link.device);
+        dcp::register_device_result(
+            &app,
+            &ctx,
+            &f,
+            &link,
+            (&proof, raw.clone()),
+            &fixture,
+            &call(),
+        )
+        .await
+        .unwrap();
+        let ok: bool = sqlx::query_scalar(
+            "SELECT p.mask_refs='false'::jsonb AND t.result_json=$1
+           FROM app.device_dispatch p JOIN app.tool_calls t USING(wid,id) WHERE p.id='literal'",
+        )
+        .bind(raw.to_string())
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(ok);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn deleting_during_execution_keeps_injected_masks_until_settlement() {
     isolated(|db| injected_result(db, false, false, false)).await;
 }
