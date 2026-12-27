@@ -199,10 +199,22 @@ impl Session<'_> {
         let s = &self.req.state;
         let dir = self.candidate()?;
         let inputs = return_check::inputs(s, &self.site.protection, None)?;
+        if backup::source_hash(&self.dir, s, true)? != s.import_for(true)?.source_hash {
+            return Err(Failure::Import);
+        }
+        let accounts = install::stopped_accounts(
+            &self.dir.join("public/edge-routes.sqlite"),
+            &self.ops.issuer,
+            s.wid,
+        )?;
+        if accounts != self.ops.accounts {
+            return Err(Failure::Isolation);
+        }
         for (kind, name) in [("sanitize", "report.json"), ("verify", "verify.json")] {
             self.current(false)?;
             let mut ctx = self.cleaner_context(&dir, &dir.join(name));
             self.attach_selection(&mut ctx)?;
+            ctx["accounts"] = json!(accounts);
             ctx["input"] = json!(inputs);
             ctx["required_checks"] = json!(return_check::CHECKS);
             if !self.ops.cleaner.call::<bool>(kind, &ctx)? {
@@ -212,6 +224,8 @@ impl Session<'_> {
                 let _: return_check::Report = files::json(&dir.join(name))?;
             }
         }
+        self.readiness(&dir)?;
+        install::preflight_candidate(&dir, &self.ops.data, &self.ops.issuer)?;
         let (_, hash) = return_check::verify(&dir, &inputs)?;
         files::save(&dir.join("done.json"), &hash)?;
         Ok(hash)
@@ -272,6 +286,9 @@ impl Session<'_> {
                 }
             }
             Armed::load(&armed, s)?;
+            // There may be new Node writes since the first launch. Checkpoint
+            // those databases in place, never copy the original candidate again.
+            install::original(&self.ops.data)?;
             self.readiness(&self.ops.data)?;
         }
         self.start_gui()

@@ -149,6 +149,7 @@ struct Operations {
     importer: Program,
     exporter: Program,
     cleaner: Program,
+    cleaner_js: Program,
     probes: Program,
 }
 impl Operations {
@@ -185,6 +186,7 @@ impl Operations {
             return Err(Failure::InvalidConfig);
         }
         files::private(&cfg.data, true)?;
+        cfg.cleaner_js.verify()?;
         Ok(cfg)
     }
 }

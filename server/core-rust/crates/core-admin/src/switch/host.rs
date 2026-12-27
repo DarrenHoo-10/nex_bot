@@ -135,6 +135,34 @@ enum Observation {
     Unknown,
 }
 
+fn hook_timeout(verb: &str, s: &State, public_timeout_ms: i64, return_timeout_ms: i64) -> Duration {
+    let limit = match (verb, s.next) {
+        ("perform", Step::ImportPrimary) => 570_000,
+        ("perform", Step::ImportPublic) => 30_000,
+        ("perform", Step::PrepareCandidate) => return_timeout_ms,
+        (_, Step::StopAll) if s.pg_offline => 20_000,
+        (_, Step::StartNode | Step::StartPublic | Step::StartPrimary) => 15_000,
+        _ => 10_000,
+    };
+    // Admission checks the window before StartPrimary. A lost acknowledgement
+    // must not reduce the health probe of a live workspace to one millisecond.
+    if verb == "status" || matches!(s.next, Step::StartPrimary | Step::ActivatePrimary) {
+        return Duration::from_millis(limit as u64);
+    }
+    let remain = match s.stopped_ms {
+        Some(start) if s.rollback_id.is_none() && s.work_live_ms.is_none() => {
+            let budget = if s.public_live_ms.is_none() {
+                public_timeout_ms
+            } else {
+                600_000
+            };
+            budget.saturating_sub(now().saturating_sub(start))
+        }
+        _ => limit,
+    };
+    Duration::from_millis(remain.clamp(1, limit) as u64)
+}
+
 impl Local<'_> {
     pub fn health(&self, s: &State) -> Result<Health> {
         let h: Health = self.call("status", s)?;
@@ -183,26 +211,12 @@ impl Local<'_> {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Failure::Process)?;
-        let limit = match (verb, s.next) {
-            ("perform", Step::ImportPrimary) => 570_000,
-            ("perform", Step::ImportPublic) => 30_000,
-            ("perform", Step::PrepareCandidate) => self.site.return_timeout_ms,
-            (_, Step::StopAll) if s.pg_offline => 20_000,
-            (_, Step::StartNode | Step::StartPublic | Step::StartPrimary) => 15_000,
-            _ => 10_000,
-        };
-        let remain = match s.stopped_ms {
-            Some(start) if s.rollback_id.is_none() && s.work_live_ms.is_none() => {
-                let budget = if s.public_live_ms.is_none() {
-                    self.site.public_timeout_ms
-                } else {
-                    600_000
-                };
-                budget.saturating_sub(now().saturating_sub(start))
-            }
-            _ => limit,
-        };
-        let timeout = Duration::from_millis(remain.clamp(1, limit) as u64);
+        let timeout = hook_timeout(
+            verb,
+            s,
+            self.site.public_timeout_ms,
+            self.site.return_timeout_ms,
+        );
         let end = Instant::now() + timeout;
         let mut input = child.stdin.take().ok_or(Failure::Process)?;
         let output = child.stdout.take().ok_or(Failure::Process)?;
@@ -332,5 +346,34 @@ impl Platform for Local<'_> {
         run(async {
             postgres::transition(&self.site.postgres.source.pool().await?, s, change).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn review_late_primary_probe_keeps_its_health_timeout() {
+        let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 1).unwrap();
+        s.switched = true;
+        s.pending = true;
+        s.stopped_ms = Some(now() - 600_001);
+        s.public_live_ms = Some(s.stopped_ms.unwrap() + 1000);
+        s.next = Step::StartPrimary;
+        for verb in ["probe", "perform", "status"] {
+            assert_eq!(
+                hook_timeout(verb, &s, 60_000, 10_000),
+                Duration::from_secs(15)
+            );
+        }
+        s.next = Step::ImportPrimary;
+        assert_eq!(
+            hook_timeout("status", &s, 60_000, 10_000),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            hook_timeout("perform", &s, 60_000, 10_000),
+            Duration::from_millis(1)
+        );
     }
 }

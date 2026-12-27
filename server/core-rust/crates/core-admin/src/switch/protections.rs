@@ -61,16 +61,30 @@ impl ProtectionDirs {
         ProtectionLog::path(&self.entry(workspace).dir, cut_id, workspace)
     }
 
-    fn distinct_dirs(&self) -> Result<()> {
+    fn distinct_dirs(&self, allow_missing: bool) -> Result<[bool; 2]> {
         self.validate()?;
-        files::private(&self.edge.dir, true)?;
-        files::private(&self.workspace.dir, true)?;
-        let edge = fs::canonicalize(&self.edge.dir).map_err(|_| Failure::Permission)?;
-        let work = fs::canonicalize(&self.workspace.dir).map_err(|_| Failure::Permission)?;
-        if edge == work {
-            return Err(Failure::Permission);
+        let mut seen = BTreeSet::new();
+        let mut present = [false; 2];
+        for (i, dir) in [&self.edge.dir, &self.workspace.dir]
+            .into_iter()
+            .enumerate()
+        {
+            // In confirmed emergency mode an absent log has a null digest.
+            // A link, an unreadable entry or a shared directory is never absence.
+            if allow_missing
+                && dir
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                continue;
+            }
+            files::private(dir, true)?;
+            if !seen.insert(fs::canonicalize(dir).map_err(|_| Failure::Permission)?) {
+                return Err(Failure::Permission);
+            }
+            present[i] = true;
         }
-        Ok(())
+        Ok(present)
     }
 }
 
@@ -174,7 +188,7 @@ fn open_readonly(path: &Path, expected_uid: Option<u32>) -> Result<File> {
 }
 
 pub(crate) fn prepare(dirs: &ProtectionDirs, s: &State) -> Result<()> {
-    dirs.distinct_dirs()?;
+    dirs.distinct_dirs(false)?;
     #[cfg(unix)]
     let owners = resolve_owners(dirs)?;
     #[cfg(unix)]
@@ -206,10 +220,13 @@ pub(crate) fn prepare(dirs: &ProtectionDirs, s: &State) -> Result<()> {
 /// program receives the original records and the separate PG supplement.
 pub fn read(dirs: &ProtectionDirs, s: &State) -> Result<Vec<Record>> {
     let mut records = Vec::new();
-    dirs.distinct_dirs()?;
+    let present = dirs.distinct_dirs(s.emergency)?;
     #[cfg(unix)]
     let owners = resolve_owners(dirs)?;
-    for workspace in [None, Some(s.wid)] {
+    for (i, workspace) in [None, Some(s.wid)].into_iter().enumerate() {
+        if !present[i] {
+            continue;
+        }
         let entry = dirs.entry(workspace);
         #[cfg(unix)]
         let expected_uid = owners.map(|(e, w)| if workspace.is_none() { e.uid } else { w.uid });

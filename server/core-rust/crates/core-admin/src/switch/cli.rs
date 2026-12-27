@@ -17,87 +17,148 @@ enum Action {
 }
 use Action::*;
 
+// An attempt id is journaled only after both writers have stopped. Only
+// an unverified normal attempt can be replaced by an emergency one.
+fn may_escalate(s: &State) -> bool {
+    !s.emergency
+        && s.pending
+        && s.rollback_id.is_some()
+        && s.switched
+        && s.pg_touched
+        && (s.frozen_ms.is_some() != s.pg_offline)
+        && s.attempt.is_some()
+        && s.candidate.is_none()
+        && s.report_hash.is_none()
+}
+
 fn guidance(state: Option<&State>, failure: Option<Failure>) -> serde_json::Value {
-    let prefix = "/Users/Shared/nexbot-local/ops/core-switch";
+    use Step::*;
+    let command =
+        |verb: &str| format!("/Users/Shared/nexbot-local/ops/core-switch {verb} --scope first-cut");
+    let blocked = matches!(
+        failure,
+        Some(Failure::Locked | Failure::Journal | Failure::Stale | Failure::Usage)
+    );
     let (action, message) = match state {
-        _ if matches!(
-            failure,
-            Some(Failure::Locked | Failure::Journal | Failure::InvalidConfig | Failure::Permission)
-        ) =>
-        {
-            (
-                "status",
-                "当前服务状态未确认。先检查交接锁、配置和权限，再核对实际流量。",
-            )
-        }
-        None => ("status", "无法读取交接记录。所有账号的实际可用性待核实。"),
-        Some(s) if s.next == Step::Complete && s.rollback_id.is_none() => (
+        None => (
             "status",
-            "两区已交权给 Rust。若健康检查异常，请核对实际流量，是否切回由人决定。",
+            "无法读取交接记录，主区和所有旧账号的可用性待核实。先检查配置、权限和交接记录。",
         ),
-        Some(s) if s.next == Step::Complete && s.switched && !s.preserved => (
-            "preserve",
-            "旧 Node 已接管主区和旧账号。PG 恢复后补做封存。",
+        Some(_) if blocked => (
+            "status",
+            "主区和所有旧账号的实际状态待核实。检查命令、交接锁和当前批次，再查看状态。",
         ),
-        Some(s) if s.next == Step::Complete => (
-            "next",
-            "旧 Node 已接管主区和旧账号。仅在准备下一轮时运行此命令。",
-        ),
-        Some(s)
-            if s.rollback_id.is_some() && matches!(s.next, Step::StartNode | Step::Preserve) =>
-        {
-            (
+        Some(s) => match s.next {
+            Step::Backup | Preflight => (
+                "cut",
+                "主区和所有旧账号仍由旧 Node 提供服务。修复备份或预检问题后重试。",
+            ),
+            StopNode if !s.pending => (
+                "cut",
+                "旧 Node 仍负责全部账号。继续切换将暂停主区和所有旧账号。",
+            ),
+            StopNode => (
+                "cut",
+                "正在停止旧 Node，主区和所有旧账号都可能已暂停。继续核对停机。",
+            ),
+            Snapshot | ImportPublic | AnalyzePublic | ActivatePublic => {
+                ("cut", "主区和所有旧账号均已暂停。继续从本轮记录恢复切换。")
+            }
+            StartPublic => (
+                "cut",
+                "主区暂停，所有旧账号的入口尚未确认可用。继续核对入口。",
+            ),
+            ImportPrimary | AnalyzePrimary | ActivatePrimary => (
+                "cut",
+                "所有旧账号由新入口提供服务，主区暂停。继续处理主区交接。",
+            ),
+            StartPrimary => (
+                "cut",
+                "所有旧账号由新入口提供服务，主区已交权，启动结果待核实。重试启动核对，切回须由人决定。",
+            ),
+            Observe | Archive => (
+                "cut",
+                "主区和所有旧账号均已启动。继续核验或归档，故障不会自动切回。",
+            ),
+            StopAll => (
                 "rollback",
-                "旧 Node 接管结果待核实。继续核对启动和端口，禁止手动覆盖数据。",
-            )
-        }
-        Some(s) if s.rollback_id.is_some() => (
-            "rollback",
-            "两区正在切回，均不能保证可用。消除停机或副本问题后重试。",
-        ),
-        Some(s) if matches!(s.next, Step::Backup | Step::Preflight) => {
-            ("cut", "旧 Node 仍负责所有账号。修复预检问题后重试。")
-        }
-        Some(s) if s.phase == Phase::RustActive => (
-            "cut",
-            "主区和旧账号已上线。继续核验或归档，故障不会自动切回。",
-        ),
-        Some(s) if s.phase == Phase::PublicActive => (
-            "cut",
-            "旧账号已由入口接管，主区可用性待核实。重试主区步骤。",
-        ),
-        _ => ("cut", "主区与旧账号都在切换。先核对进程，再继续切换。"),
+                "正在停止写入，主区和所有旧账号均不能保证可用。再次执行会重新检查停机和数据库连接。",
+            ),
+            PrepareCandidate if s.emergency => (
+                "rollback",
+                "主区和所有旧账号均已暂停。普通重试将重新尝试正常切回，继续应急需再次明确确认。",
+            ),
+            PrepareCandidate => (
+                "rollback",
+                "主区和所有旧账号均已暂停。正常重试将重新检查数据库并从快照制作新副本。",
+            ),
+            StartNode => (
+                "rollback",
+                "主区和所有旧账号尚未确认恢复。继续核对旧 Node 的启动结果，禁止手动覆盖数据。",
+            ),
+            Step::Preserve => (
+                "rollback",
+                "旧 Node 已接管主区和所有旧账号。继续完成本轮切回和封存检查。",
+            ),
+            Complete if s.rollback_id.is_none() => (
+                "status",
+                "主区和所有旧账号已交给新入口。健康异常时先核实流量，切回须由人决定。",
+            ),
+            Complete if s.switched && !s.preserved => (
+                "preserve",
+                "旧 Node 已接管主区和所有旧账号。PG 恢复后补做封存。",
+            ),
+            Complete => (
+                "next",
+                "旧 Node 已接管主区和所有旧账号。仅在准备下一轮时运行此命令。",
+            ),
+        },
     };
-    let emergency =
-        state.is_some_and(|s| s.next == Step::PrepareCandidate && s.pending && !s.emergency);
-    json!({"next_command":format!("{prefix} {action} --scope first-cut"),"availability":message,
-        "emergency_command":emergency.then_some("/Users/Shared/nexbot-local/ops/core-switch rollback --scope first-cut --confirm-emergency")})
+    let emergency = !blocked
+        && state.is_some_and(|s| {
+            may_escalate(s)
+                || s.emergency && matches!(s.next, StopAll | PrepareCandidate | StartNode)
+        });
+    let mut help = json!({"next_command":command(action),"availability":message,
+        "emergency_command":emergency.then(||format!("{} --confirm-emergency",command("rollback")))});
+    if emergency {
+        help["emergency_effect"] = json!(
+            "仅在确认后使用。主账号全部登录和设备凭据将失效，主账号和共享飞书的对外通道将关闭。"
+        );
+    }
+    if matches!(failure, Some(Failure::Permission | Failure::InvalidConfig)) {
+        help["before_retry"] = json!("先修复权限或配置，再运行下一条命令。");
+    }
+    help
 }
 pub(super) fn request_return(j: &mut Journal, s: &mut State, emergency: bool) -> Result<()> {
     // Once the launch receipt exists, a retry must never copy over live
     // writes. Before it exists a damaged candidate can be rebuilt safely.
-    if s.next == Step::StartNode && s.pending && s.switched {
+    if s.next == Step::StartNode && s.switched {
         let dir = j.root().join(s.cut_id.to_string());
         let armed = dir.join(format!("armed-{}.json", s.epoch()));
         let candidate = s.candidate_dir(&dir)?;
         if !armed.try_exists().map_err(|_| Failure::Disk)?
-            && (!return_check::Candidate::measure(&candidate)
-                .is_ok_and(|c| s.candidate.as_ref() == Some(&c))
+            && ((s.emergency && !emergency)
+                || (!s.emergency
+                    && !s.pg_offline
+                    && !s.supplement.as_ref().is_some_and(|export| export.frozen))
+                || !return_check::Candidate::measure(&candidate)
+                    .is_ok_and(|c| s.candidate.as_ref() == Some(&c))
                 || !return_check::reports_hash(&candidate)
                     .is_ok_and(|hash| s.report_hash.as_ref() == Some(&hash)))
         {
             s.next = Step::PrepareCandidate;
         }
     }
-    if emergency {
-        if !s.pending
-            || s.rollback_id.is_none()
-            || s.next != Step::PrepareCandidate
-            || s.frozen_ms.is_none() && !s.pg_offline
-        {
-            return Err(Failure::Usage);
-        }
-        s.emergency = true;
+    if emergency && !s.emergency && !may_escalate(s) {
+        return Err(Failure::Usage);
+    }
+    // Confirmation is for this invocation. A normal retry after a failed
+    // emergency attempt must reload a fresh export if PG has recovered.
+    // Never reinterpret an already installed or armed candidate.
+    if matches!(s.next, Step::StopAll | Step::PrepareCandidate) {
+        s.emergency = emergency;
     }
     rollback(j, s)
 }
@@ -155,7 +216,7 @@ pub const COMMANDS: &[crate::Command] = &[
     },
 ];
 
-fn status(host: &Local<'_>, s: &State) {
+fn status(host: &Local<'_>, s: &State) -> Option<Health> {
     let daily = host.root.join(s.cut_id.to_string()).join("daily");
     let latest=files::json::<Uuid>(&daily.join("latest.json")).ok().and_then(|id|{
         let path=daily.join(id.to_string());
@@ -183,6 +244,7 @@ fn status(host: &Local<'_>, s: &State) {
         "primary_window_ms":s.stopped_ms.map(|t|s.work_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t)),
         "public_window_ms":s.stopped_ms.map(|t|s.public_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t))})
     );
+    processes
 }
 fn accepted(h: &Health, returning: bool, accounts: usize) -> bool {
     let target = if returning {
@@ -241,7 +303,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         Journal::init(&root, &state)?;
         println!(
             "{}",
-            json!({"cut_id":state.cut_id,"epoch":state.epoch(),"next":state.next})
+            json!({"cut_id":state.cut_id,"epoch":state.epoch(),"next":state.next,"guidance":guidance(Some(&state),None)})
         );
         return Ok(0);
     }
@@ -277,15 +339,14 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             );
             return Ok(0);
         }
-        status(&host, &s);
+        let _ = status(&host, &s);
         return Ok(0);
     }
     if action == Cut {
         let s = Journal::read(&root)?;
         site.bind(&s)?;
         if s.next == Step::Complete && s.rollback_id.is_none() {
-            status(&host, &s);
-            return Ok(if host.health(&s).is_ok_and(|h| accepted(&h, false)) {
+            return Ok(if status(&host, &s).is_some_and(|h| accepted(&h, false)) {
                 0
             } else {
                 20
@@ -309,7 +370,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             journal.append(&s)?;
             println!(
                 "{}",
-                json!({"cut_id":s.cut_id,"epoch":s.epoch(),"next":s.next})
+                json!({"cut_id":s.cut_id,"epoch":s.epoch(),"next":s.next,"guidance":guidance(Some(&s),None)})
             );
             return Ok(0);
         }
@@ -349,7 +410,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             }
             println!(
                 "{}",
-                json!({"point":point,"backup_ms":check.backup_ms,"restored":action==RestoreCheck})
+                json!({"point":point,"backup_ms":check.backup_ms,"restored":action==RestoreCheck,"guidance":guidance(Some(&s),None)})
             );
             return Ok(0);
         }
@@ -372,7 +433,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             }
             println!(
                 "{}",
-                json!({"cut_id":s.cut_id,"phase":s.phase,"preserved":s.preserved,"exit":s.exit()})
+                json!({"cut_id":s.cut_id,"phase":s.phase,"preserved":s.preserved,"exit":s.exit(),"guidance":guidance(Some(&s),None)})
             );
             return Ok(s.exit());
         }
@@ -390,7 +451,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     };
     let result = drive(&mut journal, &mut s, &mut driver);
     let health = driver.platform.health(&s).ok();
-    if s.next == Step::PrepareCandidate && result.is_err() {
+    if may_escalate(&s) && result.is_err() {
         eprintln!(
             "候选副本未通过整理和核对，旧端未启动。等待 PG 恢复后重试，或在核实停机后明确选择 --confirm-emergency 使主账号全部登录和设备凭据失效，关闭主账号及共享飞书外部通道。"
         );
@@ -439,7 +500,12 @@ mod tests {
                     .unwrap()
                     .ends_with(&format!("core-switch {command} --scope first-cut"))
             );
-            assert!(help["availability"].as_str().is_some_and(|v| !v.is_empty()));
+            let message = help["availability"].as_str().unwrap();
+            assert!(
+                message.contains("主区") && message.contains("所有旧账号"),
+                "{:?} {message}",
+                state.next
+            );
         };
         while s.next != Step::Complete {
             expect(&s, "cut");
@@ -455,5 +521,37 @@ mod tests {
         expect(&s, "preserve");
         s.preserved = true;
         expect(&s, "next");
+    }
+
+    #[test]
+    fn candidate_guidance_requires_stop_proof_and_an_unverified_attempt() {
+        let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 1).unwrap();
+        s.switched = true;
+        s.begin_return();
+        s.next = Step::PrepareCandidate;
+        s.intent();
+        assert!(guidance(Some(&s), None)["emergency_command"].is_null());
+        s.frozen_ms = Some(now());
+        let help = guidance(Some(&s), Some(Failure::Permission));
+        assert_eq!(
+            help["next_command"],
+            "/Users/Shared/nexbot-local/ops/core-switch rollback --scope first-cut"
+        );
+        assert_eq!(
+            help["emergency_command"],
+            "/Users/Shared/nexbot-local/ops/core-switch rollback --scope first-cut --confirm-emergency"
+        );
+        assert!(
+            help["emergency_effect"]
+                .as_str()
+                .unwrap()
+                .contains("设备凭据")
+        );
+        assert!(guidance(Some(&s), Some(Failure::Locked))["emergency_command"].is_null());
+        s.emergency = true;
+        assert!(guidance(Some(&s), None)["emergency_command"].is_string());
+        s.emergency = false;
+        s.report_hash = Some(digest(b"verified"));
+        assert!(guidance(Some(&s), None)["emergency_command"].is_null());
     }
 }

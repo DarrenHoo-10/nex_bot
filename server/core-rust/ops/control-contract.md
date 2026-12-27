@@ -28,6 +28,8 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 - Node 实际读取的 `data/vault-key.bin` 必须是 32 字节、权限 0600 的普通文件，内容与 vault、edge_root 一致。必须用同版 `decrypt-probe` 在待启动的主库解开至少一条已有密文。缺密钥时从可信备份找回原件，禁止启动 Node 生成新密钥。
 - 逐项核对 `deleted-workspaces/<key>.json`、同一签发方的 `deleted_subjects` 和目录位置。confirmed 必须有对应注销记录，原目录已移走。unknown 和旧版 prepared 必须保留原目录，不能有注销记录或已移走的目录。已清理完的历史注销记录可单独保留。
 
+cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结构，指向 return-cleaner.mjs，并随 operations.json 固定。整理和核对共用停稳时生成、已与公共域导入摘要核对的 edge-routes.sqlite 账号映射，排除主区。
+
 下表是与其他交付件的接口。每个程序配置绝对 path 和 sha256，要求 root 0700，stdin 只接收本次 JSON，argv 只传固定动作名（export-return 另传私有配置路径），stdout 只写指定结果，失败返回非零。不得用恒真脚本、示例报告或缺项的映射代替。若相应交付件的入口不同，在受信安装目录放同版适配程序。所有输入都绑定 root、cut_id、cut_epoch、epoch、wid、edge、release、pg_system_id、batch_root、step、rollback_id、snapshot。旧库副本与运行时配置不得对外发送。
 
 | 配置名与动作 | 输入与成功输出 |
@@ -37,8 +39,8 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 | probes observe | 核对错路由、双写、资源上限及冻结后的主库未被旧区打开，返回布尔值。 |
 | importer preflight | 校验 PG 外键与可独立激活能力、已登记的工作区目录、全量映射含共享飞书、数据格式与授权，返回布尔值。 |
 | importer public 或 primary | inputs 为有序路径，source_hash 是各文件 SHA-256 原始字节拼接后再算 SHA-256。通过组 1 Plan 按同批次恢复和核验，返回 switch/plan.rs 的 ImportProof。 |
-| exporter export-return | 固定到含 export-return 命令的 core-admin。执行时只传配置绝对路径。仅在退出 0 时接收 cut_id、cut_epoch、captured_ms 和 sha256，并核对 latest.json 与密文摘要。 |
-| cleaner sanitize | 提供 candidate、report、logs、supplement（密文路径）、export（scope、directory、key_file、meta）、offline、emergency、exported_ms、legacy_directory。只在私有副本整理，写 report 文件，返回 true。 |
+| exporter export-return | 固定到含 export-return 命令的 core-admin。执行时只传配置绝对路径。仅在退出 0 时接收 cut_id、cut_epoch、captured_ms、sha256 和 frozen，核对该结果所指密文的摘要。在线切回要求 frozen 为 true，旧记录缺字段时按 false。 |
+| cleaner sanitize | 提供停稳时的 accounts、candidate、report、logs、supplement（密文路径）、export（scope、directory、key_file、meta）、offline、emergency、exported_ms、legacy_directory。只在私有副本整理，写 report 文件，返回 true。 |
 | cleaner verify | 同样参数，逐条执行固定查询，外键与完整性、不可重现及不可重发、登录、密文、同步重置均通过才返回 true。只读，不可再写触发器。 |
 | cleaner decrypt-probe | 提供 candidate 和 vault，使用同版旧代码真实解开一条密文，返回布尔值，禁止输出原文。 |
 
@@ -65,7 +67,7 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 
 按 pg_hba.conf 和 pg_ident.conf 的 peer 映射为作业单独创建本地登录角色 nex_return_reader。授予 BYPASSRLS、两区 schema USAGE、全部导出源和证据表 SELECT。禁止超级用户、创建角色或数据库、复制、在两区创建对象、写表和列或推进序列。角色不可与控制和备份共用。导出程序在同一个 REPEATABLE READ READ ONLY 事务内读两区。导出任务不能修改写权或访问业务 SQLite。
 
-停旧端之前，预检查验系统作业 cn.nexorai.core.export 已加载且未禁用，允许两次执行之间没有 PID。核对只读角色、证据表权限、目录和密钥。公共区取得写权后，定时任务核对本轮编号、代次、取证时效、索引和密文摘要。切回开始后停止定时任务取数。在线切回必须获得两区冻结后新导出的结果，定时任务先前的成功记录不能用于在线切回。
+停旧端之前，预检查验系统作业 cn.nexorai.core.export 已加载且未禁用，允许两次执行之间没有 PID。核对只读角色、证据表权限、目录和密钥。公共区取得写权后，定时任务核对本轮编号、代次、取证时效和本次导出所得的密文摘要。切回开始后停止定时任务取数。在线切回必须在两区冻结后重新导出。frozen_ms 记录控制器确认冻结的时刻。取数事务必须同时确认两区属于本批次且都已冻结。五个字段原样传到 export.meta，整理程序核对认证密文中的 frozen 与外部字段一致。仅离线时读取 latest.json，应急不选择导出。
 
 在 pg_data 外单独建立 0700 的 export_directory，export_key 是二者之外的 0600 私有文件，内容为独立生成的 32 字节随机二进制。PG 离线时只接受同一轮同一代且年龄在 0 到 900000 毫秒内的最近一份。保护日志补查退出和删除。时间间隔内的解绑要人工核对，提醒和报告可能重复一次。应急切回还会停用 GitHub 监控、股票和历史同步。
 

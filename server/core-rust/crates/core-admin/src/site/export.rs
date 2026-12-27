@@ -20,15 +20,22 @@ fn ciphertext(root: &Path, s: &State, item: &Supplement) -> Result<PathBuf> {
     }
     Ok(path)
 }
-fn latest(root: &Path, s: &State) -> Result<Supplement> {
-    let item: Supplement = files::json(&export_dir(root, s).join("latest.json"))
-        .map_err(|_| Failure::ProtectionUnavailable)?;
+fn published(root: &Path, s: &State, item: Supplement) -> Result<Supplement> {
     if s.periodic_export_allowed() {
         item.check_generation(s, now())?;
         ciphertext(root, s, &item)?;
     } else {
         selection(root, s, &item)?;
     }
+    Ok(item)
+}
+fn latest(root: &Path, s: &State) -> Result<Supplement> {
+    if !s.pg_offline {
+        return Err(Failure::ProtectionUnavailable);
+    }
+    let item: Supplement = files::json(&export_dir(root, s).join("latest.json"))
+        .map_err(|_| Failure::ProtectionUnavailable)?;
+    selection(root, s, &item)?;
     Ok(item)
 }
 
@@ -128,10 +135,9 @@ impl Session<'_> {
         let item: Supplement =
             serde_json::from_slice(&result).map_err(|_| Failure::ProtectionUnavailable)?;
         self.current(periodic)?;
-        if item != latest(&self.ops.export_directory, s)? {
-            return Err(Failure::Stale);
-        }
-        Ok(item)
+        // A second writer may have advanced the shared pointer after exit.
+        // Verify exactly this process's output. Only offline recovery reads latest.
+        published(&self.ops.export_directory, s, item)
     }
     pub(super) fn supplement(&self) -> Result<Supplement> {
         let s = &self.req.state;
@@ -179,18 +185,32 @@ mod tests {
             cut_epoch: s.cut_epoch,
             captured_ms: now() - 1_000,
             sha256: digest(b"periodic"),
+            frozen: false,
         };
         let path = dir.join(format!("{}-{}.enc", item.captured_ms, item.sha256));
         files::create(&path).unwrap();
         fs::write(&path, b"periodic").unwrap();
+        assert_eq!(published(root.path(), &s, item.clone()), Ok(item.clone()));
         files::save(&dir.join("latest.json"), &item).unwrap();
-        assert_eq!(latest(root.path(), &s), Ok(item.clone()));
         assert!(selection(root.path(), &s, &item).is_err());
         s.begin_return();
         assert!(!s.periodic_export_allowed());
         assert_eq!(latest(root.path(), &s), Err(Failure::ProtectionUnavailable));
         s.frozen_ms = Some(now());
-        assert_eq!(latest(root.path(), &s), Err(Failure::ProtectionUnavailable));
+        assert_eq!(
+            published(root.path(), &s, item.clone()),
+            Err(Failure::ProtectionUnavailable)
+        );
+        let mut meta = serde_json::to_value(&item).unwrap();
+        meta.as_object_mut().unwrap().remove("frozen");
+        assert_eq!(
+            serde_json::from_value::<Supplement>(meta.clone()).unwrap(),
+            item
+        );
+        meta["frozen"] = json!(true);
+        let frozen: Supplement = serde_json::from_value(meta.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&frozen).unwrap(), meta);
+        assert_eq!(published(root.path(), &s, frozen.clone()), Ok(frozen));
         s.frozen_ms = None;
         s.pg_offline = true;
         assert_eq!(latest(root.path(), &s), Ok(item));
@@ -204,6 +224,7 @@ mod tests {
             cut_epoch: state.cut_epoch,
             captured_ms: state.started,
             sha256: digest(b"periodic"),
+            frozen: false,
         };
         let at = state.started;
         assert!(item.check_generation(&state, at - 1).is_err());
@@ -230,6 +251,7 @@ mod tests {
             cut_epoch: s.cut_epoch,
             captured_ms: now(),
             sha256: digest(b"sealed"),
+            frozen: false,
         };
         let path = dir.join(format!("{}-{}.enc", item.captured_ms, item.sha256));
         files::create(&path).unwrap();

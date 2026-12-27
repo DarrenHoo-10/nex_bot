@@ -216,6 +216,7 @@ struct Node {
     off: bool,
     fail: Option<Step>,
     no_lease_proof: bool,
+    lose_primary_ack: bool,
     freezes: usize,
     ops: mac::tests::FakeOps,
 }
@@ -236,6 +237,7 @@ impl Node {
             off: false,
             fail: None,
             no_lease_proof: false,
+            lose_primary_ack: false,
             freezes: 0,
             ops: mac::tests::FakeOps::new(),
         }
@@ -573,6 +575,9 @@ impl Platform for Node {
         Ok(())
     }
     fn supplement(&mut self, s: &State) -> Result<Supplement> {
+        if self.off && !s.pg_offline {
+            return Err(Failure::Uncertain);
+        }
         let hash = digest(b"export");
         let now = now();
         let parent = self.root.join(format!("{}-{}", s.cut_id, s.cut_epoch));
@@ -591,6 +596,7 @@ impl Platform for Node {
             cut_id: s.cut_id,
             cut_epoch: s.cut_epoch,
             captured_ms: now,
+            frozen: !s.pg_offline && s.frozen_ms.is_some(),
             sha256: hash,
         })
     }
@@ -637,6 +643,10 @@ impl Platform for Node {
                 s.analysis_for(false)?;
                 assert!(self.public && self.gateway);
                 self.primary = true;
+                if self.lose_primary_ack {
+                    self.lose_primary_ack = false;
+                    return Err(Failure::Uncertain);
+                }
             }
             Change::Freeze => {
                 self.freezes += 1;
@@ -1008,6 +1018,7 @@ fn stale_or_cross_generation_supplement_cannot_enable_startup() {
         cut_id: s.cut_id,
         cut_epoch: s.cut_epoch,
         captured_ms: now() - 900_001,
+        frozen: false,
         sha256: digest(b"old"),
     };
     assert_eq!(export.check(&s), Err(Failure::ProtectionUnavailable));
@@ -1231,8 +1242,11 @@ fn pre_freeze_export_forged_report_and_candidate_change_are_refused() {
     cli::request_return(&mut j, &mut s, false).unwrap();
     until(StartNode, &x, &mut n, &mut j, &mut s);
     let mut old = s.supplement.clone().unwrap();
-    old.captured_ms = s.frozen_ms.unwrap() - 1;
-    assert_eq!(old.check(&s), Err(Failure::ProtectionUnavailable));
+    old.frozen = false;
+    for captured in [s.frozen_ms.unwrap() - 1, now()] {
+        old.captured_ms = captured;
+        assert_eq!(old.check(&s), Err(Failure::ProtectionUnavailable));
+    }
     let path = s.candidate_dir(&x.root.join(s.cut_id.to_string())).unwrap();
     let inputs = return_check::inputs(&s, &x.log, None).unwrap();
     let report = path.join("verify.json");
@@ -1303,4 +1317,167 @@ fn statistics_share_the_original_outage_deadline() {
         Err(Failure::Window)
     );
     assert!(n.original && !n.public && !n.primary);
+}
+
+#[test]
+fn review_missing_log_directory_needs_explicit_emergency_and_new_stop_proof() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    n.off = true;
+    let moved = x.root.join("detached-log");
+    fs::rename(&x.log.edge.dir, &moved).unwrap();
+    assert!(drive(&mut j, &mut s, &mut x.engine(&mut n)).is_err());
+    assert!(s.pending && s.next == PrepareCandidate && !n.original);
+    cli::request_return(&mut j, &mut s, true).unwrap();
+    assert!(s.emergency && s.next == StopAll && !s.pg_offline && s.frozen_ms.is_none());
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(n.original && s.pg_offline && n.freezes == 2);
+    assert!(!x.log.edge.dir.exists());
+}
+
+#[test]
+fn review_repeated_emergency_can_resume_after_lost_ack() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    assert_eq!(
+        cli::request_return(&mut j, &mut s, true),
+        Err(Failure::Usage)
+    );
+    n.fail = Some(PrepareCandidate);
+    assert!(drive(&mut j, &mut s, &mut x.engine(&mut n)).is_err());
+    n.fail = None;
+    cli::request_return(&mut j, &mut s, true).unwrap();
+    drop(j);
+    (j, s) = Journal::resume(&x.root).unwrap();
+    cli::request_return(&mut j, &mut s, true).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(n.original && s.emergency && !s.pg_offline && n.freezes == 2);
+    cli::request_return(&mut j, &mut s, true).unwrap();
+    assert_eq!(s.next, Complete);
+}
+
+#[test]
+fn export_after_freeze_loses_pg_then_retries_offline_and_after_pg_recovery() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    until(PrepareCandidate, &x, &mut n, &mut j, &mut s);
+    n.off = true;
+    assert_eq!(
+        drive(&mut j, &mut s, &mut x.engine(&mut n)),
+        Err(Failure::Uncertain)
+    );
+    let first = s.attempt.unwrap();
+    assert!(s.frozen_ms.is_some() && !s.pg_offline && !n.original);
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    n.fail = Some(PrepareCandidate);
+    assert_eq!(
+        drive(&mut j, &mut s, &mut x.engine(&mut n)),
+        Err(Failure::Process)
+    );
+    let second = s.attempt.unwrap();
+    assert!(s.pg_offline && s.frozen_ms.is_none() && first != second && !n.original);
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    n.off = false;
+    n.fail = None;
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(n.original && n.freezes == 3 && !s.pg_offline && !s.emergency);
+    assert!(s.frozen_ms.is_some() && ![first, second].contains(&s.attempt.unwrap()));
+}
+
+#[test]
+fn primary_snapshot_checkpoints_all_twelve_legacy_databases_without_copying_them() {
+    let x = Sandbox::new();
+    let state = x.initial();
+    let dir = files::generation(&x.root, &state).unwrap();
+    let handles:Vec<_>=x.source.accounts.values().map(|file|{
+        let db=Connection::open(file).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO records VALUES(42,'wal');").unwrap();
+        let wal=file.with_extension("db-wal");
+        assert!(fs::metadata(&wal).unwrap().len()>0);
+        (db,wal)
+    }).collect();
+    assert_eq!(handles.len(), 12);
+    handles
+        .last()
+        .unwrap()
+        .0
+        .execute_batch("BEGIN IMMEDIATE")
+        .unwrap();
+    assert!(x.source.snapshot(&dir, &state, "primary").is_err());
+    assert!(!dir.join("primary").exists());
+    handles.last().unwrap().0.execute_batch("ROLLBACK").unwrap();
+    x.source.snapshot(&dir, &state, "primary").unwrap();
+    for (_, wal) in &handles {
+        assert_eq!(fs::metadata(wal).unwrap().len(), 0);
+    }
+    let files = fs::read_dir(dir.join("primary"))
+        .unwrap()
+        .filter_map(|e| {
+            let path = e.unwrap().path();
+            path.extension()
+                .is_some_and(|ext| ext == "db")
+                .then_some(path)
+        })
+        .count();
+    assert_eq!(files, 2);
+}
+
+#[test]
+fn review_late_primary_ack_must_not_trigger_automatic_return() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    until(ActivatePrimary, &x, &mut n, &mut j, &mut s);
+    n.lose_primary_ack = true;
+    let result = drive(&mut j, &mut s, &mut x.engine(&mut n));
+    assert!(n.primary && !n.original && n.freezes == 0 && s.rollback_id.is_none());
+    assert_eq!(result, Err(Failure::GrantUncertain));
+    s.stopped_ms = Some(now() - 600_001);
+    j.append(&s).unwrap();
+    n.ops.reboot();
+    drop(j);
+    (j, s) = Journal::resume(&x.root).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(n.primary && n.workspace && n.freezes == 0 && s.rollback_id.is_none());
+}
+
+#[test]
+fn review_repeated_emergency_can_be_abandoned_after_pg_recovers() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    n.off = true;
+    n.fail = Some(PrepareCandidate);
+    assert_eq!(
+        drive(&mut j, &mut s, &mut x.engine(&mut n)),
+        Err(Failure::Process)
+    );
+    cli::request_return(&mut j, &mut s, true).unwrap();
+    assert_eq!(
+        drive(&mut j, &mut s, &mut x.engine(&mut n)),
+        Err(Failure::Process)
+    );
+    assert!(s.emergency && s.pg_offline);
+    let rejected = s.attempt;
+    n.off = false;
+    n.fail = None;
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(s.attempt != rejected && !s.emergency && !s.pg_offline && s.supplement.is_some());
+    let path = s.candidate_dir(&x.root.join(s.cut_id.to_string())).unwrap();
+    let db = Connection::open(path.join("core.db")).unwrap();
+    let revoked: bool = db
+        .query_row(
+            "SELECT revoked_at IS NOT NULL FROM user_sessions",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!revoked);
 }

@@ -68,6 +68,49 @@ fn workspace_key(issuer: &str, subject: &str) -> Result<String> {
         &serde_json::to_vec(&(issuer, subject)).map_err(|_| Failure::Isolation)?,
     ))
 }
+// Read the projection built while the old service was stopped. Both cleaner
+// invocations must receive exactly this set, including when it is empty.
+pub(super) fn stopped_accounts(
+    path: &Path,
+    issuer: &str,
+    primary: Uuid,
+) -> Result<BTreeMap<Uuid, String>> {
+    files::private(path, false)?;
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| Failure::Isolation)?;
+    let mut stmt = db
+        .prepare("SELECT issuer,subject,target_wid FROM accounts")
+        .map_err(|_| Failure::Isolation)?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|_| Failure::Isolation)?;
+    let mut accounts = BTreeMap::new();
+    let mut keys = BTreeSet::new();
+    for row in rows {
+        let (provider, subject, target) = row.map_err(|_| Failure::Isolation)?;
+        let wid = Uuid::parse_str(&target).map_err(|_| Failure::Isolation)?;
+        let key = workspace_key(issuer, &subject)?;
+        if provider != issuer
+            || subject.is_empty()
+            || wid.is_nil()
+            || !keys.insert(key.clone())
+            || accounts.insert(wid, key).is_some()
+        {
+            return Err(Failure::Isolation);
+        }
+    }
+    accounts.remove(&primary).ok_or(Failure::Isolation)?;
+    Ok(accounts)
+}
 // The key can outlive both the marker and the directory. Index the rows
 // like Node does so even a pending marker with no subject can be checked.
 fn tombstones(data: &Path, issuer: &str) -> Result<BTreeSet<String>> {
@@ -198,7 +241,9 @@ pub(super) fn original(data: &Path) -> Result<()> {
     }
     files::sync_dir(data)
 }
-fn publish_intents(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
+// Check the entire plan before renaming either database. Recheck on
+// application so an interrupted move can be resumed from either location.
+fn process_intents(candidate: &Path, data: &Path, issuer: &str, apply: bool) -> Result<()> {
     let intents = candidate.join("deleted-workspaces");
     if !real_dir(&intents)? {
         return Ok(());
@@ -208,7 +253,7 @@ fn publish_intents(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
     if !real_dir(&live)? {
         return Err(Failure::Isolation);
     }
-    if !real_dir(&trash)? {
+    if !real_dir(&trash)? && apply {
         files::directory(&trash)?;
         match_owner(data, &trash)?;
     }
@@ -223,8 +268,11 @@ fn publish_intents(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
         let dest = trash.join(id);
         let exists = real_dir(&src)?;
         let moved = real_dir(&dest)?;
-        if exists == moved || moved && !confirmed {
+        if exists && moved || !confirmed && !exists {
             return Err(Failure::Isolation);
+        }
+        if !apply {
+            continue;
         }
         publish(&intents.join(&name), &marker, data)?;
         if confirmed && exists {
@@ -266,20 +314,37 @@ pub(crate) fn check_db(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
+pub(super) fn preflight_candidate(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
     files::private(data, true)?;
     files::private(candidate, true)?;
+    let journal = "forget-journal.json";
+    if regular(&candidate.join(journal))? {
+        files::private(&candidate.join(journal), false)?;
+    } else if regular(&data.join(journal))? {
+        return Err(Failure::Restore);
+    }
+    if regular(&data.join(journal))? {
+        files::private(&data.join(journal), false)?;
+    }
+    for name in ["core.db", "runtime.db"] {
+        files::private(&data.join(name), false)?;
+        if regular(&data.join(format!("{name}-journal")))? {
+            return Err(Failure::Restore);
+        }
+        for suffix in ["-wal", "-shm"] {
+            let path = data.join(format!("{name}{suffix}"));
+            if regular(&path)? {
+                files::private(&path, false)?;
+            }
+        }
+    }
+    process_intents(candidate, data, issuer, false)
+}
+
+pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
+    preflight_candidate(candidate, data, issuer)?;
     for name in ["core.db", "runtime.db"] {
         check_db(&candidate.join(name))?;
-        files::private(&data.join(name), false)?;
-    }
-    // Reject conflicting candidate evidence before replacing either live file.
-    let intents = candidate.join("deleted-workspaces");
-    if real_dir(&intents)? {
-        let deleted = tombstones(candidate, issuer)?;
-        for name in entries(&intents)? {
-            checked_marker(&intents, &name, issuer, &deleted)?;
-        }
     }
     let progress = candidate.join("published.json");
     let mut published: BTreeMap<String, String> = if regular(&progress)? {
@@ -327,7 +392,7 @@ pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> 
         published.insert(journal.into(), hash);
         files::save(&progress, &published)?;
     }
-    publish_intents(candidate, data, issuer)?;
+    process_intents(candidate, data, issuer, true)?;
     check_accounts(data, issuer)
 }
 
@@ -564,5 +629,68 @@ mod tests {
         #[cfg(windows)]
         std::os::windows::fs::symlink_dir(&target, &path).unwrap();
         assert_eq!(check_accounts(data, "issuer"), Err(Failure::Isolation));
+    }
+
+    #[test]
+    fn review_missing_log_for_forget_blocks_both_database_replacements() {
+        let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let data = root.path().join("live");
+        let copy = root.path().join("candidate");
+        for dir in [&data, &copy, &data.join("account-workspaces")] {
+            files::directory(dir).unwrap();
+        }
+        files::save(&data.join("forget-journal.json"), &"protected").unwrap();
+        for name in ["core.db", "runtime.db"] {
+            files::save(&data.join(name), &"original").unwrap();
+            files::create(&copy.join(name)).unwrap();
+            Connection::open(copy.join(name))
+                .unwrap()
+                .execute_batch("CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT)")
+                .unwrap();
+        }
+        assert_eq!(
+            publish_candidate(&copy, &data, "issuer"),
+            Err(Failure::Restore)
+        );
+        for name in ["core.db", "runtime.db"] {
+            assert_eq!(files::json::<String>(&data.join(name)).unwrap(), "original");
+        }
+        assert!(!copy.join("published.json").exists());
+    }
+
+    #[test]
+    fn stopped_directory_excludes_the_primary_and_binds_each_issuer() {
+        let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let file = root.path().join("routes");
+        files::create(&file).unwrap();
+        let db = Connection::open(&file).unwrap();
+        db.execute_batch("CREATE TABLE accounts(issuer TEXT,subject TEXT,target_wid TEXT)")
+            .unwrap();
+        let main = Uuid::new_v4();
+        db.execute(
+            "INSERT INTO accounts VALUES('issuer','owner',?)",
+            [main.to_string()],
+        )
+        .unwrap();
+        let mut expected = BTreeMap::new();
+        for n in 0..=17 {
+            if [0, 1, 12, 13, 17].contains(&n) {
+                assert_eq!(stopped_accounts(&file, "issuer", main).unwrap(), expected);
+            }
+            let wid = Uuid::new_v4();
+            let subject = n.to_string();
+            db.execute(
+                "INSERT INTO accounts VALUES('issuer',?,?)",
+                [subject.clone(), wid.to_string()],
+            )
+            .unwrap();
+            expected.insert(wid, workspace_key("issuer", &subject).unwrap());
+        }
+        db.execute_batch("UPDATE accounts SET issuer='changed' WHERE subject='0'")
+            .unwrap();
+        assert_eq!(
+            stopped_accounts(&file, "issuer", main),
+            Err(Failure::Isolation)
+        );
     }
 }

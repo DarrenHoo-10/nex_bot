@@ -36,7 +36,11 @@
     "sha256": "REPLACE_WITH_BINARY_SHA256"
   },
   "cleaner": {
-    "path": "/Users/Shared/nexbot-local/ops/providers/cleaner",
+    "path": "/Users/Shared/nexbot-local/ops/core-admin",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "cleaner_js": {
+    "path": "/Users/Shared/nexbot-local/ops/return-cleaner.mjs",
     "sha256": "REPLACE_WITH_BINARY_SHA256"
   },
   "probes": {

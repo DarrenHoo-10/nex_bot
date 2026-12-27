@@ -115,6 +115,9 @@ pub struct Supplement {
     pub cut_epoch: u64,
     pub captured_ms: i64,
     pub sha256: String,
+    // Older receipts cannot prove the state of both authorities.
+    #[serde(default)]
+    pub frozen: bool,
 }
 impl Supplement {
     /// Shared by periodic publication and rollback. A fresh generation is
@@ -132,7 +135,9 @@ impl Supplement {
     }
     pub fn check(&self, s: &State) -> Result<()> {
         self.check_generation(s, now())?;
-        if !s.pg_offline && s.frozen_ms.is_none_or(|t| self.captured_ms < t) {
+        // The exporter's read-only transaction checks both authority rows.
+        // A wall-clock timestamp alone cannot establish this ordering.
+        if !s.pg_offline && (s.frozen_ms.is_none() || !self.frozen) {
             return Err(Failure::ProtectionUnavailable);
         }
         Ok(())

@@ -115,7 +115,11 @@ impl<T: Platform> Engine<'_, T> {
 }
 impl<T: Platform> Driver for Engine<'_, T> {
     fn execute(&mut self, s: &mut State, recover: bool) -> Result<()> {
-        if !recover || s.next != StartPrimary {
+        // Check the budget before granting write authority. Once the grant has
+        // been attempted, recovery reconciles the same transaction, even if the
+        // response was lost and the original outage window has elapsed.
+        let reconciling_grant = recover && s.next == ActivatePrimary;
+        if !reconciling_grant && s.next != StartPrimary {
             self.window(s)?;
         }
         let dir = files::generation(self.root, s)?;
@@ -198,7 +202,9 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 }
                 backup::metadata(&dir, s, "backup", s.backup_hash.as_deref())?;
                 self.confirm(s)?;
-                self.window(s)?;
+                if !reconciling_grant {
+                    self.window(s)?;
+                }
                 action!(self.platform.switch_pg(
                     s,
                     if public {
@@ -208,7 +214,7 @@ impl<T: Platform> Driver for Engine<'_, T> {
                     },
                 ))
                 .map_err(|e| {
-                    if !public && e == Failure::Postgres {
+                    if !public && matches!(e, Failure::Postgres | Failure::Uncertain) {
                         Failure::GrantUncertain
                     } else {
                         e
