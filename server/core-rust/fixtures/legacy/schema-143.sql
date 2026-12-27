@@ -1,4 +1,4 @@
--- Tables of the old Core at schema 143, generated from an empty workspace. Keep in step with the old store.
+-- Tables and unique indexes of the old Core at schema 143, generated from an empty workspace. Keep in step with the old store.
 CREATE TABLE model_limit_overrides (provider TEXT NOT NULL, endpoint TEXT NOT NULL, model TEXT NOT NULL, context_window INTEGER, max_output_tokens INTEGER, context_budget INTEGER, PRIMARY KEY(provider,endpoint,model));
 CREATE TABLE schema_migrations (
  version INTEGER PRIMARY KEY CHECK (version > 0),
@@ -877,4 +877,23 @@ CREATE TABLE feishu_account_codes(code_hash TEXT PRIMARY KEY,app_id TEXT NOT NUL
 CREATE TABLE feishu_group_claims(app_id TEXT NOT NULL,tenant_key TEXT NOT NULL,chat_id TEXT NOT NULL,issuer TEXT NOT NULL,subject TEXT NOT NULL,actor_open_id TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(app_id,tenant_key,chat_id)) STRICT;
 CREATE TABLE feishu_group_members(app_id TEXT NOT NULL,tenant_key TEXT NOT NULL,chat_id TEXT NOT NULL,open_id TEXT NOT NULL,seen_at INTEGER NOT NULL,PRIMARY KEY(app_id,tenant_key,chat_id,open_id)) STRICT;
 CREATE TABLE feishu_router_inbox(app_id TEXT NOT NULL,tenant_key TEXT NOT NULL,message_id TEXT NOT NULL,chat_id TEXT NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',target_issuer TEXT,target_subject TEXT,binding_version INTEGER,actor_open_id TEXT,PRIMARY KEY(app_id,tenant_key,chat_id,message_id)) STRICT;
+CREATE UNIQUE INDEX runtime_one_active ON runtime_sessions(conversation_id) WHERE status = 'active';
+CREATE UNIQUE INDEX tasks_one_open ON tasks(conversation_id) WHERE ended_at IS NULL;
+CREATE UNIQUE INDEX runs_one_active ON task_runs(conversation_id) WHERE ended_at IS NULL;
+CREATE UNIQUE INDEX credentials_one_current ON device_credentials(device_id) WHERE status = 'active';
+CREATE UNIQUE INDEX approvals_one_live ON approvals(tool_call_id) WHERE status IN ('pending','approved');
+CREATE UNIQUE INDEX tasks_agent_identity ON tasks(id,bot_id);
+CREATE UNIQUE INDEX agent_job_reports_task ON agent_job_reports(task_id);
+CREATE UNIQUE INDEX bot_lifecycle_replacement ON bot_lifecycle_operations(replacement_id);
+CREATE UNIQUE INDEX personal_connector_account ON personal_connectors(workspace_id,owner_user_id,provider,account) WHERE provider!='mcp';
+CREATE UNIQUE INDEX cli_team_runs_one_live ON cli_team_runs(lead_key) WHERE status IN ('active','paused');
+CREATE UNIQUE INDEX cli_agent_spans_open ON cli_agent_spans(session_key) WHERE ended_at IS NULL;
+CREATE UNIQUE INDEX android_session ON devices(session_id) WHERE platform='android' AND status='bound';
+CREATE UNIQUE INDEX devices_machine ON devices(workspace_id, owner_user_id, machine_id) WHERE machine_id IS NOT NULL;
+CREATE UNIQUE INDEX kb_books_active_slug ON kb_books(workspace_id, owner_user_id, slug) WHERE status = 'active';
+CREATE UNIQUE INDEX bot_cli_dispatches_active ON bot_cli_dispatches(session_key) WHERE status IN ('running','reviewing');
+CREATE UNIQUE INDEX device_calls_one_inflight ON device_calls(device_id) WHERE status IN ('delivered','running');
+CREATE UNIQUE INDEX external_bots_device ON external_bots(linked_device_id) WHERE linked_device_id IS NOT NULL;
+CREATE UNIQUE INDEX external_bots_signal_key ON external_bots(signal_key_hash) WHERE signal_key_hash IS NOT NULL;
+CREATE UNIQUE INDEX maintenance_one_active ON maintenance_runs(conversation_id) WHERE ended_at IS NULL;
 INSERT INTO schema_migrations VALUES(143,'fixture',0);
