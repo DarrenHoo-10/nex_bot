@@ -24,7 +24,9 @@ pub fn check_body(ctx: &crate::access::WorkspaceContext, body: &[u8]) -> Result<
     }
 }
 pub fn callback(salt: &str) -> Result<(&str, u64, &str)> {
-    let (_, proof) = salt.split_once("~finance~").ok_or(CoreError::Forbidden)?;
+    let (_, proof) = salt
+        .split_once("~finance-callback~")
+        .ok_or(CoreError::Forbidden)?;
     let mut fields = proof.split('~');
     let id = fields
         .next()

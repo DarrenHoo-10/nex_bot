@@ -171,7 +171,7 @@ impl GrantVerifier for Check<'_> {
                 return Err(CoreError::Forbidden);
             }
             capabilities.insert(body.to_owned());
-        } else if salt.contains("~finance~") {
+        } else if salt.contains("~finance-callback~") {
             return Err(CoreError::Forbidden);
         }
         if let Some(session) = session.as_ref() {

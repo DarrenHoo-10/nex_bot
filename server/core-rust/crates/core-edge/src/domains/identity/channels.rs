@@ -43,7 +43,7 @@ impl SignedWorkspace for Gateway {
             )?;
             let (salt, bound) = env.nonce.split_once('.').ok_or(CoreError::Internal)?;
             env.nonce = format!(
-                "{salt}~finance~{session}~{version}~{}.{bound}",
+                "{salt}~finance-callback~{session}~{version}~{}.{bound}",
                 digest(&data)
             );
             let backend = &self.network.workspace;

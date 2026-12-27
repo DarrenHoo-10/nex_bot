@@ -445,7 +445,7 @@ impl GrantVerifier for InternalAuth {
                 Principal::Callback(format!("{domain}:{}", dest.wid))
             } else if directory {
                 Principal::Job("identity.directory".into())
-            } else if salt.contains("~finance~") {
+            } else if salt.contains("~finance-callback~") {
                 let (id, version, _) = channel::callback(salt)?;
                 g.read().await?.finance_callback(id, version).await?;
                 Principal::Callback(format!("finance:{id}"))
