@@ -430,7 +430,10 @@ impl PgWrite {
             FROM unnest($2::text[]) h(digest)
             JOIN control.legacy_session l ON l.wid=$1 AND l.digest=decode(h.digest,'hex')
             JOIN control.route r ON r.wid=l.wid AND r.kind=l.kind AND r.digest=l.digest
-            WHERE r.target='N'",
+            WHERE r.target='N'
+            UNION ALL
+            SELECT s.wid,s.id FROM control.user_sessions s
+            WHERE s.wid=$1 AND s.token_hash=ANY($2) AND s.protocol='native-v1'",
         )
         .bind(self.context().wid())
         .bind(hashes)

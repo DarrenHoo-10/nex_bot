@@ -445,9 +445,16 @@ async fn primary_logout_cancels_the_admitted_speech_before_delivery() {
                 .unwrap();
         ticket.activate().unwrap();
         assert!(!ticket.cancelled.is_cancelled());
+        // Rotating the credential preserves the session and the stream.
+        // A subsequent logout protects the new digest, not the one admitted.
+        let mut tx = f.g.write(&call()).await.unwrap();
+        let next = hash("rotated-primary");
+        tx.rotate(&active, &next, active.expires + 1).await.unwrap();
+        f.g.commit_login(tx, &next).await.unwrap();
+        assert!(!ticket.cancelled.is_cancelled());
         run(
             &f.public,
-            req("/api/auth/logout", "synthetic", Some(json!({}))),
+            req("/api/auth/logout", "rotated-primary", Some(json!({}))),
             200,
         )
         .await;
