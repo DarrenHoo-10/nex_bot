@@ -656,11 +656,16 @@ async fn policy_failure_is_terminal_bad_envelopes_are_isolated_and_literals_bypa
                 message => assert_eq!(result.expect_err("refusal").public().message, message),
             }
             drop(tx);
-            let mut tx = store.write(&job, &f).await.expect("ledger");
-            assert_eq!(
-                tx.external_cutover().await.expect("cut").uncertain,
-                reason == "unknown"
-            );
+            let unknown: bool = sqlx::query_scalar(
+                "SELECT state='unknown' FROM app.outbox
+                WHERE wid=$1 AND payload_ref=$2 AND kind='external.wake'",
+            )
+            .bind(db.wid)
+            .bind(&ticket)
+            .fetch_one(&db.admin)
+            .await
+            .expect("outbox");
+            assert_eq!(unknown, reason == "unknown");
         }
         // Start a real online wait, then release it after the first check.
         let waiting = Run {

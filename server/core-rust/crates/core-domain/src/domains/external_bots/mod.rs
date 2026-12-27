@@ -360,18 +360,6 @@ pub fn file_read(id: &str, f: &File) -> Option<Value> {
 #[cfg(test)]
 mod tests;
 
-/// In-memory only between the stopped writers. Contains hashes and ciphertext, never serialize for logging.
-pub struct ReturnLedger {
-    pub wid: uuid::Uuid,
-    pub cut_epoch: u64,
-    pub uncertain: bool,
-    pub bots: Vec<Value>,
-    pub codes: Vec<Value>,
-    pub cursors: Vec<Value>,
-    pub calls: Vec<Value>,
-    pub devices: Vec<String>,
-}
-
 impl Op {
     pub fn read_only(self) -> bool {
         use Op::*;
