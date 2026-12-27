@@ -34,6 +34,12 @@ pub(super) fn install(
     let gateway = state.service::<domains::devices::Gateway>()?;
     hub.bind(&gateway)?;
     let audit = Arc::new(domains::runtime::Audit);
+    // Both D26 transaction modes use the same workspace key. D27 still
+    // controls whether library jobs are installed in this process.
+    let turns = core_store::domains::cli_sessions::OrganizerTurns::new(
+        state.service::<core_domain::legacy_crypto::WorkspaceCipher>()?,
+    );
+    let state = state.with_service(turns);
     let state = state
         .with_service(domains::teams::Teams(Box::new(hub.clone())))
         .with_service(hub.clone())
