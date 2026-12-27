@@ -1241,19 +1241,34 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
 
 #[tokio::test]
 async fn device_review_is_atomic_idempotent_and_never_resends() {
+    check_device_review(
+        devices::Resolution::Stopped,
+        "confirmed_stopped",
+        "tool.reviewed",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn closed_unknown_review_retires_the_effect_without_confirming_execution() {
+    check_device_review(
+        devices::Resolution::ClosedUnknown,
+        "inconclusive",
+        "tool.closed_unknown",
+    )
+    .await;
+}
+
+async fn check_device_review(
+    decision: devices::Resolution,
+    outcome: &'static str,
+    audit: &'static str,
+) {
     use crate::domains::cli_environment::Audit as _;
     use devices::Runtime as _;
-    isolated(|db| async move {
+    isolated(move |db| async move {
         let d = driver(&db).await;
-        let (run,intent) = proposal(&d,"device.wake").await;
-        let mut tx=d.tx().await;
-        tx.propose(&run,&intent,&Fake).await.unwrap();
-        tx.commit().await.unwrap();
-        let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
-        let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
-        let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
-        tx.commit().await.unwrap();
+        let (run,attempt,op) = registration::sending(&d).await;
         let mut tx=d.tx().await;
         tx.settle_tool_effect(&attempt,&op,Dispatch::Unknown,&Fake).await.unwrap();
         tx.interrupt_run(&run,RunOutcome::UnknownEffect,&Fake).await.unwrap();
@@ -1266,33 +1281,40 @@ async fn device_review_is_atomic_idempotent_and_never_resends() {
         };
         let mut review=d.store.read(&d.ctx).await.unwrap().pending_device_reviews(&owner)
             .await.unwrap().pop().unwrap();
-        let stopped=devices::Resolution::Stopped;
         let mut tx=d.tx().await;
         // Even the right owner must go through D04's evidence check first.
-        assert!(peer.reviewed(&mut tx,&review,stopped).await.is_err());
+        assert!(peer.reviewed(&mut tx,&review,decision).await.is_err());
         tx.resolve_device_review(&owner,&review,devices::Resolution::NotExecuted,"not executed",&peer).await.unwrap();
         Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
         drop(tx);
         let mut tx=d.tx().await;
-        tx.resolve_device_review(&owner,&review,stopped,"stopped",&peer).await.unwrap();
-        peer.reviewed(&mut tx,&review,stopped).await.unwrap();
+        tx.resolve_device_review(&owner,&review,decision,"owner review",&peer).await.unwrap();
+        peer.reviewed(&mut tx,&review,decision).await.unwrap();
         review.device="wrong".into();
-        assert!(peer.reviewed(&mut tx,&review,stopped).await.is_err());
+        assert!(peer.reviewed(&mut tx,&review,decision).await.is_err());
         review.device=op.target;
         assert!(peer.reviewed(&mut tx,&review,devices::Resolution::NotExecuted).await.is_err());
         assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
         Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
         tx.commit().await.unwrap();
         let mut repeat=d.tx().await;
-        peer.reviewed(&mut repeat,&review,stopped).await.unwrap();
+        peer.reviewed(&mut repeat,&review,decision).await.unwrap();
         repeat.commit().await.unwrap();
         let result:(String,String,i64,i64,i64)=sqlx::query_as("SELECT t.status,c.status,
-            (SELECT count(*) FROM app.call_reconciliations WHERE outcome='confirmed_stopped'),
-            (SELECT count(*) FROM app.audit_records WHERE action='tool.reviewed'),
+            (SELECT count(*) FROM app.call_reconciliations WHERE outcome=$1),
+            (SELECT count(*) FROM app.audit_records WHERE action=$2),
             (SELECT count(*) FROM app.audit_records WHERE action='cli.test' AND actor_user_id='fixture')
             FROM app.tasks t JOIN app.tool_calls c ON t.id=c.task_id WHERE c.id='call'")
-            .fetch_one(&db.admin).await.unwrap();
+            .bind(outcome).bind(audit).fetch_one(&db.admin).await.unwrap();
         assert_eq!(result,("queued".into(),"cancelled".into(),1,1,1));
+        if decision==devices::Resolution::ClosedUnknown {
+            let closed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.device_receipt_reviews WHERE decision='closed_unknown')
+              AND EXISTS(SELECT FROM app.device_calls WHERE id='call' AND status='cancelled')
+              AND EXISTS(SELECT FROM app.retired_call_keys)
+              AND EXISTS(SELECT FROM app.outbox WHERE kind='runtime.tool' AND state='unknown' AND attempts=1)")
+              .fetch_one(&db.admin).await.unwrap();
+            assert!(closed);
+        }
     }).await;
 }
 
