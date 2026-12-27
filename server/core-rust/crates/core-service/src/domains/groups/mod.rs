@@ -20,6 +20,8 @@ use core_wire::public::LegacyResponse;
 use serde_json::Value;
 use std::time::Duration;
 
+/// Readers can retain a per-request directory, never shared between workspaces.
+pub struct Directory(pub fn() -> Box<dyn Reader<PgRead>>);
 pub struct Groups(pub Box<dyn Runtime<PgWrite>>, pub Box<dyn Reader<PgRead>>);
 pub const ROUTES: &[Route] = &[
     Route::new("/api/groups/create", Timeout::Normal, || post(handle)),
@@ -53,12 +55,15 @@ async fn read(
     path: MatchedPath,
     input: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
-    let groups = state.service::<Groups>()?;
-    let key = state.service::<VaultKey>()?;
-    let svc = Services {
-        port: &*groups.0,
-        key: &key,
+    let groups = state.optional_service::<Groups>();
+    let local;
+    let reader = if let Some(full) = &groups {
+        &*full.1
+    } else {
+        local = (state.service::<Directory>()?.0)();
+        &*local
     };
+    let key = state.service::<VaultKey>()?;
     let op = path
         .as_str()
         .strip_prefix("/api/groups/")
@@ -69,7 +74,7 @@ async fn read(
             .read(&ctx)
             .await?
             .group_file_snapshot(
-                &*groups.1,
+                reader,
                 core_domain::domains::todos::text(&input.value["groupId"], 100)?,
                 core_domain::domains::todos::text(&input.value["attachmentId"], 100)?,
             )
@@ -83,7 +88,7 @@ async fn read(
         .store()?
         .read(&ctx)
         .await?
-        .read_group(&*groups.1, &svc, op, &input.value)
+        .group_query(reader, None, op, &input.value)
         .await?;
     Ok(legacy(LegacyResponse { status: 200, body }))
 }

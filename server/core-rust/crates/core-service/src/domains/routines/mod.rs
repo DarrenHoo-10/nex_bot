@@ -20,6 +20,7 @@ use core_store::{
 use core_wire::public::LegacyResponse;
 use serde_json::Value;
 use std::time::Duration;
+pub struct Occurrences(pub Box<dyn Reader<PgRead>>);
 pub struct Services {
     pub runtime: Box<dyn Runtime<PgWrite>>,
     pub reader: Box<dyn Reader<PgRead>>,
@@ -41,13 +42,14 @@ async fn detail(
     LegacyQuery(query): LegacyQuery<Value>,
 ) -> Result<Response, ApiError> {
     owner(&ctx)?;
-    let svc = state.service::<Services>()?;
-    let body = state
-        .store()?
-        .read(&ctx)
-        .await?
-        .occurrence(text(&query["id"], 256)?, &*svc.reader)
-        .await?;
+    let id = text(&query["id"], 256)?;
+    let mut tx = state.store()?.read(&ctx).await?;
+    let body = if let Some(svc) = state.optional_service::<Services>() {
+        tx.occurrence(id, &*svc.reader).await?
+    } else {
+        tx.occurrence(id, &*state.service::<Occurrences>()?.0)
+            .await?
+    };
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
 async fn change(

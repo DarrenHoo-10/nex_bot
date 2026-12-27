@@ -327,10 +327,7 @@ impl Relay for SpeechRelay {
                         Public::Close(_) => break,
                         Public::Ping(_) | Public::Pong(_) => continue,
                     };
-                    timeout(SEND, to_node.send(msg))
-                        .await
-                        .map_err(|_| CoreError::Timeout)?
-                        .map_err(|_| CoreError::Busy)?;
+                    send_legacy_frame(to_node.send(msg)).await?;
                 }
                 Ok(())
             };
@@ -342,10 +339,7 @@ impl Relay for SpeechRelay {
                         Message::Close(_) => break,
                         _ => continue,
                     };
-                    timeout(SEND, to_client.send(msg))
-                        .await
-                        .map_err(|_| CoreError::Timeout)?
-                        .map_err(|_| CoreError::Busy)?;
+                    send_legacy_frame(to_client.send(msg)).await?;
                 }
                 Ok(())
             };
@@ -357,4 +351,52 @@ impl Relay for SpeechRelay {
             }
         })
     }
+}
+
+#[cfg(test)]
+impl Gateway {
+    pub(crate) fn subscribe_fixture(
+        &self,
+        pool: &Permits,
+        wid: Uuid,
+        session: &str,
+        credential: &str,
+    ) -> Subscription {
+        self.speech
+            .subscribe(
+                Uuid::new_v4(),
+                ActiveSpeech {
+                    wid,
+                    workspace: wid,
+                    session: session.to_owned(),
+                    digest: hash(credential),
+                    permits: pool.clone(),
+                },
+            )
+            .unwrap()
+    }
+}
+
+async fn send_legacy_frame<E>(
+    send: impl Future<Output = std::result::Result<(), E>>,
+) -> Result<()> {
+    timeout(SEND, send)
+        .await
+        .map_err(|_| CoreError::Timeout)?
+        .map_err(|_| CoreError::Busy)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn legacy_speech_write_is_bounded_when_the_receiver_stops_reading() {
+    use tokio::io::AsyncWriteExt;
+    let (mut stream, _stalled_peer) = tokio::io::duplex(8);
+    let err = timeout(
+        Duration::from_secs(7),
+        send_legacy_frame(stream.write_all(&[0u8; 256])),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err, CoreError::Timeout);
 }

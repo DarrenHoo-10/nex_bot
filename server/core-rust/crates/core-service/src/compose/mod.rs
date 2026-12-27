@@ -12,11 +12,14 @@ pub mod tools;
 pub use legacy::{LEGACY, workspace_paths, workspace_routes};
 mod bridge;
 mod cli;
+mod connector_views;
 mod devices;
 mod external;
+mod group_views;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
+mod tasks;
 mod wecom;
 use crate::{
     domains::{
@@ -223,8 +226,7 @@ fn unavailable() -> http::UnavailableRoutes {
     use domains::*;
     let mut map = HashMap::new();
     for (routes, why) in [
-        (vault::ROUTES, "D16 vault"),
-        (connectors::ROUTES, "D17 connectors"),
+        (connectors::ROUTES, "D17 connectors / D08 audit / provider"),
         (finance::ROUTES, "D21 finance / Stock"),
         (domains::wecom::ROUTES, "D20 wecom / D07 D08"),
         (cli_sessions::ROUTES, "D25 cli_sessions / D04 delivery"),
@@ -263,11 +265,32 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
         "/api/todos",
+        "/api/connectors/oauth/status",
+        "/api/cli-agents/auto-approval",
         "/dcp/v1/connect",
     ] {
         map.remove(&(Method::GET, path));
     }
-    map.remove(&(Method::POST, "/api/cli-agents/hide"));
+    // Fill decisions enqueue a D08 task wakeup. Viewing and editing an
+    // existing item, including a single-use reveal, only require D16.
+    for path in [
+        "/api/secret-requests/{id}/submit",
+        "/api/secret-requests/{id}/dismiss",
+    ] {
+        map.insert((Method::POST, path), "D16 vault / D08 wakeups");
+    }
+    // These D17 commands finish locally under the D02 session projection.
+    // No OAuth start, monitor job, test, revocation or provider I/O is registered.
+    for path in [
+        "/api/connector-monitors/list",
+        "/api/connectors/oauth/cancel",
+        "/api/connectors/grant",
+        "/api/connectors/toggle",
+    ] {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            map.remove(&(method, path));
+        }
+    }
     map.remove(&(Method::POST, "/api/wecom/toggle"));
     // Only directory reads, limits, image selection and the operator
     // confirmation path are independent of D08 audit / D25 summaries.
@@ -317,6 +340,10 @@ fn unavailable() -> http::UnavailableRoutes {
         map.remove(&(Method::GET, path));
     }
     for path in [
+        "/api/cli-agents/seen",
+        "/api/cli-agents/hide",
+        "/api/cli-agents/sessions/rename",
+        "/api/cli-agents/sessions/reorder",
         "/api/cli-agents/notes",
         "/api/cli-agents/notes/update",
         "/api/cli-agents/notes/delete",
@@ -439,7 +466,7 @@ async fn compose(
         .collect();
     let missing: std::collections::BTreeSet<_> = unavailable.values().copied().collect();
     eprintln!(
-        "W unavailable: {} / D03 state projections / D09 Feishu approval / D15 SummaryModel / D27 memory",
+        "W unavailable: {} / D09 Feishu approval / D15 SummaryModel / D27 memory",
         missing.into_iter().collect::<Vec<_>>().join(", ")
     );
     let state = http::AppState::new(
@@ -453,6 +480,7 @@ async fn compose(
     )
     .with_service(cipher)
     .with_service(domains::teams::TeamLogins(Box::new(adapters::TeamOwner)));
+    let state = state.with_service(connector_views::local(origin.clone(), auth.clone()));
     let links = Arc::new(adapters::Links::new(
         auth.clone(),
         origin.clone(),
@@ -489,9 +517,16 @@ async fn compose(
     });
     let state =
         adapters::sync_state::install(state, gateway, &hub, &sync.workspace_core_id, &links)?;
+    let cancel = state.shutdown.clone();
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
         .with_service(domains::identity::Publisher(links.auth.clone()))
+        .with_service(core_domain::domains::vault::Identity(Box::new(
+            adapters::VaultSessions {
+                links: links.clone(),
+                shutdown: cancel,
+            },
+        )))
         .with_service(sync)
         .with_service(domains::dictation::Dictation {
             permits: Default::default(),
@@ -499,7 +534,17 @@ async fn compose(
             provider: domains::dictation::configured_provider(),
             account_workspaces: true,
         })
+        .with_service(domains::routines::Occurrences(Box::new(
+            tasks::PendingRuntime,
+        )))
+        .with_service(domains::jobs::JobViews(Box::new(tasks::PendingRuntime)))
+        .with_service(domains::groups::Directory(|| {
+            Box::<group_views::Directory>::default()
+        }))
         .with_service(links.models())
+        .with_service(domains::approvals::SettingsModel(Box::new(
+            (*links).clone(),
+        )))
         .with_service(protection.clone())
         .with_service(links.bots(protection)?)
         .with_service(files)

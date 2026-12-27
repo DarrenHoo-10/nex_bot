@@ -88,24 +88,26 @@ impl WakePort<PgRead> for Unavailable {
     ) -> Pending<'a, HashMap<String, WakeInfo>> {
         use core_wire::domains::devices::WakeState;
         Box::pin(async move {
-            let mut linked = HashMap::new();
+            let mut out = HashMap::new();
             for id in ids {
-                if let Some(wake) = tx.external_device_wake_info(id).await? {
-                    linked.insert(
+                if let Some(info) = tx.external_device_wake_info(id).await? {
+                    let wake_state = match info.wake_state {
+                        "idle" => WakeState::Idle,
+                        "waking" => WakeState::Waking,
+                        "failed" => WakeState::Failed,
+                        _ => return Err(CoreError::Internal),
+                    };
+                    out.insert(
                         id.clone(),
                         WakeInfo {
-                            wakeable: wake.wakeable,
-                            wake_error: wake.wake_error,
-                            wake_state: match wake.wake_state {
-                                "waking" => WakeState::Waking,
-                                "failed" => WakeState::Failed,
-                                _ => WakeState::Idle,
-                            },
+                            wakeable: info.wakeable,
+                            wake_state,
+                            wake_error: info.wake_error,
                         },
                     );
                 }
             }
-            Ok(linked)
+            Ok(out)
         })
     }
     fn request<'a>(

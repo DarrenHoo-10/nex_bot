@@ -118,6 +118,62 @@ impl Links {
         }
     }
 }
+impl domains::approvals::Availability for Links {
+    fn check<'a>(&'a self, tx: &'a mut PgRead, selection: &'a Value) -> Pending<'a, bool> {
+        Box::pin(async move {
+            // Old auto-approval calls modelConfig(undefined, selection ?? {}).
+            // Use the owner default, never a bot's saved model or reasoning.
+            let owner = models::Bot {
+                id: "",
+                connection: None,
+                external: false,
+            };
+            let default = json!({});
+            let input = if selection.is_null() {
+                &default
+            } else {
+                selection
+            };
+            match tx.task_model(&self.cipher, &owner, None, Some(input)).await {
+                Ok(m) => Ok(selection.is_null()
+                    || (selection["connectionId"] == m.selection.connection_id
+                        && selection["model"] == m.selection.model)),
+                Err(CoreError::Legacy { status: 400, .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        })
+    }
+}
+pub(super) struct VaultSessions {
+    pub links: Arc<Links>,
+    pub shutdown: CancellationToken,
+}
+impl core_domain::domains::vault::Sessions for VaultSessions {
+    fn verify<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+    ) -> Pending<'a, core_domain::domains::vault::SessionInfo> {
+        Box::pin(async move {
+            let session = owner(ctx)?;
+            let call = Call {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                cancel: self.shutdown.child_token(),
+            };
+            self.links.auth.recheck(ctx, &call).await?;
+            let mut read = self.links.store.read(ctx).await?;
+            let login = read.verified_login(false, None).await?;
+            let finance = read.is_finance_session(session).await?;
+            call.check()?;
+            Ok(core_domain::domains::vault::SessionInfo {
+                finance,
+                device: login
+                    .client
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty()),
+            })
+        })
+    }
+}
 impl sync::Access for Links {
     fn verify<'a>(
         &'a self,
@@ -327,7 +383,7 @@ impl bots::ReadLinks<PgRead> for Links {
             Ok(bots::Access {
                 owner: true,
                 platform: None,
-                finance_bot: None,
+                finance_bot: tx.session_finance_bot(&session.id).await?,
             })
         })
     }
@@ -368,7 +424,7 @@ impl bots::Links<PgWrite> for Links {
             Ok(bots::Access {
                 owner: true,
                 platform,
-                finance_bot: None,
+                finance_bot: tx.session_finance_bot(&session.id).await?,
             })
         })
     }
@@ -451,8 +507,8 @@ pub(super) struct TeamOwner;
 impl core_domain::domains::teams::LoginSource for TeamOwner {
     fn classify(&self, ctx: &WorkspaceContext) -> Result<core_domain::domains::teams::Login> {
         use core_domain::domains::teams::Login;
-        // Only D02-confirmed local-owner grants arrive here. Finance is
-        // served by its own signed route and cannot inherit owner access.
+        // D02 identifies the owner. Team routes also verify the D21 session
+        // binding inside the transaction that reads or changes the team.
         Ok(
             if matches!(ctx.principal(),Principal::User(id) if id=="local-owner")
                 && ctx.session().is_some()

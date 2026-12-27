@@ -107,6 +107,34 @@ impl Programs {
         internal: TcpListener,
         workspace: TcpListener,
     ) {
+        let dir = self.edge.as_std().get_current_dir().unwrap().to_owned();
+        let config = |file: &str| {
+            serde_json::from_slice::<Value>(&std::fs::read(dir.join(file)).unwrap()).unwrap()
+        };
+        let worker_config = config("worker.json");
+        let wid = Uuid::parse_str(worker_config["wid"].as_str().unwrap()).unwrap();
+        let logs = [
+            ProtectionLog::path(&dir, db.cut, None),
+            ProtectionLog::path(&dir, db.cut, Some(wid)),
+        ];
+        // A previous writer crashed halfway through the frame length.
+        let incomplete = [1u8, 2, 3];
+        for path in &logs {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(path).unwrap().write_all(&incomplete).unwrap();
+        }
+        let unchanged = || {
+            for path in &logs {
+                assert_eq!(std::fs::read(path).unwrap(), incomplete);
+            }
+        };
         let addr = public.local_addr().unwrap();
         let callback = internal.local_addr().unwrap();
         // nextval survives rollback. The fence required by every job first
@@ -159,6 +187,7 @@ impl Programs {
                 .await
                 .unwrap();
             assert!(!called, "{step} attempted a write");
+            unchanged();
             eprintln!("{step} exit={} writes=0", result.status);
             if step == "G public" {
                 // The other address must be available, so only one conflicts.
@@ -168,6 +197,22 @@ impl Programs {
             }
         }
         drop((held, workspace));
+        for (file, child) in [
+            ("edge.json", &mut self.edge),
+            ("worker.json", &mut self.worker),
+        ] {
+            let mut stale = config(file);
+            stale["cut_epoch"] = json!(2);
+            std::fs::write(dir.join(file), stale.to_string()).unwrap();
+            let result = timeout(Duration::from_secs(15), child.output())
+                .await
+                .expect("stale cut served")
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("AddrInUse"));
+            unchanged();
+            assert_eq!(snapshot().await.unwrap(), before);
+        }
     }
 }
 

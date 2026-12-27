@@ -22,6 +22,7 @@ use core_store::{
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
 use std::time::Duration;
+pub struct JobViews(pub Box<dyn Reader<PgRead>>);
 pub struct Services {
     pub runtime: Box<dyn Runtime<PgWrite>>,
     pub reader: Box<dyn Reader<PgRead>>,
@@ -47,26 +48,28 @@ async fn read(
     LegacyQuery(query): LegacyQuery<Value>,
 ) -> Result<Response, ApiError> {
     owner(&ctx)?;
-    let svc = state.service::<Services>()?;
+    let full;
+    let views;
+    let reader = if let Some(svc) = state.optional_service::<Services>() {
+        full = svc;
+        &*full.reader
+    } else {
+        views = state.service::<JobViews>()?;
+        &*views.0
+    };
     let mut tx = state.store()?.read(&ctx).await?;
     let body = match path.as_str() {
         "/api/jobs/history" => {
             tx.job_page(
-                &*svc.reader,
+                reader,
                 text(&query["botId"], 100)?,
                 &json!({"scope":"history","offset":query["offset"],"limit":query["limit"]}),
                 None,
             )
             .await?
         }
-        "/api/jobs/detail" => {
-            tx.job_detail(&*svc.reader, text(&query["id"], 100)?)
-                .await?
-        }
-        _ => {
-            tx.job_visual(&*svc.reader, text(&query["id"], 100)?)
-                .await?
-        }
+        "/api/jobs/detail" => tx.job_detail(reader, text(&query["id"], 100)?).await?,
+        _ => tx.job_visual(reader, text(&query["id"], 100)?).await?,
     };
     Ok(legacy(LegacyResponse { status: 200, body }))
 }

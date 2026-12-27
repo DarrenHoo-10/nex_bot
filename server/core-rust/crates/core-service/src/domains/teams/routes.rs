@@ -19,11 +19,22 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 pub struct TeamLogins(pub Box<dyn core_domain::domains::teams::LoginSource>);
-fn authorize(state: &AppState, ctx: &WorkspaceContext, path: &str) -> core_domain::Result<()> {
-    if ctx.session().is_none() {
-        return Err(CoreError::Unauthorized);
+async fn authorize<M: Send>(
+    state: &AppState,
+    ctx: &WorkspaceContext,
+    path: &str,
+    tx: &mut core_store::postgres::PgTx<M>,
+) -> core_domain::Result<()> {
+    use core_domain::domains::teams::Login;
+    let session = ctx.session().ok_or(CoreError::Unauthorized)?;
+    let mut login = state.service::<TeamLogins>()?.0.classify(ctx)?;
+    if login == Login::Owner
+        && let Some(bot) = tx.session_finance_bot(&session.id).await?
+    {
+        login = Login::Finance {
+            connected: !bot.is_empty(),
+        };
     }
-    let login = state.service::<TeamLogins>()?.0.classify(ctx)?;
     core_domain::domains::teams::authorize(login, path)
 }
 pub struct BotTeams(pub Box<dyn BotInputs<PgWrite>>);
@@ -78,18 +89,13 @@ async fn panel(
     path: MatchedPath,
     LegacyQuery(q): LegacyQuery<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    authorize(&state, &ctx, path.as_str())?;
+    let mut tx = state.store()?.read(&ctx).await?;
+    authorize(&state, &ctx, path.as_str(), &mut tx).await?;
     if path.as_str().ends_with("/dispatch-defaults") {
-        return Ok(ok(state
-            .store()?
-            .read(&ctx)
-            .await?
-            .dispatch_defaults()
-            .await?));
+        return Ok(ok(tx.dispatch_defaults().await?));
     }
     let cipher = state.service::<WorkspaceCipher>()?;
     let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
-    let mut tx = state.store()?.read(&ctx).await?;
     Ok(ok(tx
         .team_panel(&cipher, &facts, path.as_str(), &serde_json::json!(q))
         .await?))
@@ -101,7 +107,8 @@ async fn configure(
     path: MatchedPath,
     a: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
-    authorize(&state, &ctx, path.as_str())?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    authorize(&state, &ctx, path.as_str(), &mut tx).await?;
     // Dispatch defaults are stored preferences. Only the team settings
     // view requires a live D25 snapshot of installed engines.
     let facts = if path.as_str().ends_with("/team-settings") {
@@ -109,7 +116,6 @@ async fn configure(
     } else {
         None
     };
-    let mut tx = state.store()?.write(&ctx, &fence).await?;
     let result = match facts {
         Some(facts) => tx.team_configure(&facts, true, &a.value).await?,
         None => tx.save_dispatch_defaults(&a.value).await?,
@@ -125,7 +131,8 @@ async fn control(
     LegacyPath(params): LegacyPath<HashMap<String, String>>,
     a: LegacyJson<Value, true>,
 ) -> Result<Response, ApiError> {
-    authorize(&state, &ctx, path.as_str())?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    authorize(&state, &ctx, path.as_str(), &mut tx).await?;
     let run = params.get("run").ok_or(CoreError::NotFound)?;
     let name = params.get("name").map_or("", String::as_str);
     if run.len() > 128
@@ -145,7 +152,6 @@ async fn control(
         .ok_or(CoreError::NotFound)?;
     let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
     let cipher = state.service::<WorkspaceCipher>()?;
-    let mut tx = state.store()?.write(&ctx, &fence).await?;
     let body = tx
         .team_control(&cipher, &facts, run, name, action, &a.value)
         .await?;
@@ -159,7 +165,8 @@ async fn bot(
     path: MatchedPath,
     a: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
-    authorize(&state, &ctx, path.as_str())?;
+    let mut tx = state.store()?.write(&ctx, &fence).await?;
+    authorize(&state, &ctx, path.as_str(), &mut tx).await?;
     let op = path
         .as_str()
         .rsplit('/')
@@ -171,7 +178,6 @@ async fn bot(
     } else {
         None
     };
-    let mut tx = state.store()?.write(&ctx, &fence).await?;
     let body = tx
         .team_bot_command(&cipher, port.as_ref().map(|p| &*p.0), op, &a.value)
         .await?;
