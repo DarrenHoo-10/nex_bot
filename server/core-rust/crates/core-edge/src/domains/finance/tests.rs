@@ -324,11 +324,7 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
             }));
             axum::serve(listener,fake).await.unwrap();
         });
-        let key=|n|Key::new(&[n;32]).unwrap();
-        let backend=|n|Backend::new(Endpoint::Loopback(addr),key(n),1).unwrap();
-        let network=Network::new(primary,1,Default::default(),backend(1),backend(2),key(3),&[]).unwrap();
-        let bindings=Bindings{events:Arc::new(Dependencies),devices:Arc::new(Dependencies),legacy:Arc::new(Dependencies),protection:ProtectionLog::open(&dir,db.cut,db.wid).unwrap(),index_key:key(4)};
-        let gateway=Arc::new(Gateway::new(store,ctx,network,ProviderClient::new(None).unwrap(),Vault::new(&[7;32],None).unwrap(),("core","https://example.org"),bindings).unwrap());
+        let gateway=channel_gateway(store,ctx,primary,db.cut,addr,&dir);
         let stock=Stock::new(&format!("http://{addr}"),"x".repeat(32),"i".into(),"core".into(),None).unwrap();
         let (state,internal_state)=gateway.clone().install(CancellationToken::new());
         check_signed_edge_service(internal_state,primary).await;
@@ -504,4 +500,45 @@ async fn check_signed_edge_service(state: AppState, wid: Uuid) {
             .status(),
         403
     );
+}
+
+pub(crate) fn channel_gateway(
+    store: core_store::postgres::PgStore,
+    ctx: core_domain::access::WorkspaceContext,
+    primary: Uuid,
+    cut: Uuid,
+    addr: std::net::SocketAddr,
+    dir: &std::path::Path,
+) -> Arc<Gateway> {
+    let key = |n| Key::new(&[n; 32]).unwrap();
+    let backend = |n| Backend::new(Endpoint::Loopback(addr), key(n), 1).unwrap();
+    let network = Network::new(
+        primary,
+        1,
+        Default::default(),
+        backend(1),
+        backend(2),
+        key(3),
+        &[],
+    )
+    .unwrap();
+    let bindings = Bindings {
+        events: Arc::new(Dependencies),
+        devices: Arc::new(Dependencies),
+        legacy: Arc::new(Dependencies),
+        protection: ProtectionLog::open(dir, cut, ctx.wid()).unwrap(),
+        index_key: key(4),
+    };
+    Arc::new(
+        Gateway::new(
+            store,
+            ctx,
+            network,
+            ProviderClient::new(None).unwrap(),
+            Vault::new(&[7; 32], None).unwrap(),
+            ("core", "https://example.org"),
+            bindings,
+        )
+        .unwrap(),
+    )
 }

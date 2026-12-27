@@ -248,3 +248,5 @@ impl FinanceEdge {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::channel_gateway;

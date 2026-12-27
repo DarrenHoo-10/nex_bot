@@ -1,94 +1,75 @@
-use super::*;
-use crate::http::{self, Config, RequestAuth};
-use axum::{
-    body::Body,
-    http::{Request, request::Parts},
+use crate::domains::{finance::channel_gateway, identity::job_context};
+use axum::{body::Body, http::Request};
+use core_domain::domains::{
+    finance::internal::{WECOM, digest},
+    identity::{Key, envelope},
 };
-use core_domain::{
-    access::{Grant, GrantVerifier, SignedEnvelope, Verification},
-    ports::Authorize,
-};
-use core_store::postgres::fixture::{Database, isolated};
+use core_store::postgres::fixture::{call, isolated};
 use core_wire::{
-    internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
-    public::RouteId,
+    domains::identity::{ENVELOPE, SIGNATURE},
+    internal::{RouteTarget, Target},
 };
-use futures_util::future::BoxFuture;
-use std::{sync::Arc, time::SystemTime};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-struct Callback(Uuid);
-impl GrantVerifier for Callback {
-    async fn verify(&self, v: Verification<'_>, _: &Call) -> core_domain::Result<Grant> {
-        Ok(v.grant(
-            RouteTarget {
-                wid: self.0,
-                target: Target::Workspace,
-            },
-            Principal::Callback(format!("wecom:{}", self.0)),
-            Default::default(),
-            1,
-            None,
-        ))
-    }
-}
-impl RequestAuth for Callback {
-    fn authorize<'a>(
-        &'a self,
-        route: RouteId,
-        _: &'a Parts,
-        call: &'a Call,
-    ) -> BoxFuture<'a, core_domain::Result<WorkspaceContext>> {
-        Box::pin(async move {
-            let raw = serde_json::to_vec(&RouteEnvelope {
-                version: ROUTE_VERSION,
-                wid: self.0,
-                target: Target::Workspace,
-                route: format!("POST {}", route.0),
-                session_id: None,
-                session_version: None,
-                cut_epoch: 1,
-                request_id: Uuid::new_v4(),
-                deadline: i64::MAX,
-                nonce: "fixture".into(),
-            })
-            .unwrap();
-            self.check(
-                SignedEnvelope {
-                    raw: &raw,
-                    signature: b"fixture",
-                },
-                "POST",
-                route,
-                call,
-            )
-            .await
-        })
-    }
-}
-
 #[tokio::test]
 async fn registry_query_does_not_activate_an_unclaimed_edge() {
-    async fn scenario(db: Database) {
-        let state = AppState::new(
-            CancellationToken::new(),
-            Config {
-                core_id: "fixture".into(),
-                now: SystemTime::now,
-            },
-            db.edge_store().await,
-            Arc::new(Callback(db.wid)),
+    isolated(|db| async move {
+        let dir = std::env::temp_dir().join(format!("registry-{}", Uuid::new_v4()));
+        let builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        let mut builder = builder;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).unwrap();
+        let primary =
+            sqlx::query_scalar("SELECT wid FROM control.workspace WHERE legacy_key='two'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        let store = db.edge_store().await;
+        let ctx = job_context(db.wid, 1, &call()).await.unwrap();
+        let gateway = channel_gateway(
+            store.clone(),
+            ctx.clone(),
+            primary,
+            db.cut,
+            "127.0.0.1:1".parse().unwrap(),
+            &dir,
         );
-        let router = http::router(&[INTERNAL_ROUTES], state);
-        let request = Request::post("/internal/wecom/registry")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"action":"verified"}"#))
-            .unwrap();
-        // With no active lease the read must fail closed. A middleware
-        // claim would have activated this edge and returned an empty list.
-        assert_eq!(router.oneshot(request).await.unwrap().status(), 503);
+        let (_, state) = gateway.install(CancellationToken::new());
+        let router = crate::internal_router(state);
+        let body = r#"{"action":"verified"}"#;
+        let mut env = envelope(
+            RouteTarget {
+                wid: primary,
+                target: Target::Workspace,
+            },
+            1,
+            Uuid::new_v4(),
+            None,
+            format!("POST {WECOM}"),
+            WECOM,
+        )
+        .unwrap();
+        let (salt, path) = env.nonce.split_once('.').unwrap();
+        env.nonce = format!("{salt}~service~{}.{path}", digest(body.as_bytes()));
+        let (raw, sig) = Key::new(&[3; 32]).unwrap().sign(&env).unwrap().encode();
+        let query = || {
+            router.clone().oneshot(
+                Request::post(WECOM)
+                    .header("content-type", "application/json")
+                    .header(ENVELOPE, &raw)
+                    .header(SIGNATURE, &sig)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(query().await.unwrap().status(), 503);
         let unclaimed: bool =
             sqlx::query_scalar("SELECT owner_boot IS NULL FROM control.authority WHERE wid=$1")
                 .bind(db.wid)
@@ -96,6 +77,13 @@ async fn registry_query_does_not_activate_an_unclaimed_edge() {
                 .await
                 .unwrap();
         assert!(unclaimed);
-    }
-    isolated(scenario).await;
+        // Startup, not a request, grants write authority. The busy request
+        // did not consume its nonce. The successful query may run only once.
+        ctx.claim(&store, &call()).await.unwrap();
+        assert_eq!(query().await.unwrap().status(), 200);
+        assert!(!query().await.unwrap().status().is_success());
+        drop(router);
+        std::fs::remove_dir_all(dir).unwrap();
+    })
+    .await;
 }

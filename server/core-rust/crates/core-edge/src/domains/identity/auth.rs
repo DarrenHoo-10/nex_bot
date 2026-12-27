@@ -365,6 +365,11 @@ impl GrantVerifier for InternalAuth {
         let salt = e.nonce.split_once('.').ok_or(CoreError::Busy)?.0;
         let mut caps = BTreeSet::new();
         if service {
+            // Nonce consumption is a separate durable write. In particular,
+            // a signed registry query must never activate an unclaimed G.
+            if !g.store.writer_started() {
+                return Err(CoreError::Busy);
+            }
             if e.session_id.is_some() {
                 return Err(CoreError::Forbidden);
             }

@@ -173,6 +173,11 @@ impl PgStore {
     pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
         self.notices.subscribe()
     }
+    /// A precondition only. Session verification must not acquire the first
+    /// lease on behalf of a read. Normal fence checks still apply at write.
+    pub fn writer_started(&self) -> bool {
+        self.generation.initialized()
+    }
     pub fn revoked(&self) -> CancellationToken {
         self.permit.revoked.child_token()
     }
