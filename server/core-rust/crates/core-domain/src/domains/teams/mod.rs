@@ -3,6 +3,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 pub const ENGINES: [&str; 4] = ["claude", "codex", "agy", "pi"];
+pub mod action;
 pub mod shots;
 pub mod summary;
 pub const TOPIC: &str = "cli.team";

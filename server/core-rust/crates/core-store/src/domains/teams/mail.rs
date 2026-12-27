@@ -497,6 +497,7 @@ impl PgWrite {
         text: &str,
         now: i64,
     ) -> Result<String> {
+        self.team_can_assign(s(task, "run_id")).await?;
         let assignment = id();
         exec!(
             self,

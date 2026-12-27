@@ -262,6 +262,29 @@ impl PgWrite {
         ) == 1)
     }
 }
+
+impl PgWrite {
+    /// Worker holds take priority over bot delegation. The original device
+    /// request and either kind of hold commit or roll back together.
+    pub async fn team_route_request(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        bots: &dyn BotInputs<PgWrite>,
+        facts: &Snapshot,
+        key: &str,
+        request: &V,
+    ) -> Result<bool> {
+        if self
+            .team_request_created(cipher, facts, key, request)
+            .await?
+        {
+            return Ok(true);
+        }
+        self.team_bot_request_created(bots, facts, key, request)
+            .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,7 +9,7 @@ impl PgWrite {
         self.team_retire_as(cipher, w, now, false).await
     }
 
-    async fn team_retire_as(
+    pub(super) async fn team_retire_as(
         &mut self,
         cipher: &WorkspaceCipher,
         w: &V,

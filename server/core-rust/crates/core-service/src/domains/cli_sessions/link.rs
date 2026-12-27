@@ -108,12 +108,19 @@ impl Approvals {
     }
 }
 
+struct DeferredTurn {
+    key: String,
+    board: Option<Value>,
+    generation: Option<Uuid>,
+    event: Value,
+}
+
 struct IncomingFrames {
     round: Round,
     // Keep the full frame's evidence even when the missing page arrives later.
     directory: HashMap<String, (String, bool)>,
     synced: bool,
-    deferred: Vec<(String, Option<Value>, Value)>,
+    deferred: Vec<DeferredTurn>,
     lanes: HashMap<String, mpsc::Sender<Value>>,
     slots: Arc<Semaphore>,
     approvals: Option<Approvals>,
@@ -302,7 +309,13 @@ impl Hub {
                 break;
             }
             if v.is_null() {
-                for (key, board, event) in frames.deferred.drain(..) {
+                for DeferredTurn {
+                    key,
+                    board,
+                    generation,
+                    event,
+                } in frames.deferred.drain(..)
+                {
                     if !self.current(d, socket) {
                         return Ok(());
                     }
@@ -315,7 +328,13 @@ impl Hub {
                             .cli_board_ref(&key)
                             .await?
                             .map(|b| b["id"].clone());
-                        if board == current {
+                        if board == current
+                            && self.links()?.get(d).is_some_and(|l| {
+                                l.socket == socket
+                                    && l.sessions.contains_key(&key)
+                                    && l.generations.get(&key).copied() == generation
+                            })
+                        {
                             self.ingest(d, socket, &key, &event).await?;
                         }
                         Ok(())
@@ -603,7 +622,16 @@ impl Hub {
                             .cli_board_ref(&key)
                             .await?
                             .map(|b| b["id"].clone());
-                        deferred.push((key, board, v.take()));
+                        let generation = self
+                            .links()?
+                            .get(d)
+                            .and_then(|l| l.generations.get(&key).copied());
+                        deferred.push(DeferredTurn {
+                            key,
+                            board,
+                            generation,
+                            event: v.take(),
+                        });
                     }
                     return Ok(());
                 }
