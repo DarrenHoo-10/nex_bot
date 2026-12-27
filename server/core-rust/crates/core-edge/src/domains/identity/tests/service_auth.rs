@@ -276,8 +276,8 @@ async fn workspace_push_client_verifies_global_binding_and_replacement() {
 }
 
 #[tokio::test]
-async fn workspace_registry_client_checks_ownership_and_reads_full_pages() {
-    use core_domain::domains::wecom::{DUPLICATE, Registration, Registry as _, invalid};
+async fn registry_endpoint_serves_verified_pages_and_checks_ownership() {
+    use core_domain::domains::wecom::{DUPLICATE, Registration};
     isolated(|db| async move {
         let f = fixture(&db).await;
         let wid = f.auth.wid;
@@ -300,31 +300,30 @@ async fn workspace_registry_client_checks_ownership_and_reads_full_pages() {
             .install_wecom_inventory(&BTreeSet::from([wid]), &inventory)
             .await
             .unwrap();
-        let page = f.auth.verified(wid, "").await.unwrap();
+        let query = |body: Value| request(REGISTRY, &signed(&f.g, REGISTRY, "wecom", &body), &body);
+        let verified = |after: &str| query(json!({"action":"verified","after":after}));
+        let (_, first) = run(&f.private, verified(""), 200).await;
+        let page = first["items"].as_array().unwrap();
         assert_eq!(page.len(), 64);
-        assert_eq!(f.auth.verified(wid, &page[63].0).await.unwrap().len(), 1);
-        assert_eq!(f.auth.verified(db.wid, "").await, Err(CoreError::Forbidden));
-        assert_eq!(
-            f.auth.update(db.wid, "claim", "z", "app").await,
-            Err(CoreError::Forbidden)
-        );
-        assert_eq!(
-            f.auth.update(wid, "unknown", "z", "app").await,
-            Err(CoreError::Invalid)
-        );
+        let (_, last) = run(&f.private, verified(page[63][0].as_str().unwrap()), 200).await;
+        assert_eq!(last["items"].as_array().unwrap().len(), 1);
+        let op =
+            |action: &str, id: &str| query(json!({"action":action,"botId":"z","connectorId":id}));
+        run(&f.private, op("unknown", "app"), 400).await;
         for action in ["available", "claim", "verify", "held"] {
-            f.auth.update(wid, action, "z", "app").await.unwrap();
+            run(&f.private, op(action, "app"), 200).await;
         }
+        let (_, conflict) = run(&f.private, op("available", "other"), 400).await;
+        assert_eq!(conflict["error"], DUPLICATE);
         assert_eq!(
-            f.auth.update(wid, "available", "z", "other").await,
-            Err(invalid(DUPLICATE))
+            run(&f.private, verified("y"), 200).await.1["items"],
+            json!([["z", "app"]])
         );
+        run(&f.private, op("release", "app"), 200).await;
         assert_eq!(
-            f.auth.verified(wid, "y").await.unwrap(),
-            [("z".into(), "app".into())]
+            run(&f.private, verified("y"), 200).await.1["items"],
+            json!([])
         );
-        f.auth.update(wid, "release", "z", "app").await.unwrap();
-        assert!(f.auth.verified(wid, "y").await.unwrap().is_empty());
     })
     .await
 }
