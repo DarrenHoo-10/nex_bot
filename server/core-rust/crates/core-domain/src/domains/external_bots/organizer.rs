@@ -124,6 +124,9 @@ pub trait Writer {
 /// and forgetting journal. None means revoked. Infrastructure failures are Err.
 /// No network I/O or transaction management is allowed inside the port.
 pub trait Sources<T: Writer>: Send + Sync {
+    fn available(&self) -> bool {
+        true
+    }
     /// Optional short-lived view for a single authenticated task call. The
     /// writer must recheck each attempt and its grants under the workflow lock.
     /// Never persist or share the view with another call.

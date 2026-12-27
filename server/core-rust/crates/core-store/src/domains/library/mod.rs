@@ -213,9 +213,10 @@ impl<M: Send> PgTx<M> {
         let mut matters = HashMap::new();
         let ids = visible.into_iter().collect::<Vec<_>>();
         for batch in ids.chunks(256) {
-            for (id,data) in sqlx::query_as::<_,(String,String)>("SELECT document_id,(to_jsonb(m)-'wid')::text FROM app.matter_pages m WHERE wid=$1 AND document_id=ANY($2) LIMIT 256").bind(wid).bind(batch).fetch_all(self.connection()).await.map_err(db_error)?{
+            for (id,data,version) in sqlx::query_as::<_,(String,String,String)>("SELECT document_id,(to_jsonb(m)-'wid')::text,xmin::text FROM app.matter_pages m WHERE wid=$1 AND document_id=ANY($2) LIMIT 256").bind(wid).bind(batch).fetch_all(self.connection()).await.map_err(db_error)?{
                 let mut data=parse(&data)?;
                 for k in ["aliases","turns","absorbed","edits"]{data[k]=parse(string(&data[format!("{k}_json")]))?}
+                inv.matter_versions.insert(id.clone(),version);
                 matters.insert(id,data);
             }
         }

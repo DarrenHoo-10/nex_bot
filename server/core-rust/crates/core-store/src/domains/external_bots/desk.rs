@@ -26,6 +26,7 @@ impl TaskView {
             .find(|(d, _)| *d == domain)
             .map(|(_, o)| &**o as &dyn organizer::Sources<PgWrite>)
             .or_else(|| port.organizer(domain))
+            .filter(|owner| owner.available())
     }
 }
 
@@ -74,7 +75,7 @@ impl PgRead {
         }
         let items = self.organizer_items(Some(id)).await?;
         for domain in [Domain::Library, Domain::Memory] {
-            let Some(owner) = svc.port.organizer(domain) else {
+            let Some(owner) = svc.port.organizer(domain).filter(|owner| owner.available()) else {
                 continue;
             };
             let sources = items
@@ -270,7 +271,7 @@ impl PgWrite {
             }
             return receipt(&state);
         }
-        if port.organizer(source.domain).is_none() {
+        if port.organizer(source.domain).is_none_or(|p| !p.available()) {
             return Ok(Receipt::TaskUndelivered);
         }
         if !self.organizer_available(bot).await? {

@@ -669,10 +669,13 @@ async fn matters_pass(
         return Ok(matters_next(true));
     }
     let live = svc.memory.catalog(&mut tx).await?;
-    if !same_owner(&inv.source, &live) {
+    if !same_owner(&inv.source, &live) || !tx.library_project_context_current(inv, &live).await? {
         return Ok(matters_next(true));
     }
     prep.changed = tx.library_changed_projects(inv, &live).await?;
+    if prep.loose.is_some() && !prep.changed.is_empty() {
+        return Ok(matters_next(true));
+    }
     inv.source.retired_pages = live.retired_pages;
     inv.retired_loose.clear();
     tx.library_retired_names(inv).await?;
@@ -693,6 +696,7 @@ async fn matters_pass(
     let organized = w.0.organized("matters");
     let mut after = String::new();
     let mut queue = vec![];
+    let mut active = Vec::new();
     loop {
         if tx.batch_full() || r.stop.is_cancelled() {
             again = true;
@@ -707,6 +711,7 @@ async fn matters_pass(
             return Err(CoreError::Invalid);
         }
         after = last;
+        active.extend(folders.iter().map(|(key, _)| key.clone()));
         queue.extend(
             tx.library_folders(&folders, &inv.source.legacy_cursor, at)
                 .await?,
@@ -716,6 +721,9 @@ async fn matters_pass(
         }
     }
 
+    if !tx.batch_full() && !r.stop.is_cancelled() {
+        again |= tx.library_release_missing_folders(&active).await?;
+    }
     let (lanes, serial) = work::lanes(queue, &inv.source, organized);
     let n = lanes.len();
     let mut budget = WRITE_BATCH;
@@ -871,7 +879,7 @@ async fn organize(
     let mut flight = c.flight.clone().unwrap_or_default();
     let mut reply = None;
     if flight.prepared {
-        return super::sources::resume(tx, svc, w, fresh, c, flight, at)
+        return super::sources::resume(tx, svc, w, fresh, c, flight, (at, &prep.changed))
             .await
             .map(|more| if more { Outcome::More } else { Outcome::Idle });
     }
@@ -917,7 +925,9 @@ async fn organize(
         }
     }
     batch.end(c)?;
-    if prep.changed.contains(&batch.project) {
+    if prep.changed.contains(&batch.project)
+        || (batch.project.is_empty() && !prep.changed.is_empty())
+    {
         return Ok(Outcome::More);
     }
     let fallback =
@@ -1018,6 +1028,11 @@ async fn organize(
                 .turns
                 .iter()
                 .map(|t| string(&t["turnId"]).to_owned())
+                .collect(),
+            turn_refs: batch
+                .turns
+                .iter()
+                .map(|t| string(&t["ref"]).to_owned())
                 .collect(),
             detail_ids: array(&data["details"])
                 .iter()

@@ -140,8 +140,13 @@ impl PgWrite {
         encrypted: &str,
         documents: &[String],
     ) -> Result<()> {
-        sqlx::query("INSERT INTO app.library_actions(wid,request_key,started,actions,documents) VALUES($1,$2,$3,$4,$5)")
-            .bind(self.context().wid()).bind(&f.key).bind(f.started).bind(encrypted).bind(documents)
+        let turns = if f.turn_refs.is_empty() {
+            &f.turn_ids
+        } else {
+            &f.turn_refs
+        };
+        sqlx::query("INSERT INTO app.library_actions(wid,request_key,started,actions,documents,turns) VALUES($1,$2,$3,$4,$5,$6)")
+            .bind(self.context().wid()).bind(&f.key).bind(f.started).bind(encrypted).bind(documents).bind(turns)
             .execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }

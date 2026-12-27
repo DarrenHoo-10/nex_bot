@@ -125,10 +125,12 @@ struct IndexFixture {
     change_on_embed: Option<fn(&mut Vec<Value>)>,
     page_locks: Option<Uuid>,
     blocked_moves: std::collections::HashSet<String>,
+    ordinary_access_only: bool,
     reject_merge: bool,
     locked_members: Option<Vec<(String, i64)>>,
     require_read_search: bool,
     compose_bot: Option<String>,
+    repositories: Vec<String>,
     catalog_writes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -158,6 +160,9 @@ impl Policy for Memory {
     }
 }
 impl<T: Send> Sources<T> for Memory {
+    fn organizer_access(&self) -> bool {
+        !self.6.lock().unwrap().ordinary_access_only
+    }
     fn catalog<'a>(&'a self, tx: &'a mut T) -> Reply<'a, Snapshot> {
         Box::pin(async move {
             if std::any::type_name::<T>() == std::any::type_name::<PgWrite>() {
@@ -302,20 +307,17 @@ impl<T: Send> Sources<T> for Memory {
                     page: p.clone(),
                 })
                 .collect();
-            let materials = self.6.lock().unwrap().materials.clone();
-            let compose_bot = self.6.lock().unwrap().compose_bot.clone();
+            let fixture = self.6.lock().unwrap();
             Ok(Snapshot {
-                materials,
-                compose_bot,
+                materials: fixture.materials.clone(),
+                compose_bot: fixture.compose_bot.clone(),
+                repositories: fixture.repositories.clone(),
                 workspace: "w".into(),
                 owner_user_id: "local-owner".into(),
                 enabled: true,
                 bots: vec![json!({"id":"b","name":"Bot"})],
                 documents,
-                notes: self
-                    .6
-                    .lock()
-                    .unwrap()
+                notes: fixture
                     .notes
                     .iter()
                     .filter(|n| n["hidden"] != true)
@@ -436,7 +438,7 @@ impl MemoryWrite<PgWrite> for Memory {
             // real FOR UPDATE, before changing the fixture's in-memory copy.
             let ticket = self.6.lock().unwrap().page_locks;
             if let Some(ticket) = ticket
-                && let Change::Put { page, .. } = &change
+                && let Change::Put { page, .. } | Change::Move { page, .. } = &change
                 && page.slug.starts_with("page-")
             {
                 tx.library_draft_flight(&page.slug, ticket).await?;
@@ -1560,13 +1562,19 @@ async fn deleted_matter_titles_and_slugs_block_automatic_creation_only() {
 
 pub(crate) fn organizer_fixture(mode: &str) -> (Services, Workers) {
     let m = Memory::default();
+    if mode == "ordinary-access" {
+        m.6.lock().unwrap().ordinary_access_only = true;
+    }
     if mode == "busy" {
         m.3.store(true, Ordering::SeqCst);
     }
-    if mode == "chapter" {
+    if matches!(mode, "chapter" | "negative-review") {
         m.6.lock().unwrap().materials =
             reconciliation_tests::topics().into_iter().take(1).collect();
-    } else if mode == "group" {
+    } else if matches!(mode, "group" | "group-busy") {
+        if mode == "group-busy" {
+            m.6.lock().unwrap().page_locks = Some(Uuid::nil());
+        }
         m.6.lock().unwrap().compose_bot = Some("b".into());
         for key in ["a", "b"] {
             m.0.lock().unwrap().push((

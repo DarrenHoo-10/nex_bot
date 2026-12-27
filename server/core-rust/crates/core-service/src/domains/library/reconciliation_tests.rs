@@ -472,3 +472,74 @@ async fn active_workspace_completes_matters_and_chapters_but_discards_changed_in
         assert!(revision>=600);
     }).await
 }
+
+#[tokio::test]
+async fn staged_actions_expire_on_turn_session_document_and_last_folder_removal() {
+    isolated(|db:Database|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"
+            INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+               SELECT app.current_wid(),'s'||i,'device','codex','n'||i,'','/repo','idle',1,1,1 FROM generate_series(1,3)i;
+            INSERT INTO app.cli_agent_turns(wid,session_key,turn_id,started_at,outcome,digest_json,updated_at)
+               SELECT app.current_wid(),'s'||i,'t'||CASE WHEN i=3 THEN 1 ELSE i END,1,'end','{}',1 FROM generate_series(1,3)i;
+            INSERT INTO app.matter_state(wid,project_key,covered_until,covered_turn,failures,next_at,retry_until,retry_turn,inflight)
+               SELECT app.current_wid(),'f'||i,0,'',0,0,0,'',jsonb_build_object('key',repeat(i::text,64),'started',1,'prepared',true,'turn_ids',ARRAY['t'||i]) FROM generate_series(1,5)i;
+            INSERT INTO app.library_actions(wid,request_key,started,actions,documents,turns)
+               SELECT app.current_wid(),repeat(i::text,64),1,'encrypted',ARRAY['d'||i],ARRAY['t'||i] FROM generate_series(1,5)i;
+            UPDATE app.matter_state SET inflight=inflight||jsonb_build_object('turn_ids',ARRAY['t1'],'turn_refs',ARRAY['cli:s3:t1']) WHERE project_key='f5';
+            UPDATE app.library_actions SET turns=ARRAY['cli:s3:t1'] WHERE documents=ARRAY['d5'];
+            UPDATE app.matter_state SET inflight=inflight||jsonb_build_object('turn_refs',ARRAY['cli:s1:t1']) WHERE project_key='f1';
+            UPDATE app.library_actions SET turns=ARRAY['cli:s1:t1'] WHERE documents=ARRAY['d1'];
+            DELETE FROM app.cli_agent_turns WHERE session_key='s1' AND turn_id='t1';
+            DELETE FROM app.cli_agent_sessions WHERE key='s2'").await;
+        let remaining:Vec<String>=sqlx::query_scalar("SELECT project_key FROM app.matter_state WHERE inflight<>'{}' ORDER BY project_key").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(remaining,["f3","f4","f5"]);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        tx.library_forget_pages(&["d3"]).await.unwrap();
+        tx.library_release_missing_folders(&["f3".into(),"f5".into()]).await.unwrap();
+        tx.commit().await.unwrap();
+        let ids:Vec<String>=sqlx::query_scalar("SELECT documents[1] FROM app.library_actions").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(ids,["d5"]);
+    }).await;
+}
+
+#[tokio::test]
+async fn a_manual_conclusion_unmerge_or_new_project_note_invalidates_the_read_plan() {
+    isolated(|db:Database|async move {
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+          VALUES(app.current_wid(),'repo','w','local-owner','repo','事项 · repo','','workspace','active',1,1,1,'repo');
+          INSERT INTO app.matter_pages VALUES(app.current_wid(),'p','repo','[]','',true,0,'[]','[]',1,'{}',1);
+          INSERT INTO app.matter_aliases VALUES(app.current_wid(),'old','repo')").await;
+        let m=Memory::default();
+        m.0.lock().unwrap().push(("repo".into(),Page{id:"p".into(),slug:"page".into(),version:1,title:"任务".into(),content:"内容".into(),..Default::default()}));
+        let model=Model::default();
+        for i in 0..8 {
+            let mut read=store.read(&ctx).await.unwrap();
+            let revision=read.library_job_revision().await.unwrap();
+            let plan=read.library_projects(&m).await.unwrap();
+            drop(read);
+            match i {
+                0=>db.seed(&store,&ctx,&fence,"UPDATE app.matter_pages SET ongoing=false,concluded_at=10,updated_at=10").await,
+                1=>db.seed(&store,&ctx,&fence,"DELETE FROM app.matter_aliases").await,
+                2=>m.6.lock().unwrap().notes.push(json!({"id":"new","project_key":"repo","scope":"project","status":"active"})),
+                3=>m.0.lock().unwrap()[0].1.title="新标题".into(),
+                4=>m.0.lock().unwrap()[0].1.summary="新摘要".into(),
+                5=>m.6.lock().unwrap().compose_bot=Some("other".into()),
+                6=>m.6.lock().unwrap().repositories.push("new-repo".into()),
+                _=>db.seed(&store,&ctx,&fence,"UPDATE app.matter_pages SET updated_at=updated_at+1").await,
+            }
+            let run=Run{state:command_tests::app(db.wid,store.clone(),&m).with_service(Workers(Box::new(model.clone()))),
+                context:ctx.clone(),fence:fence.clone(),phase:Phase::Recover,stop:CancellationToken::new()};
+            worker::matters_write(run,revision,plan).await.unwrap();
+            assert_eq!(model.inbox.load(Ordering::SeqCst),0,"case {i}");
+        }
+    }).await;
+}

@@ -63,7 +63,8 @@ impl Plan {
         }
         if let Some(inv) = self.projects.as_mut() {
             let changed = tx.library_changed_projects(inv, &live).await?;
-            let same = worker::same_owner(&inv.source, &live);
+            let same = worker::same_owner(&inv.source, &live)
+                && tx.library_project_context_current(inv, &live).await?;
             let group = same
                 && changed.is_empty()
                 && inv.source.compose_bot == live.compose_bot
@@ -488,12 +489,10 @@ fn checked_batch(input: Option<Batch>, bounded: &Cursor, f: &Flight) -> Result<O
 fn revoked<T>(v: Result<Option<T>>) -> Result<Option<T>> {
     match v {
         Err(
-            CoreError::Forbidden
-            | CoreError::NotFound
+            CoreError::NotFound
             | CoreError::Conflict
             | CoreError::Legacy {
-                status: 403 | 404 | 409,
-                ..
+                status: 404 | 409, ..
             },
         ) => Ok(None),
         other => other,
@@ -501,6 +500,9 @@ fn revoked<T>(v: Result<Option<T>>) -> Result<Option<T>> {
 }
 
 impl organizer::Sources<PgWrite> for LibrarySources {
+    fn available(&self) -> bool {
+        self.svc.reader.organizer_access() && self.svc.memory.organizer_access()
+    }
     fn prepare<'a>(
         &'a self,
         tx: &'a mut PgRead,
@@ -508,6 +510,9 @@ impl organizer::Sources<PgWrite> for LibrarySources {
         sources: &'a [Source],
     ) -> Reply<'a, Option<Box<dyn organizer::Sources<PgWrite>>>> {
         Box::pin(async move {
+            if !self.available() {
+                return Err(CoreError::MissingService);
+            }
             let mut plan = Plan {
                 wid: tx.context().wid(),
                 bot: bot.into(),
@@ -622,6 +627,7 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                 .items
                 .remove(&(s.id.clone(), s.version))
                 .ok_or(CoreError::Internal)?;
+            f.organizer = Some(bot.to_owned());
             let at = tx.library_action_time().await?;
             let svc = &self.svc;
             match work {
@@ -645,10 +651,14 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                         )
                         .await?;
                     } else {
-                        if answer["supported"] != true {
-                            return Ok(Check::Invalid(
-                                "请按来源复核，只有全部吻合才能确认 supported 为 true",
-                            ));
+                        match answer["supported"].as_bool() {
+                            Some(true) => {}
+                            Some(false) => {
+                                tx.library_rejected(&f, "review", at).await?;
+                                tx.library_reject_draft(&chapter.id, ticket).await?;
+                                return Ok(Check::Applied);
+                            }
+                            None => return Ok(Check::Invalid("请将 supported 填写为布尔值")),
                         }
                         tx.library_edition(&chapter, failures, ticket, Some(review), at)
                             .await?;
@@ -662,7 +672,25 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                             "请核对 items 中的编号和项目名，项目组只能引用本次列出的项目",
                         ));
                     };
-                    tx.library_stage_actions(&f, &svc.cipher.encrypt_json(&plan)?, &[])
+                    // Consolidations also touch members not listed in items.
+                    let mut documents =
+                        f.pages.iter().map(|p| p.id.clone()).collect::<HashSet<_>>();
+                    let merged = plan
+                        .merges
+                        .iter()
+                        .flat_map(|(_, keys)| keys)
+                        .collect::<HashSet<_>>();
+                    for book in &inv.books {
+                        if book
+                            .project_key
+                            .as_ref()
+                            .is_some_and(|key| merged.contains(key))
+                        {
+                            documents.extend(book.pages.iter().map(|p| p.id.clone()));
+                        }
+                    }
+                    let documents = documents.into_iter().collect::<Vec<_>>();
+                    tx.library_stage_actions(&f, &svc.cipher.encrypt_json(&plan)?, &documents)
                         .await?;
                     f.prepared = true;
                     f.confirm(at);
@@ -710,6 +738,7 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                         }
                     }
                     let mut edits = vec![];
+                    let mut positions = vec![];
                     let mut used = HashSet::new();
                     for (i, v) in pages.iter().enumerate() {
                         if tx.batch_full() {
@@ -725,14 +754,21 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                         if let Some(edit) =
                             PgWrite::matter_edit(inv, &*svc.memory, &batch, v, old, data)?
                         {
-                            edits.push(edit)
+                            edits.push(edit);
+                            positions.push(i);
                         }
+                    }
+                    if let Some(i) = tx
+                        .library_preflight_edits(&*svc.memory, inv, &edits, at)
+                        .await?
+                    {
+                        return Ok(bad_page(positions[i]));
                     }
                     let outcomes = tx
                         .library_accept_edits(&*svc.memory, inv, &edits, at)
                         .await?;
                     if let Some(i) = outcomes.iter().position(|o| *o == PageOutcome::Rejected) {
-                        return Ok(bad_page(i));
+                        return Ok(bad_page(positions[i]));
                     }
                     // A busy page is a local retry. Preserve the validated edit
                     // alongside the ACK, even if the first attempt was blocked.
@@ -864,6 +900,16 @@ impl Placement {
     }
 }
 
+pub(super) async fn may_resume(tx: &mut PgWrite, w: &Workers, f: &Flight) -> Result<bool> {
+    let Some(bot) = f.organizer.as_deref() else {
+        return Ok(false);
+    };
+    if w.0.selected_organizer("matters").as_deref() != Some(bot) {
+        return Ok(false);
+    }
+    tx.organizer_available(bot).await
+}
+
 pub(super) async fn placement(tx: &mut PgWrite, svc: &Services, f: &Flight) -> Result<Answer> {
     let Some(raw) = tx.library_actions(f).await? else {
         return Ok(Answer::Dropped);
@@ -879,17 +925,27 @@ pub(super) async fn resume(
     inv: &mut Inventory,
     c: &Cursor,
     mut f: Flight,
-    at: i64,
+    (at, changed): (i64, &HashSet<String>),
 ) -> Result<bool> {
+    if !may_resume(tx, w, &f).await? {
+        tx.library_progress(c, f.end, at, false, Some("整理助手已更改或不可用".into()))
+            .await?;
+        return Ok(false);
+    }
     let Some(raw) = tx.library_actions(&f).await? else {
         tx.library_progress(c, f.end, at, false, Some("整理材料已撤回".into()))
             .await?;
         return Ok(false);
     };
-    if live_batch(tx, w, c, &f).await?.is_none() {
+    let Some(batch) = live_batch(tx, w, c, &f).await? else {
         tx.library_progress(c, f.end, at, false, Some("整理来源已变化".into()))
             .await?;
         return Ok(false);
+    };
+    // Local continuation is still a consumer of the read-side inventory.
+    // Do not let the saved result bypass the live project checks.
+    if changed.contains(&batch.project) || (batch.project.is_empty() && !changed.is_empty()) {
+        return Ok(true);
     }
     let edits: Vec<MatterEdit> = svc.cipher.decrypt_json(&raw)?;
     let positions = f.positions(edits.len(), WRITE_BATCH)?;
@@ -915,4 +971,16 @@ pub(super) async fn resume(
     }
     tx.library_progress(c, f.end, at, false, f.errors).await?;
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn access_failure_is_not_a_withdrawal() {
+        for failure in [CoreError::Forbidden, error(403, "无权读取整理任务")] {
+            assert!(revoked::<()>(Err(failure)).is_err());
+        }
+        assert!(revoked::<()>(Err(CoreError::NotFound)).unwrap().is_none());
+    }
 }

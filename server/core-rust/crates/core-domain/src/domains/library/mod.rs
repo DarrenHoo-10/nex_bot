@@ -72,6 +72,11 @@ pub struct NoteIndexInput {
 /// The catalog query projects authorized headers only. Page bodies, historical
 /// versions and document vectors must use the same D27 visibility predicates.
 pub trait Sources<T>: Policy {
+    /// Ordinary memory access never implies a grant to resolve D22 tasks.
+    /// Only the task-specific D27 adapter opts into this capability.
+    fn organizer_access(&self) -> bool {
+        false
+    }
     fn catalog<'a>(&'a self, tx: &'a mut T) -> Reply<'a, Snapshot>;
     /// Fetch one live note under the current workspace, owner, visibility and
     /// forgetting rules. Return None for a retracted, forgotten or hidden ID.

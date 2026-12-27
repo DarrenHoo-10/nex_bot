@@ -67,6 +67,44 @@ impl<M: Send> PgTx<M> {
         }
         Ok(changes)
     }
+    /// Aliases and project notes affect the destination of both existing
+    /// and new pages. Include additions even for a folder without a book.
+    pub async fn library_project_context_current(
+        &mut self,
+        inv: &Inventory,
+        live: &Snapshot,
+    ) -> Result<bool> {
+        if inv.source.compose_bot != live.compose_bot
+            || inv.source.repositories != live.repositories
+        {
+            return Ok(false);
+        }
+        fn notes(s: &Snapshot) -> BTreeMap<&str, &Value> {
+            s.notes
+                .iter()
+                .filter(|v| v["scope"] == "project")
+                .map(|n| (string(&n["id"]), n))
+                .collect()
+        }
+        if notes(&inv.source) != notes(live) {
+            return Ok(false);
+        }
+        let aliases: Vec<(String, String)> = sqlx::query_as(
+            "SELECT project_key,target FROM app.matter_aliases WHERE wid=$1 ORDER BY project_key",
+        )
+        .bind(self.context().wid())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut targets = HashMap::<String, Vec<Value>>::new();
+        for (key, target) in aliases {
+            targets
+                .entry(target)
+                .or_default()
+                .push(json!({"key":feed::project(&key),"name":key}));
+        }
+        Ok(targets == inv.merged)
+    }
     /// Compare headers without loading bodies or rebuilding a whole inventory
     /// while the writer holds the workflow lock.
     pub async fn library_changed_projects(
@@ -74,6 +112,17 @@ impl<M: Send> PgTx<M> {
         inv: &Inventory,
         live: &Snapshot,
     ) -> Result<HashSet<String>> {
+        // A manual conclusion updates matter_pages without advancing the
+        // underlying document. Compare the actual rows, not the sync head.
+        let versions: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+            "SELECT document_id,xmin::text FROM app.matter_pages WHERE wid=$1",
+        )
+        .bind(self.context().wid())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .collect();
         let mut changed = HashSet::new();
         let mut books = HashMap::new();
         let docs = live
@@ -93,6 +142,9 @@ impl<M: Send> PgTx<M> {
                             || d.scope != b.scope
                             || d.bot_id != b.bot_id
                             || d.page.version != p.version
+                            || d.page.title != p.title
+                            || d.page.summary != p.summary
+                            || versions.get(&p.id) != inv.matter_versions.get(&p.id)
                             || d.page.slug != p.slug
                             || d.page.access_level != p.access_level
                     })

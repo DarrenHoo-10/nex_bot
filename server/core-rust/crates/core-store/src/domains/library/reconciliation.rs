@@ -107,7 +107,9 @@ impl PgWrite {
     pub async fn library_defer_sort(&mut self, f: &mut Flight, at: i64) -> Result<()> {
         if f.range_key.is_empty() && !f.pages.is_empty() {
             f.range_key = f.key.clone();
-            self.library_sorted(&f.end.1, 0, false, at).await?;
+            // Install the new reference before retiring the main cursor.
+            self.library_save_flight(None, f).await?;
+            return self.library_sorted(&f.end.1, 0, false, at).await;
         }
         self.library_save_flight(None, f).await
     }

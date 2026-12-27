@@ -102,6 +102,12 @@ pub(super) async fn regroup(
     let Some(state) = tx.library_sorting(at).await? else {
         return Ok(false);
     };
+    if let Some(f) = state.flight.as_ref().filter(|f| f.prepared)
+        && (inv.source.compose_bot.is_none() || !super::sources::may_resume(tx, w, f).await?)
+    {
+        tx.library_finish_sort(f, at).await?;
+        return Ok(true);
+    }
     let Some(bot) = inv.source.compose_bot.clone() else {
         return Ok(false);
     };

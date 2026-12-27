@@ -229,8 +229,14 @@ async fn unbound_organizer_selects_model_before_any_request_is_reserved() {
 async fn actual_library_material_apply_review_and_replay() {
     for mode in [
         "matter",
+        "ordinary-access",
         "chapter",
+        "negative-review",
         "group",
+        "group-busy",
+        "switch-after",
+        "disable-after",
+        "delete-after",
         "changed",
         "forgotten",
         "before-read",
@@ -253,7 +259,7 @@ async fn actual_library_material_apply_review_and_replay() {
                 INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,checkin_every_minutes,last_seen_at,created_at,updated_at)
                 VALUES(app.current_wid(),'b','muse','{token}',5,extract(epoch FROM clock_timestamp())*1000,1,1);
                 INSERT INTO app.library_settings VALUES(app.current_wid(),1,false,true,0)")).await;
-            if mode=="group" {
+            if matches!(mode,"group"|"group-busy") {
                 db.seed(&store,&ctx,&fence,"INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
                     INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
                     SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['a','b']) k;
@@ -270,7 +276,11 @@ async fn actual_library_material_apply_review_and_replay() {
                 .with_service(VaultKey::from_root(&[9;32],None).unwrap()).with_service(services);
             let changed=Arc::new(AtomicBool::new(false));
             let choice=changed.clone();
-            let sources=Arc::new(library::LibrarySources::new(state.service().unwrap(),Arc::new(workers),move |_|Some(if choice.load(Ordering::SeqCst){"other"}else{"b"}.into())));
+            let sources=Arc::new(library::LibrarySources::new(state.service().unwrap(),Arc::new(workers),move |_|{
+                if choice.load(Ordering::SeqCst) {
+                    (mode!="disable-after").then(||"other".to_owned())
+                } else {Some("b".into())}
+            }));
             let state=state.with_service(External{reader:Box::new(Fake::new(true)),port:Box::new(Fake{connected:true,library:Some(sources.clone())}),transport:Box::new(Fake::new(true)),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
             let workers=sources.workers(state.service().unwrap());
             let state=state.with_service(workers);
@@ -285,10 +295,26 @@ async fn actual_library_material_apply_review_and_replay() {
                 assert_eq!(status,200,"{mode} {method} {path}");
                 result
             };
-            let name=if mode=="chapter"{"library.drafts"}else{"library.matters"};
+            let name=if matches!(mode,"chapter"|"negative-review"){"library.drafts"}else{"library.matters"};
             let run=library::JOBS.iter().find(|j|j.name==name).unwrap().run;
-            for round in 0..if mode=="chapter"{2}else{1} {
+            for round in 0..if matches!(mode,"chapter"|"negative-review"){2}else{1} {
                 run(job()).await.unwrap();
+                if mode=="ordinary-access" {
+                    let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.organizer_requests),(SELECT count(*) FROM app.matter_pages)").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(counts,(0,1));
+                    // A pending request from before restart must also avoid
+                    // using an ordinary port or classifying 403 as withdrawal.
+                    let old=work::organizer_source("previous",7);
+                    let mut tx=store.write(&ctx,&fence).await.unwrap();
+                    let material=Material{instruction:"提取事实".into(),content:json!({"turns":["本轮记录"]}).to_string()};
+                    assert_eq!(tx.organizer_enqueue(&Fake::new(true),"b",&old,&material).await.unwrap(),organizer::Receipt::Pending);
+                    tx.commit().await.unwrap();
+                    db.seed(&store,&ctx,&fence,"UPDATE app.organizer_state SET gather_at=0").await;
+                    (JOBS.iter().find(|j|j.name==organizer::JOB).unwrap().run)(job()).await.unwrap();
+                    let result=store.read(&ctx).await.unwrap().organizer_receipt(&old).await.unwrap();
+                    assert_eq!(result,Some(organizer::Receipt::TaskUndelivered));
+                    return;
+                }
                 db.seed(&store,&ctx,&fence,"UPDATE app.organizer_state SET gather_at=0").await;
                 (JOBS.iter().find(|j|j.name==organizer::JOB).unwrap().run)(job()).await.unwrap();
                 let inbox=http("GET","/api/ext/v1/inbox",Value::Null).await;
@@ -333,34 +359,53 @@ async fn actual_library_material_apply_review_and_replay() {
                     break;
                 }
                 let material=http("GET",&path,Value::Null).await.to_string();
-                let expected=match mode { "group"=>"合成事项","chapter" if round==1=>"合成草稿","chapter"=>"概述",_=>"采用试验数据" };
+                let expected=match mode { "group"|"group-busy"=>"合成事项","chapter"|"negative-review" if round==1=>"合成草稿","chapter"|"negative-review"=>"概述",_=>"采用试验数据" };
                 assert!(material.contains(expected),"source {mode} {round}");
-                if mode=="chapter" {assert!(material.contains("甲") && material.contains("乙"));}
+                if matches!(mode,"chapter"|"negative-review") {assert!(material.contains("甲") && material.contains("乙"));}
                 if mode=="changed"{changed.store(true,Ordering::SeqCst);}
                 if mode=="forgotten"{db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1").await;}
                 if mode=="matter"{
                     let bad=http("POST",&path,json!({"text":{"results":{"1":{"pages":[{"action":"create"}]}}}})).await;
                     assert_eq!(bad["ok"],false);
                     assert!(bad["errors"][0].as_str().unwrap().contains("第 1 页"));
+                    let mut invalid=(0..10).map(synthetic_page).collect::<Vec<_>>();
+                    invalid[8]["title"]=invalid[0]["title"].clone();
+                    let bad=http("POST",&path,json!({"text":{"results":{"1":{"pages":invalid}}}})).await;
+                    assert!(bad["errors"][0].as_str().unwrap().contains("第 9 页"),"{bad}");
+                    let written:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(written,0);
                 }
                 let answer=match mode {
                     "busy"=>json!({"pages":[synthetic_page(1)]}),
-                    "chapter" if round==0=>json!({"sections":[{"paragraphs":[{"text":"合成草稿","refs":[1,2]}]}]}),
+                    "chapter"|"negative-review" if round==0=>json!({"sections":[{"paragraphs":[{"text":"合成草稿","refs":[1,2]}]}]}),
+                    "negative-review"=>json!({"supported":false}),
                     "chapter"=>json!({"supported":true}),
-                    "group"=>json!({"items":[{"id":"1","project":"target"},{"id":"2","project":"target"}]}),
+                    "group"|"group-busy"=>json!({"items":[{"id":"1","project":"target"},{"id":"2","project":"target"}]}),
                     _=>json!({"pages":(0..10).map(synthetic_page).collect::<Vec<_>>(),"notStored":"raw-response-marker"})
                 };
                 // A waiting sorting range releases the unrelated matters
                 // lane. D22 gathers both requests into this task in order.
                 let input=match mode {
                     "fallback"=>json!({"text":{"skip":[1]}}),
-                    "group"=>{
+                    "group"|"group-busy"=>{
                         assert!(material.contains("采用试验数据"));
                         json!({"text":{"results":{"1":answer,"2":{"pages":[]}}}})
                     }
                     _=>json!({"text":{"results":{"1":answer}}}),
                 };
+                let lock=if mode=="group-busy" {
+                    // Begin from the main cursor, before the first attempt to detach.
+                    db.seed(&store,&ctx,&fence,"UPDATE app.matter_sorting SET inflight=(SELECT inflight||jsonb_build_object('range_key','') FROM app.library_sort_wait) WHERE EXISTS(SELECT FROM app.library_sort_wait);
+                        DELETE FROM app.library_sort_wait;
+                        INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,ticket,failures,next_at)
+                        SELECT app.current_wid(),'page-'||k,'f',repeat('0',32)::uuid,0,0 FROM unnest(ARRAY['a','b']) k").await;
+                    let mut lock=db.admin.begin().await.unwrap();
+                    sqlx::query("SELECT chapter_id FROM app.library_drafts WHERE chapter_id='page-b' FOR UPDATE")
+                        .fetch_one(&mut *lock).await.unwrap();
+                    Some(lock)
+                } else { None };
                 let first=http("POST",&path,input.clone()).await;
+                if let Some(lock)=lock {lock.rollback().await.unwrap();}
                 assert_eq!(first["done"],true,"{mode} {round} remaining={} issues={}",first["remaining"],first["errors"]);
                 if !matches!(mode,"forgotten"|"changed"){
                     assert_eq!(first,http("POST",&path,input).await);
@@ -368,9 +413,13 @@ async fn actual_library_material_apply_review_and_replay() {
             }
             let status:String=sqlx::query_scalar("SELECT status FROM app.organizer_requests ORDER BY serial DESC LIMIT 1").fetch_one(&db.admin).await.unwrap();
             assert_eq!(status,match mode{"changed"|"forgotten"|"before-read"|"between"=>"dropped","fallback"=>"skipped",_=>"accepted"},"{mode}");
-            if mode=="chapter"{
+            if matches!(mode,"chapter"|"negative-review"){
                 let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_drafts WHERE ciphertext IS NOT NULL AND review_cipher=''").fetch_one(&db.admin).await.unwrap();
-                assert_eq!(n,1);
+                assert_eq!(n,i64::from(mode=="chapter"));
+                if mode=="negative-review" {
+                    let rejected:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_drafts WHERE failures=3 AND review_cipher='' AND inflight='{}'").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(rejected,1);
+                }
             } else {
                 if mode=="matter" {
                     let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages").fetch_one(&db.admin).await.unwrap();
@@ -379,6 +428,20 @@ async fn actual_library_material_apply_review_and_replay() {
                 if mode=="group"{
                     let placed:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key='target'").fetch_one(&db.admin).await.unwrap();
                     assert_eq!(placed,2,"the first slice must be part of the D22 submission");
+                }
+                if mode=="group-busy" {
+                    let retained:(bool,i64)=sqlx::query_as("SELECT documents @> ARRAY['a','b'],(SELECT count(*) FROM app.library_sort_wait) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(retained,(true,1));
+                    db.seed(&store,&ctx,&fence,"UPDATE app.library_sort_wait SET next_at=0").await;
+                }
+                if matches!(mode,"switch-after"|"disable-after"|"delete-after") {
+                    let saved:(i64,String)=sqlx::query_as("SELECT (SELECT count(*) FROM app.matter_pages),inflight->>'organizer' FROM app.matter_state").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(saved,(8,"b".to_owned()));
+                    if mode=="delete-after"{
+                        db.seed(&store,&ctx,&fence,"DELETE FROM app.external_bots WHERE bot_id='b'").await;
+                    } else {
+                        changed.store(true,Ordering::SeqCst);
+                    }
                 }
                 if mode=="busy" {
                     let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.matter_state WHERE (inflight->>'prepared')::boolean AND (inflight->>'confirmed_at')::bigint>0)").fetch_one(&db.admin).await.unwrap();
@@ -393,7 +456,7 @@ async fn actual_library_material_apply_review_and_replay() {
                 }
                 run(job()).await.unwrap();
                 let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key IN ('repo','target')").fetch_one(&db.admin).await.unwrap();
-                assert_eq!(count,match mode{"matter"=>10,"mid-write"=>8,"group"=>2,"fallback"|"busy"=>1,"large"=>200,_=>0},"{mode}");
+                assert_eq!(count,match mode{"matter"=>10,"mid-write"|"switch-after"|"disable-after"|"delete-after"=>8,"group"|"group-busy"=>2,"fallback"|"busy"=>1,"large"=>200,_=>0},"{mode}");
                 let pending:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
                 assert_eq!(pending,0,"{mode}");
             }

@@ -152,6 +152,7 @@ impl PgWrite {
                   '["wiki-page",'||to_json(p.book_id)::text||','||to_json(p.document_id)::text||']','UTF8')),'hex'),32)
                   FROM app.library_page_catalog p JOIN unnest($2::text[]) k ON p.document_id=k WHERE p.wid=$1
              )"#,
+            "DELETE FROM app.library_actions WHERE wid=$1 AND documents && $2::text[]",
             "SELECT app.library_retire_matters($1,$2,true)",
             "DELETE FROM app.kb_links WHERE wid=$1 AND (from_document_id=ANY($2) OR to_document_id=ANY($2))",
             "DELETE FROM app.library_work WHERE wid=$1 AND kind IN ('document','backfill') AND ref=ANY($2)",

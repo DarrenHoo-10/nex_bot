@@ -39,6 +39,18 @@ impl PgWrite {
             return Ok(b.clone());
         }
         if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.kb_books WHERE wid=$1 AND project_key=$2 AND status='deleted')").bind(self.context().wid()).bind(key).fetch_one(self.connection()).await.map_err(db_error)?{return Err(error(404,"项目已删除"))}
+        let b = Self::new_project(inv, key, name, mem, at)?;
+        self.insert_book(inv, &b, at).await?;
+        self.put_page(&b, 0, mem, "owner", at).await?;
+        Ok(b)
+    }
+    pub(super) fn new_project(
+        inv: &Inventory,
+        key: &str,
+        name: &str,
+        mem: &dyn MemoryWrite<Self>,
+        at: i64,
+    ) -> Result<Book> {
         let mut slug = slug(&format!("matters-{key}"), "item");
         if inv.books.iter().any(|b| b.slug == slug) {
             slug = format!("{}-{}", clip(&slug, 54), &hash(key)[..8])
@@ -52,8 +64,6 @@ impl PgWrite {
         )?;
         b.project_key = Some(key.to_owned());
         b.pages[0].access_level = "L3".into();
-        self.insert_book(inv, &b, at).await?;
-        self.put_page(&b, 0, mem, "owner", at).await?;
         Ok(b)
     }
     async fn store_matter(&mut self, p: &Page, key: &str, meta: &Value, at: i64) -> Result<()> {
@@ -63,17 +73,15 @@ impl PgWrite {
             .bind(self.context().wid()).bind(&p.id).bind(key).bind(json!(array(&meta["aliases"])).to_string()).bind(string(&meta["open"])).bind(meta["ongoing"]==true).bind(number(&meta["concluded_at"])).bind(json!(array(&meta["turns"])).to_string()).bind(json!(array(&meta["absorbed"])).to_string()).bind(p.version).bind(meta["edits"].to_string()).bind(at).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
-    pub(super) async fn write_matter(
-        &mut self,
+    pub(super) fn plan_matter(
         inv: &Inventory,
         mem: &dyn MemoryWrite<Self>,
-        key: &str,
+        b: &mut Book,
         old: Option<&Page>,
-        mut data: Value,
+        data: &mut Value,
         edit: (&str, i64),
-    ) -> Result<(String, Book)> {
+    ) -> Result<usize> {
         let (actor, at) = edit;
-        let mut b = self.project_book(inv, key, key, mem, at).await?;
         if actor != "owner"
             && ["slug", "title"].iter().any(|field| {
                 let value = string(&data[*field]);
@@ -97,7 +105,21 @@ impl PgWrite {
             }
             "create-page"
         };
-        let i = edit_page(&mut b, &inv.books, op, &data, actor, at, mem)?;
+        let i = edit_page(b, &inv.books, op, data, actor, at, mem)?;
+        Ok(i)
+    }
+    pub(super) async fn write_matter(
+        &mut self,
+        inv: &Inventory,
+        mem: &dyn MemoryWrite<Self>,
+        key: &str,
+        old: Option<&Page>,
+        mut data: Value,
+        edit: (&str, i64),
+    ) -> Result<(String, Book)> {
+        let (actor, at) = edit;
+        let mut b = self.project_book(inv, key, key, mem, at).await?;
+        let i = Self::plan_matter(inv, mem, &mut b, old, &mut data, edit)?;
         self.put_page(&b, i, mem, actor, at).await?;
         self.persist_book(&b, at).await?;
         self.store_matter(&b.pages[i], key, &data["meta"], at)

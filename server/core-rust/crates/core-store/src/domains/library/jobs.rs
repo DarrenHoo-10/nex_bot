@@ -232,6 +232,23 @@ impl PgWrite {
         }
         Ok(())
     }
+    /// Call only after the complete authorized D25 folder scan. Never
+    /// advance coverage on disappearance. The draft trigger releases payloads.
+    pub async fn library_release_missing_folders(&mut self, folders: &[String]) -> Result<bool> {
+        let n = sqlx::query(
+            "WITH retired AS (
+            SELECT project_key FROM app.matter_state WHERE wid=$1 AND inflight<>'{}'
+              AND NOT(project_key=ANY($2)) ORDER BY project_key LIMIT 64 FOR UPDATE SKIP LOCKED)
+            UPDATE app.matter_state m SET inflight='{}',next_at=0,last_error=NULL
+              FROM retired WHERE m.wid=$1 AND m.project_key=retired.project_key",
+        )
+        .bind(self.context().wid())
+        .bind(folders)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(n.rows_affected() == 64)
+    }
     pub async fn library_gc(&mut self, at: i64) -> Result<bool> {
         Ok(sqlx::query("DELETE FROM app.matter_lookups WHERE wid=$1 AND id IN (SELECT id FROM app.matter_lookups WHERE wid=$1 AND at<$2 ORDER BY at,id LIMIT 256)").bind(self.context().wid()).bind(at-90*86400000).execute(self.connection()).await.map_err(db_error)?.rows_affected()==256)
     }
@@ -315,6 +332,76 @@ impl PgWrite {
         self.write_matter(inv, mem, &key, old, data, ("nexagent-matters", at))
             .await
             .map(|(_, book)| book)
+    }
+    /// Simulate the whole answer on isolated book copies before any writes.
+    /// Enforce the same names, versions and duplicate checks beyond slice 1.
+    pub async fn library_preflight_edits(
+        &mut self,
+        mem: &dyn MemoryWrite<Self>,
+        inv: &Inventory,
+        edits: &[MatterEdit],
+        at: i64,
+    ) -> Result<Option<usize>> {
+        let mut drafts = HashMap::<&str, Book>::new();
+        for (i, edit) in edits.iter().enumerate() {
+            if self.batch_full() {
+                return Err(CoreError::Busy);
+            }
+            let key = edit.key.as_str();
+            let result: Result<()> = async {
+                let book = match drafts.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(b) => b.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let book = match core_domain::domains::library::projects::existing(inv, key)
+                        {
+                            Some(b) if inv.source.hidden_books.contains(&b.id) => {
+                                return Err(stale());
+                            }
+                            Some(b) => b.clone(),
+                            None if self.library_retired(key).await? => return Err(stale()),
+                            None => Self::new_project(inv, key, key, mem, at)?,
+                        };
+                        slot.insert(book)
+                    }
+                };
+                let old = edit
+                    .original
+                    .as_ref()
+                    .map(|r| {
+                        book.pages
+                            .iter()
+                            .find(|p| r.matches(p, key))
+                            .cloned()
+                            .ok_or_else(stale)
+                    })
+                    .transpose()?;
+                Self::plan_matter(
+                    inv,
+                    mem,
+                    book,
+                    old.as_ref(),
+                    &mut edit.data.clone(),
+                    ("nexagent-matters", at),
+                )?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => {}
+                Err(
+                    CoreError::Legacy {
+                        status: 400 | 404 | 409 | 422,
+                        ..
+                    }
+                    | CoreError::Conflict
+                    | CoreError::NotFound
+                    | CoreError::Invalid
+                    | CoreError::TooLarge,
+                ) => return Ok(Some(i)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
     }
     /// A rejected D22 item rolls back to its savepoint. Restore only the
     /// affected in-memory books before validating the next item in the task.

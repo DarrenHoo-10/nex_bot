@@ -40,7 +40,14 @@ impl Workers {
 }
 impl<F: Fn(&str) -> Option<String> + Send + Sync> Organizer<PgWrite> for Bound<F> {
     fn organized(&self, lane: &str) -> bool {
-        self.external.port.organizer(Domain::Library).is_some() && (self.selected)(lane).is_some()
+        self.selected_organizer(lane).is_some()
+    }
+    fn selected_organizer(&self, lane: &str) -> Option<String> {
+        self.external
+            .port
+            .organizer(Domain::Library)
+            .filter(|p| p.available())?;
+        (self.selected)(lane)
     }
     fn window(&self, bot: &str) -> usize {
         self.owner.0.window(bot)
@@ -52,7 +59,7 @@ impl<F: Fn(&str) -> Option<String> + Send + Sync> Organizer<PgWrite> for Bound<F
             } else {
                 format!("library:{}", r.bot)
             };
-            let Some(bot) = (self.selected)(&lane) else {
+            let Some(bot) = self.selected_organizer(&lane) else {
                 return Ok(Answer::Unavailable);
             };
             let material = Material {

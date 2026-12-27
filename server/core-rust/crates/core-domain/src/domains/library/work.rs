@@ -162,6 +162,10 @@ pub trait Organizer<T: crate::domains::external_bots::organizer::Writer>: Send +
     /// The adapter only queues work. Independent external lanes may have
     /// outstanding requests at the same time. The model lane stays serial.
     fn organized(&self, lane: &str) -> bool;
+    /// A staged result remains authorized only for the selected external bot.
+    fn selected_organizer(&self, _lane: &str) -> Option<String> {
+        None
+    }
     fn window(&self, bot: &str) -> usize;
 
     fn inbox<'a>(&'a self, tx: &'a mut T, request: Request<'a>) -> Reply<'a, Answer>;
@@ -217,8 +221,13 @@ pub struct Flight {
     pub detail_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub turn_ids: Vec<String>,
+    /// D25 turn IDs are scoped to a session. Keep the qualified CLI IDs for erasure.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turn_refs: Vec<String>,
     /// The answer has been compiled into D26 business changes.
     pub prepared: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organizer: Option<String>,
     pub pages: Vec<PageRef>,
     /// First unvisited position in the immutable response.
     pub offset: usize,
