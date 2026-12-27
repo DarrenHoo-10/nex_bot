@@ -6,7 +6,7 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 
 [打开网页版](https://bot.nexorai.com.cn) · [下载客户端](https://bot.nexorai.com.cn/#platforms) · [注册账号](https://bot.nexorai.com.cn/#register) · [查看版本发布](https://github.com/DarrenHoo-10/nex_bot/releases)
 
-[网页版登录](https://bot.nexorai.com.cn/#login)和注册支持邮箱、中国大陆手机号（+86）、Google 和 Apple。邮箱注册使用邮件验证码，无需邀请码。已有邮箱账号的用户首次使用其他方式时，可选择绑定原账号，保留原来的工作区。
+[网页版登录](https://bot.nexorai.com.cn/#login)和注册采用统一入口，支持在登录方式下拉框中切换邮箱、Google 和 Apple。邮箱支持自动识别登录或注册（输入两遍密码与邮件验证码，无需邀请码），登录后再设置昵称；已有邮箱账号的用户首次使用第三方登录时，可选择绑定原账号，保留原来的工作区。
 
 ![NexBot 对话界面](doc/ui/account-menu-light.png)
 
@@ -76,7 +76,7 @@ NexBot 是面向个人与开发者的跨端 AI 工作台，集成了**多助手�
 
 ## 快速上手
 
-1. **登录或注册**：支持手机号验证码、邮箱密码、Google 或 Apple 账号登录，新用户可直接完成注册。
+1. **登录或注册**：统一入口支持邮箱、Google 或 Apple 账号，新用户可直接完成注册并在进入工作台前设置昵称。
 2. **配置模型**：在「我的 → 设置 → 模型」选择 API 协议并填入接口地址与 Key，点击「获取模型列表」保存即可；也可按需配置跨供应商的记忆模型、翻译模型与备用模型。
 3. **开始使用**：
    - 在 **Bot** 页点击「＋」创建专属助手或新建群组，支持上传文档、图片与视频。
