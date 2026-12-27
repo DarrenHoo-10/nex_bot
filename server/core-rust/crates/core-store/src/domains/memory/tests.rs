@@ -1832,3 +1832,40 @@ async fn direct_page_move_never_waits_back_on_a_locked_book() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn batch_title_index_is_bounded_without_analyze() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.users VALUES(app.current_wid(),'fixture','active')").await;
+        for lo in (1..=500).step_by(50) {
+            db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at)
+              SELECT app.current_wid(),i::text,'personal','fixture','workspace','',i::text,repeat('a',64),'{{}}','active',1,1 FROM generate_series({lo},{}) i",lo+49)).await;
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        for (i,title) in ["导入标题甲","替换标题乙"].iter().enumerate(){
+            let sql="EXPLAIN (ANALYZE,FORMAT JSON) UPDATE app.memory_documents SET title=$1||id WHERE wid=app.current_wid()";
+            let explain:Value=sqlx::query_scalar(sql).bind(title).fetch_one(tx.connection()).await.unwrap();
+            let trigger=explain[0]["Triggers"].as_array().unwrap().iter().find(|t|t["Trigger Name"]=="index_doc").unwrap();
+            let ms=trigger["Time"].as_f64().unwrap();
+            eprintln!("D27 index_doc batch={i} rows=500 trigger_ms={ms:.3} statement_ms={}",explain[0]["Execution Time"]);
+            assert_eq!(trigger["Calls"].as_f64(),Some(1.));
+            assert!(ms<500.);
+            let counts:(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE gram='导入'),count(*) FILTER(WHERE gram='替换') FROM app.memory_posting WHERE kind='document'")
+                .fetch_one(tx.connection()).await.unwrap();
+            assert_eq!(counts,if i==0{(500,0)}else{(0,500)});
+            let scans:i64=sqlx::query_scalar("SELECT idx_scan FROM pg_stat_xact_user_tables WHERE relname='memory_posting'").fetch_one(tx.connection()).await.unwrap();
+            assert!(scans>0,"no memory_ref probe");
+            tx.commit().await.unwrap();
+            tx=store.write(&ctx,&fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+        }
+        sqlx::query("UPDATE app.memory_documents SET status='deleted' WHERE id='1'").execute(tx.connection()).await.unwrap();
+        let empty:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.memory_posting WHERE kind='document' AND ref='1')").fetch_one(tx.connection()).await.unwrap();
+        assert!(empty);
+    }).await;
+}

@@ -40,8 +40,42 @@ CREATE TRIGGER index_auto AFTER INSERT OR UPDATE OF title,content,status OR DELE
  FOR EACH ROW EXECUTE FUNCTION app.index_memory('memory','id','title','content');
 CREATE TRIGGER index_episode AFTER INSERT OR UPDATE OF title,summary OR DELETE ON app.conversation_episodes
  FOR EACH ROW EXECUTE FUNCTION app.index_memory('episode','id','title','summary');
-CREATE TRIGGER index_doc AFTER INSERT OR UPDATE OF title,status OR DELETE ON app.memory_documents
+CREATE TRIGGER index_doc_row AFTER INSERT OR DELETE ON app.memory_documents
  FOR EACH ROW EXECUTE FUNCTION app.index_memory('document','id','title');
+
+-- Rebuild changed titles once per statement. A plan cached on an empty
+-- posting table must not perform one table scan per document after import.
+-- The planner preference is confined to this trigger. The transition
+-- relations supply the keys, memory_ref supplies the old tuple locations.
+CREATE FUNCTION app.index_document_titles() RETURNS trigger LANGUAGE plpgsql
+ SET enable_seqscan = off AS $$
+BEGIN
+ DELETE FROM app.memory_posting p
+ WHERE p.wid=app.current_wid() AND p.kind='document' AND p.ctid=ANY(ARRAY(
+   SELECT hit.pos FROM old_docs o LEFT JOIN new_docs n ON (n.wid,n.id)=(o.wid,o.id)
+   CROSS JOIN LATERAL (
+     SELECT x.ctid pos FROM app.memory_posting x
+      WHERE x.wid=o.wid AND x.kind='document' AND x.ref=o.id OFFSET 0
+   ) hit
+   WHERE (o.status,o.title) IS DISTINCT FROM (n.status,n.title)
+ ));
+ INSERT INTO app.memory_posting(wid,kind,gram,ref,tf)
+ SELECT n.wid,'document',g.gram,n.id,g.tf
+ FROM new_docs n LEFT JOIN old_docs o ON (o.wid,o.id)=(n.wid,n.id)
+ CROSS JOIN LATERAL (
+    SELECT c||d||z AS gram,count(*)::integer tf FROM (
+       SELECT c,lead(c) OVER win d,lead(c,2) OVER win e
+       FROM regexp_split_to_table(lower(n.title),'') WITH ORDINALITY s(c,i) WINDOW win AS (ORDER BY i)
+    ) chars CROSS JOIN LATERAL (VALUES (''),(e)) AS extra(z)
+    WHERE d IS NOT NULL AND z IS NOT NULL GROUP BY 1
+ ) g
+ WHERE n.status='active' AND (o.status,o.title) IS DISTINCT FROM (n.status,n.title);
+ RETURN NULL;
+END $$;
+REVOKE EXECUTE ON FUNCTION app.index_document_titles() FROM PUBLIC;
+CREATE TRIGGER index_doc AFTER UPDATE ON app.memory_documents
+ REFERENCING OLD TABLE AS old_docs NEW TABLE AS new_docs
+ FOR EACH STATEMENT EXECUTE FUNCTION app.index_document_titles();
 CREATE TRIGGER index_content AFTER INSERT OR UPDATE OF content OR DELETE ON app.memory_content
  FOR EACH ROW EXECUTE FUNCTION app.index_memory('body','document_id','content');
 CREATE TRIGGER index_note AFTER INSERT OR UPDATE OF title,content,status,tags_json OR DELETE ON app.workspace_memories
