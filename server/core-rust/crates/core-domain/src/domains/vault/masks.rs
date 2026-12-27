@@ -1,5 +1,5 @@
 use super::{Value, Values};
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::OnceLock,
@@ -102,7 +102,11 @@ impl Masks {
     fn matcher(&self) -> Option<&AhoCorasick> {
         self.matcher
             .get_or_init(|| {
+                // Building a DFA for even one long repeated field can walk
+                // the same failure chains for every state and byte class.
+                // Receipts must finish masking inside the write deadline.
                 AhoCorasick::builder()
+                    .kind(Some(AhoCorasickKind::ContiguousNFA))
                     .match_kind(MatchKind::LeftmostLongest)
                     .prefilter(false)
                     .build(self.patterns.iter().map(|s| s.as_bytes()))
