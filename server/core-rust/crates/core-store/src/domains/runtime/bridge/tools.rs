@@ -261,16 +261,17 @@ impl Workspace {
                     && (!has_refs || s.secret_channel().is_some())
                     && (!device || local_version.is_some())
                 {
+                    let gate_kind = approval_gate(tx, rule.gate, action, &args).await?;
                     approval = mismatch
-                        || rule.gate == ToolGate::Always
-                        || (rule.gate == ToolGate::Standard && s.standard);
+                        || gate_kind == ToolGate::Always
+                        || (gate_kind == ToolGate::Standard && s.standard);
                     if approval && !mismatch && covered(action) && s.private {
                         plan = running_plan(tx, task).await?;
                         approval = plan.is_none();
                     }
                     if approval
                         && !mismatch
-                        && rule.gate == ToolGate::Standard
+                        && gate_kind == ToolGate::Standard
                         && catalog::missing(action, &intent.arguments)?.is_none()
                     {
                         let facts = approval_facts(&s, action, &args, "", local_version);
@@ -295,7 +296,7 @@ impl Workspace {
             policy_version: s.version.to_string(),
             facts: json!({"avatarVersion":avatar,"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":local_version.unwrap_or(0),"localVersion":local_version,"requireApproval":approval,
               "coveredByPlan":plan,"vaultVersions":pins,"secretOriginMismatch":mismatch,
-              "rule":remembered,"private":s.private,"channel":s.channel,"public":s.public,"rememberDisabled":matches!(action,"plan.propose"|"user.avatar")}),
+              "rule":remembered,"private":s.private,"channel":s.channel,"public":s.public,"rememberDisabled":mismatch || matches!(action,"plan.propose"|"user.avatar"|"memory.access")}),
             grants: s.grants,
             gate,
         })
@@ -316,6 +317,7 @@ impl Workspace {
         let expected = canonical(
             &json!({"version":1,"callId":op.call_id,"botId":s.bot,"taskId":op.task,"capability":op.action,"targetId":op.target,"arguments":args}),
         );
+        let gate = approval_gate(tx, rule.gate, &op.action, &args).await?;
         if expected != env
             || hash(&env) != op.hash
             || bot != s.bot
@@ -332,7 +334,7 @@ impl Workspace {
             || !s.permits(rule.scope)
             || !s.grants.permits(&op.action)?
             || matches!(rule.gate, ToolGate::Missing(_))
-            || (rule.gate == ToolGate::Always || (rule.gate == ToolGate::Standard && s.standard))
+            || (gate == ToolGate::Always || (gate == ToolGate::Standard && s.standard))
                 && snapshot["requireApproval"] != true
                 && !(s.private
                     && covered(&op.action)
@@ -539,7 +541,7 @@ fn approval_facts(
         local_snapshot: local,
         local_active: local,
         mismatch: false,
-        remember_disabled: matches!(tool, "plan.propose" | "user.avatar"),
+        remember_disabled: matches!(tool, "plan.propose" | "user.avatar" | "memory.access"),
     }
 }
 
@@ -654,9 +656,66 @@ impl PgWrite {
     }
 }
 
+// Memory uses one broker action for both deletion and permanent erasure.
+// Visibility must be read again at dispatch, since another turn can tighten it.
+async fn approval_gate<M: Send>(
+    tx: &mut PgTx<M>,
+    gate: ToolGate,
+    action: &str,
+    args: &Value,
+) -> Result<ToolGate> {
+    if matches!(gate, ToolGate::Missing(_)) {
+        return Ok(gate);
+    }
+    match action {
+        "memory.delete" if args["purge"] == true => Ok(ToolGate::Standard),
+        "memory.delete" => Ok(ToolGate::Direct),
+        "memory.access" => {
+            let doc = args
+                .get("ref")
+                .or_else(|| args.get("documentId"))
+                .and_then(Value::as_str)
+                .ok_or(CoreError::Forbidden)?
+                .trim();
+            let doc = doc
+                .strip_prefix("memory:")
+                .or_else(|| doc.strip_prefix("personal:"))
+                .unwrap_or(doc);
+            let level = args
+                .get("level")
+                .or_else(|| args.get("accessLevel"))
+                .and_then(Value::as_str)
+                .ok_or(CoreError::Forbidden)?
+                .trim()
+                .to_ascii_uppercase();
+            let (current,): (String,) = get!(tx,
+                "SELECT access_level FROM app.memory_documents WHERE wid=app.current_wid()
+                 AND id=$1 AND workspace_id='personal' AND owner_user_id='local-owner' AND status='active'", doc
+            ).ok_or(CoreError::Forbidden)?;
+            access_gate(&current, &level)
+        }
+        _ => Ok(gate),
+    }
+}
+fn access_gate(current: &str, level: &str) -> Result<ToolGate> {
+    let broadens = match level {
+        "L1" => current != "L1",
+        "L2" => !matches!(current, "L1" | "L2"),
+        "L3" => false,
+        _ => return Err(CoreError::Forbidden),
+    };
+    Ok(if broadens {
+        ToolGate::Always
+    } else {
+        ToolGate::Direct
+    })
+}
+
 fn valid_metadata(args: &Value, public: bool) -> bool {
-    args.get("risk")
-        .is_none_or(|risk| matches!(risk.as_str(), Some("standard" | "dangerous")))
+    (args["action"] != "memory.delete" || args.get("purge").is_none_or(Value::is_boolean))
+        && args
+            .get("risk")
+            .is_none_or(|risk| matches!(risk.as_str(), Some("standard" | "dangerous")))
         && args.get("riskReason").is_none_or(|reason| {
             reason
                 .as_str()
@@ -726,4 +785,62 @@ async fn avatar_version<M: Send>(tx: &mut PgTx<M>) -> Result<i64> {
         tx,
         "SELECT coalesce((SELECT version FROM app.user_preferences WHERE wid=app.current_wid() AND key='user.avatar'),0)"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_broadening_memory_access_needs_a_fresh_decision() {
+        for (i, current) in ["L1", "L2", "L3"].iter().enumerate() {
+            for (j, target) in ["L1", "L2", "L3"].iter().enumerate() {
+                let expected = if j < i {
+                    ToolGate::Always
+                } else {
+                    ToolGate::Direct
+                };
+                assert_eq!(access_gate(current, target).unwrap(), expected);
+            }
+        }
+        assert!(access_gate("L3", "invalid").is_err());
+        assert!(approvals::rememberable("memory.access", false).is_err());
+    }
+
+    #[test]
+    fn purge_and_ordinary_deletion_do_not_share_approval_rules() {
+        let mut args = json!({"action":"memory.delete","ref":"memory:doc"});
+        assert_eq!(approvals::scope(&args).unwrap().action, "memory.delete");
+        args["purge"] = json!(true);
+        assert_eq!(approvals::scope(&args).unwrap().action, "memory.forget");
+        assert!(!covered("memory.delete"));
+        assert!(!covered("memory.forget"));
+        args["purge"] = json!("true");
+        assert!(!valid_metadata(&args, false));
+    }
+
+    #[test]
+    fn public_team_and_workspace_updates_are_not_authorized_by_the_action_alone() {
+        for action in ["cli.start", "cli.send"] {
+            assert!(!valid_metadata(&json!({"action":action,"team":true}), true));
+            assert!(valid_metadata(&json!({"action":action}), true));
+        }
+        assert!(!valid_metadata(
+            &json!({"action":"memory.core.update","scope":"workspace"}),
+            true
+        ));
+        assert!(valid_metadata(
+            &json!({"action":"memory.core.update","scope":"bot"}),
+            true
+        ));
+        assert!(!valid_metadata(&json!({"risk":"high"}), false));
+        assert!(!valid_metadata(
+            &json!({"riskReason":"a".repeat(501)}),
+            false
+        ));
+        assert!(valid_metadata(
+            &json!({"risk":"dangerous","riskReason":"required"}),
+            false
+        ));
+    }
 }
