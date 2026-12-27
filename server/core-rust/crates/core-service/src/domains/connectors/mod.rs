@@ -29,6 +29,7 @@ use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
+mod transport;
 mod worker;
 pub use worker::JOBS;
 pub struct Connectors {
@@ -37,6 +38,15 @@ pub struct Connectors {
     pub transport: Box<dyn Transport>,
 }
 impl Connectors {
+    /// Construct the workspace service with the production HTTP transport.
+    pub fn new(config: Config, port: Box<dyn Runtime<PgWrite, PgRead>>) -> Self {
+        Self {
+            config,
+            port,
+            transport: Box::new(transport::Http::default()),
+        }
+    }
+
     fn services<'a>(&'a self, key: &'a VaultKey) -> Services<'a> {
         Services {
             port: &*self.port,

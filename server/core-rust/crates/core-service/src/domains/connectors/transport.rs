@@ -1,0 +1,194 @@
+//! Outbound D17 HTTP. A client belongs to a single checked origin and
+//! address set. Never log a request, response, or reqwest error with its URL.
+use super::*;
+use reqwest::{
+    Client, Method, Response as Remote, Url,
+    dns::{Addrs, Name, Resolve, Resolving},
+    header::{HeaderName, HeaderValue},
+};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+
+mod mcp;
+#[cfg(test)]
+pub(super) mod tests;
+
+pub(super) struct SystemDns;
+impl Resolve for SystemDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        Box::pin(async move {
+            let answers = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let addresses = answers.take(65).collect::<Vec<_>>();
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
+    }
+}
+
+pub(super) struct Http<R = SystemDns>(Arc<R>);
+impl Default for Http {
+    fn default() -> Self {
+        Self(Arc::new(SystemDns))
+    }
+}
+
+fn network(e: reqwest::Error) -> CoreError {
+    if e.is_timeout() {
+        CoreError::Timeout
+    } else {
+        CoreError::Invalid
+    }
+}
+
+async fn body(mut response: Remote, limit: usize) -> Result<Vec<u8>> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(CoreError::TooLarge);
+    }
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(network)? {
+        if chunk.len() > limit - data.len() {
+            return Err(CoreError::TooLarge);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+impl<R: Resolve + 'static> Http<R> {
+    fn pinned(&self, url: &Url, ips: &[IpAddr]) -> Result<Client> {
+        let host = url.host_str().ok_or(CoreError::Invalid)?;
+        let port = url.port_or_known_default().ok_or(CoreError::Invalid)?;
+        if ips.is_empty() || ips.len() > 64 || port == 0 {
+            return Err(CoreError::Invalid);
+        }
+        // Hyper handles literal IPs without consulting its resolver.
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>()
+            && !ips.contains(&ip)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let addrs = ips
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, port))
+            .collect::<Vec<_>>();
+        Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent("NexBot/1")
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .dns_resolver(self.0.clone())
+            .resolve_to_addrs(host, &addrs)
+            .build()
+            .map_err(|_| CoreError::Internal)
+    }
+
+    async fn exchange(&self, req: provider::Request) -> Result<provider::Reply> {
+        let url = Url::parse(&req.url).map_err(|_| CoreError::Invalid)?;
+        let host = url.host_str().ok_or(CoreError::Invalid)?;
+        if url.scheme() != "https"
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || !matches!(
+                host,
+                "github.com" | "api.github.com" | "oauth2.googleapis.com" | "gmail.googleapis.com"
+            )
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let ips = connector_addresses(self, url.as_str(), false).await?;
+        let client = self.pinned(&url, &ips)?;
+        let method = Method::from_bytes(req.method.as_bytes()).map_err(|_| CoreError::Invalid)?;
+        let mut request = client.request(method, url);
+        for (key, v) in req.headers.as_object().ok_or(CoreError::Invalid)? {
+            let key = HeaderName::from_bytes(key.as_bytes()).map_err(|_| CoreError::Invalid)?;
+            if !matches!(
+                key.as_str(),
+                "authorization"
+                    | "accept"
+                    | "content-type"
+                    | "x-github-api-version"
+                    | "if-modified-since"
+            ) {
+                return Err(CoreError::Invalid);
+            }
+            let mut value = HeaderValue::from_str(v.as_str().ok_or(CoreError::Invalid)?)
+                .map_err(|_| CoreError::Invalid)?;
+            value.set_sensitive(key == header::AUTHORIZATION);
+            request = request.header(key, value);
+        }
+        request = match req.body {
+            Value::Null => request,
+            Value::String(form) => request.body(form),
+            other => request.body(serde_json::to_vec(&other).map_err(|_| CoreError::Invalid)?),
+        };
+        let response = request.send().await.map_err(network)?;
+        let status = response.status();
+        if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
+            return Err(CoreError::Forbidden);
+        }
+        let modified = response
+            .headers()
+            .get(header::LAST_MODIFIED)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = body(response, req.limit).await?;
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(_) if !status.is_success() => Value::Null,
+                Err(_) => return Err(CoreError::Invalid),
+            }
+        };
+        Ok(provider::Reply {
+            status: status.as_u16(),
+            body,
+            modified,
+        })
+    }
+}
+
+impl<R: Resolve + 'static> Transport for Http<R> {
+    fn request<'a>(&'a self, req: provider::Request) -> Pending<'a, provider::Reply> {
+        Box::pin(self.exchange(req))
+    }
+    fn resolve<'a>(&'a self, host: &'a str) -> Pending<'a, Vec<IpAddr>> {
+        Box::pin(async move {
+            let name = host.parse::<Name>().map_err(|_| CoreError::Invalid)?;
+            let answers = timeout(Duration::from_secs(5), self.0.resolve(name))
+                .await
+                .map_err(|_| CoreError::Timeout)?
+                .map_err(|_| CoreError::Invalid)?;
+            let ips = answers.take(65).map(|addr| addr.ip()).collect::<Vec<_>>();
+            if ips.is_empty() || ips.len() > 64 {
+                return Err(CoreError::Invalid);
+            }
+            Ok(ips)
+        })
+    }
+    fn mcp<'a>(
+        &'a self,
+        url: &'a str,
+        transport: &'a str,
+        credentials: provider::McpCredentials<'a>,
+        pinned: Vec<IpAddr>,
+    ) -> Pending<'a, Value> {
+        Box::pin(async move {
+            let base = Url::parse(url).map_err(|_| CoreError::Invalid)?;
+            credentials.token_for(&base)?;
+            let client = self.pinned(&base, &pinned)?;
+            timeout(
+                Duration::from_secs(15),
+                mcp::probe(client, base, transport, credentials),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)?
+        })
+    }
+}

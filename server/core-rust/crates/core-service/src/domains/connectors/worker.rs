@@ -108,6 +108,15 @@ impl Checked<'_> {
         Ok(())
     }
 }
+impl provider::McpCheck for Checked<'_> {
+    fn before_send(&self) -> Pending<'_, ()> {
+        Box::pin(async move {
+            self.validate().await?;
+            self.sent.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
 impl Transport for Checked<'_> {
     fn request<'a>(&'a self, req: provider::Request) -> Pending<'a, provider::Reply> {
         Box::pin(async move {
@@ -134,14 +143,9 @@ impl Transport for Checked<'_> {
         credentials: provider::McpCredentials<'a>,
         pinned: Vec<std::net::IpAddr>,
     ) -> Pending<'a, Value> {
-        Box::pin(async move {
-            self.validate().await?;
-            self.sent.store(true, Ordering::SeqCst);
-            self.port
-                .transport
-                .mcp(url, transport, credentials, pinned)
-                .await
-        })
+        self.port
+            .transport
+            .mcp(url, transport, credentials.with_check(self), pinned)
     }
 }
 async fn defer(run: &jobs::Run, a: &Attempt) -> Result<()> {

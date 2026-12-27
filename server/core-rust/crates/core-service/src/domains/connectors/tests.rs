@@ -868,3 +868,72 @@ async fn auth_outage_defers_each_unsent_operation_without_consuming_its_code() {
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn workspace_sender_uses_pinned_http_and_stores_the_tool_directory() {
+    async fn scenario(db: Database) {
+        let remote = transport::tests::Fixture::start("", "").await;
+        let owner = Principal::User("local-owner".into());
+        let ctx = context(db.wid, owner.clone()).await;
+        let worker = context(db.wid, Principal::Job(WORK.into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let cfg = Config {
+            allow_private: true,
+            ..config()
+        };
+        let connectors = Connectors::new(cfg, Box::new(Mock::default()));
+        let key = VaultKey::from_root(&[5; 32], None).expect("key");
+        let svc = connectors.services(&key);
+        let mut tx = store.write(&ctx, &fence).await.expect("save");
+        let Answer::Done(item)=tx.connector_command(&svc,"save",&json!({"name":"Fixture","provider":"mcp","transport":"sse","url":format!("{}/sse",remote.url)})).await.expect("connector") else {panic!("save")};
+        tx.commit().await.expect("saved");
+        let mut tx = store.write(&ctx, &fence).await.expect("probe");
+        let Answer::Pending(ticket) = tx
+            .connector_command(&svc, "test", &item)
+            .await
+            .expect("queue")
+        else {
+            panic!("test")
+        };
+        tx.commit().await.expect("queued");
+        let state = AppState::new(
+            CancellationToken::new(),
+            HttpConfig {
+                core_id: "test".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Owner(db.wid, owner)),
+        )
+        .with_service(key)
+        .with_service(connectors);
+        (JOBS[1].run)(jobs::Run {
+            state,
+            context: worker,
+            fence,
+            stop: CancellationToken::new(),
+            phase: jobs::Phase::Tick,
+        })
+        .await
+        .expect("sender");
+        let answer = store
+            .read(&ctx)
+            .await
+            .expect("read")
+            .connector_result(&ticket)
+            .await
+            .expect("ticket")
+            .expect("settled");
+        assert_eq!(answer, json!({"ok":true,"count":2}));
+        assert_eq!(remote.count(), 5);
+    }
+    isolated(scenario).await;
+}
