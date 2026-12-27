@@ -128,7 +128,7 @@ mod tests;
 mod work;
 mod writes;
 pub use embedding::EmbeddingResult;
-pub use privacy::{Erasers, JournalResult};
+pub use privacy::{Erasers, ForgetReview, JournalResult};
 pub use work::Ports;
 mod agent;
 mod bridge;

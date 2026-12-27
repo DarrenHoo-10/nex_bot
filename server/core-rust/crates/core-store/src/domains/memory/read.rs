@@ -6,7 +6,7 @@ pub(super) use automatic::{Access, CandidateQuery, Page, authorized, keys};
 pub(super) const SOURCES: &str = r#"
  hidden AS MATERIALIZED (
    SELECT kind,jsonb_object_agg(id,true) ids FROM app.memory_blocked
-   WHERE EXISTS(SELECT FROM app.memory_forget_rules WHERE wid=app.current_wid() AND status<>'completed')
+   WHERE kind IN ('memories','bots','episodes') AND EXISTS(SELECT FROM app.memory_forget_rules WHERE wid=app.current_wid() AND status<>'completed')
    GROUP BY kind
  ), public_chat AS (
     SELECT conversation_id FROM app.agent_topics WHERE audience='public'
@@ -26,7 +26,8 @@ pub(super) const SOURCES: &str = r#"
  ), originals AS NOT MATERIALIZED (
    SELECT m.id,m.content,m.bot_id,m.created_at,m.role FROM app.chat_visible m JOIN app.bots b ON b.id=m.bot_id
     WHERE m.owner_user_id=$1 AND b.owner_user_id=$1 AND b.status<>'deleted' AND m.content<>'[已遗忘]'
-    AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='messages' AND h.ids ? m.id)
+    AND NOT EXISTS(SELECT FROM app.memory_pending_targets h WHERE h.wid=app.current_wid() AND h.kind='messages' AND h.target_id=m.id)
+    AND NOT EXISTS(SELECT FROM app.memory_pending_targets h WHERE h.wid=app.current_wid() AND h.kind='tasks' AND h.target_id=m.task_id)
     AND (NOT $2 OR m.conversation_id IN (SELECT conversation_id FROM public_chat))
     AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
  )

@@ -326,8 +326,27 @@ pub struct ForgetBatch {
     pub affected: usize,
     pub next: Option<String>,
 }
-/// No network I/O. A page and its continuation commit atomically. Verification
-/// must only probe for remaining work and must not launch cleanup itself.
+impl ForgetBatch {
+    pub fn validate(&self, after: &str, limit: usize) -> Result<()> {
+        if self.affected > limit {
+            return Err(CoreError::Invalid);
+        }
+        if self
+            .next
+            .as_deref()
+            .is_some_and(|v| v <= after || v.len() > 512 || v.contains('\0'))
+        {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
+}
+/// Each idempotent page cleans at most limit rows, checking tx.batch_full()
+/// before every item. Commit changes and the continuation in the same write.
+/// next must be a stable opaque key strictly greater than after in byte order,
+/// containing no titles or bodies. None ends this stage. Stalled / regressing
+/// cursors are errors. No external I/O. verify_forget only probes for late
+/// rows inside the final transaction. A false result counts as a rescan.
 pub trait ForgetHooks<W>: Send + Sync {
     fn redact_page<'a>(&'a self, tx: &'a mut W, page: ForgetPage<'a>) -> Reply<'a, ForgetBatch>;
     fn verify_forget<'a>(
@@ -336,11 +355,4 @@ pub trait ForgetHooks<W>: Send + Sync {
         rule_id: &'a str,
         plan: &'a ForgetPlan,
     ) -> Reply<'a, bool>;
-    fn redact_routine_receipts<'a>(
-        &'a self,
-        tx: &'a mut W,
-        task_ids: &'a [String],
-    ) -> Reply<'a, ()>;
-    fn redact_job_receipts<'a>(&'a self, tx: &'a mut W, task_ids: &'a [String]) -> Reply<'a, ()>;
-    fn redact_related<'a>(&'a self, tx: &'a mut W, plan: &'a ForgetPlan) -> Reply<'a, ()>;
 }

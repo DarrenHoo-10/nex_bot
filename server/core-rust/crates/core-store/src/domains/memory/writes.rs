@@ -272,10 +272,32 @@ impl PgWrite {
                     workspace_memories: ids.clone(),
                     ..Default::default()
                 };
-                erasers
-                    .ok_or(CoreError::MissingService)?
-                    .redact_related(self, &plan)
-                    .await?;
+                let hooks = erasers.ok_or(CoreError::MissingService)?;
+                let rule_id = format!("note:{}", hash(&canonical(&json!(ids))));
+                let mut cursor = String::new();
+                loop {
+                    if self.batch_full() {
+                        return Err(CoreError::Busy);
+                    }
+                    let page = hooks
+                        .redact_page(
+                            self,
+                            ForgetPage {
+                                rule_id: &rule_id,
+                                stage: ForgetStage::Related,
+                                plan: &plan,
+                                after: &cursor,
+                                limit: 16,
+                            },
+                        )
+                        .await?;
+                    page.validate(&cursor, 16)?;
+                    let Some(next) = page.next else { break };
+                    cursor = next;
+                }
+                if !hooks.verify_forget(self, &rule_id, &plan).await? {
+                    return Err(CoreError::Conflict);
+                }
             }
             self.retract(&ids, action != "delete").await?;
             if action == "purge" {

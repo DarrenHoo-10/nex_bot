@@ -2,7 +2,7 @@
 -- which wrote it. Explicit document removal deliberately skips all readers.
 WITH RECURSIVE
 bot_tasks AS (SELECT * FROM app.tasks WHERE owner_user_id=$1),
-messages AS (SELECT * FROM app.message WHERE owner_id=$1),
+messages AS MATERIALIZED (SELECT id,bot_id,task_id,source_key FROM app.message WHERE owner_id=$1),
 docs AS (SELECT * FROM app.memory_documents WHERE workspace_id='personal' AND owner_user_id=$1),
 target AS (SELECT lower(normalize($3,NFKC)) AS q),
 matched AS (
@@ -14,7 +14,7 @@ matched AS (
    strpos(lower(normalize(concat_ws(E'\n',d.title,c.content,d.summary,d.page_slug),NFKC)),q)>0 OR
    EXISTS(SELECT FROM app.memory_document_versions v WHERE v.document_id=d.id AND
      strpos(lower(normalize(v.title||E'\n'||v.content,NFKC)),q)>0)))
- UNION SELECT 'msg',id FROM messages,target WHERE $4 IS NULL AND bot_id=$2 AND strpos(lower(normalize(content,NFKC)),q)>0
+ UNION SELECT 'msg',unnest($5::text[])
  UNION SELECT 'episode','episode:'||id FROM app.conversation_episodes,target WHERE $4 IS NULL AND bot_id=$2
     AND strpos(lower(normalize(concat_ws(E'\n',title,summary,open_items),NFKC)),q)>0
  UNION SELECT 'topic',id FROM matched WHERE kind='topic'
@@ -25,7 +25,7 @@ matched AS (
    AND (strpos(lower(normalize(concat_ws(E'\n',n.title,n.content,n.tags_json),NFKC)),q)>0 OR
    EXISTS(SELECT FROM app.workspace_memory_versions v WHERE v.memory_id=n.id
    AND strpos(lower(normalize(concat_ws(E'\n',v.title,v.content,v.tags_json),NFKC)),q)>0))
-), links(src,a,dst,b) AS (
+), links(src,a,dst,b) AS MATERIALIZED (
  SELECT 'msg',id,'task',task_id FROM messages WHERE bot_id=$2
  UNION ALL SELECT 'msg',id,'bot',bot_id FROM messages
  UNION ALL SELECT 'episode','episode:'||id,'bot',bot_id FROM app.conversation_episodes

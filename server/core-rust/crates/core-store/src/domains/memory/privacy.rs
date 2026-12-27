@@ -36,11 +36,45 @@ impl<M: Send> PgTx<M> {
         } else {
             ""
         };
+        // A large history can contain hundreds of MB of text. Match it in
+        // bounded reads on the same snapshot. Only IDs enter the recursive
+        // graph, whose edges do not need the original message bodies.
+        // An already normalized prefix followed by a normalization
+        // starter cannot compose with the remainder. For any uncertain
+        // boundary (including combining marks) check the complete field.
+        let mut matches = Vec::new();
+        if doc.is_none() {
+            let mut after = i64::MIN;
+            loop {
+                let (end, ids): (Option<i64>, Vec<String>) = sqlx::query_as(
+                    "WITH page AS MATERIALIZED (SELECT id,seq,content FROM app.message
+                       WHERE wid=app.current_wid() AND owner_id=$1 AND bot_id=$2 AND seq>$4
+                       ORDER BY seq LIMIT 1024),
+                       needle AS MATERIALIZED (SELECT lower(normalize($3,NFKC)) AS q)
+                     SELECT max(seq),coalesce(array_agg(id) FILTER(WHERE
+                       CASE WHEN starts_with(content,q)
+                         AND substr(content,char_length(q)+1,1) ~ '^[A-Za-z0-9一-鿿 ]$'
+                         AND lower(normalize(q,NFKC))=q THEN true
+                        ELSE strpos(lower(normalize(content,NFKC)),q)>0 END),'{}'::text[]) FROM page,needle",
+                )
+                .bind(owner)
+                .bind(bot)
+                .bind(q)
+                .bind(after)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+                let Some(next) = end else { break };
+                matches.extend(ids);
+                after = next;
+            }
+        }
         let result: Vec<(String, Vec<String>)> = sqlx::query_as(include_str!("closure.sql"))
             .bind(owner)
             .bind(bot)
             .bind(q)
             .bind(doc)
+            .bind(&matches)
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
@@ -442,26 +476,41 @@ impl PgWrite {
     }
     #[cfg(test)]
     pub async fn defer_forget(&mut self, key: &str) -> Result<()> {
-        self.defer_forget_page(key, 0).await
+        self.defer_forget_page(key, 0, &CoreError::Busy).await
     }
 
     /// An acknowledgement may have been lost after COMMIT, or a second
     /// worker may have advanced the same rule. Never charge that as failure.
-    pub async fn defer_forget_page(&mut self, key: &str, expected_pages: i64) -> Result<()> {
+    pub async fn defer_forget_page(
+        &mut self,
+        key: &str,
+        expected_pages: i64,
+        error: &CoreError,
+    ) -> Result<()> {
+        let reason = match error {
+            CoreError::StaleFence => return Err(CoreError::StaleFence),
+            CoreError::Busy => "busy",
+            CoreError::Conflict => "conflict",
+            CoreError::Timeout => "timeout",
+            CoreError::MissingService => "missing_service",
+            CoreError::Invalid => "invalid",
+            _ => "internal",
+        };
         self.lock_workflow().await?;
         self.check_internal()?;
         exec!(
             self,
-            "INSERT INTO app.memory_forget_retry(wid,rule_id,due,last_failure)
-            SELECT f.wid,f.id,$2::bigint+30000,$2 FROM app.memory_forget_rules f
+            "INSERT INTO app.memory_forget_retry(wid,rule_id,due,last_failure,last_error)
+            SELECT f.wid,f.id,$2::bigint+30000,$2,$4 FROM app.memory_forget_rules f
             LEFT JOIN app.memory_erasure_progress p ON p.wid=f.wid AND p.rule_id=f.id
             WHERE f.id=$1 AND f.status<>'completed' AND coalesce(p.pages,0)=$3
             ON CONFLICT(wid,rule_id) DO UPDATE SET attempts=least(memory_forget_retry.attempts+1,8),
-            last_failure=$2,due=$2::bigint+(30000::bigint<<least(memory_forget_retry.attempts,7))",
+            last_failure=$2,last_error=$4,due=$2::bigint+(30000::bigint<<least(memory_forget_retry.attempts,7))",
             key,
             now(),
-            expected_pages
+            expected_pages,reason
         );
+        self.notify_on_commit("memory.due");
         Ok(())
     }
 }
@@ -508,7 +557,57 @@ impl PgRead {
             .collect()
     }
 }
+/// Only the store can create a review. It binds a live preview to the
+/// exact workspace revision of its repeatable-read snapshot. Never accept
+/// a revision or an ID list supplied by the client as that proof.
+pub struct ForgetReview {
+    wid: Uuid,
+    owner: String,
+    epoch: (i64, i64),
+    entry: JournalEntry,
+}
+impl ForgetReview {
+    pub fn entry(&self) -> &JournalEntry {
+        &self.entry
+    }
+}
+impl<M: Send> PgTx<M> {
+    async fn forget_epoch(&mut self) -> Result<(i64, i64)> {
+        sqlx::query_as(
+            "SELECT revision,privacy_epoch FROM app.sync_head WHERE wid=app.current_wid()",
+        )
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+}
+impl PgRead {
+    pub async fn review_forget(&mut self, owner: &str, selector: &Value) -> Result<ForgetReview> {
+        let plan = self.memory_preview(owner, selector).await?;
+        if plan.revision != string(selector, "revision") {
+            return Err(error("清理范围已变化，请重新预览"));
+        }
+        Ok(ForgetReview {
+            wid: self.context().wid(),
+            owner: owner.into(),
+            epoch: self.forget_epoch().await?,
+            entry: JournalEntry { id: id(), plan },
+        })
+    }
+}
 impl PgWrite {
+    pub async fn stage_reviewed_forget(&mut self, review: &ForgetReview) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_manager(&review.owner)?;
+        if self.context().wid() != review.wid {
+            return Err(CoreError::Forbidden);
+        }
+        if self.forget_epoch().await? != review.epoch {
+            return Err(error("清理范围已变化，请重新预览"));
+        }
+        self.stage_memory_intent(&review.entry).await
+    }
+
     /// Install a per-generation SQL barrier before publishing a journal.
     /// No filesystem operation runs inside this transaction.
     pub async fn prepare_memory_intent(
@@ -525,6 +624,10 @@ impl PgWrite {
         {
             return Err(error("清理范围已变化，请重新预览"));
         }
+        self.stage_memory_intent(entry).await
+    }
+
+    async fn stage_memory_intent(&mut self, entry: &JournalEntry) -> Result<()> {
         if !self.insert_forget_rule(entry).await? {
             return Err(CoreError::Conflict);
         }

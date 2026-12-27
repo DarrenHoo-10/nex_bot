@@ -149,20 +149,14 @@ pub async fn forget(
     v: &Value,
 ) -> Result<Value> {
     let guard = config.journal_state.publisher.clone().lock_owned().await;
-    let plan = store.read(ctx).await?.memory_preview(OWNER, v).await?;
-    if string(v, "revision") != plan.revision {
-        return Err(error("清理范围已变化，请重新预览"));
-    }
-    let entry = JournalEntry {
-        id: Uuid::new_v4().to_string(),
-        plan,
-    };
+    let review = store.read(ctx).await?.review_forget(OWNER, v).await?;
+    let entry = review.entry().clone();
     let mut entries = journal(config).await?;
     entries.push(entry.clone());
     let temp = prepare(config, &entries).await?;
     let staged = async {
         let mut tx = store.write(ctx, fence).await?;
-        tx.prepare_memory_intent(OWNER, v, &entry).await?;
+        tx.stage_reviewed_forget(&review).await?;
         tx.commit().await
     }
     .await;
@@ -188,17 +182,34 @@ pub async fn forget(
         )
         .await?;
     drop(guard);
-    let mut tx = store.write(ctx, fence).await?;
-    let response = tx
-        .apply_forget(
-            OWNER,
-            &entry.id,
-            config.chat.as_deref(),
-            config.erasers.as_deref(),
-        )
-        .await?;
-    tx.commit().await?;
-    Ok(response)
+    let first = async {
+        let mut tx = store.write(ctx, fence).await?;
+        let response = tx
+            .apply_forget(
+                OWNER,
+                &entry.id,
+                config.chat.as_deref(),
+                config.erasers.as_deref(),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok::<_, CoreError>(response)
+    }
+    .await;
+    match first {
+        Ok(response) => Ok(response),
+        Err(CoreError::StaleFence) => Err(CoreError::StaleFence),
+        Err(error) => {
+            // Publication already succeeded. The aborted first write is gone.
+            let mut retry = store.write(ctx, fence).await?;
+            retry.defer_forget_page(&entry.id, 0, &error).await?;
+            retry.commit().await?;
+            Ok(
+                json!({"id":entry.id,"status":"cleaning","documents":entry.plan.documents.len(),
+                "messages":entry.plan.messages.len(),"workspaceMemories":entry.plan.workspace_memories.len(),"kbBooks":entry.plan.kb_books.len()}),
+            )
+        }
+    }
 }
 
 // Limit provider calls without cancelling a registration that has already
@@ -254,9 +265,9 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
             match page {
                 Ok(more) => backlog |= more,
                 Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
-                Err(_) => {
+                Err(error) => {
                     let mut retry = store.write(ctx, fence).await?;
-                    retry.defer_forget_page(&key, observed).await?;
+                    retry.defer_forget_page(&key, observed, &error).await?;
                     retry.commit().await?;
                     eprintln!("memory.due: forget replay failed");
                 }

@@ -6,6 +6,7 @@ use crate::{
 };
 mod automatic;
 mod batch;
+mod forget_pages;
 pub(super) mod organizer_flow;
 const BASE: &str = r#"
 INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
@@ -192,6 +193,7 @@ async fn journal_and_causal_closure() {
     let mut read=store.read(&ctx).await.unwrap();
     let stats=read.memory_statistics("fixture",None,1,&core_domain::zone::Zone::parse("UTC").unwrap()).await.unwrap();
     assert_eq!(stats["pendingForget"][0]["attempts"],8);
+    assert_eq!(stats["pendingForget"][0]["lastError"],"busy");
     assert_eq!(stats["pendingForget"][0]["phase"],"queued");
     assert_eq!(stats["pendingForget"][0]["paused"],true);
     assert!(stats["pendingForget"][0]["lastFailure"].is_number());
@@ -489,6 +491,7 @@ async fn bot_scope_triggers_are_unique_and_count_each_inserted_and_deleted_row()
         tx.lock_workflow().await.unwrap();
         let revision = "SELECT revision FROM app.bot_lifecycle_revisions WHERE bot_id='a'";
         let mut expected: i64 = sqlx::query_scalar(revision).fetch_one(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
         for statement in [
             "INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,bot_id,title,storage_key,content_hash,source_json,status,created_at,updated_at)
                 SELECT app.current_wid(),k,'personal','fixture','bot','a',k,k,repeat('a',64),'{}','active',1,1 FROM unnest(ARRAY['scope1','scope2']) k",
@@ -500,13 +503,18 @@ async fn bot_scope_triggers_are_unique_and_count_each_inserted_and_deleted_row()
             "DELETE FROM app.assistant_memories WHERE id IN ('scope1','scope2')",
             "DELETE FROM app.memory_documents WHERE id IN ('scope1','scope2')",
         ] {
-            let result = sqlx::query(statement).execute(tx.connection()).await.unwrap();
+            // D06 applies the aggregated delta through a deferred trigger.
+            // Check every individual statement across its commit boundary.
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            let result=sqlx::query(statement).execute(tx.connection()).await.unwrap();
             assert_eq!(result.rows_affected(),2);
-            expected += 2;
-            let current: i64 = sqlx::query_scalar(revision).fetch_one(tx.connection()).await.unwrap();
+            tx.commit().await.unwrap();
+            expected+=2;
+            let mut read=store.read(&ctx).await.unwrap();
+            let current:i64=sqlx::query_scalar(revision).fetch_one(read.connection()).await.unwrap();
             assert_eq!(current,expected,"{statement}");
         }
-        tx.commit().await.unwrap();
     }).await;
 }
 
@@ -542,7 +550,16 @@ async fn complete_rule(
     fence: &core_domain::access::WriteFence,
     id: &str,
 ) {
-    for page in 1..=12 {
+    let mut read = store.read(ctx).await.unwrap();
+    let start: i64 = sqlx::query_scalar(
+        "SELECT coalesce((SELECT pages FROM app.memory_erasure_progress WHERE rule_id=$1),0)",
+    )
+    .bind(id)
+    .fetch_one(read.connection())
+    .await
+    .unwrap();
+    drop(read);
+    for page in start + 1..=start + 12 {
         let mut tx = store.write(ctx, fence).await.unwrap();
         let state = tx
             .apply_forget("fixture", id, None, Some(&FixtureCleanup))
@@ -567,11 +584,31 @@ impl ForgetHooks<PgWrite> for FixtureCleanup {
     ) -> Reply<'a, ForgetBatch> {
         Box::pin(async move {
             match page.stage {
-                ForgetStage::RoutineReceipts => {
-                    self.redact_routine_receipts(tx, &page.plan.tasks).await?
+                ForgetStage::RoutineReceipts | ForgetStage::JobReceipts => {
+                    let table = if page.stage == ForgetStage::JobReceipts {
+                        "job_tool_receipts"
+                    } else {
+                        "routine_tool_receipts"
+                    };
+                    let count: i64 = val!(
+                        tx,
+                        &format!(
+                            "SELECT count(*) FROM app.{table} r JOIN app.tool_calls c ON c.id=r.call_id WHERE c.task_id=ANY($1)"
+                        ),
+                        &page.plan.tasks
+                    );
+                    assert_eq!(count, 0);
                 }
-                ForgetStage::JobReceipts => self.redact_job_receipts(tx, &page.plan.tasks).await?,
-                ForgetStage::Related => self.redact_related(tx, page.plan).await?,
+                ForgetStage::Related => {
+                    assert!(
+                        page.plan
+                            .kb_books
+                            .iter()
+                            .all(|k| k == "empty" || k == "book")
+                    );
+                    let wid: Uuid = val!(tx, "SELECT app.current_wid()");
+                    assert_eq!(tx.context().wid(), wid);
+                }
             }
             Ok(ForgetBatch {
                 affected: 0,
@@ -586,41 +623,6 @@ impl ForgetHooks<PgWrite> for FixtureCleanup {
         _: &'a ForgetPlan,
     ) -> Reply<'a, bool> {
         Box::pin(async { Ok(true) })
-    }
-
-    fn redact_routine_receipts<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        ids: &'a [String],
-    ) -> Reply<'a, ()> {
-        Box::pin(async move {
-            let count: i64 = val!(
-                tx,
-                "SELECT count(*) FROM app.routine_tool_receipts r JOIN app.tool_calls c ON c.id=r.call_id WHERE c.task_id=ANY($1)",
-                ids
-            );
-            assert_eq!(count, 0);
-            Ok(())
-        })
-    }
-    fn redact_job_receipts<'a>(&'a self, tx: &'a mut PgWrite, ids: &'a [String]) -> Reply<'a, ()> {
-        Box::pin(async move {
-            let count: i64 = val!(
-                tx,
-                "SELECT count(*) FROM app.job_tool_receipts r JOIN app.tool_calls c ON c.id=r.call_id WHERE c.task_id=ANY($1)",
-                ids
-            );
-            assert_eq!(count, 0);
-            Ok(())
-        })
-    }
-    fn redact_related<'a>(&'a self, tx: &'a mut PgWrite, plan: &'a ForgetPlan) -> Reply<'a, ()> {
-        Box::pin(async move {
-            assert!(plan.kb_books.iter().all(|k| k == "empty" || k == "book"));
-            let wid: Uuid = val!(tx, "SELECT app.current_wid()");
-            assert_eq!(tx.context().wid(), wid);
-            Ok(())
-        })
     }
 }
 

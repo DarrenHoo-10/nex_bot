@@ -122,7 +122,7 @@ impl PgWrite {
                 kind = "episode";
                 rows=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
                     FROM app.chat_visible m JOIN app.conversation_topic_marks a ON a.conversation_id=m.conversation_id
-                    WHERE m.bot_id=$1 AND m.content<>'[已遗忘]' AND m.seq>a.scan_seq AND m.seq<=a.input_seq
+                    WHERE m.bot_id=$1 AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=m.task_id) AND m.seq>a.scan_seq AND m.seq<=a.input_seq
                       AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='messages' AND h.id=m.id)
                       AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
                     ORDER BY a.created_at,a.conversation_id,m.seq LIMIT 128",bot);
@@ -440,7 +440,7 @@ impl PgWrite {
                 .0
         } else if kind == "episode" {
             vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
-       FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
+       FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=m.task_id) AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
         } else {
             return Err(CoreError::Internal);
         };
@@ -659,7 +659,7 @@ impl PgWrite {
         let mut rows:Vec<Value>=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
             FROM app.chat_visible m WHERE m.bot_id=$1 AND m.seq>=$2 AND m.seq<=$3 AND m.role IN ('user','assistant','peer')
              AND (cardinality($5::text[])=0 OR m.id=ANY($5))
-             AND m.content<>'[已遗忘]' AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND ($4 OR m.source_key NOT LIKE 'stock-history:%')
+             AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=m.task_id) AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND ($4 OR m.source_key NOT LIKE 'stock-history:%')
              AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL AND message_ids::jsonb ? m.id)
              AND NOT EXISTS(SELECT FROM app.topic_delegations d WHERE d.task_id=m.task_id AND (m.role='peer' OR (m.role='assistant' AND m.created_at>=d.created_at)))
              ORDER BY m.seq LIMIT 20",bot,first,end,import,ids);

@@ -30,9 +30,8 @@ impl PgWrite {
         } else {
             let next: Option<String> = opt!(
                 self,
-                "SELECT k FROM app.memory_erasure_progress p
-                 CROSS JOIN LATERAL jsonb_array_elements_text(p.targets->'mirrors') k
-                 WHERE p.rule_id=$1 AND k COLLATE \"C\">$2 ORDER BY k COLLATE \"C\" LIMIT 1",
+                "SELECT target_id FROM app.memory_pending_targets
+                 WHERE rule_id=$1 AND kind='mirrors' AND target_id COLLATE \"C\">$2 ORDER BY target_id COLLATE \"C\" LIMIT 1",
                 key,
                 last
             );
@@ -41,12 +40,24 @@ impl PgWrite {
         };
         let ids: Vec<String> = vals!(
             self,
-            "SELECT jsonb_array_elements_text(targets->'workspaceMemories') FROM app.memory_erasure_progress WHERE rule_id=$1",
+            "SELECT target_id FROM app.memory_pending_targets WHERE rule_id=$1 AND kind='workspaceMemories'",
             key
+        );
+        // Only a mirror rewrite needs the history guard exemption. Keep
+        // ordinary pages off the maintenance row and the shared sync head.
+        exec!(
+            self,
+            "INSERT INTO app.memory_privacy_maintenance(wid,id,active,cleaning_xid)
+            VALUES(app.current_wid(),1,1,pg_current_xact_id())
+            ON CONFLICT(wid,id) DO UPDATE SET active=1,cleaning_xid=pg_current_xact_id()"
         );
         let (n, next) = self
             .scrub_one_mirror(&ids, true, &doc, version.unwrap_or(-1), Some(limit))
             .await?;
+        exec!(
+            self,
+            "UPDATE app.memory_privacy_maintenance SET active=0,cleaning_xid=NULL WHERE id=1"
+        );
         Ok(Some((json!([doc, next]).to_string(), n)))
     }
     async fn scrub_one_mirror(

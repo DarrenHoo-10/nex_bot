@@ -338,7 +338,7 @@ impl PgWrite {
                 }
                 exec!(
                     self,
-                    "UPDATE app.memory_erasure_progress SET phase='stop',cursor_key='',rescan_hooks=false WHERE rule_id=$1 AND (phase='verify' OR rescan_hooks)",
+                    "UPDATE app.memory_erasure_progress SET phase='stop',cursor_key='',rescan_count=0,reduction=0,successes=0 WHERE rule_id=$1",
                     key
                 );
             }

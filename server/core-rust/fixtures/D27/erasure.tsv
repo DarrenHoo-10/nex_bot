@@ -89,3 +89,6 @@
 清理	D21 删除覆盖命中消息的会话压缩行，包括 summary、source_hash、entry_id 和覆盖计数，同时撤回对应会话事件，禁止从旧摘要重建	stock_history_compactions
 清理	D21 消息映射须设置 deleted_at 并保留 external_id、source_cursor 和防重摘要，阻止更高游标再次写回已遗忘内容	stock_history_messages
 保留	D22 仅存排队坐标、时钟、材料与答案摘要、固定校验文案及确认结果，撤回后由 D27 拒绝重建正文	organizer_state organizer_tasks organizer_requests organizer_receipts
+不适用	D25 仅保存会话轮次、结束时间和等待连接编号，清除会令已结束轮次重新被领取	cli_turn_end cli_turn_wait
+保留	D10 Linux 待办不可变回执只有去重号、会话、代次和到期时间，不含待办正文，防止重复执行	todo_linux_receipts
+保留	保险库命令不可变回执记录操作类型、目标编号与版本、会话代次及等待时间，未存凭据或对话正文，保留用于幂等与核对	vault_cli_receipts

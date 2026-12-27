@@ -139,15 +139,6 @@ impl ForgetHooks<PgWrite> for Cleanup {
         // must wait for the provider's next successful verification.
         Box::pin(async { Ok(self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0) })
     }
-    fn redact_routine_receipts<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Reply<'a, ()> {
-        panic!("unbounded hook")
-    }
-    fn redact_job_receipts<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Reply<'a, ()> {
-        panic!("unbounded hook")
-    }
-    fn redact_related<'a>(&'a self, _: &'a mut PgWrite, _: &'a ForgetPlan) -> Reply<'a, ()> {
-        panic!("unbounded hook")
-    }
 }
 
 async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFence) {
@@ -226,7 +217,15 @@ async fn check_hidden(store: &PgStore, ctx: &WorkspaceContext, fence: &WriteFenc
 
 #[tokio::test]
 async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
-    isolated(|db|async move{
+    run_erasure(10_000).await;
+}
+#[tokio::test]
+async fn fifty_thousand_message_erasure() {
+    run_erasure(50_000).await;
+}
+
+async fn run_erasure(size: usize) {
+    isolated(move |db|async move{
         let mut store=db.store().await;
         let auth=Auth(db.wid);
         let parts=Request::get("/api/memory").header("authorization","owner").body(()).unwrap().into_parts().0;
@@ -251,13 +250,26 @@ async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
                 INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at)
                     SELECT app.current_wid(),'d'||i,'personal','local-owner','workspace','题目','d'||i,repeat('d',64),'{{}}','active',i,i
                      FROM generate_series({n},{end}) i WHERE i<=1000;
-                INSERT INTO app.memory_content SELECT app.current_wid(),'d'||i,'清除样本' FROM generate_series({n},{end}) i WHERE i<=1000;
+                INSERT INTO app.memory_content SELECT app.current_wid(),'d'||i,'清除样本'||CASE WHEN i%2=0 THEN repeat('字',396) ELSE repeat('x',4084) END FROM generate_series({n},{end}) i WHERE i<=1000;
                 INSERT INTO app.memory_document_versions SELECT app.current_wid(),'d'||i,1,'清除样本','题目',repeat('d',64) FROM generate_series({n},{end}) i WHERE i<=1000;"#,end=n+49)).await;
         }
-        for n in (1..=10000).step_by(100) {
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'z','local-owner','active');
+          INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES(app.current_wid(),'z','local-owner',1);
+          INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'unrelated','z','local-owner','open');
+          INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
+            SELECT app.current_wid(),'note'||i,'personal','local-owner','workspace','fact','清除样本',repeat('字',400),repeat('0',64),i,i FROM generate_series(1,32) i;
+          INSERT INTO app.memory_vectors SELECT app.current_wid(),'memory','a'||i,'dense',1536,decode(repeat('0000803f',1536),'hex'),repeat('d',64),1 FROM generate_series(1,100) i;
+          UPDATE app.assistant_memories SET kind='topic' WHERE id IN (SELECT 'a'||i FROM generate_series(1,20) i);
+          INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary,owner) SELECT app.current_wid(),'a'||i,'b','清除样本','bot' FROM generate_series(1,20) i;
+          INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+            VALUES(app.current_wid(),'r2','t2','personal','local-owner','chat','b','session',1,'host','model',1,'m','ended',1,2);
+          INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+            VALUES(app.current_wid(),'call','t2','r2','personal','local-owner','chat','b','session','e','provider','routine.save','1','memory','x','{"text":"清除样本"}','{}',repeat('a',64),'ready',1);
+          UPDATE app.inbox SET next_seq=60001 WHERE bot_id='b'"#).await;
+        for n in (1..=size).step_by(100) {
             if n%500==1 {store.renew(&ctx,&fence).await.unwrap();}
             db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms,task_id)
-              SELECT app.current_wid(),'m'||i,'b','local-owner',i,'chat','user','message','source'||i,'清除样本',i,'t'||((i-1)/5+1)
+              SELECT app.current_wid(),'m'||i,'b','local-owner',i,'chat','user','message','source'||i,'清除样本'||CASE WHEN i%2=0 THEN repeat('字',396) ELSE repeat('x',4084) END,i,'t'||((i-1)%2000+1)
               FROM generate_series({n},{end}) i",end=n+99)).await;
         }
         db.seed(&store,&ctx,&fence,r#"INSERT INTO app.session_event(wid,conversation_id,seq,event_id,schema_version,kind,payload,created_ms)
@@ -268,18 +280,24 @@ async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
         let folder=std::env::temp_dir().join(format!("d27-pages-{}",Uuid::new_v4()));
         tokio::fs::create_dir(&folder).await.unwrap();
         let cfg=config(folder.join("journal"));
+        let baseline=read_cost(&store,&ctx).await;
         let mut selector=json!({"botId":"b","query":"清除样本"});
         let started=Instant::now();
         let mut durations=Vec::new();
         let plan=store.read(&ctx).await.unwrap().memory_preview(OWNER,&selector).await.unwrap();
-        assert_eq!((plan.messages.len(),plan.tasks.len(),plan.documents.len()),(10000,2000,1000));
+        eprintln!("D27 preview size={size} ms={:.2}",started.elapsed().as_secs_f64()*1000.);
+        assert_eq!((plan.messages.len(),plan.tasks.len(),plan.documents.len()),(size,2000,1000));
         selector["revision"]=json!(plan.revision);
-        let entry=JournalEntry{id:Uuid::new_v4().to_string(),plan};
+        // Preview and the confirmed request are separate client calls.
+        // The fixture has no background lease renewal worker.
+        store.renew(&ctx,&fence).await.unwrap();
+        let review=store.read(&ctx).await.unwrap().review_forget(OWNER,&selector).await.unwrap();
+        let entry=review.entry().clone();
         let guard=cfg.journal_state.publisher.clone().lock_owned().await;
         let temp=background::prepare(&cfg,&vec![entry.clone()]).await.unwrap();
         let start=Instant::now();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.prepare_memory_intent(OWNER,&selector,&entry).await.unwrap();
+        tx.stage_reviewed_forget(&review).await.unwrap();
         tx.commit().await.unwrap();
         durations.push(start.elapsed());
         let (guard,published)=background::publish(&cfg,guard,temp).await.unwrap();
@@ -290,23 +308,56 @@ async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
         drop(guard);
         eprintln!("D27 erasure barrier {:?}",started.elapsed());
         check_hidden(&store,&ctx,&fence).await;
+        let pending=read_cost(&store,&ctx).await;
+        eprintln!("D27 read size={size} median_ms (document, note, message, memory) idle={baseline:?} pending={pending:?}");
         let cleanup=Cleanup::default();
         let mut interrupted=0;
         let mut late=false;
         let mut reads=1;
         let mut committed=0;
+        let mut peak=(Duration::ZERO,String::new());
+        let mut writers=0;
+        let mut last_phase=json!("stop");
         loop {
-            assert!(committed<1000,"did not converge");
+            assert!(committed<5000,"did not converge");
             if committed%10==0 {store.renew(&ctx,&fence).await.unwrap();}
             let start=Instant::now();
-            let mut tx=store.write(&ctx,&fence).await.unwrap();
-            let state=tx.apply_forget(OWNER,&entry.id,Some(&Local),Some(&cleanup)).await.unwrap_or_else(|e|panic!("page {committed}: {e:?}"));
+            let concurrent=committed==1 || (committed>1 && committed!=100 && committed%20==0);
+            let execute=async {
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                let state=tx.apply_forget(OWNER,&entry.id,Some(&Local),Some(&cleanup)).await.unwrap_or_else(|e|panic!("page {committed}, phase {last_phase}, elapsed {:?}: {e:?}", start.elapsed()));
+                if concurrent {
+                    tx.commit().await.unwrap();
+                    (None,state,start.elapsed())
+                }else{(Some(tx),state,start.elapsed())}
+            };
+            let traffic=async {
+                if !concurrent {return;}
+                if committed==1 {
+                    db.seed(&store,&ctx,&fence,r#"DO $$ BEGIN
+                      IF (SELECT rolsuper FROM pg_roles WHERE rolname=current_user) THEN RAISE EXCEPTION 'runtime required'; END IF;
+                      UPDATE app.tasks SET status='cancelled',ended_at=50 WHERE id='t1' AND status='cancelling' AND run_generation=1;
+                      IF NOT FOUND THEN RAISE EXCEPTION 'settlement lost'; END IF;
+                      INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+                       VALUES(app.current_wid(),'fresh-task','b','local-owner','chat','running',100,300);
+                      INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms,task_id)
+                       VALUES(app.current_wid(),'fresh','b','local-owner',60001,'chat','user','message','fresh','新内容',60001,'fresh-task');
+                    END $$"#).await;
+                }
+                for j in 1..=3 {
+                    let seq=committed*10+j;
+                    db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms)
+                        VALUES(app.current_wid(),'z{seq}','z','local-owner',{seq},'unrelated','user','message','z{seq}','无关写入',{seq}) RETURNING id")).await;
+                }
+            };
+            let ((tx,state,elapsed),())=tokio::join!(execute,traffic);
+            if concurrent {writers+=3;}
             if (committed==5 && interrupted==0) || (committed==100 && interrupted==1) {
                 // Stop the worker after mutations and checkpoint update but
                 // before COMMIT. Its transaction must roll back as a unit.
                 let worker=tokio::spawn(async move {
                     std::future::pending::<()>().await;
-                    tx.commit().await
+                    tx.unwrap().commit().await
                 });
                 worker.abort();
                 assert!(matches!(worker.await,Err(e) if e.is_cancelled()));
@@ -324,15 +375,18 @@ async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
                 reads+=1;
                 continue
             }
-            tx.commit().await.unwrap();
-            durations.push(start.elapsed());
+            let duration=if let Some(tx)=tx{tx.commit().await.unwrap();start.elapsed()}else{elapsed};
+            if duration>Duration::from_millis(250){eprintln!("D27 slow size={size} page={committed} phase={last_phase} time={duration:?}");}
+            if duration>peak.0 {peak=(duration,last_phase.to_string());}
+            last_phase=state["phase"].clone();
+            durations.push(duration);
             committed+=1;
             if committed==1 {
                 // The acknowledgement of the first commit was lost. The
                 // failure handler has the old page number and must be a no-op.
                 let start=Instant::now();
                 let mut tx=store.write(&ctx,&fence).await.unwrap();
-                tx.defer_forget_page(&entry.id,0).await.unwrap();
+                tx.defer_forget_page(&entry.id,0,&CoreError::Busy).await.unwrap();
                 assert_eq!(tx.pending_forget_pages().await.unwrap(),[(entry.id.clone(),1)]);
                 tx.commit().await.unwrap();
                 durations.push(start.elapsed());
@@ -344,17 +398,19 @@ async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
                 // Sort the late arrival before the committed cursor. A
                 // second fresh message from this bot is outside the rule.
                 let write=db.seed(&store,&ctx,&fence,"INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms,task_id)
-                    VALUES(app.current_wid(),'0-late','b','local-owner',10001,'chat','user','message','late','清除样本',10001,'t1'),
-                          (app.current_wid(),'new','b','local-owner',10002,'chat','user','message','new','新内容',10002,NULL)");
+                    VALUES(app.current_wid(),'0-late','b','local-owner',60002,'chat','user','message','late','清除样本',10001,'t1'),
+                          (app.current_wid(),'new','b','local-owner',60003,'chat','user','message','new','新内容',10002,NULL)");
                 tokio::join!(write,check_hidden(&store,&ctx,&fence));
                 reads+=1;
                 let mut read=store.read(&ctx).await.unwrap();
                 let r=Reader{owner:OWNER,bot:"b",search_allowed:true,public:false};
                 let hits=read.memory_rows(&r,Pool::Message,&Filter::default(),10).await.unwrap();
-                assert_eq!(hits.iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),["new"]);
+                assert_eq!(hits.iter().map(|r|r.id.as_str()).collect::<Vec<_>>(),["fresh","new"]);
             }
         }
         let longest=durations.iter().max().unwrap();
+        eprintln!("D27 pages size={size} unrelated_writes={writers} cleanup_max={peak:?}");
+        assert!(writers>6);
         eprintln!("D27 erasure total_ms={} transactions={} committed_pages={committed} longest_ms={:.2} interruptions={interrupted} checks={reads}",started.elapsed().as_millis(),durations.len(),longest.as_secs_f64()*1000.);
         assert!(*longest<Duration::from_secs(2));
         assert_eq!((interrupted,late,reads),(2,true,4));
@@ -367,11 +423,54 @@ async fn large_erasure_survives_two_worker_interruptions_and_late_messages() {
            (SELECT count(*) FROM app.memory_document_versions WHERE content<>''),
            (SELECT count(*) FROM app.memory_erasure_progress),
            (SELECT count(*) FROM app.memory_forget_rules WHERE status='completed')").fetch_one(&db.admin).await.unwrap();
-        assert_eq!(totals,(10001,2000,0,0,0,0,1));
+        assert_eq!(totals,(size as i64+1,2000,0,0,0,0,1));
         let stopped:(String,i64)=sqlx::query_as("SELECT status,run_generation FROM app.tasks WHERE id='t1'")
             .fetch_one(&db.admin).await.unwrap();
-        assert_eq!(stopped,("cancelling".into(),1));
+        assert_eq!(stopped,("cancelled".into(),1));
+        db.seed(&store,&ctx,&fence,"DO $$ BEGIN
+            IF EXISTS(SELECT FROM app.memory_pending_targets) OR EXISTS(SELECT FROM app.memory_vectors)
+                OR EXISTS(SELECT FROM app.assistant_topics) OR EXISTS(SELECT FROM app.workspace_memories WHERE content<>'')
+                OR EXISTS(SELECT FROM app.tool_calls WHERE arguments_json<>'{}') THEN RAISE EXCEPTION 'leftover material'; END IF;
+        END $$").await;
         tokio::fs::remove_file(&cfg.journal).await.unwrap();
         tokio::fs::remove_dir(folder).await.unwrap();
     }).await;
+}
+
+async fn read_cost(store: &PgStore, ctx: &WorkspaceContext) -> Vec<f64> {
+    let reader = Reader {
+        owner: OWNER,
+        bot: "b",
+        search_allowed: true,
+        public: false,
+    };
+    let mut medians = vec![];
+    for (pool, id) in [
+        (Pool::Document, "d1"),
+        (Pool::Note, "note1"),
+        (Pool::Message, "m1"),
+        (Pool::Memory, "a1"),
+    ] {
+        let mut times = vec![];
+        for _ in 0..5 {
+            let mut read = store.read(ctx).await.unwrap();
+            let start = Instant::now();
+            read.memory_rows(
+                &reader,
+                pool,
+                &Filter {
+                    ids: &[id.into()],
+                    exact: true,
+                    ..Default::default()
+                },
+                5,
+            )
+            .await
+            .unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        medians.push(times[2].as_secs_f64() * 1000.);
+    }
+    medians
 }

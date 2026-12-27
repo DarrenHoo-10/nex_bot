@@ -300,7 +300,7 @@ impl<M: Send> PgTx<M> {
         let [source] = lib::wiki::array(&m["refs"]) else {
             return Ok(());
         };
-        let q:Option<String>=opt!(self,"SELECT content FROM app.chat_visible WHERE owner_user_id=$1 AND bot_id=$2 AND id=$3 AND role='user' AND kind='message'
+        let q:Option<String>=opt!(self,"SELECT content FROM app.chat_visible WHERE NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=chat_visible.task_id) AND owner_user_id=$1 AND bot_id=$2 AND id=$3 AND role='user' AND kind='message'
     AND length(content)<=320 AND content<>'[已遗忘]' AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages')
     AND encode(sha256(convert_to(content,'UTF8')),'hex')=$4 AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL AND message_ids::jsonb ? $3)",
     owner,string(m,"botId"),string(source,"id"),string(source,"hash"));

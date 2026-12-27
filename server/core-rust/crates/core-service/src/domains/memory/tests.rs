@@ -162,15 +162,9 @@ async fn title_only_forget_hides_pending_decision_mirror_until_pruned() {
             page: ForgetPage<'a>,
         ) -> Reply<'a, ForgetBatch> {
             Box::pin(async move {
-                match page.stage {
-                    ForgetStage::RoutineReceipts => {
-                        self.redact_routine_receipts(tx, &page.plan.tasks).await?
-                    }
-                    ForgetStage::JobReceipts => {
-                        self.redact_job_receipts(tx, &page.plan.tasks).await?
-                    }
-                    ForgetStage::Related => self.redact_related(tx, page.plan).await?,
-                }
+                assert_eq!(page.stage, ForgetStage::Related);
+                assert!(page.plan.documents.is_empty() && page.plan.tasks.is_empty());
+                let _ = tx;
                 Ok(ForgetBatch {
                     affected: 0,
                     next: None,
@@ -184,21 +178,6 @@ async fn title_only_forget_hides_pending_decision_mirror_until_pruned() {
             _: &'a ForgetPlan,
         ) -> Reply<'a, bool> {
             Box::pin(async { Ok(true) })
-        }
-
-        fn redact_routine_receipts<'a>(
-            &'a self,
-            _: &'a mut PgWrite,
-            _: &'a [String],
-        ) -> Reply<'a, ()> {
-            panic!("no tasks")
-        }
-        fn redact_job_receipts<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Reply<'a, ()> {
-            panic!("no tasks")
-        }
-        fn redact_related<'a>(&'a self, _: &'a mut PgWrite, p: &'a ForgetPlan) -> Reply<'a, ()> {
-            assert!(p.documents.is_empty() && p.tasks.is_empty());
-            Box::pin(async { Ok(()) })
         }
     }
     isolated(|db|async move{
