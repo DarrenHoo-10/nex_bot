@@ -63,7 +63,7 @@ async fn context(wid: Uuid) -> WorkspaceContext {
 const SEED:&str="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','local-owner','active'),(app.current_wid(),'c','personal','local-owner','active'),(app.current_wid(),'d','personal','local-owner','active');
-INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'b','local-owner');";
+INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'b','local-owner'),(app.current_wid(),'c','local-owner'),(app.current_wid(),'d','local-owner');";
 
 struct Adapter;
 impl Runtime<PgWrite> for Adapter {
@@ -329,6 +329,18 @@ async fn retry_failures_report_and_broken_dispatch_is_isolated() {
         db.seed(&store, &ctx, &f, SEED).await;
         db.seed(&store,&ctx,&f,"INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
           SELECT app.current_wid(),id,id,id,'x','interval',60000,'UTC',0,NULL,1,1,'monitor' FROM app.bots;
+        INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+          VALUES(app.current_wid(),'c:t1','b','local-owner','open'),
+                (app.current_wid(),'c:t2','c','local-owner','open'),
+                (app.current_wid(),'c:t3','c','local-owner','open');
+        INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+          VALUES(app.current_wid(),'routine:t1','b','local-owner','c:t1','queued',1,100),
+                (app.current_wid(),'routine:t2','c','local-owner','c:t2','running',1,100),
+                (app.current_wid(),'routine:t3','c','local-owner','c:t3','queued',1,100);
+        INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+          SELECT wid,'run:'||id,id,'personal',owner_user_id,conversation_id,bot_id,'session',1,'host','model',1,'m','active',1 FROM app.tasks;
+        INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+          SELECT wid,id,id,'run:'||id,'personal',owner_user_id,conversation_id,bot_id,'session','entry',id,'routine.run','1','memory',bot_id,'{}','{}',repeat('a',64),'executing',1 FROM app.tasks;
         INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts,expires_at,retry_at)
           VALUES(app.current_wid(),'expired','b',1,1,'retrying','routine:t1',1,'retry','x','monitor','schedule',1,5,2,2),
           (app.current_wid(),'t2','c',1,2,'running','routine:t2',1,'retry','x','monitor','schedule',2,5,3,NULL),
@@ -411,7 +423,15 @@ async fn busy_dispatch_rolls_back_only_that_item_and_backs_off_after_commit() {
         let store = db.store().await;
         let f = ctx.claim(&store, &call()).await.expect("claim");
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store,&ctx,&f,"INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+        db.seed(&store,&ctx,&f,"INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+            VALUES(app.current_wid(),'c:busy','b','local-owner','open');
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+            VALUES(app.current_wid(),'t:busy','b','local-owner','c:busy','queued',1,100);
+            INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+            VALUES(app.current_wid(),'run:busy','t:busy','personal','local-owner','c:busy','b','session',1,'host','model',1,'m','active',1);
+            INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+            VALUES(app.current_wid(),'rolled-back','t:busy','run:busy','personal','local-owner','c:busy','b','session','entry','rolled-back','routine.run','1','memory','b','{}','{}',repeat('a',64),'executing',1);
+            INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
             SELECT app.current_wid(),id,id,CASE WHEN id='b' THEN 'busy' ELSE 'ok' END,'x','interval',60000,'UTC',1,10,1,1,'monitor' FROM app.bots WHERE id IN ('b','c');").await;
         for ms in [250, 500, 1000] {
             let mut tx = store.write(&ctx, &f).await.expect("write");
