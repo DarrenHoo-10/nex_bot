@@ -55,6 +55,7 @@ pub struct Application {
 const JOBS: &[&[http::jobs::Job]] = &[
     domains::sync_push::JOBS.split_at(1).0,
     domains::identity::JOBS,
+    domains::devices::JOBS.split_at(1).0,
     domains::models::JOBS,
 ];
 impl Application {
@@ -177,7 +178,6 @@ fn unavailable() -> http::UnavailableRoutes {
         (jobs::ROUTES, "D12 jobs / D08 runtime"),
         (groups::ROUTES, "D13 groups / D08 runtime"),
         (attachments::ROUTES, "D14 attachments / D25 quota"),
-        (devices::ROUTES, "D04 devices / D02 directory"),
         (dictation::ROUTES, "D05 dictation"),
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
@@ -261,10 +261,18 @@ fn unavailable() -> http::UnavailableRoutes {
         (Method::POST, "/api/client/push/unregister"),
         "D03 APNs / D02",
     );
-    map.insert(
-        (Method::POST, "/api/devices/phone"),
-        "D04 devices / D21 finance",
-    );
+    for path in [
+        "/api/node",
+        "/api/node/reconcile",
+        "/api/devices/claim",
+        "/api/devices/nexbot/status",
+        "/api/devices/nexbot/upgrade",
+    ] {
+        map.insert((Method::POST, path), "D04 node / release directory");
+    }
+    for path in ["/api/devices/hold-status", "/api/computer/stream"] {
+        map.insert((Method::GET, path), "D04 devices / D08 runtime");
+    }
     map
 }
 // Only the integration fixture supplies an already seeded store. An

@@ -614,7 +614,7 @@ async fn scenario(db: Database, end: End) {
         assert!(response.text().await.unwrap().contains("D25"));
     }
     for (path, domain) in [
-        ("/api/devices/phone", "D04"),
+        ("/api/node", "D04"),
         ("/api/cancel", "D08"),
         ("/api/cli-agents/attach", "D25"),
         ("/api/cli-agents/images", "D25"),

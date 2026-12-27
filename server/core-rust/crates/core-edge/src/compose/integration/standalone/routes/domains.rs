@@ -57,6 +57,7 @@ impl Pair<'_> {
         wid: Uuid,
         session: &str,
     ) {
+        self.devices(user, db, wid).await;
         self.bots(user, db, wid).await;
         self.models(user).await;
         self.cli(user).await;
@@ -339,5 +340,61 @@ impl Pair<'_> {
         .await
         .unwrap();
         assert_eq!(result, ["accepted", "cancelled"]);
+    }
+}
+
+impl Pair<'_> {
+    async fn devices(&mut self, user: (&str, &str), db: &Database, wid: Uuid) {
+        let path = "/api/devices";
+        let body = json!({"name":"Offline device","platform":"linux"});
+        let ((old, a), (new, b)) = tokio::join!(
+            request(&self.client, self.legacy, user.0, "POST", path, &body),
+            request(&self.client, self.rust, user.1, "POST", path, &body)
+        );
+        eprintln!("DOMAIN POST {path} {old} {new}");
+        assert_eq!((old, new), (200, 200));
+        for result in [&a, &b] {
+            for field in ["deviceId", "token"] {
+                assert!(result[field].as_str().is_some_and(|s| !s.is_empty()));
+            }
+        }
+        let id = b["deviceId"].as_str().unwrap();
+        for (op, fields) in [
+            ("binding", &["status", "tokenMatchesActive"][..]),
+            ("rename", &["ok", "name"]),
+            ("revoke", &["ok", "revoked"]),
+            ("binding", &["status", "tokenMatchesActive"]),
+        ] {
+            let path = format!("/api/devices/{op}");
+            let input = |v: &Value| match op {
+                "rename" => json!({"deviceId":v["deviceId"],"name":"Renamed"}),
+                "revoke" => json!({"id":v["deviceId"]}),
+                _ => json!({"id":v["deviceId"],"deviceToken":v["token"]}),
+            };
+            let (left, right) = (input(&a), input(&b));
+            let ((old, x), (new, y)) = tokio::join!(
+                request(&self.client, self.legacy, user.0, "POST", &path, &left),
+                request(&self.client, self.rust, user.1, "POST", &path, &right)
+            );
+            eprintln!("DOMAIN POST {path} {old} {new}");
+            assert_eq!((old, new), (200, 200), "{path}");
+            for field in fields {
+                assert!(
+                    x.get(field).is_some() && x.get(field) == y.get(field),
+                    "{op}/{field}"
+                );
+            }
+            if op == "revoke" {
+                assert_eq!(y["revoked"], true);
+            }
+        }
+        timeout(Duration::from_secs(15),async {
+            loop {
+                let removed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.directory_head WHERE target_wid=$1 AND kind='device' AND object_id=$2 AND digest IS NULL)")
+                    .bind(wid).bind(id).fetch_one(&db.admin).await.unwrap();
+                if removed {break}
+                sleep(Duration::from_millis(100)).await;
+            }
+        }).await.expect("G must receive revocation from W");
     }
 }

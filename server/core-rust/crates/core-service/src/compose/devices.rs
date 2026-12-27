@@ -23,18 +23,21 @@ pub(super) fn gateway(owner: Owner, links: Arc<Links>) -> Gateway {
                 local_node: false,
                 platform: None,
             }),
-            finance: blocked.clone(),
+            finance: Arc::new(core_store::domains::finance::FinanceSessions),
             runtime: blocked.clone(),
             views: blocked.clone(),
             wake: blocked.clone(),
-            auxiliary: blocked.clone(),
+            auxiliary: Arc::new(super::domains::identity::RemoteDirectory {
+                auth: links.auth.clone(),
+                nodes: blocked.clone(),
+            }),
             updates: blocked,
             cli: None,
         },
     )
 }
-// DCP must never acknowledge an execution or start an external effect
-// without the corresponding owner. Only handshake and liveness are enabled.
+// Device directory publication has its own D02 transport. Other
+// operations must fail before a remote action is reserved.
 struct Unavailable;
 impl Runtime<PgWrite> for Unavailable {
     fn task_label<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, String> {
@@ -81,11 +84,6 @@ impl Views<PgRead> for Unavailable {
         _: f64,
         _: f64,
     ) -> Pending<'a, Value> {
-        not_connected()
-    }
-}
-impl FinanceSessions<PgWrite> for Unavailable {
-    fn has_session<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
         not_connected()
     }
 }
