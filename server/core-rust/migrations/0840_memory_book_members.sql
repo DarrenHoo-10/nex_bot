@@ -29,6 +29,14 @@ BEGIN
  IF TG_OP='UPDATE' AND (NEW.wid,NEW.id,NEW.status,NEW.scope,NEW.bot_id,NEW.owner_user_id,NEW.workspace_id)
        IS NOT DISTINCT FROM (OLD.wid,OLD.id,OLD.status,OLD.scope,OLD.bot_id,OLD.owner_user_id,OLD.workspace_id)
  THEN RETURN NEW; END IF;
+ -- A workspace book's bot is attribution only. D26 increments the version
+ -- and timestamp when releasing it. Keep every ownership boundary fixed.
+ IF TG_OP='UPDATE' AND OLD.scope='workspace' AND NEW.scope='workspace'
+    AND OLD.status='active' AND NEW.status='active'
+    AND OLD.bot_id IS NOT NULL AND NEW.bot_id IS NULL
+    AND (OLD.wid,OLD.id,OLD.workspace_id,OLD.owner_user_id)
+      IS NOT DISTINCT FROM (NEW.wid,NEW.id,NEW.workspace_id,NEW.owner_user_id)
+ THEN RETURN NEW; END IF;
  IF EXISTS(SELECT FROM app.memory_documents d WHERE d.wid=OLD.wid AND d.book_id=OLD.id AND d.status='active')
  THEN RAISE EXCEPTION 'book has active memory pages' USING ERRCODE='23503'; END IF;
  IF TG_OP='DELETE' THEN RETURN OLD; END IF;
@@ -37,3 +45,18 @@ END $$;
 REVOKE EXECUTE ON FUNCTION app.memory_book_guard FROM PUBLIC;
 CREATE TRIGGER memory_keep_active_book BEFORE DELETE OR UPDATE OF wid,id,status,scope,bot_id,owner_user_id,workspace_id
  ON app.kb_books FOR EACH ROW EXECUTE FUNCTION app.memory_book_guard();
+
+-- The child guard and the authorized reader both compare bot_id. Normalize
+-- the old attribution after the parent change, in the same transaction.
+CREATE FUNCTION app.memory_release_book_pages() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ UPDATE app.memory_documents SET bot_id=NULL
+ WHERE wid=NEW.wid AND book_id=NEW.id AND status='active' AND scope='workspace'
+   AND workspace_id=NEW.workspace_id AND owner_user_id=NEW.owner_user_id AND bot_id=OLD.bot_id;
+ RETURN NULL;
+END $$;
+REVOKE EXECUTE ON FUNCTION app.memory_release_book_pages() FROM PUBLIC;
+CREATE TRIGGER memory_release_book_pages AFTER UPDATE OF bot_id ON app.kb_books
+ FOR EACH ROW WHEN (OLD.scope='workspace' AND NEW.scope='workspace'
+   AND OLD.status='active' AND NEW.status='active' AND OLD.bot_id IS NOT NULL AND NEW.bot_id IS NULL)
+ EXECUTE FUNCTION app.memory_release_book_pages();

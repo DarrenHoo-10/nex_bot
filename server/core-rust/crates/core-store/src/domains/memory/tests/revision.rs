@@ -396,3 +396,29 @@ async fn batch_edits_refresh_terms_and_remove_only_affected_vectors() {
         assert!(!leaked);
     }).await
 }
+
+#[tokio::test]
+async fn release_shared_book_preserves_visible_workspace_pages() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,bot_id,status,version,created_at,updated_at)
+          VALUES(app.current_wid(),'book','personal','fixture','book','shared','','workspace','a','active',1,1,1);
+          UPDATE app.memory_documents SET bot_id='a',book_id='book' WHERE id='doc'").await;
+        let bridge=LibraryBridge{wid:db.wid,gate:Arc::new(Gate(false))};
+        for set in ["bot_id='b'","bot_id=NULL,status='deleted'","bot_id=NULL,owner_user_id='other'","bot_id=NULL,scope='bot'"]{
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            let e=sqlx::query(&format!("UPDATE app.kb_books SET {set} WHERE id='book'")).execute(tx.connection()).await.unwrap_err();
+            assert_eq!(e.as_database_error().unwrap().code().as_deref(),Some("23503"));
+        }
+        db.seed(&store,&ctx,&fence,"UPDATE app.kb_books SET bot_id=NULL,version=version+1,updated_at=2 WHERE id='book'").await;
+        let mut read=store.read(&ctx).await.unwrap();
+        let docs=bridge.pages(&mut read,&["doc".into()]).await.unwrap();
+        assert_eq!(docs.len(),1);
+        assert_eq!(docs[0].page.content,"secret body");
+        assert_eq!(docs[0].book_id.as_deref(),Some("book"));
+        assert!(docs[0].bot_id.is_none());
+    }).await;
+}
