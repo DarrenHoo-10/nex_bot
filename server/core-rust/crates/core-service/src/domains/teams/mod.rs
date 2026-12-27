@@ -32,6 +32,46 @@ pub async fn team_frame(
  Err(_)=>call.reply(&json!({"ok":false,"status":"unknown","uncertain":true,"error":format!("持久幂等收据不可用（requestId: {}），已拒绝执行写入；请稍后运行 `nex status` 核对。",call.request().unwrap_or_default())}))
  }
 }
+// A caller can wait on the workflow lock while its device is replaced.
+// Re-read the synchronous D25 view after acquisition without doing device IO.
+fn current_directory(
+    state: &AppState,
+    ctx: &WorkspaceContext,
+    facts: &Snapshot,
+) -> Result<Snapshot> {
+    refresh_caller(facts, state.service::<Teams>()?.0.snapshot(ctx)?)
+}
+
+fn refresh_caller(facts: &Snapshot, current: Snapshot) -> Result<Snapshot> {
+    let caller = current
+        .sessions
+        .get(&facts.key)
+        .ok_or(core_domain::CoreError::Forbidden)?;
+    let generation = facts.generation.ok_or(core_domain::CoreError::Forbidden)?;
+    if !facts.current_link
+        || caller["generation"] != json!(generation)
+        || caller["online"] != true
+        || caller["synced"] != true
+        || caller["state"] == "stopped"
+        || caller["archived"] == true
+        || caller["hidden"] == true
+        || facts.sessions.get(&facts.key).is_none_or(|before| {
+            before["generation"] != caller["generation"]
+                || before["sessionGeneration"] != caller["sessionGeneration"]
+                || before["accountId"] != caller["accountId"]
+        })
+    {
+        return Err(core_domain::CoreError::Forbidden);
+    }
+    Ok(Snapshot {
+        sessions: current.sessions,
+        devices: current.devices,
+        synced: current.synced,
+        automation_paused: current.automation_paused,
+        ..facts.clone()
+    })
+}
+
 async fn handle(
     state: &AppState,
     ctx: &WorkspaceContext,
@@ -41,10 +81,22 @@ async fn handle(
 ) -> Result<Value> {
     let cipher = state.service::<WorkspaceCipher>()?;
     if core_domain::domains::teams::read_only(&call.command) {
-        return state
-            .store()?
-            .read(ctx)
-            .await?
+        let store = state.store()?;
+        let mut read = store.read(ctx).await?;
+        let current;
+        let facts = if read.team_revival_needed(call, facts).await? {
+            drop(read);
+            let mut tx = store.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
+            current = current_directory(state, ctx, facts)?;
+            tx.team_revive_self(call, &current).await?;
+            tx.commit().await?;
+            read = store.read(ctx).await?;
+            &current
+        } else {
+            facts
+        };
+        return read
             .team_read(call, facts, &cipher, fence.owner_boot())
             .await;
     }
@@ -74,6 +126,16 @@ async fn handle(
         facts
     };
     let mut tx = state.store()?.write(ctx, fence).await?;
+    tx.lock_workflow().await?;
+    let current;
+    let facts = if matches!(call.command.as_str(), "send" | "reply")
+        || tx.team_revival_needed(call, facts).await?
+    {
+        current = current_directory(state, ctx, facts)?;
+        &current
+    } else {
+        facts
+    };
     let mut result = tx.team_call(call, facts, &cipher).await?;
     tx.commit().await?;
     if result["uncertain"] == true
@@ -138,6 +200,14 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
             tx.lock_workflow().await?;
             tx.recover_effects().await?;
+            let current = sessions.0.snapshot(&run.context)?;
+            if current.generation != facts.generation || current.sessions != facts.sessions {
+                facts.probes.clear();
+            }
+            facts = Snapshot {
+                probes: facts.probes,
+                ..current
+            };
             let more = tx.team_sweep(&cipher, &facts).await?;
             tx.commit().await?;
             let store = run.state.store()?;
@@ -174,3 +244,46 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
         })
     },
 }];
+
+#[cfg(test)]
+mod revival_tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn recheck_caller_after_workflow_wait_rejects_replacement_and_account_change() {
+        let socket = Uuid::new_v4();
+        let key = "dev:pi:worker";
+        let session = json!({"generation":socket,"sessionGeneration":Uuid::new_v4(),
+            "accountId":"owner","online":true,"synced":true,"state":"running"});
+        let captured = Snapshot {
+            generation: Some(socket),
+            current_link: true,
+            key: key.into(),
+            sessions: [(key.to_owned(), session)].into(),
+            ..Default::default()
+        };
+        for (field, value) in [
+            ("generation", json!(Uuid::new_v4())),
+            ("sessionGeneration", json!(Uuid::new_v4())),
+            ("accountId", json!("other")),
+            ("online", json!(false)),
+            ("synced", json!(false)),
+            ("state", json!("stopped")),
+        ] {
+            let mut now = captured.clone();
+            now.sessions.get_mut(key).unwrap()[field] = value;
+            assert!(refresh_caller(&captured, now).is_err(), "{field}");
+        }
+        let mut now = captured.clone();
+        now.sessions.get_mut(key).unwrap()["state"] = json!("idle");
+        assert_eq!(
+            refresh_caller(&captured, now).unwrap().sessions[key]["state"],
+            "idle"
+        );
+        let mut absent = captured.clone();
+        absent.sessions.clear();
+        assert!(refresh_caller(&absent, captured.clone()).is_err());
+        assert!(refresh_caller(&captured, absent).is_err());
+    }
+}
