@@ -192,3 +192,45 @@ impl Registration for UpgradeProgress<'_> {
         tx.device_upgrade(device, Some(&state)).await
     }
 }
+
+// The D04 integration fixture uses the actual fenced transaction, tool table
+// and constraints. D08 owns the production transition and reconciliation.
+#[cfg(feature = "test-support")]
+impl PgWrite {
+    pub async fn fixture_store_tool_result(
+        &mut self,
+        proof: &ReceiptProof<'_>,
+        masked: MaskedResult<'_>,
+    ) -> Result<Settled> {
+        let w = self.context().wid();
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.tool_calls WHERE wid=$1 AND id=$2)")
+                .bind(w)
+                .bind(proof.id)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+        if !exists {
+            return Ok(Settled::Kept);
+        }
+        let stored = sqlx::query(
+            "UPDATE app.tool_calls SET status=$5,result_hash=$6,result_json=$7,version=version+1
+             WHERE wid=$1 AND id=$2 AND target_kind='device' AND target_id=$3 AND argument_hash=$4
+               AND status IN ('executing','unknown') AND result_hash IS NULL",
+        )
+        .bind(w)
+        .bind(proof.id)
+        .bind(proof.device)
+        .bind(proof.digest)
+        .bind(if proof.failed { "failed" } else { "succeeded" })
+        .bind(masked.digest)
+        .bind(masked.json)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        if stored.rows_affected() != 1 {
+            return Err(CoreError::Conflict);
+        }
+        Ok(Settled::InTool)
+    }
+}

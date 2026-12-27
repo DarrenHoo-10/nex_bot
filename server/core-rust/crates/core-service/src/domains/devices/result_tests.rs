@@ -8,6 +8,22 @@ use core_store::{
     postgres::PgStore,
 };
 
+const TOOL: &str = "
+    INSERT INTO app.users VALUES(app.current_wid(),'u','active');
+    INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','u','active');
+    INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'c','b','u','open');
+    INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+        VALUES(app.current_wid(),'task','b','u','c','running',1,100,'w');
+    INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+        run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+        VALUES(app.current_wid(),'run','task','w','u','c','b','session',1,'host','model',1,'m','active',1);
+    INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+        assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,
+        canonical_envelope,argument_hash,status,created_at)
+        SELECT d.wid,d.id,p.task_id,'run',d.workspace_id,d.owner_user_id,p.conversation_id,d.bot_id,'session',
+            'entry',d.id,p.tool,'1','device',d.device_id,'{}','{}',p.argument_hash,'executing',1
+        FROM app.device_calls d JOIN app.device_dispatch p USING(wid,id);";
+
 pub(super) fn vault_key() -> VaultKey {
     VaultKey::from_root(&[71; 32], None).unwrap()
 }
@@ -83,6 +99,16 @@ async fn large_device_receipt_stays_well_inside_the_write_limit() {
           .fetch_one(&db.admin).await.unwrap();
         assert_eq!(len as usize, size + "\"[已隐藏]\"".len());
         assert!(redacted);
+        let body = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .device_call_result(&owner(), &link.device, "large")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.len(), len as usize);
+        assert!(body.ends_with("[已隐藏]\""));
         // Masking used to run in here and took up to 13 s. Storing the body
         // depends on the disk: 0.16 s on one machine, 0.32 s on another.
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
@@ -98,6 +124,7 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let (fixture, link) = pending_call(&store, &ctx, &f, &"a".repeat(64), "rotated").await;
+        db.seed(&store, &ctx, &f, TOOL).await;
         let data = json!({"text":"private-value"});
         let proof = ReceiptProof {
             id: "rotated",
@@ -122,6 +149,16 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
             })
         ));
         assert_eq!(fixture.count.load(Ordering::SeqCst), 0);
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT d.received_at IS NULL AND d.result_json IS NULL
+            AND d.result_hash IS NULL AND d.wire_hash IS NULL AND t.status='executing'
+            AND t.result_json IS NULL AND t.result_hash IS NULL
+            FROM app.device_calls d JOIN app.tool_calls t USING(wid,id) WHERE d.id='rotated'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(untouched);
         let app = device_app(&store, &ctx, &link.device);
         // Hold a real vault edit uncommitted. Once registration is waiting
         // for its workflow lock, preparation must have read the older key.
@@ -153,13 +190,162 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
             rotate
         );
         assert_eq!(outcome.unwrap(), ReceiptStatus::Settled);
-        let stored: String =
-            sqlx::query_scalar("SELECT result_json FROM app.device_calls WHERE id='rotated'")
-                .fetch_one(&db.admin)
-                .await
-                .unwrap();
+        let stored = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .device_call_result(&owner(), &link.device, "rotated")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stored, r#"{"text":"[已隐藏]"}"#);
         assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn tool_owns_one_large_body_and_duplicate_ack_reuses_the_digest() {
+    async fn run(db: Database) {
+        // One runtime connection also proves that the read snapshot has
+        // been returned before registration can begin.
+        let store = db.single_store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (fixture, link) = pending_call(&store, &ctx, &f, &"a".repeat(64), "tool").await;
+        db.seed(&store, &ctx, &f, TOOL).await;
+        let secret = "A".repeat(1023) + "B";
+        add_mask(&store, &ctx, &f, &secret).await;
+        let size = 35 * 1024 * 1024;
+        let body = format!(r#""{}{}""#, "A".repeat(size), secret);
+        let wire = hash(&body);
+        let message = format!(
+            r#"{{"type":"result","callId":"tool","argumentHash":"{}","resultHash":"{wire}","result":{body}}}"#,
+            hash("{}")
+        );
+        drop(body);
+        let received = std::time::Instant::now();
+        let (mut frame, meta) = tokio::task::spawn_blocking(move || dcp::decode_frame(&message))
+            .await
+            .unwrap()
+            .unwrap();
+        let (id, digest, wire, failed) = meta.unwrap();
+        let proof = ReceiptProof {
+            id: &id,
+            device: &link.device,
+            digest: &digest,
+            wire_hash: &wire,
+            failed,
+        };
+        let result = prepared(&store, &ctx, frame["result"].take()).await;
+        let receipt = DeviceReceipt {
+            link: &link,
+            proof: &proof,
+            result: &result,
+            runtime: &fixture,
+        };
+        let writing = std::time::Instant::now();
+        let status = store.register_result(&ctx, &f, &receipt).await.unwrap();
+        let elapsed = writing.elapsed();
+        eprintln!(
+            "D04 tool 35 MiB receive through commit {:?}, registration including commit {elapsed:?}",
+            received.elapsed()
+        );
+        assert_eq!(status, ReceiptStatus::Settled);
+        assert_eq!(
+            store.register_result(&ctx, &f, &receipt).await.unwrap(),
+            ReceiptStatus::Settled
+        );
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
+        let (single,stored_hash):(bool,String)=sqlx::query_as("SELECT d.result_in_tool AND d.result_json='null'
+             AND d.result_hash=t.result_hash AND d.wire_hash=$1 AND t.status='succeeded' AND t.version=2
+             AND t.result_json IS NOT NULL, d.result_hash FROM app.device_calls d JOIN app.tool_calls t USING(wid,id)
+             WHERE d.id='tool'").bind(&wire).fetch_one(&db.admin).await.unwrap();
+        assert!(single);
+        let mut read = store.read(&ctx).await.unwrap();
+        let json = read
+            .device_call_result(&owner(), &link.device, "tool")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(json.len(), size + "\"[已隐藏]\"".len());
+        assert!(json.ends_with("[已隐藏]\""));
+        assert_eq!(hash(&json), stored_hash);
+        assert_ne!(wire, stored_hash);
+        assert!(
+            read.device_call_result(&owner(), "wrong", "tool")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn stopped_task_receipt_settles_once_without_reopening_the_task() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (fixture, link) = pending_call(&store, &ctx, &f, &"b".repeat(64), "stopped").await;
+        db.seed(&store, &ctx, &f, TOOL).await;
+        let app = device_app(&store, &ctx, &link.device);
+        Gateway::cancel_task(&app, &ctx, &f, "task").await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.tasks SET status='cancelled',ended_at=2 WHERE id='task';
+            UPDATE app.task_runs SET status='interrupted',ended_at=2 WHERE id='run';
+            UPDATE app.tool_calls SET status='unknown' WHERE id='stopped';",
+        )
+        .await;
+        let proof = ReceiptProof {
+            id: "stopped",
+            device: &link.device,
+            digest: &hash("{}"),
+            wire_hash: &hash(r#"{"2":1,"z":0}"#),
+            failed: true,
+        };
+        for _ in 0..2 {
+            dcp::register_device_result(
+                &app,
+                &ctx,
+                &f,
+                &link,
+                &proof,
+                json!({"z":-0.0,"2":1.0}),
+                &fixture,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
+        let settled: bool = sqlx::query_scalar(
+            "SELECT d.status='failed' AND d.result_in_tool AND d.result_json='null'
+          AND t.status='failed' AND t.version=2 AND t.result_hash=d.result_hash
+          AND a.status='cancelled' AND a.ended_at=2 AND r.decision='matched_receipt'
+          FROM app.device_calls d JOIN app.tool_calls t USING(wid,id)
+          JOIN app.tasks a ON a.wid=t.wid AND a.id=t.task_id
+          JOIN app.device_receipt_reviews r ON r.wid=d.wid AND r.call_id=d.id WHERE d.id='stopped'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(settled);
+        let body = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .device_call_result(&owner(), &link.device, "stopped")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body, r#"{"2":1,"z":0}"#);
     }
     isolated(run).await;
 }

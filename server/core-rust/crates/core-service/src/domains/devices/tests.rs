@@ -89,13 +89,13 @@ impl Runtime<PgWrite> for Fixture {
     }
     fn settle<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a ReceiptProof<'a>,
-        _: MaskedResult<'a>,
+        tx: &'a mut PgWrite,
+        proof: &'a ReceiptProof<'a>,
+        masked: MaskedResult<'a>,
     ) -> Pending<'a, Settled> {
         Box::pin(async move {
             self.count.fetch_add(1, Ordering::SeqCst);
-            Ok(Settled::Kept)
+            tx.fixture_store_tool_result(proof, masked).await
         })
     }
     fn reviewed<'a>(

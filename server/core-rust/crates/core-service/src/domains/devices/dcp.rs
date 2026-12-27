@@ -723,7 +723,7 @@ pub(super) async fn register_device_result(
 }
 
 type DecodedReceipt = (String, String, String, bool);
-fn decode_frame(text: &str) -> Result<(Value, Option<DecodedReceipt>)> {
+pub(super) fn decode_frame(text: &str) -> Result<(Value, Option<DecodedReceipt>)> {
     let value: Value = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
     let receipt = if value["type"] == "result" {
         let receipt: Receipt = serde_json::from_str(text).map_err(|_| CoreError::Invalid)?;
