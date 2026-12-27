@@ -158,3 +158,82 @@ async fn worker_completion_preserves_the_authoritative_device_receipt() {
         assert_eq!(d.store.register_result(&d.ctx,&d.fence,&receipt).await,Err(CoreError::InputMismatch));
     }).await;
 }
+
+#[tokio::test]
+async fn stopped_device_exec_accepts_the_receipt_before_lease_expiry() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (run, intent) = proposal(&d, "device.exec").await;
+        let mut tx = d.tx().await;
+        assert!(matches!(
+            tx.propose(&run, &intent, &Fake).await.unwrap(),
+            Reply::Pending(PendingState::Approval)
+        ));
+        tx.interrupt_run(&run, RunOutcome::AwaitingApproval, &Fake)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = d.tx().await;
+        tx.lock_workflow().await.unwrap();
+        let pending = tx.operation("call").await.unwrap();
+        tx.decide_tool("call", &pending.hash, pending.version, true)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let _ = d.claim(false).await;
+        let mut tx = d.tx().await;
+        tx.lock_workflow().await.unwrap();
+        let attempt = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
+        let op = tx.begin_effect(&attempt, &Fake).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let raw = r#"{"result":"device reply"}"#;
+        let wire = hash(&devices::device_result_json(raw).unwrap());
+        let p = proof(&op, &wire);
+        let key = VaultKey::from_root(&[1; 32], None).unwrap();
+        let prepared = outside(&d, &key, &p, raw).await;
+        let mut tx = d.tx().await;
+        tx.stop_tasks(std::slice::from_ref(&op.task), "stop", &Local)
+            .await
+            .unwrap();
+        let before: bool = sqlx::query_scalar(
+            "SELECT c.status='executing' AND o.state='sending' AND o.claim_until>clock_timestamp()
+            FROM app.tool_calls c JOIN app.outbox o USING(effect_key)",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(before);
+        tx.commit().await.unwrap();
+        let stopped: bool = sqlx::query_scalar(
+            "SELECT c.status='unknown' AND o.state='unknown' AND o.claim_until IS NULL
+            FROM app.tool_calls c JOIN app.outbox o USING(effect_key)",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        let mut tx = d.tx().await;
+        assert_eq!(
+            prepared.settle(&mut tx, &p).await,
+            Ok(DeviceSettlement::Shared)
+        );
+        assert!(stopped);
+        assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
+        tx.commit().await.unwrap();
+        let mut tx = d.tx().await;
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        tx.commit().await.unwrap();
+        let ok: bool = sqlx::query_scalar(
+            "SELECT (SELECT state='sent' AND attempts=1 AND attempt_id=$1 FROM app.outbox)
+            AND (SELECT status='succeeded' AND result_hash=$2 FROM app.tool_calls)
+            AND (SELECT count(*)=1 FROM app.call_reconciliations)
+            AND (SELECT status='cancelled' AND ended_at IS NOT NULL FROM app.tasks)",
+        )
+        .bind(attempt.attempt_id)
+        .bind(prepared.result_hash())
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(ok);
+    })
+    .await;
+}
