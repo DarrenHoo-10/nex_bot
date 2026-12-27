@@ -54,7 +54,9 @@ pub(super) struct Services {
     pub bots: Arc<domains::teams::BotTeams>,
     pub cli_sender: Arc<dyn ConfirmedCliSender>,
     pub files: Arc<domains::attachments::Files>,
-    pub stock: Option<Arc<dyn CliStock>>,
+    pub(super) finance: Option<std::sync::Weak<domains::finance::Finance>>,
+    #[cfg(test)]
+    pub(super) stock_fixture: Option<Arc<dyn CliStock>>,
 }
 
 pub(super) trait CliStock: Send + Sync {

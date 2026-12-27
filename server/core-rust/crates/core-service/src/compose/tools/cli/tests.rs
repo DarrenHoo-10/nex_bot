@@ -186,7 +186,20 @@ impl ConfirmedCliSender for MockCliSender {
 }
 
 #[derive(Default)]
-struct StockFixture(std::sync::OnceLock<(PgStore, WorkspaceContext, Uuid)>);
+struct StockFixture {
+    authority: std::sync::OnceLock<(PgStore, WorkspaceContext, Uuid)>,
+    gates: Mutex<VecDeque<Option<Arc<Barrier>>>>,
+}
+impl StockFixture {
+    fn pause_recheck(&self) -> Arc<Barrier> {
+        let gate = Arc::new(Barrier::default());
+        self.gates
+            .lock()
+            .unwrap()
+            .extend([None, Some(gate.clone())]);
+        gate
+    }
+}
 impl CliStock for StockFixture {
     fn active<'a>(
         &'a self,
@@ -196,13 +209,17 @@ impl CliStock for StockFixture {
     ) -> Pending<'a, ()> {
         Box::pin(async move {
             use core_store::ReadTx;
-            let (edge, authority, primary) = self.0.get().ok_or(CoreError::Forbidden)?;
+            let (edge, authority, primary) = self.authority.get().ok_or(CoreError::Forbidden)?;
             let mut w = store.read(job).await?;
             let wid = w.context().wid();
             let binding = w.finance_session(&facts.session).await?;
             drop(w);
             if wid != *primary || facts.instance != "inst-1" || !facts.matches(&binding) {
                 return Err(CoreError::Forbidden);
+            }
+            let gate = self.gates.lock().unwrap().pop_front().flatten();
+            if let Some(gate) = gate {
+                gate.stop().await;
             }
             // Replace only transport. Use the real G identity and revocation checks.
             edge.read(authority)
@@ -295,7 +312,8 @@ impl Harness {
         let stock = Arc::new(StockFixture::default());
         registry
             .bind(Services {
-                stock: Some(stock.clone()),
+                finance: None,
+                stock_fixture: Some(stock.clone()),
                 store: store.clone(),
                 job: job.clone(),
                 workspace: workspace_arc.clone(),
@@ -642,6 +660,16 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
         assert_eq!(out["sessions"][0]["key"], "dev-1:pi:grpa");
         assert!(out["sessions"][0].get("waitingFor").is_none());
 
+        let rule=h.registry.rule("cli.list").unwrap();
+        assert!(rule.remote);
+        assert_eq!((rule.scope,rule.gate),(ToolScope::Task,ToolGate::Direct));
+        assert!(!h.registry.rule("cli.status").unwrap().remote);
+        let mut no_finance=h.registry.services().unwrap().clone();
+        no_finance.stock_fixture=None;
+        let private=super::list(&no_finance,&priv_op,&call()).await.unwrap();
+        assert_eq!(private["sessions"][0]["key"],"dev-1:pi:priv");
+        assert_eq!(super::list(&no_finance,&grp_op,&call()).await.unwrap(),out);
+
         // Group-A non-lead member is rejected.
         h.seed_group("grp-a", "bot-a", "bot-b", "root-a", "msg-a", "del-b", "task-grpb", "bot-b", "conv-grpb").await;
         let non_lead = h
@@ -713,12 +741,15 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
         let mut tx=edge.write(&authority,&fence).await.unwrap();
         tx.finance_issue("fin-sess",&hash("synthetic-session"),&json!({"issuer":"test","subject":"owner","expiresAt":9999999999999_i64}),primary).await.unwrap();
         tx.commit().await.unwrap();
-        assert!(h.stock.0.set((edge.clone(),authority.clone(),primary)).is_ok());
+        assert!(h.stock.authority.set((edge.clone(),authority.clone(),primary)).is_ok());
         h.seed("DO $$ BEGIN IF EXISTS (SELECT FROM app.user_sessions WHERE id='fin-sess') THEN RAISE EXCEPTION 'unexpected native projection'; END IF; END $$;
             INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at)
               VALUES(app.current_wid(),'d-fin','bot-fin','dev-1:pi:priv','conv-fin','private','running',1,1,1);").await;
         let allowed=h.run_local("bot-fin","conv-fin","fin-sess",&fin_op).await.unwrap();
         assert_eq!(allowed["total"],1);
+        assert_eq!(super::list(&no_finance,&fin_op,&call()).await.unwrap_err(),CoreError::Forbidden);
+        no_finance.finance=Some(std::sync::Weak::new());
+        assert_eq!(super::list(&no_finance,&fin_op,&call()).await.unwrap_err(),CoreError::Forbidden);
         let status=h.seed_task_and_call("bot-fin","conv-fin","task-fin","fin-sess","call-fin-status","cli.status",&json!({"action":"cli.status"}),Some("owner")).await;
         assert_eq!(h.run_local("bot-fin","conv-fin","fin-sess",&status).await.unwrap()["dispatches"],json!([]));
         // The signed Stock session is inherited from the verified origin task.
@@ -730,7 +761,44 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
         h.seed("UPDATE app.personal_connectors SET enabled=0 WHERE id='conn-f'").await;
         assert!(matches!(h.registry.dispatch(&child,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
         h.seed("UPDATE app.personal_connectors SET enabled=1 WHERE id='conn-f'").await;
-        h.db.seed(&edge,&authority,&fence,"UPDATE control.user_sessions SET revoked_at=2 WHERE id='fin-sess' AND protocol='local'").await;
+        // W may change while G verifies the post-read snapshot. A valid replacement
+        // generation cannot complete the old one, even with the same tool call.
+        for sql in [
+            "UPDATE app.personal_connectors SET version=version+1 WHERE id='conn-f'",
+            "UPDATE app.task_runs SET status='ended',ended_at=2 WHERE id='run-task-fin';
+             INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+             VALUES(app.current_wid(),'replacement','task-fin','personal','local-owner','conv-fin','bot-fin','rt-task-fin',2,'worker','conn',1,'model','active',3);
+             UPDATE app.tasks SET run_generation=2 WHERE id='task-fin';
+             UPDATE app.run_lease SET run_id='replacement',generation=2,checkpoint_id='replacement' WHERE task_id='task-fin';
+             UPDATE app.tool_calls SET delivery_run='replacement' WHERE id='call-list-fin'",
+        ] {
+            let gate=h.stock.pause_recheck();
+            let ctx=call();
+            let (res,())=tokio::join!(h.registry.dispatch(&fin_op,&ctx),async{
+                gate.wait().await;
+                h.seed(sql).await;
+                gate.resume.notify_one();
+            });
+            assert!(matches!(res.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed && r.result.get("sessions").is_none()));
+            assert_eq!(super::list(h.registry.services().unwrap(),&fin_op,&call()).await.unwrap()["total"],1);
+        }
+        let gate=h.stock.pause_recheck();
+        let ctx=call();
+        let (res,())=tokio::join!(h.registry.dispatch(&fin_op,&ctx),async{
+            gate.wait().await;
+            h.seed("UPDATE app.cli_agent_sessions SET hidden=1 WHERE key='dev-1:pi:priv'").await;
+            gate.resume.notify_one();
+        });
+        assert!(matches!(res.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Succeeded && r.result["sessions"]==json!([]) && r.result["total"]==0));
+        h.seed("UPDATE app.cli_agent_sessions SET hidden=0 WHERE key='dev-1:pi:priv'").await;
+        let gate=h.stock.pause_recheck();
+        let ctx=call();
+        let (res,())=tokio::join!(h.registry.dispatch(&fin_op,&ctx),async{
+            gate.wait().await;
+            h.db.seed(&edge,&authority,&fence,"UPDATE control.user_sessions SET revoked_at=2 WHERE id='fin-sess' AND protocol='local'").await;
+            gate.resume.notify_one();
+        });
+        assert!(matches!(res.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed && r.result.get("sessions").is_none()));
         assert_eq!(h.run_local("bot-fin","conv-fin","fin-sess",&fin_op).await.unwrap_err(),CoreError::Forbidden);
     })
     .await;

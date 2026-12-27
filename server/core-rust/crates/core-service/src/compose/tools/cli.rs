@@ -4,7 +4,10 @@
 //! - `cli.start`, `cli.send`, `cli.review`, `cli.approve`, `cli.interrupt`:
 //!   `Remote` handlers wired to D23/D25 and `ConfirmedCliSender::cli_send_confirmed`.
 use super::*;
-use core_store::{Store, WriteTx, domains::teams::BotFinance};
+use core_store::{
+    Store, WriteTx,
+    domains::teams::{BotCallInfo, BotFinance, BotListScope},
+};
 
 async fn finance_proof(
     services: &Services,
@@ -19,7 +22,10 @@ async fn finance_proof(
         .bot_finance(&op.task)
         .await?;
     if let Some(facts) = proof.as_ref() {
-        let verifier = services.stock.as_ref().ok_or(CoreError::Forbidden)?;
+        let verifier = services.finance.as_ref().map(|f| f as &dyn CliStock);
+        #[cfg(test)]
+        let verifier = verifier.or(services.stock_fixture.as_deref());
+        let verifier = verifier.ok_or(CoreError::Forbidden)?;
         tokio::select! {
             biased;
             _=call.cancel.cancelled()=>return Err(CoreError::Busy),
@@ -93,15 +99,42 @@ fn handle_list<'a>(
 async fn list(services: &Services, op: &Operation, call: &Call) -> Result<Value> {
     let v = Value::Object(op.args.clone());
     args::validate_cli_tool_args("cli.list", &v)?;
-    let proof = finance_proof(services, op, call).await?;
-    let fence = services.job.claim(&services.store, call).await?;
-    let mut tx = services.store.write(&services.job, &fence).await?;
-    tx.lock_workflow().await?;
-    let info = dispatch::locked_call(services, &mut tx, op, None, proof.as_ref()).await?;
     let only = v["deviceId"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let (info, scope, mut stored) = list_snapshot(services, op, call, only, None).await?;
+    let scope = if info.finance.is_some() {
+        // The first transaction is closed before asking G again. Re-read W under
+        // the original caller and run. Never publish a stale or newly widened list.
+        let (_, current, mut fresh) = list_snapshot(services, op, call, only, Some(&info)).await?;
+        let allowed: std::collections::HashSet<_> = stored
+            .iter()
+            .filter(|s| list_visible(s, &scope, only))
+            .filter_map(|s| s["key"].as_str())
+            .collect();
+        fresh.retain(|s| s["key"].as_str().is_some_and(|key| allowed.contains(key)));
+        stored = fresh;
+        current
+    } else {
+        scope
+    };
+    let live = services.hub.team_snapshot(&services.job)?;
+    Ok(format_list(&info, &scope, only, stored, &live))
+}
+
+async fn list_snapshot(
+    services: &Services,
+    op: &Operation,
+    call: &Call,
+    only: Option<&str>,
+    prior: Option<&BotCallInfo>,
+) -> Result<(BotCallInfo, BotListScope, Vec<Value>)> {
+    let proof = finance_proof(services, op, call).await?;
+    let fence = services.job.claim(&services.store, call).await?;
+    let mut tx = services.store.write(&services.job, &fence).await?;
+    tx.lock_workflow().await?;
+    let info = dispatch::locked_call(services, &mut tx, op, prior, proof.as_ref()).await?;
     let scope = tx
         .team_bot_list_scope(
             &services.workspace.bridge(),
@@ -111,12 +144,33 @@ async fn list(services: &Services, op: &Operation, call: &Call) -> Result<Value>
             proof.as_ref(),
         )
         .await?;
-    let mut stored = tx.cli_list(None).await?;
+    let stored = tx.cli_list(None).await?;
     tx.commit().await?;
-    let live = services.hub.team_snapshot(&services.job)?;
+    Ok((info, scope, stored))
+}
+
+fn list_visible(s: &Value, scope: &BotListScope, only: Option<&str>) -> bool {
+    s["hidden"] != true
+        && s["archived"] != true
+        && only.is_none_or(|d| s["deviceId"] == d)
+        && s["key"]
+            .as_str()
+            .is_some_and(|k| scope.scoped_keys.contains(k) == scope.group_id.is_some())
+}
+
+fn format_list(
+    info: &BotCallInfo,
+    scope: &BotListScope,
+    only: Option<&str>,
+    mut stored: Vec<Value>,
+    live: &Value,
+) -> Value {
     let live_sessions = live["sessions"].as_object();
     let live_devices = live["devices"].as_array();
     for s in &mut stored {
+        if s["hidden"] == true || s["archived"] == true {
+            continue;
+        }
         let dev = s["deviceId"].as_str().unwrap_or("");
         let online =
             live_devices.is_some_and(|ds| ds.iter().any(|d| d["id"] == dev && d["online"] == true));
@@ -145,14 +199,7 @@ async fn list(services: &Services, op: &Operation, call: &Call) -> Result<Value>
     let in_group = scope.group_id.is_some();
     let visible: Vec<&Value> = stored
         .iter()
-        .filter(|s| {
-            s["hidden"] != true
-                && s["archived"] != true
-                && only.is_none_or(|d| s["deviceId"] == d)
-                && s["key"]
-                    .as_str()
-                    .is_some_and(|k| scope.scoped_keys.contains(k) == in_group)
-        })
+        .filter(|s| list_visible(s, scope, only))
         .collect();
     let total = visible.len();
     let sessions: Vec<Value> = visible
@@ -224,7 +271,7 @@ async fn list(services: &Services, op: &Operation, call: &Call) -> Result<Value>
     if !active_defaults.is_empty() {
         out["defaults"] = active_defaults.to_json();
     }
-    Ok(out)
+    out
 }
 
 fn handle_start<'a>(

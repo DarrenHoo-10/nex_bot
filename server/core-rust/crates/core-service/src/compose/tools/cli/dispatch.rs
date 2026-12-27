@@ -234,7 +234,9 @@ pub(super) async fn locked_call(
     let port = services.workspace.bridge();
     let info = tx.team_bot_call_info(&port, &op.call_id, proof).await?;
     if prior.is_some_and(|old| {
-        old.group_id != info.group_id
+        old.delivery_run != info.delivery_run
+            || old.generation != info.generation
+            || old.group_id != info.group_id
             || old.finance.as_ref() != proof
             || old.bot_id != info.bot_id
             || old.conversation_id != info.conversation_id

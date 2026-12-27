@@ -19,6 +19,7 @@ pub struct BotFinance {
     pub session: String,
     pub instance: String,
     stamp: String,
+    lineage: Vec<String>,
     version: i64,
 }
 impl BotFinance {
@@ -65,6 +66,7 @@ impl<M: Send> PgTx<M> {
         let binding = self.finance_session(session).await?;
         Ok(BotFinance {
             session: session.clone(),
+            lineage: ids,
             instance,
             version,
             stamp: core_domain::legacy_digest::hash(&binding.to_string()),
@@ -74,6 +76,8 @@ impl<M: Send> PgTx<M> {
 
 pub struct BotCallInfo {
     pub finance: Option<BotFinance>,
+    pub delivery_run: String,
+    pub generation: i64,
     pub bot_id: String,
     pub bot_name: String,
     pub conversation_id: String,
@@ -191,6 +195,7 @@ impl PgWrite {
             "SELECT jsonb_build_object(
                 'botId',c.bot_id,'botName',b.name,'conversationId',c.conversation_id,
                 'taskId',c.task_id,'sessionId',t.authorized_session_id,
+                'deliveryRun',l.run_id,'generation',l.generation,
                 'objective',t.objective,'jobTitle',j.title,
                 'callStatus',c.status,'action',c.tool_name,'taskStatus',t.status,'endedAt',t.ended_at
              )
@@ -260,6 +265,8 @@ impl PgWrite {
         let team_settings = self.team_settings().await?;
         Ok(BotCallInfo {
             finance: proof.cloned(),
+            delivery_run: s(&row, "deliveryRun").to_owned(),
+            generation: row["generation"].as_i64().ok_or(CoreError::Forbidden)?,
             bot_id: s(&row, "botId").to_owned(),
             bot_name: s(&row, "botName").to_owned(),
             conversation_id,
