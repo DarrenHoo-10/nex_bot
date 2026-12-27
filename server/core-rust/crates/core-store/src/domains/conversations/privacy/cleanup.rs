@@ -33,6 +33,8 @@ impl PgWrite {
         Ok(n as u64)
     }
 
+    /// D27 observes completed_at as the durable "all pages scrubbed" receipt.
+    /// Write it atomically with removal of the final page, never on scheduling.
     pub(super) async fn finish_erasure(&mut self, job: &str) -> Result<bool> {
         Ok(exec!(self,"UPDATE app.message_deletion_jobs SET completed_at=$2
           WHERE id=$1 AND completed_at IS NULL AND NOT EXISTS(SELECT FROM app.chat_erase_batch WHERE job_id=$1)",

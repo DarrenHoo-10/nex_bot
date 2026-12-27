@@ -5,6 +5,12 @@ mod cleanup;
 const PAGE: usize = 64;
 
 #[derive(Default)]
+struct Frozen<'a> {
+    tasks: &'a [String],
+    conversations: &'a [String],
+}
+
+#[derive(Default)]
 struct Work {
     pages: Vec<Value>,
     count: usize,
@@ -41,7 +47,7 @@ impl PgWrite {
                 "UPDATE app.agent_topics SET source_context='{}' WHERE conversation_id=ANY($1)",
                 &closed
             );
-            self.revoke_selected(bot, &[], false, &closed, hooks)
+            self.revoke_selected(bot, &[], false, &closed, None, hooks)
                 .await?;
             self.finance_topic_deleted(bot, conv).await?;
             hooks.remove_topic(self, bot, conv).await?;
@@ -58,7 +64,37 @@ impl PgWrite {
     ) -> Result<Value> {
         self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
-        self.revoke_selected(bot, requested, delete, &[], hooks)
+        Ok(
+            match self
+                .revoke_selected(bot, requested, delete, &[], None, hooks)
+                .await?
+            {
+                Some(job) => json!({"ok":true,"jobId":job}),
+                None => json!({"ok":true}),
+            },
+        )
+    }
+
+    /// D27 calls once per bot, in the transaction freezing these identifiers.
+    /// None means there is nothing to erase. For Some(id), the only completion
+    /// receipt is app.message_deletion_jobs.completed_at IS NOT NULL for this
+    /// workspace and id. Neither fence publication nor the first page suffices.
+    /// Never close or re-enumerate a live conversation from a later worker.
+    pub async fn forget_chat(
+        &mut self,
+        bot: &str,
+        task_ids: &[String],
+        conversation_ids: &[String],
+        message_ids: &[String],
+        hooks: &Services,
+    ) -> Result<Option<String>> {
+        self.lock_workflow().await?;
+        self.lock_inbox(bot).await?;
+        let frozen = Frozen {
+            tasks: task_ids,
+            conversations: conversation_ids,
+        };
+        self.revoke_selected(bot, message_ids, false, &[], Some(frozen), hooks)
             .await
     }
 
@@ -70,23 +106,43 @@ impl PgWrite {
         requested: &[String],
         delete: bool,
         closed: &[String],
+        frozen: Option<Frozen<'_>>,
         hooks: &Services,
-    ) -> Result<Value> {
+    ) -> Result<Option<String>> {
+        let forgetting = frozen.is_some();
+        let frozen = frozen.unwrap_or_default();
         let originals: Vec<String> = val!(
             self,
             "SELECT ARRAY(SELECT id FROM app.message WHERE bot_id=$1 AND id=ANY($2)
-             AND deleted_ms IS NULL AND ($3 OR content<>'[已遗忘]') ORDER BY seq FOR UPDATE)",
+             AND (deleted_ms IS NULL OR $4) AND ($3 OR content<>'[已遗忘]') ORDER BY seq FOR UPDATE)",
             bot,
             requested,
-            delete
+            delete,
+            forgetting
         );
-        if originals.is_empty() && closed.is_empty() {
-            return Ok(json!({"ok":true}));
+        let scoped: Vec<String> = if frozen.conversations.is_empty() {
+            vec![]
+        } else {
+            val!(self,"SELECT ARRAY(SELECT c.id FROM app.conversations c
+                WHERE c.id=ANY($1) AND c.bot_id=$2 AND (c.title NOT IN ('','[已遗忘]')
+                 OR EXISTS(SELECT FROM app.conversation_handovers WHERE conversation_id=c.id)
+                 OR EXISTS(SELECT FROM app.context_checkpoints WHERE conversation_id=c.id)
+                 OR EXISTS(SELECT FROM app.session_event e WHERE e.conversation_id=c.id AND e.kind IN ('summary','handover'))
+                 OR EXISTS(SELECT FROM app.chat_unowned u WHERE u.conversation_id=c.id))
+                ORDER BY c.id)",frozen.conversations,bot)
+        };
+        if originals.is_empty() && closed.is_empty() && frozen.tasks.is_empty() && scoped.is_empty()
+        {
+            return Ok(None);
         }
         let tasks:Vec<String>=val!(self,"SELECT ARRAY(
           SELECT task_id FROM app.message WHERE id=ANY($1) AND task_id IS NOT NULL
           UNION SELECT id FROM app.tasks WHERE conversation_id=ANY($2)
-          UNION SELECT task_id FROM app.message WHERE conversation_id=ANY($2) AND task_id IS NOT NULL)",&originals,closed);
+          UNION SELECT task_id FROM app.message WHERE conversation_id=ANY($2) AND task_id IS NOT NULL
+          UNION SELECT id FROM app.tasks WHERE id=ANY($3) AND bot_id=$4)",&originals,closed,frozen.tasks,bot);
+        if originals.is_empty() && closed.is_empty() && tasks.is_empty() && scoped.is_empty() {
+            return Ok(None);
+        }
         // The graph is stable under the workflow lock. Only collect keys;
         // no large message, tool or transcript body is read here.
         let targets:Vec<(String,Vec<String>)>=rows!(self,"WITH RECURSIVE erased(id) AS (
@@ -115,6 +171,7 @@ impl PgWrite {
         let conversations:Vec<String>=val!(self,"WITH affected AS (
              SELECT unnest($4::text[]) AS conversation_id
              UNION ALL SELECT unnest($5::text[])
+             UNION ALL SELECT unnest($6::text[])
              UNION ALL SELECT conversation_id FROM app.tasks WHERE id=ANY($1)
              UNION ALL SELECT conversation_id FROM app.session_event WHERE source_ref=ANY($2)
              UNION ALL SELECT conversation_id FROM app.message WHERE id=ANY($3)
@@ -123,12 +180,15 @@ impl PgWrite {
                WHERE m.id=ANY($3) AND m.conversation_id IS NULL AND m.task_id IS NULL
              UNION ALL SELECT conversation_id FROM app.chat_provenance WHERE task_id=ANY($1))
            SELECT ARRAY(SELECT id FROM app.conversations WHERE id IN (SELECT conversation_id FROM affected)
-               ORDER BY id FOR UPDATE)",&tasks,&refs,&ids,closed,linked);
+               ORDER BY id FOR UPDATE)",&tasks,&refs,&ids,closed,linked,&scoped);
         let in_flight: Vec<String> = val!(
             self,
             "SELECT ARRAY(SELECT id FROM app.tasks
-            WHERE conversation_id=ANY($1) AND ended_at IS NULL AND status<>'cancelling')",
-            &conversations
+            WHERE conversation_id=ANY($1) AND ended_at IS NULL AND status<>'cancelling'
+              AND (NOT $2 OR id=ANY($3)))",
+            &conversations,
+            forgetting,
+            &tasks
         );
         self.stop_tasks(&in_flight, "会话内容已撤回", hooks).await?;
         // D06 can display the objective of a cancelling task until the
@@ -163,6 +223,14 @@ impl PgWrite {
         exec!(self,"UPDATE app.conversations SET title='[已遗忘]',version=version+1 WHERE id IN
              (SELECT conversation_id FROM app.conversation_inputs WHERE task_id=ANY($1) AND input_seq=1)
              AND status<>'deleted'",&tasks);
+        if !scoped.is_empty() {
+            exec!(
+                self,
+                "UPDATE app.conversations SET title='[已遗忘]',version=version+1
+                WHERE id=ANY($1) AND title NOT IN ('','[已遗忘]')",
+                &scoped
+            );
+        }
 
         let mut work = Work::default();
         let mut task_pages = tasks.chunks(PAGE);
@@ -233,6 +301,25 @@ impl PgWrite {
             )
         };
         let mut hits: BTreeMap<_, _> = events.into_iter().collect();
+        if !scoped.is_empty() {
+            // Explicit conversation scope includes a surviving summary even
+            // when its last source event was removed by earlier compaction.
+            let detached: Vec<(String, String)> = rows!(
+                self,
+                "SELECT conversation_id,event_id FROM app.session_event
+                 WHERE conversation_id=ANY($1) AND kind IN ('summary','handover') ORDER BY seq",
+                &scoped
+            );
+            let mut present = std::collections::HashSet::new();
+            for (conv, ids) in &hits {
+                present.extend(ids.iter().map(|event| (conv.clone(), event.clone())));
+            }
+            for (conv, event) in detached {
+                if !present.contains(&(conv.clone(), event.clone())) {
+                    hits.entry(conv).or_default().push(event);
+                }
+            }
+        }
         for conv in closed {
             // A deleted conversation is itself the permanent read fence.
             // Avoid loading its entire event history to write a tail.
@@ -280,7 +367,7 @@ impl PgWrite {
         if !self.finish_erasure(&job).await? {
             self.notify_on_commit(DUE);
         }
-        Ok(json!({"ok":true,"jobId":job}))
+        Ok(Some(job))
     }
 
     async fn fence_sessions(

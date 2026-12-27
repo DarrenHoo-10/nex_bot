@@ -37,6 +37,71 @@ async fn drain(store: &PgStore, c: &WorkspaceContext, f: &WriteFence) -> bool {
     moved
 }
 
+#[tokio::test]
+async fn frozen_handover_without_messages_is_erased_without_closing_the_conversation() {
+    isolated(|db| async move {
+        let (store, c, f) = setup(&db).await;
+        let mut tx = store.write(&c,&f).await.unwrap();
+        let conv = tx.open_conversation("b","[已遗忘]").await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&store,&c,&f,&format!("INSERT INTO app.conversation_handovers
+            (wid,conversation_id,bot_id,first_entry,last_entry,started_at,ended_at,body,model,notes_snapshot_json,gathered_at,created_at)
+            VALUES(app.current_wid(),'{conv}','b','a','b',1,2,'private handover','fixture','[]',2,2)")).await;
+        let mut tx = store.write(&c,&f).await.unwrap();
+        let convs=std::slice::from_ref(&conv);
+        let job=tx.forget_chat("b",&[],convs,&[],&Local).await.unwrap().unwrap();
+        assert_eq!(tx.forget_chat("b",&[],convs,&[],&Local).await.unwrap(),None);
+        assert_eq!(tx.forget_chat("b",&[],&[],&[],&Local).await.unwrap(),None);
+        tx.commit().await.unwrap();
+        assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.message_deletion_jobs WHERE id=$1 AND completed_at IS NOT NULL)
+            AND NOT EXISTS(SELECT FROM app.conversation_handovers WHERE conversation_id=$2)
+            AND EXISTS(SELECT FROM app.conversations WHERE id=$2 AND status='open')")
+            .bind(job).bind(conv).fetch_one(&db.admin).await.unwrap());
+    }).await
+}
+
+#[tokio::test]
+async fn frozen_bot_tasks_without_live_messages_keep_the_job_open_until_the_final_page() {
+    isolated(|db| async move {
+        let (store,c,f)=setup(&db).await;
+        let mut tx=store.write(&c,&f).await.unwrap();
+        let conv=tx.main_conversation("b").await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&store,&c,&f,&format!("INSERT INTO app.tasks(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,status,objective,created_at,deadline_at,ended_at)
+            SELECT app.current_wid(),'t'||i,'personal','fixture','b','{conv}','succeeded','frozen',i,i+2,i+1
+            FROM generate_series(1,66) i;
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id,task_id,deleted_ms)
+            VALUES(app.current_wid(),'deleted','personal','b','fixture',1,'user','message','frozen','deleted',1,'{conv}','t1',2);
+            UPDATE app.inbox SET next_seq=2 WHERE bot_id='b'")).await;
+        let mut tx=store.write(&c,&f).await.unwrap();
+        let deleted=tx.forget_chat("b",&["t1".into()],&[],&["deleted".into()],&Local).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.message_deletion_jobs WHERE id=$1 AND completed_at IS NOT NULL)
+              AND NOT EXISTS(SELECT FROM app.message WHERE content='frozen')
+              AND NOT EXISTS(SELECT FROM app.tasks WHERE id='t1' AND objective='frozen')")
+              .bind(deleted).fetch_one(&db.admin).await.unwrap());
+        let tasks:Vec<_>=(2..=66).map(|i|format!("t{i}")).collect();
+        let mut tx=store.write(&c,&f).await.unwrap();
+        let job=tx.forget_chat("b",&tasks,&[],&[],&Local).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let fresh=send(&store,&c,&f,submission("after-freeze","still visible",None)).await.unwrap();
+        assert_eq!(fresh.conversation_id,conv);
+        assert!(drain(&store,&c,&f).await);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT completed_at IS NULL FROM app.message_deletion_jobs WHERE id=$1")
+             .bind(&job).fetch_one(&db.admin).await.unwrap());
+        let mut tx=store.write(&c,&f).await.unwrap();
+        let error=sqlx::query("UPDATE app.message_deletion_jobs SET completed_at=5 WHERE id=$1")
+            .bind(&job).execute(tx.connection()).await.unwrap_err();
+        assert_eq!(error.as_database_error().unwrap().code().as_deref(),Some("40001"));
+        drop(tx);
+        assert!(drain(&store,&c,&f).await);
+        assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.message_deletion_jobs WHERE id=$1 AND completed_at IS NOT NULL)
+              AND NOT EXISTS(SELECT FROM app.tasks WHERE objective='frozen')
+              AND EXISTS(SELECT FROM app.chat_visible WHERE id=$2 AND content='still visible')")
+             .bind(job).bind(fresh.message_id).fetch_one(&db.admin).await.unwrap());
+    }).await
+}
+
 async fn assert_unreadable(store: &PgStore, c: &WorkspaceContext, conv: &str, copy: &str) {
     let mut r = store.read(c).await.unwrap();
     assert_eq!(
