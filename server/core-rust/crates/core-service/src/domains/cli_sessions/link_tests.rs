@@ -495,7 +495,8 @@ async fn replaced_device_cannot_write_from_the_old_lane_before_new_cli_hello() {
         let key = "d:pi:test";
         let card = json!({"type":"cli.request","ref":"pi:test","id":"old","tool":"Write","kind":"permission","summary":"test"});
         assert_eq!(
-            h.ingest("d", socket, key, &card).await,
+            h.create_approval("d", socket, key, &card, &Resolutions::default())
+                .await,
             Err(CoreError::Busy)
         );
         let mut read = h.0.store.read(job).await.unwrap();
@@ -943,14 +944,14 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
             .await
             .unwrap();
         }
+        incoming.approvals.take().unwrap().finish().await.unwrap();
         assert_eq!(events.try_recv().unwrap()["type"], "request.resolved");
         assert!(events.try_recv().is_err());
         assert_eq!(
-            h.receive_frame(
+            h.resolve_approval(
                 "d",
                 socket,
-                &mut incoming,
-                &mut json!({"type":"cli.request.resolved","id":"card","by":"timeout"})
+                &json!({"type":"cli.request.resolved","id":"card","by":"timeout"})
             )
             .await,
             Err(CoreError::InputMismatch)
