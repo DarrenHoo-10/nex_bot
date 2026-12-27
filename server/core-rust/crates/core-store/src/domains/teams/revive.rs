@@ -113,6 +113,7 @@ impl PgWrite {
         }
         let worker = s(w, "id");
         self.team_can_assign(s(w, "run_id")).await?;
+        self.team_can_use_key(s(w, "session_key")).await?;
         if exec!(self,"UPDATE app.cli_team_workers SET status='active',updated_at=$2 WHERE wid=app.current_wid()
             AND id=$1 AND status='failed' AND review_replaced_by IS NULL AND updated_at=$3 AND session_key=$4",
             worker,now,w["updated_at"].as_i64(),s(w,"session_key"))!=1{return Ok(false)}

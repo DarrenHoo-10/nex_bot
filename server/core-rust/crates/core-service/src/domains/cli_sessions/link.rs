@@ -163,6 +163,7 @@ impl Cli for Hub {
             tx,
             sessions: HashMap::new(),
             generations: HashMap::new(),
+            turns: HashMap::new(),
         };
         if let Ok(mut l) = self.links() {
             l.insert(d.into(), link);
@@ -473,6 +474,8 @@ impl Hub {
                         s["key"] = json!(k);
                         s["deviceId"] = json!(d);
                         s["online"] = json!(true);
+                        l.turns
+                            .insert(k.clone(), extra["turn"].as_i64().unwrap_or_default());
                         l.observe(&k, &s);
                         l.sessions.insert(k, s.clone());
                         upserts.push(s)
@@ -483,6 +486,7 @@ impl Hub {
                         lanes.remove(k);
                     }
                     l.generations.retain(|k, _| l.sessions.contains_key(k));
+                    l.turns.retain(|k, _| l.sessions.contains_key(k));
                     self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 }
                 if self.current(d, socket) {
@@ -1016,21 +1020,52 @@ impl Hub {
             return Ok(());
         }
         let g = self.gateway()?;
+        self.commit_event(tx, (d, socket), key, v, (&g.owner.workspace, &g.owner.user))
+            .await
+    }
+
+    async fn commit_event(
+        &self,
+        mut tx: PgWrite,
+        (d, socket): (&str, Uuid),
+        key: &str,
+        v: &Value,
+        (workspace, owner): (&str, &str),
+    ) -> Result<()> {
         if v["type"] == "cli.turn"
             && (!self.current(d, socket) || !tx.cli_accept_end(key, v).await?)
         {
             return Ok(());
         }
-        tx.cli_event(key, v, &self.0.cipher, &g.owner.workspace, &g.owner.user)
+        tx.cli_event(key, v, &self.0.cipher, workspace, owner)
             .await?;
         if v["type"] == "cli.turn" {
-            self.0.ext.turn(&mut tx, key, v).await?;
+            let eligible = self
+                .links()?
+                .get(d)
+                .filter(|l| l.socket == socket)
+                .and_then(|l| l.sessions.get(key))
+                .is_some_and(|s| {
+                    s["archived"] != true && s["hidden"] != true && s["state"] != "stopped"
+                });
+            if eligible {
+                self.0.ext.turn(&mut tx, key, v).await?;
+            }
             tx.cli_plan_turn(key, v, &self.0.cipher).await?;
         }
         if !self.current(d, socket) {
             return Ok(());
         }
         tx.commit().await?;
+        if v["type"] == "cli.turn"
+            && let Some(link) = self
+                .links()?
+                .get_mut(d)
+                .filter(|l| l.socket == socket && l.sessions.contains_key(key))
+        {
+            link.turns
+                .insert(key.into(), v["turn"].as_i64().ok_or(CoreError::Invalid)?);
+        }
         Ok(())
     }
 }

@@ -58,7 +58,7 @@ impl PgWrite {
                 && row["account"] == l["accountId"]
                 && l["turn"]
                     .as_i64()
-                    .is_some_and(|t| t >= row["turn"].as_i64().unwrap_or(0)),
+                    .is_some_and(|t| t == row["turn"].as_i64().unwrap_or(0)),
         )
     }
 
@@ -133,7 +133,38 @@ impl PgWrite {
             }
             return Ok(());
         }
-        self.team_live(live, key).await?;
+        // A local queue edit or handoff does not require a connected target.
+        // The caller, encrypted intent and durable recipient still have to match.
+        if matches!(kind, "withdraw" | "settle-steer") {
+            let settle = kind == "settle-steer";
+            let req = s(op, "requestId");
+            require(
+                !req.is_empty()
+                    && !key.is_empty()
+                    && (!settle
+                        || (req.starts_with("team-steer:")
+                            && matches!(
+                                s(op, "outcome"),
+                                "confirmed" | "undelivered" | "unverified"
+                            ))),
+            )?;
+            return require(one!(self,"SELECT to_jsonb(true) FROM app.cli_team_mail m
+                JOIN app.cli_team_runs r ON (r.wid,r.id)=(m.wid,m.run_id)
+                JOIN app.cli_agent_outbox q ON q.wid=m.wid AND q.id=$2 AND q.session_key=$4 AND q.request_id=$3
+                WHERE m.wid=app.current_wid() AND $5::text||':'||m.id=$1
+                  AND (m.outbox_id IS NULL OR m.outbox_id=q.id)
+                  AND coalesce(m.delivery_request_id,'team-mail:'||m.id)=q.request_id
+                  AND (($5='withdraw' AND m.read_at IS NOT NULL AND q.delivery<>'steer') OR
+                       ($5='settle-steer' AND q.delivery='steer' AND
+                         (q.version=$6 AND q.status='uncertain' OR EXISTS(SELECT FROM app.cli_team_deliveries b
+                          WHERE b.wid=m.wid AND b.operation=$5 AND b.source=$1 AND b.outbox_id=q.id AND b.done))))
+                  AND ((m.recipient='lead' AND r.lead_key=$4) OR EXISTS(SELECT FROM app.cli_team_workers w
+                     WHERE (w.wid,w.run_id,w.session_key)=(r.wid,r.id,$4) AND m.recipient='worker:'||w.id)) FOR SHARE OF m,q",
+                     id,s(op,"outboxId"),req,key,kind,op["expectedVersion"].as_i64())==true);
+        }
+        if kind != "publish-requests" {
+            self.team_live(live, key).await?;
+        }
         let session = &live["sessions"][key];
         if kind == "bot-send" || kind == "approve" && op["botId"].is_string() {
             self.team_authorize_bot(op, session).await?;
@@ -181,11 +212,6 @@ impl PgWrite {
                     WHERE x.wid=app.current_wid() AND x.session_key=$1 AND x.request_id=$2 AND x.run_id=$3 AND x.worker_id=$4
                     AND x.state='deciding' AND r.status='active' AND w.status='active'",key,req,run,worker)==true)
             }
-            "withdraw"=>require(one!(self,"SELECT to_jsonb(true) FROM app.cli_team_mail m JOIN app.cli_team_runs r ON (r.wid,r.id)=(m.wid,m.run_id)
-                    WHERE m.wid=app.current_wid() AND 'withdraw:'||m.id=$1 AND m.outbox_id=$2 AND m.delivery_request_id=$3
-                      AND ((m.recipient='lead' AND r.lead_key=$4) OR EXISTS(SELECT FROM app.cli_team_workers w
-                        WHERE (w.wid,w.run_id,w.session_key)=(r.wid,r.id,$4) AND m.recipient='worker:'||w.id))",
-                        id,s(op,"outboxId"),s(op,"requestId"),key)==true),
             "stop"=>require(one!(self,"SELECT to_jsonb(
                NOT EXISTS(SELECT FROM app.cli_team_workers WHERE wid=app.current_wid() AND session_key=$1 AND status='active')
                AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND session_key=$1 AND status IN ('running','reviewing','needs_user'))
@@ -214,6 +240,7 @@ impl PgWrite {
             LEFT JOIN app.bot_cli_dispatches d ON (d.wid,d.id,d.bot_id,d.session_key)=(x.wid,x.dispatch_id,x.bot_id,x.session_key)
             WHERE x.wid=app.current_wid() AND x.tool_call_id=$1 AND x.session_key=$2 AND c.target_id=$3 AND c.target_kind='device'
               AND b.status='active' AND b.owner_user_id='local-owner' AND t.owner_user_id=b.owner_user_id
+              AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(b.wid,b.id))
               AND c.owner_user_id=b.owner_user_id AND r.owner_user_id=b.owner_user_id AND v.status='open'
               AND t.status='running' AND c.status='executing' AND r.status='active' AND r.run_no=t.run_generation
               AND NOT EXISTS(SELECT FROM app.task_runs n WHERE n.wid=r.wid AND n.task_id=r.task_id AND n.run_no>r.run_no)

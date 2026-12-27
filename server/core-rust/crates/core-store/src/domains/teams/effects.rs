@@ -933,6 +933,15 @@ impl PgWrite {
             if !key.starts_with(&format!("{}:", s(op, "deviceId"))) || key.is_empty() {
                 return Err(CoreError::Invalid);
             }
+            self.team_can_use_key(key).await?;
+            if one!(
+                self,
+                "SELECT to_jsonb(true) FROM app.cli_team_runs WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused') LIMIT 1",
+                key
+            ) == true
+            {
+                return Err(CoreError::Conflict);
+            }
             if cancelled {
                 if one!(
                     self,

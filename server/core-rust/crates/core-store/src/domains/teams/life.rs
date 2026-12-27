@@ -24,7 +24,7 @@ impl PgWrite {
             .await?;
         if exec!(
             self,
-            "UPDATE app.cli_team_workers SET status=$3,updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status NOT IN ('failed','stopped')",
+            "UPDATE app.cli_team_workers SET status=$3,updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status<>'stopped' AND (status<>'failed' OR $3='stopped')",
             worker,
             now,
             if failed { "failed" } else { "stopped" }

@@ -410,6 +410,11 @@ impl PgWrite {
                 "工人 {mode} 尚未启动完成，无法立即共用其目录；请加上 `--after {mode}` 或等待其启动完成"
             )));
         }
+        self.team_can_use_key(&c.key).await?;
+        if one!(self,"SELECT to_jsonb(true) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
+            WHERE w.wid=app.current_wid() AND w.session_key=$1 AND r.status IN ('active','paused') LIMIT 1",&c.key)==true {
+            return Err(CoreError::Conflict);
+        }
         let run = if c.run.is_null() {
             let r = format!("team_{}", id());
             exec!(

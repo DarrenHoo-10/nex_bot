@@ -12,7 +12,9 @@ use std::time::Duration;
 
 mod bridge;
 mod git;
+mod results;
 mod routes;
+pub(crate) use results::dispatch_reply;
 pub mod shots;
 pub use routes::{BotTeams, ROUTES, TeamLogins};
 pub struct Teams(pub Box<dyn Sessions>);
@@ -208,6 +210,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
                 probes: facts.probes,
                 ..current
             };
+            let result = tx.team_due_result().await?;
             let more = tx.team_sweep(&cipher, &facts).await?;
             tx.commit().await?;
             let store = run.state.store()?;
@@ -233,6 +236,20 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
                 return Ok(None);
             }
             let sent = drain(&run.state, &run.context, &run.fence, false, None).await?;
+            if let Some(plan) = result {
+                let hub = run.state.service::<crate::domains::cli_sessions::Hub>()?;
+                let bots = run.state.service::<BotTeams>()?;
+                // The durable due time covers cancellation, read failures and
+                // commit uncertainty. A retry only reads, never resends.
+                tokio::select! {
+                    _=run.stop.cancelled()=>return Ok(None),
+                    collected=hub.collect_team_result(&run.context,&run.fence,bots.0.as_ref(),&plan)=>{
+                        if let Err(err)=collected {
+                            eprintln!("CLI team collection deferred ({:?})",err.public().code);
+                        }
+                    }
+                }
+            }
             Ok(Some(
                 tokio::time::Instant::now()
                     + if sent || lookup || more {

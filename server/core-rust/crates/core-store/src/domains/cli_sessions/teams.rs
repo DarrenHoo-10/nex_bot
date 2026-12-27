@@ -75,7 +75,7 @@ fn matches_target(saved: &Value, a: &Value) -> bool {
                 && a["force"] == false
                 && a["withdrawTeamOutbox"] == saved["withdrawTeamOutbox"]
         }
-        "withdraw" | "approve" | "publish-requests" => {
+        "withdraw" | "approve" | "publish-requests" | "settle-steer" => {
             let mut copy = saved.clone();
             if let Some(o) = copy.as_object_mut() {
                 o.remove("receipt");
