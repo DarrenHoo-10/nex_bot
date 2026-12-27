@@ -1,5 +1,6 @@
+pub mod receipts;
 mod review;
-use crate::import::{Column, Kind::*, Mapping};
+use crate::import::{Column, Error, Kind::*, Mapping, Value};
 pub use review::COMMANDS;
 pub const TABLES: &[Mapping] = &[
     Mapping::copy(
@@ -152,7 +153,18 @@ pub const TABLES: &[Mapping] = &[
                     ..Column::new("result_hash", Text)
                 },
                 Column {
-                    nullable: true,
+                    // Never send a legacy body to PostgreSQL. Unverified
+                    // nonempty results must go through the ledger audit first.
+                    convert: Some(|value| match value {
+                        Value::Null => Ok(Value::Text("null".into())),
+                        Value::Text(s) if s.trim_matches([' ', '\t', '\r', '\n']) == "null" => {
+                            Ok(Value::Text("null".into()))
+                        }
+                        _ => Err(Error::InvalidSource {
+                            table: "device_calls",
+                            column: "result_json",
+                        }),
+                    }),
                     ..Column::new("result_json", Text)
                 },
                 Column {
