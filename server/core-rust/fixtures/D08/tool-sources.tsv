@@ -41,7 +41,7 @@ device.list	1	1	0	1	0	0	1	1	1	0	0	0
 device.read	1	1	0	1	0	0	1	1	1	0	0	0
 device.exec	1	1	0	1	0	0	1	1	1	0	0	0
 device.computer	1	1	0	1	0	0	1	1	1	0	0	0
-attachment.read	1	1	0	1	0	0	1	1	1	0	0	0
+attachment.read	1	1	1	1	1	0	1	1	1	1	0	0
 sticker.save	1	1	0	0	0	0	0	0	0	0	0	0
 routine.list	1	1	0	1	0	0	1	1	1	0	0	0
 routine.save	1	1	0	1	0	0	1	1	1	0	0	0

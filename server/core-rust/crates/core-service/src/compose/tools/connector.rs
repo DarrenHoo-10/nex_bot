@@ -608,6 +608,8 @@ mod tests {
     #[derive(Default)]
     struct FakeTransport {
         fail_after_dispatch: AtomicBool,
+        next_status: std::sync::atomic::AtomicU16,
+        non_object_body: AtomicBool,
         seen: Mutex<Vec<String>>,
     }
     impl Transport for FakeTransport {
@@ -617,6 +619,21 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(format!("{} {}", req.method, req.url));
+                let status = self.next_status.swap(0, Ordering::SeqCst);
+                if status != 0 {
+                    return Ok(Reply {
+                        status,
+                        body: Value::Null,
+                        modified: String::new(),
+                    });
+                }
+                if self.non_object_body.swap(false, Ordering::SeqCst) {
+                    return Ok(Reply {
+                        status: 200,
+                        body: Value::Null,
+                        modified: String::new(),
+                    });
+                }
                 if req.method != "GET" && self.fail_after_dispatch.load(Ordering::SeqCst) {
                     return Err(CoreError::UnknownEffect);
                 }
@@ -739,37 +756,68 @@ mod tests {
 
             // Spin up a local loopback fixture Stock HTTP server for D21 Stock Finance test.
             let drop_finance = Arc::new(AtomicBool::new(false));
+            let stock_mode = Arc::new(Mutex::new(None::<(u16, &'static str)>));
             let drop_clone = drop_finance.clone();
+            let mode_clone = stock_mode.clone();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            let stock_app = Router::new().route(
-                "/api/v1/finance/tools/call",
-                post(move |headers: HeaderMap, Json(body): Json<Value>| {
-                    let drop_flag = drop_clone.clone();
-                    async move {
-                        let lease = headers
-                            .get("x-finance-delegation")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_owned();
-                        let audience = headers
-                            .get("x-finance-audience")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_owned();
-                        if drop_flag.load(Ordering::SeqCst) {
-                            tokio::time::sleep(Duration::from_secs(60)).await;
+            let stock_app = Router::new()
+                .route(
+                    "/api/v1/finance/delegations/verify",
+                    post(|| async {
+                        (
+                            axum::http::StatusCode::OK,
+                            json!({
+                                "issuer": "https://issuer.example.com",
+                                "subject": "sub-1",
+                                "delegationId": "grant-1",
+                                "instanceId": "inst-1",
+                                "coreId": "core-1",
+                                "expiresAt": 9_999_999_999_999_i64,
+                            })
+                            .to_string(),
+                        )
+                    }),
+                )
+                .route(
+                    "/api/v1/finance/tools/call",
+                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let drop_flag = drop_clone.clone();
+                        let mode = mode_clone.clone();
+                        async move {
+                            if let Some((status, raw)) = mode.lock().unwrap().take() {
+                                return (
+                                    axum::http::StatusCode::from_u16(status).unwrap(),
+                                    raw.to_owned(),
+                                );
+                            }
+                            let lease = headers
+                                .get("x-finance-delegation")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let audience = headers
+                                .get("x-finance-audience")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            if drop_flag.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_secs(60)).await;
+                            }
+                            (
+                                axum::http::StatusCode::OK,
+                                json!({
+                                    "ok": true,
+                                    "tool": body["name"],
+                                    "op": body["operationId"],
+                                    "audience": audience,
+                                    "echoLease": lease,
+                                })
+                                .to_string(),
+                            )
                         }
-                        Json(json!({
-                            "ok": true,
-                            "tool": body["name"],
-                            "op": body["operationId"],
-                            "audience": audience,
-                            "echoLease": lease,
-                        }))
-                    }
-                }),
-            );
+                    }),
+                );
             let server = tokio::spawn(async move { axum::serve(listener, stock_app).await.unwrap() });
 
             struct NoBots;
@@ -846,6 +894,7 @@ mod tests {
                 shutdown: CancellationToken::new(),
                 job: job.clone(),
                 files,
+                pdf: None,
                 models: std::sync::Weak::new(),
                 connectors: Arc::downgrade(&connectors),
                 feishu: None,
@@ -877,6 +926,9 @@ mod tests {
                 &format!(
                     "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
                      INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,revoked_at,version)
+                         VALUES(app.current_wid(),'sess-1','personal','local-owner','native-v1',9999999999999,NULL,1);
                      INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
                          VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
                      INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at)
@@ -964,6 +1016,52 @@ mod tests {
             tx.commit().await.unwrap();
             assert!(matches!(mcp_unk(call()).await.unwrap(), Dispatch::Unknown));
             assert!(matches!(gh_unk(call()).await.unwrap(), Dispatch::Unknown));
+            fake_transport.fail_after_dispatch.store(false, Ordering::SeqCst);
+
+            // P1-4: GitHub write 5xx / unreadable 2xx and Stock Finance 5xx / non-JSON -> Unknown;
+            // GitHub read 5xx and Stock Finance deterministic 400 -> Failed.
+            for (idx, status) in [500u16, 502, 504].into_iter().enumerate() {
+                fake_transport.next_status.store(status, Ordering::SeqCst);
+                let mut tx = store.write(&job, &fence).await.unwrap();
+                let op = reg.outbound(&ws, &mut tx, &make_op(&format!("c-gh-5xx-{idx}"), "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"github.comment","parameters":{"repo":"org/repo","number":1,"body":"hi"}}))).await.unwrap().unwrap();
+                tx.commit().await.unwrap();
+                assert!(matches!(op(call()).await.unwrap(), Dispatch::Unknown), "gh write {status}");
+            }
+            fake_transport.non_object_body.store(true, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let gh_bad_body = reg.outbound(&ws, &mut tx, &make_op("c-gh-bad-body", "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"github.comment","parameters":{"repo":"org/repo","number":1,"body":"hi"}}))).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            assert!(matches!(gh_bad_body(call()).await.unwrap(), Dispatch::Unknown));
+
+            fake_transport.next_status.store(502, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let gh_read_502 = reg.outbound(&ws, &mut tx, &make_op("c-gh-get-502", "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"github.me"}))).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = gh_read_502(call()).await.unwrap() else { panic!("expected delivered read failure") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+
+            for (idx, (status, body)) in [
+                (500u16, "{\"error\":\"boom\"}"),
+                (502, "<html>bad gateway</html>"),
+                (504, ""),
+                (200, "not-json-at-all"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                *stock_mode.lock().unwrap() = Some((status, body));
+                let mut tx = store.write(&job, &fence).await.unwrap();
+                let fin_unk = reg.outbound(&ws, &mut tx, &make_op(&format!("c-fin-unk-{idx}"), "connector.call", "fin1", json!({"action":"connector.call","connectorId":"fin1","connectorVersion":3,"tool":"quote","parameters":{"symbol":"TEST"}}))).await.unwrap().unwrap();
+                tx.commit().await.unwrap();
+                assert!(matches!(fin_unk(call()).await.unwrap(), Dispatch::Unknown), "stock {status} {body}");
+            }
+
+            *stock_mode.lock().unwrap() = Some((400, "{\"error\":\"bad_param\"}"));
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let fin_400 = reg.outbound(&ws, &mut tx, &make_op("c-fin-400", "connector.call", "fin1", json!({"action":"connector.call","connectorId":"fin1","connectorVersion":3,"tool":"quote","parameters":{"symbol":"TEST"}}))).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = fin_400(call()).await.unwrap() else { panic!("expected delivered finance 400") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
 
             server.abort();
         })
@@ -1067,6 +1165,279 @@ mod tests {
                 assert_eq!(auth.is_ok(), !expected, "feishu as:user for task={task}");
             }
             tx.commit().await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn finance_call_tool_verifies_session_membership_binding_and_upstream_delegation() {
+        struct RecordingFinanceIdentity(Arc<Mutex<Vec<Option<String>>>>);
+        impl FinanceIdentity for RecordingFinanceIdentity {
+            fn active<'a>(
+                &'a self,
+                _: Uuid,
+                session: Option<&'a str>,
+                _: &'a str,
+                _: &'a str,
+            ) -> FinanceReply<'a, ()> {
+                self.0.lock().unwrap().push(session.map(str::to_owned));
+                Box::pin(async { Ok(()) })
+            }
+            fn revoke<'a>(&'a self, _: Uuid, _: &'a str) -> FinanceReply<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let job = job_ctx(db.wid).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let root = [19u8; 32];
+            let vault = Arc::new(VaultKey::from_root(&root, None).unwrap());
+            let cipher = WorkspaceCipher::from_root(&root, None).unwrap();
+            let refs = Arc::new(StubRefs);
+            let files = Arc::new(domains::attachments::Files {
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                objects: None,
+                root: None,
+                auth: refs.clone(),
+                references: refs,
+            });
+
+            let verify_reject = Arc::new(AtomicBool::new(false));
+            let tools_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let vr = verify_reject.clone();
+            let tc = tools_calls.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stock_app = Router::new()
+                .route(
+                    "/api/v1/finance/delegations/verify",
+                    post(move || {
+                        let reject = vr.clone();
+                        async move {
+                            if reject.load(Ordering::SeqCst) {
+                                return (
+                                    axum::http::StatusCode::UNAUTHORIZED,
+                                    json!({"error": "delegation_revoked"}).to_string(),
+                                );
+                            }
+                            (
+                                axum::http::StatusCode::OK,
+                                json!({
+                                    "issuer": "https://issuer.example.com",
+                                    "subject": "sub-1",
+                                    "delegationId": "grant-1",
+                                    "instanceId": "inst-1",
+                                    "coreId": "core-1",
+                                    "expiresAt": 9_999_999_999_999_i64,
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/finance/tools/call",
+                    post(move |Json(body): Json<Value>| {
+                        let calls = tc.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::OK,
+                                json!({"ok": true, "op": body["operationId"]}).to_string(),
+                            )
+                        }
+                    }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, stock_app).await.unwrap() });
+
+            struct NoBots;
+            impl core_domain::domains::bots::AttachmentStatus<PgWrite> for NoBots {
+                fn attachment_status<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, core_domain::domains::bots::AttachmentState> { Box::pin(async { Err(CoreError::MissingService) }) }
+            }
+            impl core_domain::domains::bots::Links<PgWrite> for NoBots {
+                fn authorize<'a>(&'a self, _: &'a mut PgWrite, _: core_domain::domains::bots::Action, _: Option<&'a str>) -> Pending<'a, core_domain::domains::bots::Access> { Box::pin(async { Err(CoreError::Forbidden) }) }
+                fn update<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: core_domain::domains::bots::Update<'a>) -> Pending<'a, ()> { Box::pin(async { Err(CoreError::Forbidden) }) }
+                fn approval_version<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, i64> { Box::pin(async { Ok(0) }) }
+                fn inspect<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, core_domain::domains::bots::Impact> { Box::pin(async { Err(CoreError::MissingService) }) }
+                fn reserve_object<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, bool> { Box::pin(async { Ok(false) }) }
+            }
+            let ws = Workspace {
+                bots: Arc::new(NoBots),
+                tools: Arc::new(Registry::new().unwrap()),
+                origin: "https://core.example.com".into(),
+                devices: Default::default(),
+                public_core: "core".into(),
+                workspace_core: "personal".into(),
+                cipher: Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
+                vault: vault.clone(),
+                zone: "Asia/Shanghai".into(),
+            };
+
+            let seen_sessions = Arc::new(Mutex::new(Vec::new()));
+            let stock = Stock::new(
+                &format!("http://{addr}"),
+                "fixture-stock-service-token-0123456789abcdef".into(),
+                "inst-1".into(),
+                "core-1".into(),
+                None,
+            )
+            .unwrap();
+            let finance = Arc::new(domains::finance::Finance {
+                stock,
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                identity: Arc::new(RecordingFinanceIdentity(seen_sessions.clone())),
+                assistant: Arc::new(NoFinanceAssistant),
+                chat: Arc::new(ws.clone()),
+                reports: Arc::new(NoFinanceReports),
+                managed: Arc::new(NoFinanceManaged),
+                channel: Default::default(),
+                renewal: Default::default(),
+                history: Default::default(),
+                verification: Default::default(),
+                report_status: Default::default(),
+            });
+            let reg = Registry::new().unwrap();
+            reg.bind_services(Services {
+                store: store.clone(),
+                shutdown: CancellationToken::new(),
+                job: job.clone(),
+                files,
+                pdf: None,
+                models: std::sync::Weak::new(),
+                connectors: std::sync::Weak::new(),
+                feishu: None,
+                finance: Some(Arc::downgrade(&finance)),
+                vault,
+            })
+            .unwrap();
+
+            let fin_lease = cipher.encrypt("finance-lease-secret-auth").unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                     INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,revoked_at,version)
+                         VALUES(app.current_wid(),'sess-fin','personal','local-owner','local',9999999999999,NULL,1);
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+                         VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at)
+                         VALUES(app.current_wid(),'c1','b1','local-owner','personal','Finance','open',1);
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
+                         VALUES(app.current_wid(),'t-fin','b1','local-owner','c1','running',1,1,9999999999999,'sess-fin');
+                     INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+                         VALUES(app.current_wid(),'t-fin','b1','owner','src-t-fin');
+                     INSERT INTO app.personal_connectors(wid,id,name,url,transport,provider,account,kind,enabled,version,credential,tools_json,created_at)
+                         VALUES(app.current_wid(),'fin1','Stock','https://stock.example.com','http','mcp',NULL,'stock-finance',1,3,NULL,'[{{\"name\":\"quote\"}}]',1);
+                     INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+                         VALUES(app.current_wid(),'inst-1','https://issuer.example.com','sub-1','grant-1','{fin_lease}',9999999999999,'fin1');
+                     INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease)
+                         VALUES(app.current_wid(),'sess-fin','inst-1','grant-1','{fin_lease}');"
+                ),
+            )
+            .await;
+
+            let run_fin = |call_id: &str| {
+                let op = Operation {
+                    call_id: call_id.into(),
+                    task: "t-fin".into(),
+                    action: "connector.call".into(),
+                    args: json!({"action":"connector.call","connectorId":"fin1","connectorVersion":3,"tool":"quote"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    hash: "a".repeat(64),
+                    target: "fin1".into(),
+                    version: 1,
+                };
+                let store = store.clone();
+                let job = job.clone();
+                let fence = fence.clone();
+                let reg = &reg;
+                let ws = &ws;
+                async move {
+                    let mut tx = store.write(&job, &fence).await.unwrap();
+                    let send = reg.outbound(ws, &mut tx, &op).await.unwrap().unwrap();
+                    tx.commit().await.unwrap();
+                    send(call()).await.unwrap()
+                }
+            };
+
+            // 1. Active finance session passes session/membership/binding + upstream verify.
+            let Dispatch::Delivered(res) = run_fin("fin-ok-1").await else { panic!("expected delivered") };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+            assert!(
+                seen_sessions
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|s| s.as_deref() == Some("sess-fin"))
+            );
+
+            // 2. Upstream Stock delegations/verify 401 rejects BEFORE tools/call.
+            verify_reject.store(true, Ordering::SeqCst);
+            let Dispatch::Delivered(res) = run_fin("fin-verify-401").await else { panic!("expected failed") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+            verify_reject.store(false, Ordering::SeqCst);
+
+            // 3. Revoked user_sessions row rejects BEFORE tools/call.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.user_sessions SET revoked_at=100 WHERE id='sess-fin'",
+            )
+            .await;
+            let Dispatch::Delivered(res) = run_fin("fin-revoked").await else { panic!("expected failed") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.user_sessions SET revoked_at=NULL WHERE id='sess-fin'",
+            )
+            .await;
+
+            // 4. Rotated/mismatched grant_id on stock_finance_sessions rejects BEFORE tools/call.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.stock_finance_sessions SET grant_id='grant-old' WHERE session_id='sess-fin'",
+            )
+            .await;
+            let Dispatch::Delivered(res) = run_fin("fin-grant-mismatch").await else { panic!("expected failed") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.stock_finance_sessions SET grant_id='grant-1' WHERE session_id='sess-fin'",
+            )
+            .await;
+
+            // 5. Revoked membership rejects BEFORE tools/call.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "UPDATE app.memberships SET status='revoked' WHERE workspace_id='personal' AND user_id='local-owner'",
+            )
+            .await;
+            let Dispatch::Delivered(res) = run_fin("fin-membership-revoked").await else { panic!("expected failed") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+
+            server.abort();
         })
         .await;
     }

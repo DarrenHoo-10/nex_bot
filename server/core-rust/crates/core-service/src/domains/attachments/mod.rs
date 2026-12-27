@@ -155,6 +155,23 @@ async fn save(
 fn denied() -> CoreError {
     bad("附件不存在或不可访问")
 }
+/// Exact upper bound on the outer base64 ciphertext length produced by
+/// `WorkspaceCipher::encrypt(STANDARD.encode(raw))` for `raw.len() <= max_bytes`,
+/// clamped to `MAX_OBJECT`.
+fn ciphertext_bound(max_bytes: usize) -> usize {
+    let inner_b64 = (max_bytes as u128).div_ceil(3).saturating_mul(4);
+    let frame = inner_b64.saturating_add(28);
+    let outer_b64 = frame.div_ceil(3).saturating_mul(4);
+    outer_b64.min(MAX_OBJECT as u128) as usize
+}
+/// Conservative lower bound on decoded raw bytes represented by one encrypted
+/// base64 chunk. Never overestimates, so rejecting `sum(min_raw_bytes) > max_bytes`
+/// cannot false-positive on valid blobs.
+fn min_raw_bytes(ciphertext_len: usize) -> usize {
+    let frame_min = (ciphertext_len / 4).saturating_mul(3).saturating_sub(2);
+    let inner_min = frame_min.saturating_sub(28);
+    (inner_min / 4).saturating_mul(3).saturating_sub(2)
+}
 impl Files {
     pub(crate) async fn authorize(
         &self,
@@ -172,11 +189,27 @@ impl Files {
     /// Matches legacy `ChatFiles.readObject(fileId, key, digest)`: checks workspace-scoped
     /// key binding, downloads outside any DB transaction, and verifies SHA-256 digest.
     pub async fn read_object(&self, id: &str, key: &str, digest: &str) -> Result<String> {
+        self.read_object_limited(id, key, digest, MAX_OBJECT).await
+    }
+
+    /// Bounded variant of [`Self::read_object`] that aborts remote downloads
+    /// (via `Content-Length` pre-check and streaming cap) before exceeding
+    /// `max_ciphertext` bytes.
+    pub async fn read_object_limited(
+        &self,
+        id: &str,
+        key: &str,
+        digest: &str,
+        max_ciphertext: usize,
+    ) -> Result<String> {
         let oss = self.objects.as_ref().ok_or_else(|| unavailable("OSS"))?;
         if key != oss.key(id)? {
             return Err(denied());
         }
-        let value = oss.get(key).await?.ok_or(bad("附件存储不可用"))?;
+        let value = oss
+            .get_limited(key, max_ciphertext)
+            .await?
+            .ok_or(bad("附件存储不可用"))?;
         if hash(&value) != digest {
             return Err(bad("附件完整性校验失败"));
         }
@@ -184,8 +217,8 @@ impl Files {
     }
 
     /// Read and decrypt a `Blob::Local` or `Blob::Remote` attachment into raw bytes,
-    /// enforcing `max_bytes` and optional exact `expected_size`. Never call inside a
-    /// DB transaction when `blob` is `Blob::Remote`.
+    /// enforcing `max_bytes` and optional exact `expected_size` before downloading
+    /// or decrypting. Never call inside a DB transaction when `blob` is `Blob::Remote`.
     pub async fn read_blob(
         &self,
         id: &str,
@@ -193,17 +226,35 @@ impl Files {
         max_bytes: usize,
         expected_size: Option<i64>,
     ) -> Result<Vec<u8>> {
+        if expected_size.is_some_and(|s| s < 0 || (s as u128) > (max_bytes as u128)) {
+            return Err(CoreError::TooLarge);
+        }
+        let max_cipher = ciphertext_bound(max_bytes);
         let chunks = match blob {
-            Blob::Local(parts) => parts,
-            Blob::Remote { key, digest } => vec![self.read_object(id, &key, &digest).await?],
+            Blob::Local(parts) => {
+                let min_total = parts.iter().fold(0u128, |acc, c| {
+                    acc.saturating_add(min_raw_bytes(c.len()) as u128)
+                });
+                if min_total > max_bytes as u128 {
+                    return Err(CoreError::TooLarge);
+                }
+                parts
+            }
+            Blob::Remote { key, digest } => {
+                vec![
+                    self.read_object_limited(id, &key, &digest, max_cipher)
+                        .await?,
+                ]
+            }
         };
-        let max_b64 = (max_bytes as u128)
-            .saturating_div(3)
-            .saturating_add(2)
-            .saturating_mul(4);
         let mut out = Vec::new();
         for chunk in chunks {
+            let remaining = max_bytes - out.len();
+            if chunk.len() > ciphertext_bound(remaining) {
+                return Err(CoreError::TooLarge);
+            }
             let plain = self.key.decrypt(&chunk)?;
+            let max_b64 = (remaining as u128).div_ceil(3).saturating_mul(4);
             if (plain.len() as u128) > max_b64 {
                 return Err(CoreError::TooLarge);
             }

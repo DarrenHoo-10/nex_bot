@@ -224,8 +224,11 @@ impl Workspace {
                     local_version = local_grant(tx, &id).await?;
                 }
                 if action == "connector.call" {
-                    let meta = tx.assistant_connector(&id).await.ok();
-                    connector_version = meta.as_ref().and_then(|r| r["version"].as_i64());
+                    connector_version = tx
+                        .assistant_connector(&id)
+                        .await
+                        .ok()
+                        .and_then(|r| r["version"].as_i64());
                 }
                 let resource_version = local_version.or(connector_version).unwrap_or(0);
                 let group = tx
@@ -307,8 +310,11 @@ impl Workspace {
             &json!({"version":1,"callId":op.call_id,"botId":s.bot,"taskId":op.task,"capability":op.action,"targetId":op.target,"arguments":args}),
         );
         if op.action == "connector.call" {
-            let meta = tx.assistant_connector(&op.target).await.ok();
-            let live_ver = meta.as_ref().and_then(|r| r["version"].as_i64());
+            let live_ver = tx
+                .assistant_connector(&op.target)
+                .await
+                .ok()
+                .and_then(|r| r["version"].as_i64());
             let snap_ver = snapshot["resourceVersion"].as_i64().unwrap_or(0);
             if snap_ver > 0 && live_ver != Some(snap_ver) {
                 return Err(CoreError::Forbidden);

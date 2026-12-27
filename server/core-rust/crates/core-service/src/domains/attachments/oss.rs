@@ -297,6 +297,17 @@ impl Oss {
         ))
     }
     pub async fn get(&self, key: &str) -> Result<Option<String>> {
+        self.get_with_limit(key, MAX_OBJECT, false).await
+    }
+    pub async fn get_limited(&self, key: &str, max: usize) -> Result<Option<String>> {
+        self.get_with_limit(key, max.min(MAX_OBJECT), true).await
+    }
+    async fn get_with_limit(
+        &self,
+        key: &str,
+        limit: usize,
+        too_large: bool,
+    ) -> Result<Option<String>> {
         let reply = self.request(Method::GET, key, None, None).await?;
         if reply.status() == 404 {
             return Ok(None);
@@ -304,7 +315,7 @@ impl Oss {
         if reply.status() != 200 {
             return Err(transport());
         }
-        String::from_utf8(bounded(reply, MAX_OBJECT).await?)
+        String::from_utf8(bounded_with(reply, limit, too_large).await?)
             .map(Some)
             .map_err(|_| bad("附件完整性校验失败"))
     }
@@ -360,11 +371,24 @@ fn etag(reply: &Reply) -> Result<String> {
         .map(str::to_owned)
         .ok_or(bad("附件对象版本不符"))
 }
-async fn bounded(mut reply: Reply, max: usize) -> Result<Vec<u8>> {
+async fn bounded(reply: Reply, max: usize) -> Result<Vec<u8>> {
+    bounded_with(reply, max, false).await
+}
+async fn bounded_with(mut reply: Reply, max: usize, too_large: bool) -> Result<Vec<u8>> {
+    let oversize = || {
+        if too_large {
+            CoreError::TooLarge
+        } else {
+            bad("附件过大")
+        }
+    };
+    if reply.content_length().is_some_and(|n| n > max as u64) {
+        return Err(oversize());
+    }
     let mut data = Vec::new();
     while let Some(chunk) = reply.chunk().await.map_err(|_| transport())? {
-        if data.len() + chunk.len() > max {
-            return Err(bad("附件过大"));
+        if data.len().saturating_add(chunk.len()) > max {
+            return Err(oversize());
         }
         data.extend_from_slice(&chunk)
     }

@@ -337,7 +337,9 @@ pub fn webhook_url(origin: &str, monitor_id: &str) -> Result<String> {
         .map_err(|_| invalid("Core 尚未配置公网 HTTPS 地址"))
 }
 
-/// Validates optional `risk` and `riskReason` markers on assistant tool calls.
+/// Validates optional `risk` and `riskReason` markers on assistant tool calls
+/// (format check only; per legacy `policy.ts:369`, these markers do not gate
+/// execution behind user approvals).
 pub fn validate_call_risk(args: &Value) -> Result<()> {
     if let Some(risk) = args.get("risk").filter(|v| !v.is_null())
         && !matches!(risk.as_str(), Some("standard" | "dangerous"))
@@ -352,4 +354,19 @@ pub fn validate_call_risk(args: &Value) -> Result<()> {
         return Err(invalid("操作风险说明无效"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod risk_format_tests {
+    use super::*;
+
+    #[test]
+    fn validate_call_risk_checks_marker_format_only() {
+        assert!(validate_call_risk(&json!({})).is_ok());
+        assert!(validate_call_risk(&json!({"risk": "standard", "riskReason": "read"})).is_ok());
+        assert!(validate_call_risk(&json!({"risk": "dangerous", "riskReason": "write"})).is_ok());
+        assert!(validate_call_risk(&json!({"risk": "invalid"})).is_err());
+        assert!(validate_call_risk(&json!({"riskReason": 123})).is_err());
+        assert!(validate_call_risk(&json!({"riskReason": "a".repeat(501)})).is_err());
+    }
 }

@@ -3,9 +3,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use core_domain::domains::attachments as files;
 use core_store::Store;
 
-#[path = "pdf.rs"]
-mod pdf;
-
 const MAX_READ_CHARS: usize = 80_000;
 
 pub(super) const ENTRIES: &[Entry] = &[stateful("attachment.read", Task, Direct, prepare)];
@@ -57,7 +54,7 @@ fn prepare<'a>(
                     Ok(m) => m,
                     Err(e) => return Ok(failed(call_id, e)),
                 };
-                match format_file(&row, bytes, &masks).await {
+                match format_file(&row, bytes, &masks, svc.pdf.as_deref(), &call).await {
                     Ok(result) => Ok(delivered(call_id, result)),
                     Err(e) => Ok(failed(call_id, e)),
                 }
@@ -71,6 +68,8 @@ async fn format_file(
     row: &files::Record,
     bytes: Vec<u8>,
     masks: &core_domain::domains::vault::Masks,
+    pdf: Option<&super::runtime::PdfReader>,
+    call: &Call,
 ) -> Result<Value> {
     let sniffed = files::mime(&bytes);
     let mime = if sniffed.starts_with("image/") {
@@ -105,27 +104,34 @@ async fn format_file(
             "note": "这是视频附件，已在对话中渲染展示并支持播放和下载。",
         }));
     }
-    let content = if row.file.mime == "application/pdf" || sniffed == "application/pdf" {
-        pdf::extract_text(bytes).await?
-    } else {
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            return Ok(json!({
-                "name": row.file.name,
-                "error": "此格式暂不支持内容解析，可下载原文件",
-            }));
+    let (content, pre_truncated) =
+        if row.file.mime == "application/pdf" || sniffed == "application/pdf" {
+            let reader = pdf.ok_or_else(|| CoreError::Legacy {
+                status: 503,
+                message: "PDF 解析服务不可用".into(),
+                code: Some("pdf_worker_unavailable"),
+            })?;
+            let extracted = reader.extract(&bytes, call).await?;
+            (extracted.text, extracted.truncated)
+        } else {
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return Ok(json!({
+                    "name": row.file.name,
+                    "error": "此格式暂不支持内容解析，可下载原文件",
+                }));
+            };
+            if text.contains('\0') {
+                return Ok(json!({
+                    "name": row.file.name,
+                    "error": "此格式暂不支持内容解析，可下载原文件",
+                }));
+            }
+            (text.to_owned(), false)
         };
-        if text.contains('\0') {
-            return Ok(json!({
-                "name": row.file.name,
-                "error": "此格式暂不支持内容解析，可下载原文件",
-            }));
-        }
-        text.to_owned()
-    };
     let redacted = masks.redact(&content);
     let mut chars = redacted.chars();
     let sliced: String = chars.by_ref().take(MAX_READ_CHARS).collect();
-    let truncated = chars.next().is_some();
+    let truncated = pre_truncated || chars.next().is_some();
     Ok(json!({
         "name": row.file.name,
         "text": sliced,
@@ -141,6 +147,7 @@ mod tests {
         domains::attachments::{Authorization, Record, References, Snapshot, Tool, upload},
         ports::Authorize,
     };
+    use core_runner::supervisor::Reaper;
     use core_store::{
         WriteTx,
         domains::vault::Audit,
@@ -150,6 +157,123 @@ mod tests {
         },
     };
     use core_wire::internal::{RouteTarget, Target};
+
+    fn test_node() -> PathBuf {
+        let name = if cfg!(windows) { "node.exe" } else { "node" };
+        std::env::var_os("CORE_PI_NODE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_file())
+            .or_else(|| {
+                std::env::var_os("PATH").and_then(|path| {
+                    std::env::split_paths(&path)
+                        .filter(|p| p.is_absolute())
+                        .map(|p| p.join(name))
+                        .find(|p| p.is_file())
+                })
+            })
+            .expect("node executable required for PDF worker tests")
+    }
+
+    fn test_pdf_script() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../pi-runner/pdf.mjs")
+            .canonicalize()
+            .expect("pi-runner/pdf.mjs must exist")
+    }
+
+    fn build_pdf(objects: &[Vec<u8>], root_id: usize) -> Vec<u8> {
+        let mut out = Vec::from(&b"%PDF-1.4\n"[..]);
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (idx, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for off in offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root {root_id} 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    fn chinese_pdf_fixture(ascii_note: &str) -> Vec<u8> {
+        let stream = format!(
+            "BT /F2 12 Tf 60 750 Td (ABCD) Tj /F1 12 Tf 0 -20 Td ({ascii_note}) Tj ET"
+        );
+        let cmap = concat!(
+            "/CIDInit /ProcSet findresource begin\n",
+            "12 dict begin\n",
+            "begincmap\n",
+            "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n",
+            "/CMapName /Adobe-Identity-UCS def\n",
+            "/CMapType 2 def\n",
+            "1 begincodespacerange\n",
+            "<00> <FF>\n",
+            "endcodespacerange\n",
+            "4 beginbfchar\n",
+            "<41> <4E2D>\n",
+            "<42> <6587>\n",
+            "<43> <6D4B>\n",
+            "<44> <8BD5>\n",
+            "endbfchar\n",
+            "endcmap\n",
+            "CMapName currentdict /CMap defineresource pop\n",
+            "end\n",
+            "end"
+        );
+        build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()).into_bytes(),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 7 0 R >>".to_vec(),
+                format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()).into_bytes(),
+            ],
+            1,
+        )
+    }
+
+    fn scanned_pdf_fixture() -> Vec<u8> {
+        build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+                b"<< /Length 0 >>\nstream\n\nendstream".to_vec(),
+            ],
+            1,
+        )
+    }
+
+    fn malicious_huge_columns_pdf_fixture() -> Vec<u8> {
+        // Valid RFC 1950 zlib encoding of empty bytes (0 bytes decompressed).
+        const EMPTY_ZLIB: &[u8] = &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mut obj4 = Vec::from(
+            &b"<< /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 100000000000 /Colors 1 /BitsPerComponent 8 >> /Length 8 >>\nstream\n"[..],
+        );
+        obj4.extend_from_slice(EMPTY_ZLIB);
+        obj4.extend_from_slice(b"\nendstream");
+        build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>".to_vec(),
+                obj4,
+            ],
+            1,
+        )
+    }
 
     struct JobOnly(Uuid);
     impl GrantVerifier for JobOnly {
@@ -217,6 +341,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pdf_worker_handles_chinese_corrupt_malicious_columns_and_timeout_isolation() {
+        let reaper = Reaper::new().unwrap();
+        let node = test_node();
+        let reader = super::super::runtime::PdfReader::new(
+            node.clone(),
+            test_pdf_script(),
+            reaper.clone(),
+        );
+
+        // 1. Valid Chinese PDF
+        let zh = reader
+            .extract(&chinese_pdf_fixture("Hello PDF"), &call())
+            .await
+            .unwrap();
+        assert!(zh.text.contains("[1]"), "got: {:?}", zh.text);
+        assert!(zh.text.contains("中文测试"), "got: {:?}", zh.text);
+        assert!(zh.text.contains("Hello PDF"), "got: {:?}", zh.text);
+        assert!(!zh.truncated);
+
+        // Scanned PDF with no text preserves legacy page-marker output without error
+        let scan = reader
+            .extract(&scanned_pdf_fixture(), &call())
+            .await
+            .unwrap();
+        assert!(scan.text.contains("[1]"), "got: {:?}", scan.text);
+
+        // 2. Corrupted file returns named pdf_invalid error
+        let corrupt = reader
+            .extract(b"%PDF-1.4\nnot-a-valid-pdf-stream", &call())
+            .await;
+        assert!(
+            matches!(
+                corrupt,
+                Err(CoreError::Legacy {
+                    status: 400,
+                    code: Some("pdf_invalid"),
+                    ..
+                })
+            ),
+            "expected pdf_invalid, got {corrupt:?}"
+        );
+
+        // 3. Malicious huge /Columns PDF must not crash or hang Core
+        let huge_cols = reader
+            .extract(&malicious_huge_columns_pdf_fixture(), &call())
+            .await;
+        match huge_cols {
+            Ok(out) => assert!(out.text.len() <= 64, "unexpected large output: {}", out.text.len()),
+            Err(CoreError::Legacy {
+                code: Some(code), ..
+            }) => assert!(code.starts_with("pdf_"), "unexpected code: {code}"),
+            Err(other) => panic!("expected named pdf_* error or bounded output, got {other:?}"),
+        }
+        assert_eq!(reader.available_slots(), 1);
+
+        // Worker remains completely healthy for subsequent valid reads
+        let after = reader
+            .extract(&chinese_pdf_fixture("After Malicious"), &call())
+            .await
+            .unwrap();
+        assert!(after.text.contains("中文测试"));
+        assert!(after.text.contains("After Malicious"));
+
+        // 4. Hanging script is killed and reaped on timeout without affecting Core
+        let hang_path = std::env::temp_dir().join(format!("nexbot-pdf-hang-{}.mjs", Uuid::new_v4()));
+        std::fs::write(&hang_path, "setTimeout(() => {}, 60000);\n").unwrap();
+        let hang_reader = super::super::runtime::PdfReader::with_timeout(
+            node,
+            hang_path.clone(),
+            reaper.clone(),
+            Duration::from_millis(300),
+        );
+        let started = tokio::time::Instant::now();
+        let timed_out = hang_reader.extract(b"%PDF-1.4\n", &call()).await;
+        let _ = std::fs::remove_file(&hang_path);
+        assert!(
+            matches!(
+                timed_out,
+                Err(CoreError::Legacy {
+                    status: 504,
+                    code: Some("pdf_timeout"),
+                    ..
+                })
+            ),
+            "expected pdf_timeout, got {timed_out:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(hang_reader.available_slots(), 1);
+        assert_eq!(reaper.quarantined(), 0);
+        reaper.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn attachment_read_redacts_secrets_and_denies_unbound_files() {
         isolated(|db: Database| async move {
             let store = db.store().await;
@@ -233,12 +450,19 @@ mod tests {
                 auth: refs.clone(),
                 references: refs,
             });
+            let reaper = Reaper::new().unwrap();
+            let pdf = Arc::new(super::super::runtime::PdfReader::new(
+                test_node(),
+                test_pdf_script(),
+                reaper.clone(),
+            ));
             let reg = Registry::new().unwrap();
             reg.bind_services(Services {
                 store: store.clone(),
                 shutdown: CancellationToken::new(),
                 job: job.clone(),
                 files: files.clone(),
+                pdf: Some(pdf),
                 models: std::sync::Weak::new(),
                 connectors: std::sync::Weak::new(),
                 feishu: None,
@@ -275,17 +499,20 @@ mod tests {
             .unwrap();
             let draft_id = unbound.file.id.clone();
 
-            let pdf_stream = "BT /F1 12 Tf 60 750 Td (PDF secret=fixture-att-secret ok) Tj ET";
-            let pdf_bytes = format!(
-                "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length {} >>\nstream\n{pdf_stream}\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n",
-                pdf_stream.len()
-            );
+            let pdf_bytes = chinese_pdf_fixture("PDF secret=fixture-att-secret ok");
             let pdf_up = upload(
                 &json!({"botId": "b1", "name": "note.pdf", "data": STANDARD.encode(&pdf_bytes)}),
                 &cipher,
             )
             .unwrap();
             let pdf_id = pdf_up.file.id.clone();
+
+            let bad_pdf_up = upload(
+                &json!({"botId": "b1", "name": "broken.pdf", "data": STANDARD.encode(b"%PDF-1.4\nbroken")}),
+                &cipher,
+            )
+            .unwrap();
+            let bad_pdf_id = bad_pdf_up.file.id.clone();
 
             let mut tx = store.write(&job, &fence).await.unwrap();
             tx.vault_create(
@@ -302,13 +529,14 @@ mod tests {
             .unwrap();
             tx.save_attachment(up, "sess-1", 0, None).await.unwrap();
             tx.save_attachment(pdf_up, "sess-1", 0, None).await.unwrap();
+            tx.save_attachment(bad_pdf_up, "sess-1", 0, None).await.unwrap();
             tx.save_attachment(unbound, "sess-1", 0, None).await.unwrap();
             let mid = tx
                 .publish_chat(core_store::domains::conversations::Publication {
                     bot: "b1",
                     role: "user",
                     kind: "message",
-                    content: &format!("[doc.txt](/api/attachments/{fid}) [note.pdf](/api/attachments/{pdf_id})"),
+                    content: &format!("[doc.txt](/api/attachments/{fid}) [note.pdf](/api/attachments/{pdf_id}) [broken.pdf](/api/attachments/{bad_pdf_id})"),
                     source: "msg-att-1",
                     task: Some("t1"),
                     conversation: Some("c1"),
@@ -316,7 +544,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            tx.bind_attachments(&[fid.clone(), pdf_id.clone()], "b1", "sess-1", &mid)
+            tx.bind_attachments(&[fid.clone(), pdf_id.clone(), bad_pdf_id.clone()], "b1", "sess-1", &mid)
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
@@ -386,8 +614,30 @@ mod tests {
             assert_eq!(res.outcome, ToolOutcome::Succeeded);
             let pdf_text = res.result["text"].as_str().unwrap();
             assert!(pdf_text.contains("[1]"));
+            assert!(pdf_text.contains("中文测试"));
             assert!(pdf_text.contains("PDF"));
             assert!(!pdf_text.contains("fixture-att-secret"));
+
+            let bad_pdf_op = Operation {
+                call_id: "call-bad-pdf".into(),
+                task: "t1".into(),
+                action: "attachment.read".into(),
+                args: json!({"action": "attachment.read", "attachmentId": bad_pdf_id})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                hash: "a".repeat(64),
+                target: "b1".into(),
+                version: 1,
+            };
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg.outbound(&ws, &mut tx, &bad_pdf_op).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                panic!("expected failed pdf delivery");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            assert_eq!(res.result["code"], "pdf_invalid");
 
             let denied_op = Operation {
                 call_id: "call-draft".into(),
@@ -404,6 +654,7 @@ mod tests {
                 panic!("expected failed delivery");
             };
             assert_eq!(res.outcome, ToolOutcome::Failed);
+            reaper.shutdown().await;
         })
         .await;
     }

@@ -32,6 +32,7 @@ pub struct Services {
     pub(super) shutdown: CancellationToken,
     pub(super) job: WorkspaceContext,
     pub(super) files: Arc<domains::attachments::Files>,
+    pub(super) pdf: Option<Arc<super::runtime::PdfReader>>,
     pub(super) models: std::sync::Weak<domains::models::Models>,
     pub(super) connectors: std::sync::Weak<domains::connectors::Connectors>,
     pub(super) feishu: Option<std::sync::Weak<domains::feishu::Feishu>>,
@@ -151,6 +152,7 @@ impl Registry {
             shutdown: state.shutdown.clone(),
             job: auth.0.clone(),
             files: state.service()?,
+            pdf: Some(state.service()?),
             models: Arc::downgrade(&models),
             connectors: Arc::downgrade(&connectors),
             feishu: state
