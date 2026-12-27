@@ -316,6 +316,7 @@ fn execute(args: &[OsString]) -> Result<Value> {
     session.dispatch()
 }
 fn entry(args: &[OsString]) -> ExitCode {
+    include!("setup/dispatch.rs");
     match execute(args) {
         Ok(value) => {
             println!("{value}");

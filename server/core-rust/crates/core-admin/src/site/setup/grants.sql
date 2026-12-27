@@ -1,0 +1,89 @@
+-- Executed only inside the purpose-built PG17 cluster, as the migration owner.
+BEGIN;
+SET LOCAL search_path = pg_catalog;
+DO $roles$
+DECLARE
+    n text;
+    priv boolean;
+    info record;
+BEGIN
+    IF current_setting('server_version_num')::int / 10000 <> 17 OR current_database() <> 'nex_core'
+        OR inet_server_addr() IS NOT NULL THEN RAISE EXCEPTION 'wrong cluster'; END IF;
+    FOREACH n IN ARRAY ARRAY['nex_controller','nex_return_reader','nex_backup','nex_edge','nex_workspace',
+                             'nex_shadow','nex_import_edge','nex_import_workspace'] LOOP
+        priv := n IN ('nex_controller','nex_return_reader','nex_backup');
+        SELECT * INTO info FROM pg_roles WHERE rolname=n;
+        IF FOUND THEN
+            IF info.rolsuper OR info.rolcreatedb OR info.rolcreaterole OR info.rolreplication OR
+               info.rolbypassrls <> priv OR info.rolconfig IS NOT NULL OR
+               EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid
+                  WHERE m.member=info.oid AND NOT ((n='nex_controller' AND g.rolname='pg_signal_backend')
+                    OR (n='nex_backup' AND g.rolname='pg_read_all_data'))) THEN
+                RAISE EXCEPTION 'unexpected role attributes';
+            END IF;
+        ELSE
+            EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION %s',
+                n,CASE WHEN priv THEN 'BYPASSRLS' ELSE 'NOBYPASSRLS' END);
+        END IF;
+    END LOOP;
+END
+$roles$;
+REVOKE CONNECT,TEMPORARY,CREATE ON DATABASE nex_core FROM PUBLIC;
+GRANT CONNECT ON DATABASE nex_core TO nex_controller,nex_return_reader,nex_backup,nex_edge,nex_workspace,
+  nex_import_edge,nex_import_workspace,nex_shadow;
+INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id) VALUES
+  ('@MAIN@','@KEY@','personal','@CORE@'),('@EDGE@','edge','personal','@CORE@')
+  ON CONFLICT(wid) DO NOTHING;
+DO $bound$
+BEGIN
+ IF (SELECT count(*) FROM control.workspace WHERE
+    ((wid='@MAIN@' AND legacy_key='@KEY@') OR (wid='@EDGE@' AND legacy_key='edge'))
+    AND public_core_id='@CORE@')<>2 OR (SELECT count(*) FROM control.workspace)<>2
+    THEN RAISE EXCEPTION 'database identity mismatch'; END IF;
+END
+$bound$;
+INSERT INTO control.authority(wid,cut_id,phase,cut_epoch)
+  SELECT wid,gen_random_uuid(),'HOLD',0 FROM control.workspace ON CONFLICT(wid) DO NOTHING;
+SELECT control.provision('@EDGE@','nex_edge','edge');
+SELECT control.provision('@MAIN@','nex_workspace','runtime');
+SELECT control.provision('@MAIN@','nex_shadow','shadow');
+SELECT control.provision('@EDGE@','nex_import_edge','import');
+SELECT control.provision('@MAIN@','nex_import_workspace','import');
+GRANT pg_signal_backend TO nex_controller;
+GRANT pg_read_all_data TO nex_backup;
+GRANT USAGE ON SCHEMA app,control TO nex_return_reader,nex_controller;
+GRANT SELECT ON ALL TABLES IN SCHEMA app,control TO nex_controller,nex_return_reader;
+GRANT SELECT ON ALL SEQUENCES IN SCHEMA app,control TO nex_controller;
+GRANT EXECUTE ON FUNCTION pg_control_system() TO nex_controller;
+GRANT UPDATE(phase,cut_id,cut_epoch,owner_boot) ON control.authority TO nex_controller;
+GRANT DELETE ON control.lease TO nex_controller;
+GRANT EXECUTE ON FUNCTION control.freeze(uuid,uuid,bigint) TO nex_controller;
+DO $targets$
+DECLARE t regclass;
+BEGIN
+ FOR t IN SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+     WHERE n.nspname IN ('app','control') AND c.relkind IN ('r','p') LOOP
+   EXECUTE format('GRANT MAINTAIN ON TABLE %s TO nex_controller',t);
+   IF has_table_privilege('nex_return_reader',t,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+     OR has_any_column_privilege('nex_return_reader',t,'INSERT,UPDATE')
+     OR (t NOT IN ('control.authority'::regclass,'control.lease'::regclass) AND
+        (has_table_privilege('nex_controller',t,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+        OR has_any_column_privilege('nex_controller',t,'INSERT,UPDATE')))
+   THEN RAISE EXCEPTION 'unexpected writer'; END IF;
+ END LOOP;
+END
+$targets$;
+-- A sealed import must not acquire another login, even on reinstallation.
+CREATE FUNCTION control.retire_site_import() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp AS $retire$
+BEGIN
+ IF NEW.wid='@EDGE@' THEN ALTER ROLE nex_import_edge NOLOGIN;
+ ELSIF NEW.wid='@MAIN@' THEN ALTER ROLE nex_import_workspace NOLOGIN;
+ ELSE RAISE EXCEPTION 'unbound import'; END IF;
+ RETURN NEW;
+END
+$retire$;
+REVOKE ALL ON FUNCTION control.retire_site_import() FROM PUBLIC;
+CREATE TRIGGER retire_site_import AFTER INSERT OR UPDATE OF state ON control.import_batch
+ FOR EACH ROW WHEN (NEW.state='sealed') EXECUTE FUNCTION control.retire_site_import();
+COMMIT;
