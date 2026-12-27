@@ -133,6 +133,21 @@ fn guidance(state: Option<&State>, failure: Option<Failure>) -> serde_json::Valu
     if matches!(failure, Some(Failure::Permission | Failure::InvalidConfig)) {
         help["before_retry"] = json!("先修复权限或配置，再运行下一条命令。");
     }
+    if let Some(Failure::AccountDirectory {
+        wid,
+        key_prefix,
+        unresolved,
+    }) = failure
+    {
+        let key = String::from(key_prefix);
+        help["before_retry"] = if unresolved {
+            json!(format!("请先核清工作区 {wid}（目录 {key}）的注销结果。"))
+        } else {
+            json!(format!(
+                "请核对工作区 {wid}（目录 {key}）的归属、双库和权限。"
+            ))
+        };
+    }
     if let Some(Failure::Account(id)) = failure {
         help["before_retry"] = json!(format!("请核对工作区 {id} 的目录、双库权限和账号归属。"));
     }
@@ -175,6 +190,7 @@ fn invoke(action: Action, args: &[OsString]) -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(reason) => {
             let state = args.get(3).and_then(|p| Journal::read(Path::new(p)).ok());
+            let reason = state.as_ref().map_or(reason, |s| reason.with_roster(s));
             eprintln!(
                 "{}",
                 json!({"error":reason,"traffic":"unknown","guidance":guidance(state.as_ref(),Some(reason)),"exit":20,
@@ -273,7 +289,7 @@ fn accepted(h: &Health, returning: bool, accounts: usize) -> bool {
         && h.primary_writer == target
         && h.public_writer == target
         && h.node == Process::Healthy
-        && h.other_accounts_healthy as usize == accounts
+        && h.accounted() == accounts
         && if returning {
             !h.permit_live
                 && [h.workspace, h.gateway]
@@ -557,7 +573,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         supervisor_sha256: &site.supervisor_sha256,
         public_timeout_ms: site.public_timeout_ms,
     };
-    let result = drive(&mut journal, &mut s, &mut driver);
+    let result = drive(&mut journal, &mut s, &mut driver).map_err(|e| e.with_roster(&s));
     if result.is_err_and(|err| !matches!(err, Failure::Locked | Failure::Stale | Failure::Journal))
         && matches!(s.next, Step::Backup | Step::Preflight)
         && s.database_oid.is_some()

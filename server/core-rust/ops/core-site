@@ -5,7 +5,7 @@ set -eu
 umask 077
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
-if [ "${1:-}" = doctor ] || [ "${1:-}" = admission ]; then
+if [ "${1:-}" = doctor ] || [ "${1:-}" = admission ] || [ "${1:-}" = accounts ]; then
     exec /Users/Shared/nexbot-local/current/bin/core-admin site "$@"
 fi
 hooks=/Users/Shared/nexbot-local/ops/hooks

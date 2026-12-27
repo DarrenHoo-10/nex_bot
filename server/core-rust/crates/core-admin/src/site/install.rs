@@ -125,8 +125,12 @@ pub(super) fn tombstones_mode(data: &Path, issuer: &str, closed: bool) -> Result
         closed,
     )
 }
-fn intent(p: &Path, id: &str, issuer: &str) -> Result<bool> {
-    let value: Value = files::json(p)?;
+fn intent(p: &Path, id: &str, issuer: &str, live: bool) -> Result<bool> {
+    let value: Value = if live {
+        files::live_json(p)?
+    } else {
+        files::json(p)?
+    };
     if value["key"].as_str() != Some(id) {
         return Err(Failure::Isolation);
     }
@@ -150,16 +154,35 @@ fn checked_marker<'a>(
     name: &'a str,
     issuer: &str,
     deleted: &BTreeSet<String>,
+    live: bool,
 ) -> Result<(&'a str, bool)> {
     let id = name
         .strip_suffix(".json")
         .filter(|s| valid_hash(s))
         .ok_or(Failure::Isolation)?;
-    let confirmed = intent(&dir.join(name), id, issuer)?;
+    let confirmed = intent(&dir.join(name), id, issuer, live)?;
     if confirmed != deleted.contains(id) {
         return Err(Failure::Isolation);
     }
     Ok((id, confirmed))
+}
+pub(super) fn holds(data: &Path, issuer: &str) -> Result<BTreeSet<String>> {
+    let mut held = BTreeSet::new();
+    let trash = data.join("deleted-workspaces");
+    if real_dir(&trash)? {
+        files::live_directory(&trash)?;
+        for name in entries(&trash)? {
+            if let Some(key) = name.strip_suffix(".json") {
+                if !valid_hash(key) {
+                    return Err(Failure::Isolation);
+                }
+                if !intent(&trash.join(&name), key, issuer, true)? {
+                    held.insert(key.to_string());
+                }
+            }
+        }
+    }
+    Ok(held)
 }
 pub(super) fn check_accounts(data: &Path, issuer: &str) -> Result<()> {
     check_accounts_mode(data, issuer, true)
@@ -174,9 +197,10 @@ pub(super) fn check_accounts_mode(data: &Path, issuer: &str, closed: bool) -> Re
         }
     }
     if real_dir(&trash)? {
+        files::live_directory(&trash)?;
         for file in entries(&trash)? {
             if file.ends_with(".json") {
-                let (id, confirmed) = checked_marker(&trash, &file, issuer, &deleted)?;
+                let (id, confirmed) = checked_marker(&trash, &file, issuer, &deleted, true)?;
                 if confirmed == real_dir(&live.join(id))?
                     || (!confirmed && real_dir(&trash.join(id))?)
                 {
@@ -207,7 +231,11 @@ fn match_owner(_src: &Path, _dst: &Path) -> Result<()> {
 
 fn publish(src: &Path, dst: &Path, owner: &Path) -> Result<()> {
     let parent = dst.parent().ok_or(Failure::Permission)?;
-    files::private(parent, true)?;
+    if parent.ends_with("deleted-workspaces") {
+        files::live_directory(parent)?;
+    } else {
+        files::private(parent, true)?;
+    }
     if regular(dst)? && files::hash(src)? == files::live_hash(dst)? {
         return Ok(());
     }
@@ -261,9 +289,9 @@ fn process_intents(candidate: &Path, data: &Path, issuer: &str, apply: bool) -> 
     }
     let deleted = tombstones(candidate, issuer)?;
     for name in entries(&intents)? {
-        let (id, confirmed) = checked_marker(&intents, &name, issuer, &deleted)?;
+        let (id, confirmed) = checked_marker(&intents, &name, issuer, &deleted, false)?;
         let marker = trash.join(&name);
-        if regular(&marker)? && intent(&marker, id, issuer)? && !confirmed {
+        if regular(&marker)? && intent(&marker, id, issuer, true)? && !confirmed {
             return Err(Failure::Isolation);
         }
         let src = live.join(id);
@@ -318,7 +346,7 @@ pub(super) fn preflight_candidate(candidate: &Path, data: &Path, issuer: &str) -
         return Err(Failure::Restore);
     }
     if regular(&data.join(journal))? {
-        files::private(&data.join(journal), false)?;
+        files::live_database(&data.join(journal))?;
     }
     for name in ["core.db", "runtime.db"] {
         files::live_database(&data.join(name))?;
@@ -380,7 +408,7 @@ pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> 
     }
     if regular(&candidate.join(journal))? {
         let hash = files::hash(&candidate.join(journal))?;
-        if files::hash(&data.join(journal))? != hash {
+        if files::live_hash(&data.join(journal))? != hash {
             return Err(Failure::Restore);
         }
         published.insert(journal.into(), hash);

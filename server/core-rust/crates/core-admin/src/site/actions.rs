@@ -328,10 +328,14 @@ impl Session<'_> {
     fn ready(&self, traffic: Traffic, primary: bool) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(11);
         loop {
-            if let Ok(h) = self.inspect()
+            let inspection = self.inspect();
+            if let Err(e @ (Failure::Account(_) | Failure::AccountDirectory { .. })) = inspection {
+                return Err(e);
+            }
+            if let Ok(h) = inspection
                 && h.traffic == traffic
                 && h.public_writer == traffic
-                && h.other_accounts_healthy as usize == self.req.state.expected_accounts().len()
+                && h.accounted() == self.req.state.expected_accounts().len()
                 && h.permit_live == (traffic == Traffic::Gateway)
                 && (if primary {
                     h.primary_writer == traffic
@@ -416,7 +420,11 @@ impl Session<'_> {
                 }
             }
             Observe => {
-                if !self.ops.probes.call::<bool>("observe", &self.context())? {
+                if !self
+                    .ops
+                    .probes
+                    .call::<bool>("observe", &self.probe_context(Traffic::Gateway)?.0)?
+                {
                     return Err(Failure::Health);
                 }
                 proof.facts.extend([LegacyPrimaryUnchanged, NoRedline]);

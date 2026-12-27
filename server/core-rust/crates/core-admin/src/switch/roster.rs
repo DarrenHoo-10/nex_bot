@@ -97,7 +97,7 @@ impl State {
             .filter(|id| !self.accounts.contains_key(id))
             .collect();
         serde_json::json!({"prepared":before.len(),"stopped":self.prepared_accounts.as_ref().map(|_|self.accounts.len()),
-            "sha256":self.accounts_sha256,"added":self.added().keys().collect::<Vec<_>>(),"removed":removed,
+            "sha256":self.accounts_sha256,"skipped_unconnected":self.skipped_accounts,"added":self.added().keys().collect::<Vec<_>>(),"removed":removed,
             "expected":self.expected_accounts().len(),"additions_backup":self.additions_hash})
     }
 }

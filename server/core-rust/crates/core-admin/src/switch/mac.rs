@@ -510,10 +510,11 @@ pub(super) mod tests {
             &format!("#!/bin/sh\necho \"node:$*\" >> '{}'\n", ran.display()),
         );
         let cut = Uuid::new_v4();
+        fs::create_dir_all(legacy.join(format!("cuts/{cut}"))).unwrap();
         for f in [
             config.join(format!("edge-{cut}.json")),
             config.join(format!("workspace-{cut}.json")),
-            legacy.join(format!("config-{cut}.json")),
+            legacy.join(format!("cuts/{cut}/config.json")),
             node_core.join("service.js"),
         ] {
             fs::write(&f, "{}\n").unwrap();

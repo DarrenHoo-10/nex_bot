@@ -273,9 +273,9 @@ impl Session<'_> {
     }
 }
 
-pub(crate) fn scan_accounts(root: &Path, site: &Site) -> Result<Accounts> {
+pub(crate) fn scan_accounts(root: &Path, site: &Site) -> Result<(Accounts, BTreeSet<Uuid>)> {
     let ops = Operations::load(root, site)?;
-    accounts::scan(&ops.data, &ops.issuer, &ops.primary_account, ops.uid)
+    accounts::scan_mode(&ops.data, &ops.issuer, &ops.primary_account, ops.uid, false)
 }
 
 pub(crate) fn stopped_accounts(root: &Path, site: &Site, s: &mut State, dir: &Path) -> Result<()> {
@@ -294,13 +294,15 @@ impl Operations {
     fn live_accounts(&self, s: &State) -> Result<Accounts> {
         let expected = if s.prepared_accounts.is_none()
             && !s.accounts.is_empty()
-            && matches!(s.next, Step::Backup | Step::Preflight)
+            && matches!(s.next, Step::Backup | Step::Preflight | Step::StopNode)
         {
             accounts::online_remaining(&self.data, &self.issuer, &s.accounts)?
         } else {
             s.expected_accounts().clone()
         };
-        accounts::require(&self.data, self.uid, &expected)?;
+        if !s.switched || s.rollback_id.is_some() {
+            accounts::require(&self.data, self.uid, &expected)?;
+        }
         Ok(expected)
     }
 }
@@ -384,7 +386,10 @@ fn execute(args: &[OsString]) -> Result<Value> {
         parsed
     };
     let site = Site::load(&req.root)?;
-    let ops = Operations::load(&req.root, &site)?;
+    let mut ops = Operations::load(&req.root, &site)?;
+    let scope = target::legacy_dir(&req.root, req.state.cut_id)?;
+    ops.legacy_socket = scope.join("legacy.sock");
+    ops.legacy_directory = scope.join("legacy-directory.db");
     let session = Session {
         req: &req,
         ops: &ops,
@@ -400,6 +405,9 @@ fn execute(args: &[OsString]) -> Result<Value> {
     session.dispatch()
 }
 fn entry(args: &[OsString]) -> ExitCode {
+    if matches!(args,[verb] if verb=="accounts") {
+        return accounts::report();
+    }
     if matches!(args, [verb] if verb=="node-sqlite") {
         return node_db::worker();
     }
@@ -409,7 +417,7 @@ fn entry(args: &[OsString]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("{}", json!({"error":e}));
+            println!("{}", json!({"error":e}));
             ExitCode::from(20)
         }
     }

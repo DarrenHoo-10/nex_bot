@@ -30,7 +30,7 @@ pub(super) async fn identity(pool: &PgPool, cut: Uuid) -> Result<(i64, i64)> {
     Ok((oid, system))
 }
 
-pub(super) async fn verify(pool: &PgPool, s: &State) -> Result<()> {
+pub(crate) async fn verify(pool: &PgPool, s: &State) -> Result<()> {
     let (oid, pg) = identity(pool, s.cut_id).await?;
     if s.database_oid != Some(oid) || s.pg_system_id != Some(pg) {
         return Err(Failure::Stale);
@@ -129,6 +129,14 @@ pub(crate) fn write_as(dest: &Path, source: &Path, data: &[u8]) -> Result<()> {
     files::sync_dir(parent)
 }
 
+pub(crate) fn legacy_dir(root: &Path, cut: Uuid) -> Result<std::path::PathBuf> {
+    Ok(root
+        .parent()
+        .ok_or(Failure::Permission)?
+        .join("legacy")
+        .join("cuts")
+        .join(cut.to_string()))
+}
 fn service_files(root: &Path, cut: Uuid) -> Result<()> {
     let config = root.parent().ok_or(Failure::Permission)?.join("config");
     for (role, login) in [("workspace", "nex_workspace"), ("edge", "nex_edge")] {
@@ -138,6 +146,9 @@ fn service_files(root: &Path, cut: Uuid) -> Result<()> {
             return Err(Failure::InvalidConfig);
         }
         value["postgres"]["database"] = serde_json::json!(name(cut));
+        if role == "edge" {
+            value["legacySocket"] = serde_json::json!(legacy_dir(root, cut)?.join("legacy.sock"));
+        }
         let out = config.join(format!("{role}-{cut}.json"));
         write_as(
             &out,
@@ -201,7 +212,9 @@ pub(super) fn prepare(root: &Path, site: &Site, j: &mut Journal, s: &mut State) 
     effective.postgres.source.database = name(s.cut_id);
     if s.database_oid.is_none() {
         let mut ready = s.clone();
-        ready.set_prepared(crate::site::scan_accounts(root, site)?)?;
+        let (prepared, skipped) = crate::site::scan_accounts(root, site)?;
+        ready.skipped_accounts = skipped;
+        ready.set_prepared(prepared)?;
         if s.database_attempted {
             return Err(Failure::Stale);
         }

@@ -170,9 +170,9 @@ fn missing_or_wrong_owner_reports_exact_workspace_without_substitution() {
         Err(Failure::Account(id))
     );
     fs::rename(x.dir(1), x.dir(0)).unwrap();
-    assert_eq!(x.scan(), Err(Failure::Account(id)));
+    assert_eq!(x.scan(), Err(Failure::roster(&key(0), false)));
     fs::remove_file(x.dir(0).join("runtime.db")).unwrap();
-    assert_eq!(x.scan(), Err(Failure::Account(id)));
+    assert_eq!(x.scan(), Err(Failure::roster(&key(0), false)));
     assert_eq!(
         require(&x.data(), x.uid, &s.accounts),
         Err(Failure::Account(id))
@@ -270,10 +270,11 @@ fn legacy_config_uses_only_the_stopped_list_and_pins_new_keys() {
     .unwrap();
     let root = x.tmp.path().join("control");
     let id = legacy_id(&key(1));
-    let secret = legacy.join("keys").join(format!("{id}.bin"));
+    let scope = legacy.join("cuts").join(s.cut_id.to_string());
+    let secret = scope.join("keys").join(format!("{id}.bin"));
     for _ in 0..2 {
         publish(&root, &ops, &s).unwrap();
-        let config: Value = files::json(&legacy.join(format!("config-{}.json", s.cut_id))).unwrap();
+        let config: Value = files::json(&scope.join("config.json")).unwrap();
         assert_eq!(
             config["accounts"],
             json!([{"wid":id,"key":key(1),"keyFile":secret}])
@@ -339,5 +340,100 @@ fn wal_sources_are_read_after_checkpoint_without_new_sidecars() {
             }
         }
         assert_eq!(list, before(dir));
+    }
+}
+
+#[test]
+fn never_connected_empty_workspace_is_visible_but_never_imported() {
+    let x = Sample::new();
+    x.add(1);
+    let c = Connection::open(x.dir(1).join("core.db")).unwrap();
+    c.execute_batch(
+        "UPDATE identity_provider SET connected=0, external_identity_id=NULL;
+            DELETE FROM external_identities;
+            ALTER TABLE workspaces ADD COLUMN name DEFAULT 'Personal';
+            ALTER TABLE workspaces ADD COLUMN version DEFAULT 1;
+            UPDATE workspaces SET owner_user_id='local-owner';
+            CREATE TABLE users(id,display_name,status,version,email,nickname);
+            INSERT INTO users VALUES('local-owner','Owner','active',1,NULL,NULL);
+            CREATE TABLE sync_state(id,privacy_epoch);
+            INSERT INTO sync_state VALUES(1,0);
+            CREATE TABLE sync_events(kind);
+            INSERT INTO sync_events VALUES('state');",
+    )
+    .unwrap();
+    let (active, skipped) = scan_mode(&x.data(), "issuer", &x.primary, x.uid, false).unwrap();
+    assert!(active.is_empty());
+    assert_eq!(skipped, BTreeSet::from([legacy_id(&key(1))]));
+    let report = audit(&operations(&x)).unwrap();
+    assert_eq!(report[0]["connected"], false);
+    assert_eq!(report[0]["key_prefix"], &key(1)[..12]);
+    c.execute_batch("UPDATE users SET nickname='non-default'")
+        .unwrap();
+    assert!(x.scan().is_err());
+    c.execute_batch("UPDATE users SET nickname=NULL").unwrap();
+    assert!(x.scan().unwrap().is_empty());
+    Connection::open(x.dir(1).join("runtime.db"))
+        .unwrap()
+        .execute_batch("INSERT INTO history VALUES(1)")
+        .unwrap();
+    assert!(x.scan().is_err());
+}
+#[test]
+fn delete_or_quarantine_at_each_handoff_boundary() {
+    for status in ["unknown", "prepared", "confirmed"] {
+        let x = Sample::new();
+        x.add(1);
+        let mut s = x.prepared();
+        let ops = operations(&x);
+        let k = key(1);
+        let id = legacy_id(&k);
+        let trash = x.data().join("deleted-workspaces");
+        files::directory(&trash).unwrap();
+        files::save(
+            &trash.join(format!("{k}.json")),
+            &json!({"key":k,"subject":"1","state":status}),
+        )
+        .unwrap();
+        let confirmed = status == "confirmed";
+        if confirmed {
+            Connection::open(x.data().join("core.db"))
+                .unwrap()
+                .execute_batch("INSERT INTO deleted_subjects VALUES('issuer','1')")
+                .unwrap();
+            assert!(x.scan().is_err());
+            fs::rename(x.dir(1), trash.join(&k)).unwrap();
+        }
+        assert_eq!(x.scan().is_ok(), confirmed);
+        s.next = Step::StopNode;
+        let online = ops.live_accounts(&s).unwrap();
+        assert_eq!(online.is_empty(), confirmed);
+        let mut frozen = s.clone();
+        assert_eq!(x.stop(&mut frozen).is_ok(), confirmed);
+        if confirmed {
+            assert!(frozen.accounts.is_empty());
+        }
+        let retired = install::tombstones(&x.data(), "issuer").unwrap();
+        let held = install::holds(&x.data(), "issuer")
+            .unwrap()
+            .iter()
+            .map(|k| legacy_id(k))
+            .collect();
+        for blocked in [&held, &BTreeSet::from([id])] {
+            let (active, quarantined) = split(&s.accounts, &retired, blocked);
+            assert!(active.is_empty());
+            assert_eq!(quarantined.contains_key(&id), !confirmed);
+            require(&x.data(), x.uid, &quarantined).unwrap();
+        }
+    }
+}
+#[test]
+fn a_new_cut_never_reuses_the_legacy_registry_or_socket() {
+    let x = Sample::new();
+    let control = x.tmp.path().join("control");
+    let first = target::legacy_dir(&control, Uuid::new_v4()).unwrap();
+    let second = target::legacy_dir(&control, Uuid::new_v4()).unwrap();
+    for file in ["legacy-directory.db", "legacy.sock", "config.json"] {
+        assert_ne!(first.join(file), second.join(file));
     }
 }

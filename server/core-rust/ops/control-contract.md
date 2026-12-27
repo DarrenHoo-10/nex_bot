@@ -18,6 +18,13 @@ core-site 接收操作和步骤两个参数，核对 hooks 目录、脚本、同
 
 probe 只读。已完成返回 result=applied 和当次 Evidence。确认未启动或允许按同批次幂等续做时返回 result=absent、cut_id、epoch、step。perform 成功返回 true，控制器再次 probe 才可前进。无法判定时拒绝动作，修复后重跑同一命令。status 输出 Health。capture 只写本代的进程树清单。supplement 返回导出时间、切换号、切换代次和加密文件摘要，不输出业务正文。
 
+### 隔离与恢复核对
+
+- 准备与停稳扫描都核对 deleted_subjects 和 deleted-workspaces。确认注销且已移走的目录跳过。unknown 或 prepared 需先核清。仅在明确未连接、没有身份且两个库均无业务记录时跳过空目录，状态列出 skipped_unconnected。
+- 旧区每轮独占 legacy/cuts/<cut_id>/ 下的 config.json、legacy-directory.db、legacy.sock 和 keys。旧轮只读保留。入口使用同一轮套接字，仅有目录穿越和套接字读写权。WAL 验收见[跨用户检查](wal-check.md)。
+- inspect、observe 的 accounts 仅含本次需要健康的工作区。quarantined_accounts 使用同一映射格式，单独验证拒读写和目录保留，注销账号不进这两项。inspect 的 other_accounts_healthy 和 quarantined_accounts_denied 分别与两份名单长度精确核对。导入和整理仍用完整停稳名单。
+- 钩子失败返回 20，标准输出最多 4096 字节，只能有 error 字段，未知结构或超长输出按结果不明处理。账号故障报告工作区 UUID 和目录名前 12 位。
+
 ## 安装依赖与文件
 
 site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、label、plist、Node 可执行文件、数据根、私有通道、密钥路径、旧区目录库、身份签发方、主账号的批准摘要。账号摘要为 [issuer,subject] 无空格 JSON 的 SHA-256。vault 和 edge_root 必须同值，export_key 使用单独生成的 32 字节密钥，全部 0600。只允许同一版旧端产物。缺失密钥不得自行创建。
@@ -26,7 +33,7 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 
 - `operations.json` 只指定 `primary_account`，拒绝手填 `accounts`。准备时扫描 `data/account-workspaces/`，从每个真实目录的双库核对可读性，按已连接的身份验证签发方、目录摘要和唯一工作区。工作区编号沿用安装程序的派生规则。预检、全量备份和演练使用准备名单。已获主库确认的注销跳过在线探测，保留原演练依据。
 - 取得旧端停机证明后再扫描一次。以此时的名单为准。控制器在批次目录固定 `stopped-accounts.json`，在交接链保存 `prepared_accounts`、`accounts` 和 `accounts_sha256`。摘要是无空白 JSON 数组 `[cut_id,cut_epoch,accounts]` 的 SHA-256，账号按工作区 UUID 升序。重试核对同一份名单。状态只报告数量、摘要和变化的工作区编号。
-- 公共导入前，在 `additions/` 单独补备新账号的两个库。只在本轮空库、未开写时同步 PG 的工作区登记。旧区启动使用 `legacy/config-<cut_id>.json`，沿用既有根密钥，逐个校验已存在的派生密钥。发现不匹配即停下。禁止复用安装时的静态名单。
+- 公共导入前，在 `additions/` 单独补备新账号的两个库。只在本轮空库、未开写时同步 PG 的工作区登记。旧区启动使用 `legacy/cuts/<cut_id>/config.json`，沿用既有根密钥，逐个校验已存在的派生密钥。发现不匹配即停下。禁止复用安装时的静态名单。
 - 导入、探针、整理、核对的请求顶层都带 `accounts`，形如 `{"<工作区 UUID>":"<64 位目录摘要>"}`，不含主区。无其他账号时传 `{}`。整理与核对使用完整停稳名单，不因切换后注册或注销而重扫。切回探测按停稳名单扣除候选主库已确认注销的账号，保留隔离账号，允许切换后新注册的合法目录。每个必查工作区独立验证，返回的 `other_accounts_healthy` 须等于必查名单长度。目录缺失或双库打不开时以工作区编号定位，不用同数量的其他账号替代。
 
 每次启动原 Node 前（包括直接恢复和中断重试），控制器均检查以下条件。任一项失败，保持作业停用，核对原文件并修复后重跑同一命令。

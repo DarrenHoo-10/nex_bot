@@ -27,8 +27,8 @@ mod mac;
 pub use cli::COMMANDS;
 
 pub(crate) type Result<T> = std::result::Result<T, Failure>;
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Failure {
     Usage,
     InvalidConfig,
@@ -44,6 +44,11 @@ pub enum Failure {
     SingleWriter,
     Isolation,
     Account(Uuid),
+    AccountDirectory {
+        wid: Uuid,
+        key_prefix: KeyPrefix,
+        unresolved: bool,
+    },
     Drill,
     Uncertain,
     Window,
@@ -78,3 +83,53 @@ pub use journal::Journal;
 mod drill;
 #[cfg(test)]
 mod tests;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct KeyPrefix([u8; 12]);
+
+impl TryFrom<String> for KeyPrefix {
+    type Error = &'static str;
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        if value.len() != 12
+            || !value
+                .bytes()
+                .all(|x| x.is_ascii_hexdigit() && !x.is_ascii_uppercase())
+        {
+            return Err("invalid folder prefix");
+        }
+        let mut bytes = [0; 12];
+        bytes.copy_from_slice(value.as_bytes());
+        Ok(Self(bytes))
+    }
+}
+impl From<KeyPrefix> for String {
+    fn from(value: KeyPrefix) -> Self {
+        String::from_utf8_lossy(&value.0).into_owned()
+    }
+}
+impl Failure {
+    pub(crate) fn roster(key: &str, unresolved: bool) -> Self {
+        let Some(key_prefix) = key
+            .get(..12)
+            .and_then(|s| KeyPrefix::try_from(s.to_owned()).ok())
+        else {
+            return Self::Isolation;
+        };
+        Self::AccountDirectory {
+            wid: crate::site::accounts::legacy_id(key),
+            key_prefix,
+            unresolved,
+        }
+    }
+    pub(crate) fn with_roster(self, s: &State) -> Self {
+        match self {
+            Self::Account(id) => s
+                .accounts
+                .get(&id)
+                .or_else(|| s.preflight_accounts().get(&id))
+                .map_or(self, |k| Self::roster(k, false)),
+            other => other,
+        }
+    }
+}

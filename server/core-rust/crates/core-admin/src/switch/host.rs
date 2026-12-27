@@ -135,6 +135,17 @@ pub struct Health {
     pub node_unknown: u64,
     pub permit_live: bool,
     pub other_accounts_healthy: u32,
+    #[serde(default)]
+    pub quarantined_accounts_denied: u32,
+    #[serde(default)]
+    pub retired_accounts: u32,
+}
+impl Health {
+    pub(crate) fn accounted(&self) -> usize {
+        self.other_accounts_healthy as usize
+            + self.quarantined_accounts_denied as usize
+            + self.retired_accounts as usize
+    }
 }
 #[derive(Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
@@ -187,6 +198,18 @@ pub(crate) fn hook_timeout(
         _ => limit,
     };
     Duration::from_millis(remain.clamp(1, limit) as u64)
+}
+
+fn hook_failure(bytes: &[u8]) -> Failure {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct HookError {
+        error: Failure,
+    }
+    if bytes.len() > 4096 {
+        return Failure::Uncertain;
+    }
+    serde_json::from_slice::<HookError>(bytes).map_or(Failure::Uncertain, |v| v.error)
 }
 
 impl Local<'_> {
@@ -279,6 +302,17 @@ impl Local<'_> {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
+                Ok(Some(status)) if status.code() == Some(20) => {
+                    terminate(&mut child);
+                    if let Ok((Ok(n), data)) = recv.recv_timeout(
+                        end.saturating_duration_since(Instant::now())
+                            .min(Duration::from_secs(1)),
+                    ) && n <= 4096
+                    {
+                        return Err(hook_failure(&data).with_roster(s));
+                    }
+                    return Err(fail("exit"));
+                }
                 Ok(Some(_)) => {
                     terminate(&mut child);
                     return Err(fail("exit"));
@@ -457,4 +491,17 @@ mod tests {
         s.next = Step::StartNode;
         assert!(hook_timeout("perform", &s, 60_000, return_limit()) > Duration::from_secs(30));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failure_channel_accepts_only_the_bounded_public_schema() {
+    let e = Failure::roster(&digest(b"folder"), true);
+    let bytes = serde_json::to_vec(&serde_json::json!({"error":e})).unwrap();
+    assert_eq!(hook_failure(&bytes), e);
+    assert_eq!(hook_failure(&[b'x'; 4097]), Failure::Uncertain);
+    assert_eq!(
+        hook_failure(br#"{"error":"backup","text":"untrusted"}"#),
+        Failure::Uncertain
+    );
 }

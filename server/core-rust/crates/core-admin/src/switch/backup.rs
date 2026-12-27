@@ -365,6 +365,8 @@ impl Inventory {
                     } else {
                         sqlite(path, &target)?
                     }
+                } else if id == "forget-journal.json" {
+                    copy_live(path, &target)?;
                 } else {
                     copy(path, &target)?
                 }

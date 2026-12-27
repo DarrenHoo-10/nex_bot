@@ -79,6 +79,8 @@ pub struct State {
     /// Prepared list until the stop proof, then the authoritative list.
     #[serde(default)]
     pub accounts: Accounts,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skipped_accounts: BTreeSet<Uuid>,
     pub accounts_sha256: Option<String>,
     pub prepared_accounts: Option<Accounts>,
     pub additions_hash: Option<String>,
@@ -176,6 +178,7 @@ impl State {
             database_oid: None,
             database_attempted: false,
             accounts: Accounts::new(),
+            skipped_accounts: BTreeSet::new(),
             accounts_sha256: None,
             prepared_accounts: None,
             additions_hash: None,

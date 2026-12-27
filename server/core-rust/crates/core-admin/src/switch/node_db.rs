@@ -13,6 +13,10 @@ pub(crate) enum Query {
     Checkpoint,
     Copy,
     Trash,
+    Cut(Uuid),
+    Audit,
+    Empty,
+    Held,
 }
 
 pub(crate) fn immutable(path: &Path) -> Result<Connection> {
@@ -89,13 +93,65 @@ fn execute(path: &Path, query: Query, closed: bool) -> Result<Value> {
         files::directory(&parent.join("deleted-workspaces"))?;
         return Ok(Value::Null);
     }
+    if let Query::Cut(cut) = query {
+        let legacy = path
+            .parent()
+            .filter(|dir| dir.ends_with("legacy"))
+            .ok_or(Failure::Permission)?;
+        let cuts = legacy.join("cuts");
+        files::directory(&cuts)?;
+        let batch = cuts.join(cut.to_string());
+        files::directory(&batch)?;
+        files::directory(&batch.join("keys"))?;
+        return Ok(Value::Null);
+    }
     let db = if closed {
         immutable(path)?
     } else {
         online(path)?
     };
     match query {
+        Query::Audit => {
+            let connected = db
+                .query_row("SELECT connected FROM identity_provider LIMIT 1", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .ok();
+            let valid = db
+                .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+                .is_ok_and(|v| v == "ok");
+            Ok(json!([connected, valid]))
+        }
+        Query::Empty => Ok(json!(empty_store(&db)?)),
+        Query::Held => {
+            let mut statement = db
+                .prepare("SELECT DISTINCT wid FROM quarantine WHERE held=1")
+                .map_err(|_| Failure::Isolation)?;
+            let rows = statement
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|_| Failure::Isolation)?;
+            let mut ids = BTreeSet::new();
+            for row in rows {
+                ids.insert(
+                    Uuid::parse_str(&row.map_err(|_| Failure::Isolation)?)
+                        .map_err(|_| Failure::Isolation)?,
+                );
+            }
+            Ok(json!(ids))
+        }
         Query::Owner(issuer) => {
+            let unused: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM identity_provider WHERE connected=0)
+                    AND NOT EXISTS(SELECT 1 FROM identity_provider WHERE connected IS NOT 0)
+                    AND NOT EXISTS(SELECT 1 FROM external_identities)",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Failure::Isolation)?;
+            if unused && empty_store(&db)? {
+                return Ok(Value::Null);
+            }
             let mut q=db.prepare("SELECT e.subject,w.core_id FROM identity_provider p
                 JOIN external_identities e ON p.external_identity_id=e.id AND p.base_url=e.issuer
                 JOIN workspaces w ON w.owner_user_id=e.user_id WHERE p.connected=1 AND e.status='active'
@@ -243,7 +299,7 @@ fn worker_impl() -> Result<()> {
     if !local(&path)?
         || !matches!(
             path.file_name().and_then(|v| v.to_str()),
-            Some("core.db" | "runtime.db" | "legacy-directory.db")
+            Some("core.db" | "runtime.db" | "legacy-directory.db" | "config.json")
         )
     {
         return Err(Failure::Permission);
@@ -265,4 +321,65 @@ fn worker_impl() -> Result<()> {
         serde_json::to_writer(std::io::stdout().lock(), &data).map_err(|_| Failure::Process)?;
     }
     Ok(())
+}
+
+// Never infer an empty workspace from a missing table or a single flag.
+// Any unrecognized populated business table keeps the directory blocked.
+fn empty_store(db: &Connection) -> Result<bool> {
+    let mut names = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")
+        .map_err(|_| Failure::Isolation)?;
+    for row in names
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|_| Failure::Isolation)?
+    {
+        let name = row.map_err(|_| Failure::Isolation)?;
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(Failure::Isolation);
+        }
+        let populated: bool = db
+            .query_row(
+                &format!(r#"SELECT EXISTS(SELECT 1 FROM "{name}")"#),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| Failure::Isolation)?;
+        if !populated {
+            continue;
+        }
+        // PersonalStore creates these defaults before the first login.
+        // Never infer the absence of user data from a table name alone.
+        let seed = match name.as_str() {
+            "schema_migrations" => continue,
+            "identity_provider" => "connected=0 AND external_identity_id IS NULL",
+            "users" => {
+                "id='local-owner' AND display_name='Owner' AND status='active' AND version=1 AND email IS NULL AND nickname IS NULL"
+            }
+            "workspaces" => {
+                "id='personal' AND owner_user_id='local-owner' AND status='active' AND name='Personal' AND version=1"
+            }
+            "memberships" => {
+                "workspace_id='personal' AND user_id='local-owner' AND status='active'"
+            }
+            "user_sessions" => {
+                "id='desktop-owner' AND workspace_id='personal' AND user_id='local-owner' AND protocol='local' AND revocation_mode='local'"
+            }
+            "sync_state" => "id=1 AND privacy_epoch=0",
+            "sync_events" => "kind='state'",
+            "memory_privacy_maintenance" => "id=1 AND active=0",
+            "workspace_memory_settings" => "id=1 AND enabled=0 AND version=0",
+            _ => return Ok(false),
+        };
+        let clean: bool = db
+            .query_row(
+                &format!(r#"SELECT NOT EXISTS(SELECT 1 FROM "{name}" WHERE ({seed}) IS NOT TRUE)"#),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| Failure::Isolation)?;
+        if !clean {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

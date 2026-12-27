@@ -339,6 +339,8 @@ impl Session<'_> {
             node_unknown: 0,
             permit_live: false,
             other_accounts_healthy: 0,
+            quarantined_accounts_denied: 0,
+            retired_accounts: 0,
         };
         if !matches!(traffic, Traffic::Gateway | Traffic::Node) {
             return Ok(health);
@@ -352,9 +354,7 @@ impl Session<'_> {
             return Err(Failure::SingleWriter);
         }
         m.local_health()?;
-        let mut ctx = self.context();
-        let expected = self.ops.live_accounts(s)?;
-        ctx["accounts"] = json!(expected);
+        let (mut ctx, active, held, retired) = self.probe_context(traffic)?;
         ctx["listener_pid"] = json!(owner);
         ctx["traffic"] = json!(traffic);
         let result: Health = self.ops.probes.call("inspect", &ctx)?;
@@ -362,7 +362,8 @@ impl Session<'_> {
             || result.epoch != s.epoch()
             || result.traffic != traffic
             || !(0..=10_000).contains(&now().saturating_sub(result.observed_ms))
-            || result.other_accounts_healthy as usize != expected.len()
+            || result.other_accounts_healthy as usize != active
+            || result.quarantined_accounts_denied as usize != held
             || result.node != health.node
             || result.gateway != health.gateway
             || result.workspace != health.workspace
@@ -376,6 +377,8 @@ impl Session<'_> {
         health.node_outbox = result.node_outbox;
         health.node_unknown = result.node_unknown;
         health.other_accounts_healthy = result.other_accounts_healthy;
+        health.quarantined_accounts_denied = result.quarantined_accounts_denied;
+        health.retired_accounts = retired.try_into().map_err(|_| Failure::Isolation)?;
         Ok(health)
     }
 }

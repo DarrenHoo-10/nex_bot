@@ -9,10 +9,19 @@ use std::{
 pub fn private(path: &Path, dir: bool) -> Result<()> {
     checked(path, dir, false)
 }
-/// Live Node SQLite files may be 0644 inside the owner's private directory.
+/// Live Node data files may be 0644 inside the owner's private directory.
 /// This exception never applies to controller storage, backups or key files.
 pub(crate) fn live_database(path: &Path) -> Result<()> {
-    private(path.parent().ok_or(Failure::Permission)?, true)?;
+    let parent = path.parent().ok_or(Failure::Permission)?;
+    if parent.ends_with("deleted-workspaces")
+        || parent
+            .parent()
+            .is_some_and(|p| p.ends_with("account-workspaces"))
+    {
+        live_directory(parent)?;
+    } else {
+        private(parent, true)?;
+    }
     checked(path, false, true)?;
     #[cfg(unix)]
     {
@@ -28,7 +37,25 @@ pub(crate) fn live_database(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn checked(path: &Path, dir: bool, _live_sqlite: bool) -> Result<()> {
+pub(crate) fn live_directory(path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or(Failure::Permission)?;
+    private(parent, true)?;
+    checked(path, true, true)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = |p: &Path| {
+            fs::symlink_metadata(p)
+                .map(|m| m.uid())
+                .map_err(|_| Failure::Permission)
+        };
+        if owner(path)? != owner(parent)? {
+            return Err(Failure::Permission);
+        }
+    }
+    Ok(())
+}
+fn checked(path: &Path, dir: bool, _live: bool) -> Result<()> {
     let m = fs::symlink_metadata(path).map_err(|_| Failure::Permission)?;
     if !(if dir { m.is_dir() } else { m.is_file() }) || !path.is_absolute() {
         return Err(Failure::Permission);
@@ -44,7 +71,7 @@ fn checked(path: &Path, dir: bool, _live_sqlite: bool) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let forbidden = if _live_sqlite { 0o7133 } else { 0o077 };
+        let forbidden = if _live { 0o7022 } else { 0o077 };
         if m.mode() & forbidden != 0 || (!dir && m.nlink() != 1) {
             return Err(Failure::Permission);
         }
@@ -97,6 +124,13 @@ pub fn create(path: &Path) -> Result<File> {
 }
 pub fn json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     private(path, false)?;
+    read_json(path)
+}
+pub(crate) fn live_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    live_database(path)?;
+    read_json(path)
+}
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let f = File::open(path).map_err(|_| Failure::Permission)?;
     if f.metadata().map_err(|_| Failure::Permission)?.len() > 16 * 1024 * 1024 {
         return Err(Failure::InvalidConfig);
@@ -174,12 +208,19 @@ fn file_hash(path: &Path) -> Result<String> {
 }
 pub fn copy(src: &Path, dst: &Path) -> Result<()> {
     private(src, false)?;
+    copy_checked(src, dst)
+}
+pub(crate) fn copy_live(src: &Path, dst: &Path) -> Result<()> {
+    live_database(src)?;
+    copy_checked(src, dst)
+}
+fn copy_checked(src: &Path, dst: &Path) -> Result<()> {
     let mut f = File::open(src).map_err(|_| Failure::Backup)?;
     let mut out = create(dst)?;
     std::io::copy(&mut f, &mut out)
         .and_then(|_| full_sync(&out))
         .map_err(|_| Failure::Backup)?;
-    if hash(src)? != hash(dst)? {
+    if file_hash(src)? != hash(dst)? {
         return Err(Failure::Backup);
     }
     Ok(())
@@ -188,4 +229,30 @@ pub fn generation(root: &Path, s: &State) -> Result<PathBuf> {
     let dir = root.join(s.cut_id.to_string());
     directory(&dir)?;
     Ok(dir)
+}
+
+#[cfg(all(unix, test))]
+mod permission_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    #[test]
+    fn node_umask_does_not_relax_control_files_or_authorize_aliases() {
+        let d = Temporary::dir(&std::env::temp_dir()).unwrap();
+        let file = d.path().join("core.db");
+        fs::write(&file, b"fixture").unwrap();
+        let mode = |m| fs::set_permissions(&file, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o644);
+        live_database(&file).unwrap();
+        assert!(private(&file, false).is_err());
+        let link = d.path().join("alias");
+        symlink(&file, &link).unwrap();
+        assert!(live_database(&link).is_err());
+        for bit in [0o020, 0o002] {
+            mode(0o644 | bit);
+            assert!(live_database(&file).is_err());
+        }
+        mode(0o600);
+        fs::hard_link(&file, d.path().join("second")).unwrap();
+        assert!(live_database(&file).is_err());
+    }
 }
