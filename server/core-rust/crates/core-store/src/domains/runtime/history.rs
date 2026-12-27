@@ -28,6 +28,42 @@ impl<M: Send> crate::postgres::PgTx<M> {
         ))
     }
 
+    /// Returns `(bot_id, conversation_id)` for a live, non-forgotten task.
+    pub async fn task_scope(&mut self, task_id: &str) -> Result<(String, String)> {
+        let row: Option<(String, String)> = get!(
+            self,
+            "SELECT t.bot_id, t.conversation_id FROM app.tasks t
+             JOIN app.bots b ON (b.wid, b.id) = (t.wid, t.bot_id)
+             WHERE t.wid=app.current_wid() AND t.id=$1 AND t.ended_at IS NULL AND b.status='active'
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id)",
+            task_id
+        );
+        row.ok_or(CoreError::Forbidden)
+    }
+
+    /// Checks whether a task runs in a public/group audience (used by Stock Finance).
+    pub async fn is_public_audience_task(
+        &mut self,
+        task_id: &str,
+        conversation_id: &str,
+    ) -> Result<bool> {
+        if val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.agent_topics WHERE wid=app.current_wid() AND conversation_id=$2 AND audience='public')
+                OR EXISTS(SELECT FROM app.chat_external WHERE conversation_id=$2)
+                OR EXISTS(SELECT FROM app.group_task_origins WHERE wid=app.current_wid() AND task_id=$1)
+                OR EXISTS(SELECT FROM app.personal_feishu_messages WHERE wid=app.current_wid() AND state='routed' AND chat_type='group' AND (task_id=$1 OR conversation_id=$2))",
+            task_id,
+            conversation_id
+        ) {
+            return Ok(true);
+        }
+        Ok(self
+            .wecom_origin(task_id)
+            .await?
+            .is_some_and(|o| o["chat_type"] == "group"))
+    }
+
     /// Finds the attachment ID saved for an `image.generate` tool call message.
     pub async fn image_call_attachment(
         &mut self,

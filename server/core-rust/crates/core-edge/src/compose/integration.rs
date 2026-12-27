@@ -826,11 +826,7 @@ async fn scenario(db: Database, end: End) {
             "{path}"
         );
     }
-    let secrets = get("/api/secrets")
-        .bearer_auth(token)
-        .send()
-        .await
-        .unwrap();
+    let secrets = get("/api/secrets").bearer_auth(token).send().await.unwrap();
     assert_eq!(secrets.status(), 200);
     assert_eq!(secrets.json::<Value>().await.unwrap()["items"], json!([]));
     assert_eq!(

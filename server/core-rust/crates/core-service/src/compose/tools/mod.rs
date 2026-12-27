@@ -34,6 +34,7 @@ pub struct Services {
     pub(super) files: Arc<domains::attachments::Files>,
     pub(super) connectors: std::sync::Weak<domains::connectors::Connectors>,
     pub(super) feishu: Option<std::sync::Weak<domains::feishu::Feishu>>,
+    pub(super) finance: Option<std::sync::Weak<domains::finance::Finance>>,
     pub(super) vault: Arc<VaultKey>,
 }
 
@@ -147,6 +148,9 @@ impl Registry {
             connectors: Arc::downgrade(&connectors),
             feishu: state
                 .optional_service::<domains::feishu::Feishu>()
+                .map(|f| Arc::downgrade(&f)),
+            finance: state
+                .optional_service::<domains::finance::Finance>()
                 .map(|f| Arc::downgrade(&f)),
             vault: state.service()?,
         };

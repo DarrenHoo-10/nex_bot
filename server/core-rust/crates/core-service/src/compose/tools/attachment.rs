@@ -236,6 +236,7 @@ mod tests {
                 files: files.clone(),
                 connectors: std::sync::Weak::new(),
                 feishu: None,
+                finance: None,
                 vault: vault.clone(),
             })
             .unwrap();

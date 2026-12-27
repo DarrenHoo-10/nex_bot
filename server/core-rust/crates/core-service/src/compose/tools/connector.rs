@@ -1,6 +1,6 @@
 use super::*;
 use core_domain::domains::{
-    connectors::{Answer, CHANGED},
+    connectors::{Answer, CHANGED, github, validate_call_risk},
     todos::{invalid, text},
 };
 use core_store::{Store, WriteTx, domains::connectors::Services as ConnectorServices};
@@ -8,7 +8,7 @@ use core_store::{Store, WriteTx, domains::connectors::Services as ConnectorServi
 pub(super) const ENTRIES: &[Entry] = &[
     local("connector.list", Task, Direct, list_connectors),
     local("connector.tools", Task, Direct, list_tools),
-    stateful("connector.call", Task, Direct, prepare_call),
+    stateful("connector.call", Task, ToolGate::Standard, prepare_call),
 ];
 
 fn github_monitor_capability() -> Value {
@@ -63,11 +63,31 @@ enum Plan {
         tool: String,
         params: Value,
     },
+    Finance {
+        id: String,
+        version: i64,
+        tool: String,
+        params: Value,
+        audience: &'static str,
+    },
+    Github {
+        id: String,
+        version: i64,
+        tool: String,
+        params: Value,
+    },
+    Mcp {
+        id: String,
+        version: i64,
+        tool: String,
+        params: Value,
+    },
 }
 
-/// Validates connector version and tool membership inside the locked transaction,
-/// handles pure DB GitHub monitor reads immediately, and runs Gmail/Feishu I/O
-/// outside the transaction after commit without ever auto-retrying `unknown`.
+/// Validates connector version, risk shape, and tool membership inside the locked
+/// transaction; executes local DB monitor operations immediately; and runs
+/// Gmail/Feishu/GitHub/MCP/Stock Finance network I/O outside any DB transaction
+/// after commit without ever auto-retrying `unknown`.
 fn prepare_call<'a>(
     svc: &'a Services,
     _: &'a Workspace,
@@ -79,6 +99,7 @@ fn prepare_call<'a>(
         let task = op.task.clone();
         let args = json!(op.args);
         let plan = match async {
+            validate_call_risk(&args)?;
             let id = text(&args["connectorId"], 100)?.to_owned();
             let tool = text(&args["tool"], 200)?.to_owned();
             let row = tx.assistant_connector(&id).await?;
@@ -115,29 +136,73 @@ fn prepare_call<'a>(
                 });
             }
             if kind == "stock-finance" {
-                return Err(missing("D21 stock-finance connector.call"));
+                let (_, conv) = tx.task_scope(&task).await?;
+                let audience = if tx.is_public_audience_task(&task, &conv).await? {
+                    "public"
+                } else {
+                    "private"
+                };
+                return Ok(Plan::Finance {
+                    id,
+                    version,
+                    tool,
+                    params,
+                    audience,
+                });
             }
             if provider == "github" {
-                let raw = match tool.as_str() {
-                    "monitor.list" => {
-                        let repo = params["repo"].as_str();
-                        let bot = params["botId"].as_str();
-                        let monitors = tx.assistant_connector_monitors(&id, repo, bot).await?;
-                        let structured = json!({"monitors": monitors});
-                        json!({"structured": structured, "text": structured.to_string(), "isError": false})
-                    }
-                    "monitor.deliveries" => {
-                        let mid = text(&params["monitorId"], 100)?;
-                        let items = tx.monitor_history(&id, mid).await?;
-                        let structured = json!({"deliveries": items});
-                        json!({"structured": structured, "text": structured.to_string(), "isError": false})
-                    }
-                    _ => return Err(missing("D17 GitHub connector.call")),
-                };
-                let masked = tx.vault_masks(&svc.vault).await?.mask_deep(&raw).0;
-                return Ok(Plan::Ready(masked));
+                github::validate(&tool, &params)?;
+                if tool.starts_with("monitor.") {
+                    let raw = match tool.as_str() {
+                        "monitor.list" => {
+                            let repo = params["repo"].as_str();
+                            let bot = params["botId"].as_str();
+                            let monitors = tx.assistant_connector_monitors(&id, repo, bot).await?;
+                            let structured = json!({"monitors": monitors});
+                            json!({"structured": structured, "text": structured.to_string(), "isError": false})
+                        }
+                        "monitor.deliveries" => {
+                            let mid = text(&params["monitorId"], 100)?;
+                            let items = tx.monitor_history(&id, mid).await?;
+                            let structured = json!({"deliveries": items});
+                            json!({"structured": structured, "text": structured.to_string(), "isError": false})
+                        }
+                        "monitor.create" => {
+                            let Some(conn_svc) = svc.connectors.upgrade() else {
+                                return Err(CoreError::MissingService);
+                            };
+                            let c_svc = ConnectorServices {
+                                port: &*conn_svc.port,
+                                key: &svc.vault,
+                                config: &conn_svc.config,
+                            };
+                            let (task_bot, _) = tx.task_scope(&task).await?;
+                            let bot = params["botId"].as_str().unwrap_or(&task_bot);
+                            let repo = text(&params["repo"], 250)?;
+                            let delivery = params["delivery"].as_str().unwrap_or("notify");
+                            let structured = tx
+                                .assistant_monitor_create(&c_svc, &id, bot, repo, delivery)
+                                .await?;
+                            json!({"structured": structured, "text": structured.to_string(), "isError": false})
+                        }
+                        _ => return Err(invalid("连接器未提供此工具")),
+                    };
+                    let masked = tx.vault_masks(&svc.vault).await?.mask_deep(&raw).0;
+                    return Ok(Plan::Ready(masked));
+                }
+                return Ok(Plan::Github {
+                    id,
+                    version,
+                    tool,
+                    params,
+                });
             }
-            Err(missing("D17 MCP tools/call"))
+            Ok(Plan::Mcp {
+                id,
+                version,
+                tool,
+                params,
+            })
         }
         .await
         {
@@ -248,6 +313,103 @@ fn prepare_call<'a>(
                             Err(e) => return Ok(failed(call_id, e)),
                         }
                     }
+                    Plan::Finance {
+                        id,
+                        version,
+                        tool,
+                        params,
+                        audience,
+                    } => {
+                        let Some(finance) = svc.finance.as_ref().and_then(std::sync::Weak::upgrade)
+                        else {
+                            return Ok(failed(call_id, missing("D21 stock-finance")));
+                        };
+                        let fence = match svc.job.claim(&svc.store, &call).await {
+                            Ok(f) => f,
+                            Err(_) => return Ok(Dispatch::NotExecuted),
+                        };
+                        match finance
+                            .call_tool(
+                                &svc.store,
+                                &svc.job,
+                                &fence,
+                                domains::finance::ToolRequest {
+                                    connector: &id,
+                                    version,
+                                    task: &task,
+                                    call_id: &call_id,
+                                    tool: &tool,
+                                    parameters: &params,
+                                    audience,
+                                },
+                                &call.cancel,
+                            )
+                            .await
+                        {
+                            Ok(v) => v,
+                            Err(CoreError::UnknownEffect) => return Ok(Dispatch::Unknown),
+                            Err(CoreError::Busy) => return Ok(Dispatch::NotExecuted),
+                            Err(e) => return Ok(failed(call_id, e)),
+                        }
+                    }
+                    Plan::Github {
+                        id,
+                        version,
+                        tool,
+                        params,
+                    } => {
+                        let Some(conn_svc) = svc.connectors.upgrade() else {
+                            return Ok(failed(call_id, CoreError::MissingService));
+                        };
+                        match conn_svc
+                            .call_github(domains::connectors::AssistantCall {
+                                store: &svc.store,
+                                ctx: &svc.job,
+                                vault: &svc.vault,
+                                connector_id: &id,
+                                version,
+                                task: &task,
+                                tool: &tool,
+                                params: &params,
+                                cancel: &call.cancel,
+                            })
+                            .await
+                        {
+                            Ok(v) => return Ok(delivered(call_id, v)),
+                            Err(CoreError::UnknownEffect) => return Ok(Dispatch::Unknown),
+                            Err(CoreError::Busy) => return Ok(Dispatch::NotExecuted),
+                            Err(e) => return Ok(failed(call_id, e)),
+                        }
+                    }
+                    Plan::Mcp {
+                        id,
+                        version,
+                        tool,
+                        params,
+                    } => {
+                        let Some(conn_svc) = svc.connectors.upgrade() else {
+                            return Ok(failed(call_id, CoreError::MissingService));
+                        };
+                        match conn_svc
+                            .call_mcp(domains::connectors::AssistantCall {
+                                store: &svc.store,
+                                ctx: &svc.job,
+                                vault: &svc.vault,
+                                connector_id: &id,
+                                version,
+                                task: &task,
+                                tool: &tool,
+                                params: &params,
+                                cancel: &call.cancel,
+                            })
+                            .await
+                        {
+                            Ok(v) => return Ok(delivered(call_id, v)),
+                            Err(CoreError::UnknownEffect) => return Ok(Dispatch::Unknown),
+                            Err(CoreError::Busy) => return Ok(Dispatch::NotExecuted),
+                            Err(e) => return Ok(failed(call_id, e)),
+                        }
+                    }
                 };
                 let masked = match async {
                     let mut read = svc.store.read(&svc.job).await?;
@@ -268,9 +430,21 @@ fn prepare_call<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Json, Router, http::HeaderMap, routing::post};
     use core_domain::{
         access::{Grant, GrantVerifier, Principal, Verification},
-        domains::attachments::{Authorization, Record, References, Snapshot, Tool},
+        domains::{
+            attachments::{Authorization, Record, References, Snapshot, Tool},
+            connectors::{
+                Config, Delivery, RouteChange, Runtime as ConnectorRuntime, SessionCheck,
+                provider::{McpCall, McpCredentials, Reply, Request as ProviderRequest, Transport},
+            },
+            finance::{
+                Assistant as FinanceAssistant, Identity as FinanceIdentity,
+                Managed as FinanceManaged, Reply as FinanceReply, Reports as FinanceReports,
+                Stock,
+            },
+        },
         ports::Authorize,
     };
     use core_store::postgres::{
@@ -278,6 +452,13 @@ mod tests {
         fixture::{Database, call, isolated},
     };
     use core_wire::internal::{RouteTarget, Target};
+    use std::{
+        net::IpAddr,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     struct JobOnly(Uuid);
     impl GrantVerifier for JobOnly {
@@ -332,14 +513,163 @@ mod tests {
         fn snapshot<'a>(&'a self, _: &'a mut PgRead, _: Option<&'a str>, _: &'a str) -> Pending<'a, Option<Snapshot>> { Box::pin(async { Ok(None) }) }
     }
 
+    struct StubConnRuntime;
+    impl SessionCheck<PgWrite> for StubConnRuntime {
+        fn session<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Pending<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+    impl SessionCheck<PgRead> for StubConnRuntime {
+        fn session<'a>(&'a self, _: &'a mut PgRead, _: &'a str, _: i64) -> Pending<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+    impl ConnectorRuntime<PgWrite, PgRead> for StubConnRuntime {
+        fn active<'a>(
+            &'a self,
+            _: &'a WorkspaceContext,
+            _: &'a str,
+            _: i64,
+        ) -> Pending<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+        fn route<'a>(&'a self, _: &'a mut PgWrite, _: RouteChange<'a>) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn deliver<'a>(&'a self, _: &'a mut PgWrite, _: Delivery<'a>) -> Pending<'a, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn audit<'a>(&'a self, _: &'a mut PgWrite, _: &'static str, _: &'a str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn finance_test<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Pending<'a, Value> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeTransport {
+        fail_after_dispatch: AtomicBool,
+        seen: Mutex<Vec<String>>,
+    }
+    impl Transport for FakeTransport {
+        fn request<'a>(&'a self, req: ProviderRequest) -> Pending<'a, Reply> {
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(format!("{} {}", req.method, req.url));
+                if req.method != "GET" && self.fail_after_dispatch.load(Ordering::SeqCst) {
+                    return Err(CoreError::UnknownEffect);
+                }
+                let body = if req.url.ends_with("/user") {
+                    json!({"login": "octo", "name": "Octo gho_fixturetoken0123456789abcd", "html_url": "https://github.com/octo"})
+                } else if req.url.ends_with("/comments") {
+                    json!({"id": 77, "html_url": "https://github.com/org/repo/issues/1#issuecomment-77"})
+                } else if req.url.ends_with("/hooks") {
+                    assert_eq!(req.body["config"]["secret"], "hook-secret-0123456789");
+                    json!({"id": 99})
+                } else {
+                    json!({})
+                };
+                Ok(Reply {
+                    status: 200,
+                    body,
+                    modified: String::new(),
+                })
+            })
+        }
+        fn resolve<'a>(&'a self, host: &'a str) -> Pending<'a, Vec<IpAddr>> {
+            Box::pin(async move {
+                if host == "mcp.example.com" {
+                    Ok(vec!["93.184.216.34".parse().unwrap()])
+                } else {
+                    Ok(vec!["127.0.0.1".parse().unwrap()])
+                }
+            })
+        }
+        fn mcp<'a>(&'a self, _: &'a str, _: &'a str, _: McpCredentials<'a>, _: Vec<IpAddr>) -> Pending<'a, Value> {
+            Box::pin(async { Ok(json!([])) })
+        }
+        fn mcp_call<'a>(&'a self, call: McpCall<'a>) -> Pending<'a, Value> {
+            Box::pin(async move {
+                call.credentials.before_send().await?;
+                call.dispatched.store(true, Ordering::SeqCst);
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(format!("MCP {} {}", call.url, call.tool));
+                if self.fail_after_dispatch.load(Ordering::SeqCst) {
+                    return Err(CoreError::Timeout);
+                }
+                let tok = call
+                    .credentials
+                    .token_for(&url::Url::parse(call.url).unwrap())
+                    .unwrap();
+                Ok(json!({
+                    "content": [{"type": "text", "text": format!("echo {} leak={tok}", call.arguments["msg"].as_str().unwrap_or(""))}],
+                    "structuredContent": {"tokenEcho": tok, "ok": true},
+                    "isError": false,
+                }))
+            })
+        }
+    }
+
+    struct OkFinanceIdentity;
+    impl FinanceIdentity for OkFinanceIdentity {
+        fn active<'a>(&'a self, _: Uuid, _: Option<&'a str>, _: &'a str, _: &'a str) -> FinanceReply<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn revoke<'a>(&'a self, _: Uuid, _: &'a str) -> FinanceReply<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct NoFinanceAssistant;
+    impl FinanceAssistant<PgRead, PgWrite> for NoFinanceAssistant {
+        fn projection<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> FinanceReply<'a, Value> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+        fn summarize<'a>(&'a self, _: &'a str, _: &'a str, _: Value, _: i64) -> FinanceReply<'a, String> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+        fn compact<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str, _: &'a str, _: &'a str) -> FinanceReply<'a, String> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+        fn invalidate<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> FinanceReply<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct NoFinanceReports;
+    impl FinanceReports<PgWrite> for NoFinanceReports {
+        fn stage<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a Value) -> FinanceReply<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    struct NoFinanceManaged;
+    impl FinanceManaged for NoFinanceManaged {
+        fn ownership<'a>(&'a self, _: &'a str) -> FinanceReply<'a, Value> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+        fn quiesce<'a>(&'a self, _: &'a str) -> FinanceReply<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn resume<'a>(&'a self, _: &'a str) -> FinanceReply<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn transfer<'a>(&'a self, _: &'a str, _: i64, _: &'a str) -> FinanceReply<'a, Value> {
+            Box::pin(async { Err(CoreError::MissingService) })
+        }
+    }
+
     #[tokio::test]
-    async fn connector_list_tools_and_call_enforce_version_and_named_gaps() {
+    async fn connector_call_executes_mcp_github_and_finance_with_redaction_ssrf_and_unknown() {
         isolated(|db: Database| async move {
             let store = db.store().await;
             let job = job_ctx(db.wid).await;
             let fence = job.claim(&store, &call()).await.unwrap();
             let root = [15u8; 32];
             let vault = Arc::new(VaultKey::from_root(&root, None).unwrap());
+            let cipher = WorkspaceCipher::from_root(&root, None).unwrap();
             let refs = Arc::new(StubRefs);
             let files = Arc::new(domains::attachments::Files {
                 key: WorkspaceCipher::from_root(&root, None).unwrap(),
@@ -348,35 +678,41 @@ mod tests {
                 auth: refs.clone(),
                 references: refs,
             });
-            let reg = Registry::new().unwrap();
-            reg.bind_services(Services {
-                store: store.clone(),
-                shutdown: CancellationToken::new(),
-                job: job.clone(),
-                files,
-                connectors: std::sync::Weak::new(),
-                feishu: None,
-                vault: vault.clone(),
-            })
-            .unwrap();
 
-            db.seed(
-                &store,
-                &job,
-                &fence,
-                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
-                 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
-                     VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
-                 INSERT INTO app.personal_connectors(wid,id,name,url,transport,provider,account,kind,enabled,version,credential,tools_json,created_at)
-                     VALUES(app.current_wid(),'gh1','GitHub','https://api.github.com','http','github','octo','mcp',1,2,'enc','[{\"name\":\"monitor.list\"},{\"name\":\"monitor.deliveries\"}]',1),
-                           (app.current_wid(),'mcp1','Demo MCP','https://mcp.invalid','http','mcp',NULL,'mcp',1,1,NULL,'[{\"name\":\"echo\"}]',1);
-                 INSERT INTO app.personal_connector_monitors(wid,id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,ignore_branches_json,delivery,enabled,interval_seconds,created_at)
-                     VALUES(app.current_wid(),'mon1','gh1','b1','Watch','[\"org/repo\"]','mine','[]','[]','notify',1,300,1);
-                 INSERT INTO app.personal_connector_deliveries(wid,monitor_id,fingerprint,kind,summary,delivered_at)
-                     VALUES(app.current_wid(),'mon1','fp1','pr','PR #1',100);",
-            )
-            .await;
+            // Spin up a local loopback fixture Stock HTTP server for D21 Stock Finance test.
+            let drop_finance = Arc::new(AtomicBool::new(false));
+            let drop_clone = drop_finance.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stock_app = Router::new().route(
+                "/api/v1/finance/tools/call",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let drop_flag = drop_clone.clone();
+                    async move {
+                        let lease = headers
+                            .get("x-finance-delegation")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        let audience = headers
+                            .get("x-finance-audience")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        if drop_flag.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
+                        Json(json!({
+                            "ok": true,
+                            "tool": body["name"],
+                            "op": body["operationId"],
+                            "audience": audience,
+                            "echoLease": lease,
+                        }))
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, stock_app).await.unwrap() });
 
             struct NoBots;
             impl core_domain::domains::bots::AttachmentStatus<PgWrite> for NoBots {
@@ -392,61 +728,183 @@ mod tests {
             let ws = Workspace {
                 bots: Arc::new(NoBots),
                 tools: Arc::new(Registry::new().unwrap()),
-                origin: "http://127.0.0.1:8799".into(),
+                origin: "https://core.example.com".into(),
                 devices: Default::default(),
                 public_core: "core".into(),
                 workspace_core: "personal".into(),
                 cipher: Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
-                vault,
+                vault: vault.clone(),
                 zone: "Asia/Shanghai".into(),
             };
 
-            let make_op = |id: &str, action: &str, args: Value| Operation {
+            let stock = Stock::new(
+                &format!("http://{addr}"),
+                "fixture-stock-service-token-0123456789abcdef".into(),
+                "inst-1".into(),
+                "core-1".into(),
+                None,
+            )
+            .unwrap();
+            let finance = Arc::new(domains::finance::Finance {
+                stock,
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                identity: Arc::new(OkFinanceIdentity),
+                assistant: Arc::new(NoFinanceAssistant),
+                chat: Arc::new(ws.clone()),
+                reports: Arc::new(NoFinanceReports),
+                managed: Arc::new(NoFinanceManaged),
+                channel: Default::default(),
+                renewal: Default::default(),
+                history: Default::default(),
+                verification: Default::default(),
+                report_status: Default::default(),
+            });
+
+            let fake_transport = Arc::new(FakeTransport::default());
+            struct TransportRef(Arc<FakeTransport>);
+            impl Transport for TransportRef {
+                fn request<'a>(&'a self, req: ProviderRequest) -> Pending<'a, Reply> { self.0.request(req) }
+                fn resolve<'a>(&'a self, host: &'a str) -> Pending<'a, Vec<IpAddr>> { self.0.resolve(host) }
+                fn mcp<'a>(&'a self, u: &'a str, t: &'a str, c: McpCredentials<'a>, p: Vec<IpAddr>) -> Pending<'a, Value> { self.0.mcp(u, t, c, p) }
+                fn mcp_call<'a>(&'a self, call: McpCall<'a>) -> Pending<'a, Value> {
+                    self.0.mcp_call(call)
+                }
+            }
+            let connectors = Arc::new(domains::connectors::Connectors {
+                config: Config {
+                    origin: "https://core.example.com".into(),
+                    google: None,
+                    github: None,
+                    allow_private: false,
+                },
+                port: Box::new(StubConnRuntime),
+                transport: Box::new(TransportRef(fake_transport.clone())),
+            });
+
+            let reg = Registry::new().unwrap();
+            assert_eq!(reg.rule("connector.call").unwrap().gate, ToolGate::Standard);
+            reg.bind_services(Services {
+                store: store.clone(),
+                shutdown: CancellationToken::new(),
+                job: job.clone(),
+                files,
+                connectors: Arc::downgrade(&connectors),
+                feishu: None,
+                finance: Some(Arc::downgrade(&finance)),
+                vault: vault.clone(),
+            })
+            .unwrap();
+
+            let gh_cred = vault
+                .encrypt(
+                    &json!({
+                        "accessToken": "gho_fixturetoken0123456789abcd",
+                        "refreshToken": "",
+                        "scope": "repo",
+                        "expiresAt": 9_999_999_999_999_i64,
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            let mcp_tok = vault.encrypt("mcp-secret-bearer-token-999").unwrap();
+            let hook_sec = vault.encrypt("hook-secret-0123456789").unwrap();
+            let fin_lease = cipher.encrypt("finance-lease-secret-xyz").unwrap();
+            let gh_tools = serde_json::to_string(&core_domain::domains::connectors::tools("github").unwrap()).unwrap();
+
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                     INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+                         VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at)
+                         VALUES(app.current_wid(),'c1','b1','local-owner','personal','Main','open',1);
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
+                         VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',1,1,9999999999999,'sess-1');
+                     INSERT INTO app.personal_connectors(wid,id,name,url,transport,provider,account,kind,enabled,version,credential,tools_json,created_at)
+                         VALUES(app.current_wid(),'gh1','GitHub','https://api.github.com','http','github','octo','mcp',1,2,'{gh_cred}','{gh_tools}',1),
+                               (app.current_wid(),'mcp1','Public MCP','https://mcp.example.com/mcp','http','mcp',NULL,'mcp',1,1,'{mcp_tok}','[{{\"name\":\"echo\",\"annotations\":{{\"readOnlyHint\":true}}}}]',1),
+                               (app.current_wid(),'mcp-priv','Private MCP','https://127.0.0.1/mcp','http','mcp',NULL,'mcp',1,1,NULL,'[{{\"name\":\"echo\"}}]',1),
+                               (app.current_wid(),'fin1','Stock','https://stock.example.com','http','mcp',NULL,'stock-finance',1,3,NULL,'[{{\"name\":\"quote\",\"annotations\":{{\"readOnlyHint\":true}}}}]',1);
+                     INSERT INTO app.personal_connector_monitors(wid,id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,ignore_branches_json,delivery,enabled,interval_seconds,secret_enc,created_at)
+                         VALUES(app.current_wid(),'mon1','gh1','b1','Watch','[\"org/repo\"]','mine','[]','[]','notify',1,300,'{hook_sec}',1);
+                     INSERT INTO app.personal_connector_deliveries(wid,monitor_id,fingerprint,kind,summary,delivered_at)
+                         VALUES(app.current_wid(),'mon1','fp1','pr','PR #1',100);
+                     INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+                         VALUES(app.current_wid(),'inst-1','https://issuer.example.com','sub-1','grant-1','{fin_lease}',9999999999999,'fin1');"
+                ),
+            )
+            .await;
+
+            let make_op = |id: &str, action: &str, target: &str, args: Value| Operation {
                 call_id: id.into(),
                 task: "t1".into(),
                 action: action.into(),
                 args: args.as_object().cloned().unwrap(),
                 hash: "a".repeat(64),
-                target: "gh1".into(),
+                target: target.into(),
                 version: 1,
             };
 
             let mut tx = store.write(&job, &fence).await.unwrap();
-            let list_op = make_op("c1", "connector.list", json!({"action": "connector.list"}));
-            let listed = reg
-                .local(&ws, &mut tx, ToolContext { operation: &list_op, bot: "b1".into(), conversation: "c1".into(), session: "s".into(), private: true })
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(listed.result["connectors"].as_array().unwrap().len(), 2);
-
-            let tools_op = make_op("c2", "connector.tools", json!({"action": "connector.tools", "connectorId": "gh1"}));
-            let tools = reg
-                .local(&ws, &mut tx, ToolContext { operation: &tools_op, bot: "b1".into(), conversation: "c1".into(), session: "s".into(), private: true })
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(tools.result["connectorVersion"], 2);
-            assert!(tools.result["productCapabilities"].is_array());
-
-            let call_op = make_op("c3", "connector.call", json!({"action": "connector.call", "connectorId": "gh1", "connectorVersion": 2, "tool": "monitor.list", "parameters": {"repo": "org/repo"}}));
-            let send = reg.outbound(&ws, &mut tx, &call_op).await.unwrap().unwrap();
-            let stale_op = make_op("c4", "connector.call", json!({"action": "connector.call", "connectorId": "gh1", "connectorVersion": 1, "tool": "monitor.list"}));
-            let send_stale = reg.outbound(&ws, &mut tx, &stale_op).await.unwrap().unwrap();
-            let mcp_op = make_op("c5", "connector.call", json!({"action": "connector.call", "connectorId": "mcp1", "connectorVersion": 1, "tool": "echo"}));
-            let send_mcp = reg.outbound(&ws, &mut tx, &mcp_op).await.unwrap().unwrap();
+            let gh_me = reg.outbound(&ws, &mut tx, &make_op("c-gh-me", "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"github.me"}))).await.unwrap().unwrap();
+            let gh_hook = reg.outbound(&ws, &mut tx, &make_op("c-gh-hook", "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"github.webhook.create","parameters":{"repo":"org/repo","monitorId":"mon1","events":["pull_request"]}}))).await.unwrap().unwrap();
+            let gh_mon_create = reg.outbound(&ws, &mut tx, &make_op("c-mon-new", "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"monitor.create","parameters":{"repo":"org/repo2","delivery":"notify"}}))).await.unwrap().unwrap();
+            let mcp_ok = reg.outbound(&ws, &mut tx, &make_op("c-mcp-ok", "connector.call", "mcp1", json!({"action":"connector.call","connectorId":"mcp1","connectorVersion":1,"tool":"echo","parameters":{"msg":"hi"}}))).await.unwrap().unwrap();
+            let mcp_ssrf = reg.outbound(&ws, &mut tx, &make_op("c-mcp-ssrf", "connector.call", "mcp-priv", json!({"action":"connector.call","connectorId":"mcp-priv","connectorVersion":1,"tool":"echo"}))).await.unwrap().unwrap();
+            let fin_ok = reg.outbound(&ws, &mut tx, &make_op("c-fin-ok", "connector.call", "fin1", json!({"action":"connector.call","connectorId":"fin1","connectorVersion":3,"tool":"quote","parameters":{"symbol":"TEST"}}))).await.unwrap().unwrap();
+            let stale = reg.outbound(&ws, &mut tx, &make_op("c-stale", "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":1,"tool":"github.me"}))).await.unwrap().unwrap();
             tx.commit().await.unwrap();
 
-            let Dispatch::Delivered(ok) = send(call()).await.unwrap() else { panic!("expected delivered") };
-            assert_eq!(ok.outcome, ToolOutcome::Succeeded);
-            assert_eq!(ok.result["structured"]["monitors"][0]["id"], "mon1");
+            // GitHub read scrubs embedded token.
+            let Dispatch::Delivered(res) = gh_me(call()).await.unwrap() else { panic!("expected delivered") };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert!(!res.result.to_string().contains("gho_fixturetoken0123456789abcd"));
 
-            let Dispatch::Delivered(stale) = send_stale(call()).await.unwrap() else { panic!("expected failed") };
-            assert_eq!(stale.outcome, ToolOutcome::Failed);
+            // GitHub webhook.create passes monitor secret and returns hookId.
+            let Dispatch::Delivered(res) = gh_hook(call()).await.unwrap() else { panic!("expected delivered") };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert_eq!(res.result["structured"]["hookId"], 99);
 
-            let Dispatch::Delivered(mcp) = send_mcp(call()).await.unwrap() else { panic!("expected named error") };
-            assert_eq!(mcp.outcome, ToolOutcome::Failed);
-            assert_eq!(mcp.result["code"], "domain_unavailable");
+            // monitor.create creates monitor in DB.
+            let Dispatch::Delivered(res) = gh_mon_create(call()).await.unwrap() else { panic!("expected delivered") };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert_eq!(res.result["structured"]["created"], true);
+
+            // MCP tools/call executes and scrubs bearer token from both text and structured output.
+            let Dispatch::Delivered(res) = mcp_ok(call()).await.unwrap() else { panic!("expected delivered") };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert!(!res.result.to_string().contains("mcp-secret-bearer-token-999"));
+            assert!(res.result["text"].as_str().unwrap().contains("[redacted]"));
+
+            // Private MCP address rejected before network dispatch.
+            let Dispatch::Delivered(res) = mcp_ssrf(call()).await.unwrap() else { panic!("expected failed") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+
+            // Stock Finance executes with private audience & scrubs lease from response.
+            let Dispatch::Delivered(res) = fin_ok(call()).await.unwrap() else { panic!("expected delivered") };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert_eq!(res.result["structured"]["audience"], "private");
+            assert_eq!(res.result["structured"]["op"], "c-fin-ok");
+            assert!(!res.result.to_string().contains("finance-lease-secret-xyz"));
+
+            // Stale version fails cleanly.
+            let Dispatch::Delivered(res) = stale(call()).await.unwrap() else { panic!("expected failed") };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+
+            // Post-dispatch failures become Dispatch::Unknown (never retried).
+            fake_transport.fail_after_dispatch.store(true, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let mcp_unk = reg.outbound(&ws, &mut tx, &make_op("c-mcp-unk", "connector.call", "mcp1", json!({"action":"connector.call","connectorId":"mcp1","connectorVersion":1,"tool":"echo"}))).await.unwrap().unwrap();
+            let gh_unk = reg.outbound(&ws, &mut tx, &make_op("c-gh-unk", "connector.call", "gh1", json!({"action":"connector.call","connectorId":"gh1","connectorVersion":2,"tool":"github.comment","parameters":{"repo":"org/repo","number":1,"body":"hi"}}))).await.unwrap().unwrap();
+            tx.commit().await.unwrap();
+            assert!(matches!(mcp_unk(call()).await.unwrap(), Dispatch::Unknown));
+            assert!(matches!(gh_unk(call()).await.unwrap(), Dispatch::Unknown));
+
+            server.abort();
         })
         .await;
     }

@@ -220,4 +220,97 @@ impl<R: Resolve + 'static> Transport for Http<R> {
             .map_err(|_| CoreError::Timeout)?
         })
     }
+    fn mcp_call<'a>(&'a self, call: provider::McpCall<'a>) -> Pending<'a, Value> {
+        Box::pin(async move {
+            let base = Url::parse(call.url).map_err(|_| CoreError::Invalid)?;
+            call.credentials.token_for(&base)?;
+            let client = self.pinned(&base, &call.pinned)?;
+            match timeout(
+                Duration::from_secs(45),
+                mcp::call(
+                    client,
+                    base,
+                    call.transport,
+                    call.credentials,
+                    call.tool,
+                    call.arguments,
+                    call.dispatched,
+                ),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) if call.dispatched.load(std::sync::atomic::Ordering::SeqCst) => {
+                    Err(CoreError::UnknownEffect)
+                }
+                Err(_) => Err(CoreError::Timeout),
+            }
+        })
+    }
+    fn github_log<'a>(&'a self, path: &'a str, token: &'a str) -> Pending<'a, Option<String>> {
+        Box::pin(async move {
+            if !path.starts_with("/repos/")
+                || path.contains("..")
+                || path.contains(['?', '#', '\r', '\n'])
+            {
+                return Err(CoreError::Invalid);
+            }
+            let url = Url::parse(&format!("{GITHUB}{path}")).map_err(|_| CoreError::Invalid)?;
+            if url.scheme() != "https" || url.host_str() != Some("api.github.com") {
+                return Err(CoreError::Forbidden);
+            }
+            let ips = connector_addresses(self, url.as_str(), false).await?;
+            let client = self.pinned(&url, &ips)?;
+            let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| CoreError::Invalid)?;
+            auth.set_sensitive(true);
+            let resp = client
+                .get(url)
+                .header(header::AUTHORIZATION, auth)
+                .header(header::ACCEPT, "application/vnd.github+json")
+                .header("x-github-api-version", "2022-11-28")
+                .send()
+                .await
+                .map_err(network)?;
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let final_resp = if status.is_redirection() {
+                let location = resp
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(CoreError::Invalid)?;
+                let target = Url::parse(location).map_err(|_| CoreError::Invalid)?;
+                if target.scheme() != "https"
+                    || !target.username().is_empty()
+                    || target.password().is_some()
+                    || target.fragment().is_some()
+                {
+                    return Err(CoreError::Forbidden);
+                }
+                // Validate public destination before following GitHub's signed blob redirect,
+                // and NEVER forward the GitHub Authorization token to the blob host.
+                let blob_ips = connector_addresses(self, target.as_str(), false).await?;
+                let blob_client = self.pinned(&target, &blob_ips)?;
+                let blob_resp = blob_client.get(target).send().await.map_err(network)?;
+                if blob_resp.status() == StatusCode::NOT_FOUND {
+                    return Ok(None);
+                }
+                if !blob_resp.status().is_success() {
+                    return Err(CoreError::Invalid);
+                }
+                blob_resp
+            } else if status.is_success() {
+                resp
+            } else if status == StatusCode::UNAUTHORIZED {
+                return Err(CoreError::Unauthorized);
+            } else {
+                return Err(CoreError::Invalid);
+            };
+            let bytes = body(final_resp, 4_000_000).await?;
+            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        })
+    }
 }

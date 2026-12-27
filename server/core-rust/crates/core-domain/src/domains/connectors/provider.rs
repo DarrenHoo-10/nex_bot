@@ -27,7 +27,7 @@ pub struct McpCredentials<'a> {
     check: Option<&'a dyn McpCheck>,
 }
 impl<'a> McpCredentials<'a> {
-    fn new(url: &str, token: &'a str) -> Result<Self> {
+    pub fn new(url: &str, token: &'a str) -> Result<Self> {
         Ok(Self {
             origin: Url::parse(url).map_err(|_| CoreError::Invalid)?.origin(),
             token,
@@ -69,6 +69,15 @@ impl<'a> McpCredentials<'a> {
         Ok(())
     }
 }
+pub struct McpCall<'a> {
+    pub url: &'a str,
+    pub transport: &'a str,
+    pub credentials: McpCredentials<'a>,
+    pub pinned: Vec<std::net::IpAddr>,
+    pub tool: &'a str,
+    pub arguments: Value,
+    pub dispatched: &'a std::sync::atomic::AtomicBool,
+}
 /// One bounded exchange, no redirects, implicit retries, diagnostics or response logging.
 /// The workspace sender revalidates the operation immediately before each request.
 pub trait Transport: Send + Sync {
@@ -85,6 +94,17 @@ pub trait Transport: Send + Sync {
         credentials: McpCredentials<'a>,
         pinned: Vec<std::net::IpAddr>,
     ) -> Pending<'a, Value>;
+    /// Execute one MCP `tools/call` over an initialized session. Sets `dispatched`
+    /// immediately before the `tools/call` request leaves the process so timeouts or
+    /// disconnects afterwards are recorded as `UnknownEffect` and never auto-retried.
+    fn mcp_call<'a>(&'a self, _call: McpCall<'a>) -> Pending<'a, Value> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    /// Fetch a GitHub Actions job log (follows GitHub's single signed blob redirect
+    /// without forwarding Authorization and enforces public HTTPS + 4MB limit).
+    fn github_log<'a>(&'a self, _path: &'a str, _token: &'a str) -> Pending<'a, Option<String>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
 }
 pub struct Task {
     pub operation: String,

@@ -29,8 +29,10 @@ use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
+mod call;
 mod transport;
 mod worker;
+pub use call::AssistantCall;
 pub use worker::JOBS;
 pub struct Connectors {
     pub config: Config,
