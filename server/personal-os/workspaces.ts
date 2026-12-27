@@ -1094,7 +1094,7 @@ async function legacyCommand(input: VerifiedLegacy, request: IncomingMessage, re
       if (linking) store.run("UPDATE user_sessions SET revoked_at=? WHERE id=? AND protocol='local' AND revoked_at IS NULL", Date.now(), store.session);
       store.run("UPDATE legacy_grants SET reply=NULL WHERE until_ms<=?", Date.now());
       store.run("INSERT INTO legacy_grants VALUES(?,?,?,?,?,?)", grant, digest, result.sessionId, hash(result.token),
-        store.encrypt(JSON.stringify(result)), Math.min(result.expiresAt, Date.now() + 300_000));
+        store.encrypt(JSON.stringify(result)), Math.min(result.expiresAt, Date.now() + 600_000));
       return result;
     });
     app.runtime.startRecovered(); app.changed();

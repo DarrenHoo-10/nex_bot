@@ -21,7 +21,7 @@ function section(from: string, to: string) {
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
 
-function fixture() {
+function fixture(validFor = 120_000) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "legacy-grant-"));
   const store = new CoreStore(dir, randomBytes(32), null);
   const identity = new CoreIdentity(store, new ClientIdentity(store, "public-core"));
@@ -44,7 +44,7 @@ function fixture() {
     (request: unknown, response: unknown) => Promise<void>;
 
   const grantId = randomUUID(), url = "/internal/legacy/accept";
-  const upstream = { subject, displayName: "Synthetic", cookie: "nexbot_" + "a".repeat(64), csrf: "fixture", expiresAt: Date.now() + 120_000 };
+  const upstream = { subject, displayName: "Synthetic", cookie: "nexbot_" + "a".repeat(64), csrf: "fixture", expiresAt: Date.now() + validFor };
   const invokeGrant = async (data: Record<string, unknown>, tamper = false) => {
     const raw = JSON.stringify(data);
     const envelope = Buffer.from(JSON.stringify({
@@ -67,7 +67,7 @@ function fixture() {
       writeHead(status: number) { expect(status).toBe(200); },
       end(value: string) { body = value; },
     });
-    return JSON.parse(body) as { token: string; sessionId: string; needsNickname?: boolean };
+    return JSON.parse(body) as { token: string; sessionId: string; expiresAt: number; needsNickname?: boolean };
   };
   const send = (options?: unknown, tamper = false) =>
     invokeGrant({ grantId, upstream, name: "Client", instanceHash: null, options }, tamper);
@@ -87,6 +87,19 @@ it("commits the onboarding suggestion once and binds options to the signed grant
   expect(store.get("SELECT version FROM user_preferences WHERE key='user.nickname.onboarding'")?.version).toBe(1);
   expect(store.all("SELECT id FROM user_sessions WHERE protocol='native-v1'")).toHaveLength(1);
   expect(store.get("SELECT session_id FROM legacy_grants")?.session_id).toBe(login.sessionId);
+});
+
+it("retains the same encrypted response for the ten-minute login window, bounded by session expiry", async () => {
+  for (const validFor of [120_000, 900_000]) {
+    const { store, send } = fixture(validFor);
+    const before = Date.now();
+    const login = await send();
+    const until = Number(store.get("SELECT until_ms FROM legacy_grants")?.until_ms);
+    expect(until).toBeGreaterThanOrEqual(Math.min(login.expiresAt, before + 600_000));
+    expect(until).toBeLessThanOrEqual(Math.min(login.expiresAt, Date.now() + 600_000));
+    expect(await send()).toEqual(login);
+    expect(store.get("SELECT until_ms FROM legacy_grants")?.until_ms).toBe(until);
+  }
 });
 
 it("preserves ordinary grants without onboarding", async () => {
