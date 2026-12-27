@@ -223,6 +223,39 @@ async fn frozen_cut_and_verified_scope_are_required_to_disprove_commit() {
 }
 
 #[tokio::test]
+async fn repeated_protection_batch_appends_only_new_frames() {
+    let dir = private_dir();
+    let (cut, wid) = (Uuid::new_v4(), Uuid::new_v4());
+    let log = ProtectionLog::open_workspace(&dir, cut, wid).unwrap();
+    let batch = |ids: &[&str]| {
+        log.records(
+            wid,
+            "forget",
+            ids.iter()
+                .map(|id| Protection::new(Action::TopicForget, *id, 1))
+                .collect(),
+        )
+        .unwrap()
+    };
+    log.append(batch(&["a", "a", "b"])).await.unwrap();
+    log.append(batch(&["a", "b", "c", "c"])).await.unwrap();
+    drop(log);
+    let path = ProtectionLog::path(&dir, cut, Some(wid));
+    let mut frames = Vec::new();
+    assert_eq!(
+        scan(&mut File::open(&path).unwrap(), cut, |r| {
+            frames.push(r.object);
+            Ok(())
+        })
+        .unwrap(),
+        Tail::Complete
+    );
+    assert_eq!(frames, ["a", "b", "c"]);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[tokio::test]
 async fn edge_scope_and_read_only_zero_tail_never_repair_during_verification() {
     let dir = private_dir();
     let (cut, wid) = (Uuid::new_v4(), Uuid::new_v4());
