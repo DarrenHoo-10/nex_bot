@@ -1,4 +1,22 @@
-use crate::import::{Column, Kind, Mapping};
+use crate::import::{Column, Error, Kind, Mapping, Value};
+
+// SQLite receipts have no tool_name. Only routine.list returns a top-level
+// routines array. Its replay checks the digest and reads the live list.
+fn receipt_result(raw: Value) -> crate::import::Result<Value> {
+    let invalid = || Error::InvalidSource {
+        table: "routine_tool_receipts",
+        column: "result_json",
+    };
+    let Value::Text(text) = &raw else {
+        return Err(invalid());
+    };
+    let result: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    if result["routines"].is_array() {
+        return Ok(Value::Text("{}".into()));
+    }
+    Ok(raw)
+}
+
 pub const TABLES: &[Mapping] = &[
     Mapping {
         validate: |row| match row.get("time_zone")? {
@@ -118,7 +136,10 @@ pub const TABLES: &[Mapping] = &[
         &[
             Column::new("call_id", Kind::Text),
             Column::new("argument_hash", Kind::Text),
-            Column::new("result_json", Kind::Text),
+            Column {
+                convert: Some(receipt_result),
+                ..Column::new("result_json", Kind::Text)
+            },
             Column::new("created_at", Kind::Integer),
         ],
     ),
@@ -135,6 +156,11 @@ pub const TABLES: &[Mapping] = &[
 
 mod rollback;
 pub use rollback::{ReturnPlan, prepare_return, routine_cutover};
+
+#[cfg(test)]
+mod privacy;
+#[cfg(test)]
+pub(super) use privacy::assert_absent;
 
 #[cfg(test)]
 mod tests {
@@ -157,7 +183,11 @@ CREATE TABLE routine_origins(routine_id,task_id,PRIMARY KEY(routine_id,task_id))
 INSERT INTO agent_routines VALUES('r','b','name','prompt','interval',300000,NULL,'UTC',1,300001,1,1,'monitor',NULL,NULL);
 INSERT INTO routine_occurrences VALUES('o','r',1,1,'succeeded','t',1,'name','prompt','monitor','schedule',300001,NULL,1,2,1,5,NULL);
 INSERT INTO routine_occurrence_attempts VALUES('o',1,'t','succeeded',NULL,1,2);
-INSERT INTO routine_tool_receipts VALUES('call','digest','{}',1);
+-- The current plan has since been edited. Only the saving task and
+-- a list from another task contain the old prompt.
+INSERT INTO routine_tool_receipts VALUES
+ ('call','digest','{"routine":{"id":"r","prompt":"forgotten-prompt-8ba27"},"scheduled":true}',1),
+ ('other-list','list-digest','{"routines":[{"id":"r","prompt":"forgotten-prompt-8ba27"}]}',2);
 INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
             }
             db.phase("IMPORTING").await;
@@ -181,7 +211,7 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
                     )
                     .await
                     .expect("import");
-                assert_eq!(report.checked, 5);
+                assert_eq!(report.checked, 6);
             }
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT next_due_at FROM app.agent_routines")
@@ -324,6 +354,7 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
                 );
             }
             std::fs::remove_file(path).expect("cleanup");
+            super::privacy::verify_forget(&db).await;
         }
         isolated(scenario).await;
     }

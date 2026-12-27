@@ -1,4 +1,22 @@
-use crate::import::{Column, Kind, Mapping};
+use crate::import::{Column, Error, Kind, Mapping, Value};
+
+// Both job.list and job.split used a jobs array. A split is a mutation
+// with its own splitId and must replay the original result byte for byte.
+fn receipt_result(raw: Value) -> crate::import::Result<Value> {
+    let invalid = || Error::InvalidSource {
+        table: "job_tool_receipts",
+        column: "result_json",
+    };
+    let Value::Text(text) = &raw else {
+        return Err(invalid());
+    };
+    let result: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+    if result["jobs"].is_array() && !result["splitId"].is_string() {
+        return Ok(Value::Text("{}".into()));
+    }
+    Ok(raw)
+}
+
 pub const TABLES: &[Mapping] = &[
     Mapping::copy(
         "job_splits",
@@ -111,7 +129,10 @@ pub const TABLES: &[Mapping] = &[
         &[
             Column::new("call_id", Kind::Text),
             Column::new("argument_hash", Kind::Text),
-            Column::new("result_json", Kind::Text),
+            Column {
+                convert: Some(receipt_result),
+                ..Column::new("result_json", Kind::Text)
+            },
         ],
     ),
     Mapping::copy(
@@ -178,7 +199,11 @@ CREATE TABLE job_archive_batches(id,bot_id,request_key,argument_hash,source,mess
 INSERT INTO job_splits VALUES('x','b','c',NULL,'split','source',NULL,1,1);
 INSERT INTO agent_jobs VALUES('j','b','conv',NULL,NULL,'work','{}','source',NULL,NULL,NULL,1,'x',0,NULL);
 INSERT INTO agent_job_reports VALUES('r','j','t','failed','error',NULL,NULL,1,'m',2,NULL);
-INSERT INTO job_tool_receipts VALUES('call','h','{}');
+INSERT INTO job_tool_receipts VALUES
+ ('list','h','{"jobs":[{"id":"j","title":"forgotten-title-21e4"}],"nextOffset":null}'),
+ ('split','s','{"splitId":"x", "jobs":[{"jobId":"j","title":"work"}]}'),
+ ('old-list','old','{"jobs":[{"id":"j","title":"forgotten-title-21e4"}]}'),
+ ('removed','gone','{"forgotten":true}');
 INSERT INTO job_archive_state VALUES('j','t',1,3,NULL,'manual','batch');
 INSERT INTO job_archive_batches VALUES('batch','b','req','h','manual',NULL,'archive','{}',3);"#).expect("schema");
             }
@@ -203,7 +228,7 @@ INSERT INTO job_archive_batches VALUES('batch','b','req','h','manual',NULL,'arch
                     )
                     .await
                     .expect("import");
-                assert_eq!(report.checked, 6);
+                assert_eq!(report.checked, 9);
             }
             assert_eq!(
                 sqlx::query_scalar::<_, i64>("SELECT version FROM app.job_archive_state")
@@ -212,6 +237,26 @@ INSERT INTO job_archive_batches VALUES('batch','b','req','h','manual',NULL,'arch
                     .expect("state"),
                 1
             );
+            let rows:Vec<(String,String,String)>=sqlx::query_as("SELECT call_id,argument_hash,result_json FROM app.job_tool_receipts WHERE wid=$1 ORDER BY call_id")
+                .bind(db.wid).fetch_all(&db.admin).await.expect("receipts");
+            assert_eq!(
+                rows,
+                [
+                    ("list".into(), "h".into(), "{}".into()),
+                    ("old-list".into(), "old".into(), "{}".into()),
+                    (
+                        "removed".into(),
+                        "gone".into(),
+                        r#"{"forgotten":true}"#.into()
+                    ),
+                    (
+                        "split".into(),
+                        "s".into(),
+                        r#"{"splitId":"x", "jobs":[{"jobId":"j","title":"work"}]}"#.into()
+                    ),
+                ]
+            );
+            super::super::routines::assert_absent(&db, "forgotten-title-21e4").await;
             std::fs::remove_file(path).expect("cleanup");
         }
         isolated(scenario).await;
