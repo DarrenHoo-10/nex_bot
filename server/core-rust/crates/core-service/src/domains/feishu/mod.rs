@@ -90,7 +90,7 @@ impl Feishu {
         }
         Ok(t)
     }
-    async fn verify_scope(&self, scope: &Scope) -> Result<()> {
+    pub async fn verify_scope(&self, scope: &Scope) -> Result<()> {
         let v: Value = self
             .shared(&scope.app_id)?
             .link

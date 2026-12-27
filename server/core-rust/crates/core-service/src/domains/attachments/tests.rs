@@ -1391,7 +1391,9 @@ async fn read_blob_enforces_size_limits_before_download_and_decryption() {
                         stream_state
                             .bytes_sent
                             .fetch_add(chunk.len(), Ordering::SeqCst);
-                        if idx > 0 {
+                        if idx >= 2 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        } else if idx > 0 {
                             tokio::task::yield_now().await;
                         }
                         Some((Ok::<Bytes, std::io::Error>(chunk), idx + 1))

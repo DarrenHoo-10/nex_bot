@@ -292,9 +292,10 @@ impl PgWrite {
         &mut self,
         target: &ImageTarget,
     ) -> Result<Option<&'static str>> {
-        let Some((status, ended, generation, bot_inactive, conv_deleted)) =
-            sqlx::query_as::<_, (String, bool, i64, bool, bool)>(
-                "SELECT t.status,t.ended_at IS NOT NULL,t.run_generation,b.status<>'active',c.status='deleted'
+        let Some((status, ended, generation, bot_inactive, conv_deleted, forgotten)) =
+            sqlx::query_as::<_, (String, bool, i64, bool, bool, bool)>(
+                "SELECT t.status,t.ended_at IS NOT NULL,t.run_generation,b.status<>'active',c.status='deleted',
+                        EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))
                  FROM app.tasks t
                  JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
                  JOIN app.conversations c ON (c.wid,c.bot_id,c.id)=(t.wid,t.bot_id,t.conversation_id)
@@ -316,6 +317,7 @@ impl PgWrite {
             _ if generation != target.run_generation => Some("superseded"),
             _ if bot_inactive => Some("bot_deleted"),
             _ if conv_deleted => Some("conversation_deleted"),
+            _ if forgotten => Some("forgotten"),
             "running" | "awaiting_approval" | "queued" => None,
             _ => Some("inactive"),
         })

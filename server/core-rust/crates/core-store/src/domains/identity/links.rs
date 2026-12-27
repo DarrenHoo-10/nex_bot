@@ -3,7 +3,7 @@ use core_domain::{
     access::Principal,
     domains::{
         connectors::RouteChange,
-        models::{Account, network::Network},
+        models::{Account, ImageAuth, network::Network},
     },
 };
 use sqlx::Row;
@@ -54,6 +54,197 @@ impl<M: Send> PgTx<M> {
             },
         })
     }
+    /// Verifies that a task carrying a non-session `authorized_session_id`
+    /// (`routine` or `external-bot`) genuinely originates from that source,
+    /// walking `a2a_messages` and `agent_jobs` via `runtime::bridge::origin::lineage`.
+    pub(crate) async fn verify_non_session_origin(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Result<bool> {
+        if !matches!(session_id, "routine" | "external-bot") {
+            return Ok(false);
+        }
+        let Some(conv_id): Option<String> = sqlx::query_scalar(
+            "SELECT conversation_id FROM app.tasks WHERE wid = app.current_wid() AND id = $1",
+        )
+        .bind(task_id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        else {
+            return Ok(false);
+        };
+        let (trace, ids) =
+            crate::domains::runtime::bridge::origin::lineage(self, &conv_id, task_id).await?;
+        match session_id {
+            "routine" => {
+                if trace != crate::domains::runtime::bridge::origin::Origin::Local {
+                    return Ok(false);
+                }
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(
+                        SELECT FROM app.tasks t
+                        JOIN app.agent_task_links l
+                          ON (l.wid, l.task_id, l.bot_id) = (t.wid, t.id, t.bot_id)
+                        WHERE t.wid = app.current_wid()
+                          AND t.id = ANY($1)
+                          AND l.origin = 'routine'
+                    )",
+                )
+                .bind(&ids)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)
+            }
+            "external-bot" => {
+                if trace != crate::domains::runtime::bridge::origin::Origin::External {
+                    return Ok(false);
+                }
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(
+                        SELECT FROM app.conversation_inputs
+                        WHERE wid = app.current_wid()
+                          AND task_id = ANY($1)
+                          AND client_message_id LIKE 'ext-bot:%'
+                    ) OR EXISTS(
+                        SELECT FROM app.message
+                        WHERE wid = app.current_wid()
+                          AND task_id = ANY($1)
+                          AND role = 'user'
+                          AND sender_bot_id IS NOT NULL
+                    )",
+                )
+                .bind(&ids)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Resolves the remote verification requirement for a workspace task, matching
+    /// legacy `identity.ts:977-992`: bound WeCom tasks follow `wecom_authorization`;
+    /// `native-v1` tasks bind to their exact session; `local`/`routine`/`external-bot`
+    /// tasks must hold at least one live projected `native-v1` owner session (for G
+    /// verification) or an explicit live managed Feishu channel authorization.
+    pub async fn authorize_task_owner(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+        lock: bool,
+    ) -> Result<ImageAuth> {
+        if session_id.is_empty() {
+            return Err(CoreError::Forbidden);
+        }
+        // Bound WeCom channel authorization takes precedence (legacy index.ts:375).
+        if let Some(allowed) = self.wecom_authorization(task_id).await? {
+            return if allowed {
+                Ok(ImageAuth::Channel)
+            } else {
+                Err(CoreError::Forbidden)
+            };
+        }
+        let mut session_sql = "SELECT protocol, version, revoked_at IS NULL AND expires_at > $2
+            FROM app.user_sessions
+            WHERE wid = app.current_wid() AND id = $1
+              AND workspace_id = 'personal' AND user_id = 'local-owner'"
+            .to_owned();
+        if lock {
+            session_sql.push_str(" FOR SHARE");
+        }
+        let projected: Option<(String, i64, bool)> = sqlx::query_as(&session_sql)
+            .bind(session_id)
+            .bind(now())
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?;
+        match projected {
+            Some((protocol, version, active)) => {
+                if !active {
+                    return Err(CoreError::Unauthorized);
+                }
+                match protocol.as_str() {
+                    "native-v1" => {
+                        return Ok(ImageAuth::Sessions(vec![(session_id.to_owned(), version)]));
+                    }
+                    "local" => {}
+                    _ => return Err(CoreError::Forbidden),
+                }
+            }
+            None => {
+                if !self.verify_non_session_origin(task_id, session_id).await? {
+                    return Err(CoreError::Forbidden);
+                }
+            }
+        }
+        // local / routine / external-bot tasks require a live owner native-v1 login
+        // verified on G, or a live managed Feishu channel authorization.
+        let mut native_sql = "SELECT s.id, s.version
+            FROM app.user_sessions s
+            JOIN app.memberships m USING (wid, workspace_id, user_id)
+            JOIN app.users u ON (u.wid, u.id) = (m.wid, m.user_id)
+            WHERE s.wid = app.current_wid()
+              AND s.workspace_id = 'personal'
+              AND s.user_id = 'local-owner'
+              AND s.protocol = 'native-v1'
+              AND s.revoked_at IS NULL
+              AND s.expires_at > $1
+              AND m.status = 'active'
+              AND u.status = 'active'
+            ORDER BY s.expires_at DESC, s.id
+            LIMIT 16"
+            .to_owned();
+        if lock {
+            native_sql.push_str(" FOR SHARE OF s, m, u");
+        }
+        let candidates: Vec<(String, i64)> = sqlx::query_as(&native_sql)
+            .bind(now())
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+        enum FeishuFallback {
+            None,
+            Personal,
+            Shared {
+                scope: serde_json::Value,
+                private_chat: bool,
+            },
+        }
+        let feishu = match self.feishu_authorize_tool(task_id, false, false, None).await {
+            Ok(Some(origin)) if !origin["binding"].is_null() => FeishuFallback::Shared {
+                private_chat: origin["chat_type"] != "group",
+                scope: origin["binding"].clone(),
+            },
+            Ok(Some(_)) => FeishuFallback::Personal,
+            Ok(None) | Err(CoreError::Forbidden) => FeishuFallback::None,
+            Err(e) => return Err(e),
+        };
+        match feishu {
+            FeishuFallback::Shared {
+                scope,
+                private_chat,
+            } => Ok(ImageAuth::SharedFeishu {
+                sessions: candidates,
+                scope,
+                private_chat,
+            }),
+            FeishuFallback::Personal => Ok(if candidates.is_empty() {
+                ImageAuth::Channel
+            } else {
+                ImageAuth::SessionsOrChannel(candidates)
+            }),
+            FeishuFallback::None => {
+                if candidates.is_empty() {
+                    Err(CoreError::Unauthorized)
+                } else {
+                    Ok(ImageAuth::Sessions(candidates))
+                }
+            }
+        }
+    }
+
     /// Authorizes an `image.generate` operation. Direct user callers use their
     /// request session; the D08 workspace job principal is bound strictly to the
     /// executing tool call's own authorized owner account and session (never
@@ -64,10 +255,10 @@ impl<M: Send> PgTx<M> {
         bot: Option<&str>,
         network: &Network,
         lock: bool,
-    ) -> Result<(Account, Option<(String, i64)>)> {
+    ) -> Result<(Account, ImageAuth)> {
         let ctx = self.context();
         if matches!(ctx.principal(), Principal::User(id) if id == "local-owner") {
-            return Ok((self.account(bot, network, lock).await?, None));
+            return Ok((self.account(bot, network, lock).await?, ImageAuth::User));
         }
         if !matches!(ctx.principal(), Principal::Job(name) if name == "workspace") {
             return Err(CoreError::Forbidden);
@@ -110,59 +301,10 @@ impl<M: Send> PgTx<M> {
         else {
             return Err(CoreError::Forbidden);
         };
-        if is_finance || session_id.is_empty() {
+        if is_finance {
             return Err(CoreError::Forbidden);
         }
-        let mut session_sql = "SELECT protocol, version, revoked_at IS NULL AND expires_at > $2
-            FROM app.user_sessions
-            WHERE wid = app.current_wid() AND id = $1
-              AND workspace_id = 'personal' AND user_id = 'local-owner'"
-            .to_owned();
-        if lock {
-            session_sql.push_str(" FOR SHARE");
-        }
-        let projected: Option<(String, i64, bool)> = sqlx::query_as(&session_sql)
-            .bind(&session_id)
-            .bind(now())
-            .fetch_optional(self.connection())
-            .await
-            .map_err(db_error)?;
-        let remote_session = match projected {
-            Some((protocol, version, active)) => {
-                if !active {
-                    return Err(CoreError::Forbidden);
-                }
-                match protocol.as_str() {
-                    "native-v1" => Some((session_id, version)),
-                    "local" => None,
-                    _ => return Err(CoreError::Forbidden),
-                }
-            }
-            None => {
-                let verified_non_session = match session_id.as_str() {
-                    "routine" => sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT FROM app.agent_task_links WHERE wid = app.current_wid() AND task_id = $1 AND origin = 'routine')",
-                    )
-                    .bind(&task_id)
-                    .fetch_one(self.connection())
-                    .await
-                    .map_err(db_error)?,
-                    "external-bot" => sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT FROM app.conversation_inputs WHERE wid = app.current_wid() AND task_id = $1 AND client_message_id LIKE 'ext-bot:%')
-                         OR EXISTS(SELECT FROM app.message WHERE wid = app.current_wid() AND task_id = $1 AND role = 'user' AND sender_bot_id IS NOT NULL)",
-                    )
-                    .bind(&task_id)
-                    .fetch_one(self.connection())
-                    .await
-                    .map_err(db_error)?,
-                    _ => false,
-                };
-                if !verified_non_session {
-                    return Err(CoreError::Forbidden);
-                }
-                None
-            }
-        };
+        let auth = self.authorize_task_owner(&task_id, &session_id, lock).await?;
         Ok((
             Account {
                 owner: true,
@@ -172,7 +314,7 @@ impl<M: Send> PgTx<M> {
                     network.clone()
                 },
             },
-            remote_session,
+            auth,
         ))
     }
     pub async fn check_projection(&mut self, id: &str, version: i64, lock: bool) -> Result<bool> {

@@ -11,7 +11,7 @@ mod agents;
 mod calls;
 pub use calls::DeviceRecovery;
 mod collaboration;
-mod origin;
+pub(crate) mod origin;
 mod settlement;
 mod source;
 pub use source::Caller;

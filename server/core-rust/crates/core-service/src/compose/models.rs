@@ -15,6 +15,106 @@ use serde_json::json;
 
 pub(super) const SUMMARY_CHANGED: &str = "models.summary_changed";
 
+/// Late-bound D19/D21 channel verifiers for `image.generate` job authorization.
+#[derive(Clone, Default)]
+pub(super) struct ChannelChecks {
+    feishu: Arc<std::sync::OnceLock<std::sync::Weak<domains::feishu::Feishu>>>,
+    finance: Arc<std::sync::OnceLock<std::sync::Weak<domains::finance::Finance>>>,
+}
+
+impl ChannelChecks {
+    pub(super) fn bind_feishu(&self, feishu: &Arc<domains::feishu::Feishu>) {
+        let _ = self.feishu.set(Arc::downgrade(feishu));
+    }
+    pub(super) fn bind_finance(&self, finance: &Arc<domains::finance::Finance>) {
+        let _ = self.finance.set(Arc::downgrade(finance));
+    }
+}
+
+/// Verifies `models::SessionCheck` for both direct owner requests and D08
+/// workspace jobs, including shared/managed Feishu verification against G and
+/// Stock managed owner authorization for private chats.
+pub(super) struct SessionAuth {
+    auth: Arc<WorkspaceAuth>,
+    store: PgStore,
+    channels: ChannelChecks,
+}
+
+pub(super) fn session_check(
+    auth: Arc<WorkspaceAuth>,
+    store: PgStore,
+    channels: ChannelChecks,
+) -> SessionAuth {
+    SessionAuth {
+        auth,
+        store,
+        channels,
+    }
+}
+
+impl models::SessionCheck for SessionAuth {
+    fn recheck<'a>(&'a self, ctx: &'a WorkspaceContext) -> Pending<'a, ()> {
+        models::SessionCheck::recheck(self.auth.as_ref(), ctx)
+    }
+
+    fn recheck_job<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        auth: &'a models::ImageAuth,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let models::ImageAuth::SharedFeishu {
+                sessions,
+                scope,
+                private_chat,
+            } = auth
+            else {
+                return models::SessionCheck::recheck_job(self.auth.as_ref(), ctx, auth).await;
+            };
+            if !matches!(ctx.principal(), core_domain::access::Principal::Job(name) if name == "workspace")
+            {
+                return models::SessionCheck::recheck(self.auth.as_ref(), ctx).await;
+            }
+            let (live, transient) = self.auth.check_job_sessions(ctx, sessions).await?;
+            if live {
+                return Ok(());
+            }
+            let parsed: core_wire::domains::shared_feishu::Scope =
+                serde_json::from_value(scope.clone()).map_err(|_| CoreError::Forbidden)?;
+            let Some(feishu) = self.channels.feishu.get().and_then(std::sync::Weak::upgrade) else {
+                return Err(transient.unwrap_or(CoreError::Unauthorized));
+            };
+            match feishu.verify_scope(&parsed).await {
+                Ok(()) => {}
+                Err(
+                    CoreError::Forbidden
+                    | CoreError::Unauthorized
+                    | CoreError::NotFound
+                    | CoreError::MissingService,
+                ) => return Err(transient.unwrap_or(CoreError::Unauthorized)),
+                Err(e) => return Err(e),
+            }
+            if !*private_chat && parsed.group {
+                return Ok(());
+            }
+            let Some(finance) = self
+                .channels
+                .finance
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+            else {
+                return Err(transient.unwrap_or(CoreError::Unauthorized));
+            };
+            match finance.authorize_bound_owner(&self.store, ctx).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(transient.unwrap_or(CoreError::Unauthorized)),
+                Err(CoreError::Unauthorized | CoreError::Forbidden) => Err(CoreError::Busy),
+                Err(e) => Err(e),
+            }
+        })
+    }
+}
+
 pub(super) struct Events {
     files: Arc<domains::attachments::Files>,
 }

@@ -35,9 +35,9 @@ impl<T: ModelEvents> m::Links<PgWrite, PgRead> for ModelLinks<T> {
     fn recheck_image<'a>(
         &'a self,
         ctx: &'a core_domain::access::WorkspaceContext,
-        session: Option<(&'a str, i64)>,
+        auth: &'a m::ImageAuth,
     ) -> Pending<'a, ()> {
-        self.auth.recheck_job(ctx, session)
+        self.auth.recheck_job(ctx, auth)
     }
     fn image_task<'a>(&'a self, tx: &'a mut PgWrite, operation: &'a str) -> Pending<'a, String> {
         self.events.image_task(tx, operation)
@@ -70,7 +70,7 @@ impl<T: ModelEvents> m::Links<PgWrite, PgRead> for ModelLinks<T> {
         &'a self,
         tx: &'a mut PgRead,
         operation: &'a str,
-    ) -> Pending<'a, (m::Account, Option<(String, i64)>)> {
+    ) -> Pending<'a, (m::Account, m::ImageAuth)> {
         Box::pin(tx.image_account(operation, None, &self.network, false))
     }
     fn authorize_image<'a>(
@@ -78,7 +78,7 @@ impl<T: ModelEvents> m::Links<PgWrite, PgRead> for ModelLinks<T> {
         tx: &'a mut PgWrite,
         operation: &'a str,
         bot: &'a str,
-    ) -> Pending<'a, (m::Account, Option<(String, i64)>)> {
+    ) -> Pending<'a, (m::Account, m::ImageAuth)> {
         Box::pin(tx.image_account(operation, Some(bot), &self.network, true))
     }
     fn running<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, bool> {

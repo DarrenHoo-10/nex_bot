@@ -175,6 +175,101 @@ impl Finance {
             .await?;
         Ok(bot)
     }
+    /// Confirms the workspace's Stock-bound owner authorization (matching legacy
+    /// `stock-finance.ts:201-213`):
+    /// - Returns `Ok(false)` only when there is definitively no active binding or
+    ///   G / Stock explicitly reports the identity/delegation as revoked.
+    /// - Renews an expiring or expired lease via the existing `Work::live` flow
+    ///   before verification; renewal failure, network outage, or concurrent
+    ///   binding rotation surfaces as a transient error (never `Unauthorized`) so
+    ///   already-paid work is never falsely discarded.
+    /// - Normal background renewal that updates `lease`/`expires_at` while keeping
+    ///   the same binding identity (`grant_id`, `issuer`, `subject`) stays valid.
+    pub async fn authorize_bound_owner(
+        self: &Arc<Self>,
+        db: &PgStore,
+        ctx: &WorkspaceContext,
+    ) -> Result<bool> {
+        let Some(initial) = db
+            .read(ctx)
+            .await?
+            .finance_binding(&self.stock.instance)
+            .await?
+        else {
+            return Ok(false);
+        };
+        let row = if initial["expires_at"].as_i64().unwrap_or(0) > now() + 5000 {
+            initial
+        } else {
+            let call = core_domain::ports::Call {
+                deadline: Instant::now() + Duration::from_secs(5),
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            let fence = ctx.claim(db, &call).await.map_err(|e| match e {
+                CoreError::StaleFence => CoreError::StaleFence,
+                _ => CoreError::Busy,
+            })?;
+            let work = Work {
+                ctx,
+                fence: &fence,
+                db,
+                api: self.clone(),
+            };
+            match work.live().await {
+                Ok(renewed) => renewed,
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+                Err(_) => {
+                    if db
+                        .read(ctx)
+                        .await?
+                        .finance_binding(&self.stock.instance)
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(false);
+                    }
+                    return Err(CoreError::Busy);
+                }
+            }
+        };
+        match self
+            .identity
+            .active(ctx.wid(), None, s(&row["issuer"]), s(&row["subject"]))
+            .await
+        {
+            Ok(()) => {}
+            Err(CoreError::Unauthorized | CoreError::Forbidden) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        match self.verify_binding(&row).await {
+            Ok(()) => {}
+            Err(
+                CoreError::Identity {
+                    status: 401 | 403,
+                    ..
+                }
+                | CoreError::Legacy { status: 403, .. },
+            ) => return Ok(false),
+            Err(CoreError::Legacy { status: 401, .. }) => return Err(CoreError::Busy),
+            Err(e) => return Err(e),
+        }
+        let Some(after) = db
+            .read(ctx)
+            .await?
+            .finance_binding(&self.stock.instance)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if after["grant_id"] == row["grant_id"]
+            && after["issuer"] == row["issuer"]
+            && after["subject"] == row["subject"]
+        {
+            Ok(true)
+        } else {
+            Err(CoreError::Conflict)
+        }
+    }
     /// D02 and D04 can call before sensitive routes, including /api/devices/phone.
     pub async fn guard(
         &self,

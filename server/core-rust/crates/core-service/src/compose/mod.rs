@@ -566,7 +566,9 @@ async fn compose(
         .with_service(domains::identity::Avatars(links.clone()))
         .with_unavailable(unavailable);
     let models = links.models(state.service()?);
-    let state = state.with_service(models);
+    let state = state
+        .with_service(links.model_channels.clone())
+        .with_service(models);
     models::watch_summary_changes(&state, auth.wid, hub.clone())?;
     let state = channels::install(state, auth.clone(), channel_keys, shared_feishu, stock)
         .inspect_err(|_| eprintln!("W missing or invalid D19/D21 dependencies"))?;
