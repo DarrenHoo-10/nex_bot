@@ -221,3 +221,8 @@ INSERT INTO agent_messages(rowid,id,bot_id,workspace_id,owner_user_id,seq,role,k
  VALUES(6,'x','b','personal','fixture',1,'user','message','测试中文','input:x',42,'c'),
  (7,'z','b','personal','fixture',2,'assistant','message','汉字_%ABC','answer:a',42,'c'),
  (8,'a','b','personal','fixture',3,'assistant','message','汉字abc','answer:z',42,'c');
+INSERT INTO agent_topics(conversation_id,bot_id,audience,source_context,read_seq,created_at)
+ VALUES('c','b','private','{}',0,42);
+INSERT INTO agent_topic_inputs(position,bot_id,client_id,request_hash,conversation_id,message_id,content,session_id,status)
+ VALUES(91,'b','client-x','hx','c','x','测试中文','s','pending'),
+       (104,'b','client-z','hz','c','z','汉字_%ABC','s','cancelled');

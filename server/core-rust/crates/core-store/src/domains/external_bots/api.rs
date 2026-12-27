@@ -382,7 +382,9 @@ impl<M: Send> PgTx<M> {
     }
     async fn external_task(&mut self, id: &str) -> Result<Value> {
         sqlx::query_scalar("SELECT jsonb_build_object('taskId',t.id,'botId',t.bot_id,'conversationId',t.conversation_id,'status',t.status,'result',nullif(t.result_summary,''),'createdAt',t.created_at,'endedAt',t.ended_at)
- FROM app.tasks t WHERE t.wid=$1 AND t.id=$2 AND t.owner_user_id='local-owner' AND NOT EXISTS (SELECT FROM app.group_task_origins o WHERE o.wid=t.wid AND o.task_id=t.id AND o.execution=1)")
+ FROM app.tasks t WHERE t.wid=$1 AND t.id=$2 AND t.owner_user_id='local-owner'
+ AND NOT EXISTS (SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id)
+ AND NOT EXISTS (SELECT FROM app.group_task_origins o WHERE o.wid=t.wid AND o.task_id=t.id AND o.execution=1)")
  .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"任务不存在"))
     }
 }
