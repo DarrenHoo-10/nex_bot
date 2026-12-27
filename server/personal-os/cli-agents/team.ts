@@ -1943,6 +1943,12 @@ export class CliAgentTeamScheduler {
         }
         return { ok: false, error: error instanceof Error ? error.message : "协作命令执行失败" };
       }
+      // An authenticated self op from a `failed` row is liveness evidence: the row follows it,
+      // or the worker would stay unreachable to the lead even though it is working again.
+      if (workerIdentity && String(workerIdentity.worker.status) === "failed"
+        && this.reviveFailedWorkerTx(String(workerIdentity.worker.id), this.clock())) {
+        this.notifyRun(String(workerIdentity.worker.run_id));
+      }
       if (!workerIdentity) {
         callerSession = this.hub.session(callerKey);
         if (
@@ -4291,8 +4297,16 @@ export class CliAgentTeamScheduler {
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
     if (!worker) return { ok: false, error: `找不到工人 ${workerName}` };
     if (worker.review_replaced_by) return { ok: false, error: "审查工人已被替换" };
-    if (worker.status === "stopped" || worker.status === "failed") {
+    if (worker.status === "stopped") {
       return { ok: false, error: `工人 ${workerName} 已停止，请用 \`nex start\` 重新派活` };
+    }
+    if (worker.status === "failed") {
+      // A failed row blocks mail only while its session looks dead on the device; when the
+      // synced session table still reports it, follow the evidence and deliver.
+      if (!this.sessionLooksAlive(worker.session_key)) {
+        return { ok: false, error: `工人 ${workerName} 失败且其会话已不在设备上，请用 \`nex start\` 重新派活` };
+      }
+      if (this.reviveFailedWorkerTx(String(worker.id), this.clock())) this.notifyRun(runId);
     }
     if (!worker.session_key) return { ok: false, error: `工人 ${workerName} 尚未启动完成，无法发送消息` };
 
@@ -8489,6 +8503,27 @@ export class CliAgentTeamScheduler {
     this.scheduleDeliveryScan();
   }
 
+  /** A `failed` worker row is one failed delivery's inference, not a verdict: once the
+   * session proves alive again — any authenticated self op, a fresh device session sync,
+   * or a lead send — the row follows the evidence back to `active` and its failed task
+   * back to `running`. `stopped` is deliberate and is never revived here. */
+  private reviveFailedWorkerTx(workerId: string, ts: number): boolean {
+    const changed = Number(this.store.run(
+      "UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=? AND status='failed'", ts, workerId,
+    ).changes) > 0;
+    if (!changed) return false;
+    this.store.run("UPDATE cli_team_tasks SET status='running', updated_at=? WHERE worker_id=? AND status='failed'", ts, workerId);
+    return true;
+  }
+
+  /** The device-synced session table is the liveness source: any visible, non-stopped row
+   * counts — an idle row still means the session is present on the device and resumable. */
+  private sessionLooksAlive(key: unknown): boolean {
+    if (typeof key !== "string" || !key) return false;
+    const row = this.store.get("SELECT state, hidden FROM cli_agent_sessions WHERE key=?", key);
+    return !!row && Number(row.hidden) === 0 && String(row.state) !== "stopped";
+  }
+
   private sweep(): void {
     if (this.closed) return;
     const ts = this.clock();
@@ -8516,6 +8551,21 @@ export class CliAgentTeamScheduler {
     }
     try {
       this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", ts - TEAM_RECEIPT_RETENTION_MS);
+    } catch { /* ignore in mock store */ }
+    // Reconcile stale `failed` rows against the device-synced session table: a session the
+    // device still reports (resumed externally, plain idle) revives its worker and task.
+    try {
+      const stale = this.store.all(
+        `SELECT w.id, w.run_id FROM cli_team_workers w
+         WHERE w.status='failed'
+           AND w.run_id IN (SELECT id FROM cli_team_runs WHERE status IN ('active','paused'))
+           AND w.session_key IS NOT NULL
+           AND EXISTS (SELECT 1 FROM cli_agent_sessions s WHERE s.key=w.session_key AND s.hidden=0 AND s.state<>'stopped')`);
+      const revivedRuns = new Set<string>();
+      for (const row of stale) {
+        if (this.reviveFailedWorkerTx(String(row.id), ts)) revivedRuns.add(String(row.run_id));
+      }
+      for (const runId of revivedRuns) this.notifyRun(runId);
     } catch { /* ignore in mock store */ }
     this.scheduleDeliveryScan();
   }
