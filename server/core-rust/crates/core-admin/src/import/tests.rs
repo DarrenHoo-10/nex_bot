@@ -58,8 +58,8 @@ fn workspace_preferences_and_identity_prompt_share_one_source() {
         identity.rows[0][0],
         Value::Text("user.nickname.onboarding".into())
     );
-    assert_eq!(workspace.rows.len(), 4);
-    assert!(workspace.rows.contains(&identity.rows[0]));
+    assert_eq!(workspace.rows.len(), 3);
+    assert!(!workspace.rows.contains(&identity.rows[0]));
     assert_eq!(
         workspace.rows[0][1],
         Value::Text(r#"{ "test":true }"#.into())
