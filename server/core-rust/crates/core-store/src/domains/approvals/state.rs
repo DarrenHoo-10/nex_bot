@@ -6,7 +6,9 @@ impl PgRead {
         let rows=sqlx::query_as::<_,(Value,bool,Option<String>)>(
             "SELECT to_jsonb(r)-'wid',coalesce(p.version=r.policy_version AND CASE
               WHEN r.action LIKE 'device.%' THEN d.status='bound' AND g.status='active' AND g.policy_version=r.resource_version
-              WHEN r.action='connector.call' THEN c.enabled=1 AND c.version=r.resource_version AND c.tools_json::jsonb ? r.operation
+              WHEN r.action='connector.call' THEN c.enabled=1 AND c.version=r.resource_version AND EXISTS(
+                   SELECT FROM jsonb_array_elements(c.tools_json::jsonb) AS tool
+                   WHERE tool->>'name'=r.operation OR tool=to_jsonb(r.operation))
               WHEN r.action='agent.update' THEN a.status='active'
               WHEN r.action='skill.delete' THEN EXISTS (SELECT FROM app.bot_skills s WHERE s.bot_id=r.bot_id AND s.id=r.target_id)
               ELSE true END,false),CASE WHEN r.action LIKE 'device.%' OR r.action LIKE 'cli.%' THEN d.name

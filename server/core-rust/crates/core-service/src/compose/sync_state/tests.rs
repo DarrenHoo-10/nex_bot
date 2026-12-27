@@ -250,3 +250,23 @@ pub(super) fn fixture_live(workspace: &str) -> Live {
         vault: Arc::new(VaultKey::from_root(&[17; 32], None).unwrap()),
     }
 }
+
+#[tokio::test]
+async fn connector_rule_matches_the_named_tool_in_the_current_catalog() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=context(db.wid,Principal::User("local-owner".into())).await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,&SEED.replace("'fixture'","'local-owner'")).await;
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,approval_mode)
+           VALUES(app.current_wid(),'b','personal','local-owner','{}','ask');
+           INSERT INTO app.personal_connectors(wid,id,name,url,transport,tools_json,created_at)
+           VALUES(app.current_wid(),'connector','Account','https://example.invalid','http','[{"name":"gmail.search"}]',1);
+           INSERT INTO app.agent_approval_rules(wid,id,bot_id,action,target_id,operation,policy_version,resource_version,created_at)
+           VALUES(app.current_wid(),'r1','b','connector.call','connector','gmail.search',1,1,1),
+                 (app.current_wid(),'r2','b','connector.call','connector','gmail.other',1,1,2)"#).await;
+        let rules=store.read(&ctx).await.unwrap().state_approval_rules().await.unwrap();
+        assert_eq!(rules[0]["active"],true);
+        assert_eq!(rules[1]["active"],false);
+    }).await;
+}
