@@ -18,7 +18,7 @@ const source = (file) => execFileSync('git', ['show', revision + ':' + file], {
 if (!/^(nex-compose|compose-legacy)-/.test(basename(process.cwd())) ||
     existsSync('synthetic-data') || existsSync('fixture-source')) throw Error('expected a fresh fixture directory');
 // CoreStore and the bundled skills read assets with fs, outside the module loader.
-const assets = execFileSync('git', ['ls-tree', '-r', '--name-only', revision, '--', 'server/personal-os'], {
+const assets = execFileSync('git', ['ls-tree', '--full-tree', '-r', '--name-only', revision, '--', 'server/personal-os'], {
   cwd: worktree, encoding: 'utf8',
 });
 for (const file of assets.split(/\r?\n/)) {
