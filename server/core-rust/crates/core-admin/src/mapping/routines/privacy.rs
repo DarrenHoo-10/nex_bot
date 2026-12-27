@@ -102,19 +102,14 @@ pub(super) async fn verify_forget(db: &Database) {
     let ctx = context(db).await;
     let store = db.store().await;
     let f = ctx.claim(&store, &call()).await.expect("claim");
-    db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-        INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-        INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.current_wid(),'b','personal','local-owner','active');
-        INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'conv','b','local-owner','open');
-        INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
-            SELECT app.current_wid(),t,'b','local-owner','conv','succeeded',1,10,2 FROM (VALUES ('t'),('other')) AS seed(t);
-        INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,
-            worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
-            SELECT app.current_wid(),'r:'||id,id,'personal','local-owner','conv','b','session',1,'host','model',1,'m','ended',1,2 FROM app.tasks;
-        INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,
-            provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
-            SELECT app.current_wid(),id,t,'r:'||t,'personal','local-owner','conv','b','session','entry',id,op,'1','memory',target,'{}','{}',repeat('a',64),'ready',1
-            FROM (VALUES ('call','t','routine.save','r'),('other-list','other','routine.list','')) q(id,t,op,target);").await;
+    // The parents of the imported receipts were seeded before the import.
+    db.seed(
+        &store,
+        &ctx,
+        &f,
+        "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+    )
+    .await;
     let mut read = store.read(&ctx).await.expect("snapshot");
     let mut query =
         json!({"id":"other-list","tool_name":"routine.list","argument_hash":"list-digest"});

@@ -1901,6 +1901,66 @@ async fn unsealed_import_batch_blocks_activation_for_every_role() {
     isolated(import_guard_scenario).await;
 }
 
+/// Every column of the old schema must be imported or ignored on purpose.
+#[test]
+fn every_column_of_the_old_schema_is_declared() {
+    let db = CopyDb::new(include_str!("../../../../fixtures/legacy/schema-143.sql"));
+    let conn = Connection::open(&db.0).unwrap();
+    let sources = |sql: &str, arg: &str| -> BTreeSet<String> {
+        let mut rows = conn.prepare(sql).unwrap();
+        let rows = rows.query_map([arg], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    };
+    let mut maps: Vec<Mapping> = catalog::DOMAINS
+        .iter()
+        .filter(|(_, maps)| {
+            !std::ptr::eq(*maps, crate::mapping::conversations::sessions::PROJECTIONS)
+        })
+        .flat_map(|(_, maps)| maps.iter().copied())
+        .collect();
+    let mut wrong = vec![];
+    for m in maps.iter().filter(|m| !m.omitted()) {
+        let columns = sources("SELECT name FROM pragma_table_xinfo(?)", m.source);
+        let inputs: BTreeSet<_> = m.inputs().into_iter().map(str::to_owned).collect();
+        for c in columns
+            .symmetric_difference(&inputs)
+            .filter(|c| *c != "rowid")
+        {
+            wrong.push(format!("{}.{c}", m.source));
+        }
+    }
+    assert!(wrong.is_empty(), "undeclared or unknown columns: {wrong:?}");
+    // The memory domain (D27) is the only one not merged yet.
+    let known: BTreeSet<_> = maps.iter().map(|m| m.source).collect();
+    let tables = sources(
+        "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE ?",
+        "sqlite_%",
+    );
+    for table in tables.iter().filter(|t| !known.contains(t.as_str())) {
+        assert!(
+            ["memory", "memories", "topic", "episode"]
+                .iter()
+                .any(|w| table.contains(w))
+                || [
+                    "assistant_working_notes",
+                    "resident_shortened",
+                    "task_recall"
+                ]
+                .contains(&table.as_str()),
+            "table {table} belongs to no domain"
+        );
+        maps.push(Mapping::omit(
+            table.clone().leak(),
+            if table.contains("search") {
+                Disposition::Rebuild
+            } else {
+                Disposition::Skip
+            },
+        ));
+    }
+    drop(source::Source::open(&db.0, &maps).expect("the whole old schema opens"));
+}
+
 #[tokio::test]
 async fn all_domains_mappings_pass_plan_checks_without_duplicates_or_omissions() {
     use std::fmt::Write as _;

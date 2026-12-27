@@ -103,6 +103,33 @@ pub(crate) async fn seed_import_parents(
         'device','dev','{}','{}',repeat('a',64),'unknown',1)")
         .bind(call).bind(workspace).bind(owner).bind(bot)
         .execute(&mut *tx).await.expect("tool");
+    // Receipts written by other calls also need the call they belong to.
+    let receipts: &[(&str, &str, &str)] = if has("agent_jobs") {
+        &[
+            ("list", "t", "job.list"),
+            ("old-list", "t", "job.list"),
+            ("removed", "t", "job.list"),
+            ("split", "t", "job.split"),
+        ]
+    } else if has("agent_routines") {
+        tx.execute("INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+            VALUES(app.current_wid(),'other','b','local-owner','conv','succeeded',1,10,2);
+            INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,
+            worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+            VALUES(app.current_wid(),'r:other','other','personal','local-owner','conv','b','session',1,'host','model',1,'m','ended',1,2)")
+            .await.expect("another task");
+        &[("other-list", "other", "routine.list")]
+    } else {
+        &[]
+    };
+    for (id, task, tool) in receipts {
+        sqlx::query("INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
+            runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,
+            arguments_json,canonical_envelope,argument_hash,status,created_at)
+            SELECT app.current_wid(),$1,$2,id,'personal','local-owner','conv','b','session','entry',$1,$3,'1','memory','',
+            '{}','{}',repeat('a',64),'ready',1 FROM app.task_runs WHERE wid=app.current_wid() AND task_id=$2")
+            .bind(id).bind(task).bind(tool).execute(&mut *tx).await.expect("receipt call");
+    }
     if has("agent_jobs") || has("agent_routines") {
         tx.execute("INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'b','local-owner')")
             .await.expect("inbox");
