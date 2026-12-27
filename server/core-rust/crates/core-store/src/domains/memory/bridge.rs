@@ -83,6 +83,18 @@ impl LibraryBridge {
         } else {
             "d.source_json::jsonb"
         };
+        if lock {
+            // A write snapshot locks all visible pages. Acquire its book
+            // locks before the first page, including on the D26 edit path.
+            exec!(
+                tx,
+                r#"SELECT id FROM app.kb_books WHERE wid=app.current_wid()
+                AND owner_user_id=$1 AND workspace_id='personal' AND status='active'
+                AND (NOT $2 OR scope='workspace') ORDER BY id COLLATE "C" FOR UPDATE"#,
+                &owner,
+                device
+            );
+        }
         let locking = if lock { "FOR UPDATE OF d,c" } else { "" };
         let sql=format!("SELECT jsonb_build_object('id',d.id,'title',d.title,'content',{body},'slug',coalesce(d.page_slug,d.id),'summary',d.summary,
        'source',{provenance},'writer',writer.name,'version',d.version,'access_level',d.access_level,'page_order',d.page_order,
@@ -337,11 +349,26 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                 | Change::Delete { page }
                 | Change::Move { page, .. } => (*page, Some(page.version)),
             };
-            if matches!(change, Change::Delete { .. }) {
-                self.lock_delete_target(tx, &page.id, false).await?;
-                // Only the versioned header is needed. The conditional update
-                // below is the last check, even if the approval is stale.
-            } else if let Some(version) = previous {
+            let source_book = match &change {
+                Change::Delete { .. } => {
+                    let locked = self.lock_delete_target(tx, &page.id, false).await?;
+                    if locked.first().map(|(_, version)| *version) != Some(page.version) {
+                        return Err(stale());
+                    }
+                    None
+                }
+                Change::Put { book, .. } => {
+                    tx.lock_page_books(&owner, &page.id, (!book.legacy).then_some(book.id.as_str()))
+                        .await?
+                }
+                Change::Move { book_id, .. } => {
+                    tx.lock_page_books(&owner, &page.id, Some(book_id)).await?
+                }
+                Change::Share { .. } => tx.lock_page_books(&owner, &page.id, None).await?,
+            };
+            if !matches!(change, Change::Delete { .. })
+                && let Some(version) = previous
+            {
                 let live = tx
                     .memory_rows(
                         &Reader::owner(&owner),
@@ -413,11 +440,12 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                     }
                     if exec!(
                         tx,
-                        "UPDATE app.memory_documents SET access_level=$2 WHERE id=$1 AND version=$3 AND status='active' AND access_level=$4",
+                        "UPDATE app.memory_documents SET access_level=$2 WHERE id=$1 AND version=$3 AND status='active' AND access_level=$4 AND book_id IS NOT DISTINCT FROM $5",
                         key,
                         level,
                         page.version,
-                        &page.access_level
+                        &page.access_level,
+                        &source_book
                     ) != 1
                     {
                         return Err(stale());
@@ -430,9 +458,9 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                     order,
                     ..
                 } => {
-                    if exec!(tx,"UPDATE app.memory_documents d SET book_id=$2,page_slug=$3,page_order=$4,updated_at=$5 WHERE d.id=$1 AND version=$6 AND status='active'
+                    if exec!(tx,"UPDATE app.memory_documents d SET book_id=$2,page_slug=$3,page_order=$4,updated_at=$5 WHERE d.id=$1 AND version=$6 AND status='active' AND d.book_id IS NOT DISTINCT FROM $7
            AND EXISTS(SELECT FROM app.kb_books k WHERE k.id=$2 AND k.status='active' AND k.scope=d.scope AND k.bot_id IS NOT DISTINCT FROM d.bot_id AND k.owner_user_id=d.owner_user_id)",
-           key,book_id,slug,order,at,page.version)!=1{return Err(stale());}
+           key,book_id,slug,order,at,page.version,&source_book)!=1{return Err(stale());}
                     "kb.page.move"
                 }
             };

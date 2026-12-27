@@ -1008,6 +1008,7 @@ async fn agent_matter_scope_and_message_source() {
             assert!(store.read(&ctx).await.unwrap().agent_source(&scope,"cli:s:turn",&cipher).await.is_err());
         }
         db.seed(&store,&ctx,&fence,"INSERT INTO app.user_topic_access VALUES(app.current_wid(),'parent','b','none','a','x','text',2);
+         UPDATE app.memory_documents SET status='deleted' WHERE book_id='book' AND status='active';
          UPDATE app.kb_books SET status='deleted' WHERE id='book'").await;
         let mut tx=store.read(&ctx).await.unwrap();
         assert_eq!(tx.auto_titles("fixture",Some("repo")).await.unwrap().len(),1);
@@ -1352,6 +1353,91 @@ async fn keep_removes_only_dead_evidence_and_hidden_index_does_not_stall() {
     }).await;
 }
 
+const DENSE_DIMS: usize = 1536;
+
+// Deterministic, distinct dense float32 rows. Constant padding would make
+// PostgreSQL compress away almost all of a production-width vector.
+fn dense_values(id: u32) -> Vec<f32> {
+    let mut state = (if id == 1 { 27 } else { id }).wrapping_mul(0x9e37_79b9);
+    let mut values: Vec<f32> = (0..DENSE_DIMS)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as i32) as f32 / 2_147_483_648.
+        })
+        .collect();
+    // m1 is a close runner-up whose evidence will be withdrawn.
+    if id == 1 {
+        values[0] = -values[0];
+    }
+    values
+}
+
+async fn seed_dense_vectors(
+    store: &crate::postgres::PgStore,
+    ctx: &core_domain::access::WorkspaceContext,
+    fence: &core_domain::access::WriteFence,
+    pool: Pool,
+) -> Vector {
+    let (table, prefix) = match pool {
+        Pool::Note => ("workspace_memories", ""),
+        Pool::Memory => ("assistant_memories", "m"),
+        _ => unreachable!(),
+    };
+    let sql = format!(
+        r#"INSERT INTO app.memory_vectors(wid,kind,ref_id,model,dims,vector,content_hash,updated_at)
+          SELECT n.wid,$3,n.id,'test',$4,v.bytes,
+             encode(sha256(convert_to(n.title||E'\n'||n.content,'UTF8')),'hex'),n.updated_at
+          FROM unnest($1::text[],$2::bytea[]) v(id,bytes)
+          JOIN app.{table} n ON n.wid=app.current_wid() AND n.id=v.id"#
+    );
+    for start in (1u32..=10_000).step_by(250) {
+        if (start - 1) % 500 == 0 {
+            store.renew(ctx, fence).await.unwrap();
+        }
+        let keys: Vec<_> = (start..start + 250)
+            .map(|i| format!("{prefix}{i}"))
+            .collect();
+        let vectors: Vec<Vec<u8>> = (start..start + 250)
+            .map(|i| {
+                dense_values(i)
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect()
+            })
+            .collect();
+        let mut tx = store.write(ctx, fence).await.unwrap();
+        let inserted = sqlx::query(&sql)
+            .bind(keys)
+            .bind(vectors)
+            .bind(pool.key())
+            .bind(DENSE_DIMS as i64)
+            .execute(tx.connection())
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(inserted, 250);
+        tx.commit().await.unwrap();
+    }
+    let mut read = store.read(ctx).await.unwrap();
+    let (n, bytes): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),sum(octet_length(vector))::bigint FROM app.memory_vectors
+       WHERE kind=$1 AND model='test' AND dims=$2",
+    )
+    .bind(pool.key())
+    .bind(DENSE_DIMS as i64)
+    .fetch_one(read.connection())
+    .await
+    .unwrap();
+    assert_eq!((n, bytes), (10_000, 61_440_000));
+    eprintln!("D27 dense {pool:?} rows={n} dims={DENSE_DIMS} bytes={bytes}");
+    Vector {
+        model: "test".into(),
+        values: dense_values(27),
+    }
+}
+
 #[tokio::test]
 async fn ten_thousand_dense_ids_revalidate_before_hydration() {
     isolated(|db|async move{
@@ -1362,21 +1448,18 @@ async fn ten_thousand_dense_ids_revalidate_before_hydration() {
         for n in (1..=10000).step_by(NOTE_SEED_BATCH){
             if (n-1)%500==0{store.renew(&ctx,&fence).await.unwrap();}
             db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
-                SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','索引',CASE WHEN i=27 THEN '命中' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({n},{}) i;
-                INSERT INTO app.memory_vectors(wid,kind,ref_id,model,dims,vector,content_hash,updated_at)
-                SELECT wid,'workspace_memory',id,'test',2,CASE WHEN id='27' THEN decode('0000803f00000000','hex') ELSE decode('000000000000803f','hex') END,
-                  encode(sha256(convert_to(title||E'\\n'||content,'UTF8')),'hex'),updated_at
-                 FROM app.workspace_memories WHERE updated_at BETWEEN {n} AND {}",n+NOTE_SEED_BATCH-1,n+NOTE_SEED_BATCH-1)).await;
+                SELECT app.current_wid(),i::text,'personal','fixture','workspace','fact','索引',CASE WHEN i=27 THEN '命中' ELSE '历史' END,repeat('0',64),i,i FROM generate_series({n},{}) i",n+NOTE_SEED_BATCH-1)).await;
         }
+        let vec=seed_dense_vectors(&store,&ctx,&fence,Pool::Note).await;
         sqlx::query("ANALYZE app.memory_vectors,app.memory_posting,app.workspace_memories").execute(&db.admin).await.unwrap();
         store.renew(&ctx,&fence).await.unwrap();
         let mut tx=store.read(&ctx).await.unwrap();
-        let query="SELECT v.ref_id,v.vector FROM app.memory_vectors v WHERE v.wid=app.current_wid() AND v.kind='workspace_memory' AND v.model='test' AND v.dims=2 AND v.ref_id>'4' AND EXISTS(SELECT FROM app.workspace_memories n WHERE n.wid=v.wid AND n.id=v.ref_id AND n.owner_user_id='fixture' AND n.status='active') ORDER BY v.ref_id LIMIT 256";
+        let query="SELECT v.ref_id,v.vector FROM app.memory_vectors v WHERE v.wid=app.current_wid() AND v.kind='workspace_memory' AND v.model='test' AND v.dims=1536 AND v.ref_id>'4' AND EXISTS(SELECT FROM app.workspace_memories n WHERE n.wid=v.wid AND n.id=v.ref_id AND n.owner_user_id='fixture' AND n.status='active') ORDER BY v.ref_id LIMIT 256";
         let plan:Vec<String>=sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, COSTS OFF) {query}")).fetch_all(tx.connection()).await.unwrap();
         for line in &plan{eprintln!("D27 dense {line}");}
         assert!(plan.iter().any(|l|l.contains("Index")&&l.contains("memory_vectors")));
         let r=Reader::owner("fixture");
-        let f=Filter{model:Some(("test",2)),all:true,query:Some("命中"),..Default::default()};
+        let f=Filter{model:Some(("test",DENSE_DIMS)),all:true,query:Some("命中"),..Default::default()};
         let before=automatic::scans(&mut tx).await;
         let start=std::time::Instant::now();
         let list=tx.memory_rows(&r,Pool::Note,&f,200).await.unwrap();
@@ -1395,9 +1478,10 @@ async fn ten_thousand_dense_ids_revalidate_before_hydration() {
         assert_eq!(stats["active"],10000);assert_eq!(stats["embedded"],10000);
         drop(tx);
         let start=std::time::Instant::now();
-        let vec=Vector{model:"test".into(),values:vec![1.,0.]};
         let ids=store.read(&ctx).await.unwrap().memory_vector_ids(&r,Pool::Note,&f,&vec).await.unwrap();
-        eprintln!("D27 dense 10000 rows top-50 {:?}",start.elapsed());
+        let elapsed=start.elapsed();
+        eprintln!("D27 dense 10000 x {DENSE_DIMS} top-50 {elapsed:?}");
+        assert!(elapsed<std::time::Duration::from_secs(4));
         assert_eq!(ids.len(),50);assert_eq!(ids[0],"27");
         db.seed(&store,&ctx,&fence,"UPDATE app.workspace_memories SET status='deleted' WHERE id='27'").await;
         let mut read=store.read(&ctx).await.unwrap();
@@ -1525,13 +1609,11 @@ async fn library_whole_book_excludes_concurrent_members_and_stale_deletes() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,"INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
-          SELECT app.current_wid(),k,'personal','fixture',k,k,'','workspace','active',1,1,1 FROM unnest(ARRAY['book','other']) k;
-          UPDATE app.memory_documents SET book_id='book' WHERE id='doc'").await;
+        db.seed(&store,&ctx,&fence,WITH_BOOK).await;
         let bridge=LibraryBridge{wid:db.wid,gate:std::sync::Arc::new(Gate(false))};
         let page=Page{id:"doc".into(),version:2,..Default::default()};
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        bridge.lock_delete_target(&mut tx,"book",true).await.unwrap();
+        assert_eq!(bridge.lock_delete_target(&mut tx,"book",true).await.unwrap(),[("doc".to_owned(),2)]);
         // Exercise SQL-level protection even for a writer outside the bridge.
         // Normal D26 and D27 mutations also take the workflow lock first.
         for sql in ["UPDATE app.memory_documents SET book_id='other' WHERE id='doc'",
@@ -1548,7 +1630,7 @@ async fn library_whole_book_excludes_concurrent_members_and_stale_deletes() {
         writer.memory_document_write("fixture",&json!({"documentId":"doc","botId":"a","scope":"workspace","title":"edit","content":"new","expectedVersion":2}),None).await.unwrap();
         writer.commit().await.unwrap();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        bridge.lock_delete_target(&mut tx,"doc",false).await.unwrap();
+        assert_eq!(bridge.lock_delete_target(&mut tx,"doc",false).await.unwrap(),[("doc".to_owned(),3)]);
         assert!(bridge.change(&mut tx,Change::Delete{page:&page},"owner",3).await.is_err());
         tx.queue_forget(&JournalEntry{id:"pending".into(),plan:ForgetPlan{documents:vec!["doc".into()],..Default::default()}}).await.unwrap();
         assert!(bridge.lock_delete_target(&mut tx,"book",true).await.is_err());
@@ -1603,4 +1685,131 @@ async fn forgotten_private_document_keeps_only_a_deleted_receipt_anchor() {
         assert!(anchor);
         assert!(store.read(&ctx).await.unwrap().memory_detail(&Reader::owner("fixture"),"doc",None).await.is_err());
     }).await;
+}
+
+const WITH_BOOK: &str = "INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
+          SELECT app.current_wid(),k,'personal','fixture',k,k,'','workspace','active',1,1,1 FROM unnest(ARRAY['book','other']) k;
+          UPDATE app.memory_documents SET book_id='book' WHERE id='doc'";
+
+#[tokio::test]
+async fn book_guard_checks_live_members_across_pages_and_rejects_orphans() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,WITH_BOOK).await;
+        let bridge=LibraryBridge{wid:db.wid,gate:std::sync::Arc::new(Gate(false))};
+        let prior=bridge.catalog(&mut store.read(&ctx).await.unwrap()).await.unwrap().source.documents;
+        assert_eq!(prior.len(),1);
+        // Add members after approval without changing the parent version.
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,book_id,version)
+            SELECT app.current_wid(),'x'||i,'personal','fixture','workspace','x','x'||i,repeat('0',64),'{}','active',1,1,'book',i
+              FROM generate_series(1,129) i;
+            INSERT INTO app.memory_content SELECT app.current_wid(),'x'||i,'page' FROM generate_series(1,129) i;").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let locked=bridge.lock_delete_target(&mut tx,"book",true).await.unwrap();
+        let mut expected:Vec<_>=(1..=129).map(|i|(format!("x{i}"),i)).collect();
+        expected.push(("doc".into(),2));
+        expected.sort();
+        assert_eq!(locked,expected);
+        assert_ne!(locked.len(),prior.len());
+        tx.commit().await.unwrap();
+        for update in [
+            "UPDATE app.memory_documents SET scope='bot' WHERE id='doc'",
+            "UPDATE app.memory_documents SET bot_id='a' WHERE id='doc'",
+            "UPDATE app.memory_documents SET scope='bot',bot_id='a' WHERE id='doc'",
+            "UPDATE app.memory_documents SET owner_user_id='other' WHERE id='doc'",
+            "UPDATE app.memory_documents SET workspace_id='foreign' WHERE id='doc'",
+            "UPDATE app.kb_books SET status='deleted' WHERE id='book'",
+            "UPDATE app.kb_books SET owner_user_id='other' WHERE id='book'",
+            "DELETE FROM app.kb_books WHERE id='book'",
+        ] {
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            let err=sqlx::query(update).execute(tx.connection()).await.unwrap_err();
+            assert_eq!(err.as_database_error().unwrap().code().unwrap(),"23503","{update}");
+        }
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let plan=ForgetPlan{documents:vec!["x99".into()],..Default::default()};
+        tx.queue_forget(&JournalEntry{id:"blocked".into(),plan}).await.unwrap();
+        assert!(bridge.lock_delete_target(&mut tx,"book",true).await.is_err());
+        drop(tx);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert_eq!(bridge.lock_delete_target(&mut tx,"book",true).await.unwrap(),expected);
+        sqlx::query("UPDATE app.memory_documents SET status='deleted' WHERE book_id='book'").execute(tx.connection()).await.unwrap();
+        sqlx::query("UPDATE app.kb_books SET status='deleted' WHERE id='book'").execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let err=sqlx::query("UPDATE app.memory_documents SET status='active' WHERE id='doc'").execute(tx.connection()).await.unwrap_err();
+        assert_eq!(err.as_database_error().unwrap().code().unwrap(),"23503");
+    }).await;
+}
+
+#[tokio::test]
+async fn direct_page_move_never_waits_back_on_a_locked_book() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        db.seed(&store, &ctx, &fence, WITH_BOOK).await;
+        let bridge = LibraryBridge {
+            wid: db.wid,
+            gate: std::sync::Arc::new(Gate(false)),
+        };
+        // Reproduce the inversion: one writer owns a book and is about to
+        // lock its pages, a direct SQL client already owns the child row.
+        let mut deleting = store.write(&ctx, &fence).await.unwrap();
+        deleting.lock_workflow().await.unwrap();
+        sqlx::query("SELECT id FROM app.kb_books WHERE id='book' FOR UPDATE")
+            .execute(deleting.connection())
+            .await
+            .unwrap();
+        let mut moving = store.write(&ctx, &fence).await.unwrap();
+        sqlx::query("SELECT id FROM app.memory_documents WHERE id='doc' FOR UPDATE")
+            .execute(moving.connection())
+            .await
+            .unwrap();
+        let (locked, conflict) = tokio::join!(
+            bridge.lock_delete_target(&mut deleting, "book", true),
+            sqlx::query("UPDATE app.memory_documents SET book_id='other' WHERE id='doc'")
+                .execute(moving.connection())
+        );
+        assert_eq!(
+            conflict
+                .unwrap_err()
+                .as_database_error()
+                .unwrap()
+                .code()
+                .unwrap(),
+            "55P03"
+        );
+        assert_eq!(locked.unwrap(), [("doc".to_owned(), 2)]);
+        drop(moving);
+        deleting.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.memory_documents SET book_id='other' WHERE id='doc'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(
+            bridge
+                .lock_delete_target(&mut tx, "book", true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            bridge
+                .lock_delete_target(&mut tx, "other", true)
+                .await
+                .unwrap(),
+            [("doc".to_owned(), 2)]
+        );
+        tx.commit().await.unwrap();
+    })
+    .await;
 }

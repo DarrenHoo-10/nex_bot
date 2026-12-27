@@ -88,52 +88,104 @@ impl LibraryBridge {
             .collect())
     }
 
-    /// The parent prevents a phantom page entering the set. Existing
-    /// members (also pages under deletion review) are locked in id order.
+    /// The returned (id,version) pairs, in byte order, are the live
+    /// approval target. Never substitute a list read before the parent lock.
     pub async fn lock_delete_target(
         &self,
         tx: &mut PgWrite,
         id: &str,
         whole_book: bool,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, i64)>> {
         tx.lock_workflow().await?;
         let owner = self.authorize(tx.context())?;
         tx.check_owner(&owner)?;
         let device = matches!(tx.context().principal(), Principal::Device(_));
         let visibility = page_visibility(device);
         if !whole_book {
+            let parent = tx.lock_page_books(&owner, id, None).await?;
             let sql = format!(
-                "SELECT d.id FROM app.memory_documents d WHERE d.id=$3 AND {visibility} FOR UPDATE OF d"
+                "SELECT d.id,d.version FROM app.memory_documents d WHERE d.wid=app.current_wid()
+                    AND d.id=$3 AND d.book_id IS NOT DISTINCT FROM $4 AND {visibility} FOR UPDATE OF d"
             );
-            let _: String = opt!(tx, &sql, &owner, false, id).ok_or_else(stale)?;
-            return Ok(());
+            let page = sqlx::query_as(&sql)
+                .bind(&owner)
+                .bind(false)
+                .bind(id)
+                .bind(parent)
+                .fetch_optional(tx.connection())
+                .await
+                .map_err(db_error)?
+                .ok_or_else(stale)?;
+            return Ok(vec![page]);
         }
         let _:String=opt!(tx,"SELECT id FROM app.kb_books WHERE wid=app.current_wid() AND id=$1 AND owner_user_id=$2
             AND workspace_id='personal' AND status='active' AND (NOT $3 OR scope='workspace')
             AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind IN ('kbBooks','matchedKbBooks')) FOR UPDATE",id,&owner,device).ok_or_else(stale)?;
-        let mut after = None::<String>;
-        let mut hidden = false;
-        let sql=format!("SELECT d.id,coalesce(({visibility}) AND EXISTS(SELECT FROM app.memory_content c WHERE c.wid=d.wid AND c.document_id=d.id),false)
+        let mut members = Vec::<(String, i64)>::new();
+        let sql = format!(
+            r#"SELECT d.id,d.version,coalesce(({visibility}) AND EXISTS(SELECT FROM app.memory_content c WHERE c.wid=d.wid AND c.document_id=d.id),false)
             FROM app.memory_documents d WHERE d.wid=app.current_wid() AND d.book_id=$3 AND d.status='active'
-              AND ($4::text IS NULL OR d.id>$4) ORDER BY d.id LIMIT 128 FOR UPDATE OF d");
+              AND ($4::text IS NULL OR d.id COLLATE "C">$4) ORDER BY d.id COLLATE "C" LIMIT 128 FOR UPDATE OF d"#
+        );
         loop {
-            let rows: Vec<(String, bool)> = sqlx::query_as(&sql)
+            let rows: Vec<(String, i64, bool)> = sqlx::query_as(&sql)
                 .bind(&owner)
                 .bind(false)
                 .bind(id)
-                .bind(&after)
+                .bind(members.last().map(|(key, _)| key.as_str()))
                 .fetch_all(tx.connection())
                 .await
                 .map_err(db_error)?;
-            hidden |= rows.iter().any(|(_, visible)| !*visible);
-            if rows.len() < 128 {
-                break;
+            let done = rows.len() < 128;
+            for (key, version, visible) in rows {
+                if !visible {
+                    return Err(stale());
+                }
+                members.push((key, version));
             }
-            after = rows.last().map(|r| r.0.clone());
+            if done {
+                return Ok(members);
+            }
         }
-        if hidden {
+    }
+}
+
+impl PgWrite {
+    /// Discover the source without locking the child, then lock both ends
+    /// of a move in the same order. The caller must recheck the source ID
+    /// on its locked page read or conditional mutation.
+    pub(in crate::domains::memory) async fn lock_page_books(
+        &mut self,
+        owner: &str,
+        page: &str,
+        destination: Option<&str>,
+    ) -> Result<Option<String>> {
+        let source: Option<String> = val!(
+            self,
+            "SELECT (SELECT book_id FROM app.memory_documents
+          WHERE wid=app.current_wid() AND owner_user_id=$1 AND id=$2 AND status='active')",
+            owner,
+            page
+        );
+        if source.is_none() && destination.is_none() {
+            return Ok(None);
+        }
+        let locked: Vec<String> = vals!(
+            self,
+            r#"SELECT id FROM app.kb_books
+          WHERE wid=app.current_wid() AND owner_user_id=$1 AND workspace_id='personal' AND status='active'
+            AND (id=$2 OR id=$3) ORDER BY id COLLATE "C" FOR UPDATE"#,
+            owner,
+            source.as_deref(),
+            destination
+        );
+        if [source.as_deref(), destination]
+            .into_iter()
+            .flatten()
+            .any(|id| !locked.iter().any(|s| s == id))
+        {
             return Err(stale());
         }
-        Ok(())
+        Ok(source)
     }
 }

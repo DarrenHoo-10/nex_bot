@@ -44,20 +44,16 @@ async fn ten_thousand_automatic_memories_under_forced_rls() {
              INSERT INTO app.user_topic_access(wid,topic_id,principal,role,granted_by_bot,task_id,quote,updated_at)
                SELECT app.current_wid(),'m'||i,'*','reader','a','','',1 FROM generate_series({lo},{hi}) i WHERE i<=200 AND i%2=0;
              INSERT INTO app.assistant_topic_evidence(wid,topic_id,memory_id,added_at)
-               SELECT app.current_wid(),'m'||((i-2001)/4+1),'m'||i,i FROM generate_series({lo},{hi}) i WHERE i>2000;
-             INSERT INTO app.memory_vectors(wid,kind,ref_id,model,dims,vector,content_hash,updated_at)
-               SELECT wid,'memory',id,'test',2,CASE WHEN id='m27' THEN decode('0000803f00000000','hex') ELSE decode('000000000000803f','hex') END,
-                  encode(sha256(convert_to(title||E'\n'||content,'UTF8')),'hex'),updated_at
-               FROM app.assistant_memories WHERE updated_at BETWEEN {lo} AND {hi}"#,hi=lo+SEED_BATCH-1)).await;
+               SELECT app.current_wid(),'m'||((i-2001)/4+1),'m'||i,i FROM generate_series({lo},{hi}) i WHERE i>2000"#,hi=lo+SEED_BATCH-1)).await;
         }
+        let query=seed_dense_vectors(&store,&ctx,&fence,Pool::Memory).await;
         db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_migrations(wid,bot_id,name,state,snapshot_rowid,started_at)
             SELECT app.current_wid(),'a',name,state,(SELECT max(legacy_seq) FROM app.assistant_memories),1
              FROM (VALUES('topics-v1','done'),('dedupe-v1','running')) s(name,state)").await;
         sqlx::query("ANALYZE app.assistant_memories,app.assistant_topics,app.assistant_topic_evidence,app.user_topic_access,app.message,app.memory_vectors,app.memory_posting,app.memory_forget_rules")
            .execute(&db.admin).await.unwrap();
         let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
-        let filter=Filter{exact:true,model:Some(("test",2)),..Default::default()};
-        let query=Vector{model:"test".into(),values:vec![1.,0.]};
+        let filter=Filter{exact:true,model:Some(("test",DENSE_DIMS)),..Default::default()};
         for pending in [0,1] {
             store.renew(&ctx,&fence).await.unwrap();
             if pending==1 {

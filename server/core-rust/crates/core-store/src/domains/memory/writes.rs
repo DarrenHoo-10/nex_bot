@@ -161,13 +161,15 @@ impl PgWrite {
         version: i64,
     ) -> Result<Value> {
         self.lock_workflow().await?;
+        let parent = self.lock_page_books(owner, key, None).await?;
         if exec!(
             self,
-            "UPDATE app.memory_documents SET status='deleted',version=version+1,updated_at=$3 WHERE id=$1 AND version=$2 AND status='active' AND owner_user_id=$4",
+            "UPDATE app.memory_documents SET status='deleted',version=version+1,updated_at=$3 WHERE id=$1 AND version=$2 AND status='active' AND owner_user_id=$4 AND book_id IS NOT DISTINCT FROM $5",
             key,
             version,
             now(),
-            owner
+            owner,
+            &parent
         ) != 1
         {
             return Err(error("记忆版本已变化"));
