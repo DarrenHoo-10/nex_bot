@@ -219,7 +219,7 @@ async fn full_and_scoped_state_match_the_same_legacy_sqlite_owner() {
         db.seed(&store,&ctx,&fence,&watermark).await;
         let reader=Arc::new(Snapshot{ctx,origin:sample["full"]["address"].as_str().unwrap().into(),
             cipher:WorkspaceCipher::from_workspace_key(&[17;32]).unwrap(),
-            live:Live{gateway:Weak::new(),workspace:core.clone(),connectors:None,vault:Arc::new(VaultKey::from_root(&[17;32],None).unwrap())}});
+            live:fixture_live(&core)});
         let sync=Sync{workspace_core_id:core.clone(),access:reader.clone(),projection:reader.clone(),streams:Default::default(),push:None};
         let app=http::AppState::new(Default::default(),http::Config{core_id:core.into(),now:std::time::SystemTime::now},store,reader).with_service(sync);
         let router=http::router(&[ROUTES],app);

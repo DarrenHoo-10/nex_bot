@@ -26,12 +26,7 @@ async fn project(tx: &mut PgRead, section: sync::Section, query: Query) -> Value
         &client,
         section,
         &cipher,
-        &Live {
-            gateway: Weak::new(),
-            workspace: "personal".into(),
-            connectors: None,
-            vault: Arc::new(VaultKey::from_root(&[17; 32], None).unwrap()),
-        },
+        &fixture_live("personal"),
     )
     .await
     .unwrap();
@@ -239,4 +234,19 @@ async fn full_projection_at_twice_the_workspace_volume() {
         assert_eq!(result["bots"][0]["unread_count"],2180);
         assert_eq!(result["bots"][0]["notification_seq"],2180);
     }).await;
+}
+
+pub(super) fn fixture_live(workspace: &str) -> Live {
+    use core_domain::domains::connectors;
+    Live {
+        devices: overview::Devices::Fixture,
+        workspace: workspace.to_owned(),
+        catalog: Some(connectors::catalog(&connectors::Config {
+            origin: "http://127.0.0.1".into(),
+            google: None,
+            github: None,
+            allow_private: false,
+        })),
+        vault: Arc::new(VaultKey::from_root(&[17; 32], None).unwrap()),
+    }
 }

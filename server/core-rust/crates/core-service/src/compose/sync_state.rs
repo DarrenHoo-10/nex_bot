@@ -14,24 +14,30 @@ use crate::domains::devices::Gateway;
 use std::sync::Weak;
 
 pub(super) struct Live {
-    gateway: Weak<Gateway>,
+    devices: overview::Devices,
     workspace: String,
     vault: Arc<VaultKey>,
-    connectors: Option<Arc<domains::connectors::Connectors>>,
+    catalog: Option<Value>,
 }
 
 pub(in crate::compose) fn install(
     state: http::AppState,
     gateway: Gateway,
+    hub: &domains::cli_sessions::Hub,
     workspace: &str,
     links: &Links,
 ) -> Result<http::AppState> {
     let state = state.with_service(gateway);
     let live = Live {
         workspace: workspace.to_owned(),
-        gateway: Arc::downgrade(&state.service::<Gateway>()?),
+        devices: overview::Devices::Installed(
+            Arc::downgrade(&state.service::<Gateway>()?),
+            hub.clone(),
+        ),
         vault: state.service()?,
-        connectors: state.optional_service(),
+        catalog: state
+            .optional_service::<domains::connectors::Connectors>()
+            .map(|svc| core_domain::domains::connectors::catalog(&svc.config)),
     };
     links.live.set(live).map_err(|_| CoreError::Internal)?;
     Ok(state)

@@ -481,7 +481,8 @@ async fn compose(
             job.clone(),
         )
     });
-    let state = adapters::sync_state::install(state, gateway, &sync.workspace_core_id, &links)?;
+    let state =
+        adapters::sync_state::install(state, gateway, &hub, &sync.workspace_core_id, &links)?;
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
         .with_service(domains::identity::Publisher(links.auth.clone()))
