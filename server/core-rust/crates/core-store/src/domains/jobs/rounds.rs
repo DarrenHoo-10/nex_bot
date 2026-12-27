@@ -295,6 +295,8 @@ impl PgWrite {
         .await?;
         self.split_view(port, &id).await
     }
+}
+impl<M: Send> PgTx<M> {
     pub async fn split_view(&mut self, port: &dyn Reader<Self>, id: &str) -> Result<Value> {
         let (title, stopped): (String, bool) = sqlx::query_as(
             "SELECT title,stopped_at IS NOT NULL FROM app.job_splits WHERE wid=$1 AND id=$2",
@@ -313,6 +315,8 @@ impl PgWrite {
             .collect::<Vec<_>>();
         Ok(json!({"id":id,"title":title,"stopped":stopped,"parts":parts}))
     }
+}
+impl PgWrite {
     pub async fn stop_split(&mut self, port: &dyn Runtime<Self>, id: &str) -> Result<Value> {
         let now = self.job_lock().await?;
         let view = self.split_view(port, id).await?;

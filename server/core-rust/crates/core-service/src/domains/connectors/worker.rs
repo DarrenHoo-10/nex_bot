@@ -1,4 +1,5 @@
 use super::*;
+use core_store::domains::connectors::{ConnectorResult, SENDING};
 use futures_util::{StreamExt, stream};
 use std::sync::atomic::{AtomicBool, Ordering};
 pub const JOBS: &[jobs::Job] = &[
@@ -11,11 +12,12 @@ pub const JOBS: &[jobs::Job] = &[
             Box::pin(async move {
                 let port = run.state.service::<Connectors>()?;
                 let key = run.state.service::<VaultKey>()?;
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.connector_tick(&port.services(&key)).await?;
-                let delay = tx.next_connector_tick().await?;
-                tx.commit().await?;
-                Ok(Some(Instant::now() + Duration::from_millis(delay)))
+                let (batch, delay) = run
+                    .state
+                    .store()?
+                    .connector_tick(&run.context, &run.fence, &port.services(&key), &run.stop)
+                    .await?;
+                Ok(crate::domains::routines::next_batch(batch, Duration::from_millis(delay)).await)
             })
         },
     },
@@ -30,6 +32,7 @@ pub const JOBS: &[jobs::Job] = &[
                     return Ok(None);
                 }
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                tx.lock_workflow().await?;
                 tx.recover_effects().await?;
                 if run.stop.is_cancelled() {
                     return Ok(None);
@@ -55,6 +58,19 @@ pub const JOBS: &[jobs::Job] = &[
         },
     },
 ];
+/// The longest request, and the retry budget of `register_result`.
+const REQUEST: Duration = Duration::from_secs(45);
+const REGISTER: Duration = Duration::from_secs(5);
+/// What a session recheck may still take once shutdown has begun.
+const LAST_CHECK: Duration = Duration::from_secs(2);
+// Recovery turns an expired attempt into an unknown one. It must never
+// overtake a worker that is still confirming or saving the reply.
+const _: () =
+    assert!(REQUEST.as_secs() + RECHECK.as_secs() + REGISTER.as_secs() + 10 <= SENDING.as_secs());
+const _: () = assert!(
+    crate::http::DRAIN_TIMEOUT.as_secs() / 3 + LAST_CHECK.as_secs() + REGISTER.as_secs()
+        < crate::http::DRAIN_TIMEOUT.as_secs()
+);
 struct Checked<'a> {
     run: &'a jobs::Run,
     port: &'a Connectors,
@@ -62,38 +78,46 @@ struct Checked<'a> {
     attempt: &'a Attempt,
     verified: &'a SessionVerification,
     sent: AtomicBool,
-    checking: AtomicBool,
 }
 impl Checked<'_> {
     async fn validate(&self) -> Result<()> {
-        self.checking.store(true, Ordering::Release);
+        if self.run.stop.is_cancelled() {
+            return Err(CoreError::Busy);
+        }
+        // The first request follows dispatch's preflight. Each additional
+        // request must recheck G before opening the next local snapshot.
         let mut verified = self.verified.clone();
-        // The first request follows the just-committed preflight. Later
-        // requests can follow a slow HTTP call and need a fresh G check.
-        if self.sent.load(Ordering::Acquire) {
+        if self.sent.load(Ordering::SeqCst) {
             recheck(&mut verified, &self.run.context, &*self.port.port)
                 .await
                 .map_err(|_| CoreError::UnknownEffect)?;
         }
-        if self.run.stop.is_cancelled() {
-            return Err(CoreError::Timeout);
+        // Stay inside dispatch's overall deadline. In a multi-step exchange
+        // retry only this read, never a token request that already went out.
+        loop {
+            if self.run.stop.is_cancelled() {
+                return Err(CoreError::Busy);
+            }
+            match self.check(&verified).await {
+                Ok(()) if self.run.stop.is_cancelled() => return Err(CoreError::Busy),
+                Err(CoreError::Busy | CoreError::Timeout) => {
+                    sleep(Duration::from_millis(100)).await
+                }
+                Err(CoreError::Unauthorized) => return Err(CoreError::Forbidden),
+                other => return other,
+            }
         }
+    }
+    async fn check(&self, verified: &SessionVerification) -> Result<()> {
         let store = self.run.state.store()?;
         store.validate(&self.run.context, &self.run.fence).await?;
         let mut tx = store.read(&self.run.context).await?;
         if !tx
-            .connector_live(&self.port.services(self.key), &verified, self.attempt)
+            .connector_live(&self.port.services(self.key), verified, self.attempt)
             .await?
         {
-            self.checking.store(false, Ordering::Release);
             return Err(CoreError::Forbidden);
         }
-        drop(tx);
-        if self.run.stop.is_cancelled() {
-            return Err(CoreError::Timeout);
-        }
-        self.sent.store(true, Ordering::Release);
-        self.checking.store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -102,6 +126,7 @@ impl Transport for Checked<'_> {
         Box::pin(async move {
             self.validate().await?;
             let limit = req.limit;
+            self.sent.store(true, Ordering::SeqCst);
             let reply = self.port.transport.request(req).await?;
             if reply.body.to_string().len() > limit {
                 return Err(CoreError::TooLarge);
@@ -119,12 +144,16 @@ impl Transport for Checked<'_> {
         &'a self,
         url: &'a str,
         transport: &'a str,
-        token: &'a str,
+        credentials: provider::McpCredentials<'a>,
         pinned: Vec<std::net::IpAddr>,
     ) -> Pending<'a, Value> {
         Box::pin(async move {
             self.validate().await?;
-            self.port.transport.mcp(url, transport, token, pinned).await
+            self.sent.store(true, Ordering::SeqCst);
+            self.port
+                .transport
+                .mcp(url, transport, credentials, pinned)
+                .await
         })
     }
 }
@@ -171,30 +200,67 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
         attempt: &a,
         verified: &verified,
         sent: AtomicBool::new(false),
-        checking: AtomicBool::new(false),
     };
-    let secs = match task.operation.as_str() {
-        "revoke" => 10,
-        "device_begin" => 15,
-        "test" if task.provider == "mcp" => 15,
-        _ => 45,
+    let limit = match task.operation.as_str() {
+        "revoke" => Duration::from_secs(10),
+        "device_begin" => Duration::from_secs(15),
+        "test" if task.provider == "mcp" => Duration::from_secs(15),
+        _ => REQUEST,
     };
-    let answer = timeout(
-        Duration::from_secs(secs),
-        provider::execute(&guarded, svc.config, &task),
-    )
-    .await
-    .unwrap_or(provider::Completion::Unknown);
-    // A timeout in the guard is not a provider failure. Only a pre-send
-    // interruption may return the original claim to the ready queue.
-    if guarded.checking.load(Ordering::Acquire) && !guarded.sent.load(Ordering::Acquire) {
-        return defer(run, &a).await;
+    // The supervisor drops this future at DRAIN_TIMEOUT. Lease renewal also
+    // stops at shutdown. Allow an in-flight reply one third of the window,
+    // leaving the registration budget (5s) and one renewal interval (5s).
+    let draining = async {
+        run.stop.cancelled().await;
+        if guarded.sent.load(Ordering::SeqCst) {
+            sleep(crate::http::DRAIN_TIMEOUT / 3).await;
+        }
+    };
+    let answer = tokio::select! {
+        biased;
+        () = draining => provider::Completion::Busy,
+        result = timeout(limit, provider::execute(&guarded, svc.config, &task)) =>
+            result.unwrap_or(provider::Completion::Busy),
+    };
+    let answer =
+        if matches!(answer, provider::Completion::Busy) && guarded.sent.load(Ordering::SeqCst) {
+            provider::Completion::Unknown
+        } else {
+            answer
+        };
+    if matches!(answer, provider::Completion::Busy) {
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.retry_unsent_connector(&svc, &verified, &a).await?;
+        return tx.commit().await.map(|_| ());
     }
-    if guarded.sent.load(Ordering::Acquire) {
-        recheck(&mut verified, &run.context, svc.port).await?;
+    // Recheck outside registration. If G is unavailable after a send,
+    // never publish the unverified reply or return the attempt to ready.
+    let mut answer = answer;
+    if guarded.sent.load(Ordering::SeqCst) && !matches!(answer, provider::Completion::Unknown) {
+        let mut latest = verified.clone();
+        // The provider may have spent a single-use code for this reply. G
+        // answers over a socket, so shutdown only shortens the wait.
+        let closing = async {
+            run.stop.cancelled().await;
+            sleep(LAST_CHECK).await;
+        };
+        let confirmed = tokio::select! {
+            biased;
+            result = recheck(&mut latest, &run.context, svc.port) => result,
+            () = closing => Err(CoreError::Busy),
+        };
+        match confirmed {
+            Ok(()) => verified = latest,
+            Err(_) => answer = provider::Completion::Unknown,
+        }
     }
-    let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.settle_connector(&svc, &verified, &a, answer).await?;
-    tx.commit().await?;
-    Ok(())
+    let record = ConnectorResult {
+        verified: &verified,
+        svc: &svc,
+        attempt: &a,
+        reply: &answer,
+    };
+    store
+        .register_result(&run.context, &run.fence, &record)
+        .await
 }

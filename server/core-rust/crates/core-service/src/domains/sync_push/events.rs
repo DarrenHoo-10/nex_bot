@@ -273,6 +273,9 @@ impl Connection {
             };
             let call = self.stream.operation();
             let need_head = packet.as_ref().is_none_or(|p| p.data.is_empty());
+            // Only a snapshot consumes revisions. A rotation during verification
+            // must stay unread so the next poll immediately checks access again.
+            let live = need_head.then(|| *self.changes.borrow_and_update());
             let head = tokio::select! {
                 biased;
                 () = self.revoked.cancelled() => return Err(CoreError::Unauthorized),
@@ -297,15 +300,13 @@ impl Connection {
                 }
                 refresh = true;
             }
-            let head = head.ok_or(CoreError::Internal)?;
+            let (head, live) = head.zip(live).ok_or(CoreError::Internal)?;
             let reset = self.cursor < head.unsafe_before || self.cursor < head.minimum - 1;
             let mut snap = head.snapshot;
             if reset {
                 snap.reset = Some(true)
             }
-            snap.revision = snap
-                .revision
-                .saturating_add(*self.changes.borrow_and_update());
+            snap.revision = snap.revision.saturating_add(live);
             if !refresh && snap.cursor <= self.cursor && snap.revision <= self.revision {
                 continue;
             }
@@ -377,6 +378,8 @@ pub(super) async fn open(
             },
         );
     }
+    // Cover only changes that precede both the snapshot and its access check.
+    let live = *connection.changes.borrow_and_update();
     let mut tx = connection.app.store()?.read(&connection.ctx).await?;
     bootstrap(&sync, &mut tx, &mut q).await?;
     if incremental {
@@ -416,9 +419,7 @@ pub(super) async fn open(
     )
     .await
     .map_err(|_| CoreError::Timeout)??;
-    initial.revision = initial
-        .revision
-        .saturating_add(*connection.changes.borrow_and_update());
+    initial.revision = initial.revision.saturating_add(live);
     connection.revision = initial.revision;
     connection.cursor = initial.cursor;
     connection.first = Some(change(&initial)?);

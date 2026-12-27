@@ -66,18 +66,44 @@ use core_domain::domains::todos::Pending;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Default)]
 struct Adapter {
+    prompt: std::sync::Mutex<String>,
+    facts_calls: AtomicUsize,
     launches: AtomicUsize,
     merges: AtomicUsize,
 }
 impl Reader<PgWrite> for Adapter {
+    fn context<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ToolContext> {
+        Box::pin(async move {
+            Ok(ToolContext {
+                private: true,
+                from_external_bot: task == "external",
+                external: false,
+                topic: None,
+                job: task.starts_with("t:"),
+                session: "s".into(),
+            })
+        })
+    }
+
+    fn worker_tasks<'a>(&'a self, _: &'a mut PgWrite) -> Pending<'a, Vec<String>> {
+        Box::pin(async { Ok(vec!["t:external".into()]) })
+    }
     fn facts<'a>(
         &'a self,
         _: &'a mut PgWrite,
         _: &'a str,
-        _: Option<&'a str>,
-        _: Option<&'a str>,
+        task: Option<&'a str>,
+        waiting: Option<&'a str>,
     ) -> Pending<'a, Facts> {
-        Box::pin(async { Ok(Facts::default()) })
+        self.facts_calls.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async move {
+            Ok(Facts {
+                from_external_bot: task == Some("t:external"),
+                worker: task == Some("t:external"),
+                waits_for_device: waiting.is_some(),
+                ..Default::default()
+            })
+        })
     }
     fn transcript<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Transcript> {
         Box::pin(async { Err(CoreError::Forbidden) })
@@ -141,7 +167,10 @@ impl Runtime<PgWrite> for Adapter {
     ) -> Pending<'a, bool> {
         Box::pin(async move {
             assert!(source.starts_with("job-split-merge:"));
-            assert!(prompt.contains("没做成") && prompt.contains("做好了"));
+            if prompt.contains("broken split") {
+                return Err(CoreError::Conflict);
+            }
+            *self.prompt.lock().expect("merge") = prompt.into();
             self.merges.fetch_add(1, Ordering::Relaxed);
             Ok(true)
         })
@@ -181,25 +210,24 @@ impl Runtime<PgWrite> for Adapter {
             })
         })
     }
-    fn context<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ToolContext> {
-        Box::pin(async move {
-            Ok(ToolContext {
-                private: true,
-                external: false,
-                topic: None,
-                job: task.starts_with("t:"),
-                session: "s".into(),
-            })
-        })
-    }
     fn release_leases<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
             assert!(task.starts_with("t:"));
             Ok(())
         })
     }
-    fn free_resource<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Option<String>> {
-        Box::pin(async { Err(CoreError::Forbidden) })
+    fn free_resource<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        resource: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async move {
+            if resource == "resource:bad" {
+                Err(CoreError::Forbidden)
+            } else {
+                Ok(None)
+            }
+        })
     }
     fn auto_detail<'a>(
         &'a self,
@@ -258,9 +286,10 @@ async fn split_once_settle_partial_failure_recover_archive_restore() {
         let fence = ctx.claim(&store, &call()).await.expect("takeover");
         let mut tx = store.write(&ctx, &fence).await.expect("resume");
         for _ in 0..2 {
-            tx.recover_jobs(&p, &key).await.expect("recovery")
+            tx.recover_jobs(&p, &key).await.expect("recovery");
         }
         assert_eq!(p.merges.load(Ordering::Relaxed), 1);
+        assert!(p.prompt.lock().expect("merged").contains("做好了"));
         assert_eq!(p.launches.load(Ordering::Relaxed), 2);
         let job = &view["parts"][1];
         let request = json!({"botId":"b","clientId":"archive","targets":[{"id":job["id"],"taskId":second,"version":0}]});
@@ -338,3 +367,9 @@ async fn recovery_waits_for_workflow_owner_and_can_enter_other_domains() {
     }
     isolated(scenario).await;
 }
+
+#[path = "review_tests.rs"]
+mod review_tests;
+
+#[path = "forget_tests.rs"]
+mod forget_tests;
