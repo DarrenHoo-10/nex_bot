@@ -214,6 +214,16 @@ pub struct Downloads {
     entries: Mutex<Option<(Instant, Value)>>,
 }
 impl Downloads {
+    #[cfg(test)]
+    pub(crate) async fn offline() -> Self {
+        let downloads = Self::new(None).unwrap();
+        // Keep inventory checks isolated even when the development machine
+        // can reach GitHub. No installer artifacts exist in this fixture.
+        *downloads.releases.lock().await =
+            Some((Instant::now() + Duration::from_secs(3600), json!({})));
+        downloads
+    }
+
     pub fn new(mirror: Option<Mirror>) -> Result<Self> {
         let client = Client::builder()
             .timeout(Duration::from_secs(8))

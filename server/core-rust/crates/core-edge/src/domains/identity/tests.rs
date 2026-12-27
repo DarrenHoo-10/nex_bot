@@ -21,6 +21,7 @@ mod csp;
 mod delivery;
 mod login_recovery;
 mod resolution;
+mod route_inventory;
 mod speech;
 struct Dependencies;
 impl Devices for Dependencies {
@@ -238,16 +239,17 @@ async fn fixture_with_receivers(
     receiver: Arc<dyn IdentityChanges>,
     node_router: Option<Router>,
 ) -> Fixture {
-    fixture_settings(db, receiver, node_router, false).await
+    fixture_settings(db, receiver, node_router, false, None).await
 }
 async fn sms_fixture(db: &Database) -> Fixture {
-    fixture_settings(db, Arc::new(Dependencies), None, true).await
+    fixture_settings(db, Arc::new(Dependencies), None, true, None).await
 }
 async fn fixture_settings(
     db: &Database,
     receiver: Arc<dyn IdentityChanges>,
     node_router: Option<Router>,
     phone_enabled: bool,
+    workspace_router: Option<Router>,
 ) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
@@ -624,7 +626,7 @@ async fn fixture_settings(
     let servers = vec![
         serve(issuer, server),
         serve(edge, private.clone()),
-        serve(w, workspace.clone()),
+        serve(w, workspace_router.unwrap_or_else(|| workspace.clone())),
         serve(n, node_router.unwrap_or_else(|| old.fallback(csp::content))),
     ];
     Fixture {

@@ -1,0 +1,22 @@
+# method	path	when the legacy server returns 404
+# A missing object is not a missing handler. These rows do not bypass registration checks.
+GET	/api/finance/models	no financial assistant connected
+GET	/api/cli-agents/images/{id}	unknown or unpublished image
+HEAD	/api/cli-agents/images/{id}	unknown or unpublished image
+GET	/api/bots/avatars/{id}	missing custom avatar
+HEAD	/api/bots/avatars/{id}	missing custom avatar
+GET	/api/feishu/group-avatar	no readable group avatar
+GET	/api/feishu/stickers/image	sticker not found
+HEAD	/api/feishu/stickers/image	sticker not found
+POST	/hooks/github/{monitor}	unknown monitor
+GET	/connect/{guide}	unrecognized platform
+GET	/api/client/installer/windows/latest	no published Windows installer
+HEAD	/api/client/installer/windows/latest	no published Windows installer
+GET	/api/client/installer/mac/latest	no published macOS installer
+HEAD	/api/client/installer/mac/latest	no published macOS installer
+GET	/api/client/installer/android/{file}	installer absent from release
+GET	/api/client/installer/ios/{file}	installer absent from release
+GET	/api/client/installer/linux-arm64/{file}	installer absent from release
+GET	/api/client/installer/linux-x64/{file}	installer absent from release
+GET	/{*file}	no UI tree or file does not exist
+HEAD	/{*file}	no UI tree or file does not exist
