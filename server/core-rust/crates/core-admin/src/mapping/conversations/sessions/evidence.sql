@@ -1,39 +1,53 @@
--- Resolve only this conversation's evidence. Union IDs before loading
--- content: an input can also have a task and a direct conversation link.
--- Keep the probes correlated even before ANALYZE has seen the imported rows.
-WITH inputs AS MATERIALIZED (
-    SELECT id,bot_id,'agent-input:'||bot_id||':'||client_message_id AS source
-    FROM app.conversation_inputs WHERE conversation_id=$1
-), candidates AS (
-    SELECT id FROM app.message WHERE conversation_id=$1
+-- Request only explicit history IDs, notice bodies and input/task links.
+-- Also collect tombstones absent from the projection: even one can make
+-- an otherwise unowned entry unsafe. Never sort the whole conversation.
+WITH scope AS MATERIALIZED (
+    SELECT c.bot_id,EXISTS(SELECT FROM app.assistant_conversations a
+        WHERE a.wid=c.wid AND a.bot_id=c.bot_id AND a.conversation_id=c.id) AS main
+    FROM app.conversations c WHERE c.id=$1
+), inputs AS MATERIALIZED (
+    SELECT id,task_id,'agent-input:'||bot_id||':'||client_message_id AS source
+    FROM app.conversation_inputs WHERE conversation_id=$1 AND id=ANY($4)
+), candidates AS MATERIALIZED (
+    SELECT unnest($2::text[]) AS id
     UNION
-    -- An old legacy:<transcript-id> message can predate the main binding.
-    SELECT linked.id FROM app.transcript t CROSS JOIN LATERAL (
-        SELECT id FROM app.message WHERE source_key IN (t.source_key,'legacy:'||t.id)
-          AND conversation_id IS NULL AND task_id IS NULL
-        UNION ALL
-        SELECT id FROM app.message WHERE t.source_key LIKE 'message:%' AND id=substr(t.source_key,9)
-          AND conversation_id IS NULL AND task_id IS NULL
-    ) linked WHERE t.conversation_id=$1
-    UNION
-    SELECT m.id FROM app.tasks t CROSS JOIN LATERAL (
-       SELECT id FROM app.message WHERE task_id=t.id AND conversation_id IS NULL OFFSET 0
-    ) m WHERE t.conversation_id=$1
-    UNION
-    SELECT m.id FROM inputs i CROSS JOIN LATERAL (
-       SELECT id FROM app.message WHERE source_key=i.source AND bot_id=i.bot_id AND conversation_id IS NULL OFFSET 0
+    SELECT m.id FROM scope s CROSS JOIN LATERAL (
+        SELECT id FROM app.message WHERE bot_id=s.bot_id AND role IN ('user','peer')
+          AND hashtext(content)=ANY(ARRAY(SELECT hashtext(body) FROM unnest($3::text[]) body))
+          AND content=ANY($3) OFFSET 0
     ) m
     UNION
-    SELECT m.id FROM app.assistant_conversations a CROSS JOIN LATERAL (
-       SELECT id FROM app.message WHERE bot_id=a.bot_id AND conversation_id IS NULL AND task_id IS NULL OFFSET 0
-    ) m WHERE a.conversation_id=$1
+    SELECT m.id FROM inputs i CROSS JOIN LATERAL (
+        SELECT id FROM app.message WHERE task_id=i.task_id
+        UNION ALL SELECT id FROM app.message WHERE source_key=i.source
+    ) m
+    UNION
+    SELECT m.id FROM scope s CROSS JOIN LATERAL (
+        SELECT id FROM app.message WHERE bot_id=s.bot_id
+          AND (conversation_id=$1 OR conversation_id IS NULL)
+          AND (deleted_ms IS NOT NULL OR content IN ('[已遗忘]','[已替换]')) OFFSET 0
+    ) m
 )
 SELECT m.id,m.task_id,m.deleted_ms IS NOT NULL,
        m.content IN ('[已遗忘]','[已替换]') OR f.task_id IS NOT NULL,
-       i.id,CASE WHEN m.role IN ('user','peer') THEN m.content END
-FROM candidates k CROSS JOIN LATERAL (
-    SELECT id,task_id,bot_id,role,content,source_key,deleted_ms FROM app.message WHERE id=k.id LIMIT 1
+       CASE WHEN i.conversation_id=$1 THEN i.id END,CASE WHEN m.role IN ('user','peer') THEN m.content END
+FROM candidates k CROSS JOIN scope s CROSS JOIN LATERAL (
+    SELECT id,task_id,bot_id,role,content,source_key,deleted_ms,conversation_id
+      FROM app.message WHERE id=k.id AND bot_id=s.bot_id LIMIT 1
 ) m
-JOIN app.conversations c ON c.id=$1 AND c.bot_id=m.bot_id
-LEFT JOIN inputs i ON i.source=m.source_key AND i.bot_id=m.bot_id
+LEFT JOIN LATERAL (
+    SELECT id,conversation_id FROM app.conversation_inputs
+     WHERE bot_id=m.bot_id AND client_message_id=substr(m.source_key,length(m.bot_id)+14)
+       AND m.source_key='agent-input:'||m.bot_id||':'||client_message_id
+     ORDER BY (conversation_id=$1) DESC,id LIMIT 1
+) i ON true
 LEFT JOIN app.memory_forgotten_tasks f ON f.task_id=m.task_id
+WHERE m.conversation_id=$1 OR (m.conversation_id IS NULL AND (
+    i.conversation_id=$1 OR EXISTS(SELECT FROM app.tasks WHERE id=m.task_id AND conversation_id=$1)
+    OR (m.task_id IS NULL AND i.id IS NULL AND (
+        s.main OR EXISTS(SELECT FROM app.transcript t WHERE t.conversation_id=$1
+          AND t.source_key IN (m.source_key,'message:'||m.id))
+        OR (m.source_key LIKE 'legacy:%' AND EXISTS(SELECT FROM app.transcript t
+          WHERE t.conversation_id=$1 AND t.id=substr(m.source_key,8)))
+    ))
+))

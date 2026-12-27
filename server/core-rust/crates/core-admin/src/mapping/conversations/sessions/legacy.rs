@@ -171,8 +171,26 @@ impl<'a> Sources<'a> {
         conn: &mut PgConnection,
         conv: &str,
         facts: &mut Facts,
+        entries: &[Value],
+        input_ids: &[&str],
     ) -> Result<()> {
         let p = &mut facts.privacy;
+        let mut history = HashSet::new();
+        let mut notices = HashSet::new();
+        for row in entries {
+            if row["type"] == "custom_message" && row["customType"] == "nex.history" {
+                let data: Value =
+                    serde_json::from_str(string(row, "content")?).map_err(|_| Error::Invalid)?;
+                if let Some(id) = string(&data, "ref")?.strip_prefix("message:") {
+                    history.insert(id.to_owned());
+                }
+            } else if row["type"] == "message"
+                && row["message"]["role"] == "user"
+                && let Some(body) = notice_text(&blocks(&row["message"]["content"])?)
+            {
+                notices.insert(body);
+            }
+        }
         type Evidence = (
             String,
             Option<String>,
@@ -183,6 +201,9 @@ impl<'a> Sources<'a> {
         );
         let rows: Vec<Evidence> = sqlx::query_as(include_str!("evidence.sql"))
             .bind(conv)
+            .bind(history.into_iter().collect::<Vec<_>>())
+            .bind(notices.into_iter().collect::<Vec<_>>())
+            .bind(input_ids)
             .fetch_all(&mut *conn)
             .await?;
         for (id, task, deleted, masked, input, body) in rows {
@@ -216,21 +237,16 @@ impl<'a> Sources<'a> {
                 },
             );
         }
-        // Older inputs may predate the receipt source key. Resolve the
-        // association by task as well, including non-chat background turns.
-        let tasks: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT t.id,EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id)
-             FROM app.tasks t WHERE t.conversation_id=$1",
-        )
-        .bind(conv)
-        .fetch_all(conn)
-        .await?;
-        for (task, erased) in tasks {
-            if erased || self.forgotten.contains(&task) {
-                p.dirty = true;
-                facts.forgotten.insert(task);
-            }
-        }
+        // A hidden task or discarded input need not have any message.
+        let forgotten: Vec<String> = sqlx::query_scalar(
+            "WITH keys AS (SELECT task_id FROM app.memory_forgotten_tasks UNION SELECT unnest($2::text[]))
+             SELECT t.id FROM keys k CROSS JOIN LATERAL (
+                 SELECT id FROM app.tasks WHERE id=k.task_id AND conversation_id=$1 LIMIT 1) t",
+        ).bind(conv).bind(self.forgotten.iter().collect::<Vec<_>>()).fetch_all(&mut *conn).await?;
+        p.dirty |= !forgotten.is_empty() || sqlx::query_scalar::<_,bool>(
+            "SELECT EXISTS(SELECT FROM app.conversation_inputs WHERE conversation_id=$1 AND discarded_reason='privacy')"
+        ).bind(conv).fetch_one(conn).await?;
+        facts.forgotten.extend(forgotten);
         Ok(())
     }
 
