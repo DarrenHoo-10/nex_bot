@@ -71,8 +71,9 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
                     .to_owned();
                 let update = created["card"]["update"].clone();
                 let reused = created["reused"] == true;
+                let reusable = created["reusable"] != false;
                 let attached = created["attached"] == true;
-                if status == "pending" && (!reused || !attached) {
+                if status == "pending" && reusable && (!reused || !attached) {
                     let content = format!("请填写「{scene}」");
                     let source = format!("secret:{rid}");
                     let message_id = tx
@@ -119,8 +120,9 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
                     .ok_or(CoreError::Internal)?
                     .to_owned();
                 let reused = created["reused"] == true;
+                let reusable = created["reusable"] != false;
                 let attached = created["attached"] == true;
-                if status == "pending" && (!reused || !attached) {
+                if status == "pending" && reusable && (!reused || !attached) {
                     let content = format!("查看「{scene}」");
                     let source = format!("secret:{rid}");
                     let message_id = tx
@@ -1051,6 +1053,260 @@ mod tests {
                 err.as_database_error().and_then(|e| e.code()).as_deref(),
                 Some("23505")
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn vault_issue_request_hash_idempotency_and_legacy_rows() {
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let job = job_ctx(db.wid).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let root = [18u8; 32];
+            let ws = test_workspace(&root);
+            let reg = Registry::new().unwrap();
+
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+                     VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                 INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+                     VALUES(app.current_wid(),'b1','local-owner',1);
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at)
+                     VALUES(app.current_wid(),'c-priv','b1','local-owner','personal','Private','open',1);
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
+                     VALUES(app.current_wid(),'t-priv','b1','local-owner','c-priv','running',1,1,9999999999999,'sess-1');
+                 INSERT INTO app.runtime_sessions(wid,id,conversation_id,bot_id,owner_user_id,workspace_id,storage_key,sdk_version,format_version,status,created_at)
+                     VALUES(app.current_wid(),'rs1','c-priv','b1','local-owner','personal','k1','1','1','active',1);
+                 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                     VALUES(app.current_wid(),'run1','t-priv','personal','local-owner','c-priv','b1','rs1',1,'w1','mc1',1,'gpt-test','active',1,NULL);
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,delivery_run) VALUES
+                     (app.current_wid(),'tc-legacy','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e0','p0','secret.request','1','connector','b1','{}','{}',repeat('0',64),'executing',1,'run1'),
+                     (app.current_wid(),'tc-create','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e1','p1','secret.request','1','connector','b1','{}','{}',repeat('1',64),'executing',1,'run1'),
+                     (app.current_wid(),'tc-upd-omit','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e2','p2','secret.request','1','connector','b1','{}','{}',repeat('2',64),'executing',1,'run1'),
+                     (app.current_wid(),'tc-upd-custom','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e3','p3','secret.request','1','connector','b1','{}','{}',repeat('3',64),'executing',1,'run1'),
+                     (app.current_wid(),'tc-cli','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e4','p4','secret.request','1','connector','b1','{}','{}',repeat('4',64),'executing',1,'run1');
+                 INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+                     VALUES(app.current_wid(),'t-priv','b1','owner','src-priv');
+                 INSERT INTO app.vault_requests(wid,id,kind,scene,form_json,requester,conversation_id,tool_call_id,status,created_at,expires_at,request_hash)
+                     VALUES(app.current_wid(),'legacy-req','fill','Legacy Imported','{\"fields\":[{\"key\":\"k\",\"label\":\"K\",\"type\":\"password\"}]}'::jsonb,'bot:b1','c-priv','tc-legacy','pending',1,9999999999999,NULL);",
+            )
+            .await;
+
+            fn ctx(operation: &Operation) -> ToolContext<'_> {
+                ToolContext {
+                    operation,
+                    bot: "b1".into(),
+                    conversation: "c-priv".into(),
+                    session: "sess-1".into(),
+                    private: true,
+                }
+            }
+
+            let mut tx = store.write(&job, &fence).await.unwrap();
+
+            // 1. Create card -> submitted (provided, item_id backfilled, expected_version=NULL)
+            //    -> retrying same toolCallId with secretId omitting scene/fields MUST fail InputMismatch.
+            let create_op = op(
+                "tc-create",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "scene": "Hash Demo",
+                    "fields": [{"key": "token", "label": "Token", "type": "password"}],
+                }),
+            );
+            let created = reg
+                .local(&ws, &mut tx, ctx(&create_op))
+                .await
+                .unwrap()
+                .unwrap();
+            let create_rid = created.result["requestId"].as_str().unwrap().to_owned();
+            let submitted = tx
+                .vault_decide(
+                    &ws.vault,
+                    &create_rid,
+                    Decision::Submit,
+                    &json!({"values": {"token": "fixture-hash-secret"}}),
+                    "sess-1",
+                    None,
+                )
+                .await
+                .unwrap();
+            let sid = submitted["itemId"].as_str().unwrap().to_owned();
+
+            let switch_to_update = op(
+                "tc-create",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "secretId": sid,
+                }),
+            );
+            assert_eq!(
+                reg.local(&ws, &mut tx, ctx(&switch_to_update)).await.err(),
+                Some(CoreError::InputMismatch)
+            );
+
+            // 2. Pending update card omitting scene/fields -> target item renamed while pending
+            //    -> retrying with the SAME parameters MUST succeed (no false InputMismatch).
+            let upd_omit = op(
+                "tc-upd-omit",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "secretId": sid,
+                    "expectedVersion": 1,
+                }),
+            );
+            let u1 = reg
+                .local(&ws, &mut tx, ctx(&upd_omit))
+                .await
+                .unwrap()
+                .unwrap();
+            let u1_rid = u1.result["requestId"].as_str().unwrap().to_owned();
+            tx.vault_edit(
+                &ws.vault,
+                &sid,
+                Edit::Rename,
+                &json!({"scene": "Renamed While Pending", "expectedVersion": 1}),
+                &Audit::app("user:sess-1", None),
+            )
+            .await
+            .unwrap();
+            let u2 = reg
+                .local(&ws, &mut tx, ctx(&upd_omit))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(u2.result["requestId"], u1_rid);
+            assert_eq!(u2.result["status"], "pending");
+
+            // 3. Update card with custom scene/fields -> dismissed & target soft-deleted
+            //    -> retrying with omitted scene/fields MUST fail InputMismatch.
+            let upd_custom = op(
+                "tc-upd-custom",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "secretId": sid,
+                    "scene": "Custom Update Scene",
+                    "fields": [{"key": "token", "label": "New Token", "type": "password"}],
+                    "expectedVersion": 2,
+                }),
+            );
+            let uc = reg
+                .local(&ws, &mut tx, ctx(&upd_custom))
+                .await
+                .unwrap()
+                .unwrap();
+            let uc_rid = uc.result["requestId"].as_str().unwrap().to_owned();
+            tx.vault_decide(&ws.vault, &uc_rid, Decision::Dismiss, &json!({}), "sess-1", None)
+                .await
+                .unwrap();
+            tx.vault_edit(
+                &ws.vault,
+                &sid,
+                Edit::Delete,
+                &json!({"expectedVersion": 2}),
+                &Audit::app("user:sess-1", None),
+            )
+            .await
+            .unwrap();
+            let upd_custom_omit = op(
+                "tc-upd-custom",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "secretId": sid,
+                    "expectedVersion": 2,
+                }),
+            );
+            assert_eq!(
+                reg.local(&ws, &mut tx, ctx(&upd_custom_omit)).await.err(),
+                Some(CoreError::InputMismatch)
+            );
+            let uc_replay = reg
+                .local(&ws, &mut tx, ctx(&upd_custom))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(uc_replay.result["requestId"], uc_rid);
+            assert_eq!(uc_replay.result["status"], "dismissed");
+
+            // 4. cliRequestId is included in request_hash.
+            let cli_payload = json!({
+                "scene": "CLI Hash",
+                "form": {"fields": [{"key": "k", "label": "K", "type": "password"}]},
+                "cliRequestId": "cli-1",
+                "toolCallId": "tc-cli",
+            });
+            let c1 = tx.vault_issue("cli:dev1:s1", false, &cli_payload).await.unwrap();
+            let c2 = tx.vault_issue("cli:dev1:s1", false, &cli_payload).await.unwrap();
+            assert_eq!(c1["requestId"], c2["requestId"]);
+            assert_eq!(
+                tx.vault_issue(
+                    "cli:dev1:s1",
+                    false,
+                    &json!({
+                        "scene": "CLI Hash",
+                        "form": {"fields": [{"key": "k", "label": "K", "type": "password"}]},
+                        "cliRequestId": "cli-2",
+                        "toolCallId": "tc-cli",
+                    }),
+                )
+                .await
+                .err(),
+                Some(CoreError::InputMismatch)
+            );
+
+            // 5. Legacy imported row without request_hash returns current status and NEVER
+            //    republishes a chat message even though status='pending' and message_id IS NULL.
+            let legacy_op = op(
+                "tc-legacy",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "scene": "Different Scene On Retry",
+                    "fields": [{"key": "other", "label": "Other", "type": "password"}],
+                }),
+            );
+            let legacy_res = reg
+                .local(&ws, &mut tx, ctx(&legacy_op))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(legacy_res.result["requestId"], "legacy-req");
+            assert_eq!(legacy_res.result["status"], "pending");
+            tx.commit().await.unwrap();
+
+            let legacy_msgs: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.message WHERE wid=$1 AND source_key='secret:legacy-req'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(legacy_msgs, 0);
+            let legacy_msg_id: Option<String> = sqlx::query_scalar(
+                "SELECT message_id FROM app.vault_requests WHERE wid=$1 AND id='legacy-req'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(legacy_msg_id, None);
         })
         .await;
     }

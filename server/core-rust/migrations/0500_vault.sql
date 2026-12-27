@@ -17,7 +17,7 @@ CREATE TABLE app.vault_requests (
   item_id text, scene text, form_json jsonb, requester text NOT NULL, conversation_id text, message_id text,
   cli_request_id text, tool_call_id text, status text NOT NULL CHECK(status IN ('pending','provided','dismissed','superseded','expired','revealed')),
   decided_by_session_id text, decided_device text, created_at bigint NOT NULL, expires_at bigint NOT NULL,
-  decided_at bigint, expected_version bigint, CHECK(kind='fill' OR item_id IS NOT NULL),
+  decided_at bigint, expected_version bigint, request_hash text, CHECK(kind='fill' OR item_id IS NOT NULL),
   PRIMARY KEY(wid,id), FOREIGN KEY(wid,item_id) REFERENCES app.vault_items(wid,id)
 );
 CREATE INDEX vault_pending ON app.vault_requests(wid,expires_at) WHERE status='pending';

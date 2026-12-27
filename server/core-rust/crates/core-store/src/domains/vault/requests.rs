@@ -65,6 +65,7 @@ impl PgWrite {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let conv = input["conversationId"].as_str().filter(|c| !c.is_empty());
+        let cli_req = input["cliRequestId"].as_str().filter(|c| !c.is_empty());
         let req_item_id = if reveal || !(input["itemId"].is_null() || input["itemId"] == "") {
             Some(vault::item_id(input["itemId"].as_str().unwrap_or(""))?)
         } else {
@@ -89,86 +90,42 @@ impl PgWrite {
         } else {
             None
         };
+        let request_hash = core_domain::legacy_digest::hash(&core_domain::legacy_digest::canonical(
+            &json!({
+                "kind": kind,
+                "requester": requester,
+                "conversationId": conv,
+                "cliRequestId": cli_req,
+                "itemId": req_item_id,
+                "scene": req_scene,
+                "form": req_form,
+                "expectedVersion": req_expected,
+            }),
+        ));
         if let Some(call_id) = tool_call_id
-            && let Some((
-                existing_id,
-                existing_kind,
-                existing_requester,
-                existing_conv,
-                existing_item,
-                existing_scene,
-                existing_form,
-                existing_expected,
-                existing_status,
-                existing_msg,
-            )) = sqlx::query_as::<
-                _,
-                (
-                    String,
-                    String,
-                    String,
-                    Option<String>,
-                    Option<String>,
-                    Option<String>,
-                    Option<Value>,
-                    Option<i64>,
-                    String,
-                    Option<String>,
-                ),
-            >(
-                "SELECT id,kind,requester,conversation_id,item_id,scene,form_json,expected_version,status,message_id
-                 FROM app.vault_requests
-                 WHERE wid=$1 AND tool_call_id=$2 LIMIT 1",
-            )
-            .bind(wid)
-            .bind(call_id)
-            .fetch_optional(self.connection())
-            .await
-            .map_err(db_error)?
+            && let Some((existing_id, existing_hash, existing_msg)) =
+                sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                    "SELECT id,request_hash,message_id
+                     FROM app.vault_requests
+                     WHERE wid=$1 AND tool_call_id=$2 LIMIT 1",
+                )
+                .bind(wid)
+                .bind(call_id)
+                .fetch_optional(self.connection())
+                .await
+                .map_err(db_error)?
         {
-            let item_matches = match req_item_id {
-                Some(want) => existing_item.as_deref() == Some(want),
-                None => {
-                    existing_expected.is_none()
-                        && (existing_item.is_none() || existing_status == "provided")
+            let reusable = match existing_hash.as_deref() {
+                Some(stored) => {
+                    if stored != request_hash {
+                        return Err(CoreError::InputMismatch);
+                    }
+                    true
                 }
+                // Legacy imported rows lack a canonical request digest: return
+                // their current status as non-reusable and never republish.
+                None => false,
             };
-            let version_matches = match req_expected {
-                Some(v) => existing_expected == Some(v),
-                None => req_item_id.is_some() || existing_expected.is_none(),
-            };
-            let mut scene_matches = match req_scene {
-                Some(s) => existing_scene.as_deref() == Some(s),
-                None => true,
-            };
-            let mut form_matches = match &req_form {
-                Some(f) => existing_form.as_ref() == Some(f),
-                None => true,
-            };
-            if !reveal
-                && req_item_id.is_some()
-                && existing_status == "pending"
-                && (req_scene.is_none() || req_form.is_none())
-                && let Some(item_id) = req_item_id
-                && let Ok(item) = self.vault_item(item_id, true).await
-            {
-                if req_scene.is_none() {
-                    scene_matches = existing_scene.as_deref() == item["scene"].as_str();
-                }
-                if req_form.is_none() {
-                    form_matches = existing_form.as_ref() == Some(&item["form"]);
-                }
-            }
-            if existing_kind != kind
-                || existing_requester != requester
-                || existing_conv.as_deref() != conv
-                || !item_matches
-                || !version_matches
-                || !scene_matches
-                || !form_matches
-            {
-                return Err(CoreError::InputMismatch);
-            }
             let card = self
                 .vault_card(CardLookup::Id(&existing_id))
                 .await?
@@ -179,7 +136,8 @@ impl PgWrite {
                 "card": card,
                 "status": status,
                 "reused": true,
-                "attached": existing_msg.is_some(),
+                "reusable": reusable,
+                "attached": reusable && existing_msg.is_some(),
             }));
         }
         let existing = if let Some(item_id) = req_item_id {
@@ -233,10 +191,10 @@ impl PgWrite {
             }
         }
         let rid = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO app.vault_requests(wid,id,kind,item_id,scene,form_json,requester,conversation_id,cli_request_id,tool_call_id,status,created_at,expires_at,expected_version)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending',$11,$12,$13)")
+        sqlx::query("INSERT INTO app.vault_requests(wid,id,kind,item_id,scene,form_json,requester,conversation_id,cli_request_id,tool_call_id,status,created_at,expires_at,expected_version,request_hash)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending',$11,$12,$13,$14)")
             .bind(wid).bind(&rid).bind(kind).bind(id).bind(scene).bind(form).bind(requester)
-            .bind(conv).bind(input["cliRequestId"].as_str()).bind(tool_call_id).bind(now).bind(now+if reveal{600000}else{86400000}).bind(expected)
+            .bind(conv).bind(cli_req).bind(tool_call_id).bind(now).bind(now+if reveal{600000}else{86400000}).bind(expected).bind(&request_hash)
             .execute(self.connection()).await.map_err(db_error)?;
         let card = self
             .vault_card(CardLookup::Id(&rid))
