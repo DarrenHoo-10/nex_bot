@@ -189,7 +189,8 @@ impl Phase {
             Self::Messages => &[D07],
             // D12 (agent_jobs.todo_id -> app.todos) must run before D10 (todos).
             Self::Tasks => &[D09, D12, D10, D11, D16, D08],
-            Self::Memories => &[D26, D27],
+            // D27 scrubs memory_documents before D26 marks private kb_books deleted.
+            Self::Memories => &[D27, D26],
             Self::Archives => &[D13],
             Self::Sessions => &[D23, D24, D25],
             Self::Finish => &[D03, D04, D17, D19, D20, D21, D22],
