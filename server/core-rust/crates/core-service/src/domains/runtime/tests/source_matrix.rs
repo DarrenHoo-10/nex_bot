@@ -167,6 +167,37 @@ async fn broker_and_search_follow_every_reviewed_source_cell() {
 }
 
 #[tokio::test]
+async fn topic_metadata_preserves_channel_without_granting_owner_privileges() {
+    for channel in ["feishu", "wecom"] {
+        isolated(move |db| async move {
+            let (d, ports) = fixture(&db).await;
+            let (run, intent) = proposal_args(&d, json!({"action":"secret.request"})).await;
+            let context = topic("private", json!({"channel":channel}));
+            for (sql, source) in [(context.as_str(), ChannelOther), (FINANCE, Finance)] {
+                db.seed(&d.store, &d.ctx, &d.fence, sql).await;
+                let mut tx = d.tx().await;
+                let auth = ports.authorize(&mut tx, &run, &intent).await.unwrap();
+                tx.commit().await.unwrap();
+                assert_eq!(auth.grants.source, source);
+                assert_eq!(auth.facts["channel"], channel);
+                assert_eq!(auth.facts["public"], true);
+                for action in [
+                    "secret.request",
+                    "secret.reveal",
+                    "sticker.save",
+                    "memory.access",
+                    "agent.feishuDelivery",
+                ] {
+                    assert!(!auth.grants.permits(action).unwrap(), "{source:?} {action}");
+                }
+                assert!(matches!(auth.gate, Gate::Reject));
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn public_finance_keeps_a_public_audience_and_no_private_job_management() {
     use contracts::jobs::Reader as _;
     isolated(|db| async move {

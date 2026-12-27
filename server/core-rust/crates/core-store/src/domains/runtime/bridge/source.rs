@@ -36,7 +36,8 @@ impl Caller {
                 self.topic.is_none() && !self.public
             }
             "job.split" | "job.keep" | "job.archive" | "job.restore" => self.manage_jobs(),
-            "secret.request" | "secret.reveal" => self.channel.is_none(),
+            "secret.request" | "secret.reveal" | "sticker.save" => self.channel.is_none(),
+            "agent.feishuDelivery" => self.channel.is_none() || !self.public,
             _ => true,
         }
     }
@@ -65,7 +66,7 @@ impl<M: Send> PgTx<M> {
                 channel: None,
             });
         }
-        let (finance,public,group,channel_marker):(bool,bool,bool,bool)=get!(self,
+        let (finance,public,group,feishu_marker,wecom_marker):(bool,bool,bool,bool,bool)=get!(self,
            "SELECT bool_or(EXISTS(SELECT FROM app.stock_finance_sessions z WHERE (z.wid,z.session_id)=(t.wid,t.authorized_session_id))),
               bool_or(EXISTS(SELECT FROM app.chat_external h WHERE h.conversation_id IN (t.conversation_id,ch.root_conversation_id))),
               bool_or(EXISTS(SELECT FROM app.chat_group_executions g WHERE (g.wid,g.conversation_id)=(t.wid,t.conversation_id))
@@ -73,10 +74,11 @@ impl<M: Send> PgTx<M> {
               bool_or(EXISTS(SELECT FROM app.personal_feishu_messages m WHERE (m.wid,m.task_id)=(t.wid,t.id))
                 OR EXISTS(SELECT FROM app.agent_topic_inputs i JOIN app.personal_feishu_messages m
                   ON (i.wid,i.client_id)=(m.wid,m.client_id) WHERE (i.wid,i.task_id)=(t.wid,t.id) AND i.status='accepted')
-                OR EXISTS(SELECT FROM app.agent_topics p WHERE p.wid=t.wid
-                  AND p.conversation_id IN (t.conversation_id,ch.root_conversation_id)
-                  AND CASE WHEN p.source_context IS JSON THEN p.source_context::jsonb->>'channel' IN ('wecom','feishu') ELSE false END))
+                OR channel.name IS NOT DISTINCT FROM 'feishu'),
+              bool_or(channel.name IS NOT DISTINCT FROM 'wecom')
             FROM app.tasks t LEFT JOIN app.agent_topic_children ch ON (ch.wid,ch.conversation_id)=(t.wid,t.conversation_id)
+            LEFT JOIN app.agent_topics p ON p.wid=t.wid AND p.conversation_id IN (t.conversation_id,ch.root_conversation_id)
+            CROSS JOIN LATERAL (SELECT CASE WHEN p.source_context IS JSON THEN p.source_context::jsonb->>'channel' END AS name) channel
             WHERE t.wid=app.current_wid() AND t.id=ANY($1)",&ids).ok_or(CoreError::Forbidden)?;
         let role = match link.as_deref() {
             _ if group => Origin::Group,
@@ -109,7 +111,12 @@ impl<M: Send> PgTx<M> {
             } else {
                 Source::ChannelOther
             }
-        } else if channel_marker {
+        } else if feishu_marker && wecom_marker {
+            // No verified origin can disambiguate this broken chain.
+            Source::Unknown
+        } else if feishu_marker || wecom_marker {
+            // Retained topic metadata identifies the channel, never its owner.
+            channel = Some(if feishu_marker { "feishu" } else { "wecom" });
             Source::ChannelOther
         } else if group {
             Source::Group
@@ -125,8 +132,12 @@ impl<M: Send> PgTx<M> {
             }
         };
         Ok(Caller {
-            source: if finance { Source::Finance } else { inbound },
-            public: public || group || inbound == Source::ChannelOther,
+            source: if finance && inbound != Source::Unknown {
+                Source::Finance
+            } else {
+                inbound
+            },
+            public: public || group || matches!(inbound, Source::ChannelOther | Source::Unknown),
             role,
             topic,
             external,

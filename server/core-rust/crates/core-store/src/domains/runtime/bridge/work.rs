@@ -174,8 +174,7 @@ impl<M: Send> PgTx<M> {
             topic: caller.topic,
             job: caller.role == catalog::Origin::Job,
             session,
-            external: caller.external
-                || matches!(caller.source, Source::ChannelOwner | Source::ChannelOther),
+            external: caller.external || caller.channel.is_some(),
         })
     }
 }
