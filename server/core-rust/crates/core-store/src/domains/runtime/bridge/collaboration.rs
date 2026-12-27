@@ -258,6 +258,14 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
         })
     }
 }
+impl<A: groups::Reader<PgRead>> groups::Reader<PgRead> for Bridge<A> {
+    fn bot<'a>(&'a self, tx: &'a mut PgRead, bot: &'a str) -> Pending<'a, groups::Bot> {
+        self.adjacent.bot(tx, bot)
+    }
+    fn joined<'a>(&'a self, tx: &'a mut PgRead, group: &'a str, bot: &'a str) -> Pending<'a, i64> {
+        Box::pin(tx.external_joined(group, bot))
+    }
+}
 impl<A: GroupState> groups::Reader<PgWrite> for Bridge<A> {
     fn bot<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, groups::Bot> {
         Box::pin(async move {
@@ -268,7 +276,7 @@ impl<A: GroupState> groups::Reader<PgWrite> for Bridge<A> {
         })
     }
     fn joined<'a>(&'a self, tx: &'a mut PgWrite, group: &'a str, bot: &'a str) -> Pending<'a, i64> {
-        self.adjacent.joined(tx, group, bot)
+        Box::pin(tx.external_joined(group, bot))
     }
 }
 impl<A: GroupState> groups::Runtime<PgWrite> for Bridge<A> {
@@ -277,7 +285,7 @@ impl<A: GroupState> groups::Runtime<PgWrite> for Bridge<A> {
         tx: &'a mut PgWrite,
         group: &'a str,
     ) -> Pending<'a, Vec<groups::PendingAnswer>> {
-        self.adjacent.pending_answers(tx, group)
+        Box::pin(tx.team_pending_answers(group))
     }
     fn membership<'a>(
         &'a self,
