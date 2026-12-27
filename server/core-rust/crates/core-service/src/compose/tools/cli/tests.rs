@@ -767,11 +767,35 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
                 UPDATE app.personal_connectors SET enabled=0 WHERE id='conn-f'").await;
         assert!(matches!(h.registry.dispatch(&child,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
         h.seed("UPDATE app.personal_connectors SET enabled=1 WHERE id='conn-f'").await;
+        // Keep G blocked until the caller returns. The original cancellation
+        // must stop either snapshot without returning a previously read list.
+        for checks in [0,1] {
+            let gate=h.stock.after_checks(checks);
+            let ctx=call();
+            let (result,())=tokio::join!(super::list(h.registry.cli_services().unwrap(),&fin_op,&ctx),async{
+                gate.wait().await;
+                ctx.cancel.cancel();
+            });
+            gate.resume.notify_one();
+            assert!(matches!(result,Err(CoreError::Busy)));
+        }
+
         // A command confirmed on the socket cannot be sent a second time
         // when its post-send check loses the original G generation.
         let interrupt=h.seed_task_and_call("bot-fin","conv-fin","task-fin","fin-sess","fin-interrupt","cli.interrupt",
             &json!({"action":"cli.interrupt","key":"dev-1:pi:priv"}),Some("owner")).await;
         h.sender.push(SendBehavior::ConfirmReply(json!({"ok":true,"result":{"outcome":"interrupted"}})));
+        let gate=h.stock.after_checks(1);
+        let ctx=call();
+        let (before,())=tokio::join!(h.registry.dispatch(&interrupt,&ctx),async{
+            gate.wait().await;
+            ctx.cancel.cancel();
+        });
+        gate.resume.notify_one();
+        assert!(matches!(before.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        assert!(h.sender.frames().is_empty());
+        h.seed("DO $$ BEGIN IF EXISTS(SELECT FROM app.cli_agent_ops WHERE op='interrupt')
+            THEN RAISE EXCEPTION 'reserved after cancellation'; END IF; END $$").await;
         let gate=h.stock.after_checks(2);
         let ctx=call();
         let (res,())=tokio::join!(h.registry.dispatch(&interrupt,&ctx),async{
@@ -782,6 +806,19 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
         });
         assert!(matches!(res.unwrap(),Dispatch::Unknown));
         assert_eq!(h.sender.frames().len(),1);
+        let cancelled=h.seed_task_and_call("bot-fin","conv-fin","task-fin","fin-sess","fin-post-cancel","cli.interrupt",
+            &json!({"action":"cli.interrupt","key":"dev-1:pi:priv"}),Some("owner")).await;
+        h.sender.push(SendBehavior::ConfirmReply(json!({"ok":true,"result":{"outcome":"interrupted"}})));
+        let gate=h.stock.after_checks(2);
+        let ctx=call();
+        let (after,())=tokio::join!(h.registry.dispatch(&cancelled,&ctx),async{
+            gate.wait().await;
+            assert_eq!(h.sender.frames().len(),2);
+            ctx.cancel.cancel();
+        });
+        gate.resume.notify_one();
+        assert!(matches!(after.unwrap(),Dispatch::Unknown));
+        assert_eq!(h.sender.frames().len(),2);
         // W may change while G verifies the post-read snapshot. A valid replacement
         // generation cannot complete the old one, even with the same tool call.
         let renew=format!("UPDATE app.stock_finance_bindings SET lease='{}' WHERE instance_id='inst-1'",h.cipher.encrypt("current-binding").unwrap());
