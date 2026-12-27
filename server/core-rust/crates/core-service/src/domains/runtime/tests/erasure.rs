@@ -220,11 +220,13 @@ async fn no_event_hit_preserves_an_unrelated_excerpt() {
         db.seed(&d.store,&d.ctx,&d.fence,MESSAGES).await;
         db.seed(&d.store,&d.ctx,&d.fence,r#"
           INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref) VALUES
-            (app.current_wid(),'c',1,'kept','root',1,'notice','{"role":"user","content":[{"type":"text","text":"kept"}]}',1,'message:another'),
-            (app.current_wid(),'c',2,'clip','kept',1,'excerpt','{"target_id":"kept","content":[{"type":"text","text":"KEEP-CLIP"}]}',2,NULL);
-          UPDATE app.session_checkpoint SET through=2,branch_head='clip';
+            (app.current_wid(),'c',1,'legacy','root',1,'summary','{"from":0,"through":0,"content":[{"type":"text","text":"PRIVATE-SUM"}]}',1,NULL),
+            (app.current_wid(),'c',2,'quoted','legacy',1,'excerpt','{"target_id":"legacy","content":[{"type":"text","text":"PRIVATE-CLIP"}]}',2,NULL),
+            (app.current_wid(),'c',3,'kept','quoted',1,'notice','{"role":"user","content":[{"type":"text","text":"kept"}]}',3,'message:another'),
+            (app.current_wid(),'c',4,'clip','kept',1,'excerpt','{"target_id":"kept","content":[{"type":"text","text":"KEEP-CLIP"}]}',4,NULL);
+          UPDATE app.session_checkpoint SET through=4,branch_head='clip';
           UPDATE app.session_branch SET head_id='clip';"#).await;
-        erase(&db,&d,true,&[]).await;
+        erase(&db,&d,true,&["legacy","quoted"]).await;
         let value=d.store.read(&d.ctx).await.unwrap().search_history("b","entry:clip",&Local).await.unwrap();
         assert!(value.to_string().contains("KEEP-CLIP"));
     }).await;

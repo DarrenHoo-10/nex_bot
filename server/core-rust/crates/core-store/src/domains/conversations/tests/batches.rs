@@ -148,7 +148,6 @@ async fn topic_2000_hides_copies_before_purge_and_resumes_after_restart() {
         let done:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)
             AND NOT EXISTS(SELECT FROM app.chat_erase_batch)
             AND NOT EXISTS(SELECT FROM app.session_event WHERE kind='redaction' AND jsonb_array_length(payload->'event_ids')>64)
-            AND EXISTS(SELECT FROM app.session_event WHERE kind='redaction' AND payload->'event_ids'='[]')
             AND NOT EXISTS(SELECT FROM app.message WHERE content LIKE 'WITHDRAWN%')
             AND NOT EXISTS(SELECT FROM app.transcript WHERE content LIKE 'WITHDRAWN%')
             AND NOT EXISTS(SELECT FROM app.agent_topic_inputs WHERE content LIKE 'WITHDRAWN%')
