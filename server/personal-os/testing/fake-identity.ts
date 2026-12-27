@@ -18,9 +18,13 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
     deletedSubjects: new Set<string>(), deleteCount: 0,
     registerCodes: new Map<string, string>(),
     registeredUsers: new Map<string, { subject: string; displayName: string; password: string }>(),
+    emailContinueCount: 0,
+    seenEmailContinueNonces: new Set<string>(),
     registerCodeCount: 0,
     registerCount: 0,
     registerRequests: [] as Array<{ route: string; body: Record<string, unknown>; cookie?: string; csrf?: string; origin?: string }>,
+    emailContinueError: undefined as { status: number; error: string } | undefined,
+    emailContinueResponse: undefined as { status: number; body: Record<string, unknown> } | undefined,
     registerError: undefined as { status: number; error: string } | undefined,
     requiredInvite: undefined as string | undefined,
     failNextLogin: false,
@@ -28,7 +32,8 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
   const server = createServer((request, response) => {
     void (async () => {
       const send = (status: number, value: unknown = {}) => { response.writeHead(status, { "Content-Type": "application/json" }); response.end(status === 204 ? undefined : JSON.stringify(value)); };
-      const readBody = async () => { let body = ""; for await (const chunk of request) body += chunk; return JSON.parse(body) as Record<string, string>; };
+      const readRawBody = async () => { let body = ""; for await (const chunk of request) body += chunk; return body; };
+      const readBody = async () => JSON.parse(await readRawBody()) as Record<string, string>;
       const scoped = request.url?.startsWith("/v1/nexbot/") ?? false;
       if (scoped && !state.nexbotSessions) { send(404); return; }
       const route = scoped ? request.url!.replace("/v1/nexbot/", "/v1/") : request.url;
@@ -96,6 +101,44 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
         const csrf = issue(subject);
         send(200, { user: { userId: subject, displayName, ...(includeRole ? {role:"user",handle:subject} : {}) }, csrfToken: csrf }); return;
       }
+      if (scoped && route === "/v1/email/continue" && request.method === "POST") {
+        const rawBody = await readRawBody();
+        const data = JSON.parse(rawBody) as Record<string, string>;
+        state.emailContinueCount++;
+        state.registerRequests.push({
+          route: request.url!,
+          body: data,
+          cookie: request.headers.cookie,
+          csrf: header("x-csrf-token") || undefined,
+          origin: header("origin") || undefined,
+        });
+        const nonce = header("x-nexbot-client-nonce");
+        const bodySig = header("x-nexbot-client-body-signature");
+        const bodyHash = createHash("sha256").update(rawBody, "utf8").digest("hex");
+        const validBodySig =
+          attested &&
+          !!state.coreSecret &&
+          /^[A-Za-z0-9_-]{16,64}$/.test(nonce) &&
+          bodySig === createHmac("sha256", state.coreSecret)
+            .update(`nexbot-body-v1\n${request.method}\n${request.url}\n${ip}\n${stamp}\n${nonce}\n${bodyHash}`)
+            .digest("base64url") &&
+          !state.seenEmailContinueNonces.has(nonce);
+        if (!validBodySig) { send(403, { error: "client_attestation_required" }); return; }
+        state.seenEmailContinueNonces.add(nonce);
+        if (state.emailContinueResponse) { send(state.emailContinueResponse.status, state.emailContinueResponse.body); return; }
+        const err = state.emailContinueError ?? state.registerError;
+        if (err) { send(err.status, { error: err.error }); return; }
+        if (state.requiredInvite) { send(403, { error: "invalid_invite" }); return; }
+        const email = typeof data.email === "string" ? data.email.trim().toLowerCase() : "";
+        if (Object.keys(data).some((key) => key !== "email") || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          send(400, { error: "invalid_request" }); return;
+        }
+        if (["owner@example.test", "other@example.test"].includes(email) || state.registeredUsers.has(email)) {
+          send(200, { status: "login" }); return;
+        }
+        state.registerCodes.set(email, String(randomInt(0, 1_000_000)).padStart(6, "0"));
+        send(202, { status: "register", resendAfterSeconds: 60 }); return;
+      }
       if (scoped && route === "/v1/register/code" && request.method === "POST") {
         const data = await readBody();
         state.registerCodeCount++;
@@ -112,8 +155,9 @@ export async function startFakeIdentity({ displayName = "合成用户", hexCooki
         if (Object.keys(data).some((key) => key !== "email" && !(state.requiredInvite && key === "invite")) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
           send(400, { error: "invalid_request" }); return;
         }
+        // Matches real nex_user anti-enumeration: existing emails silently skip sending and still answer 202 accepted.
         if (["owner@example.test", "other@example.test"].includes(email) || state.registeredUsers.has(email)) {
-          send(409, { error: "conflict" }); return;
+          send(202, { status: "accepted" }); return;
         }
         state.registerCodes.set(email, String(randomInt(0, 1_000_000)).padStart(6, "0"));
         send(202, { status: "accepted" }); return;

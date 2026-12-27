@@ -212,13 +212,13 @@ export class CoreIdentity {
     const config = this.configuration();
     if (!config || !this.connected()) return { status: "login" as const, email };
     try {
-      await this.provider(config).requestRegisterCode({ email }, client);
-      return { status: "register" as const, email, resendAfterSeconds: 60 };
+      const next = await this.provider(config).continueEmail({ email }, client);
+      if (next.status === "register") {
+        return { status: "register" as const, email, resendAfterSeconds: next.resendAfterSeconds };
+      }
+      return { status: "login" as const, email };
     } catch (error) {
-      if (
-        error instanceof IdentityError &&
-        (error.status === 409 || error.status === 503 || error.status === 404)
-      ) {
+      if (error instanceof IdentityError && error.code === "email_continue_unavailable") {
         return { status: "login" as const, email };
       }
       throw error;

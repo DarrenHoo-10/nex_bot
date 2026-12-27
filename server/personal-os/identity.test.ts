@@ -727,15 +727,17 @@ describe("email registration", () => {
       }
     }
 
-    // Requesting a code for an already-registered email returns 409 without issuing a code.
+    // Public register/code preserves upstream anti-enumeration: existing email returns 202 accepted without issuing a code.
     const existingCode = await request(app, "auth/register/code", { email: "owner@example.test" });
-    expect(existingCode.status).toBe(409);
-    expect(existingCode.body).toEqual({ error: "该邮箱已注册，请直接登录" });
+    expect(existingCode.status).toBe(202);
+    expect(existingCode.body).toEqual({ status: "accepted" });
     expect(provider.state.registerCodes.has("owner@example.test")).toBe(false);
   });
 
   it("ignores client invite parameters and handles legacy invite-gated upstreams without asking for invite codes", async () => {
-    const { app, provider } = await fixture({ trustProxy: true });
+    const coreSecret = randomBytes(32);
+    const { app, provider } = await fixture({ trustProxy: true, userServiceSecret: coreSecret });
+    provider.state.coreSecret = coreSecret;
     expect((await login(app, await bootstrap(app))).status).toBe(200);
     const email = "noinvite@example.test";
     // Malformed or arbitrary invite values are ignored and never forwarded upstream.
@@ -804,8 +806,10 @@ describe("email registration", () => {
     expect(unlinkedRes.body).toEqual({ status: "login", email: "owner@example.test" });
     expect(unlinked.provider.state.registerCodeCount).toBe(0);
 
-    // 3. Initialized Core: invalid email -> 400; unregistered -> register (code sent); registered -> login (no code sent).
-    const { app, provider } = await fixture({ trustProxy: true, publicOrigin: "https://bot.example.test" });
+    // 3. Initialized Core with Core attestation: invalid email -> 400; unregistered -> register (code sent); registered -> login (no code sent).
+    const coreSecret = randomBytes(32);
+    const { app, provider } = await fixture({ trustProxy: true, publicOrigin: "https://bot.example.test", userServiceSecret: coreSecret });
+    provider.state.coreSecret = coreSecret;
     await initializePublicFixture(app);
     const ip = (n: number) => ({ Host: "bot.example.test", "X-Forwarded-For": `10.0.40.${n}` });
     for (const bad of ["", "not-an-email", "a\nb@example.test"]) {
@@ -813,40 +817,89 @@ describe("email registration", () => {
       expect(res.status).toBe(400);
       expect(res.body).toEqual({ error: "请输入有效的邮箱地址" });
     }
+    expect(provider.state.emailContinueCount).toBe(0);
     expect(provider.state.registerCodeCount).toBe(0);
 
     const unregistered = await postRaw(app, "auth/email/continue", { email: "  FreshUser@Example.Test  " }, ip(2));
     expect(unregistered.status).toBe(200);
     expect(unregistered.body).toEqual({ status: "register", email: "freshuser@example.test", resendAfterSeconds: 60 });
     expect(provider.state.registerCodes.get("freshuser@example.test")).toMatch(/^[0-9]{6}$/);
+    expect(provider.state.attestations.at(-1)).toEqual({ route: "/v1/nexbot/email/continue", ip: "10.0.40.2" });
 
+    // Existing account routes to login via attested /v1/nexbot/email/continue even though /v1/nexbot/register/code returns 202 anti-enumeration.
     const existing = await postRaw(app, "auth/email/continue", { email: "  OWNER@Example.Test " }, ip(2));
     expect(existing.status).toBe(200);
     expect(existing.body).toEqual({ status: "login", email: "owner@example.test" });
     expect(provider.state.registerCodes.has("owner@example.test")).toBe(false);
+    expect(provider.state.registerCodeCount).toBe(0);
 
-    // 4. Graceful degradation on 503 / legacy 404; propagate 429 and unexpected upstream HTTP errors (500/502/504 -> 502).
-    provider.state.registerError = { status: 503, error: "registration_unavailable" };
+    // 4. Graceful degradation on registration_unavailable / legacy 404 / missing Core attestation (403);
+    // propagate email_unavailable (503), 429, and unexpected upstream HTTP errors (500/502/504 -> 502).
+    provider.state.emailContinueError = { status: 503, error: "registration_unavailable" };
     expect((await postRaw(app, "auth/email/continue", { email: "degrade@example.test" }, ip(3))).body).toEqual({ status: "login", email: "degrade@example.test" });
 
+    provider.state.emailContinueError = { status: 503, error: "email_unavailable" };
+    const mailDown = await postRaw(app, "auth/email/continue", { email: "maildown@example.test" }, ip(3));
+    expect(mailDown.status).toBe(503);
+    expect(mailDown.body).toEqual({ error: "邮件暂时无法发送，请稍后重试", code: "identity_unavailable" });
+
+    provider.state.emailContinueError = { status: 503, error: "service_busy" };
+    const genericUnavailable = await postRaw(app, "auth/email/continue", { email: "busy@example.test" }, ip(3));
+    expect(genericUnavailable.status).toBe(503);
+    expect(genericUnavailable.body).toEqual({ error: "用户中心暂时不可用，请稍后重试", code: "identity_unavailable" });
+
+    // Non-attestation 403 (e.g. WAF/origin rejection) and mismatched status+code must NOT degrade to login.
     for (const unexpected of [
+      { status: 403, error: "origin_rejected" },
       { status: 500, error: "internal_error" },
+      { status: 500, error: "registration_unavailable" },
       { status: 502, error: "bad_gateway" },
       { status: 504, error: "gateway_timeout" },
     ]) {
-      provider.state.registerError = unexpected;
+      provider.state.emailContinueError = unexpected;
       const failed = await postRaw(app, "auth/email/continue", { email: `upstream${unexpected.status}@example.test` }, ip(3));
       expect(failed.status).toBe(502);
       expect(failed.body).toEqual({ error: "用户中心服务异常，请稍后重试" });
     }
 
-    provider.state.registerError = { status: 429, error: "rate_limited" };
+    provider.state.emailContinueError = { status: 429, error: "registration_unavailable" };
+    expect((await postRaw(app, "auth/email/continue", { email: "limited-code@example.test" }, ip(3))).status).toBe(429);
+
+    provider.state.emailContinueError = { status: 429, error: "rate_limited" };
     expect((await postRaw(app, "auth/email/continue", { email: "limited@example.test" }, ip(3))).status).toBe(429);
 
-    provider.state.registerError = undefined;
+    provider.state.emailContinueError = undefined;
+    provider.state.emailContinueResponse = { status: 202, body: { status: "register", resendAfterSeconds: 120 } };
+    expect((await postRaw(app, "auth/email/continue", { email: "bounds-ok@example.test" }, ip(3))).body).toEqual({
+      status: "register",
+      email: "bounds-ok@example.test",
+      resendAfterSeconds: 120,
+    });
+    for (const badResend of [0, -5, 601, "invalid"]) {
+      provider.state.emailContinueResponse = { status: 202, body: { status: "register", resendAfterSeconds: badResend } };
+      expect((await postRaw(app, "auth/email/continue", { email: "bounds-clamp@example.test" }, ip(3))).body).toEqual({
+        status: "register",
+        email: "bounds-clamp@example.test",
+        resendAfterSeconds: 60,
+      });
+    }
+    provider.state.emailContinueResponse = { status: 200, body: { status: "unexpected" } };
+    const malformed = await postRaw(app, "auth/email/continue", { email: "bad-shape@example.test" }, ip(3));
+    expect(malformed.status).toBe(502);
+    expect(malformed.body).toEqual({ error: "用户中心返回了无效的邮箱验证结果" });
+    provider.state.emailContinueResponse = undefined;
+
     provider.state.nexbotSessions = false;
     expect((await postRaw(app, "auth/email/continue", { email: "old@example.test" }, ip(3))).body).toEqual({ status: "login", email: "old@example.test" });
     provider.state.nexbotSessions = true;
+
+    // Without Core secret / attestation -> upstream returns 403 client_attestation_required -> Core degrades safely to login.
+    const unattested = await fixture({ trustProxy: true, publicOrigin: "https://bot.example.test" });
+    await initializePublicFixture(unattested.app);
+    const degradedNoSecret = await postRaw(unattested.app, "auth/email/continue", { email: "no-secret@example.test" }, ip(5));
+    expect(degradedNoSecret.status).toBe(200);
+    expect(degradedNoSecret.body).toEqual({ status: "login", email: "no-secret@example.test" });
+    expect(unattested.provider.state.registerCodes.has("no-secret@example.test")).toBe(false);
 
     // 5. Cross-origin, cross-site, non-JSON, remote HTTP 426, and rate limiting.
     expect((await request(app, "auth/email/continue", { email: "a@example.test" }, { Origin: "https://evil.example" })).status).toBe(403);
@@ -861,7 +914,9 @@ describe("email registration", () => {
   });
 
   it("falls back to autoLoginFailed and revokes the upstream session when single-workspace Core rejects the new account", async () => {
-    const { app, provider } = await fixture();
+    const coreSecret = randomBytes(32);
+    const { app, provider } = await fixture({ userServiceSecret: coreSecret });
+    provider.state.coreSecret = coreSecret;
     expect((await login(app, await bootstrap(app))).status).toBe(200);
     const email = "singlews-new@example.test";
     const cont = await request(app, "auth/email/continue", { email });

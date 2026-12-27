@@ -395,7 +395,9 @@ it("routes anonymous registration to primary even with a child workspace cookie 
 });
 
 it("supports email/continue and register autoLogin with deferred nickname onboarding and quota-free initial nickname", async () => {
-  const f = await fixture();
+  const coreSecret = randomBytes(32);
+  const f = await fixture(undefined, { userServiceSecret: coreSecret });
+  f.provider.state.coreSecret = coreSecret;
   f.provider.state.nexbotSessions = true;
   const other = (await f.login()).data;
   expect(f.app.workspaces.size).toBe(1);
@@ -466,7 +468,9 @@ it("supports email/continue and register autoLogin with deferred nickname onboar
 });
 
 it("degrades gracefully with autoLoginFailed when post-register login or workspace provisioning fails", async () => {
-  const f = await fixture(undefined, { maxWorkspaces: 1 });
+  const coreSecret = randomBytes(32);
+  const f = await fixture(undefined, { maxWorkspaces: 1, userServiceSecret: coreSecret });
+  f.provider.state.coreSecret = coreSecret;
   f.provider.state.nexbotSessions = true;
 
   // 1. Upstream login fails right after register succeeds.

@@ -1,6 +1,6 @@
 // A first-party bridge for the existing nex_user service. It is deliberately
 // separate from Core's identity mapping and from the future native-v1 adapter.
-import { createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import { looksLikeEmail } from "../../shared/user-profile.ts";
 import { canonicalIp } from "./net-guard.ts";
 
@@ -8,6 +8,7 @@ export const NEX_USER_ORIGIN = "https://user.nexorai.com.cn";
 const NEXBOT_COOKIE_NAME = "nexbot_session";
 const isNexBotCookie = (value: string) => /^nexbot_[a-f0-9]{64}$/.test(value);
 const SMS_CODE_ROUTE = "/v1/nexbot/sms/code", SMS_LOGIN_ROUTE = "/v1/nexbot/login/sms";
+const EMAIL_CONTINUE_ROUTE = "/v1/nexbot/email/continue";
 const REGISTER_CODE_ROUTE = "/v1/nexbot/register/code", REGISTER_ROUTE = "/v1/nexbot/register";
 const TOKEN_ROUTE = "/v1/nexbot/token", APPLE_LOGIN_ROUTE = "/v1/nexbot/login/apple", DELETE_ROUTE = "/v1/nexbot/account/delete", PROVIDERS_ROUTE = "/v1/nexbot/providers";
 /** Sign-in methods the user center offers besides email and password. */
@@ -62,6 +63,34 @@ export function clientAttestation(secret: Buffer | undefined, method: string, ro
   const signature = createHmac("sha256", secret).update(`nexbot-client-v1\n${method}\n${route}\n${address}\n${timestamp}`).digest("base64url");
   return { "X-NexBot-Client-IP": address, "X-NexBot-Client-Timestamp": timestamp, "X-NexBot-Client-Signature": signature };
 }
+/**
+ * Extends clientAttestation with a one-time nonce and HMAC over the exact raw
+ * request body bytes so captured headers cannot be replayed or reused with a
+ * substituted payload (used by /v1/nexbot/email/continue).
+ */
+export function clientBodyAttestation(
+  secret: Buffer | undefined,
+  method: string,
+  route: string,
+  ip: string | undefined,
+  bodyText: string,
+  at = Date.now(),
+  nonce = randomBytes(16).toString("hex"),
+): Record<string, string> {
+  const base = clientAttestation(secret, method, route, ip, at);
+  const address = base["X-NexBot-Client-IP"];
+  const timestamp = base["X-NexBot-Client-Timestamp"];
+  if (!secret || !address || !timestamp) return {};
+  const bodyHash = createHash("sha256").update(bodyText, "utf8").digest("hex");
+  const bodySignature = createHmac("sha256", secret)
+    .update(`nexbot-body-v1\n${method}\n${route}\n${address}\n${timestamp}\n${nonce}\n${bodyHash}`)
+    .digest("base64url");
+  return {
+    ...base,
+    "X-NexBot-Client-Nonce": nonce,
+    "X-NexBot-Client-Body-Signature": bodySignature,
+  };
+}
 function bounded(value: unknown, max = 200): string {
   if (typeof value !== "string" || !value.trim() || value.length > max || ["\r", "\n", "\0"].some((character) => value.includes(character))) throw new IdentityError(502, "用户中心返回了无效的身份结果");
   return value;
@@ -75,6 +104,23 @@ async function errorCode(response: Response) {
   } catch { return ""; }
 }
 function failure(route: string, status: number, code: string) {
+  if (route === EMAIL_CONTINUE_ROUTE) {
+    if (status === 400) return new IdentityError(400, "请输入有效的邮箱地址");
+    if (status === 429) return new IdentityError(429, "验证码发送太频繁，请稍后再试");
+    if (
+      status === 404 ||
+      (status === 403 && (code === "client_attestation_required" || code === "invalid_invite" || code === "invite_required")) ||
+      (status === 409 && code === "invite_required") ||
+      (status === 503 && code === "registration_unavailable")
+    ) {
+      return new IdentityError(503, "邮箱注册暂未开放", { code: "email_continue_unavailable" });
+    }
+    if (status === 503 && code === "email_unavailable") {
+      return new IdentityError(503, "邮件暂时无法发送，请稍后重试");
+    }
+    if (status === 503) return new IdentityError(503, "用户中心暂时不可用，请稍后重试");
+    return new IdentityError(502, "用户中心服务异常，请稍后重试");
+  }
   if (route === REGISTER_CODE_ROUTE || route === REGISTER_ROUTE) {
     if (code === "invalid_invite" || code === "invite_required" || code === "registration_unavailable") {
       return new IdentityError(503, "邮箱注册暂未开放");
@@ -153,12 +199,17 @@ function failure(route: string, status: number, code: string) {
 }
 export class NexUserProvider implements IdentityProvider {
   constructor(readonly base: string, readonly signal: AbortSignal, private readonly attestationSecret?: Buffer) {}
-  private async request(route: string, data?: unknown, session?: UpstreamSession, client?: ClientContext) {
+  private async request(route: string, data?: unknown, session?: UpstreamSession, client?: ClientContext, bindBody = false) {
     let response: Response;
     const cookieName = session && isNexBotCookie(session.cookie) ? NEXBOT_COOKIE_NAME : "user_session";
-    const attestation = data !== undefined && client ? clientAttestation(this.attestationSecret, "POST", route, client.ip) : {};
+    const bodyText = data === undefined ? undefined : JSON.stringify(data);
+    const attestation = bodyText !== undefined && client
+      ? (bindBody
+        ? clientBodyAttestation(this.attestationSecret, "POST", route, client.ip, bodyText)
+        : clientAttestation(this.attestationSecret, "POST", route, client.ip))
+      : {};
     try {
-      response = await fetch(this.base + route, { method: data === undefined ? "GET" : "POST", redirect: "error", signal: AbortSignal.any([this.signal, AbortSignal.timeout(5_000)]), headers: { Accept: "application/json", ...(data === undefined ? {} : { "Content-Type": "application/json", Origin: this.base }), ...attestation, ...(session ? { Cookie: `${cookieName}=${session.cookie}`, "X-CSRF-Token": session.csrf } : {}) }, ...(data === undefined ? {} : { body: JSON.stringify(data) }) });
+      response = await fetch(this.base + route, { method: bodyText === undefined ? "GET" : "POST", redirect: "error", signal: AbortSignal.any([this.signal, AbortSignal.timeout(5_000)]), headers: { Accept: "application/json", ...(bodyText === undefined ? {} : { "Content-Type": "application/json", Origin: this.base }), ...attestation, ...(session ? { Cookie: `${cookieName}=${session.cookie}`, "X-CSRF-Token": session.csrf } : {}) }, ...(bodyText === undefined ? {} : { body: bodyText }) });
     } catch { throw new IdentityError(503, "用户中心暂时无法连接，请稍后重试"); }
     if (!response.ok) throw failure(route, response.status, await errorCode(response));
     if (route === "/v1/logout" || route === "/v1/nexbot/logout") { await response.body?.cancel(); return { response, data: {} as Record<string, unknown> }; }
@@ -212,6 +263,22 @@ export class NexUserProvider implements IdentityProvider {
       return this.request("/v1/login", input, undefined, client);
     });
     return this.session(response, data, scoped);
+  }
+  /** Routes an email address between login and open registration using Core client attestation. */
+  async continueEmail(
+    { email }: { email: string },
+    client?: ClientContext,
+  ): Promise<{ status: "login" } | { status: "register"; resendAfterSeconds: number }> {
+    const { data } = await this.request(EMAIL_CONTINUE_ROUTE, { email }, undefined, client, true);
+    if (data.status === "login") return { status: "login" };
+    if (data.status === "register") {
+      const resend = Number(data.resendAfterSeconds);
+      return {
+        status: "register",
+        resendAfterSeconds: Number.isSafeInteger(resend) && resend > 0 && resend <= 600 ? resend : 60,
+      };
+    }
+    throw new IdentityError(502, "用户中心返回了无效的邮箱验证结果");
   }
   /** Asks the user center to email a registration code without forwarding any credentials. */
   async requestRegisterCode({ email, invite }: RegisterAddress, client?: ClientContext): Promise<{ status: "accepted" }> {
