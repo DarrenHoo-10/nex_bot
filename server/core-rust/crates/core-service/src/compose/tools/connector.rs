@@ -230,7 +230,21 @@ fn prepare_call<'a>(
         let svc = svc.clone();
         let send: Outbound = Box::new(move |call| {
             Box::pin(async move {
-                call.check()?;
+                let financial = matches!(&plan, Plan::Finance { .. });
+                let mut call = call;
+                if financial {
+                    // Leave settlement time inside the caller's original
+                    // absolute deadline, including short test or CLI budgets.
+                    let left = call
+                        .deadline
+                        .saturating_duration_since(tokio::time::Instant::now());
+                    call.deadline -= Duration::from_secs(2).min(left / 10);
+                    if call.check().is_err() || svc.shutdown.is_cancelled() {
+                        return Ok(Dispatch::NotExecuted);
+                    }
+                } else {
+                    call.check()?;
+                }
                 let raw = match plan {
                     Plan::Ready(v) => return Ok(delivered(call_id, v)),
                     Plan::Fail(e) => return Ok(failed(call_id, e)),
@@ -341,9 +355,13 @@ fn prepare_call<'a>(
                         else {
                             return Ok(failed(call_id, missing("D21 stock-finance")));
                         };
-                        let fence = match svc.job.claim(&svc.store, &call).await {
-                            Ok(f) => f,
-                            Err(_) => return Ok(Dispatch::NotExecuted),
+                        let fence = tokio::select! {biased;
+                            _=call.cancel.cancelled()=>return Ok(Dispatch::NotExecuted),
+                            _=tokio::time::sleep_until(call.deadline)=>return Ok(Dispatch::NotExecuted),
+                            f=svc.job.claim(&svc.store,&call)=>match f{
+                                Ok(f)=>f,
+                                Err(_)=>return Ok(Dispatch::NotExecuted),
+                            }
                         };
                         match finance
                             .call_tool(
@@ -428,14 +446,24 @@ fn prepare_call<'a>(
                         }
                     }
                 };
-                let masked = match async {
+                let mask = async {
                     let mut read = svc.store.read(&svc.job).await?;
                     Ok::<_, CoreError>(read.vault_masks(&svc.vault).await?.mask_deep(&raw).0)
-                }
-                .await
-                {
-                    Ok(v) => v,
-                    Err(e) => return Ok(failed(call_id, e)),
+                };
+                let masked = if financial {
+                    tokio::select! {biased;
+                        _=call.cancel.cancelled()=>return Ok(Dispatch::Unknown),
+                        _=tokio::time::sleep_until(call.deadline)=>return Ok(Dispatch::Unknown),
+                        result=mask=>match result{
+                            Ok(v) if call.check().is_ok()=>v,
+                            _=>return Ok(Dispatch::Unknown)
+                        },
+                    }
+                } else {
+                    match mask.await {
+                        Ok(v) => v,
+                        Err(e) => return Ok(failed(call_id, e)),
+                    }
                 };
                 Ok(delivered(call_id, masked))
             })
@@ -1229,6 +1257,9 @@ mod tests {
             let mode=gate.clone();
             let entered=Arc::new(tokio::sync::Notify::new());
             let release=Arc::new(tokio::sync::Notify::new());
+            let during=entered.clone();
+
+            let after_tool=gate.clone();
             let notice=entered.clone();
             let resume=release.clone();
             let stock_app = Router::new()
@@ -1252,6 +1283,8 @@ mod tests {
                                     1=>return (axum::http::StatusCode::OK,Json(json!({"ok":true}))),
                                     2=>{generation.fetch_add(1,Ordering::SeqCst);},
                                     3=>{notice.notify_one();resume.notified().await;},
+                                    5=>{notice.notify_one();tokio::time::sleep(std::time::Duration::from_secs(8)).await;},
+                                    4=>tokio::time::sleep(std::time::Duration::from_secs(8)).await,
                                     _=>(),
                                 }
                                 if !allow.load(Ordering::SeqCst) {
@@ -1293,8 +1326,14 @@ mod tests {
                                 let revoke=revoke.clone();
                                 let upstream=upstream.clone();
                                 let rotate=rotate.clone();
+                                let during=during.clone();
+
+                                let after_tool=after_tool.clone();
                                 async move {
                                     calls.fetch_add(1, Ordering::SeqCst);
+                                    if body["operationId"]=="blocked-send"{during.notify_one();tokio::time::sleep(std::time::Duration::from_secs(8)).await;}
+                                    if body["operationId"]=="blocked-after"{after_tool.store(5,Ordering::SeqCst);}
+                                    if body["operationId"]=="slow-after"{after_tool.store(4,Ordering::SeqCst);}
                                     if body["operationId"]=="fin-generation" {rotate.fetch_add(1,Ordering::SeqCst);}
                                     if body["operationId"]=="fin-edge-lost" {revoke.store(false,Ordering::SeqCst);}
                                     if body["operationId"]=="fin-stock-lost" {upstream.store(true,Ordering::SeqCst);}
@@ -1493,7 +1532,7 @@ mod tests {
                 db.seed(&store,&job,&fence,"UPDATE app.tasks SET run_generation=1 WHERE id='t-fin'").await;
                 assert_eq!(tools_calls.load(Ordering::SeqCst),0);
             }
-            let run_fin_for = |call_id: &str, task_id: &str| {
+            let run_fin_with = |call_id: &str, task_id: &str, budget:core_domain::ports::Call| {
                 let op = Operation {
                     call_id: call_id.into(),
                     task: task_id.into(),
@@ -1515,9 +1554,10 @@ mod tests {
                     let mut tx = store.write(&job, &fence).await.unwrap();
                     let send = reg.outbound(ws, &mut tx, &op).await.unwrap().unwrap();
                     tx.commit().await.unwrap();
-                    send(call()).await.unwrap()
+                    send(budget).await.unwrap()
                 }
             };
+            let run_fin_for=|call_id:&str,task:&str|run_fin_with(call_id,task,call());
             let run_fin = |call_id: &str| run_fin_for(call_id, "t-fin");
 
             // 1. Active finance session passes session/membership/binding + upstream verify
@@ -1695,6 +1735,59 @@ mod tests {
                     .is_err()
             );
             drop(read);
+            db.seed(&store,&job,&fence,&format!("
+                INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                    VALUES(app.current_wid(),'rt','personal','local-owner','c1','b1','storage','1','1','active',1);
+                INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+                    VALUES(app.current_wid(),'run','t-fin','personal','local-owner','c1','b1','rt',1,'worker','conn',1,'model','active',1);
+                INSERT INTO app.run_lease VALUES(app.current_wid(),'c1','run',1,'t-fin','rt',{},'cp',0,9999999999999,1);",fence.epoch())).await;
+            for (name,expected) in [("blocked-before",0),("blocked-send",1),("blocked-after",1),("slow-before",0),("slow-after",1)]{
+                use core_domain::{access::EffectKey,domains::runtime::TOOLS,ports::Effect};
+                use core_store::domains::runtime::ToolReceipt;
+                let key=EffectKey::new(TOOLS,name,"fin1",0).unwrap();
+                let args=json!({"action":"connector.call","connectorId":"fin1","connectorVersion":3,"tool":"quote"});
+                let op=Operation{task:"t-fin".into(),action:"connector.call".into(),hash:"a".repeat(64),target:"fin1".into(),version:1,call_id:name.into(),args:args.as_object().unwrap().clone()};
+                let mut tx=store.write(&job,&fence).await.unwrap();
+                tx.enqueue(Effect{wid:db.wid,key:key.clone(),kind:TOOLS.into(),payload_ref:name.into(),due_ms:1}).await.unwrap();
+                tx.commit().await.unwrap();
+                db.seed(&store,&job,&fence,&format!("
+                    INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,effect_key,delivery_run)
+                    VALUES(app.current_wid(),'{name}','t-fin','run','personal','local-owner','c1','b1','rt','entry','{name}','connector.call','1','connector','fin1','{args}','{args}',repeat('a',64),'executing',1,'{}','run')",key.as_str())).await;
+                let mut tx=store.write(&job,&fence).await.unwrap();
+                tx.lock_workflow().await.unwrap();
+                let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
+                tx.sending(&attempt).await.unwrap();
+                tx.commit().await.unwrap();
+                let before=tools_calls.load(Ordering::SeqCst);
+                let mut budget=call();
+                if name=="blocked-before"{gate.store(5,Ordering::SeqCst);}
+                if name=="slow-before"{gate.store(4,Ordering::SeqCst);}
+                let result=if name.starts_with("slow"){
+                    budget.deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(2);
+                    tokio::time::timeout(std::time::Duration::from_secs(3),run_fin_with(name,"t-fin",budget)).await.unwrap()
+                }else{
+                    let stop=budget.cancel.clone();
+                    let cancel=async{
+                        entered.notified().await;
+                        stop.cancel();
+                    };
+                    let (result,())=tokio::time::timeout(std::time::Duration::from_secs(3),async{
+                        tokio::join!(run_fin_with(name,"t-fin",budget),cancel)
+                    }).await.unwrap();
+                    result
+                };
+                assert_eq!(tools_calls.load(Ordering::SeqCst),before+expected,"{name}");
+                if expected==0{assert!(matches!(result,Dispatch::NotExecuted),"{name}");}
+                else{assert!(matches!(result,Dispatch::Unknown),"{name}");}
+                let receipt=ToolReceipt{attempt:&attempt,operation:&op,result:&result,mask:&ws};
+                for _ in 0..2{store.register_result(&job,&fence,&receipt).await.unwrap();}
+                let state:(String,String)=sqlx::query_as("SELECT c.status,o.state FROM app.tool_calls c JOIN app.outbox o USING(wid,effect_key) WHERE c.wid=$1 AND c.id=$2")
+                    .bind(db.wid).bind(name).fetch_one(&db.admin).await.unwrap();
+                assert_eq!(state,if expected==0{("cancelled".into(),"failed".into())}else{("unknown".into(),"unknown".into())});
+                assert_eq!(tools_calls.load(Ordering::SeqCst),before+expected);
+            }
+            let baseline_calls=baseline_calls+3;
+            assert_eq!(tools_calls.load(Ordering::SeqCst),baseline_calls);
             // 5. Revoked membership rejects BEFORE tools/call.
             db.seed(
                 &store,

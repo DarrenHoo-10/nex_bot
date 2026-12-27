@@ -4,6 +4,17 @@ use super::*;
 use core_domain::ports::Call;
 use core_store::{ReadTx, postgres::PgTx};
 
+/// This deadline covers SQL, shared verification flights and the remote
+/// future together. Use only around checks, never to classify tool delivery.
+pub(super) async fn bounded<T>(call: &Call, f: impl Future<Output = Result<T>>) -> Result<T> {
+    call.check()?;
+    tokio::select! {biased;
+        _=call.cancel.cancelled()=>Err(CoreError::Busy),
+        _=tokio::time::sleep_until(call.deadline)=>Err(CoreError::Timeout),
+        r=f=>{call.check()?;r}
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct LocalProof {
     task: String,
@@ -187,9 +198,6 @@ impl Finance {
             call.check()?;
             Ok(proof)
         };
-        tokio::select! {biased;
-            _=call.cancel.cancelled()=>Err(CoreError::Busy),
-            result=tokio::time::timeout_at(call.deadline,verify)=>result.map_err(|_|CoreError::Timeout)?,
-        }
+        bounded(call, verify).await
     }
 }
