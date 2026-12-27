@@ -20,12 +20,12 @@ async fn cleanup_plans(db: Database) {
         SELECT app.current_wid(),'b'||n,'personal','local-owner','active' FROM generate_series(0,99) n;
         INSERT INTO app.inbox(wid,bot_id,owner_id)
         SELECT app.current_wid(),'b'||n,'local-owner' FROM generate_series(0,99) n;
-        INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
-        SELECT app.current_wid(),'c'||n,'b'||n,'local-owner','open' FROM generate_series(0,99) n;").await;
+        INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,status)
+        VALUES(app.current_wid(),'c','personal','local-owner','b0','open');").await;
     let fixtures = [
         "chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at) SELECT app.current_wid(),n::text,'n','text/plain',1,'b'||(n%100),'s',1",
         "archive_upload(wid,id,session_id,bot_id,name,mime,size,updated) SELECT app.current_wid(),n::text,'s','b'||(n%100),'n','text/plain',1,1",
-        "job_splits(wid,id,bot_id,conversation_id,title,source_key,created_at) SELECT app.current_wid(),n::text,'b'||(n%100),'c'||(n%100),'t',n::text,1",
+        "job_splits(wid,id,bot_id,conversation_id,title,source_key,created_at) SELECT app.current_wid(),n::text,'b'||(n%100),'c','t',n::text,1",
         "agent_journal(wid,task_id,bot_id,objective,result,created_at) SELECT app.current_wid(),n::text,'b'||(n%100),'o','r',1",
         "personal_connector_monitors(wid,id,connector_id,bot_id,name,created_at) SELECT app.current_wid(),n::text,'conn','b'||(n%100),'n',1",
         "vault_wakeups(wid,request_id,target_kind,target_id,content,session_id,source_key,next_at,created_at) SELECT app.current_wid(),n::text,'bot','b'||(n%100),'','s',n::text,1,1",

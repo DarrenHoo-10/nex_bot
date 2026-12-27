@@ -1374,8 +1374,7 @@ async fn late_domain_writes_invalidate_tickets_and_only_d14_deletes_attachment_o
         let app=crate::http::router(&[ROUTES],state.clone());
         let store=state.store().unwrap();
         let bot=create(&app,"scope").await;
-        db.seed(store,&ctx,&fence,&format!("INSERT INTO app.inbox(wid,bot_id,owner_id)
-            SELECT wid,id,owner_user_id FROM app.bots WHERE id='{bot}'")).await;
+        db.seed(store,&ctx,&fence,&format!("INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'{bot}','local-owner')")).await;
         let ticket=preview(&app,&bot,"delete").await;
         db.seed(store,&ctx,&fence,&format!("INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
             VALUES(app.current_wid(),'a','a.txt','text/plain',1,'{bot}','s',1);
