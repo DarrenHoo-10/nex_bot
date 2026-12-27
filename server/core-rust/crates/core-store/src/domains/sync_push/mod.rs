@@ -1,4 +1,5 @@
 mod push;
+mod results;
 use crate::{
     ReadTx,
     postgres::{PgTx, PgWrite, db_error},
@@ -6,6 +7,7 @@ use crate::{
 use core_domain::{Result, domains::sync_push::Head};
 use core_wire::domains::sync_push::{Removed, Retention, Snapshot};
 pub use push::*;
+pub use results::{PushBindingResult, PushResult};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -92,9 +94,9 @@ impl PgWrite {
         let wid = self.context().wid();
         let deleted=sqlx::query("DELETE FROM app.sync_event WHERE wid=$1 AND seq IN (
           SELECT seq FROM app.sync_event WHERE wid=$1 AND seq<(SELECT cursor_value-10000 FROM app.sync_head WHERE wid=$1)
-          ORDER BY seq LIMIT 2000 FOR UPDATE SKIP LOCKED)")
+          ORDER BY seq LIMIT 512 FOR UPDATE SKIP LOCKED)")
             .bind(wid).execute(self.connection()).await.map_err(db_error)?.rows_affected();
-        Ok(deleted == 2000)
+        Ok(deleted == 512)
     }
     /// Called last by the isolated D08 retention transaction. Holding the head
     /// until commit proves no intervening non-retention epoch can be skipped.
@@ -118,5 +120,40 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         Ok(())
+    }
+}
+
+/// The process-wide sweep belongs to activation. Routine domain workers
+/// must not take locks on deliveries being settled by another service.
+#[derive(Clone, Copy)]
+pub enum DeliveryQueue {
+    Push,
+    Devices,
+    Attachments,
+    Dictation,
+}
+
+impl PgWrite {
+    pub async fn recover_delivery_page(&mut self, queue: DeliveryQueue) -> Result<bool> {
+        let wid = self.context().wid();
+        let epoch =
+            i64::try_from(self.fence().epoch()).map_err(|_| core_domain::CoreError::Invalid)?;
+        let pattern = match queue {
+            DeliveryQueue::Push => "push",
+            DeliveryQueue::Devices => "device.%",
+            DeliveryQueue::Attachments => "attachment.%",
+            DeliveryQueue::Dictation => "dictation.%",
+        };
+        let count=sqlx::query("WITH stale AS (
+            SELECT effect_key FROM app.outbox WHERE wid=$1 AND kind LIKE $3 AND state IN ('claimed','sending')
+              AND (claim_epoch<>$2 OR claim_until<=clock_timestamp())
+            ORDER BY claim_until,effect_key LIMIT 64 FOR UPDATE SKIP LOCKED
+        ) UPDATE app.outbox o SET state=CASE WHEN state='sending' THEN 'unknown'
+              WHEN kind LIKE 'dictation.%' THEN 'cancelled' ELSE 'ready' END,
+            attempt_id=CASE WHEN state='sending' OR kind LIKE 'dictation.%' THEN attempt_id END,
+            claim_epoch=CASE WHEN state='sending' OR kind LIKE 'dictation.%' THEN claim_epoch END,claim_until=NULL
+            FROM stale WHERE o.wid=$1 AND o.effect_key=stale.effect_key")
+            .bind(wid).bind(epoch).bind(pattern).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        Ok(count == 64)
     }
 }

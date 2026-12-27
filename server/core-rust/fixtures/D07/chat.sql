@@ -1,6 +1,6 @@
 -- Minimal synthetic source schema with the v141 column names and key order.
 CREATE TABLE users(id TEXT PRIMARY KEY,status TEXT);
-CREATE TABLE bots(id TEXT PRIMARY KEY,owner_user_id TEXT,status TEXT);
+CREATE TABLE bots(id TEXT PRIMARY KEY,workspace_id TEXT,owner_user_id TEXT,status TEXT);
 CREATE TABLE a2a_messages (
   id TEXT,
   call_id TEXT,
@@ -211,7 +211,7 @@ CREATE TABLE runtime_sessions (
   PRIMARY KEY (id)
 );
 INSERT INTO users VALUES('fixture','active');
-INSERT INTO bots VALUES('b','fixture','active');
+INSERT INTO bots VALUES('b','personal','fixture','active');
 INSERT INTO agent_inboxes VALUES('b','personal','fixture',NULL,0,4);
 INSERT INTO conversations VALUES('c','personal','fixture','b','fixture','open',NULL,1,100,1);
 INSERT INTO runtime_sessions VALUES('r','personal','fixture','c','b','r','1','pi-public-v1','active',100,1);

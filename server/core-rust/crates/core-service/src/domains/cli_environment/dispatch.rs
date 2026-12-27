@@ -1,7 +1,9 @@
 use super::*;
+mod recovery;
 use crate::http::jobs;
 use core_domain::domains::sync_push::now_ms;
 use core_store::domains::cli_environment::{Flow, Receipt};
+pub(super) use recovery::reconcile;
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 use tokio::time::{Instant, timeout_at};
 
@@ -28,6 +30,13 @@ impl Flows {
             map.remove(key);
         }
     }
+    fn disconnected(&self, wid: Uuid, device: &str, socket: Uuid) -> Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .retain(|k, _| !(k.0 == wid && k.1 == device && k.2 == socket));
+        Ok(())
+    }
     fn prune(&self, now: i64) {
         if let Ok(mut m) = self.0.lock() {
             m.retain(|_, (t, _)| *t > now);
@@ -35,14 +44,10 @@ impl Flows {
     }
     pub(super) fn set(&self, key: Key, flow: &Value) -> Result<()> {
         let now = now_ms();
-        let until = if accounts::terminal(flow) {
-            now + 60_000
-        } else {
-            flow["expiresAt"]
-                .as_i64()
-                .unwrap_or(now + 300_000)
-                .min(now + 300_000)
-        };
+        let until = flow["expiresAt"]
+            .as_i64()
+            .filter(|at| *at > now)
+            .ok_or(CoreError::Invalid)?;
         let mut m = self.0.lock().map_err(|_| CoreError::Internal)?;
         if m.get(&key).is_none_or(|(_, v)| {
             !accounts::terminal(v) && v["updatedAt"].as_i64() <= flow["updatedAt"].as_i64()
@@ -52,38 +57,9 @@ impl Flows {
         Ok(())
     }
 }
-pub(super) async fn update_flow(
-    r: &Request<'_>,
-    dev: &str,
-    socket: Uuid,
-    flow: Value,
-) -> Result<Value> {
-    let id = text(&flow["flowId"], 128)?;
-    let key = Key::new(r.ctx.wid(), dev, socket, id);
-    let mut tx = r.state.store()?.write(r.ctx, r.write_fence()?).await?;
-    tx.cli_environment_link(dev, socket).await?;
-    let changed = tx.cli_update_flow(dev, socket, &flow).await?;
-    tx.commit().await?;
-    if changed {
-        r.svc.flows.set(key, &flow)?;
-    }
-    let visible = r.flow(dev, id).await?;
-    if visible["flow"].is_null() {
-        return Err(cli(Code::Conflict, "登录流程已失效"));
-    }
-    if changed {
-        r.svc.executor.publish(
-            r.ctx.wid(),
-            dev,
-            json!({"type":"cli.auth","flow":visible["flow"]}),
-        )
-    }
-    Ok(visible)
-}
 fn code(err: &CoreError) -> Code {
     match err {
         CoreError::Cli { code, .. } => *code,
-        CoreError::Busy => Code::Busy,
         CoreError::Invalid => Code::Invalid,
         CoreError::NotFound => Code::NotFound,
         CoreError::Conflict => Code::Conflict,
@@ -190,44 +166,57 @@ impl Request<'_> {
                 .record(&mut tx, action, "device", d, info)
                 .await?;
         }
-        if op.name == "git" {
-            self.svc
-                .audit
-                .record(
-                    &mut tx,
-                    "cli.git",
-                    "cli_session",
-                    &format!("{d}:{}", text(&a["ref"], 208)?),
-                    json!({"sessionId":self.actor}),
-                )
-                .await?;
-        }
         let attempt = tx.cli_journal(source, self.actor, socket, op).await?;
         tx.commit().await?;
-        let store = self.state.store()?;
-        let fence = self.write_fence()?;
-        let mut tx = store.write(self.ctx, fence).await?;
-        tx.cli_environment_link(d, socket).await?;
-        if op.name != "auth_cancel"
-            && let Some(id) = a["flowId"].as_str()
-            && !tx
-                .cli_visible_flow(&Flow {
-                    device: d,
-                    socket,
-                    actor: self.actor,
-                    id,
-                })
-                .await?
-        {
-            return Err(cli(Code::Conflict, "登录流程已失效"));
+        let arm = async {
+            self.call.check()?;
+            let store = self.state.store()?;
+            let fence = self.write_fence()?;
+            let mut tx = store.write(self.ctx, fence).await?;
+            tx.cli_environment_link(d, socket).await?;
+            if op.name != "auth_cancel"
+                && let Some(id) = a["flowId"].as_str()
+                && !tx
+                    .cli_visible_flow(&Flow {
+                        device: d,
+                        socket,
+                        actor: self.actor,
+                        id,
+                    })
+                    .await?
+            {
+                return Err(cli(Code::Conflict, "登录流程已失效"));
+            }
+            tx.sending_for(
+                &attempt,
+                Duration::from_millis(op.deadline_ms as u64 + 5000),
+            )
+            .await?;
+            tx.commit().await?;
+            store.validate(self.ctx, fence).await?;
+            self.call.check()?;
+            if !self
+                .link(d)
+                .is_some_and(|link| link.socket == socket && !link.syncing)
+            {
+                return Err(cli(Code::DeviceOffline, ""));
+            }
+            Ok(())
         }
-        tx.sending_for(
-            &attempt,
-            Duration::from_millis(op.deadline_ms as u64 + 5000),
-        )
-        .await?;
-        tx.commit().await?;
-        store.validate(self.ctx, fence).await
+        .await;
+        if let Err(error) = arm {
+            let row = Receipt {
+                device: d.into(),
+                socket,
+                actor: self.actor.into(),
+                source,
+                name: op.name.into(),
+                engine: op.args["engine"].as_str().map(str::to_owned),
+            };
+            recovery::abort(self, &row).await?;
+            return Err(error);
+        }
+        Ok(())
     }
     pub(super) async fn send(&self, route: &str, v: &Value) -> Result<Value> {
         let mut op = Operation::parse(route, v)?;
@@ -249,14 +238,31 @@ impl Request<'_> {
                     | "harness_upgrade"
             )
         {
-            // Failure to wake has the same public result as an offline computer.
+            // Dirs is a read. Only its offline wake capability needs a fence.
+            // Leave time for the actual RPC and its local settlement.
+            let store = self.state.store()?;
+            let owned;
+            let fence = match self.fence {
+                Some(f) => f,
+                None => {
+                    owned = self.ctx.claim(store, self.call).await?;
+                    &owned
+                }
+            };
+            let wake = Call {
+                deadline: self
+                    .call
+                    .deadline
+                    .min(Instant::now() + Duration::from_secs(45)),
+                cancel: self.call.cancel.child_token(),
+            };
             let _ = crate::domains::devices::Gateway::wake_for_cli(
                 self.state,
                 self.ctx,
-                self.write_fence()?,
+                fence,
                 &self.ctx.request_id().to_string(),
                 dev,
-                self.call,
+                &wake,
             )
             .await;
             self.call.check()?;
@@ -265,23 +271,23 @@ impl Request<'_> {
         let store = self.state.store()?;
         if name == "auth_cancel" {
             let id = text(&v["flowId"], 128)?;
-            let socket = link.as_ref().map(|l| l.socket).unwrap_or_default();
             let mut tx = store.write(self.ctx, self.write_fence()?).await?;
-            tx.cli_reserve_flow(
-                &Flow {
-                    device: dev,
-                    socket,
-                    actor: self.actor,
-                    id,
-                },
-                name,
-                &op.args,
-            )
-            .await?;
+            tx.lock_workflow().await?;
+            let original = tx.cli_cancel_flow(dev, id, self.actor).await?;
             tx.commit().await?;
+            let Some((old, active)) = original else {
+                return Ok(json!({"ok":true}));
+            };
             self.svc
                 .flows
-                .discard(&Key::new(self.ctx.wid(), dev, socket, id));
+                .discard(&Key::new(self.ctx.wid(), dev, old, id));
+            if !active
+                || link
+                    .as_ref()
+                    .is_none_or(|l| l.syncing || !l.has("accounts"))
+            {
+                return Ok(json!({"ok":true}));
+            }
         }
         let Some(link) = link else {
             if name == "git" {
@@ -292,7 +298,37 @@ impl Request<'_> {
         link.ready()?;
         op.negotiate(&link.features)?;
         let source = self.ctx.request_id();
-        self.reserve(source, link.socket, &op).await?;
+        let read = op.read_only();
+        let sensitive = name.starts_with("auth_")
+            || name.starts_with("account_")
+            || name.starts_with("harness_");
+        if read {
+            store
+                .read(self.ctx)
+                .await?
+                .cli_environment_link(dev, link.socket)
+                .await?;
+        } else if let Err(e) = self.reserve(source, link.socket, &op).await {
+            if name == "auth_cancel" && matches!(code(&e), Code::DeviceOffline | Code::Busy) {
+                return Ok(json!({"ok":true}));
+            }
+            return Err(e);
+        }
+        if name == "git" {
+            let fence = self.ctx.claim(store, self.call).await?;
+            let mut audit = store.write(self.ctx, &fence).await?;
+            self.svc
+                .audit
+                .record(
+                    &mut audit,
+                    "cli.git",
+                    "cli_session",
+                    text(&v["key"], 344)?,
+                    json!({"sessionId":self.actor}),
+                )
+                .await?;
+            audit.commit().await?;
+        }
         let engine = op.args["engine"].as_str().map(str::to_owned);
         let refresh = op.args["refresh"] == true;
         let deadline = self
@@ -315,36 +351,36 @@ impl Request<'_> {
                     e
                 }
             }),
-            Err(e) => Err(
-                if name.starts_with("auth_") || name.starts_with("account_") {
-                    cli(code(e), "")
-                } else {
-                    e.clone()
-                },
-            ),
-        };
-        let mut tx = store.write(self.ctx, self.write_fence()?).await?;
-        let changed = tx
-            .cli_settle(dev, source, result.as_ref().err().map(code))
-            .await?;
-        if name == "harness_install" && changed {
-            let mut info = json!({"sessionId":self.actor,"engine":engine,"ok":result.is_ok()});
-            match &result {
-                Ok(h) => info["version"] = h["version"].clone(),
-                Err(e) => info["code"] = json!(code(e)),
+            Err(CoreError::Busy) => Err(CoreError::Busy),
+            // Device diagnostics may contain short tokens or local paths.
+            // Retain only exact, known copy and use the shared CLI messages otherwise.
+            Err(CoreError::Cli {
+                code: Code::Conflict,
+                message,
+            }) if name == "account_remove" && message == "目录与已有账号冲突" => {
+                Err(cli(Code::Conflict, "目录与已有账号冲突"))
             }
-            self.svc
-                .audit
-                .record(&mut tx, "cli.harness_install_result", "device", dev, info)
-                .await?;
+            Err(e) => Err(if sensitive {
+                cli(code(e), "")
+            } else {
+                e.clone()
+            }),
+        };
+        let mut accepted = read;
+        if !read {
+            let row = Receipt {
+                source,
+                device: dev.into(),
+                socket: link.socket,
+                actor: self.actor.into(),
+                name: name.into(),
+                engine: engine.clone(),
+            };
+            accepted = recovery::finish(self, &row, &result).await?;
         }
-        if let Ok(data) = &result
-            && data["accounts"].is_array()
-        {
-            tx.cli_replace_accounts(dev, link.socket, &data["accounts"])
-                .await?;
+        if name == "auth_cancel" {
+            return Ok(json!({"ok":true}));
         }
-        tx.commit().await?;
         if name == "git"
             && let Err(e) = &result
         {
@@ -363,18 +399,19 @@ impl Request<'_> {
         let mut data = result?;
         if let Some(f) = data.get("flow") {
             check(f["flowId"] == v["flowId"])?;
-            return update_flow(self, dev, link.socket, f.clone()).await;
+            let visible = self.flow(dev, text(&f["flowId"], 128)?).await?;
+            if visible["flow"].is_null() {
+                return Err(cli(Code::Conflict, "登录流程已失效"));
+            }
+            return Ok(visible);
         }
-        if data["accounts"].is_array() {
-            self.svc.executor.publish(
-                self.ctx.wid(),
-                dev,
-                json!({"type":"cli.accounts","deviceId":dev,"accounts":data["accounts"]}),
-            )
-        }
-        if (name == "harness_install" || name == "harness_status" && refresh)
+        if accepted
+            && (name == "harness_install" || name == "harness_status" && refresh)
             && let Ok(raw) = raw
             && raw["capability"].is_object()
+            && self
+                .link(dev)
+                .is_some_and(|l| l.socket == link.socket && !l.syncing)
         {
             self.svc.executor.capability(
                 self.ctx.wid(),
@@ -417,50 +454,11 @@ impl Request<'_> {
     }
 }
 
-async fn reconcile(run: &jobs::Run, svc: &Services, row: Receipt) -> Result<()> {
-    let call = Call {
-        deadline: Instant::now() + Duration::from_secs(5),
-        cancel: run.stop.clone(),
-    };
-    let found = timeout_at(
-        call.deadline,
-        svc.executor
-            .receipt(&run.context, &row.device, row.source, &call),
-    )
-    .await;
-    let (status, cap) = match found {
-        Ok(Ok(Some(data))) => {
-            match replies::result(&row.device, &row.name, row.engine.as_deref(), &data) {
-                Ok(_) => (None, data.get("capability").cloned()),
-                Err(CoreError::Cli {
-                    code: Code::CliMissing,
-                    ..
-                }) => (Some(Code::CliMissing), None),
-                Err(_) => (Some(Code::Unknown), None),
-            }
-        }
-        Ok(Err(CoreError::Cli { code, .. })) => (Some(code), None),
-        _ => (Some(Code::Unknown), None),
-    };
-    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-    let changed = tx.cli_settle(&row.device, row.source, status).await?;
-    tx.commit().await?;
-    if changed
-        && row.name == "harness_install"
-        && let Some(c) = cap
-        && let Some(l) = svc.executor.link(run.context.wid(), &row.device)
-        && l.socket == row.socket
-    {
-        svc.executor
-            .capability(run.context.wid(), &row.device, l.socket, c)
-    }
-    Ok(())
-}
 pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: "cli_environment.receipts",
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Cancel,
+    stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
     run: |run| {
         Box::pin(async move {
             let svc = run.state.service::<Services>()?;
@@ -493,3 +491,58 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
         })
     },
 }];
+impl Services {
+    /// D25 calls after detaching a specific socket, including replacement
+    /// by another socket for the same device. Do not revoke newer flows.
+    pub async fn on_disconnect(
+        &self,
+        state: &AppState,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        device: &str,
+        socket: Uuid,
+    ) -> Result<()> {
+        loop {
+            let mut tx = state.store()?.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
+            let closed = tx.cli_disconnect_flows(device, socket).await?;
+            tx.commit().await?;
+            self.flows.disconnected(ctx.wid(), device, socket)?;
+            let more = closed.len() == 64;
+            for flow in closed {
+                self.executor
+                    .publish(ctx.wid(), device, json!({"type":"cli.auth","flow":flow}));
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+    /// D25 calls on a newly synchronized link. Only parked receipt
+    /// lookups for this device are resumed, never their original RPCs.
+    pub async fn on_ready(
+        &self,
+        state: &AppState,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        device: &str,
+        socket: Uuid,
+    ) -> Result<()> {
+        loop {
+            if !self
+                .executor
+                .link(ctx.wid(), device)
+                .is_some_and(|l| l.socket == socket && !l.syncing)
+            {
+                return Err(cli(Code::DeviceOffline, ""));
+            }
+            let mut tx = state.store()?.write(ctx, fence).await?;
+            tx.lock_workflow().await?;
+            let more = tx.cli_rearm(device, socket).await?;
+            tx.commit().await?;
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+}

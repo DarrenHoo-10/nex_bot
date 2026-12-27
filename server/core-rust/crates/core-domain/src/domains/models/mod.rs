@@ -82,6 +82,20 @@ pub trait Links<W, R>: Send + Sync {
         old: Option<&'a str>,
         new: Option<&'a str>,
     ) -> Pending<'a, ()>;
+    /// D08 must bind the authorized operation to the current, unrevoked
+    /// task run. D15 also checks the status and generation before publishing.
+    fn image_task<'a>(&'a self, tx: &'a mut W, operation: &'a str) -> Pending<'a, String>;
+    /// Persist the authorized D08/D14 business result inside the receipt
+    /// transaction. No external I/O. Return a stable, non-secret result id.
+    /// The receipt "models.image.discarded" is reserved for late results.
+    fn save_image<'a>(
+        &'a self,
+        tx: &'a mut W,
+        operation: &'a str,
+        model_id: &'a str,
+        mime: &'a str,
+        bytes: &'a [u8],
+    ) -> Pending<'a, String>;
     fn changed<'a>(&'a self, tx: &'a mut W, change: Change<'a>) -> Pending<'a, ()>;
 }
 pub struct Change<'a> {
@@ -107,6 +121,7 @@ pub enum Action {
     Refresh,
     List,
     Retired,
+    Operations,
 }
 impl Action {
     pub fn check(self, owner: bool) -> Result<()> {

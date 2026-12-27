@@ -581,6 +581,28 @@ SELECT control.attach_legacy_seq('app.conversation_episodes','legacy_seq');
 
 SELECT control.attach_legacy_seq('app.memory_documents','legacy_seq');
 
+SELECT control.register_bot_table('app.memory_documents','清理','D27 清理私有文档、历史和索引，回执引用仅留已删除空行，共享知识按独立归属处理。');
+SELECT control.register_bot_table('app.assistant_core_memory','清理','D27 清理助手专属核心记忆，保留工作区共用内容。');
+SELECT control.register_bot_table('app.assistant_memories','清理','D27 清理助手私有记忆、索引和版本，用户主题只解除引用。');
+SELECT control.register_bot_table('app.assistant_memory_imports','清理','D27 清理该助手未完成的历史导入和游标。');
+SELECT control.register_bot_table('app.assistant_memory_migrations','清理','D27 清理该助手迁移快照及进度。');
+SELECT control.register_bot_table('app.assistant_memory_settings','清理','D27 清理该助手的整理配置和游标。');
+SELECT control.register_bot_table('app.assistant_memory_steps','清理','D27 清理该助手的整理步骤和失败退避记录。');
+SELECT control.register_bot_table('app.assistant_topic_member_scan','清理','D27 清理该助手的主题成员扫描进度。');
+SELECT control.register_bot_table('app.assistant_topic_members','清理','D27 移除该助手的主题成员关联，保留其他助手和用户的独立内容。');
+SELECT control.register_bot_table('app.assistant_topic_moves','清理','D27 清理该助手的主题移动历史。');
+SELECT control.register_bot_table('app.assistant_topic_organize','清理','D27 清理该助手的主题整理进度。');
+SELECT control.register_bot_table('app.assistant_topic_state','清理','D27 清理该助手的主题状态。');
+SELECT control.register_bot_table('app.assistant_topics','清理','D27 清理私有主题和索引，用户主题仅移除指向该助手的引用。');
+SELECT control.register_bot_table('app.assistant_working_notes','清理','D27 清理该助手的工作笔记。');
+SELECT control.register_bot_table('app.conversation_episodes','清理','D27 清理该助手的会话摘要及相关索引。');
+SELECT control.register_bot_table('app.core_memory_receipts','保留','D27 仅保留无正文的核心记忆幂等凭据，防止重复写入。');
+SELECT control.register_bot_table('app.memory_write_receipts','保留','D27 保留文档外键和无正文回执，仅用于幂等及依赖追踪。');
+SELECT control.register_bot_table('app.resident_shortened','清理','D27 清理该助手的常驻主题缩短记录。');
+SELECT control.register_bot_table('app.task_recall','清理','D27 清理该助手的任务召回缓存及来源引用。');
+SELECT control.register_bot_table('app.user_topic_indexed','清理','D27 移除指向该助手的用户主题索引记录。');
+SELECT control.register_bot_table('app.workspace_memories','清理','D27 清理助手私有笔记、索引和版本，保留独立的共用笔记。');
+
 -- Cross-domain FKs for integration (all prefixed by wid):
 -- assistant_memories, assistant_memory_imports/settings/steps, assistant_working_notes,
 -- conversation_episodes and memory_documents.bot_id -> bots.id.

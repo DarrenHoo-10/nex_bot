@@ -4,6 +4,11 @@ use time::{OffsetDateTime, UtcOffset};
 
 mod wording;
 pub use wording::task_failure;
+
+/// Shared publicFailureText for failure fields. Do not pass successful model output here.
+pub fn public_failure_text<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    wording::public_text(value, fallback)
+}
 pub type Result<T> = std::result::Result<T, CoreError>;
 
 /// Dynamic diagnostics, parser messages and database errors do not belong here.
@@ -84,7 +89,8 @@ impl CoreError {
             Self::StaleFence => failure(503, "服务正在重启，请稍后重试", None),
             Self::Busy => failure(503, "", None),
             Self::UnknownEffect | Self::Internal => failure(400, "请求失败", None),
-            Self::MissingService => failure(500, "", None),
+            // A port that is not connected here. Clients may try again later.
+            Self::MissingService => failure(503, "", None),
             Self::Timeout => failure(408, "", None),
             Self::TooLarge => failure(400, "请求过大", None),
             Self::Identity {
