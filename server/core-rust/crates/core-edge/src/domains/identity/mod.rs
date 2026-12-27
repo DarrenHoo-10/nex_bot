@@ -59,7 +59,7 @@ pub use legacy::NodeAccounts;
 mod tests;
 use auth::Resolved;
 pub use auth::{InternalAuth, PublicAuth, job_context};
-pub use provider::ProviderClient;
+pub use provider::{ProviderClient, parse_user_service_secret, user_service_secret_from_env};
 pub use proxy::{Backend, Endpoint, Network};
 
 type ResultResponse = std::result::Result<Response, ApiError>;

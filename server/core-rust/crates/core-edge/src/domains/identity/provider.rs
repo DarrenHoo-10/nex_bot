@@ -267,6 +267,42 @@ pub enum Verified {
     Session(Upstream),
     Choice(Choice),
 }
+/// Parses `NEX_CORE_USER_SERVICE_SECRET` matching legacy `service.ts`:
+/// unset/blank returns `Ok(None)`; otherwise requires at least 32 bytes
+/// (64+ even ASCII hex chars). Never echoes the secret in errors or logs.
+pub fn parse_user_service_secret(
+    raw: Option<&str>,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if raw.len() < 64
+        || !raw.len().is_multiple_of(2)
+        || !raw.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(error(
+            500,
+            "NEX_CORE_USER_SERVICE_SECRET 必须是至少 32 字节的十六进制密钥",
+        ));
+    }
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(raw.len() / 2));
+    for pair in raw.as_bytes().chunks_exact(2) {
+        let s = std::str::from_utf8(pair).map_err(|_| CoreError::Invalid)?;
+        let byte = u8::from_str_radix(s, 16).map_err(|_| CoreError::Invalid)?;
+        out.push(byte);
+    }
+    Ok(Some(out))
+}
+
+pub fn user_service_secret_from_env() -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    let raw = std::env::var("NEX_CORE_USER_SERVICE_SECRET")
+        .ok()
+        .map(zeroize::Zeroizing::new);
+    parse_user_service_secret(raw.as_deref().map(String::as_str)).inspect_err(|_| {
+        eprintln!("D02 invalid NEX_CORE_USER_SERVICE_SECRET: expected at least 32-byte hex");
+    })
+}
+
 pub struct ProviderClient {
     pub(super) base: String,
     client: Client,
@@ -290,13 +326,17 @@ impl ProviderClient {
             offers: tokio::sync::Mutex::new((0, json!({}))),
         })
     }
+    pub fn from_env() -> Result<Self> {
+        let secret = user_service_secret_from_env()?;
+        Self::new(secret.as_deref().map(Vec::as_slice))
+    }
     /// Only the explicit isolated deployment can substitute a local issuer.
     #[cfg(feature = "local-compose")]
-    pub(crate) fn loopback(addr: std::net::SocketAddr) -> Result<Self> {
+    pub(crate) fn loopback(addr: std::net::SocketAddr, secret: Option<&[u8]>) -> Result<Self> {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(CoreError::Invalid);
         }
-        let mut client = Self::new(None)?;
+        let mut client = Self::new(secret)?;
         client.base = format!("http://{addr}");
         Ok(client)
     }
@@ -765,5 +805,109 @@ mod tests {
                 assert_eq!(response.code, Some("identity_unavailable"))
             }
         }
+    }
+
+    #[test]
+    fn user_service_secret_parser_matches_legacy_and_never_echoes_secret() {
+        assert!(parse_user_service_secret(None).unwrap().is_none());
+        assert!(parse_user_service_secret(Some("")).unwrap().is_none());
+        assert!(parse_user_service_secret(Some("  \t\n ")).unwrap().is_none());
+
+        let hex32 = "0123456789abcdefABCDEF0123456789".repeat(2);
+        let parsed = parse_user_service_secret(Some(&format!("  {hex32}\n")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.len(), 32);
+        assert_eq!(parsed[0], 0x01);
+        assert_eq!(parsed[8], 0xab);
+        assert!(ProviderClient::new(Some(&parsed)).unwrap().attested());
+        assert!(!ProviderClient::new(None).unwrap().attested());
+
+        let hex48 = "ab".repeat(48);
+        assert_eq!(
+            parse_user_service_secret(Some(&hex48))
+                .unwrap()
+                .unwrap()
+                .len(),
+            48
+        );
+
+        let too_short = "ab".repeat(31);
+        let odd_len = format!("{}a", "ab".repeat(32));
+        let non_hex = format!("zz{}", "ab".repeat(31));
+        for bad in [&too_short, &odd_len, &non_hex] {
+            let err = parse_user_service_secret(Some(bad)).unwrap_err();
+            assert!(!err.public().message.contains(bad.as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_client_signs_post_when_secret_is_configured_and_omits_when_unset() {
+        use axum::{Json, Router, routing::post};
+        let secret = parse_user_service_secret(Some(&"42".repeat(32)))
+            .unwrap()
+            .unwrap();
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<(
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>::new()));
+        let seen = captured.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                PASSWORD,
+                post(move |headers: HeaderMap| {
+                    let seen = seen.clone();
+                    async move {
+                        let get = |k: &str| {
+                            headers
+                                .get(k)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned)
+                        };
+                        seen.lock().await.push((
+                            get("x-nexbot-client-ip"),
+                            get("x-nexbot-client-timestamp"),
+                            get("x-nexbot-client-signature"),
+                        ));
+                        Json(json!({"ok": true}))
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client_ip: IpAddr = "198.51.100.7".parse().unwrap();
+        let mut attested = ProviderClient::new(Some(&secret)).unwrap();
+        attested.base = format!("http://{addr}");
+        assert!(attested.attested());
+        attested
+            .request(PASSWORD, Some(&json!({})), None, Some(client_ip))
+            .await
+            .unwrap();
+
+        let mut plain = ProviderClient::new(None).unwrap();
+        plain.base = format!("http://{addr}");
+        assert!(!plain.attested());
+        plain
+            .request(PASSWORD, Some(&json!({})), None, Some(client_ip))
+            .await
+            .unwrap();
+
+        let rows = captured.lock().await;
+        assert_eq!(rows.len(), 2);
+        let (ip, ts, sig) = &rows[0];
+        assert_eq!(ip.as_deref(), Some("198.51.100.7"));
+        let ts = ts.as_deref().unwrap();
+        let expected_msg = format!("nexbot-client-v1\nPOST\n{PASSWORD}\n198.51.100.7\n{ts}");
+        let expected_sig = URL_SAFE_NO_PAD.encode(hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, &secret),
+            expected_msg.as_bytes(),
+        ));
+        assert_eq!(sig.as_deref(), Some(expected_sig.as_str()));
+        assert_eq!(rows[1], (None, None, None));
+        server.abort();
     }
 }

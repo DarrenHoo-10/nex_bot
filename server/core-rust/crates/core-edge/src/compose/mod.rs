@@ -201,11 +201,12 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     let verifier = deletion::open(&c.protection, c.cut_id)
         .inspect_err(|_| eprintln!("D02 cannot open protected deletion receipts"))?;
     let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
+    let user_service_secret = identity::user_service_secret_from_env()?;
     let gateway = Arc::new(Gateway::new(
         store,
         job,
         network,
-        ProviderClient::loopback(c.issuer)?,
+        ProviderClient::loopback(c.issuer, user_service_secret.as_deref().map(Vec::as_slice))?,
         vault,
         (&c.core_id, &c.origin),
         Bindings {
