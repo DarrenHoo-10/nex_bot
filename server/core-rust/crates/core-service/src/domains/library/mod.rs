@@ -28,6 +28,8 @@ use std::{
 mod cli;
 mod commands;
 mod organizer;
+mod sources;
+pub use sources::LibrarySources;
 mod regroup;
 mod worker;
 use commands::CommandReply;
@@ -660,4 +662,4 @@ pub async fn can_notify(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

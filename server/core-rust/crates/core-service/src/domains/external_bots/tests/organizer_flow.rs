@@ -103,8 +103,8 @@ async fn library_queue_worker_http_read_and_concurrent_duplicate_answers() {
         let state=AppState::new(CancellationToken::new(), Config {core_id:"fixture".into(),now:SystemTime::now},
             store.clone(),Arc::new(Owner(db.wid,Principal::ExternalBot("b".into()))))
             .with_service(VaultKey::from_root(&[9;32],None).unwrap())
-            .with_service(External{reader:Box::new(Fake{connected:true}),port:Box::new(Fake{connected:true}),transport:Box::new(Fake{connected:true}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
-        let workers=Workers(Box::new(Fake{connected:true})).with_external(state.service::<External>().unwrap(),|lane|(lane=="matters").then(||"b".into()));
+            .with_service(External{reader:Box::new(Fake::new(true)),port:Box::new(Fake::new(true)),transport:Box::new(Fake::new(true)),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
+        let workers=Workers(Box::new(Fake::new(true))).with_external(state.service::<External>().unwrap(),|lane|(lane=="matters").then(||"b".into()));
         let w=&*workers.0;
         assert!(w.organized("matters") && !w.organized("library:other"));
         let mut tx=store.write(&ctx,&fence).await.unwrap();
@@ -163,15 +163,15 @@ async fn unbound_organizer_selects_model_before_any_request_is_reserved() {
         )
         .await;
         let ext = Arc::new(External {
-            reader: Box::new(Fake { connected: false }),
-            port: Box::new(Fake { connected: false }),
-            transport: Box::new(Fake { connected: false }),
+            reader: Box::new(Fake::new(false)),
+            port: Box::new(Fake::new(false)),
+            transport: Box::new(Fake::new(false)),
             origin: String::new(),
             groups: None,
             signals: Signals::default(),
         });
-        let workers = Workers(Box::new(Fake { connected: false }))
-            .with_external(ext.clone(), |_| Some("b".into()));
+        let workers =
+            Workers(Box::new(Fake::new(false))).with_external(ext.clone(), |_| Some("b".into()));
         let w = &*workers.0;
         assert!(!w.organized("matters"));
         assert!(!w.organized("library:b"));
@@ -216,4 +216,137 @@ async fn unbound_organizer_selects_model_before_any_request_is_reserved() {
         assert_eq!(count, 0);
     })
     .await
+}
+
+#[tokio::test]
+async fn actual_library_material_apply_review_and_replay() {
+    for mode in [
+        "matter",
+        "chapter",
+        "group",
+        "changed",
+        "forgotten",
+        "before-read",
+        "mid-write",
+        "fallback",
+    ] {
+        isolated(move |db|async move{
+            use crate::domains::library::{self,tests::synthetic_page};
+            use std::sync::atomic::{AtomicBool,Ordering};
+            let store=db.store().await;
+            let ctx=context(db.wid,Principal::Job(organizer::JOB.into())).await;
+            let fence=ctx.claim(&store,&call()).await.unwrap();
+            let token=sha("nbext_fixture");
+            db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'b','local-owner','active','test');
+                INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,checkin_every_minutes,last_seen_at,created_at,updated_at)
+                VALUES(app.current_wid(),'b','muse','{token}',5,extract(epoch FROM clock_timestamp())*1000,1,1);
+                INSERT INTO app.library_settings VALUES(app.current_wid(),1,false,true,0)")).await;
+            if mode=="group" {
+                db.seed(&store,&ctx,&fence,"INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
+                    INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+                    SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['a','b']) k;
+                    INSERT INTO app.matter_pages SELECT wid,id,id,'[]','',false,1,'[]','[]',1,'{}',1 FROM app.kb_books").await;
+            }
+            let (services,workers)=library::tests::organizer_fixture(mode);
+            let state=AppState::new(CancellationToken::new(), Config {core_id:"fixture".into(),now:SystemTime::now},
+                store.clone(),Arc::new(Owner(db.wid,Principal::ExternalBot("b".into()))))
+                .with_service(VaultKey::from_root(&[9;32],None).unwrap()).with_service(services);
+            let changed=Arc::new(AtomicBool::new(false));
+            let choice=changed.clone();
+            let sources=Arc::new(library::LibrarySources::new(state.service().unwrap(),Arc::new(workers),move |_|Some(if choice.load(Ordering::SeqCst){"other"}else{"b"}.into())));
+            let state=state.with_service(External{reader:Box::new(Fake::new(true)),port:Box::new(Fake{connected:true,library:Some(sources.clone())}),transport:Box::new(Fake::new(true)),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
+            let workers=sources.workers(state.service().unwrap());
+            let state=state.with_service(workers);
+            let job=||jobs::Run{state:state.clone(),context:ctx.clone(),fence:fence.clone(),stop:CancellationToken::new(),phase:jobs::Phase::Recover};
+            let app=crate::router(state.clone());
+            let http=async |method:&str,path:&str,value:Value|{
+                let response=app.clone().oneshot(Http::builder().method(method).uri(path)
+                    .header("authorization","Bearer nbext_fixture")
+                    .body(Body::from(if value.is_null(){String::new()}else{value.to_string()})).unwrap()).await.unwrap();
+                let status=response.status();
+                let result:Value=serde_json::from_slice(&to_bytes(response.into_body(),65536).await.unwrap()).unwrap();
+                assert_eq!(status,200,"{mode} {method} {path}");
+                result
+            };
+            let name=if mode=="chapter"{"library.drafts"}else{"library.matters"};
+            let run=library::JOBS.iter().find(|j|j.name==name).unwrap().run;
+            for round in 0..if mode=="chapter"{2}else{1} {
+                run(job()).await.unwrap();
+                db.seed(&store,&ctx,&fence,"UPDATE app.organizer_state SET gather_at=0").await;
+                (JOBS.iter().find(|j|j.name==organizer::JOB).unwrap().run)(job()).await.unwrap();
+                let inbox=http("GET","/api/ext/v1/inbox",Value::Null).await;
+                let chat=get_chat(&inbox);
+                let path=format!("/api/ext/v1/chats/task%3A{}/messages",&chat[5..]);
+                if mode=="before-read" {
+                    db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1").await;
+                    let response=http("GET",&path,Value::Null).await;
+                    assert_eq!(response["messages"],json!([]));
+                    break;
+                }
+                let material=http("GET",&path,Value::Null).await.to_string();
+                let expected=match mode { "group"=>"合成事项","chapter" if round==1=>"合成草稿","chapter"=>"概述",_=>"采用试验数据" };
+                assert!(material.contains(expected),"source {mode} {round}");
+                if mode=="chapter" {assert!(material.contains("甲") && material.contains("乙"));}
+                if mode=="changed"{changed.store(true,Ordering::SeqCst);}
+                if mode=="forgotten"{db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1").await;}
+                if mode=="matter"{
+                    let bad=http("POST",&path,json!({"text":{"results":{"1":{"pages":[{"action":"create"}]}}}})).await;
+                    assert_eq!(bad["ok"],false);
+                    assert!(bad["errors"][0].as_str().unwrap().contains("第 1 页"));
+                }
+                let answer=match mode {
+                    "chapter" if round==0=>json!({"sections":[{"paragraphs":[{"text":"合成草稿","refs":[1,2]}]}]}),
+                    "chapter"=>json!({"supported":true}),
+                    "group"=>json!({"items":[{"id":"1","project":"target"},{"id":"2","project":"target"}]}),
+                    _=>json!({"pages":(0..10).map(synthetic_page).collect::<Vec<_>>(),"notStored":"raw-response-marker"})
+                };
+                // A waiting sorting range releases the unrelated matters
+                // lane. D22 gathers both requests into this task in order.
+                let input=match mode {
+                    "fallback"=>json!({"text":{"skip":[1]}}),
+                    "group"=>{
+                        assert!(material.contains("采用试验数据"));
+                        json!({"text":{"results":{"1":answer,"2":{"pages":[]}}}})
+                    }
+                    _=>json!({"text":{"results":{"1":answer}}}),
+                };
+                let first=http("POST",&path,input.clone()).await;
+                assert_eq!(first["done"],true,"{mode} {round} remaining={} issues={}",first["remaining"],first["errors"]);
+                if !matches!(mode,"forgotten"|"changed"){
+                    assert_eq!(first,http("POST",&path,input).await);
+                }
+            }
+            let status:String=sqlx::query_scalar("SELECT status FROM app.organizer_requests ORDER BY serial DESC LIMIT 1").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(status,match mode{"changed"|"forgotten"|"before-read"=>"dropped","fallback"=>"skipped",_=>"accepted"},"{mode}");
+            if mode=="chapter"{
+                let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_drafts WHERE ciphertext IS NOT NULL AND review_cipher=''").fetch_one(&db.admin).await.unwrap();
+                assert_eq!(n,1);
+            } else {
+                if mode=="matter" {
+                    let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(count,8);
+                }
+                if mode=="group"{
+                    let placed:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key='target'").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(placed,2,"the first slice must be part of the D22 submission");
+                }
+                if mode=="mid-write"{
+                    let staged:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(staged,1);
+                    db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1").await;
+                    let remaining:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(remaining,0);
+                }
+                run(job()).await.unwrap();
+                let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key IN ('repo','target')").fetch_one(&db.admin).await.unwrap();
+                assert_eq!(count,match mode{"matter"=>10,"mid-write"=>8,"group"=>2,"fallback"=>1,_=>0},"{mode}");
+                let pending:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
+                assert_eq!(pending,0,"{mode}");
+            }
+            let raw:String=sqlx::query_scalar("SELECT json_agg(r)::text FROM app.organizer_requests r").fetch_one(&db.admin).await.unwrap();
+            assert!(!raw.contains("raw-response-marker")&&!raw.contains("采用试验数据"));
+        }).await
+    }
 }

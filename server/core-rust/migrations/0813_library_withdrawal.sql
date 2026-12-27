@@ -186,6 +186,9 @@ BEGIN
     END IF;
 
     IF cardinality(retired)>0 THEN
+      IF to_regclass('app.library_actions') IS NOT NULL THEN
+        DELETE FROM app.library_actions WHERE wid=w AND documents && retired;
+      END IF;
       DELETE FROM app.library_reading r USING unnest(retired) k
         WHERE r.wid=w AND r.source_ref='document:'||k;
       -- Collect both legacy and wiki chapter keys before removing the catalog.

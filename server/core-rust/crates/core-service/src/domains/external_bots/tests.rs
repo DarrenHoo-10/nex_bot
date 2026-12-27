@@ -66,6 +66,15 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 struct Fake {
     connected: bool,
+    library: Option<Arc<crate::domains::library::LibrarySources>>,
+}
+impl Fake {
+    fn new(connected: bool) -> Self {
+        Self {
+            connected,
+            library: None,
+        }
+    }
 }
 impl RequestAuth for Owner {
     fn authorize<'a>(
@@ -224,7 +233,10 @@ impl<T: Send> ExternalReader<T> for Fake {
     }
 }
 impl Runtime<PgWrite> for Fake {
-    fn organizer(&self, _: organizer::Domain) -> Option<&dyn organizer::Sources<PgWrite>> {
+    fn organizer(&self, domain: organizer::Domain) -> Option<&dyn organizer::Sources<PgWrite>> {
+        if let Some(library) = &self.library {
+            return (domain == organizer::Domain::Library).then_some(library.as_ref());
+        }
         self.connected.then_some(self)
     }
     fn directory<'a>(&'a self, _: &'a mut PgWrite, _: Directory<'a>) -> Pending<'a, ()> {
@@ -326,9 +338,9 @@ async fn protected_routes_long_poll_revocation_and_mcp() {
         )
         .with_service(VaultKey::from_root(&[9; 32], None).expect("key"))
         .with_service(External {
-            port: Box::new(Fake { connected: true }),
-            reader: Box::new(Fake { connected: true }),
-            transport: Box::new(Fake { connected: true }),
+            port: Box::new(Fake::new(true)),
+            reader: Box::new(Fake::new(true)),
+            transport: Box::new(Fake::new(true)),
             origin: "https://test.example".into(),
             groups: None,
             signals: Signals::default(),
@@ -638,7 +650,7 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                 let stop = CancellationToken::new();
                 let state=AppState::new(CancellationToken::new(),Config{core_id:"fixture".into(),now:SystemTime::now},store.clone(),Arc::new(Owner(db.wid,actor.clone())))
                     .with_service(VaultKey::from_root(&[9;32],None).unwrap())
-                    .with_service(External{reader:Box::new(Fake{connected:true}),port:Box::new(Fake{connected:true}),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1,fail_dns,redirect,revoke: if revoke && stage==2 {
+                    .with_service(External{reader:Box::new(Fake::new(true)),port:Box::new(Fake::new(true)),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1,fail_dns,redirect,revoke: if revoke && stage==2 {
                         let args=(db.clone(),store.clone(),ctx.clone(),fence.clone());
                         Some(Box::new(move || {
                             let (db,store,ctx,fence)=args.clone();
@@ -710,9 +722,9 @@ async fn policy_failure_is_terminal_bad_envelopes_are_isolated_and_literals_bypa
         )
         .with_service(VaultKey::from_root(&[9; 32], None).expect("key"))
         .with_service(External {
-            port: Box::new(Fake { connected: true }),
-            reader: Box::new(Fake { connected: true }),
-            transport: Box::new(Fake { connected: true }),
+            port: Box::new(Fake::new(true)),
+            reader: Box::new(Fake::new(true)),
+            transport: Box::new(Fake::new(true)),
             origin: "https://test.example".into(),
             groups: None,
             signals: Signals::default(),

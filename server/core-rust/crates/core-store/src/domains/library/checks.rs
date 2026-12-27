@@ -32,6 +32,7 @@ impl<M: Send> PgTx<M> {
             ("message", "message", "id"),
             ("conversation", "conversations", "id"),
             ("episode", "conversation_episodes", "id"),
+            ("turn", "cli_agent_turns", "turn_id"),
         ];
         let available:HashSet<String>=sqlx::query_scalar::<_,String>(
             "SELECT relname::text FROM pg_class WHERE relnamespace='app'::regnamespace AND relname::text=ANY($1)")

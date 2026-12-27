@@ -309,6 +309,9 @@ fn delivery(reply: Result<Answer>) -> Result<Answer> {
         other => other,
     }
 }
+pub(super) fn chapter_data(c: &shelf::Chapter) -> Value {
+    json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()})
+}
 /// Resume the exact stage of a draft. Never re-enqueue composition just to
 /// reconstruct a review candidate. It is encrypted with the draft ticket.
 pub(super) async fn draft_step(
@@ -332,7 +335,7 @@ pub(super) async fn draft_step(
         Ok(())
     };
     let bot = string(&c.material["composeBot"]);
-    let mut data = json!({"title":c.title,"sources":c.sources.iter().enumerate().map(|(i,s)|json!({"ref":i+1,"origin":s["origin"],"content":s["content"]})).collect::<Vec<_>>()});
+    let mut data = chapter_data(c);
     let (mut saved, mut review) = tx.library_draft_flight(&c.id, ticket).await?;
     if !review.is_empty() {
         data["draft"] = svc.cipher.decrypt_json(&review)?;
@@ -404,6 +407,17 @@ pub(super) async fn draft_step(
         }
         match answer {
             Answer::Pending => {
+                if f.external && !resumed {
+                    super::sources::bind(
+                        tx,
+                        &mut f,
+                        bot,
+                        &instruction,
+                        &data,
+                        dependencies(c, bot),
+                    )
+                    .await?;
+                }
                 f.defer(at);
                 tx.library_wait_draft(&c.id, ticket, &f, &review).await?;
                 return Ok(None);
@@ -562,6 +576,10 @@ pub(super) async fn dispatch(
     if f.external {
         match delivery(w.0.inbox(tx, request()).await)? {
             Answer::Failed | Answer::Unavailable => f.external = false,
+            Answer::Pending => {
+                super::sources::bind(tx, f, bot, &instruction, data, vec![]).await?;
+                return Ok(Answer::Pending);
+            }
             other => return Ok(other),
         }
     }
@@ -818,10 +836,29 @@ async fn loose_candidates(
     Ok(ids)
 }
 
-fn source_hash(bot: &str, batch: &Batch) -> String {
+pub(super) fn source_hash(bot: &str, batch: &Batch) -> String {
     hash(&json!([bot, batch.project, batch.turns]).to_string())
 }
 
+pub(super) fn project_names(fresh: &Inventory, svc: &Services) -> Vec<String> {
+    fresh
+        .books
+        .iter()
+        .filter(|b| projects::visible(fresh, b))
+        .map(projects::name)
+        .chain(
+            fresh
+                .source
+                .repositories
+                .iter()
+                .take(40)
+                .map(String::as_str),
+        )
+        .filter(|s| *s != "日常" && !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s))
+        .take(60)
+        .map(String::from)
+        .collect()
+}
 async fn organize(
     tx: &mut PgWrite,
     svc: &Services,
@@ -833,6 +870,11 @@ async fn organize(
 ) -> Result<Outcome> {
     let mut flight = c.flight.clone().unwrap_or_default();
     let mut reply = None;
+    if flight.prepared {
+        return super::sources::resume(tx, svc, w, fresh, c, flight, at)
+            .await
+            .map(|more| if more { Outcome::More } else { Outcome::Idle });
+    }
     if c.flight.is_some() {
         let answer = poll(tx, w, &mut flight).await?;
         if matches!(answer, Answer::Pending) {
@@ -933,27 +975,7 @@ async fn organize(
             related.retain(|p| seen.insert(&p.slug));
         }
         let pages = if loose { &related } else { &all };
-        let names = loose.then(|| {
-            fresh
-                .books
-                .iter()
-                .filter(|b| projects::visible(fresh, b))
-                .map(projects::name)
-                .chain(
-                    fresh
-                        .source
-                        .repositories
-                        .iter()
-                        .take(40)
-                        .map(String::as_str),
-                )
-                .filter(|s| {
-                    *s != "日常" && !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s)
-                })
-                .take(60)
-                .map(String::from)
-                .collect()
-        });
+        let names = loose.then(|| project_names(fresh, svc));
         let Some(data) = prompts::model_input(
             &batch.turns,
             pages,
@@ -992,6 +1014,20 @@ async fn organize(
             started: at,
             end,
             source_hash: source_hash(&c.bot, &batch),
+            turn_ids: batch
+                .turns
+                .iter()
+                .map(|t| string(&t["turnId"]).to_owned())
+                .collect(),
+            detail_ids: array(&data["details"])
+                .iter()
+                .filter_map(|v| {
+                    pages
+                        .iter()
+                        .find(|p| v["slug"] == p.slug)
+                        .map(|p| p.id.clone())
+                })
+                .collect(),
             pages: pages
                 .iter()
                 .filter(|p| shown.contains(p.slug.as_str()))

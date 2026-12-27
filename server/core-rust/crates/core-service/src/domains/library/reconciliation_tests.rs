@@ -299,7 +299,7 @@ async fn dropped_external_input_releases_the_original_cursor_without_model_fallb
     }).await;
 }
 
-fn topics() -> Vec<Value> {
+pub(super) fn topics() -> Vec<Value> {
     (0..10).map(|i| json!({
         "composeBot":"b",
         "item":{"id":format!("memory:{i}"),"kind":"topic","scope":"workspace","title":format!("主题{i}"),"content":"试验"},

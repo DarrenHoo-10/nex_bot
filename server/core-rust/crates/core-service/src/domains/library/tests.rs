@@ -128,6 +128,7 @@ struct IndexFixture {
     reject_merge: bool,
     locked_members: Option<Vec<(String, i64)>>,
     require_read_search: bool,
+    compose_bot: Option<String>,
 }
 
 #[derive(Default, Clone)]
@@ -294,8 +295,10 @@ impl<T: Send> Sources<T> for Memory {
                 })
                 .collect();
             let materials = self.6.lock().unwrap().materials.clone();
+            let compose_bot = self.6.lock().unwrap().compose_bot.clone();
             Ok(Snapshot {
                 materials,
+                compose_bot,
                 workspace: "w".into(),
                 owner_user_id: "local-owner".into(),
                 enabled: true,
@@ -1299,7 +1302,7 @@ async fn regroup_merges_only_eligible_copies_and_reassigns_notes() {
     }).await
 }
 
-fn synthetic_page(i: usize) -> Value {
+pub(crate) fn synthetic_page(i: usize) -> Value {
     json!({"action":"create","slug":format!("page-{i}"),"title":format!("有效事项{i}"),"conclusion":"用户已定","aliases":[],"open":"","ongoing":false,"facts":[{"text":"采用试验数据","turns":["T1"],"label":"用户定","quote":"采用试验数据","section":"已定的"}]})
 }
 
@@ -1529,4 +1532,38 @@ async fn deleted_matter_titles_and_slugs_block_automatic_creation_only() {
         tx.commit().await.unwrap();
         assert!(m.0.lock().unwrap().iter().any(|(_,p)|p.title=="有效事项2"));
     }).await
+}
+
+pub(crate) fn organizer_fixture(mode: &str) -> (Services, Workers) {
+    let m = Memory::default();
+    if mode == "chapter" {
+        m.6.lock().unwrap().materials =
+            reconciliation_tests::topics().into_iter().take(1).collect();
+    } else if mode == "group" {
+        m.6.lock().unwrap().compose_bot = Some("b".into());
+        for key in ["a", "b"] {
+            m.0.lock().unwrap().push((
+                key.into(),
+                Page {
+                    id: key.into(),
+                    slug: format!("page-{key}"),
+                    version: 1,
+                    title: "合成事项".into(),
+                    content: "正文".into(),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    (
+        Services {
+            reader: Box::new(m.clone()),
+            memory: Box::new(m.clone()),
+            cipher: WorkspaceCipher::from_root(&[42; 32], None).unwrap(),
+            retrieval: Box::new(m.clone()),
+            reminders: Box::new(m.clone()),
+            publisher: Box::new(m),
+        },
+        Workers(Box::new(Model::default())),
+    )
 }

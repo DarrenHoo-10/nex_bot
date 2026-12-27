@@ -13,6 +13,82 @@ fn merge_stamp(book: &Book) -> String {
     hash(&json!([book.id, book.version, book.project_key, book.title, members]).to_string())
 }
 
+pub(super) fn group_prompt(
+    inv: &Inventory,
+    svc: &Services,
+    pages: &[(&Page, &str, bool)],
+) -> (
+    Value,
+    HashMap<String, usize>,
+    std::collections::BTreeMap<String, String>,
+) {
+    let safe = |s: &str| !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s);
+    let moving = pages
+        .iter()
+        .map(|v| v.0.id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    let mut counts_by_key = HashMap::new();
+    let mut projects = vec![];
+    for b in inv.books.iter().filter(|b| projects::visible(inv, b)) {
+        let key = b.project_key.as_deref().unwrap();
+        if key == "日常"
+            || !safe(key)
+            || inv
+                .source
+                .folder_targets
+                .get(key)
+                .is_some_and(|t| projects::loose_targets(t))
+        {
+            continue;
+        }
+        let titles = b
+            .pages
+            .iter()
+            .filter(|p| p.matter.is_some() && !moving.contains(p.id.as_str()) && safe(&p.title))
+            .map(|p| &p.title)
+            .collect::<Vec<_>>();
+        counts_by_key.insert(key.to_owned(), titles.len());
+        let mut v = json!({"key":key,"titles":titles.into_iter().take(5).collect::<Vec<_>>()});
+        let name = projects::name(b);
+        if name != key && safe(name) {
+            v["name"] = json!(name)
+        }
+        projects.push(v)
+    }
+    projects.extend(
+        inv.source
+            .repositories
+            .iter()
+            .filter(|s| safe(s))
+            .take(40)
+            .map(|key| json!({"key":key})),
+    );
+    let items = pages
+        .iter()
+        .enumerate()
+        .map(|(i, (p, key, loose))| {
+            let mut v = json!({"id":(i+1).to_string(),"title":p.title,"conclusion":p.summary});
+            if !loose {
+                v["from"] = json!(key)
+            }
+            v
+        })
+        .collect::<Vec<_>>();
+    let merge_books = inv
+        .books
+        .iter()
+        .filter(|b| projects::visible(inv, b))
+        .filter(|b| {
+            b.project_key
+                .as_ref()
+                .is_some_and(|key| counts_by_key.contains_key(key))
+        })
+        .map(|b| (b.id.clone(), merge_stamp(b)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let data = json!({"projects":projects,"items":items});
+    (data, counts_by_key, merge_books)
+}
+
 /// Only imported books that still carry their folder name may be regrouped.
 /// Model requests expose titles and conclusions with transient numbered IDs.
 /// Any new project needs at least two votes from distinct live pages.
@@ -86,75 +162,13 @@ pub(super) async fn regroup(
     pages.sort_by_key(|v| &v.0.id);
     let done = pages.len() <= 150;
     pages.truncate(150);
-    let moving = pages
-        .iter()
-        .map(|v| v.0.id.as_str())
-        .collect::<std::collections::HashSet<_>>();
-    let mut counts_by_key = HashMap::new();
-    let mut projects = vec![];
-    for b in inv.books.iter().filter(|b| projects::visible(inv, b)) {
-        let key = b.project_key.as_deref().unwrap();
-        if key == "日常"
-            || !safe(key)
-            || inv
-                .source
-                .folder_targets
-                .get(key)
-                .is_some_and(|t| projects::loose_targets(t))
-        {
-            continue;
-        }
-        let titles = b
-            .pages
-            .iter()
-            .filter(|p| p.matter.is_some() && !moving.contains(p.id.as_str()) && safe(&p.title))
-            .map(|p| &p.title)
-            .collect::<Vec<_>>();
-        counts_by_key.insert(key.to_owned(), titles.len());
-        let mut v = json!({"key":key,"titles":titles.into_iter().take(5).collect::<Vec<_>>()});
-        let name = projects::name(b);
-        if name != key && safe(name) {
-            v["name"] = json!(name)
-        }
-        projects.push(v)
-    }
-    projects.extend(
-        inv.source
-            .repositories
-            .iter()
-            .filter(|s| safe(s))
-            .take(40)
-            .map(|key| json!({"key":key})),
-    );
+    let (data, counts_by_key, merge_books) = group_prompt(inv, svc, &pages);
     if state.flight.is_none()
         && pages.is_empty()
-        && (!state.cursor.is_empty() || former_count < 2 || projects.len() < 2)
+        && (!state.cursor.is_empty() || former_count < 2 || array(&data["projects"]).len() < 2)
     {
         return finish(tx, svc, inv, state.since, at, &reserved).await;
     }
-    let items = pages
-        .iter()
-        .enumerate()
-        .map(|(i, (p, key, loose))| {
-            let mut v = json!({"id":(i+1).to_string(),"title":p.title,"conclusion":p.summary});
-            if !loose {
-                v["from"] = json!(key)
-            }
-            v
-        })
-        .collect::<Vec<_>>();
-    let merge_books = inv
-        .books
-        .iter()
-        .filter(|b| projects::visible(inv, b))
-        .filter(|b| {
-            b.project_key
-                .as_ref()
-                .is_some_and(|key| counts_by_key.contains_key(key))
-        })
-        .map(|b| (b.id.clone(), merge_stamp(b)))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let data = json!({"projects":projects,"items":items});
     let stamp = json!([
         state.since,
         state.cursor,
@@ -189,7 +203,11 @@ pub(super) async fn regroup(
         flight = current();
         dispatch(tx, w, &bot, &data, &stamp, &mut flight).await?
     } else {
-        let result = poll(tx, w, &mut flight).await?;
+        let result = if flight.prepared {
+            super::sources::placement(tx, svc, &flight).await?
+        } else {
+            poll(tx, w, &mut flight).await?
+        };
         match result {
             Answer::Pending => Answer::Pending,
             Answer::Dropped => {
@@ -245,6 +263,47 @@ pub(super) async fn regroup(
         }
         _ => json!({"items":[]}),
     };
+    apply_plan(
+        tx,
+        svc,
+        inv,
+        flight,
+        at,
+        Grouping {
+            counts_by_key,
+            merge_books,
+            reserved,
+        },
+        reply,
+    )
+    .await
+}
+
+pub(super) struct Grouping {
+    pub counts_by_key: HashMap<String, usize>,
+    pub merge_books: std::collections::BTreeMap<String, String>,
+    pub reserved: std::collections::HashSet<String>,
+}
+
+/// Both the initial D22 submission and later D26 slices go through these
+/// membership, alias and per-page checks. Only unvisited work needs a draft.
+pub(super) async fn apply_plan(
+    tx: &mut PgWrite,
+    svc: &Services,
+    inv: &mut Inventory,
+    mut flight: Flight,
+    at: i64,
+    group: Grouping,
+    reply: Value,
+) -> Result<bool> {
+    let Grouping {
+        counts_by_key,
+        merge_books,
+        reserved,
+    } = group;
+    let safe = |s: &str| !svc.memory.looks_secret(s) && !svc.memory.permission_memory(s);
+    let held = |b: &Book| b.pages.iter().any(|p| reserved.contains(&p.id));
+    let since = flight.end.0;
     let digest = hash(&reply.to_string());
     if !flight.result_hash.is_empty() && flight.result_hash != digest {
         flight.park();
@@ -258,7 +317,7 @@ pub(super) async fn regroup(
     let live = inv
         .books
         .iter()
-        .filter(|b| projects::visible(inv, b) && projects::former(b, state.since))
+        .filter(|b| projects::visible(inv, b) && projects::former(b, since))
         .flat_map(|b| {
             b.pages
                 .iter()
@@ -322,8 +381,7 @@ pub(super) async fn regroup(
         if keys.iter().any(|key| !unchanged(string(key))) {
             continue;
         }
-        let Some((first, others)) =
-            projects::copies_to_merge(inv, &keys, state.since, &counts_by_key)
+        let Some((first, others)) = projects::copies_to_merge(inv, &keys, since, &counts_by_key)
         else {
             continue;
         };
@@ -457,7 +515,7 @@ pub(super) async fn regroup(
         return Ok(false);
     }
     if flight.range_key.is_empty() && flight.last && total == 0 {
-        return finish(tx, svc, inv, state.since, at, &reserved).await;
+        return finish(tx, svc, inv, since, at, &reserved).await;
     }
     tx.library_finish_sort(&flight, at).await?;
     Ok(true)

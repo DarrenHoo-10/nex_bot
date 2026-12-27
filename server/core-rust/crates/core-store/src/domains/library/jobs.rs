@@ -248,6 +248,98 @@ impl PgWrite {
             .bind(self.context().wid()).bind(uid()).bind(at).bind(string(&input["session"])).bind(string(&input["project"])).bind(string(&input["kind"])).bind(q).bind(json!(array(&input["results"])).to_string()).bind(input["ms"].as_i64().unwrap_or_default()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
+    pub fn matter_edit(
+        inv: &Inventory,
+        mem: &dyn MemoryWrite<Self>,
+        batch: &Batch,
+        v: &Value,
+        old: Option<&Page>,
+        data: Value,
+    ) -> Result<Option<MatterEdit>> {
+        let mut key = batch.project.clone();
+        if let Some(p) = old {
+            let b = inv
+                .books
+                .iter()
+                .find(|b| {
+                    b.pages
+                        .iter()
+                        .any(|q| q.id == p.id && q.version == p.version)
+                })
+                .ok_or_else(stale)?;
+            key = b.project_key.clone().ok_or_else(stale)?;
+            let meta = p.matter.as_ref().unwrap_or(&Value::Null);
+            if data["content"] == p.content
+                && data["title"] == p.title
+                && data["summary"] == p.summary
+                && ["aliases", "open", "ongoing"]
+                    .iter()
+                    .all(|k| data["meta"][*k] == meta[*k])
+            {
+                return Ok(None);
+            }
+        } else if key.is_empty() {
+            key = core_domain::domains::library::projects::named(inv, string(&v["project"]), mem)
+                .map(|v| v.0)
+                .unwrap_or_else(|| "日常".into())
+        }
+
+        Ok(Some(MatterEdit {
+            original: old.map(|p| PageRef::new(p, &key, false)),
+            key,
+            data,
+        }))
+    }
+    async fn library_execute_edit(
+        &mut self,
+        mem: &dyn MemoryWrite<Self>,
+        inv: &mut Inventory,
+        edit: MatterEdit,
+        at: i64,
+    ) -> Result<Book> {
+        let MatterEdit {
+            key,
+            original,
+            data,
+        } = edit;
+        self.library_load_project(mem, inv, &key).await?;
+        let old = match original {
+            Some(r) => Some(
+                core_domain::domains::library::projects::existing(inv, &key)
+                    .filter(|b| core_domain::domains::library::projects::visible(inv, b))
+                    .and_then(|b| b.pages.iter().find(|p| r.matches(p, &key)))
+                    .ok_or_else(stale)?,
+            ),
+            None => None,
+        };
+        self.write_matter(inv, mem, &key, old, data, ("nexagent-matters", at))
+            .await
+            .map(|(_, book)| book)
+    }
+    pub async fn library_apply_edits(
+        &mut self,
+        mem: &dyn MemoryWrite<Self>,
+        inv: &mut Inventory,
+        edits: &[MatterEdit],
+        at: i64,
+    ) -> Result<Vec<PageOutcome>> {
+        let mut outcomes = Vec::new();
+        for edit in edits.iter().take(WRITE_BATCH) {
+            if self.batch_full() {
+                break;
+            }
+            self.begin_item().await?;
+            let result = self.library_execute_edit(mem, inv, edit.clone(), at).await;
+            outcomes.push(match self.end_item(result).await? {
+                Ok(book) => {
+                    replace_book(inv, book);
+                    PageOutcome::Applied
+                }
+                Err(error) => PageOutcome::failure(error)?,
+            });
+        }
+        Ok(outcomes)
+    }
     pub async fn library_apply_matters(
         &mut self,
         mem: &dyn MemoryWrite<Self>,
@@ -278,41 +370,10 @@ impl PgWrite {
                     protected.insert(slug, (self.library_protected(mem, page).await?, *numbered));
                 }
                 let (old, data) = matters::check(v, batch, &protected, mem)?;
-                let mut key = batch.project.clone();
-                if let Some(p) = old {
-                    let b = inv
-                        .books
-                        .iter()
-                        .find(|b| {
-                            b.pages
-                                .iter()
-                                .any(|q| q.id == p.id && q.version == p.version)
-                        })
-                        .ok_or_else(stale)?;
-                    key = b.project_key.clone().ok_or_else(stale)?;
-                    let meta = p.matter.as_ref().unwrap_or(&Value::Null);
-                    if data["content"] == p.content
-                        && data["title"] == p.title
-                        && data["summary"] == p.summary
-                        && ["aliases", "open", "ongoing"]
-                            .iter()
-                            .all(|k| data["meta"][*k] == meta[*k])
-                    {
-                        return Ok(None);
-                    }
-                } else if key.is_empty() {
-                    key = core_domain::domains::library::projects::named(
-                        inv,
-                        string(&v["project"]),
-                        mem,
-                    )
-                    .map(|v| v.0)
-                    .unwrap_or_else(|| "日常".into())
-                }
-                self.library_load_project(mem, inv, &key).await?;
-                let (_, book) = self
-                    .write_matter(inv, mem, &key, old, data, ("nexagent-matters", at))
-                    .await?;
+                let Some(edit) = Self::matter_edit(inv, mem, batch, v, old, data)? else {
+                    return Ok(None);
+                };
+                let book = self.library_execute_edit(mem, inv, edit, at).await?;
                 Ok(Some(book))
             }
             .await;
@@ -338,6 +399,14 @@ pub(super) fn flight(raw: Value) -> Result<Option<Flight>> {
             .map(Some)
             .map_err(|_| CoreError::Internal)
     }
+}
+
+/// Only normalized business state, never the assistant's JSON, quotes or edits.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct MatterEdit {
+    key: String,
+    original: Option<PageRef>,
+    data: Value,
 }
 
 pub struct Sorting {

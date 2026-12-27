@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 struct Bound<F> {
     external: Arc<External>,
-    owner: Workers,
+    owner: Arc<Workers>,
     selected: F,
 }
 
@@ -24,9 +24,16 @@ impl Workers {
         external: Arc<External>,
         selected: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
+        Self::bind_external(Arc::new(self), external, selected)
+    }
+    pub fn bind_external(
+        owner: Arc<Self>,
+        external: Arc<External>,
+        selected: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
         Self(Box::new(Bound {
             external,
-            owner: self,
+            owner,
             selected,
         }))
     }

@@ -24,6 +24,8 @@ mod embedding;
 mod index;
 mod jobs;
 mod mutations;
+mod organizer;
+pub use organizer::LibraryAttempt;
 mod projects;
 mod reconciliation;
 mod scan;
@@ -451,5 +453,5 @@ fn block_ids(c: &Value) -> String {
 }
 pub use embedding::EmbeddingResult;
 pub use index::{IndexView, StoredVector, Ticket};
-pub use jobs::PageOutcome;
+pub use jobs::{MatterEdit, PageOutcome};
 pub use mutations::{Edit, Mutation};

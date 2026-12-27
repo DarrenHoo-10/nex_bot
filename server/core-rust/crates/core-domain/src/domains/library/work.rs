@@ -188,6 +188,14 @@ pub trait Organizer<T>: Send + Sync {
 pub const WRITE_BATCH: usize = 8;
 /// No prompts, page bodies or replies are retained in D26. The adapter owns
 /// the durable response. Match numbered references against the original IDs.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct InputBinding {
+    pub author: String,
+    pub privacy: i64,
+    pub keys: Vec<String>,
+    pub versions: String,
+    pub digest: String,
+}
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Flight {
@@ -196,6 +204,14 @@ pub struct Flight {
     pub started: i64,
     pub end: (i64, String),
     pub source_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binding: Option<InputBinding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub detail_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turn_ids: Vec<String>,
+    /// The answer has been compiled into D26 business changes.
+    pub prepared: bool,
     pub pages: Vec<PageRef>,
     /// First unvisited position in the immutable response.
     pub offset: usize,
