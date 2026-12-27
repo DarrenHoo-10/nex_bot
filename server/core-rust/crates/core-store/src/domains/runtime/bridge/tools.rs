@@ -182,6 +182,7 @@ impl Workspace {
         let rule = self.tools.rule(action);
         let mut gate = Gate::Reject;
         let mut local_version = None;
+        let mut connector_version = None;
         let mut pins = json!({});
         let mut mismatch = false;
         let mut approval = false;
@@ -222,6 +223,11 @@ impl Workspace {
                 if device {
                     local_version = local_grant(tx, &id).await?;
                 }
+                if action == "connector.call" {
+                    let meta = tx.assistant_connector(&id).await.ok();
+                    connector_version = meta.as_ref().and_then(|r| r["version"].as_i64());
+                }
+                let resource_version = local_version.or(connector_version).unwrap_or(0);
                 let group = tx
                     .check_group_tool(&self.bridge(), task, action, &args)
                     .await;
@@ -239,6 +245,8 @@ impl Workspace {
                 if permitted
                     && valid
                     && valid_plan(action, &args)
+                    && (action != "connector.call"
+                        || core_domain::domains::connectors::validate_call_risk(&args).is_ok())
                     && (!has_refs || s.private)
                     && (!device || local_version.is_some())
                 {
@@ -254,8 +262,7 @@ impl Workspace {
                         && rule.gate == ToolGate::Standard
                         && catalog::missing(action, &intent.arguments)?.is_none()
                     {
-                        let facts =
-                            approval_facts(&s, action, &args, "", local_version.unwrap_or(0));
+                        let facts = approval_facts(&s, action, &args, "", resource_version);
                         remembered = tx.approval_rule(&facts).await?;
                     }
                     gate = if approval && remembered.is_none() {
@@ -271,11 +278,12 @@ impl Workspace {
         } else {
             None
         };
+        let resource_version = local_version.or(connector_version).unwrap_or(0);
         Ok(Authorization {
             target_kind: kind.into(),
             target_id: id,
             policy_version: s.version.to_string(),
-            facts: json!({"avatarVersion":avatar,"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":local_version.unwrap_or(0),"localVersion":local_version,"requireApproval":approval,
+            facts: json!({"avatarVersion":avatar,"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":resource_version,"localVersion":local_version,"requireApproval":approval,
               "coveredByPlan":plan,"vaultVersions":pins,"secretOriginMismatch":mismatch,
               "rule":remembered,"private":s.private,"rememberDisabled":matches!(action,"plan.propose"|"user.avatar")}),
             grants: s.grants,
@@ -298,6 +306,14 @@ impl Workspace {
         let expected = canonical(
             &json!({"version":1,"callId":op.call_id,"botId":s.bot,"taskId":op.task,"capability":op.action,"targetId":op.target,"arguments":args}),
         );
+        if op.action == "connector.call" {
+            let meta = tx.assistant_connector(&op.target).await.ok();
+            let live_ver = meta.as_ref().and_then(|r| r["version"].as_i64());
+            let snap_ver = snapshot["resourceVersion"].as_i64().unwrap_or(0);
+            if snap_ver > 0 && live_ver != Some(snap_ver) {
+                return Err(CoreError::Forbidden);
+            }
+        }
         if expected != env
             || hash(&env) != op.hash
             || bot != s.bot
@@ -352,6 +368,7 @@ impl Workspace {
         if !live {
             return Err(CoreError::Forbidden);
         }
+        let resource_version = snapshot["resourceVersion"].as_i64().unwrap_or(0);
         if snapshot["requireApproval"] == true {
             if let Some(id) = snapshot["rule"].as_str() {
                 if tx
@@ -360,7 +377,7 @@ impl Workspace {
                         &op.action,
                         &json!(op.args),
                         &op.hash,
-                        0,
+                        resource_version,
                     ))
                     .await?
                     .as_deref()
@@ -395,9 +412,10 @@ impl Workspace {
             }
         }
         if snapshot["requireApproval"] == true && snapshot["rule"].is_null() {
+            let resource_version = snapshot["resourceVersion"].as_i64().unwrap_or(0);
             tx.consume_approval(
                 &op.call_id,
-                &approval_facts(&s, &op.action, &args, &op.hash, 0),
+                &approval_facts(&s, &op.action, &args, &op.hash, resource_version),
                 None,
             )
             .await?;

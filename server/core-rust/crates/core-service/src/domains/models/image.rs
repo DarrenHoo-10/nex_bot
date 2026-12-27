@@ -6,13 +6,14 @@ use base64::{
 use core_domain::legacy_digest::hash;
 
 pub struct GeneratedImage {
+    pub attachment_id: String,
     pub bytes: Vec<u8>,
     pub mime: &'static str,
     pub model_id: String,
     pub model: String,
     pub stamp: ImageStamp,
 }
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImageStamp {
     connection: String,
     revision: i64,
@@ -59,7 +60,7 @@ impl Models {
             models: self,
         };
         let mut tx = store.read(ctx).await?;
-        let account = self.links.authorize_read(&mut tx, None).await?;
+        let (account, session) = self.links.authorize_image_read(&mut tx, operation).await?;
         let book = tx.selection_book(None).await?;
         let (c, id, model) = select(&book, args.get("modelId"))?;
         let before = stamp(c);
@@ -95,12 +96,17 @@ impl Models {
             .build()
             .map_err(|_| fail("无法连接生图服务"))?;
         drop(secret);
-        request.recheck().await?;
+        let check_session = session.as_ref().map(|(id, v)| (id.as_str(), *v));
+        request.recheck_image(check_session).await?;
         let mut tx = request.write().await?;
         tx.lock_workflow().await?;
         let task = self.links.image_task(&mut tx, operation).await?;
         let target = tx.image_target(task).await?;
-        if self.links.authorize(&mut tx, Some(&target.bot)).await? != account {
+        let (write_account, write_session) = self
+            .links
+            .authorize_image(&mut tx, operation, &target.bot)
+            .await?;
+        if write_account != account || write_session != session {
             return Err(CoreError::Conflict);
         }
         let current = tx.selection_book(None).await?;
@@ -130,7 +136,8 @@ impl Models {
                 return Err(error);
             }
         };
-        let image = GeneratedImage {
+        let mut image = GeneratedImage {
+            attachment_id: String::new(),
             bytes,
             mime,
             model_id: id,
@@ -147,7 +154,7 @@ impl Models {
             mime: image.mime,
             bytes: &image.bytes,
         };
-        if let Err(error) = request.recheck().await {
+        if let Err(error) = request.recheck_image(check_session).await {
             match error {
                 CoreError::Unauthorized | CoreError::Forbidden => {
                     request
@@ -173,6 +180,7 @@ impl Models {
         if receipt == ImageResult::DISCARDED {
             return Err(error(409, "任务已停止或已切换，生成的图片已丢弃"));
         }
+        image.attachment_id = receipt;
         Ok(image)
     }
 }

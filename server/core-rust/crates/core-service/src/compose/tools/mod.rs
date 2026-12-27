@@ -19,12 +19,33 @@ use serde_json::{Value, json};
 
 type Local = for<'a> fn(&'a Workspace, &'a mut PgWrite, ToolContext<'a>) -> Pending<'a, Value>;
 type Remote = for<'a> fn(&'a Operation, &'a Call) -> Pending<'a, Dispatch>;
+type Stateful = for<'a> fn(
+    &'a Services,
+    &'a Workspace,
+    &'a mut PgWrite,
+    &'a Operation,
+) -> Pending<'a, Outbound>;
+
+#[derive(Clone)]
+pub struct Services {
+    pub(super) store: PgStore,
+    pub(super) shutdown: CancellationToken,
+    pub(super) job: WorkspaceContext,
+    pub(super) files: Arc<domains::attachments::Files>,
+    pub(super) models: std::sync::Weak<domains::models::Models>,
+    pub(super) connectors: std::sync::Weak<domains::connectors::Connectors>,
+    pub(super) feishu: Option<std::sync::Weak<domains::feishu::Feishu>>,
+    pub(super) finance: Option<std::sync::Weak<domains::finance::Finance>>,
+    pub(super) vault: Arc<VaultKey>,
+}
+
 #[derive(Clone, Copy)]
 pub enum Handler {
     Catalog,
     Local(Local),
     Remote(Remote),
     Prepared(for<'a> fn(&'a Workspace, &'a mut PgWrite, &'a Operation) -> Pending<'a, Outbound>),
+    Stateful(Stateful),
     Unavailable(&'static str),
 }
 #[derive(Clone, Copy)]
@@ -41,6 +62,31 @@ const fn local(name: &'static str, scope: ToolScope, gate: ToolGate, f: Local) -
         gate,
         handler: Handler::Local(f),
     }
+}
+const fn stateful(name: &'static str, scope: ToolScope, gate: ToolGate, f: Stateful) -> Entry {
+    Entry {
+        name,
+        scope,
+        gate,
+        handler: Handler::Stateful(f),
+    }
+}
+fn delivered(call_id: String, result: Value) -> Dispatch {
+    Dispatch::Delivered(ToolResult {
+        call_id,
+        outcome: ToolOutcome::Succeeded,
+        result,
+        media: vec![],
+    })
+}
+fn failed(call_id: String, error: CoreError) -> Dispatch {
+    let public = error.public();
+    Dispatch::Delivered(ToolResult {
+        call_id,
+        outcome: ToolOutcome::Failed,
+        result: json!({"error": public.message, "code": public.code}),
+        media: vec![],
+    })
 }
 const fn pending(name: &'static str, owner: &'static str) -> Entry {
     Entry {
@@ -60,7 +106,10 @@ domains!(
     tool, ask, plan, todo, job, routine, group, agent, user, skill, html, sticker, web, memory,
     cli, device, connector, secret, image, attachment
 );
-pub(super) struct Registry(HashMap<&'static str, Entry>);
+pub(super) struct Registry {
+    entries: HashMap<&'static str, Entry>,
+    services: std::sync::OnceLock<Services>,
+}
 impl Registry {
     pub(super) fn new() -> Result<Self> {
         let mut entries = HashMap::new();
@@ -88,12 +137,40 @@ impl Registry {
         if entries.len() != catalog::actions()?.count() {
             return Err(CoreError::Invalid);
         }
-        Ok(Self(entries))
+        Ok(Self {
+            entries,
+            services: Default::default(),
+        })
+    }
+    pub(super) fn bind(&self, state: &http::AppState) -> Result<()> {
+        let auth = state.service::<http::jobs::Authorization>()?;
+        let models = state.service::<domains::models::Models>()?;
+        let connectors = state.service::<domains::connectors::Connectors>()?;
+        let services = Services {
+            store: state.store()?.clone(),
+            shutdown: state.shutdown.clone(),
+            job: auth.0.clone(),
+            files: state.service()?,
+            models: Arc::downgrade(&models),
+            connectors: Arc::downgrade(&connectors),
+            feishu: state
+                .optional_service::<domains::feishu::Feishu>()
+                .map(|f| Arc::downgrade(&f)),
+            finance: state
+                .optional_service::<domains::finance::Finance>()
+                .map(|f| Arc::downgrade(&f)),
+            vault: state.service()?,
+        };
+        self.services.set(services).map_err(|_| CoreError::Conflict)
+    }
+    #[cfg(test)]
+    pub(super) fn bind_services(&self, services: Services) -> Result<()> {
+        self.services.set(services).map_err(|_| CoreError::Conflict)
     }
 }
 impl ToolBindings for Registry {
     fn rule(&self, name: &str) -> Option<ToolRule> {
-        self.0.get(name).map(|e| ToolRule {
+        self.entries.get(name).map(|e| ToolRule {
             scope: e.scope,
             gate: e.gate,
         })
@@ -106,12 +183,17 @@ impl ToolBindings for Registry {
     ) -> Pending<'a, Option<ToolResult>> {
         Box::pin(async move {
             let op = c.operation;
-            let entry = self.0.get(op.action.as_str()).ok_or(CoreError::Forbidden)?;
+            let entry = self
+                .entries
+                .get(op.action.as_str())
+                .ok_or(CoreError::Forbidden)?;
             let result = match entry.handler {
                 Handler::Local(run) => run(w, tx, c).await?,
                 Handler::Unavailable(owner) => return Err(missing(owner)),
                 Handler::Catalog => return Err(CoreError::Conflict),
-                Handler::Remote(_) | Handler::Prepared(_) => return Ok(None),
+                Handler::Remote(_) | Handler::Prepared(_) | Handler::Stateful(_) => {
+                    return Ok(None);
+                }
             };
             Ok(Some(ToolResult {
                 call_id: op.call_id.clone(),
@@ -128,8 +210,12 @@ impl ToolBindings for Registry {
         op: &'a Operation,
     ) -> Pending<'a, Option<Outbound>> {
         Box::pin(async move {
-            match self.0.get(op.action.as_str()).map(|e| e.handler) {
+            match self.entries.get(op.action.as_str()).map(|e| e.handler) {
                 Some(Handler::Prepared(prepare)) => prepare(w, tx, op).await.map(Some),
+                Some(Handler::Stateful(prepare)) => {
+                    let services = self.services.get().ok_or(CoreError::MissingService)?;
+                    prepare(services, w, tx, op).await.map(Some)
+                }
                 _ => Ok(None),
             }
         })
@@ -137,7 +223,7 @@ impl ToolBindings for Registry {
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {
         Box::pin(async move {
             call.check()?;
-            match self.0.get(op.action.as_str()).map(|e| e.handler) {
+            match self.entries.get(op.action.as_str()).map(|e| e.handler) {
                 Some(Handler::Remote(run)) => run(op, call).await,
                 _ => Err(CoreError::Forbidden),
             }
@@ -156,14 +242,16 @@ mod tests {
             let rule = reg.rule(name).unwrap();
             if let Missing(owner) = rule.gate {
                 assert!(!owner.trim().is_empty());
-                assert!(matches!(reg.0[name].handler,Handler::Unavailable(who) if who==owner));
+                assert!(
+                    matches!(reg.entries[name].handler,Handler::Unavailable(who) if who==owner)
+                );
                 backlog.entry(owner).or_insert_with(Vec::new).push(name);
             }
         }
         for (owner, names) in backlog {
             eprintln!("UNIMPLEMENTED {owner} {}", names.join(","))
         }
-        assert_eq!(reg.0.len(), catalog::actions().unwrap().count());
+        assert_eq!(reg.entries.len(), catalog::actions().unwrap().count());
         assert!(reg.rule("arbitrary").is_none());
     }
 }

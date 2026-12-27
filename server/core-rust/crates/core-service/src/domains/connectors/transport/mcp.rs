@@ -1,5 +1,6 @@
 use super::*;
 use provider::McpCredentials;
+use std::sync::atomic::{AtomicBool, Ordering};
 const MAX_BODY: usize = 1_048_576;
 const VERSION: &str = "2025-06-18";
 
@@ -123,7 +124,12 @@ struct Session<'a> {
     protocol: Option<HeaderValue>,
 }
 impl Session<'_> {
-    async fn send(&mut self, method: Method, frame: Option<Value>) -> Result<Remote> {
+    async fn send(
+        &mut self,
+        method: Method,
+        frame: Option<Value>,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<Remote> {
         let token = self.credentials.token_for(&self.endpoint)?;
         let accept = if method == Method::GET {
             "text/event-stream"
@@ -149,6 +155,9 @@ impl Session<'_> {
                 .body(serde_json::to_vec(&frame).map_err(|_| CoreError::Invalid)?);
         }
         self.credentials.before_send().await?;
+        if let Some(flag) = dispatched {
+            flag.store(true, Ordering::SeqCst);
+        }
         let response = req.send().await.map_err(network)?;
         if !response.status().is_success() {
             return Err(if response.status().is_redirection() {
@@ -169,9 +178,15 @@ impl Session<'_> {
         }
         Ok(response)
     }
-    async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value> {
+    async fn request(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        dispatched: Option<&AtomicBool>,
+    ) -> Result<Value> {
         let frame = json!({"jsonrpc":"2.0","method":method,"params":params,"id":id});
-        let response = self.send(Method::POST, Some(frame)).await?;
+        let response = self.send(Method::POST, Some(frame), dispatched).await?;
         if let Some(stream) = &mut self.events {
             drop(response);
             return stream.reply(id).await;
@@ -184,8 +199,34 @@ impl Session<'_> {
             Events::open(response)?.reply(id).await
         }
     }
-    async fn tools(&mut self) -> Result<Value> {
-        let init=self.request(1,"initialize",json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"NexBot","version":"1"}})).await?;
+    async fn open(&mut self, transport: &str) -> Result<()> {
+        match transport {
+            "sse" => {
+                let mut events = Events::open(self.send(Method::GET, None, None).await?)?;
+                let target = loop {
+                    let (kind, data) = events.event().await?;
+                    if kind == "endpoint" {
+                        break self.credentials.endpoint(&self.endpoint, &data)?;
+                    }
+                };
+                self.endpoint = target;
+                self.events = Some(events);
+                self.session = None;
+                Ok(())
+            }
+            "http" => Ok(()),
+            _ => Err(CoreError::Invalid),
+        }
+    }
+    async fn initialize(&mut self) -> Result<()> {
+        let init = self
+            .request(
+                1,
+                "initialize",
+                json!({"protocolVersion":VERSION,"capabilities":{},"clientInfo":{"name":"NexBot","version":"1"}}),
+                None,
+            )
+            .await?;
         let version = init["protocolVersion"].as_str().ok_or(CoreError::Invalid)?;
         if version.len() > 64 {
             return Err(CoreError::Invalid);
@@ -194,12 +235,27 @@ impl Session<'_> {
         self.send(
             Method::POST,
             Some(json!({"jsonrpc":"2.0","method":"notifications/initialized"})),
+            None,
         )
         .await?;
+        Ok(())
+    }
+    async fn close(&mut self, transport: &str) {
+        if transport == "http" && self.session.is_some() {
+            // Best effort, with the same origin, pins, and live-operation guard.
+            let _ = timeout(
+                Duration::from_secs(1),
+                self.send(Method::DELETE, None, None),
+            )
+            .await;
+        }
+    }
+    async fn tools(&mut self) -> Result<Value> {
+        self.initialize().await?;
         let mut tools = Vec::new();
         let mut params = json!({});
         for id in 2..=11 {
-            let mut page = self.request(id, "tools/list", params.clone()).await?;
+            let mut page = self.request(id, "tools/list", params.clone(), None).await?;
             let items = page["tools"].as_array_mut().ok_or(CoreError::Invalid)?;
             if items.len() > 200 - tools.len() {
                 return Err(CoreError::TooLarge);
@@ -238,26 +294,42 @@ pub(super) async fn probe(
         session: None,
         protocol: None,
     };
-    match transport {
-        "sse" => {
-            let mut events = Events::open(s.send(Method::GET, None).await?)?;
-            let target = loop {
-                let (kind, data) = events.event().await?;
-                if kind == "endpoint" {
-                    break s.credentials.endpoint(&s.endpoint, &data)?;
-                }
-            };
-            s.endpoint = target;
-            s.events = Some(events);
-            s.session = None;
-        }
-        "http" => {}
-        _ => return Err(CoreError::Invalid),
-    }
+    s.open(transport).await?;
     let result = s.tools().await;
-    if transport == "http" && s.session.is_some() {
-        // Best effort, with the same origin, pins, and live-operation guard.
-        let _ = timeout(Duration::from_secs(1), s.send(Method::DELETE, None)).await;
-    }
+    s.close(transport).await;
+    result
+}
+
+/// Initializes an MCP session and runs one `tools/call`. Sets `dispatched` right
+/// before `tools/call` leaves the process; any failure afterwards is treated as
+/// `UnknownEffect` by callers and never automatically retried.
+pub(super) async fn call(
+    client: Client,
+    base: Url,
+    transport: &str,
+    credentials: McpCredentials<'_>,
+    tool: &str,
+    arguments: Value,
+    dispatched: &AtomicBool,
+) -> Result<Value> {
+    let mut s = Session {
+        client,
+        endpoint: base,
+        credentials,
+        events: None,
+        session: None,
+        protocol: None,
+    };
+    s.open(transport).await?;
+    s.initialize().await?;
+    let result = s
+        .request(
+            2,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+            Some(dispatched),
+        )
+        .await;
+    s.close(transport).await;
     result
 }

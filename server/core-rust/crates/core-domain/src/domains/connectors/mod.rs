@@ -14,6 +14,7 @@ use ring::{
 };
 use serde_json::{Value, json};
 use url::Url;
+pub mod github;
 pub mod mail;
 pub mod monitor;
 pub mod provider;
@@ -324,4 +325,31 @@ pub fn public_host(url: &str) -> Result<String> {
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
         .ok_or(CoreError::Invalid)
+}
+
+pub fn webhook_url(origin: &str, monitor_id: &str) -> Result<String> {
+    if origin.trim().is_empty() {
+        return Err(invalid("Core 尚未配置公网 HTTPS 地址"));
+    }
+    Url::parse(origin)
+        .and_then(|base| base.join(&format!("/hooks/github/{monitor_id}")))
+        .map(|u| u.to_string())
+        .map_err(|_| invalid("Core 尚未配置公网 HTTPS 地址"))
+}
+
+/// Validates optional `risk` and `riskReason` markers on assistant tool calls.
+pub fn validate_call_risk(args: &Value) -> Result<()> {
+    if let Some(risk) = args.get("risk").filter(|v| !v.is_null())
+        && !matches!(risk.as_str(), Some("standard" | "dangerous"))
+    {
+        return Err(invalid("操作风险标记无效"));
+    }
+    if let Some(reason) = args.get("riskReason").filter(|v| !v.is_null())
+        && reason
+            .as_str()
+            .is_none_or(|s| s.encode_utf16().count() > 500)
+    {
+        return Err(invalid("操作风险说明无效"));
+    }
+    Ok(())
 }

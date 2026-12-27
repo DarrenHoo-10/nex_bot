@@ -28,6 +28,15 @@ mod verification;
 pub use verification::SessionVerification;
 mod work;
 pub use work::{ConnectorResult, SENDING};
+pub struct ConnectorTarget {
+    pub id: String,
+    pub kind: String,
+    pub provider: String,
+    pub transport: String,
+    pub url: String,
+    pub version: i64,
+    pub token: zeroize::Zeroizing<String>,
+}
 type Port = dyn Runtime<PgWrite, PgRead>;
 pub struct Services<'a> {
     pub port: &'a Port,
@@ -139,8 +148,321 @@ impl<M: Send> crate::postgres::PgTx<M> {
         }
         Ok(rows)
     }
+
+    /// Assistant-facing directory of enabled connectors (including Feishu & Stock Finance).
+    pub async fn assistant_connectors(&mut self) -> Result<Vec<Value>> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            owner(self.context())?;
+        }
+        type Row = (String, String, Option<String>, i64, String, Option<String>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT c.id, c.name, c.account, c.version, c.tools_json,
+                    CASE WHEN c.kind='feishu' THEN (
+                        SELECT coalesce(nullif(b.name,''), nullif(a.bot_name,''), a.app_id)
+                        FROM app.personal_feishu_apps a
+                        LEFT JOIN app.bots b ON (b.wid, b.id) = (a.wid, a.bot_id)
+                        WHERE a.wid=c.wid AND a.connector_id=c.id
+                        LIMIT 1
+                    ) END
+             FROM app.personal_connectors c
+             WHERE c.wid=$1 AND c.enabled=1 AND c.kind<>'wecom'
+               AND (c.provider='mcp' OR c.credential IS NOT NULL OR c.kind IN ('feishu','stock-finance'))
+             ORDER BY c.created_at, c.id",
+        )
+        .bind(self.context().wid())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name, account, version, tools_json, feishu_label) in rows {
+            let suffix = account
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| feishu_label.as_deref().filter(|s| !s.is_empty()));
+            let display = match suffix {
+                Some(s) => format!("{name} ({s})"),
+                None => name,
+            };
+            let tools: Vec<String> = serde_json::from_str::<Vec<Value>>(&tools_json)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect();
+            out.push(json!({"id": id, "name": display, "version": version, "tools": tools}));
+        }
+        Ok(out)
+    }
+
+    /// Secret-free connector metadata for `connector.tools` and `connector.call`.
+    pub async fn assistant_connector(&mut self, id: &str) -> Result<Value> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            owner(self.context())?;
+        }
+        let id_val = json!(id);
+        let id = text(&id_val, 100)?;
+        let row: Option<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object('id',id,'kind',kind,'provider',provider,'name',name,
+                'version',version,'enabled',enabled=1,'hasToken',credential IS NOT NULL,
+                'tools',tools_json::jsonb)
+             FROM app.personal_connectors
+             WHERE wid=$1 AND id=$2 AND enabled=1 AND kind<>'wecom'
+               AND (provider='mcp' OR credential IS NOT NULL OR kind IN ('feishu','stock-finance'))",
+        )
+        .bind(self.context().wid())
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        row.ok_or_else(|| invalid("连接器不存在或未启用"))
+    }
+
+    /// Monitor list for a GitHub connector (used by `connector.call` `monitor.list`).
+    pub async fn assistant_connector_monitors(
+        &mut self,
+        connector_id: &str,
+        repo: Option<&str>,
+        bot_id: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            owner(self.context())?;
+        }
+        let rows: Vec<Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(m) FROM (
+                SELECT id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,
+                       ignore_branches_json,delivery,enabled,interval_seconds,
+                       secret_enc IS NOT NULL AS has_secret,last_run_at,last_error,
+                       version,created_at,legacy_seq
+                FROM app.personal_connector_monitors
+                WHERE wid=$1 AND connector_id=$2
+                  AND ($3::text IS NULL OR bot_id=$3)
+             ) m ORDER BY created_at, legacy_seq",
+        )
+        .bind(self.context().wid())
+        .bind(connector_id)
+        .bind(bot_id)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let repo_filter = repo.map(str::trim).filter(|s| !s.is_empty());
+        let mut views = Vec::new();
+        for row in &rows {
+            let view = monitor::view(row);
+            if let Some(target) = repo_filter
+                && !view["repos"].as_array().is_some_and(|list| {
+                    list.iter()
+                        .any(|r| r.as_str().is_some_and(|s| s.eq_ignore_ascii_case(target)))
+                })
+            {
+                continue;
+            }
+            views.push(view);
+        }
+        Ok(views)
+    }
+
+    /// Checks that an assistant task and its bot are still live and not forgotten.
+    pub async fn connector_task_live(&mut self, task: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.tasks t JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
+             WHERE t.wid=$1 AND t.id=$2 AND t.ended_at IS NULL AND b.status='active'
+               AND t.owner_user_id='local-owner'
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id))",
+        )
+        .bind(self.context().wid())
+        .bind(task)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
+    /// Resolves an enabled connector's endpoint and decrypted credential ONLY after
+    /// verifying version and tool membership. The returned token is zeroized on drop.
+    pub async fn assistant_connector_target(
+        &mut self,
+        svc: &Services<'_>,
+        id: &str,
+        expected_version: i64,
+        tool: &str,
+    ) -> Result<ConnectorTarget> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            owner(self.context())?;
+        }
+        let now = self.connector_now().await?;
+        let row: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(c) FROM app.personal_connectors c
+             WHERE c.wid=$1 AND c.id=$2 AND c.enabled=1 AND c.kind<>'wecom'",
+        )
+        .bind(self.context().wid())
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| invalid("连接器不存在或已停用"))?;
+        let version = num(&row, "version")?;
+        if version != expected_version {
+            return Err(invalid(CHANGED));
+        }
+        let tools_json = row["tools_json"].as_str().unwrap_or("[]");
+        let has_tool = serde_json::from_str::<Vec<Value>>(tools_json)
+            .unwrap_or_default()
+            .iter()
+            .any(|item| item["name"] == tool);
+        if !has_tool {
+            return Err(invalid("连接器未提供此工具"));
+        }
+        let provider = get(&row, "provider")?.to_owned();
+        let kind = get(&row, "kind")?.to_owned();
+        let transport = get(&row, "transport")?.to_owned();
+        let url = row["url"].as_str().unwrap_or("").to_owned();
+        let token = match provider.as_str() {
+            "mcp" => {
+                let plain = secret(svc, &row, now)?;
+                zeroize::Zeroizing::new(plain.as_str().unwrap_or("").to_owned())
+            }
+            "github" => {
+                let cred = secret(svc, &row, now)?;
+                let tok = cred["accessToken"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid(GH_AUTH))?;
+                zeroize::Zeroizing::new(tok.to_owned())
+            }
+            _ => zeroize::Zeroizing::new(String::new()),
+        };
+        Ok(ConnectorTarget {
+            id: id.to_owned(),
+            kind,
+            provider,
+            transport,
+            url,
+            version,
+            token,
+        })
+    }
+
+    /// Resolves a GitHub monitor's callback URL and decrypted webhook secret
+    /// for `github.webhook.create` only after checking monitor ownership and repo binding.
+    pub async fn assistant_webhook_config(
+        &mut self,
+        svc: &Services<'_>,
+        connector_id: &str,
+        monitor_id: &str,
+        repo: &str,
+    ) -> Result<(String, zeroize::Zeroizing<String>)> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            owner(self.context())?;
+        }
+        let row: Value = sqlx::query_scalar(
+            "SELECT to_jsonb(m) FROM app.personal_connector_monitors m WHERE m.wid=$1 AND m.id=$2",
+        )
+        .bind(self.context().wid())
+        .bind(monitor_id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| invalid("监视配置不存在"))?;
+        let enabled = row["enabled"].as_i64() == Some(1);
+        let secret_enc = row["secret_enc"].as_str().filter(|s| !s.is_empty());
+        let view = monitor::view(&row);
+        let watches = view["repos"].as_array().is_some_and(|list| {
+            list.iter()
+                .any(|r| r.as_str().is_some_and(|s| s.eq_ignore_ascii_case(repo)))
+        });
+        if row["connector_id"] != connector_id || !enabled || secret_enc.is_none() || !watches {
+            return Err(invalid("监视未启用 Webhook 或未绑定该连接器及仓库"));
+        }
+        let url = webhook_url(&svc.config.origin, monitor_id)?;
+        let plain = svc.key.decrypt(secret_enc.ok_or(CoreError::Internal)?)?;
+        Ok((url, plain))
+    }
 }
 impl PgWrite {
+    /// Assistant `monitor.create` inside the caller's locked transaction.
+    pub async fn assistant_monitor_create(
+        &mut self,
+        svc: &Services<'_>,
+        connector_id: &str,
+        bot_id: &str,
+        repo: &str,
+        delivery: &str,
+    ) -> Result<Value> {
+        job(self)?;
+        if !monitor::repo_name(repo) {
+            return Err(invalid("仓库格式须为 owner/name"));
+        }
+        if !matches!(delivery, "notify" | "task") {
+            return Err(invalid("投递方式无效"));
+        }
+        let wid = self.context().wid();
+        let now = self.connector_lock().await?;
+        let existing = self
+            .assistant_connector_monitors(connector_id, Some(repo), Some(bot_id))
+            .await?;
+        if let Some(found) = existing.into_iter().find(|m| {
+            m["enabled"] == true
+                && m["webhookConfigured"] == true
+                && m["delivery"] == delivery
+                && m["repos"].as_array().is_some_and(|r| r.len() == 1)
+        }) {
+            return Ok(json!({"monitorId": found["id"], "created": false}));
+        }
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.personal_connector_monitors WHERE wid=$1")
+                .bind(wid)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+        if count >= 20 {
+            return Err(invalid("最多可建 20 个监视配置"));
+        }
+        let valid_conn: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.personal_connectors WHERE wid=$1 AND id=$2 AND enabled=1 AND provider='github')",
+        )
+        .bind(wid)
+        .bind(connector_id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !valid_conn {
+            return Err(invalid("监视必须挂在已启用的 GitHub 连接器上"));
+        }
+        let valid_bot: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=$2 AND owner_user_id='local-owner' AND status='active' FOR SHARE)",
+        )
+        .bind(wid)
+        .bind(bot_id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !valid_bot {
+            return Err(invalid("投递目标助手不存在"));
+        }
+        let mid = id();
+        let raw_secret = core_domain::domains::external_bots::secret()?[..40].to_string();
+        let encrypted = svc.key.encrypt(&raw_secret)?;
+        sqlx::query(
+            "INSERT INTO app.personal_connector_monitors
+                (wid,id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,ignore_branches_json,delivery,interval_seconds,secret_enc,created_at)
+             VALUES($1,$2,$3,$4,$5,$6,'mine','[]','[]',$7,300,$8,$9)",
+        )
+        .bind(wid)
+        .bind(&mid)
+        .bind(connector_id)
+        .bind(bot_id)
+        .bind(prefix(repo, 80))
+        .bind(json!([repo]).to_string())
+        .bind(delivery)
+        .bind(encrypted)
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        svc.port
+            .route(self, RouteChange::Monitor(&mid, true))
+            .await?;
+        svc.port.audit(self, "monitor.save", &mid).await?;
+        Ok(json!({"monitorId": mid, "created": true}))
+    }
     pub async fn connector_command(
         &mut self,
         svc: &Services<'_>,

@@ -66,10 +66,13 @@ impl Links {
             push: None,
         }
     }
-    pub fn models(self: &Arc<Self>) -> domains::models::Models {
+    pub fn models(
+        self: &Arc<Self>,
+        files: Arc<domains::attachments::Files>,
+    ) -> domains::models::Models {
         let links = core_store::domains::identity::ModelLinks {
             auth: self.auth.clone(),
-            events: ModelEvents,
+            events: super::models::events(files),
             network: models::network::Network::Public { exceptions: vec![] },
         };
         domains::models::Models::new(self.cipher.clone(), Arc::new(links), true)
@@ -218,24 +221,7 @@ impl files::References<PgRead, PgWrite> for Links {
         row: &'a files::Record,
         bot: Option<&'a str>,
     ) -> Pending<'a, bool> {
-        Box::pin(async move {
-            let session = owner(tx.context())?.to_owned();
-            if bot.is_some_and(|id| id != row.file.bot_id)
-                || !tx.attachment_bot(&row.file.bot_id, false).await?
-            {
-                return Ok(false);
-            }
-            if let Some(message) = &row.message {
-                let rows = tx
-                    .message_attachments(&row.file.bot_id, std::slice::from_ref(message), true)
-                    .await?;
-                return Ok(rows.iter().any(|v| v.file.id == row.file.id));
-            }
-            if row.session == session {
-                return Ok(true);
-            }
-            Err(missing("D14 references / D10 D25 D27"))
-        })
+        Box::pin(super::attachments::visible(tx, row, bot))
     }
     fn retained<'a>(&'a self, tx: &'a mut PgWrite, row: &'a files::Record) -> Pending<'a, bool> {
         Box::pin(super::bot_lifecycle::retained(tx, row))
@@ -246,36 +232,16 @@ impl files::References<PgRead, PgWrite> for Links {
     fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
         Box::pin(tx.cli_object(key))
     }
-    fn tool<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<files::Tool>> {
-        Box::pin(async { Err(missing("D14 tools / D08 runtime")) })
+    fn tool<'a>(&'a self, tx: &'a mut PgRead, id: &'a str) -> Pending<'a, Option<files::Tool>> {
+        Box::pin(super::attachments::tool(tx, id))
     }
     fn snapshot<'a>(
         &'a self,
-        _: &'a mut PgRead,
-        _: Option<&'a str>,
-        _: &'a str,
+        tx: &'a mut PgRead,
+        bot: Option<&'a str>,
+        path: &'a str,
     ) -> Pending<'a, Option<files::Snapshot>> {
-        Box::pin(async { Err(missing("D14 preview / D08 runtime")) })
-    }
-}
-// D02 authorizes projected sessions and D06 owns model reassignment.
-// Image operations use ModelEvents' fail-closed defaults until D08 is wired.
-struct ModelEvents;
-impl core_store::domains::identity::ModelEvents for ModelEvents {
-    fn running<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
-        Box::pin(async { Err(missing("D08 runtime / model usage")) })
-    }
-    fn changed<'a>(&'a self, _: &'a mut PgWrite, change: models::Change<'a>) -> Pending<'a, ()> {
-        Box::pin(async move {
-            if change.audit.is_some() {
-                return Err(missing("D08 audit"));
-            }
-            if change.summary.is_some() {
-                return Err(missing("D25 summaries"));
-            }
-            // D15 itself emits state in the same transaction.
-            Ok(())
-        })
+        Box::pin(super::attachments::snapshot(tx, bot, path))
     }
 }
 pub(super) fn not_connected<'a, T: Send + 'a>() -> Pending<'a, T> {

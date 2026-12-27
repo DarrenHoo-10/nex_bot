@@ -59,6 +59,33 @@ impl PgWrite {
         let now = self.vault_lock().await?;
         self.expire_cards(now).await?;
         let wid = self.context().wid();
+        let kind = if reveal { "reveal" } else { "fill" };
+        let tool_call_id = input["toolCallId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(call_id) = tool_call_id
+            && let Some((existing_id, existing_kind, existing_requester)) =
+                sqlx::query_as::<_, (String, String, String)>(
+                    "SELECT id,kind,requester FROM app.vault_requests
+                     WHERE wid=$1 AND tool_call_id=$2 ORDER BY created_at DESC,id LIMIT 1",
+                )
+                .bind(wid)
+                .bind(call_id)
+                .fetch_optional(self.connection())
+                .await
+                .map_err(db_error)?
+        {
+            if existing_kind != kind || existing_requester != requester {
+                return Err(CoreError::InputMismatch);
+            }
+            let card = self
+                .vault_card(CardLookup::Id(&existing_id))
+                .await?
+                .ok_or(CoreError::Internal)?;
+            let status = card["status"].as_str().unwrap_or("pending").to_owned();
+            return Ok(json!({"requestId":existing_id,"card":card,"status":status}));
+        }
         let existing = if reveal || !(input["itemId"].is_null() || input["itemId"] == "") {
             let id = vault::item_id(input["itemId"].as_str().unwrap_or(""))?;
             self.vault_item(id, true).await?
@@ -118,8 +145,8 @@ impl PgWrite {
         let rid = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO app.vault_requests(wid,id,kind,item_id,scene,form_json,requester,conversation_id,cli_request_id,tool_call_id,status,created_at,expires_at,expected_version)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending',$11,$12,$13)")
-            .bind(wid).bind(&rid).bind(if reveal{"reveal"}else{"fill"}).bind(id).bind(scene).bind(form).bind(requester)
-            .bind(conv).bind(input["cliRequestId"].as_str()).bind(input["toolCallId"].as_str()).bind(now).bind(now+if reveal{600000}else{86400000}).bind(expected)
+            .bind(wid).bind(&rid).bind(kind).bind(id).bind(scene).bind(form).bind(requester)
+            .bind(conv).bind(input["cliRequestId"].as_str()).bind(tool_call_id).bind(now).bind(now+if reveal{600000}else{86400000}).bind(expected)
             .execute(self.connection()).await.map_err(db_error)?;
         let card = self
             .vault_card(CardLookup::Id(&rid))

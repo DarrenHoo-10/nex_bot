@@ -1,6 +1,47 @@
 use super::*;
 
 impl<M: Send> crate::postgres::PgTx<M> {
+    /// Checks whether any unended task run currently references a model connection.
+    pub async fn model_connection_running(&mut self, connection_id: &str) -> Result<bool> {
+        Ok(val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.task_runs WHERE wid=app.current_wid() AND model_connection_id=$1 AND ended_at IS NULL)",
+            connection_id
+        ))
+    }
+
+    /// Returns `(bot_id, conversation_id)` for a live, non-forgotten task.
+    pub async fn task_scope(&mut self, task_id: &str) -> Result<(String, String)> {
+        let row: Option<(String, String)> = get!(
+            self,
+            "SELECT t.bot_id, t.conversation_id FROM app.tasks t
+             JOIN app.bots b ON (b.wid, b.id) = (t.wid, t.bot_id)
+             WHERE t.wid=app.current_wid() AND t.id=$1 AND t.ended_at IS NULL AND b.status='active'
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id)",
+            task_id
+        );
+        row.ok_or(CoreError::Forbidden)
+    }
+
+    /// Finds the attachment ID saved for an `image.generate` tool call message.
+    pub async fn image_call_attachment(
+        &mut self,
+        bot_id: &str,
+        call_id: &str,
+    ) -> Result<Option<String>> {
+        let source = format!("image:{call_id}");
+        let row: Option<(String,)> = get!(
+            self,
+            "SELECT a.id FROM app.chat_attachments a
+             JOIN app.message m ON (m.wid, m.id) = (a.wid, a.message_id)
+             WHERE a.wid=app.current_wid() AND a.bot_id=$1 AND m.bot_id=$1 AND m.source_key=$2
+             ORDER BY a.legacy_seq DESC LIMIT 1",
+            bot_id,
+            &source
+        );
+        Ok(row.map(|(id,)| id))
+    }
+
     pub(in crate::domains) async fn session_structure(
         &mut self,
         conversation: &str,
@@ -61,6 +102,76 @@ impl<M: Send> crate::postgres::PgTx<M> {
             }
         }
         Ok(())
+    }
+}
+
+impl PgRead {
+    /// Preview metadata for `/api/preview?callId=...` (excludes scrubbed, deleted-bot,
+    /// forgotten, and group-execution tool calls).
+    pub async fn preview_tool_call(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<(String, String, String, i64, Option<String>)>> {
+        Ok(get!(
+            self,
+            "SELECT c.tool_name,c.status,c.arguments_json,c.created_at,c.result_json
+             FROM app.tool_calls c
+             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.retention_stage<2
+               AND NOT EXISTS(SELECT FROM app.bots b WHERE b.wid=c.wid AND b.id=c.bot_id AND b.status='deleted')
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=c.wid AND f.task_id=c.task_id)
+               AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE g.wid=c.wid AND g.task_id=c.task_id AND g.execution=1)",
+            id
+        ))
+    }
+
+    /// Recent visible `device.read` results for `/api/preview?path=...` fallback snapshots.
+    pub async fn recent_device_reads(
+        &mut self,
+        bot: Option<&str>,
+    ) -> Result<Vec<(String, Option<String>, String, i64)>> {
+        Ok(rows!(
+            self,
+            "SELECT c.arguments_json,c.result_json,c.target_id,c.created_at
+             FROM app.tool_calls c
+             WHERE c.wid=app.current_wid()
+               AND c.tool_name='device.read' AND c.status='succeeded' AND c.retention_stage=0
+               AND ($1::text IS NULL OR c.bot_id=$1)
+               AND NOT EXISTS(SELECT FROM app.bots b WHERE b.wid=c.wid AND b.id=c.bot_id AND b.status='deleted')
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=c.wid AND f.task_id=c.task_id)
+               AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE g.wid=c.wid AND g.task_id=c.task_id AND g.execution=1)
+             ORDER BY c.created_at DESC,c.legacy_seq DESC LIMIT 30",
+            bot
+        ))
+    }
+}
+
+impl<M: Send> crate::postgres::PgTx<M> {
+    /// Resolves an executing `image.generate` tool call while its task is still
+    /// live (`running`, `awaiting_approval`, or `queued`, not ended or forgotten)
+    /// and its bot and conversation are active. Does not bind to a live
+    /// `run_lease` so already-paid images survive lease expiry or same-turn waits.
+    pub async fn active_image_call(
+        &mut self,
+        operation: &str,
+    ) -> Result<Option<(String, String, String, String)>> {
+        Ok(get!(
+            self,
+            "SELECT c.task_id, c.bot_id, c.conversation_id, t.authorized_session_id
+             FROM app.tool_calls c
+             JOIN app.tasks t ON (t.wid, t.id) = (c.wid, c.task_id)
+             JOIN app.bots b ON (b.wid, b.id) = (t.wid, t.bot_id)
+             JOIN app.conversations v ON (v.wid, v.bot_id, v.id) = (t.wid, t.bot_id, t.conversation_id)
+             WHERE c.wid = app.current_wid()
+               AND c.id = $1
+               AND c.tool_name = 'image.generate'
+               AND c.status = 'executing'
+               AND t.status IN ('running', 'awaiting_approval', 'queued')
+               AND t.ended_at IS NULL
+               AND b.status = 'active'
+               AND v.status <> 'deleted'
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid, f.task_id) = (t.wid, t.id))",
+            operation
+        ))
     }
 }
 

@@ -3,14 +3,14 @@
 use super::*;
 use core_domain::domains::runtime::{catalog::Origin, source::Source};
 
-pub(crate) struct Caller {
+pub struct Caller {
     pub source: Source,
     pub role: Origin,
     pub topic: Option<String>,
     pub external: bool,
 }
 impl<M: Send> PgTx<M> {
-    pub(crate) async fn tool_caller(&mut self, task: &str) -> Result<Caller> {
+    pub async fn tool_caller(&mut self, task: &str) -> Result<Caller> {
         let (conversation, link, topic, dangling, job, delegated, external):
             (String, Option<String>, Option<String>, bool, bool, bool, bool) = get!(self,
             "SELECT t.conversation_id,l.origin,coalesce(p.conversation_id,ch.root_conversation_id),
@@ -30,7 +30,8 @@ impl<M: Send> PgTx<M> {
               bool_or(EXISTS(SELECT FROM app.chat_external h WHERE h.conversation_id IN (t.conversation_id,ch.root_conversation_id))),
               bool_or(EXISTS(SELECT FROM app.group_task_origins g WHERE (g.wid,g.task_id)=(t.wid,t.id) AND g.execution=1)
                 OR EXISTS(SELECT FROM app.group_conversations g WHERE (g.wid,g.conversation_id)=(t.wid,t.conversation_id))),
-              bool_or(EXISTS(SELECT FROM app.personal_feishu_messages m WHERE (m.wid,m.task_id)=(t.wid,t.id)))
+              bool_or(EXISTS(SELECT FROM app.personal_feishu_messages m WHERE (m.wid,m.task_id)=(t.wid,t.id))
+                OR EXISTS(SELECT FROM app.personal_wecom_task_origins w WHERE (w.wid,w.task_id)=(t.wid,t.id)))
             FROM app.tasks t LEFT JOIN app.agent_topic_children ch ON (ch.wid,ch.conversation_id)=(t.wid,t.conversation_id)
             WHERE t.wid=app.current_wid() AND t.id=ANY($1)",&ids).ok_or(CoreError::Forbidden)?;
         let role = match link.as_deref() {

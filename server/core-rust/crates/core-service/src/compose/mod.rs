@@ -1,6 +1,8 @@
 //! One workspace per process. There is no default account or implicit job grant.
 mod adapters;
+mod attachments;
 mod channels;
+mod connectors;
 pub use channels::{ChannelKeys, Shared};
 pub mod admission;
 mod legacy;
@@ -18,11 +20,13 @@ mod devices;
 mod external;
 mod feishu_interaction;
 mod group_dispatch;
+mod models;
 pub mod push;
 mod push_channels;
 mod push_payloads;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
+mod vault;
 mod wecom;
 mod wecom_live;
 use crate::{
@@ -71,7 +75,7 @@ pub struct Application {
     pub state: http::AppState,
     pub router: axum::Router,
 }
-const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 19] {
+const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 21] {
     [
         if apple {
             domains::sync_push::JOBS
@@ -88,6 +92,8 @@ const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 19] {
         domains::approvals::JOBS.split_at(1).0,
         domains::jobs::JOBS,
         domains::routines::JOBS,
+        domains::vault::JOBS,
+        domains::connectors::JOBS,
         domains::external_bots::JOBS,
         domains::teams::JOBS,
         domains::feishu::JOBS,
@@ -231,8 +237,6 @@ fn unavailable() -> http::UnavailableRoutes {
     use domains::*;
     let mut map = HashMap::new();
     for (routes, why) in [
-        (vault::ROUTES, "D16 vault"),
-        (connectors::ROUTES, "D17 connectors"),
         (finance::ROUTES, "D21 finance / Stock"),
         (domains::wecom::ROUTES, "D20 wecom / D07 D08"),
         (cli_sessions::ROUTES, "D25 cli_sessions / D04 delivery"),
@@ -277,18 +281,6 @@ fn unavailable() -> http::UnavailableRoutes {
     }
     map.remove(&(Method::POST, "/api/cli-agents/hide"));
     map.remove(&(Method::POST, "/api/wecom/toggle"));
-    // Only directory reads, limits, image selection and the operator
-    // confirmation path are independent of D08 audit / D25 summaries.
-    for path in [
-        "/api/config",
-        "/api/connections/save",
-        "/api/connections/default",
-        "/api/connections/remove",
-        "/api/connections/model",
-        "/api/models/visibility",
-    ] {
-        disable_route(&mut map, path, "D15 models / D08 audit / D25 summaries");
-    }
     // Lifecycle work requires a complete cleanup and object ownership graph.
     for path in [
         "/api/bots/lifecycle/preview",
@@ -506,20 +498,25 @@ async fn compose(
             provider: domains::dictation::configured_provider(),
             account_workspaces: true,
         })
-        .with_service(links.models())
         .with_service(protection.clone())
         .with_service(links.bots(protection)?)
         .with_service(files)
-        .with_service(domains::identity::Avatars(links))
+        .with_service(domains::identity::Avatars(links.clone()))
         .with_unavailable(unavailable);
+    let models = links.models(state.service()?);
+    let state = state.with_service(models);
+    models::watch_summary_changes(&state, auth.wid, hub.clone())?;
     let state = channels::install(state, auth.clone(), channel_keys, shared_feishu, stock)
         .inspect_err(|_| eprintln!("W missing or invalid D19/D21 dependencies"))?;
+    let state = vault::install(state, auth.clone())?;
+    let state = connectors::install(state, origin.clone(), auth.clone())?;
     let state = bridge::install(state, job.clone(), auth.clone())?;
     let state = external::install(state, origin)?;
     // D27 is deliberately not in candidate M. D26 must never fall back
     // to unfiltered reads from the legacy tables.
     let state = domains::library::Services::install(state, None);
     let state = cli::install(state, hub, auth)?;
+    state.service::<Arc<tools::Registry>>()?.bind(&state)?;
     // D23/D24/D25 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.
     let routes: Vec<_> = domains::REGISTRY

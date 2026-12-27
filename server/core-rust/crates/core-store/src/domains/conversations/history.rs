@@ -374,6 +374,61 @@ fn values(v: Vec<(Value,)>) -> Vec<Value> {
     v.into_iter().map(|(m,)| m).collect()
 }
 
+impl<M: Send> crate::postgres::PgTx<M> {
+    /// Deduplication lookup for routine/connector task deliveries keyed by `source_key`.
+    pub async fn task_by_source(&mut self, source_key: &str) -> Result<Option<String>> {
+        let found: Option<(String,)> = get!(
+            self,
+            "SELECT task_id FROM app.agent_task_links WHERE wid=app.current_wid() AND source_key=$1",
+            source_key
+        );
+        Ok(found.map(|(id,)| id))
+    }
+
+    /// Whether a Core-generated `image:`/`attachment:` transcript references this attachment.
+    /// `assistant_task_only` matches legacy `ChatFiles::authorize` (visibility); `false` matches
+    /// legacy `ChatFiles::pruneUnbound` (retention).
+    pub async fn transcript_has_attachment(
+        &mut self,
+        bot: &str,
+        attachment_id: &str,
+        assistant_task_only: bool,
+    ) -> Result<bool> {
+        let found: bool = if assistant_task_only {
+            val!(
+                self,
+                "SELECT EXISTS(
+                    SELECT FROM app.chat_visible_transcript t
+                    JOIN app.tasks k ON k.wid=t.wid AND k.id=t.task_id
+                    WHERE t.wid=app.current_wid()
+                      AND k.bot_id=$1
+                      AND t.conversation_id=k.conversation_id
+                      AND t.role='assistant'
+                      AND (t.source_key LIKE 'image:%' OR t.source_key LIKE 'attachment:%')
+                      AND strpos(t.content,'/api/attachments/'||$2)>0
+                )",
+                bot,
+                attachment_id
+            )
+        } else {
+            val!(
+                self,
+                "SELECT EXISTS(
+                    SELECT FROM app.chat_visible_transcript t
+                    JOIN app.conversations c ON c.wid=t.wid AND c.id=t.conversation_id
+                    WHERE t.wid=app.current_wid()
+                      AND c.bot_id=$1
+                      AND (t.source_key LIKE 'image:%' OR t.source_key LIKE 'attachment:%')
+                      AND strpos(t.content,'/api/attachments/'||$2)>0
+                )",
+                bot,
+                attachment_id
+            )
+        };
+        Ok(found)
+    }
+}
+
 impl PgRead {
     async fn history_entry(&mut self, bot: &str, id: &str, hooks: &Services) -> Result<Value> {
         use core_domain::session::v1::{Checkpoint, Event, Snapshot, VERSION};

@@ -296,6 +296,11 @@ impl Hub {
     fn emit(&self, v: Value) {
         let _ = self.0.events.send(Arc::new(v));
     }
+    pub fn notify_summary_settings_changed(&self) {
+        self.emit(
+            json!({"type":"list.delta","upserts":[],"removes":[],"summarySettingsChanged":true}),
+        );
+    }
     fn frame(&self, d: &str, socket: Uuid, v: Value) -> Result<()> {
         #[cfg(test)]
         if let Some(tx) = self.0.test_frames.get() {

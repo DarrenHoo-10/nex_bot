@@ -141,3 +141,64 @@ pub fn task_failure(value: &str) -> String {
         format!("{title}\n{text}")
     }
 }
+
+/// Mirrors `publicToolFailure` in `server/personal-os/model-errors.ts`.
+pub fn tool_failure(raw: &str) -> String {
+    const FALLBACK: &str = "操作未能完成，请稍后再试。";
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return public_text(raw, FALLBACK).to_owned();
+    };
+    let detail = parsed
+        .as_object()
+        .and_then(|o| {
+            o.get("error")
+                .filter(|v| !v.is_null())
+                .or_else(|| o.get("message").filter(|v| !v.is_null()))
+        })
+        .unwrap_or(&parsed);
+    if let Some(text) = detail.as_str() {
+        return public_text(text, FALLBACK).to_owned();
+    }
+    if let Some(obj) = detail.as_object() {
+        let nested = obj.get("error").and_then(|v| v.as_object());
+        let mut diag = String::new();
+        for value in [
+            obj.get("type"),
+            obj.get("code"),
+            obj.get("status"),
+            obj.get("message"),
+            obj.get("error"),
+            nested.and_then(|n| n.get("type")),
+            nested.and_then(|n| n.get("code")),
+            nested.and_then(|n| n.get("message")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let piece = match value {
+                serde_json::Value::String(s) => s.as_str().to_owned(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if !diag.is_empty() {
+                diag.push(' ');
+            }
+            let mut units = 0;
+            let end = piece
+                .char_indices()
+                .find_map(|(i, c)| {
+                    units += c.len_utf16();
+                    (units > 1024).then_some(i)
+                })
+                .unwrap_or(piece.len());
+            diag.push_str(&piece[..end]);
+        }
+        if let Some(filter) = FILTER.as_ref()
+            && let Some(index) = filter.matches(&diag).iter().next()
+            && let Some((_, message)) = RULES.get(index)
+        {
+            return (*message).to_owned();
+        }
+    }
+    FALLBACK.to_owned()
+}

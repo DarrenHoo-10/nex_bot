@@ -38,9 +38,10 @@ pub(super) fn install(
     )?;
     let zone = std::env::var("TZ").unwrap_or_else(|_| "Asia/Shanghai".into());
     core_domain::zone::Zone::parse(&zone)?;
+    let registry = Arc::new(super::tools::Registry::new()?);
     let ports = Arc::new(Workspace {
         bots,
-        tools: Arc::new(super::tools::Registry::new()?),
+        tools: registry.clone(),
         origin,
         devices: Default::default(),
         public_core,
@@ -77,5 +78,6 @@ pub(super) fn install(
             Box::new(ports.bridge()),
             Box::new(ports.bridge()),
         ))
+        .with_service(registry)
         .with_service(ports))
 }

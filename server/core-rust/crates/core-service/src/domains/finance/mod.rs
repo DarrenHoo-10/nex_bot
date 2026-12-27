@@ -805,3 +805,118 @@ pub async fn test_connector(
     tx.commit().await?;
     Ok(json!({"ok":true,"count":catalog.as_array().ok_or(CoreError::Invalid)?.len()}))
 }
+
+pub struct ToolRequest<'a> {
+    pub connector: &'a str,
+    pub version: i64,
+    pub task: &'a str,
+    pub call_id: &'a str,
+    pub tool: &'a str,
+    pub parameters: &'a Value,
+    pub audience: &'a str,
+}
+
+fn scrub_lease(value: Value, lease: &str) -> Value {
+    if lease.is_empty() {
+        return value;
+    }
+    match value {
+        Value::String(s) => Value::String(s.replace(lease, "[redacted]")),
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(|v| scrub_lease(v, lease)).collect())
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.replace(lease, "[redacted]"), scrub_lease(v, lease));
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+impl Finance {
+    /// Execute a Stock Finance `connector.call` (`tools/call`) outside any DB
+    /// transaction. Renews/verifies the live delegation binding, passes
+    /// `operationId` + `audience`, and maps any post-send timeout or drop to
+    /// `CoreError::UnknownEffect` so paid/stateful actions are never auto-retried.
+    pub async fn call_tool(
+        self: &Arc<Self>,
+        store: &PgStore,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        req: ToolRequest<'_>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Value> {
+        let w = Work {
+            ctx,
+            fence,
+            db: store,
+            api: self.clone(),
+        };
+        let row = w.live().await?;
+        if row["connector_id"] != req.connector {
+            return Err(error(401, "金融服务未绑定"));
+        }
+        {
+            let mut read = store.read(ctx).await?;
+            if !read.connector_task_live(req.task).await? {
+                return Err(error(403, "金融任务已失效"));
+            }
+            let meta = read.assistant_connector(req.connector).await?;
+            if meta["version"].as_i64() != Some(req.version) {
+                return Err(error(409, "金融连接器已变化"));
+            }
+        }
+        w.recheck(&row, None).await?;
+        let lease = zeroize::Zeroizing::new(self.key.decrypt(s(&row["lease"]))?);
+        let body = json!({
+            "name": req.tool,
+            "arguments": req.parameters,
+            "operationId": req.call_id,
+        });
+        let call_fut = self.stock.request(
+            "tools/call",
+            Some(body),
+            Auth::Delegation(&lease),
+            Some(req.audience),
+        );
+        let answer = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CoreError::UnknownEffect),
+            timed = timeout(Duration::from_secs(45), call_fut) => match timed {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) if is_unsent(&e) => return Err(CoreError::Busy),
+                Ok(Err(CoreError::Identity { status: 503, .. } | CoreError::TooLarge)) => {
+                    return Err(CoreError::UnknownEffect);
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Err(CoreError::UnknownEffect),
+            }
+        };
+        let recheck = async {
+            w.recheck(&row, None).await?;
+            let mut read = store.read(ctx).await?;
+            if !read.connector_task_live(req.task).await? {
+                return Err(CoreError::Forbidden);
+            }
+            let meta = read.assistant_connector(req.connector).await?;
+            if meta["version"].as_i64() != Some(req.version) {
+                return Err(CoreError::Conflict);
+            }
+            Ok::<_, CoreError>(())
+        }
+        .await;
+        if recheck.is_err() {
+            return Err(CoreError::UnknownEffect);
+        }
+        let scrubbed = scrub_lease(answer, &lease);
+        let is_error = scrubbed["ok"] == false;
+        Ok(json!({
+            "text": scrubbed.to_string(),
+            "structured": scrubbed,
+            "isError": is_error,
+        }))
+    }
+}

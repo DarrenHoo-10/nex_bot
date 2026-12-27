@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use time::{OffsetDateTime, UtcOffset};
 
 mod wording;
-pub use wording::task_failure;
+pub use wording::{task_failure, tool_failure};
 
 /// Shared publicFailureText for failure fields. Do not pass successful model output here.
 pub fn public_failure_text<'a>(value: &'a str, fallback: &'a str) -> &'a str {
