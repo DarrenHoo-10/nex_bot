@@ -245,15 +245,25 @@ async fn imported_policy_preserves_actions_and_rechecks_phone_client() {
     isolated(|db| async move {
         let (d, ports) = fixture(&db).await;
         let (run, intent) = proposal_args(&d, json!({"action":"tool.search"})).await;
-        for live in [true, false] {
-            if !live {
-                db.seed(
-                    &d.store,
-                    &d.ctx,
-                    &d.fence,
-                    "DELETE FROM app.client_sessions",
-                )
-                .await;
+        for (change, live) in [
+            ("", true),
+            ("INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,
+                  task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+                VALUES(app.current_wid(),'i2','personal','local-owner','b','c','t','sender','client2',2,
+                  'steer','{}',repeat('b',64),'accepted',101)", false),
+            ("INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
+                VALUES(app.current_wid(),'sender','personal','local-owner','native-v1',9999999999999,1);
+              INSERT INTO app.client_sessions(wid,session_id,name) VALUES(app.current_wid(),'sender','test')", true),
+            ("UPDATE app.client_sessions SET name='' WHERE session_id='session'", false),
+            ("UPDATE app.client_sessions SET name='test' WHERE session_id='session'", true),
+            ("UPDATE app.user_sessions SET revoked_at=10 WHERE id='sender'", false),
+            (r#"INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,
+                  task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+                VALUES(app.current_wid(),'i3','personal','local-owner','b','c','t','session','client3',3,
+                  'steer','{"role":"system"}',repeat('c',64),'accepted',102)"#, false),
+        ] {
+            if !change.is_empty() {
+                db.seed(&d.store, &d.ctx, &d.fence, change).await;
             }
             let mut tx = d.tx().await;
             let grants = ports
@@ -264,7 +274,8 @@ async fn imported_policy_preserves_actions_and_rechecks_phone_client() {
             for name in ["tool.search", "ask.connect", "plan.propose", "todo.save"] {
                 assert!(grants.permits(name).unwrap(), "{name}");
             }
-            assert_eq!(grants.permits("device.phone").unwrap(), live);
+            assert_eq!(grants.permits("device.phone").unwrap(), live, "{change}");
+            tx.commit().await.unwrap();
         }
     })
     .await;

@@ -123,24 +123,7 @@ impl Workspace {
                     allowed.push(name.to_string())
                 }
             }
-            if source.owner() {
-                phone=val!(tx,"WITH input AS (
-                    SELECT t.wid,t.authorized_session_id AS auth,i.sender_session_id AS sender,i.content_json::jsonb AS body
-                    FROM app.tasks t JOIN app.conversation_inputs i
-                    ON (i.wid,i.task_id,i.bot_id,i.conversation_id)=(t.wid,t.id,t.bot_id,t.conversation_id)
-                    WHERE t.wid=app.current_wid() AND t.id=$1 AND i.status='accepted'
-                    ORDER BY i.input_seq DESC LIMIT 1)
-                  SELECT EXISTS(SELECT FROM input i WHERE i.body->>'role' IS DISTINCT FROM 'system'
-                    AND NOT EXISTS(SELECT FROM unnest(ARRAY[i.auth,i.sender]) AS session(id)
-                      WHERE NOT EXISTS(SELECT FROM app.user_sessions s JOIN app.client_sessions c
-                        ON (c.wid,c.session_id)=(s.wid,s.id)
-                        JOIN app.memberships m ON (m.wid,m.workspace_id,m.user_id)=(s.wid,s.workspace_id,s.user_id)
-                        JOIN app.users u ON (u.wid,u.id)=(s.wid,s.user_id)
-                        WHERE s.wid=i.wid AND s.id=session.id AND s.workspace_id='personal' AND s.user_id='local-owner'
-                          AND s.protocol='native-v1' AND s.revoked_at IS NULL AND s.expires_at>$2
-                          AND u.status='active' AND m.status='active' AND btrim(c.name)<>''
-                          AND NOT EXISTS(SELECT FROM app.stock_finance_sessions f WHERE (f.wid,f.session_id)=(s.wid,s.id)))))",task,now());
-            }
+            phone = source.owner() && phone_input(tx, task).await?;
         }
         Ok(Grants {
             source,
@@ -535,6 +518,32 @@ fn approval_facts(
         mismatch: false,
         remember_disabled: matches!(tool, "plan.propose" | "user.avatar"),
     }
+}
+
+// The latest accepted input can be a system notification or come from a
+// different client. Both sessions must still be signed-in owner clients.
+async fn phone_input<M: Send>(tx: &mut PgTx<M>, task: &str) -> Result<bool> {
+    Ok(val!(
+        tx,
+        "WITH input AS (
+           SELECT t.wid,t.authorized_session_id AS auth,i.sender_session_id AS sender,i.content_json::jsonb AS body
+           FROM app.tasks t JOIN app.conversation_inputs i
+             ON (i.wid,i.task_id,i.bot_id,i.conversation_id)=(t.wid,t.id,t.bot_id,t.conversation_id)
+           WHERE t.wid=app.current_wid() AND t.id=$1 AND i.status='accepted'
+           ORDER BY i.input_seq DESC LIMIT 1)
+         SELECT EXISTS(SELECT FROM input i WHERE i.body->>'role' IS DISTINCT FROM 'system'
+           AND 2=(SELECT count(*) FROM unnest(ARRAY[i.auth,i.sender]) AS required(id)
+             JOIN app.user_sessions s ON s.wid=i.wid AND s.id=required.id
+             JOIN app.client_sessions c ON (c.wid,c.session_id)=(s.wid,s.id)
+             JOIN app.memberships m ON (m.wid,m.workspace_id,m.user_id)=(s.wid,s.workspace_id,s.user_id)
+             JOIN app.users u ON (u.wid,u.id)=(s.wid,s.user_id)
+             WHERE s.workspace_id='personal' AND s.user_id='local-owner' AND s.protocol='native-v1'
+               AND s.revoked_at IS NULL AND s.expires_at>$2 AND u.status='active' AND m.status='active'
+               AND btrim(c.name)<>'' AND NOT EXISTS(SELECT FROM app.stock_finance_sessions f
+                 WHERE (f.wid,f.session_id)=(s.wid,s.id))))",
+        task,
+        now()
+    ))
 }
 
 async fn local_grant<M: Send>(tx: &mut PgTx<M>, device: &str) -> Result<Option<i64>> {
