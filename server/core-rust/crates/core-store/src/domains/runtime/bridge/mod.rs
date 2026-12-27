@@ -13,6 +13,7 @@ pub use calls::DeviceRecovery;
 mod collaboration;
 mod origin;
 mod settlement;
+mod source;
 mod wake;
 mod work;
 use origin::external_origin;

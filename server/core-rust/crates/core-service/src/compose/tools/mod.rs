@@ -124,6 +124,10 @@ impl Registry {
             }
         }
         for name in catalog::actions()? {
+            if core_domain::domains::runtime::source::sources(name).is_none() {
+                eprintln!("D08 missing source policy for {name}");
+                return Err(CoreError::MissingService);
+            }
             if !entries.contains_key(name) {
                 eprintln!("D08 unregistered tool {name}");
                 return Err(CoreError::MissingService);

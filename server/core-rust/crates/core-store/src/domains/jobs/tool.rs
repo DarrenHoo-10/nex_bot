@@ -13,6 +13,19 @@ impl PgWrite {
         let now = self.job_lock().await?;
         let id = get(call, "id")?;
         let action = get(call, "tool_name")?;
+        let task = get(call, "task_id")?;
+        let ctx = port.context(self, task).await?;
+        use core_domain::domains::runtime::catalog::Origin;
+        if !ctx.source.permits(
+            if ctx.job {
+                Origin::Job
+            } else {
+                Origin::Delegated
+            },
+            action,
+        ) {
+            return Err(CoreError::Forbidden);
+        }
         let hash = get(call, "argument_hash")?;
         let receipt:Option<(String,Value)>=sqlx::query_as("SELECT argument_hash,result_json::jsonb FROM app.job_tool_receipts WHERE wid=$1 AND call_id=$2")
             .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -23,8 +36,6 @@ impl PgWrite {
             return Ok(result);
         }
         let bot = get(call, "bot_id")?;
-        let task = get(call, "task_id")?;
-        let ctx = port.context(self, task).await?;
         let result = match action {
             "job.split" => {
                 if !ctx.private {
@@ -273,6 +284,9 @@ impl<M: Send> PgTx<M> {
         }
         let bot = get(call, "bot_id")?;
         let ctx = port.context(self, get(call, "task_id")?).await?;
+        if !ctx.source.allows("job.list") {
+            return Err(CoreError::Forbidden);
+        }
         if !ctx.private && !args["scope"].is_null() && args["scope"] != "active" {
             return Err(invalid("请在助手私聊中查看后台任务历史"));
         }

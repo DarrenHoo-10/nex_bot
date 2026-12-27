@@ -2,9 +2,9 @@ use super::*;
 pub(super) const ENTRIES: &[Entry] = &[
     local("skill.list", Task, Direct, run),
     local("skill.read", Task, Direct, run),
-    local("skill.create", ToolScope::Owner, Direct, run),
-    local("skill.update", ToolScope::Owner, Direct, run),
-    local("skill.delete", ToolScope::Owner, ToolGate::Standard, run),
+    local("skill.create", Task, Direct, run),
+    local("skill.update", Task, Direct, run),
+    local("skill.delete", Task, ToolGate::Standard, run),
 ];
 fn run<'a>(_: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {

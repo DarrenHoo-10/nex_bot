@@ -1,6 +1,6 @@
 use super::*;
 pub(super) const ENTRIES: &[Entry] = &[
-    local("agent.feishuDelivery", ToolScope::Owner, Direct, run),
+    local("agent.feishuDelivery", Task, Direct, run),
     local("agent.directory", Task, Direct, run),
     local("agent.delegate", Task, Direct, run),
     local("agent.create", ToolScope::Owner, Direct, run),

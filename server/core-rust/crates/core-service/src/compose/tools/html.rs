@@ -1,6 +1,6 @@
 use super::*;
 use core_store::domains::conversations::Publication;
-pub(super) const ENTRIES: &[Entry] = &[local("html.render", ToolScope::Owner, Direct, run)];
+pub(super) const ENTRIES: &[Entry] = &[local("html.render", Task, Direct, run)];
 fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {
         let op = c.operation;

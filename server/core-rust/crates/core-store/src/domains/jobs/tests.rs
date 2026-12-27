@@ -75,7 +75,15 @@ struct Adapter {
 impl Reader<PgWrite> for Adapter {
     fn context<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ToolContext> {
         Box::pin(async move {
+            use core_domain::domains::runtime::source::Source;
             Ok(ToolContext {
+                source: if task == "external" {
+                    Source::ExternalBot
+                } else if task.starts_with("t:") {
+                    Source::Job
+                } else {
+                    Source::OwnerChat
+                },
                 private: true,
                 from_external_bot: task == "external",
                 external: false,

@@ -1,9 +1,9 @@
 use super::*;
 use core_domain::domains::todos::{self, Tool};
 pub(super) const ENTRIES: &[Entry] = &[
-    local("todo.list", ToolScope::Owner, Direct, run),
-    local("todo.save", ToolScope::Owner, Direct, run),
-    local("todo.delete", ToolScope::Owner, Direct, run),
+    local("todo.list", Task, Direct, run),
+    local("todo.save", Task, Direct, run),
+    local("todo.delete", Task, Direct, run),
 ];
 fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {

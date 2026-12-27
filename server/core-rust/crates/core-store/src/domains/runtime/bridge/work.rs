@@ -164,19 +164,18 @@ impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
 impl<A: JobFacts<PgTx<M>>, M: Send> jobs::Reader<PgTx<M>> for Bridge<A> {
     fn context<'a>(&'a self, tx: &'a mut PgTx<M>, task: &'a str) -> Pending<'a, jobs::ToolContext> {
         Box::pin(async move {
-            let (conv, bot, session) = collaboration::origin(tx, task).await?;
-            let (private,topic,job,external):(bool,Option<String>,bool,bool)=get!(tx,"SELECT EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='owner')
- AND NOT EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=$2 AND audience='public'),coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$2),
- (SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$2)),EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='job'),
- EXISTS(SELECT FROM app.external_bots WHERE bot_id=$3)",task,&conv,bot).ok_or(CoreError::NotFound)?;
-            let from_external_bot = external_origin(tx, &conv, Some(task)).await? != Origin::Local;
+            use core_domain::domains::runtime::{catalog, source::Source};
+            let (_, _, session) = collaboration::origin(tx, task).await?;
+            let caller = tx.tool_caller(task).await?;
             Ok(jobs::ToolContext {
-                from_external_bot,
-                private: private && !from_external_bot,
-                topic,
-                job,
+                source: caller.source,
+                from_external_bot: matches!(caller.source, Source::ExternalBot | Source::Unknown),
+                private: caller.source.owner(),
+                topic: caller.topic,
+                job: caller.role == catalog::Origin::Job,
                 session,
-                external,
+                external: caller.external
+                    || matches!(caller.source, Source::ChannelOwner | Source::ChannelOther),
             })
         })
     }

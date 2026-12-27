@@ -1,5 +1,6 @@
 //! D08. Capabilities cross this boundary as references, never connection pools.
 pub mod catalog;
+pub mod source;
 use crate::{domains::conversations::Pending, ports::Call, session::v1::Snapshot};
 use catalog::{Grants, Prompt};
 use core_wire::{domains::models::Selection, runner::v1::*};

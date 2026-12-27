@@ -2,7 +2,10 @@
 //! Its caller, task, target and generation come from storage, never broker args.
 use super::*;
 use core_domain::{
-    domains::runtime::catalog::{self, Grants, Origin},
+    domains::runtime::{
+        catalog::{self, Grants, Origin},
+        source::Source,
+    },
     ports::Call,
 };
 
@@ -99,6 +102,7 @@ impl Workspace {
         bot: &str,
         task: Option<&str>,
         origin: Origin,
+        source: Source,
     ) -> Result<Grants> {
         let row:Option<(Value,)>=get!(tx,"SELECT p.policy_json::jsonb FROM app.bot_policies p JOIN app.bots b ON (b.wid,b.id)=(p.wid,p.bot_id)
           WHERE p.wid=app.current_wid() AND p.bot_id=$1 AND b.status='active' AND p.owner_user_id='local-owner' AND p.workspace_id='personal'
@@ -109,7 +113,8 @@ impl Workspace {
         {
             let names = policy["tools"].as_array();
             for name in catalog::actions()? {
-                if self.tools.rule(name).is_some()
+                if source.permits(origin, name)
+                    && self.tools.rule(name).is_some()
                     && (policy["inheritDefaults"] == true
                         || names.is_some_and(|a| a.iter().any(|v| v == name)))
                 {
@@ -118,6 +123,7 @@ impl Workspace {
             }
         }
         Ok(Grants {
+            source,
             allowed,
             origin,
             phone: false,
@@ -125,49 +131,25 @@ impl Workspace {
         })
     }
     async fn subject<M: Send>(&self, tx: &mut PgTx<M>, task: &str) -> Result<Subject> {
-        type Row = (
-            String,
-            String,
-            String,
-            i64,
-            Option<String>,
-            Option<i64>,
-            Option<String>,
-            bool,
-            bool,
-            bool,
-        );
-        let (bot,conversation,session,version,mode,mode_version,role,group,public,delegated):Row=get!(tx,
-          "SELECT b.id,c.id,t.authorized_session_id,p.version,a.mode,a.version,l.origin,
-            EXISTS(SELECT FROM app.group_task_origins WHERE task_id=t.id),
-            EXISTS(SELECT FROM app.chat_external WHERE conversation_id=c.id)
-              OR EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=c.id)
-              OR EXISTS(SELECT FROM app.personal_feishu_messages WHERE task_id=t.id)
-              OR EXISTS(SELECT FROM app.personal_wecom_task_origins WHERE task_id=t.id),
-            EXISTS(SELECT FROM app.a2a_messages WHERE child_task_id=t.id)
+        type Row = (String, String, String, i64, Option<String>, Option<i64>);
+        let (bot,conversation,session,version,mode,mode_version):Row=get!(tx,
+          "SELECT b.id,c.id,t.authorized_session_id,p.version,a.mode,a.version
           FROM app.tasks t JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
           JOIN app.conversations c ON (c.wid,c.id,c.bot_id)=(t.wid,t.conversation_id,t.bot_id)
           JOIN app.bot_policies p ON (p.wid,p.bot_id)=(t.wid,t.bot_id)
           LEFT JOIN app.agent_approval_settings a ON (a.wid,a.bot_id)=(t.wid,t.bot_id)
-          LEFT JOIN app.agent_task_links l ON (l.wid,l.task_id)=(t.wid,t.id)
           WHERE t.wid=app.current_wid() AND t.id=$1 AND t.ended_at IS NULL AND t.status IN ('running','awaiting_approval','queued')
           AND b.status='active' AND c.status='open' AND b.workspace_id='personal' AND b.owner_user_id='local-owner'
           AND (t.workspace_id,t.owner_user_id)=(b.workspace_id,b.owner_user_id)
           AND NOT EXISTS(SELECT FROM app.external_bots e WHERE e.bot_id=b.id)
           AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id)",task).ok_or(CoreError::Forbidden)?;
-        let local = external_origin(tx, &conversation, Some(task)).await? == origin::Origin::Local;
-        let role = match role.as_deref() {
-            _ if group => Origin::Group,
-            Some("job") => Origin::Job,
-            Some("routine") => Origin::Routine,
-            _ if delegated || !local => Origin::Delegated,
-            _ => Origin::Owner,
-        };
-        let owner =
-            role == Origin::Owner && local && !public && !tx.is_finance_session(&session).await?;
+        let caller = tx.tool_caller(task).await?;
+        let owner = caller.source.owner();
         let private =
             owner && !session.is_empty() && tx.projected_version(&session).await?.is_some();
-        let mut grants = self.tool_grants(tx, &bot, Some(task), role).await?;
+        let mut grants = self
+            .tool_grants(tx, &bot, Some(task), caller.role, caller.source)
+            .await?;
         grants.avatar = private;
         Ok(Subject {
             bot,
@@ -206,7 +188,9 @@ impl Workspace {
         let mut approval = false;
         let mut remembered = None;
         let mut plan = None;
-        if let Some(rule) = rule {
+        if let Some(rule) = rule
+            && s.grants.source.permits(s.grants.origin, action)
+        {
             if let ToolGate::Missing(owner) = rule.gate {
                 gate = Gate::Unavailable(owner)
             } else if s.permits(rule.scope) && s.grants.permits(action)? {
