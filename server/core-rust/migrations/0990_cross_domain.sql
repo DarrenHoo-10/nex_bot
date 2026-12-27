@@ -39,6 +39,17 @@ ALTER TABLE app.file_annotations ADD CONSTRAINT cross_file_annotations_bot_id
   FOREIGN KEY(wid,bot_id)
   REFERENCES app.bots(wid,id) ON DELETE CASCADE;
 
+-- D19. The private app is owned by its connector. Assistant deletion
+-- disconnects channels and queues history cleanup before retiring the bot.
+CREATE INDEX fk_personal_feishu_bot ON app.personal_feishu_apps(wid,bot_id);
+CREATE INDEX feishu_shared_bot ON app.feishu_shared_apps(wid,bot_id);
+ALTER TABLE app.personal_feishu_apps ADD CONSTRAINT cross_personal_feishu_apps_connector_id
+  FOREIGN KEY(wid,connector_id)
+  REFERENCES app.personal_connectors(wid,id) ON DELETE CASCADE;
+ALTER TABLE app.personal_feishu_apps ADD CONSTRAINT cross_personal_feishu_apps_bot_id
+  FOREIGN KEY(wid,bot_id)
+  REFERENCES app.bots(wid,id);
+
 -- D04 · schema.sql:404,453 and job-schema.ts:48. The device target is target_id.
 ALTER TABLE app.device_grants ADD CONSTRAINT cross_device_grants_bot_id
   FOREIGN KEY(wid,bot_id,owner_user_id)

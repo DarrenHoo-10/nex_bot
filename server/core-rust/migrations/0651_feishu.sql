@@ -358,7 +358,7 @@ END $$;
 SELECT control.attach_legacy_seq('app.personal_feishu_messages','legacy_seq');
 SELECT control.attach_legacy_seq('app.feishu_chat_history','legacy_seq',true);
 SELECT control.attach_legacy_seq('app.feishu_jev_decisions','legacy_seq');
--- Deferred FKs: personal_feishu_apps(wid,connector_id) -> personal_connectors(wid,id) ON DELETE CASCADE, (wid,bot_id) -> bots(wid,id).
+-- 0990_cross_domain adds the connector and bot foreign keys.
 CREATE INDEX feishu_client_msg ON app.personal_feishu_messages(wid,client_id) WHERE client_id IS NOT NULL;
 CREATE INDEX feishu_private_order ON app.personal_feishu_apps(wid,created_at,connector_id);
 CREATE INDEX feishu_profiles ON app.personal_feishu_apps(wid,created_at,connector_id) WHERE profile_status='pending';

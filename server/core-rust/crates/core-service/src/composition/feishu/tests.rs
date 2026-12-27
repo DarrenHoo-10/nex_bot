@@ -116,6 +116,7 @@ impl Setup {
         db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
  INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
  INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active');
+ INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,created_at) VALUES(app.current_wid(),'connector','test','','http','feishu',1);
  INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,brand,owner_open_id,app_secret,bot_id,created_at) VALUES(app.current_wid(),'connector','cli_private','feishu','alice','{secret}','bot',1);
  INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id) VALUES(app.current_wid(),'cli_private','c','p2p','alice');
  INSERT INTO app.feishu_shared_apps VALUES(app.current_wid(),'shared-id','cli_shared','feishu','bot','robot',1)")).await;

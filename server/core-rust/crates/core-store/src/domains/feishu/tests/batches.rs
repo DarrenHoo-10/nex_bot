@@ -1,8 +1,5 @@
 use super::*;
 
-pub(super) const BOT: &str = "INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
-    INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active')";
-
 async fn short_lock_wait(tx: &mut PgWrite) {
     sqlx::query("SET LOCAL lock_timeout='25ms'")
         .execute(tx.connection())
@@ -17,7 +14,6 @@ async fn slow_image_retries_the_whole_message_without_blocking_the_next() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, BOT).await;
         let cipher = WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap();
         let media = || Media {
             images: ["a", "b"]
@@ -109,7 +105,6 @@ async fn locked_replies_stop_at_the_last_durable_sequence_and_resume() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         let vault = VaultKey::from_root(&[5; 32], None).unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, BOT).await;
         db.seed(&store, &ctx, &f, "
             INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES(app.current_wid(),'bot','fixture',15);
             INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'conv','bot','fixture','open');
@@ -296,7 +291,6 @@ async fn retired_inbox_history_never_blocks_a_live_reply() {
         let f=ctx.claim(&store,&call()).await.unwrap();
         let vault=VaultKey::from_root(&[5;32],None).unwrap();
         db.seed(&store,&ctx,&f,SEED).await;
-        db.seed(&store,&ctx,&f,BOT).await;
         db.seed(&store,&ctx,&f,"
             INSERT INTO app.bots(wid,id,owner_user_id,status)
                 SELECT app.current_wid(),id,'fixture','active' FROM unnest(ARRAY['a-deleted','a-archived']) id;
@@ -338,7 +332,6 @@ async fn erased_and_replaced_messages_are_never_published() {
         let f=ctx.claim(&store,&call()).await.unwrap();
         let vault=VaultKey::from_root(&[5;32],None).unwrap();
         db.seed(&store,&ctx,&f,SEED).await;
-        db.seed(&store,&ctx,&f,BOT).await;
         // One task per message: erased text, replaced text, a forgotten task
         // whose text is not erased yet, and an ordinary reply. The first two
         // also wait for a retry, which reads the message again.
@@ -375,11 +368,10 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,SEED).await;
-        db.seed(&store,&ctx,&fence,BOT).await;
         db.seed(&store,&ctx,&fence,"
             INSERT INTO app.personal_connectors(wid,id,name,url,transport,enabled,version,created_at)
-                VALUES(app.current_wid(),'connector','test','','http',1,7,1),(app.current_wid(),'shared','test','','http',1,7,1);
-            UPDATE app.personal_connectors SET kind='feishu';
+                VALUES(app.current_wid(),'shared','test','','http',1,7,1);
+            UPDATE app.personal_connectors SET kind='feishu',version=7;
             UPDATE app.bots SET name='Local Bot';
             INSERT INTO app.feishu_reply_cursors VALUES(app.current_wid(),'bot',9);
             INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,state,payload)

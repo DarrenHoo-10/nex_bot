@@ -83,6 +83,13 @@ async fn retire_chat(db: Database) {
     tx.configure_routine(partners.as_ref(),&json!({"botId":bot,"name":"daily","prompt":"sensitive routine","scheduleKind":"interval","intervalMinutes":5}),"UTC").await.unwrap();
     tx.commit().await.unwrap();
     db.seed(store,&ctx,&fence,&format!("
+      INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,created_at)
+        VALUES(app.current_wid(),'private','test','','http','feishu',1),(app.current_wid(),'shared','test','','http','feishu',1);
+      INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,brand,app_secret,bot_id,created_at)
+        VALUES(app.current_wid(),'private','private-app','feishu','fixture','{bot}',1);
+      INSERT INTO app.feishu_shared_apps(wid,connector_id,app_id,brand,bot_id,created_at)
+        VALUES(app.current_wid(),'shared','shared-app','feishu','{bot}',1);
+      INSERT INTO app.feishu_reply_cursors VALUES(app.current_wid(),'{bot}',1);
       INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
         SELECT wid,'run','{task}',workspace_id,owner_user_id,conversation_id,bot_id,id,1,'worker','model',1,'a','ended',1,2 FROM app.runtime_sessions WHERE bot_id='{bot}';
       INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,result_hash,created_at)
@@ -206,6 +213,9 @@ async fn retire_chat(db: Database) {
     assert_eq!(blocked, 1);
     memory::assert_visible(&db, false).await;
     let clean:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.input_receipt r JOIN app.message m ON (m.wid,m.id)=(r.wid,r.message_id) WHERE m.content='[已遗忘]' AND m.deleted_ms IS NOT NULL)
+        AND NOT EXISTS(SELECT FROM app.personal_feishu_apps) AND NOT EXISTS(SELECT FROM app.feishu_shared_apps)
+        AND NOT EXISTS(SELECT FROM app.feishu_reply_cursors) AND NOT EXISTS(SELECT FROM app.personal_connectors WHERE kind='feishu')
+        AND (SELECT count(*) FROM app.feishu_cleanup WHERE app_id IN ('private-app','shared-app'))=2
         AND NOT EXISTS(SELECT FROM app.chat_visible) AND NOT EXISTS(SELECT FROM app.chat_inbox)
         AND NOT EXISTS(SELECT FROM app.conversation_note_items) AND NOT EXISTS(SELECT FROM app.bot_skills)
         AND NOT EXISTS(SELECT FROM app.transcript) AND NOT EXISTS(SELECT FROM app.conversation_inputs)

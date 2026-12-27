@@ -28,6 +28,9 @@ fn reply(part: i64) -> Intent<'static> {
     }
 }
 const SEED:&str="INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+ INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
+ INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active');
+ INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,created_at) VALUES(app.current_wid(),'connector','test','','http','feishu',1);
  INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,brand,owner_open_id,app_secret,bot_id,created_at) VALUES(app.current_wid(),'connector','a','feishu','alice','secret','bot',1);
  INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id) VALUES(app.current_wid(),'a','c','p2p','alice')";
 #[tokio::test]
@@ -198,8 +201,27 @@ impl Hooks<PgWrite, PgRead> for Fixture {
     fn check_connector<'a>(&'a self, _: &'a mut PgRead, _: &'a str, _: i64) -> Pending<'a, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn connector<'a>(&'a self, tx: &'a mut PgWrite, _: Connector<'a>) -> Pending<'a, ()> {
-        Box::pin(async move { tx.lock_workflow().await })
+    fn connector<'a>(&'a self, tx: &'a mut PgWrite, op: Connector<'a>) -> Pending<'a, ()> {
+        Box::pin(async move {
+            tx.lock_workflow().await?;
+            match op {
+                Connector::Create { id, .. } => {
+                    sqlx::query("INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,created_at) VALUES(app.current_wid(),$1,'fixture','','http','feishu',1)")
+                        .bind(id).execute(tx.connection()).await.map_err(db_error)?;
+                }
+                Connector::Delete { id, .. } => {
+                    sqlx::query(
+                        "DELETE FROM app.personal_connectors WHERE wid=app.current_wid() AND id=$1",
+                    )
+                    .bind(id)
+                    .execute(tx.connection())
+                    .await
+                    .map_err(db_error)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
     }
     fn session<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, String> {
         Box::pin(async { Ok("fixture".into()) })
@@ -239,8 +261,6 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
- INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active')").await;
         let vault = VaultKey::from_root(&[3; 32], None).unwrap();
         let scope = Scope {
             app_id: "shared".into(),
@@ -386,6 +406,7 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
         .await
         .unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
+        let mut notices = store.subscribe();
         tx.publish_chat(crate::domains::conversations::Publication {
             bot: "bot",
             role: "assistant",
@@ -410,8 +431,12 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
         tx.settle_feishu(&pending, &transport::unknown())
             .await
             .unwrap();
-        tx.feishu_published();
+        assert!(notices.try_recv().is_err());
         tx.commit().await.unwrap();
+        assert!(
+            std::iter::from_fn(|| notices.try_recv().ok())
+                .any(|n| n.topic == PUBLISH && n.wid == db.wid)
+        );
         let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(tx.feishu_publish_batch(&vault).await.unwrap());
         tx.commit().await.unwrap();
@@ -793,7 +818,6 @@ async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, batches::BOT).await;
         let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
         let grant = json!({"accessToken":"old","refreshToken":"refresh","expiresAt":now()+2000,"refreshExpiresAt":now()+86400000,"scope":["doc"]});
         let encoded = cipher.encrypt_json(&grant).unwrap();
@@ -1158,7 +1182,6 @@ async fn stale_profiles_and_flows_require_explicit_restart() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, batches::BOT).await;
         let cipher = WorkspaceCipher::from_root(&[5; 32], None).unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.feishu_queue_profile("bot").await.unwrap();
@@ -1244,7 +1267,6 @@ async fn group_cache_reads_do_not_schedule_or_lock() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, batches::BOT).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.feishu_connect_state("a", "connected", None)
             .await
@@ -1301,8 +1323,6 @@ async fn private_window_expires_and_quoted_images_bind_once() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
-            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active')").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         private_input(
             &mut tx,
@@ -1588,8 +1608,6 @@ async fn chat_sticker_and_download_are_scoped_and_receipted() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
-            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active')").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
         let cipher = WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap();
@@ -1687,9 +1705,7 @@ async fn custom_profile_bytes_and_stale_generation() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
-            INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active');
-            INSERT INTO app.bot_appearance(wid,bot_id,appearance_json) VALUES(app.current_wid(),'bot','{\"kind\":\"custom\",\"id\":\"avatar_fixture\"}')").await;
+        db.seed(&store,&ctx,&f,"INSERT INTO app.bot_appearance(wid,bot_id,appearance_json) VALUES(app.current_wid(),'bot','{\"kind\":\"custom\",\"id\":\"avatar_fixture\"}')").await;
         let cipher = WorkspaceCipher::from_workspace_key(&[3; 32]).unwrap();
         let data = cipher.encrypt("iVBORw0KGgo=").unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
@@ -1829,7 +1845,6 @@ async fn parked_private_inbound_probes_twice_and_excludes_strangers() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, batches::BOT).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,state,payload,attempts)
@@ -1869,8 +1884,7 @@ async fn deleted_inline_topic_jev_names_and_avatar_digest() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
- INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'bot','fixture','active','Assistant');
+        db.seed(&store,&ctx,&f,"UPDATE app.bots SET name='Assistant' WHERE id='bot';
  UPDATE app.personal_feishu_apps SET bot_name='AppName';
  INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'gone','bot','fixture','deleted');
  INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id) VALUES(app.current_wid(),'a','g','group','alice');
@@ -1974,9 +1988,7 @@ async fn job_reports_follow_origin_and_masked_delegated_approval_is_app_only() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store,&ctx,&f,"INSERT INTO app.users VALUES(app.current_wid(),'fixture','active');
- INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot','fixture','active');
- INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'bot','fixture');
+        db.seed(&store,&ctx,&f,"INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'bot','fixture');
  INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES
     (app.current_wid(),'source-topic','bot','fixture','open'),
     (app.current_wid(),'background','bot','fixture','open');
@@ -2465,7 +2477,6 @@ async fn private_socket_and_profile_results_are_generation_bound() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        db.seed(&store, &ctx, &f, batches::BOT).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let attempt = Uuid::new_v4();
         tx.claim_private_socket("a", attempt).await.unwrap();
