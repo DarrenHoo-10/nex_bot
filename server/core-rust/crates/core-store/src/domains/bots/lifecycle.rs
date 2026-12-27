@@ -48,6 +48,15 @@ pub(super) const CLEANUP_REMAINS: &str = "SELECT EXISTS(SELECT FROM app.message 
       OR EXISTS(SELECT FROM app.group_dispatch_waits WHERE wid=app.current_wid() AND bot_id=$1)
       OR EXISTS(SELECT FROM app.group_members WHERE wid=app.current_wid() AND bot_id=$1)
       OR EXISTS(SELECT FROM app.external_bot_delegations WHERE wid=app.current_wid() AND bot_id=$1 AND closed_at IS NULL)
+      OR EXISTS(SELECT FROM app.kb_books WHERE wid=app.current_wid() AND bot_id=$1
+          AND (scope<>'bot' OR status<>'deleted' OR title NOT IN ('','[已遗忘]') OR description<>''
+               OR index_document_id IS NOT NULL OR cover IS NOT NULL OR slug NOT LIKE 'redacted-%'))
+      OR EXISTS(SELECT FROM app.kb_links WHERE wid=app.current_wid()
+          AND book_id IN (SELECT id FROM app.kb_books WHERE wid=app.current_wid() AND scope='bot' AND bot_id=$1))
+      OR EXISTS(SELECT FROM app.library_reading WHERE wid=app.current_wid()
+          AND book_id IN (SELECT id FROM app.kb_books WHERE wid=app.current_wid() AND scope='bot' AND bot_id=$1))
+      OR EXISTS(SELECT FROM app.organizer_tasks WHERE wid=app.current_wid() AND bot_id=$1 AND outcome IS NULL)
+      OR EXISTS(SELECT FROM app.organizer_requests WHERE wid=app.current_wid() AND bot_id=$1 AND status IN ('waiting','open'))
       OR EXISTS(SELECT FROM app.transcript r JOIN app.conversations c ON (c.wid,c.id)=(r.wid,r.conversation_id)
                 WHERE c.wid=app.current_wid() AND c.bot_id=$1)";
 

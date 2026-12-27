@@ -862,3 +862,157 @@ async fn bot_deletion_cleans_jobs_before_todos_in_a_single_pass() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn bot_deletion_cleans_private_library_books_and_releases_organizer_while_detaching_shared_books()
+ {
+    isolated(|db| async move {
+        memory::install(&db).await;
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bot = create(&app, "lib-bot").await;
+        let other = create(&app, "other-bot").await;
+
+        let req_key = "a".repeat(64);
+        let req_hash = "b".repeat(64);
+        let receipt = "c".repeat(64);
+        let mat_hash = "d".repeat(64);
+        let ins_hash = "e".repeat(64);
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,bot_id,cover,index_document_id,status,version,created_at,updated_at)
+                 VALUES
+                   (app.current_wid(),'priv-book','personal','local-owner','secret-book','机密笔记','私有简介','bot','{bot}','emoji','doc-idx','active',1,1,1),
+                   (app.current_wid(),'shared-book','personal','local-owner','team-guide','团队手册','共享知识','workspace','{bot}',NULL,NULL,'active',1,1,1),
+                   (app.current_wid(),'other-book','personal','local-owner','other-book','他人私有','他人简介','bot','{other}',NULL,'other-idx','active',1,1,1);
+                 INSERT INTO app.kb_links(wid,from_document_id,to_document_id,book_id,link_text,kind)
+                 VALUES
+                   (app.current_wid(),'doc-idx','doc-2','priv-book','ref','ref'),
+                   (app.current_wid(),'s-1','s-2','shared-book','keep','ref'),
+                   (app.current_wid(),'other-idx','o-2','other-book','keep','ref');
+                 INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,opened_at)
+                 VALUES
+                   (app.current_wid(),'ch-priv','priv-book',true,1),
+                   (app.current_wid(),'ch-shared','shared-book',true,1),
+                   (app.current_wid(),'ch-other','other-book',true,1);
+                 INSERT INTO app.library_command_receipts(wid,receipt,request_hash,created_at)
+                 VALUES(app.current_wid(),'{receipt}','{req_hash}',1);
+                 INSERT INTO app.library_command_results(wid,receipt,ciphertext)
+                 VALUES(app.current_wid(),'{receipt}','secret-cipher');
+                 INSERT INTO app.library_command_refs(wid,receipt,book_id,document_id)
+                 VALUES(app.current_wid(),'{receipt}','priv-book','');
+                 INSERT INTO app.organizer_state(wid,serial) VALUES(app.current_wid(),2) ON CONFLICT DO NOTHING;
+                 INSERT INTO app.organizer_tasks(wid,id,bot_id,created_at,last_at)
+                 VALUES(app.current_wid(),'0123456789ab','{bot}',1,1);
+                 INSERT INTO app.organizer_requests(wid,serial,bot_id,domain,source_id,version,material_hash,instruction_hash,parts,tokens,status,task_id,item)
+                 VALUES
+                   (app.current_wid(),1,'{bot}','library','src-open',1,'{mat_hash}','{ins_hash}',1,10,'open','0123456789ab',1),
+                   (app.current_wid(),2,'{bot}','memory','src-wait',1,'{mat_hash}','{ins_hash}',1,10,'waiting',NULL,NULL);"
+            ),
+        )
+        .await;
+
+        let ticket = preview(&app, &bot, "delete").await;
+        assert_eq!(execute(&app, &ticket, "clean-d26").await.0, 202);
+
+        // Seed staged library_actions after the retirement privacy_epoch bump so we
+        // directly exercise LibraryCleanup erasing only the retired bot's actions.
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.library_actions(wid,request_key,started,actions,documents,turns)
+                 VALUES
+                   (app.current_wid(),'{req_key}',1,'secret-action',ARRAY['doc-idx'],ARRAY[]::text[]),
+                   (app.current_wid(),'{req_hash}',2,'other-action',ARRAY['other-idx'],ARRAY[]::text[]);"
+            ),
+        )
+        .await;
+
+        let cleaners = domain_cleaners(&partners, true);
+        for _ in 0..40 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let Some(work) = tx.next_cleanup().await.unwrap() else {
+                break;
+            };
+            tx.clean_bot(&cleaners, &work).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let op = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .bot_operation("clean-d26", partners.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(op.status, "completed");
+
+        // Private book is marked deleted and metadata scrubbed.
+        let priv_row: (String, String, String, String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status,title,description,slug,cover,index_document_id
+                 FROM app.kb_books WHERE id='priv-book'",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(priv_row.0, "deleted");
+        assert_eq!(priv_row.1, "[已遗忘]");
+        assert_eq!(priv_row.2, "");
+        assert!(priv_row.3.starts_with("redacted-"), "slug={}", priv_row.3);
+        assert_eq!(priv_row.4, None);
+        assert_eq!(priv_row.5, None);
+
+        // Private derived tables and open organizer entries are completely empty.
+        let priv_leftovers: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT count(*) FROM app.kb_links WHERE book_id='priv-book'),
+                (SELECT count(*) FROM app.library_reading WHERE book_id='priv-book'),
+                (SELECT count(*) FROM app.library_actions WHERE documents && ARRAY['doc-idx']),
+                (SELECT count(*) FROM app.library_command_results WHERE receipt=$2),
+                (SELECT count(*) FROM app.organizer_tasks WHERE bot_id=$1 AND outcome IS NULL),
+                (SELECT count(*) FROM app.organizer_requests WHERE bot_id=$1 AND status IN ('waiting','open'))",
+        )
+        .bind(&bot)
+        .bind(&receipt)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(priv_leftovers, (0, 0, 0, 0, 0, 0));
+
+        // Workspace-shared book stays active with content intact and only bot_id detached.
+        let shared_row: (String, String, String, Option<String>, i64, i64) = sqlx::query_as(
+            "SELECT status,title,description,bot_id,
+                    (SELECT count(*) FROM app.kb_links WHERE book_id='shared-book'),
+                    (SELECT count(*) FROM app.library_reading WHERE book_id='shared-book')
+             FROM app.kb_books WHERE id='shared-book'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            shared_row,
+            ("active".into(), "团队手册".into(), "共享知识".into(), None, 1, 1)
+        );
+
+        // Unrelated bot's private book and derived rows are untouched.
+        let other_row: (String, String, i64, i64, i64) = sqlx::query_as(
+            "SELECT status,title,
+                    (SELECT count(*) FROM app.kb_links WHERE book_id='other-book'),
+                    (SELECT count(*) FROM app.library_reading WHERE book_id='other-book'),
+                    (SELECT count(*) FROM app.library_actions WHERE documents && ARRAY['other-idx'])
+             FROM app.kb_books WHERE id='other-book'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(other_row, ("active".into(), "他人私有".into(), 1, 1, 1));
+    })
+    .await;
+}
