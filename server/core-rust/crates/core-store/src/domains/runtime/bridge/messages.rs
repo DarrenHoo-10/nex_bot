@@ -89,7 +89,7 @@ impl<A: TodoServices> todos::Hooks<PgWrite> for Bridge<A> {
             );
             let transcript = rows!(
                 tx,
-                "SELECT content FROM app.transcript t WHERE task_id=$1 AND conversation_id=$2 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.task_id) ORDER BY created_at DESC,legacy_seq DESC LIMIT 20",
+                "SELECT content FROM app.chat_visible_transcript t WHERE task_id=$1 AND conversation_id=$2 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.task_id) ORDER BY created_at DESC,legacy_seq DESC LIMIT 20",
                 &op.task,
                 tool.conversation
             );

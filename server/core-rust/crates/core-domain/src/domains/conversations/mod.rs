@@ -180,6 +180,8 @@ pub enum Change<'a> {
     StopTasks(&'a [String]),
     StopBot(&'a str),
     StopTopic(&'a str),
+    /// Independent pages of revoked message and task IDs. Either slice may
+    /// be empty. Tasks belong to the origin bot and are passed just once.
     RevokeMessages {
         bot: &'a str,
         ids: &'a [String],

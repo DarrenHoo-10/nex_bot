@@ -200,9 +200,9 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
                 .iter()
                 .map(|s| s.strip_prefix("message:").unwrap_or(s.as_str()))
                 .collect();
-            let data:Vec<(String,String,String,i64,bool,bool)>=rows!(tx,"SELECT id,content,to_char(to_timestamp(created_ms/1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),seq,
- coalesce(task_id=$1,false),EXISTS(SELECT FROM app.chat_copies WHERE copy=m.id) FROM app.message m
- WHERE bot_id=$2 AND conversation_id=$3 AND (id=ANY($4) OR (task_id=$1 AND role='user')) AND deleted_ms IS NULL AND id IS DISTINCT FROM $5
+            let data:Vec<(String,String,String,i64,bool,bool)>=rows!(tx,"SELECT id,content,to_char(to_timestamp(created_at/1000.0) AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),seq,
+ coalesce(task_id=$1,false),EXISTS(SELECT FROM app.chat_copies WHERE copy=m.id) FROM app.chat_visible m
+ WHERE bot_id=$2 AND conversation_id=$3 AND (id=ANY($4) OR (task_id=$1 AND role='user')) AND m.content<>'[已遗忘]' AND id IS DISTINCT FROM $5
  AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id) ORDER BY seq",task,bot,conversation,&ids,exclude);
             if ids
                 .iter()
@@ -249,7 +249,7 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
             let _ = origin(tx, task).await?;
             let row: Option<(String,)> = get!(
                 tx,
-                "SELECT content FROM app.transcript WHERE task_id=$1 AND role='assistant' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
+                "SELECT content FROM app.chat_visible_transcript WHERE task_id=$1 AND role='assistant' ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
                 task
             );
             Ok(row
@@ -352,7 +352,30 @@ SELECT a.parent_task_id FROM app.a2a_messages a JOIN parents p ON p.id=a.child_t
         op: &'static str,
         info: Value,
     ) -> Pending<'a, bool> {
-        self.adjacent.dispatch(tx, group, op, info)
+        Box::pin(async move {
+            if op == "cleanup-pending" {
+                // D13 has already assembled this attempt using the old cursor.
+                // Discard that material and wake a new pass after commit. The
+                // marker and cursor change survive or roll back together.
+                let conv = info["conversationId"].as_str().ok_or(CoreError::Invalid)?;
+                tx.lock_workflow().await?;
+                if exec!(
+                    tx,
+                    "WITH restart AS (
+                        DELETE FROM app.chat_group_restart WHERE conversation_id=$1 AND group_id=$2
+                        RETURNING conversation_id,group_id,through_seq)
+                    UPDATE app.group_conversations g SET through_seq=r.through_seq FROM restart r
+                     WHERE g.conversation_id=r.conversation_id AND g.group_id=r.group_id",
+                    conv,
+                    group
+                ) != 0
+                {
+                    tx.notify_on_commit(groups::DRAIN);
+                    return Ok(true);
+                }
+            }
+            self.adjacent.dispatch(tx, group, op, info).await
+        })
     }
     fn erase<'a>(
         &'a self,

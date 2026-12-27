@@ -1,7 +1,17 @@
 use super::*;
 use crate::postgres::Decision;
 
-type Expiring = (String, String, String, String, String, String, String, i64);
+type Expiring = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+);
 
 pub enum Reply {
     Result(ToolResult),
@@ -229,7 +239,8 @@ impl PgWrite {
         let record: Option<(String, String, String, String, String, i64)> = get!(
             self,
             "SELECT task_id,tool_name,arguments_json,argument_hash,target_id,version
-           FROM app.tool_calls WHERE id=$1 AND retention_stage=0 FOR UPDATE",
+           FROM app.tool_calls c WHERE id=$1 AND retention_stage=0
+           AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=c.task_id) FOR UPDATE",
             call
         );
         let (task, action, args, hash, target, version) = record.ok_or(CoreError::NotFound)?;
@@ -343,6 +354,8 @@ impl PgWrite {
         .await?;
         Ok(Some(op))
     }
+    /// D04 owns the outer receipt transaction when a device reports back.
+    /// Never open a nested PgStore transaction from that path.
     pub async fn settle_tool_effect(
         &mut self,
         attempt: &Attempt,
@@ -350,21 +363,34 @@ impl PgWrite {
         dispatch: Dispatch,
         ports: &Ports,
     ) -> Result<()> {
-        self.lock_workflow().await?;
+        self.record_tool(
+            attempt,
+            op,
+            &dispatch,
+            ports,
+            registration::ReceiptSource::Worker,
+        )
+        .await
+    }
+
+    pub(super) async fn write_tool_outcome(
+        &mut self,
+        attempt: &Attempt,
+        op: &Operation,
+        dispatch: &Dispatch,
+        mask: &dyn ToolResultMask<PgWrite>,
+    ) -> Result<()> {
         let id = &op.call_id;
-        let matched:bool=val!(self,"SELECT EXISTS(SELECT FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
-         JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation
-         WHERE c.id=$1 AND c.argument_hash=$2 AND c.version=$3 AND c.status='executing' AND t.status='running'
-           AND c.effect_key=$4 AND l.owner_epoch=$5 AND c.delivery_run=l.run_id FOR UPDATE OF t,c)",id,&op.hash,op.version,attempt.key.as_str(),number(self.fence().epoch())?);
-        if !matched {
-            return Err(CoreError::StaleFence);
-        }
         match dispatch {
-            Dispatch::Delivered(mut result) if result.outcome != ToolOutcome::Unknown => {
+            Dispatch::Delivered(result) if result.outcome != ToolOutcome::Unknown => {
+                let mut result = result.clone();
                 if result.call_id != *id {
                     return Err(CoreError::Conflict);
                 }
-                ports.mask_result(self, id, &mut result).await?;
+                mask.mask_result(self, id, &mut result).await?;
+                if result.call_id != *id || result.outcome == ToolOutcome::Unknown {
+                    return Err(CoreError::Conflict);
+                }
                 self.write_result(&result).await?;
                 self.finish(attempt, Outcome::Sent(id)).await?;
             }
@@ -382,25 +408,34 @@ impl PgWrite {
                 );
             }
             _ => {
+                // runtime_unknown_tool also covers expiry by another worker.
                 self.finish(attempt, Outcome::Unknown).await?;
-                exec!(
-                    self,
-                    "UPDATE app.tool_calls SET status='unknown',version=version+1 WHERE id=$1",
-                    id
-                );
             }
         }
-        self.audit_run(
-            "tool.receipt",
-            "tool_call",
-            id,
-            json!({"attempt":attempt.attempt_id}),
-        )
-        .await
+        Ok(())
     }
     pub(super) async fn write_result(&mut self, result: &ToolResult) -> Result<()> {
         let content = result.result.to_string();
-        let status = match result.outcome {
+        self.store_result(
+            &result.call_id,
+            result.outcome,
+            &content,
+            &hash(&content),
+            json!(result.media),
+        )
+        .await
+    }
+
+    /// The caller has already masked, encoded and hashed the body.
+    pub(super) async fn store_result(
+        &mut self,
+        call: &str,
+        outcome: ToolOutcome,
+        content: &str,
+        digest: &str,
+        media: Value,
+    ) -> Result<()> {
+        let status = match outcome {
             ToolOutcome::Succeeded => "succeeded",
             ToolOutcome::Rejected => "rejected",
             ToolOutcome::Cancelled => "cancelled",
@@ -409,18 +444,18 @@ impl PgWrite {
         exec!(
             self,
             "UPDATE app.tool_calls SET status=$2,result_json=$3,result_hash=$4,media=$5,version=version+1,interrupted=$6 WHERE id=$1",
-            &result.call_id,
+            call,
             status,
-            &content,
-            hash(&content),
-            json!(result.media),
-            result.outcome == ToolOutcome::Interrupted
+            content,
+            digest,
+            media,
+            outcome == ToolOutcome::Interrupted
         );
         exec!(self,"INSERT INTO app.runtime_deliveries(wid,runtime_session_id,tool_call_id,workspace_id,owner_user_id,conversation_id,result_hash,status,created_at)
            SELECT wid,runtime_session_id,id,workspace_id,owner_user_id,conversation_id,result_hash,'pending',$2
            FROM app.tool_calls c WHERE id=$1 AND c.retention_stage=0 AND EXISTS(
              SELECT FROM app.tasks t WHERE t.id=c.task_id AND t.ended_at IS NULL AND t.status<>'cancelling')
-           ON CONFLICT DO NOTHING",&result.call_id,now());
+           ON CONFLICT DO NOTHING",call,now());
         Ok(())
     }
 
@@ -442,6 +477,24 @@ impl PgWrite {
         {
             return Err(CoreError::Invalid);
         }
+        let decision = self.start_reconciliation(op, proof).await?;
+        let mut masked = result.clone();
+        ports.mask_result(self, &op.call_id, &mut masked).await?;
+        self.write_result(&masked).await?;
+        self.complete_reconciliation(
+            op,
+            proof,
+            &decision,
+            masked.outcome == ToolOutcome::Succeeded,
+        )
+        .await
+    }
+
+    pub(super) async fn start_reconciliation(
+        &mut self,
+        op: &Operation,
+        proof: &str,
+    ) -> Result<String> {
         let stored: Option<(Option<String>,)> = get!(
             self,
             "SELECT effect_key FROM app.tool_calls WHERE id=$1 AND version=$2 AND argument_hash=$3 AND status='unknown' AND retention_stage=0 FOR UPDATE",
@@ -473,12 +526,19 @@ impl PgWrite {
             // receipt as evidence and do not manufacture an outbox delivery.
             hash(&json!(["import", op.call_id, op.hash, proof]).to_string())
         };
-        let mut masked = result.clone();
-        ports.mask_result(self, &op.call_id, &mut masked).await?;
-        self.write_result(&masked).await?;
+        Ok(decision)
+    }
+
+    pub(super) async fn complete_reconciliation(
+        &mut self,
+        op: &Operation,
+        proof: &str,
+        decision: &str,
+        succeeded: bool,
+    ) -> Result<()> {
         exec!(self,"INSERT INTO app.call_reconciliations(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,decision_key,expected_call_version,source,outcome,evidence_json,created_at)
              SELECT wid,$1,id,workspace_id,owner_user_id,argument_hash,$2,$3,'tool_receipt',$4,$5,$6 FROM app.tool_calls WHERE id=$7",
-             id(),decision,op.version,if masked.outcome==ToolOutcome::Succeeded{"confirmed_succeeded"}else{"confirmed_failed"},json!({"ref":proof}).to_string(),now(),&op.call_id);
+             id(),decision,op.version,if succeeded{"confirmed_succeeded"}else{"confirmed_failed"},json!({"ref":proof}).to_string(),now(),&op.call_id);
         self.wake_reviewed_task(&op.task).await
     }
 
@@ -496,34 +556,36 @@ impl PgWrite {
         Ok(())
     }
 
-    pub async fn prune_calls(&mut self, ports: &Ports, at: i64) -> Result<usize> {
+    pub async fn prune_calls(&mut self, ports: &Ports, at: i64) -> Result<BatchProgress> {
+        self.lock_workflow().await?;
+        if self.batch_full() {
+            return Ok(BatchProgress::new(true));
+        }
         let due:Vec<Expiring>=rows!(self,"SELECT c.id,c.task_id,c.runtime_session_id,c.assistant_entry_id,c.provider_tool_call_id,
-             c.tool_name,c.status,t.ended_at FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
+             c.tool_name,c.status,t.ended_at,c.retention_stage FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
              WHERE c.retention_stage<2 AND c.created_at<=$1 AND t.ended_at<=CASE WHEN c.retention_stage=0 THEN $1 ELSE $2 END
              AND c.status IN ('succeeded','failed','rejected','cancelled') AND NOT EXISTS(SELECT FROM app.pending_tool p WHERE p.call_id=c.id)
              AND NOT EXISTS(SELECT FROM app.runtime_deliveries d WHERE d.tool_call_id=c.id AND d.status='pending')
              AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='prune' AND b.item=c.id AND b.next_ms>$3)
              ORDER BY c.created_at,c.legacy_seq LIMIT 64 FOR UPDATE OF c SKIP LOCKED",at-7*DAY,at-30*DAY,at);
-        let full = due.len() == 64;
-        let mut count = 0;
+        let mut batch = BatchProgress::new(due.len() == 64);
         for item in due {
+            if self.batch_full() {
+                batch.more = true;
+                break;
+            }
             self.begin_item().await?;
             let result = self.prune_item(ports, at, &item).await;
-            if self
-                .finish_runtime_item("prune", &item.0, at, result)
-                .await?
-            {
-                count += 1;
-            }
+            batch.record(
+                self.finish_runtime_item("prune", &item.0, at, result)
+                    .await?,
+            );
         }
-        if full {
-            self.notify_on_commit("runtime.prune");
-        }
-        Ok(count)
+        Ok(batch)
     }
 
     async fn prune_item(&mut self, ports: &Ports, at: i64, item: &Expiring) -> Result<bool> {
-        let (call, task, runtime, entry, provider, tool, status, ended) = item;
+        let (call, task, runtime, entry, provider, tool, status, ended, stage) = item;
         let Retention::Eligible {
             settled_ms,
             receipt_key,
@@ -532,7 +594,9 @@ impl PgWrite {
             return Ok(false);
         };
         let since = at - (*ended).max(settled_ms);
-        if since < 7 * DAY {
+        // A late receipt can postpone retirement even after the task is
+        // 30 days old. Back off instead of reclaiming the same first page.
+        if since < 7 * DAY || (*stage == 1 && since < 30 * DAY) {
             return Ok(false);
         }
         let retire = since >= 30 * DAY;

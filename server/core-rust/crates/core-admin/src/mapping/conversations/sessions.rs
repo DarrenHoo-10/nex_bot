@@ -77,17 +77,52 @@ fn projection(source: &Connection, runtime: &str) -> Result<Vec<Value>> {
     Ok(entries)
 }
 
+// Ignore unreadable discarded entries. SQLite returns only aggregate counts,
+// never a discarded payload. Use the same per-runtime fallback as projection().
+fn discarded_counts(source: &Connection, runtime: &str) -> Result<(u64, u64)> {
+    let has_rows:bool=source.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='projection_entries')",[],|r| r.get(0))?;
+    let rows = if has_rows {
+        "SELECT json AS item FROM projection_entries WHERE runtime_id=?1"
+    } else {
+        "SELECT NULL AS item WHERE 0"
+    };
+    let sql=format!("WITH parts AS ({rows}), records AS (
+        SELECT item FROM parts UNION ALL
+        SELECT j.value FROM projections p,json_each(CASE WHEN json_valid(p.entries) THEN p.entries ELSE '[]' END) j
+        WHERE p.id=?1 AND j.type='object' AND NOT EXISTS(SELECT 1 FROM parts)
+      ), valid AS (SELECT CASE WHEN json_valid(item) THEN item END AS data FROM records)
+      SELECT count(*) FILTER (WHERE coalesce(json_extract(data,'$.details.checkpoint'),'')=''),
+             count(*) FILTER (WHERE coalesce(json_extract(data,'$.details.checkpoint'),'')<>'')
+        FROM valid WHERE json_extract(data,'$.type')='compaction'");
+    Ok(source.query_row(&sql, [runtime], |r| Ok((r.get(0)?, r.get(1)?)))?)
+}
+
+mod estimate;
+pub use estimate::ESTIMATE;
 mod legacy;
 use legacy::{SessionPrivacy, Sources};
 
 /// Counts only. No message ID, task ID, body or database path is reported.
 #[derive(Default, Debug, serde::Serialize)]
 pub struct SessionReport {
+    /// Active source sessions, including those with no matching destination.
+    pub sessions_total: u64,
+    pub skipped_sessions: u64,
+    pub scrubbed_sessions: u64,
+    pub group_withdrawal_rebuilds: u64,
+    pub dropped_derivatives: u64,
+    pub dropped_summaries: u64,
+    pub dropped_handovers: u64,
     pub events: u64,
     pub placeholders: u64,
     pub rebuilt_cleanups: u64,
+    pub group_placeholders: u64,
+    pub removed_sessions: u64,
+    pub uncertain_sessions: u64,
     pub unmatched_inputs: u64,
     pub unmatched_history: u64,
+    pub linked_notices: u64,
+    pub unmatched_notices: u64,
     pub unmatched_messages: u64,
     pub kept_preparations: u64,
     pub dropped_preparations: u64,
@@ -110,6 +145,16 @@ struct Converted {
     counts: SessionReport,
     aliases: HashMap<String, String>,
 }
+fn notice_text(parts: &[Content]) -> Option<String> {
+    parts
+        .iter()
+        .map(|p| match p {
+            Content::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> {
     let mut counts = SessionReport::default();
     let mut aliases = HashMap::new();
@@ -120,6 +165,27 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
     let mut task = None::<String>;
     let mut revoked = HashSet::new();
     let mut deleted = HashSet::new();
+    // Explicit nex.history links take priority. Only one-to-one body
+    // matches inside this conversation can acquire an inferred message ID.
+    let mut ambiguous = HashSet::new();
+    let mut reserved = HashSet::new();
+    let mut seen = HashSet::new();
+    for row in &entries {
+        if row["type"] == "custom_message" && row["customType"] == "nex.history" {
+            let data: Value =
+                serde_json::from_str(string(row, "content")?).map_err(|_| Error::Invalid)?;
+            if let Some(id) = string(&data, "ref")?.strip_prefix("message:") {
+                reserved.insert(id.to_owned());
+            }
+        }
+        if row["type"] == "message"
+            && row["message"]["role"] == "user"
+            && let Some(body) = notice_text(&blocks(&row["message"]["content"])?)
+            && !seen.insert(body.clone())
+        {
+            ambiguous.insert(body);
+        }
+    }
     for (i, row) in entries.into_iter().enumerate() {
         let raw = string(&row, "id")?;
         if positions.contains_key(raw) {
@@ -258,6 +324,7 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
                 let message = &row["message"];
                 let role = string(message, "role")?;
                 if role != "system"
+                    && role != "user"
                     && !task
                         .as_ref()
                         .is_some_and(|t| facts.privacy.message_tasks.contains(t))
@@ -332,10 +399,42 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
                             },
                         })
                     }
-                    "user" => Event::Notice {
-                        role: NoticeRole::User,
-                        content: blocks(&message["content"])?,
-                    },
+                    "user" => {
+                        let content = blocks(&message["content"])?;
+                        let linked = notice_text(&content)
+                            .filter(|body| !ambiguous.contains(body))
+                            .and_then(|body| facts.privacy.notices.get(&body)?.clone())
+                            .filter(|id| !reserved.contains(id));
+                        if let Some(id) = linked {
+                            let matched =
+                                facts.privacy.messages.get(&id).ok_or(Error::Integrity)?;
+                            counts.linked_notices += 1;
+                            task = matched.task.clone();
+                            source_ref = Some(format!("message:{id}"));
+                            if matched.hidden {
+                                revoked.insert(event_id.clone());
+                                if matched.deleted {
+                                    deleted.insert(event_id.clone());
+                                }
+                            }
+                        } else {
+                            // An ordinary user entry is not proof of its parent's
+                            // task. Leave the uncertain origin eligible for erasure.
+                            task = None;
+                            counts.unmatched_notices += 1;
+                            counts.unmatched_messages += 1;
+                            if facts.privacy.dirty
+                                || parent.is_some_and(|i| revoked.contains(&events[i].event_id))
+                            {
+                                revoked.insert(event_id.clone());
+                                deleted.insert(event_id.clone());
+                            }
+                        }
+                        Event::Notice {
+                            role: NoticeRole::User,
+                            content,
+                        }
+                    }
                     // Runtime injects current system credentials and policies per invocation.
                     "system" => {
                         positions.insert(raw.into(), parent.ok_or(Error::Integrity)?);
@@ -481,6 +580,11 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
             affected.insert(r.event_id.clone());
         }
         if strip || revoked.contains(&r.event_id) {
+            match r.event {
+                Event::Summary { .. } => counts.dropped_summaries += 1,
+                Event::Handover { .. } => counts.dropped_handovers += 1,
+                _ => {}
+            }
             revoked.insert(r.event_id.clone());
             r.event = Event::Redaction {
                 event_ids: vec![r.event_id.clone()],
@@ -519,8 +623,17 @@ pub(crate) async fn import_sessions(
     core: &mut Connection,
     source: &mut Connection,
 ) -> Result<SessionReport> {
+    let sessions_total: u64 = core.query_row(
+        "SELECT count(*) FROM runtime_sessions WHERE status='active'",
+        [],
+        |r| r.get(0),
+    )?;
     let mut legacy = Sources::read(core)?;
-    let mut report = SessionReport::default();
+    let mut report = SessionReport {
+        sessions_total,
+        skipped_sessions: sessions_total,
+        ..Default::default()
+    };
     let mut position = None::<i64>;
     loop {
         let mut tx = conn.begin().await?;
@@ -534,14 +647,27 @@ pub(crate) async fn import_sessions(
             .bind(batch)
             .execute(&mut *tx)
             .await?;
-        let next: Option<(String, String, i64)> = sqlx::query_as(
-            "SELECT id,conversation_id,legacy_seq FROM app.runtime_sessions WHERE status='active'
-            AND ($1::bigint IS NULL OR legacy_seq>$1) ORDER BY legacy_seq LIMIT 1",
+        let next: Option<(String, String, i64, bool, bool)> = sqlx::query_as(
+            "SELECT r.id,r.conversation_id,r.legacy_seq,
+               c.status='deleted' OR b.status='deleted' OR EXISTS(
+                  SELECT FROM app.agent_topic_children ch JOIN app.conversations root ON root.id=ch.root_conversation_id
+                  WHERE ch.conversation_id=c.id AND root.status='deleted'),
+               EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=c.id)
+               OR EXISTS(SELECT FROM app.assistant_conversations WHERE conversation_id=c.id AND bot_id=b.id)
+               OR EXISTS(SELECT FROM app.message WHERE conversation_id=c.id AND bot_id=b.id)
+               OR EXISTS(SELECT FROM app.tasks t JOIN app.agent_task_links l ON t.id=l.task_id WHERE t.conversation_id=c.id)
+             FROM app.runtime_sessions r JOIN app.conversations c ON c.id=r.conversation_id AND c.bot_id=r.bot_id
+             JOIN app.bots b ON b.id=r.bot_id WHERE r.status='active'
+             AND ($1::bigint IS NULL OR r.legacy_seq>$1) ORDER BY r.legacy_seq LIMIT 1",
         )
         .bind(position)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((runtime, conv, seq)) = next else {
+        let Some((runtime, conv, seq, removed, private)) = next else {
+            // Keep the verified copy intact on resume. Imported tombstones
+            // fence their taskless copies before the first runtime read.
+            sqlx::query("INSERT INTO app.chat_transcript_erase SELECT * FROM app.chat_transcript_stale ON CONFLICT DO NOTHING")
+                .execute(&mut *tx).await?;
             // Rebuild mappings are not generic copies. Check explicitly
             // for leftover rows on replay before allowing the batch to seal.
             let (events,preparations,checkpoints,proofs):(i64,i64,i64,i64)=sqlx::query_as(
@@ -568,47 +694,75 @@ pub(crate) async fn import_sessions(
             break;
         };
         position = Some(seq);
+        report.skipped_sessions = report
+            .skipped_sessions
+            .checked_sub(1)
+            .ok_or(Error::Integrity)?;
         let cleanup = legacy.cleanup.contains(&runtime);
-        let mut facts = Facts::default();
-        legacy.populate(&mut tx, &conv, &mut facts).await?;
-        let inputs:Vec<(String,i64,String,String,String,String,bool)>=sqlx::query_as(
-           "SELECT i.id,i.input_seq,i.request_hash,i.input_kind,coalesce(i.content_json::jsonb->>'text',''),i.task_id,
-             (i.discarded_reason='privacy' IS TRUE OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=i.task_id)
-              OR EXISTS(SELECT FROM app.message m WHERE m.task_id=i.task_id AND (m.content IN ('[已遗忘]','[已替换]') OR m.deleted_ms IS NOT NULL)))
-           FROM app.conversation_inputs i WHERE i.conversation_id=$1").bind(&conv).fetch_all(&mut *tx).await?;
-        for (input, n, digest, mode, body, task, hidden) in inputs {
-            if hidden
-                || legacy.forgotten.contains(&task)
-                || facts.privacy.hidden_inputs.contains(&input)
-            {
-                facts.forgotten.insert(task.clone());
-                facts.privacy.dirty = true;
-            }
-            facts.inputs.insert(
-                input,
-                (
-                    n.try_into().map_err(|_| Error::Integrity)?,
-                    digest,
-                    mode,
-                    body,
-                    task,
-                ),
-            );
+        let scope = legacy.groups.scope(&conv, private, cleanup, removed);
+        report.rebuilt_cleanups += u64::from(cleanup);
+        report.removed_sessions += u64::from(scope.removed);
+        report.uncertain_sessions += u64::from(scope.uncertain);
+        if scope.withdrawals && !scope.removed && !scope.uncertain {
+            report.group_withdrawal_rebuilds += 1;
+            legacy::restart_group(&mut tx, &conv).await?;
         }
-        for (entry,provider,id) in sqlx::query_as::<_,(String,String,String)>(
-            "SELECT assistant_entry_id,provider_tool_call_id,id FROM app.tool_calls WHERE runtime_session_id=$1")
-            .bind(&runtime).fetch_all(&mut *tx).await?{facts.calls.insert((entry,provider),id);}
-        let entries = if cleanup {
-            report.rebuilt_cleanups += 1;
+        // Cleanup queues omit delegated work and may already be drained.
+        // A nonempty projection cannot prove that it postdates every deletion.
+        let discard = scope.removed || scope.uncertain || cleanup || scope.withdrawals;
+        let entries = if discard {
+            let (summaries, handovers) = discarded_counts(source, &runtime)?;
+            report.dropped_summaries += summaries;
+            report.dropped_handovers += handovers;
             vec![]
         } else {
             projection(source, &runtime)?
         };
+        let mut facts = Facts::default();
+        if !entries.is_empty() {
+            legacy.populate(&mut tx, &conv, &mut facts).await?;
+            let inputs:Vec<(String,i64,String,String,String,String,bool)>=sqlx::query_as(
+           "SELECT i.id,i.input_seq,i.request_hash,i.input_kind,coalesce(i.content_json::jsonb->>'text',''),i.task_id,
+             (i.discarded_reason='privacy' IS TRUE OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=i.task_id)
+              OR EXISTS(SELECT FROM app.message m WHERE m.task_id=i.task_id AND (m.content IN ('[已遗忘]','[已替换]') OR m.deleted_ms IS NOT NULL)))
+           FROM app.conversation_inputs i WHERE i.conversation_id=$1").bind(&conv).fetch_all(&mut *tx).await?;
+            for (input, n, digest, mode, body, task, hidden) in inputs {
+                if hidden
+                    || legacy.forgotten.contains(&task)
+                    || facts.privacy.hidden_inputs.contains(&input)
+                {
+                    facts.forgotten.insert(task.clone());
+                    facts.privacy.dirty = true;
+                }
+                facts.inputs.insert(
+                    input,
+                    (
+                        n.try_into().map_err(|_| Error::Integrity)?,
+                        digest,
+                        mode,
+                        body,
+                        task,
+                    ),
+                );
+            }
+            for (entry,provider,id) in sqlx::query_as::<_,(String,String,String)>(
+            "SELECT assistant_entry_id,provider_tool_call_id,id FROM app.tool_calls WHERE runtime_session_id=$1")
+            .bind(&runtime).fetch_all(&mut *tx).await?{facts.calls.insert((entry,provider),id);}
+        }
         let mut converted = convert(&conv, entries, &facts)?;
+        report.dropped_summaries += converted.counts.dropped_summaries;
+        report.dropped_handovers += converted.counts.dropped_handovers;
         report.unmatched_inputs += converted.counts.unmatched_inputs;
         report.unmatched_history += converted.counts.unmatched_history;
+        report.linked_notices += converted.counts.linked_notices;
+        report.unmatched_notices += converted.counts.unmatched_notices;
         report.unmatched_messages += converted.counts.unmatched_messages;
-        if converted.events.is_empty() {
+        // A root-only or metadata-only projection contains no usable IDs
+        // for an old preparation. Rebuild private history only from messages.
+        let empty = converted.events.len() <= 1;
+        if empty {
+            converted.events.clear();
+            report.group_placeholders += u64::from(scope.group && !scope.uncertain);
             let mut head = None;
             let mut push =
                 |event_id: String, event, source_ref, created_ms, task: Option<String>| {
@@ -635,74 +789,39 @@ pub(crate) async fn import_sessions(
                 0,
                 None,
             );
-            let query = if cleanup {
-                "SELECT m.id,m.role,m.content,m.created_at,m.task_id FROM app.chat_visible m
+            if !scope.group && !scope.removed {
+                let messages: Vec<(String, String, String, i64, Option<String>)> =
+                sqlx::query_as("SELECT m.id,m.role,m.content,m.created_at,m.task_id FROM app.chat_visible m
                   JOIN app.conversations c ON c.id=m.conversation_id AND m.bot_id=c.bot_id
                   WHERE m.conversation_id=$1 AND m.content NOT IN ('[已遗忘]','[已替换]')
                   AND NOT EXISTS(SELECT FROM app.tasks a WHERE a.id=m.task_id AND a.ended_at IS NULL)
-                  ORDER BY m.seq"
-            } else {
-                "SELECT t.id,t.role,t.content,t.created_at,t.task_id FROM app.transcript t WHERE conversation_id=$1
-                 AND NOT EXISTS(SELECT FROM app.tasks a WHERE a.id=t.task_id AND a.ended_at IS NULL)
-                 ORDER BY created_at,legacy_seq"
-            };
-            let transcripts: Vec<(String, String, String, i64, Option<String>)> =
-                sqlx::query_as(query)
+                  AND NOT EXISTS(SELECT FROM app.message sibling WHERE sibling.task_id=m.task_id
+                      AND (sibling.deleted_ms IS NOT NULL OR sibling.content IN ('[已遗忘]','[已替换]')))
+                  ORDER BY m.seq")
                     .bind(&conv)
                     .fetch_all(&mut *tx)
                     .await?;
-            for (id, role, body, ms, task) in transcripts {
-                let hidden = task
-                    .as_ref()
-                    .is_some_and(|t| facts.forgotten.contains(t) || legacy.forgotten.contains(t));
-                if cleanup && hidden {
-                    continue;
-                }
-                if !cleanup
-                    && (hidden
-                        || (task.is_none() && facts.privacy.dirty)
-                        || matches!(body.as_str(), "[已遗忘]" | "[已替换]"))
-                {
-                    // With no execution projection, keep the transcript
-                    // position but never restore a deleted turn's copy.
-                    let reason = if body == "[已替换]" {
-                        RedactionReason::Replaced
-                    } else {
-                        RedactionReason::Forgotten
+                for (id, role, body, ms, task) in messages {
+                    if task.as_ref().is_some_and(|t| legacy.forgotten.contains(t)) {
+                        continue;
+                    }
+                    let role = match role.as_str() {
+                        "user" | "peer" => NoticeRole::User,
+                        "assistant" => NoticeRole::Assistant,
+                        "system" | "tool" => NoticeRole::System,
+                        _ => return Err(Error::Invalid),
                     };
                     push(
                         id.clone(),
-                        Event::Redaction {
-                            event_ids: vec![id],
-                            reason,
-                            privacy_epoch: 0,
+                        Event::Notice {
+                            role,
+                            content: vec![part(&body)],
                         },
-                        None,
+                        Some(format!("message:{id}")),
                         ms,
                         task,
                     );
-                    continue;
                 }
-                let role = match role.as_str() {
-                    "user" | "peer" => NoticeRole::User,
-                    "assistant" => NoticeRole::Assistant,
-                    "system" | "tool" => NoticeRole::System,
-                    _ => return Err(Error::Invalid),
-                };
-                push(
-                    id.clone(),
-                    Event::Notice {
-                        role,
-                        content: vec![part(&body)],
-                    },
-                    Some(if cleanup {
-                        format!("message:{id}")
-                    } else {
-                        format!("transcript:{id}")
-                    }),
-                    ms,
-                    task,
-                );
             }
         }
         let events = &converted.events;
@@ -711,7 +830,8 @@ pub(crate) async fn import_sessions(
             .filter(|e| matches!(e.event, Event::Redaction { .. }))
             .count() as u64;
         report.placeholders += placeholders;
-        if !cleanup && placeholders == 0 && !facts.privacy.dirty {
+        report.scrubbed_sessions += u64::from(discard || placeholders != 0);
+        if !empty && !scope.withdrawals && placeholders == 0 && !facts.privacy.dirty {
             legacy
                 .restore(&mut tx, &conv, &converted.aliases, &mut report)
                 .await?;
@@ -732,7 +852,11 @@ pub(crate) async fn import_sessions(
                      kind text,payload jsonb,source_ref text,created_ms bigint,work_tokens bigint,task text)),
                    saved AS (INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens)
                    SELECT app.current_wid(),conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens FROM data ORDER BY seq
-                   ON CONFLICT(wid,conversation_id,seq) DO NOTHING RETURNING event_id)
+                   ON CONFLICT(wid,conversation_id,seq) DO NOTHING RETURNING event_id),
+                   unowned AS (INSERT INTO app.chat_unowned
+                     SELECT app.current_wid(),conversation_id,event_id FROM data JOIN saved USING(event_id)
+                     WHERE task IS NULL AND (kind IN ('assistant','tool_request','tool_result')
+                       OR (kind='notice' AND (source_ref IS NULL OR source_ref NOT LIKE 'message:%'))))
                    INSERT INTO app.chat_provenance SELECT app.current_wid(),conversation_id,event_id,task FROM data JOIN saved USING(event_id) WHERE task IS NOT NULL")
                     .bind(json!(&records)).execute(&mut *tx).await?;
 
@@ -758,6 +882,7 @@ pub(crate) async fn import_sessions(
         super::super::runtime::index_session(&mut tx, converted.events, converted.pending).await?;
         tx.commit().await?;
     }
+    report.dropped_derivatives = report.dropped_summaries + report.dropped_handovers;
     legacy.finish(&mut report)?;
     Ok(report)
 }

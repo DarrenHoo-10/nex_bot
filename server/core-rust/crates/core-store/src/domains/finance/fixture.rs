@@ -132,7 +132,7 @@ impl Hooks<PgRead, PgWrite> for Local {
         tx: &'a mut PgRead,
         selection: &'a Selection,
     ) -> Pending<'a, Value> {
-        Box::pin(async move { Err(CoreError::MissingService) })
+        Box::pin(async { Err(CoreError::MissingService) })
     }
     fn groups<'a>(
         &'a self,
@@ -148,6 +148,6 @@ impl Hooks<PgRead, PgWrite> for Local {
         target: &'a str,
         entries: &'a mut [(String, String)],
     ) -> Pending<'a, ()> {
-        Box::pin(async move { Ok(()) })
+        Box::pin(async { Ok(()) })
     }
 }

@@ -72,6 +72,8 @@ async fn legacy_tables_and_handover_cut_resume_in_one_batch() {
         plan.seal=true;
         let replay=plan.run(&db.import,&files,|_|true).await.unwrap();
         assert_eq!(replay.inserted,0);
+        let workspace:String=sqlx::query_scalar("SELECT workspace_id FROM app.bots WHERE id='b'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(workspace,"personal");
         let row:(i64,String,String,i64)=sqlx::query_as("SELECT first_kept,summary_id,(SELECT result_summary FROM app.tasks),(SELECT count(*) FROM app.audit_records) FROM app.session_checkpoint").fetch_one(&db.admin).await.unwrap();
         assert_eq!(row,(2,"h".into(),"done".into(),1));
         let generated:(i64,i64)=sqlx::query_as("SELECT p.history_through,(e.payload->>'history_through')::bigint FROM app.runtime_handover_proof p
@@ -144,17 +146,17 @@ async fn legacy_deletion_forgotten_tasks_and_group_cleanup_do_not_restore_privat
             assert_eq!(count,0);
             let events:Value=sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(e)-'metadata'-'wid'-'work_tokens' ORDER BY seq) FROM app.session_event e").fetch_one(&db.admin).await.unwrap();
             assert!(!events.to_string().contains("ERASED-MARKER"));
-            if reason=="transcript" {
-                assert_eq!(report.placeholders,2);
-                assert_eq!(events[1]["event_id"],"z");
-                assert_eq!(events[2]["event_id"],"a");
+            if reason=="cleanup" {
+                assert_eq!(report.rebuilt_cleanups,1);
+                assert_eq!(report.group_placeholders,1);
+                assert_eq!(report.events,1);
                 return;
             }
             assert!(events.to_string().contains("SURVIVING-MESSAGE"));
-            if reason=="cleanup" {
-                assert_eq!(report.rebuilt_cleanups,1);
-                assert_eq!(report.unmatched_history,0);
+            if reason=="transcript" {
+                assert_eq!(report.placeholders,0);
                 assert_eq!(events[1]["source_ref"],"message:z");
+                assert_eq!(events[2]["source_ref"],"message:a");
             }else{
                 assert_eq!(report.unmatched_history,1);
                 assert_eq!(report.placeholders,5);
@@ -166,3 +168,7 @@ async fn legacy_deletion_forgotten_tasks_and_group_cleanup_do_not_restore_privat
         }).await;
     }
 }
+
+mod recheck;
+
+mod scale;

@@ -166,7 +166,7 @@ impl PgRead {
           'stream_progress',nullif(tr.stream_progress,''),'kept_bot_id',CASE WHEN m.source_key LIKE 'job-keep:%' THEN split_part(m.source_key,':',2) END,
           'a2a_direction',CASE WHEN a.id IS NOT NULL THEN substr(split_part(m.source_key,':',1),5) END,
           'a2a_peer_id',CASE WHEN m.bot_id=a.sender_bot_id THEN a.receiver_bot_id WHEN m.bot_id=a.receiver_bot_id THEN a.sender_bot_id END))
-          FROM app.message m LEFT JOIN app.transcript tr ON m.role<>'user' AND tr.task_id=m.task_id AND (tr.source_key=m.source_key OR m.source_key='legacy:'||tr.id)
+          FROM app.message m LEFT JOIN app.chat_visible_transcript tr ON m.role<>'user' AND tr.task_id=m.task_id AND (tr.source_key=m.source_key OR m.source_key='legacy:'||tr.id)
           LEFT JOIN app.a2a_messages a ON m.source_key LIKE 'a2a-%' AND a.id=split_part(m.source_key,':',2)
           WHERE m.id=ANY($1)",ids);
         for (id, extra) in extras {
@@ -240,7 +240,7 @@ impl PgRead {
         if !exists {
             return Err(error(404, "会话不存在"));
         }
-        let messages:Vec<(Value,)>=rows!(self,"SELECT to_jsonb(m)-'wid'-'legacy_seq' FROM app.transcript m
+        let messages:Vec<(Value,)>=rows!(self,"SELECT to_jsonb(m)-'wid'-'legacy_seq' FROM app.chat_visible_transcript m
          WHERE conversation_id=$1 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id) ORDER BY created_at,legacy_seq",conversation);
         let streaming:Vec<(Value,)>=rows!(self,"SELECT jsonb_build_object('taskId',id,'text',stream_text) FROM app.tasks t JOIN app.chat_dispatch d ON d.task_id=t.id
          WHERE t.conversation_id=$1 AND t.status='running' AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id)",conversation);
@@ -285,26 +285,7 @@ impl PgRead {
             ));
         }
         if let Some(id) = q.strip_prefix("entry:") {
-            let found:Option<(Value,)>=get!(self,"SELECT e.payload FROM app.session_event e JOIN app.conversations c ON c.id=e.conversation_id
-             WHERE e.event_id=$1 AND c.bot_id=$2 AND c.status<>'deleted' AND e.kind NOT IN ('redaction','session_start','branch') LIMIT 1",id,bot);
-            return Ok(json!(
-                found
-                    .map(|(p,)| {
-                        let body = p["content"]
-                            .as_array()
-                            .map(|parts| {
-                                parts
-                                    .iter()
-                                    .filter_map(|x| x["text"].as_str())
-                                    .collect::<String>()
-                            })
-                            .or_else(|| p["summary"].as_str().map(String::from))
-                            .unwrap_or_default();
-                        json!({"id":id,"content":body})
-                    })
-                    .into_iter()
-                    .collect::<Vec<_>>()
-            ));
+            return self.history_entry(bot, id, hooks).await;
         }
         let (value, condition) = match q.strip_prefix("message:") {
             Some(id) => (id.into(), "m.id=$2"),
@@ -391,4 +372,71 @@ impl PgRead {
 }
 fn values(v: Vec<(Value,)>) -> Vec<Value> {
     v.into_iter().map(|(m,)| m).collect()
+}
+
+impl PgRead {
+    async fn history_entry(&mut self, bot: &str, id: &str, hooks: &Services) -> Result<Value> {
+        use core_domain::session::v1::{Checkpoint, Event, Snapshot, VERSION};
+        // Group membership and even the group itself may have disappeared.
+        // A dedicated execution still carries the immutable task origin.
+        let scope: Option<(String, String, String, i64, i64)> =
+            get!(self, include_str!("history_entry.sql"), id, bot);
+        let Some((conv, head, branch, through, epoch)) = scope else {
+            return Ok(json!([]));
+        };
+        if hooks.group_execution(self, &conv).await? {
+            return Ok(json!([]));
+        }
+        let mut history = Snapshot {
+            schema_version: VERSION,
+            events: self.session_structure(&conv, through).await?,
+            anchor: None,
+            applied_input_ids: vec![],
+            consumed_input_ids: vec![],
+            progress_length: 0,
+            checkpoint: Checkpoint {
+                schema_version: VERSION,
+                conversation_id: conv.clone(),
+                through: through as u64,
+                branch_id: branch,
+                branch_head: head,
+                privacy_epoch: epoch as u64,
+                summary_id: None,
+                model: String::new(),
+                pending_call_ids: val!(
+                    self,
+                    "SELECT ARRAY(SELECT call_id FROM app.pending_tool
+                    WHERE conversation_id=$1 AND through=$2)",
+                    &conv,
+                    through
+                ),
+                pending_input_ids: vec![],
+            },
+        };
+        history.project_history().map_err(|_| CoreError::Invalid)?;
+        if !history
+            .events
+            .iter()
+            .any(|e| e.event_id == id && !matches!(e.event, Event::Redaction { .. }))
+        {
+            return Ok(json!([]));
+        }
+        let p: Value = val!(
+            self,
+            "SELECT payload FROM app.session_event WHERE conversation_id=$1 AND event_id=$2",
+            conv,
+            id
+        );
+        let body = if let Some(result) = p.get("result") {
+            match result {
+                Value::String(text) => text.clone(),
+                value => value.to_string(),
+            }
+        } else if let Some(parts) = p["content"].as_array() {
+            parts.iter().filter_map(|x| x["text"].as_str()).collect()
+        } else {
+            p["summary"].as_str().unwrap_or_default().to_owned()
+        };
+        Ok(json!([{"id":id,"content":body}]))
+    }
 }

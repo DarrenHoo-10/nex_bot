@@ -52,15 +52,15 @@ async fn import_and_resume_conversation_without_reordering_or_duplicate_events()
         db.phase("IMPORTING").await;
         let mut plan=Plan{wid:db.wid,version:"test-d07",chunk_size:2,secrets:None,seal:false};
         let first=plan.run(&db.import,&files,|_|true).await.unwrap();
-        assert_eq!(first.sessions.as_ref().unwrap().events,3);
+        assert_eq!(first.sessions.as_ref().unwrap().events,4);
         let second=plan.run(&db.import,&files,|_|true).await.unwrap();
         assert_eq!(second.batch,first.batch);
-        assert_eq!(second.sessions.unwrap().events,3);
+        assert_eq!(second.sessions.unwrap().events,4);
         plan.seal=true;
         let replay=plan.run(&db.import,&files,|_|true).await.unwrap();
         assert_eq!(replay.inserted,0);
         let ids:Vec<String>=sqlx::query_scalar("SELECT event_id FROM app.session_event ORDER BY seq").fetch_all(&db.admin).await.unwrap();
-        assert_eq!(ids,["root:r","z","a"]);
+        assert_eq!(ids,["root:r","x","z","a"]);
         let positions:Vec<i64>=sqlx::query_scalar("SELECT legacy_seq FROM app.agent_topic_inputs ORDER BY legacy_seq")
             .fetch_all(&db.admin).await.unwrap();
         assert_eq!(positions,[91,104]);

@@ -4,20 +4,11 @@ use super::*;
 use crate::postgres::Decision;
 use devices::{ReceiptReview, Resolution};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Verdict {
-    NotExecuted,
-    Stopped,
-    ClosedUnknown,
-}
-
-impl Verdict {
-    fn label(self) -> &'static str {
-        match self {
-            Self::NotExecuted => "confirmed_not_executed",
-            Self::Stopped => "confirmed_stopped",
-            Self::ClosedUnknown => "closed_unknown",
-        }
+fn label(decision: Resolution) -> &'static str {
+    match decision {
+        Resolution::NotExecuted => "confirmed_not_executed",
+        Resolution::Stopped => "confirmed_stopped",
+        Resolution::ClosedUnknown => "closed_unknown",
     }
 }
 
@@ -33,16 +24,9 @@ struct Attestation {
 pub(super) async fn apply(
     tx: &mut PgWrite,
     review: &ReceiptReview,
-    decision: Resolution,
+    verdict: Resolution,
 ) -> Result<()> {
     tx.lock_workflow().await?;
-    let verdict = if decision == Resolution::NotExecuted {
-        Verdict::NotExecuted
-    } else if decision == Resolution::Stopped {
-        Verdict::Stopped
-    } else {
-        Verdict::ClosedUnknown
-    };
     let (owner, session, reviewer) = match tx.context().principal() {
         Principal::User(owner) => {
             let session = core_domain::domains::sync_push::session(tx.context())?;
@@ -51,9 +35,7 @@ pub(super) async fn apply(
         Principal::Job(name) => (None, None, hash(&format!("device-admin:{name}"))),
         _ => return Err(CoreError::Forbidden),
     };
-    // Check the persisted D04 decision even on older deployments where
-    // the device enum does not yet expose ClosedUnknown. Never infer it
-    // from a missing response, a new enum value or a disconnected device.
+    // A matching D04 decision must already exist, including for ClosedUnknown.
     let row: Option<(String, String, i64, bool)> = get!(
         tx,
         "SELECT d.owner_user_id,r.evidence_hash,r.recorded_at,r.xmin=pg_current_xact_id()::xid
@@ -71,7 +53,7 @@ pub(super) async fn apply(
         review.source_cut,
         review.source_epoch,
         &review.wire_hash,
-        verdict.label(),
+        label(verdict),
         &reviewer,
         owner
     );
@@ -95,23 +77,23 @@ pub(super) async fn apply(
 async fn finish(
     tx: &mut PgWrite,
     review: &ReceiptReview,
-    verdict: Verdict,
+    verdict: Resolution,
     proof: Attestation,
 ) -> Result<()> {
     let (outcome, message, resolution) = match verdict {
-        Verdict::NotExecuted => (
-            verdict.label(),
+        Resolution::NotExecuted => (
+            label(verdict),
             "已核对，操作未执行",
             Some(Decision::ConfirmedNotExecuted { retry: false }),
         ),
-        Verdict::Stopped => (
-            verdict.label(),
+        Resolution::Stopped => (
+            label(verdict),
             "已核对，操作已停止，不得重做",
             Some(Decision::ConfirmedSent("confirmed-stopped")),
         ),
         // The shared outbox has no confirmed outcome for this attempt.
         // Preserve its evidence. Only the local waiting state is terminal.
-        Verdict::ClosedUnknown => ("inconclusive", "结果不明，已关闭，不得重做", None),
+        Resolution::ClosedUnknown => ("inconclusive", "结果不明，已关闭，不得重做", None),
     };
     let source = if proof.session.is_some() {
         "owner_attestation"
@@ -169,7 +151,7 @@ async fn finish(
                 .await?;
         }
     }
-    if verdict != Verdict::NotExecuted {
+    if verdict != Resolution::NotExecuted {
         // A cancelled tool alone would allow retry_topic to replay the effect.
         exec!(
             tx,
@@ -189,17 +171,17 @@ async fn finish(
         decision_key,expected_call_version,source,outcome,evidence_json,reviewed_by_session_id,created_at)
         SELECT wid,$1,id,workspace_id,owner_user_id,argument_hash,$2,$3,$4,$5,$6,$7,$8
         FROM app.tool_calls WHERE id=$9",id(),&evidence,version,source,outcome,
-        json!({"digest":evidence,"reviewerHash":proof.reviewer,"decision":verdict.label()}).to_string(),
+        json!({"digest":evidence,"reviewerHash":proof.reviewer,"decision":label(verdict)}).to_string(),
         proof.session,now(),&review.call);
     tx.audit_run(
-        if verdict == Verdict::ClosedUnknown {
+        if verdict == Resolution::ClosedUnknown {
             "tool.closed_unknown"
         } else {
             "tool.reviewed"
         },
         "tool_call",
         &review.call,
-        json!({"decision":verdict.label(),"digest":evidence,"source":source}),
+        json!({"decision":label(verdict),"digest":evidence,"source":source}),
     )
     .await?;
     tx.wake_reviewed_task(&task).await

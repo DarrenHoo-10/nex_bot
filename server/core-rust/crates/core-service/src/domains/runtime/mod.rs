@@ -16,7 +16,7 @@ use core_domain::{
 use core_runner::{Runner, supervisor::Supervisor};
 use core_store::{
     Store, WriteTx,
-    domains::runtime::{Ports, Reply},
+    domains::runtime::{BatchProgress, Ports, Reply, ToolReceipt, UsageReceipt},
     postgres::PgStore,
 };
 use core_wire::{public::LegacyResponse, runner::v1::*};
@@ -195,7 +195,17 @@ impl Driver {
                 next=handle.events.recv()=>{
                     let Some(event)=next else{break};
                     let terminal=matches!(&event,RunEvent::Message(Frame{message:Message::Finish{..},..}));
-                    if let Some(command)=self.process(run,event,&call).await?{
+                    let response=match self.process(run,event,&call).await {
+                        Ok(response)=>response,
+                        Err(error)=>{
+                            // A failed registration cannot ACK the runner.
+                            // Cancel out of band and reap it before leaving work.
+                            handle.cancel.cancel();
+                            let _=handle.outcome.await;
+                            return Err(error);
+                        }
+                    };
+                    if let Some(command)=response{
                         if let Message::ToolPending{call_id,state}= &command.message{
                             pending.insert(call_id.clone(),command.request_id.clone().ok_or(CoreError::Invalid)?);
                             awaiting |= *state==PendingState::Approval;
@@ -246,6 +256,27 @@ impl Driver {
                 message,
             }));
         }
+        // Usage is the definitive observation for an already issued model
+        // permit. No permit, stream or checkpoint is replayed with it.
+        if let RunEvent::Message(Frame {
+            seq,
+            request_id,
+            message: Message::Usage(usage),
+            ..
+        }) = &event
+        {
+            let through = self
+                .store
+                .register_result(&self.ctx, &self.fence, &UsageReceipt { run, usage })
+                .await?;
+            return Ok(request_id.as_ref().map(|id| RunCommand {
+                request_id: Some(id.clone()),
+                message: Message::Ack {
+                    seq: *seq,
+                    committed_through: through as u64,
+                },
+            }));
+        }
         let mut tx = self.store.write(&self.ctx, &self.fence).await?;
         let (request_id, reply) = match event {
             RunEvent::Checkpoint {
@@ -291,14 +322,6 @@ impl Driver {
                         )
                         .await?,
                     ),
-                    Message::Usage(u) => {
-                        tx.usage(run, &u).await?;
-                        if request_id.is_some() {
-                            ack(tx.assert_run(run).await?)
-                        } else {
-                            None
-                        }
-                    }
                     Message::ToolIntent { entry_id, proposal } => {
                         let intent = map_intent(entry_id, proposal)?;
                         Some(tool_reply(
@@ -358,6 +381,9 @@ impl Driver {
     async fn work(&self, run: Run, plan: StartRun) -> Result<()> {
         let outcome = match self.run_one(&run, plan).await {
             Ok(RunOutcome::Completed) | Err(CoreError::StaleFence) => return Ok(()),
+            // Exhausted usage registration keeps the lease and invocation
+            // in flight for the existing expiry / startup recovery path.
+            Err(CoreError::UnknownEffect) => return Err(CoreError::UnknownEffect),
             Ok(outcome) => outcome,
             Err(CoreError::Forbidden | CoreError::Unauthorized) => {
                 RunOutcome::Recoverable(FailureCode::PermitDenied)
@@ -491,10 +517,15 @@ async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or(Dispatch::Unknown);
-            let mut tx = lane.store.write(&lane.ctx, &lane.fence).await?;
-            tx.settle_tool_effect(&attempt, &op, result, ports).await?;
-            tx.commit().await?;
-            Ok::<(), CoreError>(())
+            let receipt = ToolReceipt {
+                attempt: &attempt,
+                operation: &op,
+                result: &result,
+                mask: ports,
+            };
+            lane.store
+                .register_result(&lane.ctx, &lane.fence, &receipt)
+                .await
         });
     }
     let mut failure = None;
@@ -509,26 +540,41 @@ async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
     }
     Ok(Some(Instant::now() + Duration::from_secs(1)))
 }
+/// Full pages continue without relying on a broadcast. A budget spent
+/// waiting for locks or deferring every item must not spin on the writer.
+fn batch_delay(batches: &[BatchProgress], idle: Duration) -> Duration {
+    if !batches.iter().any(|batch| batch.more) {
+        idle
+    } else if batches
+        .iter()
+        .any(|batch| batch.more && batch.completed > 0)
+    {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
 pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: DISPATCH,
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |job| Box::pin(dispatch(job, false)),
     },
     jobs::Job {
         name: MAINTAIN,
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |job| Box::pin(dispatch(job, true)),
     },
     jobs::Job {
         name: TOOLS,
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
-        stop: jobs::Stop::Cancel,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |job| Box::pin(tools(job)),
     },
     jobs::Job {
@@ -541,13 +587,14 @@ pub const JOBS: &[jobs::Job] = &[
                 let driver = Driver::new(job).await?;
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
                 let expired = tx.reap_expired_runs(&*driver.engine.ports).await?;
+                // A backlog of blocked leases must not consume every stop tick.
+                if tx.batch_full() {
+                    tx.commit().await?;
+                    tx = driver.store.write(&driver.ctx, &driver.fence).await?;
+                }
                 let stopped = tx.drain_stops(&*driver.engine.ports).await?;
                 tx.commit().await?;
-                let delay = if expired || stopped == 32 {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs(1)
-                };
+                let delay = batch_delay(&[expired, stopped], Duration::from_secs(1));
                 Ok(Some(Instant::now() + delay))
             })
         },
@@ -561,9 +608,10 @@ pub const JOBS: &[jobs::Job] = &[
             Box::pin(async move {
                 let driver = Driver::new(job).await?;
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
-                tx.prune_calls(&*driver.engine.ports, now()).await?;
+                let batch = tx.prune_calls(&*driver.engine.ports, now()).await?;
                 tx.commit().await?;
-                Ok(Some(Instant::now() + Duration::from_secs(60)))
+                let delay = batch_delay(&[batch], Duration::from_secs(60));
+                Ok(Some(Instant::now() + delay))
             })
         },
     },

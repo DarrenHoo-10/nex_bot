@@ -90,6 +90,22 @@ impl TaskModels<PgWrite> for Fake {
     }
 }
 #[allow(unused_variables)]
+impl ToolResultMask<PgWrite> for Fake {
+    fn mask_result<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        result: &'a mut ToolResult,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+impl<T> ToolRecheck<T> for Fake {
+    fn recheck<'a>(&'a self, _: &'a mut T, _: &'a Operation) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+#[allow(unused_variables)]
 impl Dependencies<PgWrite> for Fake {
     fn run_options<'a>(
         &'a self,
@@ -168,19 +184,8 @@ impl Dependencies<PgWrite> for Fake {
     fn approval<'a>(&'a self, tx: &'a mut PgWrite, op: &'a Operation) -> Pending<'a, ()> {
         Box::pin(async move { Ok(()) })
     }
-    fn recheck<'a>(&'a self, tx: &'a mut PgWrite, op: &'a Operation) -> Pending<'a, ()> {
-        Box::pin(async move { Ok(()) })
-    }
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {
         Box::pin(async move { Ok(Dispatch::Unknown) })
-    }
-    fn mask_result<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        id: &'a str,
-        result: &'a mut ToolResult,
-    ) -> Pending<'a, ()> {
-        Box::pin(async move { Ok(()) })
     }
     fn media<'a>(
         &'a self,
@@ -215,7 +220,7 @@ impl Dependencies<PgWrite> for Fake {
     fn retention<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, Retention> {
         Box::pin(async move {
             Ok(Retention::Eligible {
-                settled_ms: 0,
+                settled_ms: if id.starts_with("late-") { 10 * DAY } else { 0 },
                 receipt_key: None,
             })
         })
@@ -304,7 +309,7 @@ async fn real_supervisor_and_database_commit_before_finish() {
 async fn usage_is_single_and_superseded_generation_cannot_commit() {
     isolated(|db| async move {
         let d = driver(&db).await;
-        let (run, _) = d.claim(false).await;
+        let (run, start) = d.claim(false).await;
         let mut tx = d.tx().await;
         assert!(tx.claim_run(false, &Fake).await.unwrap().is_none());
         let permit = tx
@@ -331,10 +336,78 @@ async fn usage_is_single_and_superseded_generation_cannot_commit() {
             cache_write: 2,
             estimated_tokens: None,
         };
+        let receipt = UsageReceipt {
+            run: &run,
+            usage: &usage,
+        };
+        assert_eq!(
+            d.store
+                .register_result(&d.ctx, &d.fence, &receipt)
+                .await
+                .unwrap(),
+            run.through
+        );
+        // A later runner checkpoint is free to use the same opaque ID.
+        // Replaying Usage must still return its original ACK, not that new tip.
+        let mut snapshot = d
+            .store
+            .read(&d.ctx)
+            .await
+            .unwrap()
+            .load_run(&run, start)
+            .await
+            .unwrap()
+            .history;
+        snapshot.events = vec![SessionEvent {
+            conversation_id: run.conversation.clone(),
+            event_id: "after-usage".into(),
+            parent_id: Some(snapshot.checkpoint.branch_head.clone()),
+            schema_version: 1,
+            seq: 1,
+            created_ms: now(),
+            source_ref: None,
+            event: Event::Assistant {
+                content: vec![Content::Text { text: "ok".into() }],
+            },
+        }];
+        snapshot.checkpoint.through = 1;
+        snapshot.checkpoint.branch_head = "after-usage".into();
         let mut tx = d.tx().await;
-        tx.usage(&run, &usage).await.unwrap();
-        tx.usage(&run, &usage).await.unwrap();
+        assert_eq!(
+            tx.checkpoint_run(&run, &usage.invoke_id, &mut snapshot, &Fake)
+                .await
+                .unwrap(),
+            1
+        );
         tx.commit().await.unwrap();
+        assert_eq!(
+            d.store
+                .register_result(&d.ctx, &d.fence, &receipt)
+                .await
+                .unwrap(),
+            run.through
+        );
+        let mut other = usage.clone();
+        other.estimated_tokens = Some(100);
+        assert_eq!(
+            d.store
+                .register_result(
+                    &d.ctx,
+                    &d.fence,
+                    &UsageReceipt {
+                        run: &run,
+                        usage: &other
+                    }
+                )
+                .await,
+            Err(CoreError::InputMismatch)
+        );
+        let receipts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.runtime_receipt WHERE kind='usage'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(receipts, 1);
         let sum: i64 = sqlx::query_scalar(
             "SELECT sum(input_tokens+output_tokens)::bigint FROM app.model_invocations",
         )
@@ -520,6 +593,10 @@ async fn compact_proof_backoff_and_background_preemption() {
         assert!(view.blocked("r").await.unwrap().is_empty());
         drop(view);
         compact.compact_mode=CompactMode::ActivatePrepared;
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.session_checkpoint SET privacy_epoch=privacy_epoch+1").await;
+        assert!(matches!(d.tx().await.compact_run(&bg,&compact,5,&Fake).await,Err(CoreError::StaleFence)));
+        assert!(d.store.read(&d.ctx).await.unwrap().prepared("c").await.unwrap().is_none());
+        db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.session_checkpoint SET privacy_epoch=privacy_epoch-1").await;
         let mut wrong=compact.clone();
         wrong.branch_head="sibling".into();
         assert!(matches!(d.tx().await.compact_run(&bg,&wrong,5,&Fake).await,Err(CoreError::StaleFence)));
@@ -546,9 +623,9 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         let mut tx=d.tx().await;
         let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
-        let mut tx=d.tx().await;
-        tx.settle_tool_effect(&attempt,&op,Dispatch::NotExecuted,&Fake).await.unwrap();
-        tx.commit().await.unwrap();
+        let prior=ToolReceipt{attempt:&attempt,operation:&op,result:&Dispatch::NotExecuted,mask:&Fake};
+        d.store.register_result(&d.ctx,&d.fence,&prior).await.unwrap();
+        d.store.register_result(&d.ctx,&d.fence,&prior).await.unwrap();
         tokio::time::sleep(Duration::from_millis(1050)).await;
         let mut tx=d.tx().await;
         tx.lock_workflow().await.unwrap();
@@ -558,15 +635,16 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         let mut tx=d.tx().await;
         let op=tx.begin_effect(&second,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
+        assert_eq!(d.store.register_result(&d.ctx,&d.fence,&prior).await,Err(CoreError::StaleFence));
         let mut tx=d.tx().await;
         tx.settle_tool_effect(&second,&op,Dispatch::Delivered(ToolResult{call_id:"call".into(),outcome:ToolOutcome::Succeeded,result:json!({"ok":true}),media:vec![]}),&Fake).await.unwrap();
-        assert_eq!(tx.prune_calls(&Fake,now()+40*DAY).await.unwrap(),0);
+        assert_eq!(tx.prune_calls(&Fake,now()+40*DAY).await.unwrap().completed,0);
         tx.commit().await.unwrap();
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.tasks SET ended_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint,status='succeeded' WHERE id='t';DELETE FROM app.pending_tool;
           UPDATE app.runtime_deliveries SET status='applied',runtime_entry_id='event',applied_at=200").await;
         let mut tx=d.tx().await;
-        assert_eq!(tx.prune_calls(&Fake,now()+8*DAY).await.unwrap(),1);
-        assert_eq!(tx.prune_calls(&Fake,now()+31*DAY).await.unwrap(),1);
+        assert_eq!(tx.prune_calls(&Fake,now()+8*DAY).await.unwrap().completed,1);
+        assert_eq!(tx.prune_calls(&Fake,now()+31*DAY).await.unwrap().completed,1);
         tx.commit().await.unwrap();
         assert!(d.tx().await.assert_run(&run).await.is_err());
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.retired_call_keys").fetch_one(&db.admin).await.unwrap();
@@ -630,7 +708,7 @@ async fn large_recovery_loads_only_the_certified_suffix() {
         assert_eq!(spec.history.events[0].event_id,"e9999");
         let mut tx=d.tx().await;
         let t=Instant::now();
-        assert_eq!(tx.prune_calls(&Fake,now()).await.unwrap(),0);
+        assert_eq!(tx.prune_calls(&Fake,now()).await.unwrap().completed,0);
         eprintln!("D08 empty retention batch {:?}",t.elapsed());
     }).await;
 }
@@ -681,10 +759,10 @@ use core_store::domains::{
     conversations::fixture::Local,
     runtime::bridge::{self, Bridge},
 };
-impl bridge::ToolPolicy for Fake {
+impl<T> bridge::ToolPolicy<T> for Fake {
     fn policy<'a>(
         &'a self,
-        _: &'a mut PgWrite,
+        _: &'a mut T,
         _: &'a Operation,
         _: bool,
     ) -> Pending<'a, bridge::Policy> {
@@ -700,7 +778,7 @@ impl bridge::ToolPolicy for Fake {
             })
         })
     }
-    fn secret<'a>(&'a self, _: &'a mut PgWrite, _: &'a Operation) -> Pending<'a, Option<Value>> {
+    fn secret<'a>(&'a self, _: &'a mut T, _: &'a Operation) -> Pending<'a, Option<Value>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -748,7 +826,7 @@ async fn approval_restart_device_receipt_and_fenced_duplicate() {
         let mut tx=d.tx().await;
         tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
-        tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
+        let dispatched=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
         let op=peer.prepare(&mut tx,"call").await.unwrap();
@@ -757,6 +835,8 @@ async fn approval_restart_device_receipt_and_fenced_duplicate() {
         let masked=peer.masked(&mut tx,"call",json!({"ok":true})).await.unwrap();
         assert!(peer.settle(&mut tx,&proof,&masked).await.unwrap());
         tx.commit().await.unwrap();
+        let completion=ToolReceipt{attempt:&attempt,operation:&dispatched,result:&Dispatch::Unknown,mask:&Fake};
+        d.store.register_result(&d.ctx,&d.fence,&completion).await.unwrap();
         assert!(peer.settle(&mut d.tx().await,&proof,&masked).await.is_err());
         assert!(matches!(d.store.read(&d.ctx).await.unwrap().lookup_tool(&second,"call").await.unwrap(),Reply::Result(r) if r.outcome==ToolOutcome::Succeeded));
     }).await;
@@ -778,7 +858,7 @@ async fn routine_repeat_and_user_stop_fence_the_active_generation() {
         tx.commit().await.unwrap();
         assert!(d.tx().await.finish_run(&run, &[], &Fake).await.is_err());
         let mut tx = d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted, 1);
         let work = || routines::Work {
             bot: "b",
             name: "定时任务",
@@ -1104,7 +1184,7 @@ async fn workflow_locks_task_transitions_before_inbox_and_releases_at_commit() {
             Err(CoreError::StaleFence)
         ));
         let mut tx = d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted, 1);
         assert!(!available().await);
         tx.commit().await.unwrap();
         assert!(available().await);
@@ -1130,7 +1210,7 @@ async fn cancelling_unknown_mutation_detaches_pending_call_without_replay() {
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
         tx.control_task("t",false,&Local).await.unwrap();
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,1);
         tx.commit().await.unwrap();
         let row:(String,String,String,i64,i64)=sqlx::query_as("SELECT t.status,c.status,o.state,
           (SELECT count(*) FROM app.pending_tool),(SELECT count(*) FROM app.audit_records WHERE action='tool.closed_unknown')
@@ -1163,7 +1243,7 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
         sqlx::query("ALTER TABLE app.tasks ADD CONSTRAINT fixture_fail CHECK (id<>'t' OR status<>'cancelled')")
             .execute(&db.admin).await.unwrap();
         let mut tx=d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),2);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,2);
         tx.commit().await.unwrap();
         let rows:Vec<(String,String)>=sqlx::query_as("SELECT id,status FROM app.tasks ORDER BY id")
             .fetch_all(&db.admin).await.unwrap();
@@ -1172,11 +1252,11 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(failure.1,1);
         assert!(!failure.0.contains("fixture_fail"));
-        assert_eq!(d.tx().await.drain_stops(&Fake).await.unwrap(),0);
+        assert_eq!(d.tx().await.drain_stops(&Fake).await.unwrap().attempted,0);
         sqlx::query("ALTER TABLE app.tasks DROP CONSTRAINT fixture_fail").execute(&db.admin).await.unwrap();
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.runtime_batch_retry SET next_ms=0").await;
         let mut tx=d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,1);
         tx.commit().await.unwrap();
         let remaining:i64=sqlx::query_scalar("SELECT count(*) FROM app.runtime_batch_retry").fetch_one(&db.admin).await.unwrap();
         assert_eq!(remaining,0);
@@ -1185,19 +1265,34 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
 
 #[tokio::test]
 async fn device_review_is_atomic_idempotent_and_never_resends() {
+    check_device_review(
+        devices::Resolution::Stopped,
+        "confirmed_stopped",
+        "tool.reviewed",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn closed_unknown_review_retires_the_effect_without_confirming_execution() {
+    check_device_review(
+        devices::Resolution::ClosedUnknown,
+        "inconclusive",
+        "tool.closed_unknown",
+    )
+    .await;
+}
+
+async fn check_device_review(
+    decision: devices::Resolution,
+    outcome: &'static str,
+    audit: &'static str,
+) {
     use crate::domains::cli_environment::Audit as _;
     use devices::Runtime as _;
-    isolated(|db| async move {
+    isolated(move |db| async move {
         let d = driver(&db).await;
-        let (run,intent) = proposal(&d,"device.wake").await;
-        let mut tx=d.tx().await;
-        tx.propose(&run,&intent,&Fake).await.unwrap();
-        tx.commit().await.unwrap();
-        let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
-        let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
-        let op=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
-        tx.commit().await.unwrap();
+        let (run,attempt,op) = registration::sending(&d).await;
         let mut tx=d.tx().await;
         tx.settle_tool_effect(&attempt,&op,Dispatch::Unknown,&Fake).await.unwrap();
         tx.interrupt_run(&run,RunOutcome::UnknownEffect,&Fake).await.unwrap();
@@ -1210,32 +1305,136 @@ async fn device_review_is_atomic_idempotent_and_never_resends() {
         };
         let mut review=d.store.read(&d.ctx).await.unwrap().pending_device_reviews(&owner)
             .await.unwrap().pop().unwrap();
-        let stopped=devices::Resolution::Stopped;
         let mut tx=d.tx().await;
         // Even the right owner must go through D04's evidence check first.
-        assert!(peer.reviewed(&mut tx,&review,stopped).await.is_err());
+        assert!(peer.reviewed(&mut tx,&review,decision).await.is_err());
         tx.resolve_device_review(&owner,&review,devices::Resolution::NotExecuted,"not executed",&peer).await.unwrap();
         Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
         drop(tx);
         let mut tx=d.tx().await;
-        tx.resolve_device_review(&owner,&review,stopped,"stopped",&peer).await.unwrap();
-        peer.reviewed(&mut tx,&review,stopped).await.unwrap();
+        tx.resolve_device_review(&owner,&review,decision,"owner review",&peer).await.unwrap();
+        peer.reviewed(&mut tx,&review,decision).await.unwrap();
         review.device="wrong".into();
-        assert!(peer.reviewed(&mut tx,&review,stopped).await.is_err());
+        assert!(peer.reviewed(&mut tx,&review,decision).await.is_err());
         review.device=op.target;
         assert!(peer.reviewed(&mut tx,&review,devices::Resolution::NotExecuted).await.is_err());
         assert!(tx.claim_due(TOOLS,1).await.unwrap().is_empty());
         Audit.record(&mut tx,"cli.test","device","d",json!({})).await.unwrap();
         tx.commit().await.unwrap();
         let mut repeat=d.tx().await;
-        peer.reviewed(&mut repeat,&review,stopped).await.unwrap();
+        peer.reviewed(&mut repeat,&review,decision).await.unwrap();
         repeat.commit().await.unwrap();
         let result:(String,String,i64,i64,i64)=sqlx::query_as("SELECT t.status,c.status,
-            (SELECT count(*) FROM app.call_reconciliations WHERE outcome='confirmed_stopped'),
-            (SELECT count(*) FROM app.audit_records WHERE action='tool.reviewed'),
+            (SELECT count(*) FROM app.call_reconciliations WHERE outcome=$1),
+            (SELECT count(*) FROM app.audit_records WHERE action=$2),
             (SELECT count(*) FROM app.audit_records WHERE action='cli.test' AND actor_user_id='fixture')
             FROM app.tasks t JOIN app.tool_calls c ON t.id=c.task_id WHERE c.id='call'")
-            .fetch_one(&db.admin).await.unwrap();
+            .bind(outcome).bind(audit).fetch_one(&db.admin).await.unwrap();
         assert_eq!(result,("queued".into(),"cancelled".into(),1,1,1));
+        if decision==devices::Resolution::ClosedUnknown {
+            let closed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.device_receipt_reviews WHERE decision='closed_unknown')
+              AND EXISTS(SELECT FROM app.device_calls WHERE id='call' AND status='cancelled')
+              AND EXISTS(SELECT FROM app.retired_call_keys)
+              AND EXISTS(SELECT FROM app.outbox WHERE kind='runtime.tool' AND state='unknown' AND attempts=1)")
+              .fetch_one(&db.admin).await.unwrap();
+            assert!(closed);
+        }
     }).await;
 }
+
+#[tokio::test]
+async fn real_pi_does_not_receive_forwarded_topic_while_erasure_is_pending() {
+    use axum::{Router, http::header, routing::post};
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../pi-runner");
+    if !root
+        .join("../../../node_modules/@earendil-works/pi-coding-agent")
+        .exists()
+    {
+        eprintln!("SKIP Pi: workspace dependencies unavailable");
+        return;
+    }
+    isolated(move |db|async move{
+        let mut d=driver(&db).await;
+        Arc::get_mut(&mut d.engine).unwrap().supervisor.arguments=vec![root.join("index.ts").into_os_string()];
+        db.seed(&d.store,&d.ctx,&d.fence,r#"
+            UPDATE app.tasks SET status='succeeded',ended_at=101 WHERE id='t';
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id)
+                VALUES(app.current_wid(),'old','b','fixture','open','personal');
+            INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+                VALUES(app.current_wid(),'old','b','private','{}',100);
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms,conversation_id)
+                SELECT app.current_wid(),'m'||i,'personal','b','fixture',i,'user','message','WITHDRAWN-PI','m'||i,100,
+                CASE WHEN i=101 THEN 'c' ELSE 'old' END FROM generate_series(1,101) i;
+            UPDATE app.inbox SET next_seq=102;
+            INSERT INTO app.chat_copies VALUES(app.current_wid(),'m1','m101');
+            INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref)
+                VALUES(app.current_wid(),'c',1,'forwarded','root',1,'notice','{"role":"user","content":[{"type":"text","text":"WITHDRAWN-PI"}]}',1,'message:m101'),
+                (app.current_wid(),'c',2,'old-summary','forwarded',1,'summary','{"from":1,"through":1,"content":[{"type":"text","text":"WITHDRAWN-PI"}]}',2,NULL);
+            UPDATE app.session_branch SET head_id='old-summary';
+            UPDATE app.session_checkpoint SET branch_head='old-summary',through=2,summary_id='old-summary';
+        "#).await;
+        let mut tx=d.tx().await;
+        tx.delete_topic("b","old",&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        assert!(tx.drain_erasure().await.unwrap());
+        tx.commit().await.unwrap();
+        let mut tx=d.tx().await;
+        tx.accept_chat("c","NEW-QUESTION","next","s",None,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%WITHDRAWN-PI%')
+          AND EXISTS(SELECT FROM app.chat_erase_batch)").fetch_one(&db.admin).await.unwrap();
+        assert!(pending);
+        let (run,mut start)=d.claim(false).await;
+        let listener=loop {
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            if !matches!(listener.local_addr().unwrap().port(),1719|1720|1723|2049|3659|4045|4190|5060|5061|6000|6566|6665..=6669|6679|6697|10080){break listener;}
+        };
+        start.endpoint=format!("http://{}/v1",listener.local_addr().unwrap());
+        // The supervisor fixture uses a local HTTP listener. Only this
+        // synthetic StartRun opts in, after checking the bound address.
+        assert!(listener.local_addr().unwrap().ip().is_loopback());
+        start.restrict_private_network=false;
+        let (capture,mut requests)=tokio::sync::mpsc::unbounded_channel();
+        let app=Router::new().fallback(post(move |body:String|{
+            let capture=capture.clone();
+            async move{
+                capture.send(body).unwrap();
+                ([(header::CONTENT_TYPE,"text/event-stream")],concat!(
+                    "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}\n\n",
+                    "data: {\"id\":\"answer\",\"model\":\"mock\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":1,\"total_tokens\":8}}\n\n",
+                    "data: [DONE]\n\n"))
+            }
+        }));
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        // Mirror the host renewal loop during the real Node cold start.
+        // There is still exactly one run, one permit and one model request.
+        let mut tick=tokio::time::interval(Duration::from_secs(3));
+        let work=d.run_one(&run,start);
+        tokio::pin!(work);
+        let outcome=loop {
+            tokio::select! {
+                result=&mut work=>break result,
+                _=tick.tick()=>d.store.renew(&d.ctx,&d.fence).await.unwrap(),
+            }
+        };
+        server.abort();
+        let request=requests.try_recv().unwrap_or_else(|_|panic!("real Pi did not reach local model, outcome {outcome:?}"));
+        assert!(requests.try_recv().is_err());
+        assert!(!request.contains("WITHDRAWN-PI"));
+        assert!(request.contains("NEW-QUESTION"));
+        assert_eq!(outcome.unwrap(),RunOutcome::Completed);
+    }).await;
+}
+
+mod registration;
+
+mod wake;
+
+mod masking;
+
+mod batch;
+
+mod group_restart;
+
+mod erasure;
