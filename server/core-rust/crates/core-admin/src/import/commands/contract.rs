@@ -55,7 +55,18 @@ pub(super) struct Request {
     primary_started: bool,
     pub snapshot: Option<String>,
     pub source_hash: Option<String>,
+    backup_hash: Option<String>,
+    // New controllers supply the stopped roster in the cut record. An
+    // explicit empty object is authoritative, while null is not a roster.
+    #[serde(default, deserialize_with = "frozen_accounts")]
+    accounts: Option<BTreeMap<Uuid, String>>,
     inputs: Option<[PathBuf; 2]>,
+}
+
+fn frozen_accounts<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<BTreeMap<Uuid, String>>, D::Error> {
+    BTreeMap::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -71,7 +82,7 @@ struct Postgres {
 }
 #[derive(Deserialize)]
 struct Inventory {
-    accounts: BTreeMap<Uuid, PathBuf>,
+    accounts: Option<BTreeMap<Uuid, PathBuf>>,
 }
 #[derive(Deserialize)]
 struct Site {
@@ -80,7 +91,7 @@ struct Site {
     release: String,
     operations_sha256: String,
     postgres: Postgres,
-    inventory: Inventory,
+    inventory: Option<Inventory>,
 }
 #[derive(Deserialize)]
 struct Operations {
@@ -88,7 +99,7 @@ struct Operations {
     edge_root: PathBuf,
     issuer: String,
     primary_account: String,
-    accounts: BTreeMap<Uuid, String>,
+    accounts: Option<BTreeMap<Uuid, String>>,
 }
 #[derive(Deserialize)]
 struct Manifest {
@@ -259,6 +270,7 @@ impl Request {
         match action {
             Action::Preflight
                 if self.snapshot.is_none()
+                    && self.backup_hash.as_deref().is_none_or(valid_hash)
                     && self.inputs.is_none()
                     && self.source_hash.is_none() =>
             {
@@ -274,7 +286,7 @@ impl Request {
             _ => Err(Error::Invalid),
         }
     }
-    fn paths(&self, action: Action) -> [PathBuf; 2] {
+    pub(super) fn paths(&self, action: Action) -> [PathBuf; 2] {
         let names = if action == Action::Public {
             ["edge-primary.sqlite", "edge-routes.sqlite"]
         } else {
@@ -289,7 +301,12 @@ impl Request {
         let base = self.batch_root.join(kind);
         private(&base, true)?;
         private(&self.batch_root.join(action.scope()), true)?;
-        let manifest: Manifest = json_file(&base.join("manifest.json"), self.snapshot.as_deref())?;
+        let pin = if preflight {
+            self.backup_hash.as_deref()
+        } else {
+            self.snapshot.as_deref()
+        };
+        let manifest: Manifest = json_file(&base.join("manifest.json"), pin)?;
         if manifest.cut != self.cut_id
             || manifest.epoch != self.cut_epoch
             || manifest.release != self.release
@@ -364,9 +381,22 @@ impl Request {
             &self.root.join("operations.json"),
             Some(&site.operations_sha256),
         )?;
-        let mut accounts = ops.accounts;
-        if accounts.keys().ne(site.inventory.accounts.keys())
-            || ops.issuer.is_empty()
+        let mut accounts = if let Some(frozen) = &self.accounts {
+            frozen.clone()
+        } else {
+            // The original v2 controller sends no roster. It must have both
+            // pinned inventories and they must agree before any import.
+            let old = ops.accounts.ok_or(Error::Invalid)?;
+            let inventory = site
+                .inventory
+                .and_then(|i| i.accounts)
+                .ok_or(Error::Invalid)?;
+            if old.keys().ne(inventory.keys()) {
+                return Err(Error::Invalid);
+            }
+            old
+        };
+        if ops.issuer.is_empty()
             || accounts.contains_key(&self.edge)
             || accounts.contains_key(&Uuid::nil())
             || accounts.insert(self.wid, ops.primary_account).is_some()

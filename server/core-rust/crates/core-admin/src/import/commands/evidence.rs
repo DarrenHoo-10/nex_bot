@@ -33,6 +33,7 @@ pub(super) struct Progress<'a> {
     req: &'a Request,
     action: Action,
     layout: &'a Layout,
+    mapped: u64,
     count: u64,
     scanned: Vec<u64>,
     times: Vec<u64>,
@@ -42,9 +43,15 @@ pub(super) struct Progress<'a> {
 }
 
 impl<'a> Progress<'a> {
-    pub fn new(req: &'a Request, action: Action, layout: &'a Layout, count: u64) -> Self {
+    pub fn new(req: &'a Request, action: Action, layout: &'a Layout) -> Result<Self> {
+        let mapped = layout.targets()?.len() as u64;
+        if mapped == 0 {
+            return Err(Error::Mapping);
+        }
+        let count = layout.all_targets()?.len() as u64;
         let n = layout.core.len() + layout.companion.len();
-        Self {
+        Ok(Self {
+            mapped,
             req,
             action,
             layout,
@@ -54,7 +61,7 @@ impl<'a> Progress<'a> {
             last: Instant::now(),
             error: None,
             saved: false,
-        }
+        })
     }
     fn path(&self, batch: Uuid) -> PathBuf {
         self.req
@@ -85,7 +92,7 @@ impl<'a> Progress<'a> {
             }
         }
         if self.saved
-            || r.verified_tables != self.count
+            || r.verified_tables != self.mapped
             || self.layout.sessions() && r.sessions.is_none()
         {
             return Ok(());
@@ -119,11 +126,17 @@ impl<'a> Progress<'a> {
             version: self.req.mapping(self.action)?,
             source_hash: self.req.source_hash.clone().ok_or(Error::Invalid)?,
             batch: r.batch,
-            targets: r.verified_tables,
+            // The session callback is delivered only after its independent
+            // readback. All nine rebuild targets now count towards the proof.
+            targets: self.count,
             checked: r.checked,
             rebuilt_sessions: r.sessions.is_some(),
             tables,
         };
+        // Last progress callback before Plan finishes the batch. Re-pin
+        // both inputs and journal to the controller's immutable manifest.
+        self.req
+            .verify_files(self.action, &self.req.paths(self.action))?;
         save(&self.path(r.batch), &record)?;
         self.saved = true;
         Ok(())

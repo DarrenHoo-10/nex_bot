@@ -79,17 +79,23 @@ fn first_cut_requires_the_complete_domain_inventory_and_names_each_gap() {
     );
     let all: Vec<_> = REQUIRED_DOMAINS
         .iter()
+        .filter(|(code, _)| !matches!(*code, "D01" | "D05"))
         .map(|(d, name)| format!("{d}/{name}"))
         .collect();
     assert_eq!(missing_domains(&[]), all);
-    for (i, (code, _)) in REQUIRED_DOMAINS.iter().enumerate() {
+    for (code, name) in REQUIRED_DOMAINS {
         let without: Vec<_> = catalog::DOMAINS
             .iter()
             .copied()
             .filter(|(domain, _)| domain != code)
             .collect();
         let gaps = missing_domains(&without);
-        assert!(gaps.contains(&all[i]), "missing {} in {gaps:?}", all[i]);
+        let label = format!("{code}/{name}");
+        assert_eq!(
+            gaps.contains(&label),
+            !matches!(*code, "D01" | "D05"),
+            "{label} {gaps:?}"
+        );
     }
     let gaps = missing_domains(catalog::DOMAINS);
     eprintln!("first-cut missing domains [{}]", gaps.join(", "));
@@ -306,9 +312,16 @@ fn ordered_files_and_manifest_must_match_before_plan() {
     assert!(parsed(&public).load(Action::Public).is_err());
 }
 
+mod checks;
+mod roles;
+use roles::controlled;
+
 async fn second_import_login(admin: &PgPool, wid: Uuid, login: &str) -> PgPool {
     admin
-        .execute(format!("CREATE ROLE {login} NOLOGIN NOSUPERUSER NOBYPASSRLS").as_str())
+        .execute(
+            format!("CREATE ROLE {login} LOGIN CONNECTION LIMIT 0 NOSUPERUSER NOBYPASSRLS")
+                .as_str(),
+        )
         .await
         .unwrap();
     sqlx::query("SELECT control.provision($1,$2::text::name,'import')")
@@ -317,6 +330,10 @@ async fn second_import_login(admin: &PgPool, wid: Uuid, login: &str) -> PgPool {
         .execute(admin)
         .await
         .unwrap();
+    as_login(admin, login)
+}
+
+fn as_login(admin: &PgPool, login: &str) -> PgPool {
     let auth = format!("SET SESSION AUTHORIZATION {login}");
     PgPoolOptions::new()
         .max_connections(2)
@@ -345,7 +362,7 @@ async fn scopes(db: &Database) -> (Uuid, i64) {
 
 #[tokio::test]
 async fn rejects_business_rows_even_when_the_batch_ledger_is_empty() {
-    async fn run(db: Database) {
+    async fn run(db: Database, controller: PgPool, _role: String) {
         let (edge, system) = scopes(&db).await;
         let dir = Folder::new();
         let r = parsed(&request(&dir.0, db.cut, db.wid, edge, system));
@@ -354,31 +371,30 @@ async fn rejects_business_rows_even_when_the_batch_ledger_is_empty() {
             .await
             .unwrap();
         assert_eq!(
-            database::check(&db.admin, &r, Action::Preflight, &BTreeMap::new()).await,
+            database::check(&controller, &r, Action::Preflight, &BTreeMap::new()).await,
             Ok(Batch::Empty)
         );
         db.admin.execute("CREATE TABLE public.previous_cut(id integer);INSERT INTO public.previous_cut VALUES(1)").await.unwrap();
         assert_eq!(
-            database::check(&db.admin, &r, Action::Preflight, &BTreeMap::new()).await,
+            database::check(&controller, &r, Action::Preflight, &BTreeMap::new()).await,
             Err(Error::BatchConflict)
         );
         db.admin
-            .execute("ALTER TABLE public.previous_cut SET SCHEMA app")
+            .execute("ALTER TABLE public.previous_cut SET SCHEMA app; GRANT SELECT ON app.previous_cut TO PUBLIC")
             .await
             .unwrap();
         assert_eq!(
-            database::check(&db.admin, &r, Action::Preflight, &BTreeMap::new()).await,
+            database::check(&controller, &r, Action::Preflight, &BTreeMap::new()).await,
             Err(Error::BatchConflict)
         );
     }
-    isolated(run).await;
+    controlled(run).await;
 }
 
 #[tokio::test]
 async fn preflight_accepts_a_controller_without_maintenance_privileges() {
-    async fn run(db: Database) {
+    async fn run(db: Database, controller: PgPool, _role: String) {
         db.phase("HOLD").await;
-        let controller = db.shadow.clone();
         let maintenance: bool = sqlx::query_scalar(
             "SELECT has_table_privilege(current_user,'app.user_preferences','MAINTAIN')",
         )
@@ -392,12 +408,12 @@ async fn preflight_accepts_a_controller_without_maintenance_privileges() {
         };
         dst.permissions(db.wid, &registry().primary).await.unwrap();
     }
-    isolated(run).await;
+    controlled(run).await;
 }
 
 #[tokio::test]
 async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
-    async fn scenario(db: &Database, edge: Uuid, g: &Destination, system: i64) {
+    async fn scenario(db: &Database, edge: Uuid, g: &Destination, system: i64, login: &str) {
         let dir = Folder::new();
         let [before, public, primary] = fixture(&dir.0, db.cut, db.wid, edge, system);
         let models = registry();
@@ -408,13 +424,13 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
         let r = parsed(&before);
         let inputs = r.load(Action::Preflight).unwrap();
         assert_eq!(
-            database::check(&db.admin, &r, Action::Preflight, &inputs.accounts).await,
+            database::check(&g.control, &r, Action::Preflight, &inputs.accounts).await,
             Ok(Batch::Empty)
         );
-        database::independent(&db.admin, &models).await.unwrap();
+        database::independent(&g.control, &models).await.unwrap();
         g.permissions(edge, &models.public).await.unwrap();
         let w = Destination {
-            control: db.admin.clone(),
+            control: g.control.clone(),
             importer: db.import.clone(),
         };
         w.permissions(db.wid, &models.primary).await.unwrap();
@@ -442,7 +458,7 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
         let r = parsed(&primary);
         let inputs = r.load(Action::Primary).unwrap();
         assert!(
-            database::check(&db.admin, &r, Action::Primary, &inputs.accounts)
+            database::check(&g.control, &r, Action::Primary, &inputs.accounts)
                 .await
                 .is_err()
         );
@@ -451,6 +467,55 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
             .execute(&db.admin)
             .await
             .unwrap();
+        // A fresh account can be allocated by the gateway after StartPublic.
+        let registered = roles::register(db, edge, login).await;
+        let unrelated = add_legacy(db, "unregistered").await;
+        assert!(
+            database::check(&g.control, &r, Action::Primary, &inputs.accounts)
+                .await
+                .is_err()
+        );
+        sqlx::query("DELETE FROM control.workspace WHERE wid=$1")
+            .bind(unrelated)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE control.workspace SET status='disabled' WHERE wid=$1")
+            .bind(registered)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        assert!(
+            database::check(&g.control, &r, Action::Primary, &inputs.accounts)
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE control.workspace SET status='active' WHERE wid=$1")
+            .bind(registered)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(
+            database::check(&g.control, &r, Action::Primary, &inputs.accounts).await,
+            Ok(Batch::Empty)
+        );
+        let role: String = sqlx::query_scalar("SELECT session_user::text")
+            .fetch_one(&g.control)
+            .await
+            .unwrap();
+        db.admin.execute(format!("CREATE TABLE app.previous_cut(wid uuid); GRANT SELECT ON app.previous_cut TO {role}").as_str()).await.unwrap();
+        for dirty in [edge, registered, db.wid] {
+            sqlx::query("INSERT INTO app.previous_cut VALUES($1)")
+                .bind(dirty)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            assert_eq!(
+                database::check(&g.control, &r, Action::Primary, &inputs.accounts).await,
+                Err(Error::BatchConflict)
+            );
+            db.admin.execute("TRUNCATE app.previous_cut").await.unwrap();
+        }
         let stopped = import(
             &w,
             Action::Primary,
@@ -461,7 +526,7 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
         )
         .await;
         assert_eq!(stopped, Err(Error::Interrupted));
-        let Batch::Loading(id) = database::check(&db.admin, &r, Action::Primary, &inputs.accounts)
+        let Batch::Loading(id) = database::check(&g.control, &r, Action::Primary, &inputs.accounts)
             .await
             .unwrap()
         else {
@@ -471,7 +536,7 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
         changed["cut_epoch"] = json!(2);
         assert_eq!(
             database::check(
-                &db.admin,
+                &g.control,
                 &parsed(&changed),
                 Action::Primary,
                 &inputs.accounts
@@ -483,7 +548,7 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
         changed["source_hash"] = json!("f".repeat(64));
         assert_eq!(
             database::check(
-                &db.admin,
+                &g.control,
                 &parsed(&changed),
                 Action::Primary,
                 &inputs.accounts
@@ -491,6 +556,34 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
             .await,
             Err(Error::BatchConflict)
         );
+        // Change the journal after the final readback, before the seal.
+        let journal = r.batch_root.join("primary/forget-journal.json");
+        let direct = models.primary.targets().unwrap().len() as u64;
+        let changed = import(
+            &w,
+            Action::Primary,
+            &r,
+            &inputs,
+            &models.primary,
+            |report| {
+                if report.verified_tables == direct {
+                    put(&journal, b"unexpected")
+                }
+                true
+            },
+        )
+        .await;
+        assert_eq!(changed, Err(Error::Integrity));
+        assert_eq!(
+            database::check(&w.control, &r, Action::Primary, &inputs.accounts).await,
+            Ok(Batch::Loading(id))
+        );
+        assert!(
+            !r.batch_root
+                .join(format!("verified-primary-{id}.json"))
+                .exists()
+        );
+        fs::remove_file(&journal).unwrap();
         let proof = import(&w, Action::Primary, &r, &inputs, &models.primary, |_| true)
             .await
             .unwrap();
@@ -505,12 +598,23 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
             .bind(edge).bind(db.wid).fetch_one(&db.admin).await.unwrap();
         assert_eq!(counts, (1, 530));
     }
-    async fn run(db: Database) {
+    async fn run(db: Database, controller: PgPool, _role: String) {
         let (edge, system) = scopes(&db).await;
         let login = format!("cutcmd_test_{}", Uuid::new_v4().simple());
         let importer = second_import_login(&db.admin, edge, &login).await;
+        let gateway = format!("{login}_edge");
+        db.admin
+            .execute(format!("CREATE ROLE {gateway} NOLOGIN").as_str())
+            .await
+            .unwrap();
+        sqlx::query("SELECT control.provision($1,$2::text::name,'edge')")
+            .bind(edge)
+            .bind(&gateway)
+            .execute(&db.admin)
+            .await
+            .unwrap();
         let g = Destination {
-            control: db.admin.clone(),
+            control: controller,
             importer: importer.clone(),
         };
         let admin = db.admin.clone();
@@ -520,16 +624,26 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
             let mut hold=db.admin.begin().await.unwrap();
             sqlx::query("LOCK TABLE control.user_preferences, app.user_preferences IN SHARE UPDATE EXCLUSIVE MODE")
                 .execute(&mut *hold).await.unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(30),scenario(&db, edge, &g, system))
+            tokio::time::timeout(std::time::Duration::from_secs(30),scenario(&db, edge, &g, system,&gateway))
                 .await.expect("a sealed proof must not wait for statistics");
             hold.rollback().await.unwrap();
         }).await;
         importer.close().await;
         admin
-            .execute(format!("DROP OWNED BY {login}; DROP ROLE {login}").as_str())
+            .execute(
+                format!("DROP OWNED BY {login},{login}_edge; DROP ROLE {login},{login}_edge")
+                    .as_str(),
+            )
             .await
             .unwrap();
         result.unwrap();
     }
-    isolated(run).await;
+    controlled(run).await;
+}
+
+async fn add_legacy(db: &Database, key: &str) -> Uuid {
+    let wid = Uuid::new_v4();
+    sqlx::query("INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id) VALUES($1,$2,$1::text,'public')")
+        .bind(wid).bind(digest(serde_json::to_string(&("issuer",key)).unwrap().as_bytes())).execute(&db.admin).await.unwrap();
+    wid
 }

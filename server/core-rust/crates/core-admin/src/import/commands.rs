@@ -6,6 +6,7 @@ use std::{io::Write, path::PathBuf, time::Instant};
 
 mod contract;
 mod database;
+pub use database::verify_control_role;
 mod evidence;
 mod mappings;
 use contract::{Action, Inputs, Request};
@@ -50,9 +51,10 @@ pub fn command(args: &[OsString]) -> ExitCode {
             .enable_all()
             .build()?;
         let result = runtime.block_on(execute(action, &request, &inputs, &registry))?;
+        let mut bytes = serde_json::to_vec(&result).map_err(|_| Error::Database)?;
+        bytes.push(b'\n');
         let mut output = std::io::stdout().lock();
-        serde_json::to_writer(&mut output, &result).map_err(|_| Error::Database)?;
-        output.write_all(b"\n")?;
+        output.write_all(&bytes)?;
         output.flush()?;
         Ok(())
     };
@@ -85,7 +87,7 @@ async fn execute(
     }
     let layout = registry.scope(action)?;
     if let Batch::Sealed(batch) = current {
-        let progress = Progress::new(r, action, layout, layout.targets()?.len() as u64);
+        let progress = Progress::new(r, action, layout)?;
         return serde_json::to_value(progress.proof(batch)?).map_err(|_| Error::Integrity);
     }
     let dst = Destination::open(&control, &inputs.cluster, r.target(action)).await?;
@@ -101,7 +103,6 @@ async fn execute(
 // Preflight precedes the stopped extraction. Check the two projections of
 // the restored primary copy and both runtime tables without opening a batch.
 fn preflight(r: &Request, inputs: &Inputs, registry: &Registry) -> Result<()> {
-    registry.check_names(&inputs.paths[0])?;
     let plan = Plan {
         wid: r.wid,
         version: "first-cut-preflight",
@@ -109,13 +110,18 @@ fn preflight(r: &Request, inputs: &Inputs, registry: &Registry) -> Result<()> {
         secrets: Some(&inputs.secrets),
         seal: false,
     };
-    let mut sources = Vec::from(registry.primary.files(&inputs.paths));
-    sources.push(Snapshot {
-        path: &inputs.paths[0],
-        tables: &registry.public.core,
-    });
+    let mut sources = registry.primary.files(&inputs.paths);
+    sources[0].tables = &registry.preflight_core;
     for file in sources {
-        let mut db = source::Source::open(file.path, file.tables)?;
+        let mut db = match source::Source::open(file.path, file.tables) {
+            Ok(db) => db,
+            Err(Error::Unmapped) if file.path == inputs.paths[0] => {
+                // A second open is useful only to diagnose a bad inventory.
+                registry.check_names(file.path)?;
+                return Err(Error::Unmapped);
+            }
+            Err(e) => return Err(e),
+        };
         privacy::preflight(&db.0, &file, plan.secrets)?;
         for m in file.tables {
             if m.omitted() {
@@ -159,11 +165,7 @@ async fn import(
         secrets: Some(&inputs.secrets),
         seal: true,
     };
-    let targets = layout.targets()?;
-    if targets.is_empty() {
-        return Err(Error::Mapping);
-    }
-    let mut progress = Progress::new(r, action, layout, targets.len() as u64);
+    let mut progress = Progress::new(r, action, layout)?;
     if !matches!(state, Batch::Sealed(_)) {
         let (digest, _) = contract::source_digest(&inputs.paths)?;
         if r.source_hash.as_ref() != Some(&digest) {

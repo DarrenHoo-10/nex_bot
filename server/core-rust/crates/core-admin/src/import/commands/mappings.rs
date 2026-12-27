@@ -9,6 +9,20 @@ pub(super) struct Layout {
     pub companion: Vec<Mapping>,
 }
 
+// Written and independently read back by import_sessions, outside the
+// ordinary mapping-page writer. Do not count these as source mappings.
+const SESSION_TARGETS: &[&str] = &[
+    "session_event",
+    "session_branch",
+    "session_checkpoint",
+    "chat_provenance",
+    "pending_tool",
+    "runtime_handover_proof",
+    "conversation_handovers",
+    "context_checkpoints",
+    "runtime_proposal",
+];
+
 impl Layout {
     pub(super) fn files<'a>(&'a self, paths: &'a [PathBuf; 2]) -> [Snapshot<'a>; 2] {
         [
@@ -30,6 +44,17 @@ impl Layout {
             .map(Mapping::table)
             .collect()
     }
+    pub(super) fn all_targets(&self) -> Result<BTreeSet<String>> {
+        let mut names = self.targets()?;
+        if self.sessions() {
+            names.extend(
+                SESSION_TARGETS
+                    .iter()
+                    .map(|name| format!("app.{}", quote(name))),
+            );
+        }
+        Ok(names)
+    }
     pub(super) fn sessions(&self) -> bool {
         self.core.iter().any(|m| m.target == "app.runtime_sessions")
     }
@@ -38,6 +63,7 @@ impl Layout {
 pub(super) struct Registry {
     pub public: Layout,
     pub primary: Layout,
+    pub preflight_core: Vec<Mapping>,
 }
 
 /// A release can contain fewer domains than the first-cut contract.
@@ -72,6 +98,12 @@ pub(super) const REQUIRED_DOMAINS: &[(&str, &str)] = &[
     ("D27", "memory"),
 ];
 
+// D01 serves static assets. Its only SQLite entry is the skipped legacy
+// schema_migrations ledger, which Source::open checks separately.
+// D05 is a live dictation stream. Its delivery index on the shared outbox
+// introduces no SQLite table or independent rows to import.
+const WITHOUT_SOURCE: &[&str] = &["D01", "D05"];
+
 const REQUIRED_TARGETS: &[(&str, &str)] = &[
     ("D02", "control.users"),
     ("D02", "control.user_sessions"),
@@ -91,12 +123,15 @@ const REQUIRED_TARGETS: &[(&str, &str)] = &[
 pub(super) fn missing_domains(domains: &[(&str, &[Mapping])]) -> Vec<String> {
     let mut gaps = Vec::new();
     for &(code, name) in REQUIRED_DOMAINS {
+        if WITHOUT_SOURCE.contains(&code) {
+            continue;
+        }
         let maps: Vec<_> = domains
             .iter()
             .filter(|(d, _)| *d == code)
             .flat_map(|(_, tables)| tables.iter())
             .collect();
-        if maps.is_empty() || (code != "D01" && maps.iter().all(|m| m.omitted())) {
+        if maps.iter().all(|m| m.omitted()) {
             gaps.push(format!("{code}/{name}"));
             continue;
         }
@@ -172,7 +207,24 @@ impl Registry {
             }
             selected
         };
+        // Reunite the two authority projections before opening core.db.
+        // Only genuine split projections can share a physical source.
+        let mut preflight_core = Vec::new();
+        for group in core.values() {
+            let split = group.iter().any(|m| m.target.starts_with("control."))
+                && group
+                    .iter()
+                    .any(|m| !m.omitted() && !m.target.starts_with("control."));
+            for &m in group {
+                let mut m = m;
+                if split && m.disposition == Disposition::Copy {
+                    m.disposition = Disposition::Split;
+                }
+                preflight_core.push(m)
+            }
+        }
         Ok(Self {
+            preflight_core,
             public: Layout {
                 core: select(true),
                 companion: directory::DIRECTORY
