@@ -866,7 +866,7 @@ async fn scenario(db: Database, end: End) {
         ("/api/jobs/input", "D12"),
         ("/api/connectors/test", "D17"),
         ("/api/routines/run", "D11"),
-        ("/api/groups/list", "D13"),
+        ("/api/groups/send", "D13"),
         ("/api/connections/save", "D15"),
     ] {
         let missing = post(path)

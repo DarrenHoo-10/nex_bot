@@ -9,6 +9,7 @@ mod bridge;
 mod cli;
 mod connector_views;
 mod devices;
+mod group_views;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
@@ -260,6 +261,16 @@ fn unavailable() -> http::UnavailableRoutes {
             map.remove(&(method, path));
         }
     }
+    for path in [
+        "/api/groups/list",
+        "/api/groups/get",
+        "/api/groups/defaults",
+        "/api/groups/history",
+        "/api/groups/search",
+        "/api/groups/file",
+    ] {
+        map.remove(&(Method::POST, path));
+    }
     map.remove(&(Method::POST, "/api/todos/daily-panel"));
     map.remove(&(Method::POST, "/api/wecom/toggle"));
     // Only directory reads, limits, image selection and the operator
@@ -483,6 +494,9 @@ async fn compose(
             tasks::PendingRuntime,
         )))
         .with_service(domains::jobs::JobViews(Box::new(tasks::PendingRuntime)))
+        .with_service(domains::groups::Directory(|| {
+            Box::<group_views::Directory>::default()
+        }))
         .with_service(links.models())
         .with_service(domains::approvals::SettingsModel(Box::new(
             (*links).clone(),

@@ -229,6 +229,41 @@ impl Pair<'_> {
             &["/error"],
         )
         .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/groups/list",
+            json!({}),
+            200,
+            &[
+                "/groups/0/id",
+                "/groups/0/name",
+                "/groups/0/rules",
+                "/groups/0/unread",
+                "/manualOnly",
+            ],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/groups/defaults",
+            json!({}),
+            200,
+            &["/version", "/rules"],
+        )
+        .await;
+        for path in ["/api/groups/get", "/api/groups/history"] {
+            self.fields(
+                user,
+                "POST",
+                path,
+                json!({"groupId":"missing"}),
+                404,
+                &["/error"],
+            )
+            .await;
+        }
         self.speech(user).await;
         self.devices(user, db, wid).await;
         for path in ["/api/node", "/api/node/reconcile"] {

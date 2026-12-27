@@ -66,6 +66,8 @@ if (process.argv[5] === 'routes') {
   // A provider with no credential. Only local settings can be changed.
   app.store.run("INSERT INTO model_connections(id,workspace_id,owner_user_id,display_name,provider_id,endpoint,default_model,status,enabled,created_at) VALUES('compose',?,?,'Compose','openai','https://example.invalid/v1','demo','disabled',0,1)", app.store.workspace, app.store.owner);
   const botId = app.store.createBot("Team fixture", "");
+  app.store.run("INSERT INTO native_groups(id,name,rules,version,archived,read_seq,updated_at) VALUES('room','Room','{}',1,0,0,1)");
+  app.store.run("INSERT INTO group_members(group_id,bot_id,position,manager) VALUES('room',?,1,0)",botId);
   app.store.run("INSERT INTO personal_connectors(id,workspace_id,owner_user_id,name,kind,transport,url,created_at) VALUES('local-mcp',?,?,'Fixture','mcp','http','https://example.invalid/mcp',1)",app.store.workspace,app.store.owner);
   app.store.run("INSERT INTO agent_routines(id,bot_id,name,prompt,schedule_kind,local_time,time_zone,enabled,next_due_at,version,created_at,task_kind) VALUES('r',?,'Fixture','x','daily','10:00','Asia/Shanghai',0,NULL,1,1,'report')",botId);
   app.store.run("INSERT INTO routine_occurrences(id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts) VALUES('o','r',1,1792137600000,'skipped',1,'Fixture','x','report','schedule',0,5)");
