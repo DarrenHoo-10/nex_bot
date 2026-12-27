@@ -100,6 +100,12 @@ impl AppState {
         })
     }
 
+    pub(super) fn protection_log(
+        &self,
+    ) -> Option<&Arc<core_store::domains::identity::protection::ProtectionLog>> {
+        self.services.get()
+    }
+
     pub fn store(&self) -> Result<&PgStore> {
         self.configured
             .as_ref()

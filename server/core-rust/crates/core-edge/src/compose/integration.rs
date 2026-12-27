@@ -326,10 +326,26 @@ async fn scenario(db: Database, end: End) {
         db.seed(&db.other, &wctx, &wf,
             "INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_epoch,attempt_id,claim_until,attempts)
              VALUES(app.current_wid(),'probe','fixture','local','sending',now(),1,gen_random_uuid(),now(),1)").await;
+        // A failed bind must not repair a journal belonging to the live writer.
+        let logs = [
+            ProtectionLog::path(&dir.0, db.cut, None),
+            ProtectionLog::path(&dir.0, db.cut, Some(primary)),
+        ];
+        for path in &logs {
+            std::fs::write(path, [0_u8, 0]).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
         standalone::Programs::new(&db, &dir, &cfg, addr, callback)
             .await
             .blocked(&db, public, internal, workspace)
             .await;
+        for path in &logs {
+            assert_eq!(std::fs::read(path).unwrap(), [0, 0]);
+        }
         old_server.abort();
         upstream.abort();
         return;
@@ -425,6 +441,8 @@ async fn scenario(db: Database, end: End) {
     let edge = assemble(gstore.clone(), cfg, shutdown.child_token())
         .await
         .unwrap();
+    let edge_log = ProtectionLog::path(&dir.0, db.cut, None);
+    assert!(!edge_log.exists());
     let wtask = tokio::spawn(worker.serve(workspace));
     let gtask = tokio::spawn(edge.serve(public, internal));
     let client = reqwest::Client::builder()
@@ -434,6 +452,7 @@ async fn scenario(db: Database, end: End) {
         .unwrap();
     let get = |path: &str| client.get(format!("{origin}{path}"));
     assert_eq!(get("/health").send().await.unwrap().status(), 200);
+    assert!(edge_log.is_file());
     let rotation = verify_identity_delivery(&client, w, primary, &control_key).await;
     assert_eq!(get("/api/todos").send().await.unwrap().status(), 401);
     assert_eq!(get("/api/auth/status").send().await.unwrap().status(), 200);

@@ -171,6 +171,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     };
     let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
     let events = Arc::new(network.changes(Arc::new(bridge::Control)));
+    let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
     let gateway = Arc::new(Gateway::new(
         store,
         job,
@@ -180,7 +181,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         (&c.core_id, &c.origin),
         Bindings {
             legacy,
-            protection: ProtectionLog::open(&c.protection, c.cut_id, c.wid)?,
+            protection: protection.clone(),
             index_key: keys[4].clone(),
             devices: link,
             events,
@@ -218,6 +219,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     eprintln!("G unavailable: D01 downloads / D03 APNs / D04 client list / D18 D20 D21");
     Ok(Application {
         public: public
+            .with_service(protection)
             .with_service(assets)
             .with_service(speech)
             .with_unavailable(disabled),

@@ -451,6 +451,7 @@ async fn compose(
             account_workspaces: true,
         })
         .with_service(links.models())
+        .with_service(protection.clone())
         .with_service(links.bots(protection)?)
         .with_service(links.files(files_key))
         .with_service(domains::identity::Avatars(links))
@@ -553,10 +554,11 @@ pub async fn start() -> io::Result<()> {
     let app = compose(
         store.clone(),
         Settings {
-            protection: core_store::domains::identity::protection::ProtectionLog::open_workspace(
+            protection: core_store::domains::identity::protection::ProtectionLog::pending(
                 &c.protection,
                 c.cut_id,
                 c.wid,
+                false,
             )
             .map_err(|_| invalid())?,
             auth: WorkspaceAuth {

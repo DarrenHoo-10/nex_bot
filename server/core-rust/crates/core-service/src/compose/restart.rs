@@ -68,7 +68,7 @@ async fn run(db: core_store::postgres::fixture::Database) {
     builder.create(&dir).unwrap();
     use core_store::domains::identity::protection::ProtectionLog;
     let settings = Settings {
-        protection: ProtectionLog::open_workspace(&dir, db.cut, db.wid).unwrap(),
+        protection: ProtectionLog::pending(&dir, db.cut, db.wid, false).unwrap(),
         auth: WorkspaceAuth {
             store: next.clone(),
             wid: db.wid,
@@ -89,6 +89,24 @@ async fn run(db: core_store::postgres::fixture::Database) {
     };
     let stop = CancellationToken::new();
     let application = compose(next.clone(), settings, stop.clone()).await.unwrap();
+    let path = ProtectionLog::path(&dir, db.cut, Some(db.wid));
+    let log = application.state.service::<ProtectionLog>().unwrap();
+    assert!(!path.exists());
+    assert!(matches!(
+        log.activate(&next).await,
+        Err(CoreError::StaleFence)
+    ));
+    assert!(matches!(log.check("session"), Err(CoreError::Busy)));
+    assert!(
+        http::supervise_with(
+            &application.state,
+            &[domains::identity::JOBS, domains::identity::JOBS],
+            async { Ok(()) }
+        )
+        .await
+        .is_err()
+    );
+    assert!(!path.exists());
     let server = tokio::spawn(application.serve(listener));
     // An unsigned request is a private protocol failure (503). Receiving it proves the worker is past
     // supervise_with and its atomic activation/recovery transaction.
@@ -102,6 +120,9 @@ async fn run(db: core_store::postgres::fixture::Database) {
         .await
         .unwrap();
     assert_eq!(result.status(), 503);
+    assert!(path.is_file());
+    log.check("session").unwrap();
+    drop(log);
     let mut read = next.read(&ctx).await.unwrap();
     assert_eq!(
         read.effect_state(&sending.key).await.unwrap(),
