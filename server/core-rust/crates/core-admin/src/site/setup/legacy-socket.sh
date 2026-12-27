@@ -1,7 +1,7 @@
 # Only the private socket may be used by the edge service. Do not grant
 # inheritable access to the directory database or its per-account keys.
 (
-    remaining=90
+    remaining=900
     socket="$base/legacy/legacy.sock"
     while [ "$remaining" -gt 0 ] && kill -0 "$$" 2>/dev/null; do
         if [ -S "$socket" ] && [ ! -L "$socket" ] &&
@@ -11,7 +11,7 @@
             exit 0
         fi
         remaining=$((remaining-1))
-        sleep 1
+        sleep 0.1
     done
     exit 20
 ) </dev/null >/dev/null 2>&1 &

@@ -1,4 +1,12 @@
-SELECT pg_has_role('nex_controller','pg_signal_backend','MEMBER')
+SELECT (SELECT count(*)=2 FROM control.workspace)
+ AND (SELECT count(*)=2 FROM control.workspace WHERE
+   (wid='@MAIN@' AND legacy_key='@KEY@' OR wid='@EDGE@' AND legacy_key='edge')
+   AND public_core_id='@CORE@' AND status='active')
+ AND NOT EXISTS(SELECT FROM pg_roles r WHERE r.rolname IN (
+    'nex_controller','nex_return_reader','nex_backup','nex_import_edge','nex_import_workspace',
+    'nex_edge','nex_workspace','nex_shadow') AND
+   (r.rolconfig IS NOT NULL OR EXISTS(SELECT FROM pg_db_role_setting WHERE setrole=r.oid)))
+ AND pg_has_role('nex_controller','pg_signal_backend','MEMBER')
  AND pg_has_role('nex_backup','pg_read_all_data','MEMBER')
  AND (SELECT count(*)=3 FROM pg_roles WHERE rolname IN ('nex_return_reader','nex_controller','nex_backup')
       AND rolbypassrls AND rolcanlogin AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication))
@@ -14,6 +22,8 @@ SELECT pg_has_role('nex_controller','pg_signal_backend','MEMBER')
      NOT has_table_privilege('nex_controller',c.oid,'SELECT')
      OR NOT has_table_privilege('nex_controller',c.oid,'MAINTAIN')
      OR NOT has_table_privilege('nex_return_reader',c.oid,'SELECT')
+     OR has_table_privilege('nex_backup',c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+     OR has_any_column_privilege('nex_backup',c.oid,'INSERT,UPDATE')
      OR has_table_privilege('nex_return_reader',c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
      OR has_any_column_privilege('nex_return_reader',c.oid,'INSERT,UPDATE')
      OR (c.oid NOT IN ('control.authority'::regclass,'control.lease'::regclass) AND (

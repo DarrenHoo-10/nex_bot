@@ -1,11 +1,9 @@
 //! Preflight all leaves before creating the first. Existing paths are
 //! immutable input to the plan, even if a previous install was interrupted.
 use super::*;
-#[cfg(unix)]
-use std::fs::File;
 use std::fs::OpenOptions;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 pub(super) fn parents(path: &Path) -> Result<()> {
     if !path.is_absolute()
@@ -79,6 +77,8 @@ struct Item {
 }
 pub(super) struct Plan {
     root: PathBuf,
+    pub(super) repair_acl: bool,
+    pub(super) preflight: PathBuf,
     create: Vec<Item>,
     bad: Vec<String>,
     seen: std::collections::BTreeSet<PathBuf>,
@@ -87,6 +87,8 @@ impl Plan {
     pub(super) fn new(root: &Path) -> Self {
         Self {
             root: root.into(),
+            repair_acl: false,
+            preflight: PathBuf::new(),
             create: vec![],
             bad: vec![],
             seen: Default::default(),
@@ -147,11 +149,11 @@ impl Plan {
     pub(super) fn dir(&mut self, name: &str, uid: u32, mode: u32) {
         self.schedule(self.root.join(name), uid, None, mode, Body::Directory);
     }
-    pub(super) fn socket_dir(&mut self, name: &str, uid: u32, h: &Host) {
+    pub(super) fn socket_dir(&mut self, name: &str, uid: u32, group: u32) {
         self.schedule(
             self.root.join(name),
             uid,
-            Some(h.clients),
+            Some(group),
             0o750,
             Body::Directory,
         );
@@ -220,6 +222,28 @@ impl Plan {
         }
         Ok(())
     }
+    pub(super) fn preview(&mut self, bytes: Vec<u8>) {
+        let name = format!("control/preflight/{}.json", sha(&bytes));
+        self.preflight = self.root.join(&name);
+        self.put(&name, ROOT, 0o600, bytes);
+    }
+    pub(super) fn legacy_acl(&mut self) -> Result<()> {
+        let target = self.root.join("legacy");
+        self.repair_acl = !target.try_exists().map_err(|_| "legacy metadata")?
+            || !atomic::legacy_search(&target)?;
+        Ok(())
+    }
+    pub(super) fn take_publication(&mut self) -> Self {
+        let mut result = Self::new(&self.root);
+        (result.create, self.create) =
+            std::mem::take(&mut self.create)
+                .into_iter()
+                .partition(|item| {
+                    item.path == self.root.join("control/site.json")
+                        || item.path == self.root.join("ops/core-site")
+                });
+        result
+    }
     pub(super) fn review(&self) -> Result<Vec<String>> {
         if !self.bad.is_empty() {
             return Err(self.bad.join(", "));
@@ -227,84 +251,50 @@ impl Plan {
         Ok(self
             .create
             .iter()
-            .map(|i| format!("{} uid={} mode={:04o}", i.path.display(), i.uid, i.mode))
+            .map(|i| {
+                format!(
+                    "{} uid={}{} mode={:04o}",
+                    i.path.display(),
+                    i.uid,
+                    i.gid.map(|gid| format!(" gid={gid}")).unwrap_or_default(),
+                    i.mode
+                )
+            })
             .collect())
     }
     pub(super) fn apply(self) -> Result<()> {
         self.review()?;
         let mut generated = BTreeMap::new();
         for item in self.create {
+            point("before item")?;
             let target = &item.path;
-            let result = (|| -> Result<()> {
-                parents(target)?;
-                let make_dir = matches!(item.body, Body::Directory);
-                let mut f = if make_dir {
-                    #[cfg(unix)]
-                    let mut builder = fs::DirBuilder::new();
-                    #[cfg(not(unix))]
-                    let builder = fs::DirBuilder::new();
-                    #[cfg(unix)]
-                    builder.mode(0o700);
-                    builder.create(target).map_err(|_| "exclusive mkdir")?;
-                    #[cfg(unix)]
-                    {
-                        File::open(target).map_err(|_| "directory handle")?
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        return Ok(());
-                    }
-                } else {
-                    let mut options = OpenOptions::new();
-                    options.write(true).create_new(true);
-                    #[cfg(unix)]
-                    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-                    options.open(target).map_err(|_| "exclusive create")?
-                };
-                match item.body {
-                    Body::Directory => {}
-                    Body::Bytes(bytes) => f.write_all(&bytes).map_err(|_| "write")?,
-                    Body::Generate(group) => {
-                        let bytes = generated
-                            .entry(group)
-                            .or_insert_with(|| Zeroizing::new([0u8; 32]));
+            let result = match item.body {
+                Body::Directory => {
+                    atomic::directory(target, item.uid, item.gid, item.mode, |_| Ok(()))
+                }
+                Body::Bytes(bytes) => atomic::publish(target, item.uid, item.mode, &bytes),
+                Body::Generate(group) => {
+                    let bytes = generated
+                        .entry(group)
+                        .or_insert_with(|| Zeroizing::new([0u8; 32]));
+                    if bytes.iter().all(|b| *b == 0) {
+                        SystemRandom::new()
+                            .fill(bytes.as_mut())
+                            .map_err(|_| "system random")?;
                         if bytes.iter().all(|b| *b == 0) {
-                            SystemRandom::new()
-                                .fill(bytes.as_mut())
-                                .map_err(|_| "system random")?;
-                            if bytes.iter().all(|b| *b == 0) {
-                                return Err("system random".into());
-                            }
+                            return Err("system random".into());
                         }
-                        f.write_all(bytes.as_ref()).map_err(|_| "write")?;
                     }
+                    atomic::publish(target, item.uid, item.mode, bytes.as_ref())
                 }
-                #[cfg(unix)]
-                {
-                    fchown(&f, Some(item.uid), item.gid).map_err(|_| "owner")?;
-                    f.set_permissions(fs::Permissions::from_mode(item.mode))
-                        .map_err(|_| "permissions")?;
-                    if make_dir
-                        && target == self.root.join("legacy")
-                        && !std::process::Command::new("/bin/chmod")
-                            .args(["+a", "user:_nex_edge allow search"])
-                            .arg(target)
-                            .status()
-                            .is_ok_and(|s| s.success())
-                    {
-                        return Err("legacy socket directory ACL".into());
-                    }
-                }
-                #[cfg(not(unix))]
-                let _ = item.gid;
-                f.sync_all().map_err(|_| "sync")?;
-                #[cfg(unix)]
-                File::open(target.parent().ok_or("parent")?)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(|_| "parent sync")?;
-                Ok(())
-            })();
-            result.map_err(|s| format!("{} {s}", target.display()))?;
+            };
+            result.map_err(|reason| format!("{} {reason}", target.display()))?;
+            point("after item")?;
+        }
+        if self.repair_acl {
+            point("before ACL")?;
+            atomic::repair_legacy(&self.root.join("legacy"))?;
+            point("after ACL")?;
         }
         Ok(())
     }

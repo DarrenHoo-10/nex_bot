@@ -1,7 +1,20 @@
 #!/bin/sh
-# Run the pinned release's installer before the permanent dispatcher exists.
+# Initial install only, before the private dispatcher has been published.
 set -eu
 umask 077
-[ "$#" = 2 ] && [ "$1" = install ] || exit 20
-case "$2" in --plan|--apply) ;; *) exit 20 ;; esac
-exec /Users/Shared/nexbot-local/current/bin/core-admin site "$@"
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+usage() {
+    echo 'usage: core-site install --plan | --apply' >&2
+    exit 20
+}
+[ "$#" -eq 2 ] || usage
+[ "$1" = install ] || usage
+case "$2" in --plan|--apply) ;; *) usage ;; esac
+base=/Users/Shared/nexbot-local
+if [ -e "$base/ops/core-site" ] || [ -L "$base/ops/core-site" ]; then
+    [ ! -L "$base/ops" ] && [ ! -L "$base/ops/core-site" ] &&
+        [ "$(stat -f '%u:%Lp' "$base/ops/core-site")" = 0:700 ] || exit 20
+    exec "$base/ops/core-site" "$@"
+fi
+exec "$base/current/bin/core-admin" site "$@"

@@ -30,7 +30,16 @@ def check(value, label):
         raise RuntimeError(label)
 
 
-def rehearse(root, rules, binaries):
+# Disjoint, unprivileged substitutes for the macOS system accounts.
+# Only OS labels change. Login names, SQL and HBA rules are unmodified.
+USERS = {"_nex_pg":"nobody", "_nex_work":"daemon", "_nex_edge":"bin",
+         "_nex_shadow":"sys", "root":"root"}
+
+
+def rehearse(root, rules, binaries, drill=False):
+    admin = "nex_restore_admin" if drill else "nex_bootstrap"
+    target = "nex_drill" if drill else "nex_core"
+    fresh = "nexbot_" + "1"*32
     db = root / "pg"
     sock = root / "run"
     owner = pwd.getpwnam("nobody")
@@ -42,53 +51,78 @@ def rehearse(root, rules, binaries):
     for path in (db, sock):
         path.mkdir(mode=0o700)
         os.chown(path, owner.pw_uid, owner.pw_gid)
+    if not drill:
+        sock.chmod(0o750)
     # Root owns the test configuration. The cluster owner cannot change it.
     for key in ("pg_ident", "pg_hba"):
         path = root / (key + ".conf")
-        path.write_text("\n".join(rules[key]) + "\n")
+        text = "\n".join(rules[key]) + "\n"
+        if key == "pg_ident":
+            for os_user, user in USERS.items():
+                text = text.replace(f"nex {os_user} ", f"nex {user} ")
+        path.write_text(text)
         path.chmod(0o644)
 
     def server(program, *args):
         sp.run([binaries / program, "-D", db, *args], env=env, cwd=root, check=True,
                stdin=sp.DEVNULL, stdout=sp.DEVNULL, timeout=60, **unprivileged)
 
-    def start(installed):
+    def start():
         options = f"-k {sock} -p 55432 -c listen_addresses= -c jit=off"
-        if installed:
-            options += f" -c hba_file={root}/pg_hba.conf -c ident_file={root}/pg_ident.conf"
+        options += f" -c hba_file={root}/pg_hba.conf -c ident_file={root}/pg_ident.conf"
         server("pg_ctl", "-w", "-l", db / "log", "-o", options, "start")
 
     def client(role, database="nex_core"):
         return [binaries / "psql", "-X", "-w", "-qAt", "-v", "ON_ERROR_STOP=1",
                 "-h", sock, "-p", "55432", "-U", role, "-d", database]
 
-    def query(role, sql, database="nex_core", *, deny=False):
-        opts = unprivileged if role == "nobody" else {}
+    def query(role, sql, database="nex_core", *, deny=False, user=None):
+        opts = {}
+        if user is not None or role == admin:
+            account = pwd.getpwnam(USERS[user or "_nex_pg"])
+            opts = dict(user=account.pw_uid, group=account.pw_gid, extra_groups=[owner.pw_gid])
         result = sp.run(client(role, database), input=sql, text=True, capture_output=True,
                         cwd=root, env=env, timeout=60, **opts)
         if deny:
-            check(result.returncode != 0 and "not permitted to log in" in result.stderr, role)
+            reason = "not permitted to log in" if deny is True else deny
+            check(result.returncode != 0 and reason in result.stderr, role+" "+result.stderr)
         elif result.returncode:
             raise RuntimeError(result.stderr[-1200:])
         return result.stdout.strip()
 
-    # Bootstrap with initdb's peer rules, then restart with exactly the
-    # generated source files, without any test-only login exception.
-    server("initdb", "-U", "nobody", "--encoding=UTF8", "--locale=C", "--auth-local=peer",
+    server("initdb", "-U", admin, "--encoding=UTF8", "--locale=C", "--auth-local=peer",
            "--auth-host=scram-sha-256")
-    start(False)
+    start()
     try:
-        query("nobody", "CREATE DATABASE nex_core TEMPLATE template0;", "postgres")
-        migrations = sorted((CORE / "migrations").glob("*.sql"))
-        sql = "".join(f"BEGIN;\n{p.read_text()}\nCOMMIT;\n" for p in migrations)
-        query("nobody", sql + "SELECT control.attach_bot_scope();\n" + render("grants.sql"))
-        check(query("nobody", render("verify.sql")) == "t", "verify.sql")
-        print("migrations", len(migrations), "grants verified")
-    finally:
-        server("pg_ctl", "-w", "-m", "fast", "stop")
-
-    start(True)
-    try:
+        query(admin, f"CREATE DATABASE {target} TEMPLATE template0;", "postgres")
+        if not drill:
+            migrations = sorted((CORE / "migrations").glob("*.sql"))
+            parts = [f"BEGIN;\n{p.read_text()}\nCOMMIT;\n" for p in migrations]
+            query(admin, parts[0])
+            check(query(admin, "SELECT to_regclass('control.authority') IS NOT NULL;") == "t",
+                  "interrupted migration")
+            ddl = "".join(parts) + "SELECT control.attach_bot_scope();\n"
+            query(admin, "".join(parts[1:]) + "SELECT control.attach_bot_scope();\n")
+            plan = render("grants.sql")
+            query(admin, plan)
+            query(admin, plan)
+            check(query(admin, render("verify.sql")) == "t", "verify.sql")
+            for change in ["GRANT UPDATE(content) ON app.message TO nex_backup;",
+                           "GRANT DELETE ON app.message TO nex_backup;",
+                           "ALTER ROLE nex_return_reader IN DATABASE nex_core SET work_mem='1MB';"]:
+                check(query(admin, "BEGIN;"+change+render("verify.sql")+"ROLLBACK;") == "f",
+                      "unexpected grant accepted")
+            print("migrations", len(migrations), "resumed, repeated grants and negative checks ok")
+        for item in rules["pg_ident"]:
+            _, user, role = item.split()
+            proof = (f"SELECT current_user='{role}' AND session_user=current_user "
+                     f"AND inet_server_addr() IS NULL AND current_database()='{target}';")
+            check(query(role, proof, target, user=user) == "t", item)
+            print("login", user, role, "ok")
+        if drill:
+            return
+        query(CTRL, "SELECT 1", user="_nex_shadow", deny="Peer authentication failed")
+        print("unmapped peer refused")
         peers = [sp.Popen(client(role), stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE,
                           text=True, env=env, cwd=root) for role in (CTRL, *IMPORTS)]
         try:
@@ -128,6 +162,32 @@ def rehearse(root, rules, binaries):
             print("seal", role, "NOLOGIN")
         check(query(CTRL, "SELECT count(*) FROM control.import_batch WHERE state='sealed';")
               == "2", "sealed rows")
+        # The controller extends exact peer rules and rewrites the three
+        # designated database references on creation of a new database.
+        source = root / "pg_hba.conf"
+        header = "".join(f"local {fresh} {r.split()[2]} peer map=nex\n" for r in rules["pg_ident"])
+        source.write_text(header + source.read_text())
+        query(admin, f"CREATE DATABASE {fresh} TEMPLATE template0;", "postgres")
+        server("pg_ctl", "reload")
+        for _ in range(50):
+            try:
+                query(admin, "SELECT 1;", fresh)
+                break
+            except RuntimeError:
+                time.sleep(0.1)
+        for prefix in ["current_database() <> 'nex_core'", "ON DATABASE nex_core FROM PUBLIC",
+                       "ON DATABASE nex_core TO nex_controller"]:
+            check(plan.count(prefix) == 1, prefix)
+            plan = plan.replace(prefix, prefix.replace("nex_core", fresh))
+        query(admin, ddl + plan, fresh)
+        query(admin, plan, fresh)
+        check(query(admin, render("verify.sql"), fresh) == "t", "new database")
+        check(query(CTRL, "SELECT count(*) FROM control.workspace;", fresh) == "2",
+              "fresh before public import")
+        for role in IMPORTS:
+            check(query(role, "SELECT session_user;", fresh) == role, "fresh login")
+            query(role, "SELECT 1;", deny="permission denied for database")
+        print("new cut grants reused")
     finally:
         server("pg_ctl", "-w", "-m", "fast", "stop")
 
@@ -138,5 +198,6 @@ if __name__ == "__main__":
     check("PostgreSQL) 17." in sp.check_output([pg / "postgres", "--version"], text=True),
           "requires PostgreSQL 17")
     rules = json.loads(sys.stdin.read().strip().removeprefix("site_peer_rules="))
-    with tempfile.TemporaryDirectory(prefix="site-peers-", dir="/tmp") as directory:
-        rehearse(Path(directory), rules, pg)
+    for cluster in ("pg17", "drill"):
+        with tempfile.TemporaryDirectory(prefix="site-peers-", dir="/tmp") as directory:
+            rehearse(Path(directory), rules[cluster], pg, drill=cluster=="drill")

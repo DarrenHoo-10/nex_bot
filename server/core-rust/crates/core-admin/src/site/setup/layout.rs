@@ -1,6 +1,5 @@
 use super::*;
 use core_domain::domains::identity::{hash, sha as sha_bytes};
-use ring::hmac;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeSet;
 
@@ -63,7 +62,8 @@ fn identity(dir: &Path) -> Result<(String, String)> {
 }
 
 fn accounts(data: &Path) -> Result<Identities> {
-    let (primary_key, core) = identity(data).map_err(|reason| format!("primary {reason}"))?;
+    let (primary_key, core) = identity(data)
+        .map_err(|reason| format!("primary {reason} (retry after a live checkpoint)"))?;
     let dir = data.join("account-workspaces");
     check_node(&dir, true, GUI, 0o700).map_err(|_| "account-workspaces permissions")?;
     let mut entries = BTreeMap::new();
@@ -135,7 +135,11 @@ fn scripts(h: &Host, p: &mut Plan) -> Result<(String, BTreeMap<&'static str, Val
             script = script.replacen(exec, &format!("{hook}\n{exec}"), 1);
         }
         if name == "core-site" {
-            script=script.replacen("set -eu\n","set -eu\nif [ \"$1\" = install ]; then exec /Users/Shared/nexbot-local/current/bin/core-admin site \"$@\"; fi\n",1);
+            let hook = include_str!("dispatch.sh").replace("\r\n", "\n");
+            if !script.contains("export PATH\n") {
+                return Err("dispatcher template".into());
+            }
+            script = script.replacen("export PATH\n", &format!("export PATH\n{hook}\n"), 1);
             supervisor = sha(script.as_bytes());
         }
         if name.starts_with("hooks/") {
@@ -183,7 +187,7 @@ fn inventories(
     let mut deletions = BTreeMap::new();
     if intents.try_exists().map_err(|_| "deletion directory")? {
         check_node(&intents, true, GUI, 0)?;
-        for e in fs::read_dir(intents).map_err(|_| "deletion directory")? {
+        for e in fs::read_dir(&intents).map_err(|_| "deletion directory")? {
             let path = e.map_err(|_| "deletion entry")?.path();
             let key = path
                 .file_stem()
@@ -206,7 +210,10 @@ fn inventories(
             deletions.insert(key.to_string(), value);
         }
     }
-    add("deletion_intents", json!(deletions))?;
+    add(
+        "deletion_intents",
+        json!({"source":intents,"capture":"stopped"}),
+    )?;
     let mut objects = BTreeMap::new();
     for dir in std::iter::once(data.to_path_buf()).chain(
         ids.accounts
@@ -251,10 +258,13 @@ fn inventories(
             }
         }
     }
-    add("object_versions", json!(objects))?;
+    add(
+        "object_versions",
+        json!({"source":data,"capture":"stopped"}),
+    )?;
     add(
         "handoff",
-        json!({"initial_epoch":1,"wid":ids.main,"edge":ids.edge,"preflight":ids.accounts}),
+        json!({"initial_epoch":1,"wid":ids.main,"edge":ids.edge}),
     )?;
     let mut protected = BTreeMap::new();
     for (name, user) in [("edge", h.edge), ("workspace", h.work)] {
@@ -269,8 +279,15 @@ fn inventories(
     }
     add(
         "protection",
-        json!({"logs":protected,"edge":ids.edge,"wid":ids.main}),
+        json!({"directory":h.base.join("recovery"),"edge":ids.edge,"wid":ids.main}),
     )?;
+    // Never pin a moving account or object set into the install contract.
+    // Content addressing makes a fresh sample idempotent and never overwrites an older one.
+    let preview = encode(
+        &json!({"accounts":ids.accounts,"deletion_intents":deletions,
+      "object_versions":objects,"protection":protected}),
+    )?;
+    p.preview(preview);
     Ok(json!(files))
 }
 
@@ -312,7 +329,8 @@ pub(super) fn assemble(h: &Host, p: &mut Plan) -> Result<(Identities, Value)> {
         .home
         .join("Library/LaunchAgents")
         .join(format!("{LABEL}.plist"));
-    let ids = accounts(&data)?;
+    let ids =
+        accounts(&data).map_err(|s| format!("{s} (live SQLite checkpoint, retry if busy)"))?;
     if base.join("control/site.json").is_file() && base.join("control/operations.json").is_file() {
         for path in [
             "control/independent-export.bin",
@@ -350,6 +368,7 @@ pub(super) fn assemble(h: &Host, p: &mut Plan) -> Result<(Identities, Value)> {
         ("config", ROOT, 0o711),
         ("control", ROOT, 0o700),
         ("control/inventory", ROOT, 0o700),
+        ("control/preflight", ROOT, 0o700),
         ("control/return-exports", ROOT, 0o700),
         ("control/logs", ROOT, 0o700),
         ("control/drills", ROOT, 0o700),
@@ -370,13 +389,20 @@ pub(super) fn assemble(h: &Host, p: &mut Plan) -> Result<(Identities, Value)> {
     ] {
         p.dir(name, user, mode);
     }
-    for (path, uid) in [
-        ("run/pg", h.pg),
-        ("run/drill", h.pg),
-        ("run/edge", h.edge),
-        ("run/workspace", h.work),
-    ] {
-        p.socket_dir(path, uid, h);
+    p.socket_dir("run/pg", h.pg, h.clients);
+    p.socket_dir("run/edge", h.edge, h.edge_callers);
+    p.socket_dir("run/workspace", h.work, h.work_callers);
+    p.dir("run/drill", h.pg, 0o700);
+    p.legacy_acl()?;
+    let log = "control/logs/install-pg.log";
+    if base
+        .join(log)
+        .try_exists()
+        .map_err(|_| "install log metadata")?
+    {
+        check_node(&base.join(log), false, ROOT, 0o600)?;
+    } else {
+        p.put(log, ROOT, 0o600, vec![]);
     }
     for name in ["pg17", "drill"] {
         let path = format!("log/{name}/startup.log");
@@ -400,31 +426,14 @@ pub(super) fn assemble(h: &Host, p: &mut Plan) -> Result<(Identities, Value)> {
     p.key("config/routes.bin", h.edge);
     p.pair("legacy", h.edge)?;
     let (pg, peers) = postgres::templates(h, p, &ids)?;
-    let mut dbs = BTreeMap::new();
-    let mut account_paths = BTreeMap::new();
-    let mut legacy = vec![];
+    // The controller derives keys and writes config-<cut>.json after stopping Node.
     let directory = data.join("account-workspaces");
-    for (wid, key) in &ids.accounts {
-        let folder = directory.join(key);
-        account_paths.insert(*wid, folder.join("core.db"));
-        dbs.insert(
-            format!("runtime_{}", wid.simple()),
-            folder.join("runtime.db"),
-        );
-        let name = format!("legacy/keys/{wid}.bin");
-        let material = hmac::sign(
-            &hmac::Key::new(hmac::HMAC_SHA256, &root),
-            format!("nexbot-workspace-v1:{key}").as_bytes(),
-        );
-        p.put(&name, GUI, 0o600, material.as_ref().to_vec());
-        legacy.push(json!({"wid":wid,"key":key,"keyFile":base.join(name)}));
-    }
     let legacy_socket = base.join("legacy/legacy.sock");
     let work_socket = base.join("run/workspace/workspace.sock");
     let edge_socket = base.join("run/edge/edge.sock");
     let lc=p.config("legacy/config.json",GUI,&json!({
         "primaryWid":ids.main,"primaryKey":ids.primary_key,"publicCoreId":ids.core,"publicOrigin":h.origin,"issuer":ISSUER,
-        "cutEpoch":1,"keyFile":base.join("legacy/signing.bin"),"directory":directory,"socket":legacy_socket,"accounts":legacy
+        "cutEpoch":1,"keyFile":base.join("legacy/signing.bin"),"directory":directory,"socket":legacy_socket,"accounts":[]
     }))?;
     let routing = base.join("config/routes.bin");
     let ec=p.config("config/edge.json",h.edge,&json!({
@@ -470,7 +479,7 @@ pub(super) fn assemble(h: &Host, p: &mut Plan) -> Result<(Identities, Value)> {
         site["protection"][name]["dir"] = json!(base.join("recovery").join(name));
     }
     site["inventory"] = json!({"main":data.join("core.db"),"runtime":data.join("runtime.db"),
-        "forget_journal":data.join("forget-journal.json"),"accounts":account_paths,"databases":dbs,
+        "forget_journal":data.join("forget-journal.json"),"accounts":{},"databases":{},
         "files":inputs,"budget":site["inventory"]["budget"]});
     p.config("control/site.json", ROOT, &site)?;
     Ok((ids, peers))

@@ -16,6 +16,7 @@ BEGIN
         IF FOUND THEN
             IF info.rolsuper OR info.rolcreatedb OR info.rolcreaterole OR info.rolreplication OR
                info.rolbypassrls <> priv OR info.rolconfig IS NOT NULL OR
+               EXISTS (SELECT FROM pg_db_role_setting WHERE setrole=info.oid) OR
                EXISTS (SELECT FROM pg_auth_members m JOIN pg_roles g ON g.oid=m.roleid
                   WHERE m.member=info.oid AND NOT ((n='nex_controller' AND g.rolname='pg_signal_backend')
                     OR (n='nex_backup' AND g.rolname='pg_read_all_data'))) THEN
@@ -31,6 +32,21 @@ $roles$;
 REVOKE CONNECT,TEMPORARY,CREATE ON DATABASE nex_core FROM PUBLIC;
 GRANT CONNECT ON DATABASE nex_core TO nex_controller,nex_return_reader,nex_backup,nex_edge,nex_workspace,
   nex_import_edge,nex_import_workspace,nex_shadow;
+-- This is a new database before public import. import public registers
+-- legacy workspaces from the stopped roster, never from the install preview.
+DO $fresh$
+BEGIN
+ IF EXISTS(SELECT FROM control.import_batch) OR EXISTS(
+   SELECT FROM control.authority WHERE phase <> 'HOLD' OR first_write_at IS NOT NULL)
+ THEN RAISE EXCEPTION 'not a fresh database'; END IF;
+ -- A prior sealed database can leave these cluster-wide logins disabled.
+ -- Enable them only on first provisioning of a new per-cut database.
+ IF current_database() ~ '^nexbot_[0-9a-f]{32}$' AND NOT EXISTS(SELECT FROM control.workspace) THEN
+    ALTER ROLE nex_import_edge LOGIN;
+    ALTER ROLE nex_import_workspace LOGIN;
+ END IF;
+END
+$fresh$;
 INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id) VALUES
   ('@MAIN@','@KEY@','personal','@CORE@'),('@EDGE@','edge','personal','@CORE@')
   ON CONFLICT(wid) DO NOTHING;
@@ -64,7 +80,9 @@ BEGIN
  FOR t IN SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
      WHERE n.nspname IN ('app','control') AND c.relkind IN ('r','p') LOOP
    EXECUTE format('GRANT MAINTAIN ON TABLE %s TO nex_controller',t);
-   IF has_table_privilege('nex_return_reader',t,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+   IF has_table_privilege('nex_backup',t,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+     OR has_any_column_privilege('nex_backup',t,'INSERT,UPDATE')
+     OR has_table_privilege('nex_return_reader',t,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
      OR has_any_column_privilege('nex_return_reader',t,'INSERT,UPDATE')
      OR (t NOT IN ('control.authority'::regclass,'control.lease'::regclass) AND
         (has_table_privilege('nex_controller',t,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
@@ -74,16 +92,22 @@ BEGIN
 END
 $targets$;
 -- A sealed import must not acquire another login, even on reinstallation.
-CREATE FUNCTION control.retire_site_import() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+CREATE OR REPLACE FUNCTION control.retire_site_import() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,pg_temp AS $retire$
 BEGIN
- IF NEW.wid='@EDGE@' THEN ALTER ROLE nex_import_edge NOLOGIN;
- ELSIF NEW.wid='@MAIN@' THEN ALTER ROLE nex_import_workspace NOLOGIN;
+ -- Login is cluster-wide. A subsequent cut may re-enable it for a
+ -- different database, so also remove access to this sealed target.
+ IF NEW.wid='@EDGE@' THEN
+    ALTER ROLE nex_import_edge NOLOGIN;
+    EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM nex_import_edge', current_database());
+ ELSIF NEW.wid='@MAIN@' THEN
+    ALTER ROLE nex_import_workspace NOLOGIN;
+    EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM nex_import_workspace', current_database());
  ELSE RAISE EXCEPTION 'unbound import'; END IF;
  RETURN NEW;
 END
 $retire$;
 REVOKE ALL ON FUNCTION control.retire_site_import() FROM PUBLIC;
-CREATE TRIGGER retire_site_import AFTER INSERT OR UPDATE OF state ON control.import_batch
+CREATE OR REPLACE TRIGGER retire_site_import AFTER INSERT OR UPDATE OF state ON control.import_batch
  FOR EACH ROW WHEN (NEW.state='sealed') EXECUTE FUNCTION control.retire_site_import();
 COMMIT;

@@ -1,19 +1,36 @@
-# 首次安装
+# 首次安装（macOS 隔离主机）
 
-仅在已备好的隔离主机上执行。固定根目录为 `/Users/Shared/nexbot-local`，下文以该目录为当前目录。管理员先核对同版的 `current/manifest.json`、`current/migrations` 和 `current/bin` 中的 core-admin、core-edge、core-service、importer、probes、return-cleaner.mjs，另备旧版 `node/bin/node` 和 `node/core/service.js`。根目录归 root，0755，配置目录归 root，0711，不能用链接。安装入口为本页同目录的 `core-site`。
+以下命令由 uid 501 的桌面用户执行。固定目录 `/Users/Shared/nexbot-local` 归 root、0755，`config` 归 root、0711，均不可为链接。先备好同版的 `current/manifest.json`、`current/migrations`、`current/ops/setup/core-site`（root 0700）、`current/bin/{core-admin,core-edge,core-service,importer,probes,return-cleaner.mjs}`、`node/bin/node`、`node/core/service.js`。旧 Node 沿用 `/usr/local/bin/node`、原 LaunchAgent 和 `~/nexbot/data`。旧数据及账号目录须为 0700，密钥 0600。安装器不会修改旧端文件。
 
-桌面用户为 uid 501。沿用其 `~/nexbot/data` 和原 LaunchAgent，不改权限或作业。入口服务预置的 `config/edge-root.bin` 归 _nex_edge，须与原 `data/vault-key.bin` 相同，两者均为 32 字节、0600。缺失或不一致时停下核对可信原件。系统账号 _nex_edge、_nex_work、_nex_pg、_nex_shadow 须已加入 _nex_pg_clients。PostgreSQL 17 工具位于 `/opt/homebrew/opt/postgresql@17/bin`。从既有服务配置取得 HTTPS 公共源，设为 NEX_CORE_PUBLIC_ORIGIN。
+预置 PostgreSQL 17 到 `/opt/homebrew/opt/postgresql@17/bin`。组 `_nex_pg_clients` 只含 _nex_pg、_nex_work、_nex_edge、_nex_shadow。组 `_nex_edge_callers` 只含 _nex_work，`_nex_work_callers` 只含 _nex_edge。演练库目录仅 _nex_pg 和 root 可进。按现有配置导出环境变量 `NEX_CORE_PUBLIC_ORIGIN`，填 HTTPS 源地址。
+
+确认旧根密钥来自可信原件。仅首次缺少入口密钥时在隔离主机本地执行下列预置命令，已有文件或链接一律保留。安装器只核对两份 32 字节密钥一致。
 
 ```sh
 cd /Users/Shared/nexbot-local
+sudo sh -eu -c '
+  dst=config/edge-root.bin
+  if [ ! -e "$dst" ] && [ ! -L "$dst" ]; then
+    umask 077
+    tmp=$(mktemp config/.edge.XXXXXXXX)
+    trap "rm -f -- \"$tmp\"" EXIT
+    /usr/bin/install -o _nex_edge -m 0600 "$1" "$tmp"
+    ln "$tmp" "$dst"
+  fi' sh "$HOME/nexbot/data/vault-key.bin"
 sudo --preserve-env=NEX_CORE_PUBLIC_ORIGIN current/ops/setup/core-site install --plan
 sudo --preserve-env=NEX_CORE_PUBLIC_ORIGIN current/ops/setup/core-site install --apply
 sudo --preserve-env=NEX_CORE_PUBLIC_ORIGIN ops/core-site install --plan
 ```
 
-1. 计划仅查询源库最近检查点和文件，打印拟创建的路径、用户、权限、账号数及数据库步骤。核对 peer_mappings 中源库与演练库各自的套接字、端口和每条 pg_ident、pg_hba 规则。以安装器输出为准，旧单角色示例不适用。
-2. 应用会启动专用 PG17 和独立演练集群，建立空库、应用迁移、登记角色并核对权限。不会启停业务服务、签发许可或切流量。失败时检查 `log/pg17/startup.log`、`log/drill/startup.log`。不要覆盖已有文件或重新生成遗失的密钥。
-3. 应用时 root 经源库套接字实连 nex_controller、nex_import_edge 和 nex_import_workspace，分别核对公共域和主区。已封存的导入角色保持禁登。退出 20 时按标准错误的 install_error 核对冲突项或失败角色。
-4. 第二次计划的 create 应为空。重复应用会再次核对数据库和文件。预检账号与五份清单在 `control/inventory`，另有 `control/site.json` 和 `control/operations.json`。正式名单由切换控制器在停稳后重取。完成控制器只读自检和隔离演练后才能安排切换。
+1. 计划不写盘。核对 create、repair_legacy_acl、preflight 及 peer_mappings 两个集群的套接字、端口和每条认证规则。提示“正在切换，已保留”时不会执行安装。
+2. 应用启动专用 PG 与演练集群、续跑迁移、核对角色和拒连、启用并加载导出作业。无批次时导出空退。不会启动业务或签发许可。预检快照在 `control/preflight/`。旧账号由公共域导入按停稳名单登记。控制器在新库复用 `control/grants.sql`。
+3. 输入不变时第二次计划的 create 为空。账号、附件或注销变化时只新增预检快照。退出 20 看 install_error、`control/logs/install-pg.log`（0600）和 `log/{pg17,drill}/startup.log`。旧库正在做检查点时稍后重试。修复原因后重跑应用，勿覆盖密钥。切换前仍须完成 doctor 和隔离演练。
 
-Windows 只运行临时目录和合成数据测试。系统属主、权限、已安装服务配置、实际 peer 认证、导入封存禁登和 launchd 作业仍须在 macOS 隔离环境验证。
+演练库应用后常驻，重启后不自启。空闲时可停，需用时重启。
+
+```sh
+sudo -u _nex_pg /opt/homebrew/opt/postgresql@17/bin/pg_ctl -D "$PWD/drill" -m fast stop
+sudo -u _nex_pg /opt/homebrew/opt/postgresql@17/bin/pg_ctl -D "$PWD/drill" -l "$PWD/log/drill/startup.log" -o "-c config_file=$PWD/config/drill/postgresql.conf" -w start
+```
+
+Windows 验证替身目录，Linux 隔离验证 peer、授权和封存。macOS 属主、ACL、服务启动和 launchd 仍待真机验证。

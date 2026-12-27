@@ -42,6 +42,7 @@ pub(super) fn templates(h: &Host, p: &mut Plan, ids: &Identities) -> Result<(Val
             check_node(&data, true, h.pg, 0o700)?;
             if file(&data.join("PG_VERSION"), h.pg, 0).map_err(|_| "incomplete cluster")? != b"17\n"
                 || !h.base.join(format!("control/{name}.owner")).is_file()
+                || check_node(&data.join("global/pg_control"), false, h.pg, 0).is_err()
             {
                 return Err(format!("{name} is not a managed PG17 cluster"));
             }
@@ -86,6 +87,17 @@ pub(super) fn templates(h: &Host, p: &mut Plan, ids: &Identities) -> Result<(Val
             .replace("/run/pg", &format!("/run/{socket}"))
             .replace("/log/pg17", &format!("/log/{name}"))
             .replace("port = 55432", &format!("port = {port}"));
+        if name == "drill" {
+            settings = settings
+                .replace(
+                    "unix_socket_permissions = 0770",
+                    "unix_socket_permissions = 0700",
+                )
+                .replace(
+                    "unix_socket_group = '_nex_pg_clients'",
+                    "unix_socket_group = ''",
+                );
+        }
         settings.push_str(&format!(
             "\nhba_file = '{BASE}/{dir}/pg_hba.conf'\nident_file = '{BASE}/{dir}/pg_ident.conf'\n"
         ));
@@ -99,8 +111,8 @@ pub(super) fn templates(h: &Host, p: &mut Plan, ids: &Identities) -> Result<(Val
     p.put("control/grants.sql", ROOT, 0o600, grants(ids)?.into_bytes());
     p.put(
         "ops/pg-migrate",
-        ROOT,
-        0o755,
+        h.pg,
+        0o700,
         include_str!("migrate.sh")
             .replace("\r\n", "\n")
             .into_bytes(),
@@ -114,7 +126,25 @@ pub(super) fn templates(h: &Host, p: &mut Plan, ids: &Identities) -> Result<(Val
     ))
 }
 
+const INSTALL_LOG: &str = "/Users/Shared/nexbot-local/control/logs/install-pg.log";
+
+fn admin_log() -> Result<std::fs::File> {
+    let path = Path::new(INSTALL_LOG);
+    check_node(path, false, ROOT, 0o600)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path).map_err(|_| "installation log".into())
+}
+
 pub(super) fn configure(h: &Host, ids: &Identities, apply: bool) -> Result<()> {
+    configure_inner(h, ids, apply).map_err(|e| format!("{e} (log: {INSTALL_LOG})"))
+}
+fn configure_inner(h: &Host, ids: &Identities, apply: bool) -> Result<()> {
     if !apply {
         return Ok(());
     }
@@ -130,24 +160,28 @@ pub(super) fn configure(h: &Host, ids: &Identities, apply: bool) -> Result<()> {
         let data_str = data.to_str().ok_or("cluster path")?;
         let options = format!("-c config_file={BASE}/config/{name}/postgresql.conf");
         if !data.try_exists().map_err(|_| "PG directory")? {
-            // The PG user never gets write access to the installation root.
-            let mut tree = Plan::new(&h.base);
-            tree.dir(name, h.pg, 0o700);
-            tree.apply()?;
-            run(
-                "initdb",
-                &[
-                    "-D",
-                    data_str,
-                    "-U",
-                    admin,
-                    "--encoding=UTF8",
-                    "--locale=C",
-                    "--auth-local=peer",
-                    "--auth-host=scram-sha-256",
-                ],
-                None,
-            )?;
+            atomic::directory(&data, h.pg, None, 0o700, |temp| {
+                run(
+                    "initdb",
+                    &[
+                        "-D",
+                        temp.to_str().ok_or("PG temp path")?,
+                        "-U",
+                        admin,
+                        "--encoding=UTF8",
+                        "--locale=C",
+                        "--auth-local=peer",
+                        "--auth-host=scram-sha-256",
+                    ],
+                    None,
+                )?;
+                if file(&temp.join("PG_VERSION"), h.pg, 0)? != b"17\n"
+                    || !temp.join("global/pg_control").is_file()
+                {
+                    return Err("initdb incomplete".into());
+                }
+                Ok(())
+            })?;
         }
         let sql = |database: &str, statement: &str| {
             run(
@@ -208,6 +242,7 @@ pub(super) fn configure(h: &Host, ids: &Identities, apply: bool) -> Result<()> {
             ),
         )?;
         if name == "drill" {
+            login("root", admin, &sock, port, db, true)?;
             if sql(
                 db,
                 "SELECT count(*) FROM pg_namespace WHERE nspname IN ('app','control');",
@@ -219,27 +254,60 @@ pub(super) fn configure(h: &Host, ids: &Identities, apply: bool) -> Result<()> {
             }
             continue;
         }
-        if sql(db, "SELECT to_regclass('control.authority') IS NULL;")?.trim() == "t" {
-            run("pg-migrate", &[], None)?;
-        }
-        if sql(
-            db,
-            "SELECT to_regprocedure('control.retire_site_import()') IS NULL;",
-        )?
-        .trim()
-            == "t"
-        {
-            sql(db, &grants(ids)?)?;
-        }
-        let check = include_str!("verify.sql")
-            .replace("@MAIN@", &ids.main.to_string())
-            .replace("@EDGE@", &ids.edge.to_string());
-        if sql(db, &check)?.trim() != "t" {
-            return Err("verify PostgreSQL grants and scope".into());
-        }
+        provision(
+            || run("pg-migrate", &[], None).map(|_| ()),
+            || {
+                sql(
+                    db,
+                    "SELECT to_regprocedure('control.retire_site_import()') IS NULL;",
+                )
+                .map(|s| s.trim() == "t")
+            },
+            || {
+                let plan = file(&h.base.join("control/grants.sql"), ROOT, 0o600)?;
+                if plan != grants(ids)?.as_bytes() {
+                    return Err("grant plan changed".into());
+                }
+                sql(db, std::str::from_utf8(&plan).map_err(|_| "grant plan")?).map(|_| ())
+            },
+            || {
+                let check = include_str!("verify.sql")
+                    .replace("@MAIN@", &ids.main.to_string())
+                    .replace("@EDGE@", &ids.edge.to_string())
+                    .replace("@KEY@", &ids.primary_key)
+                    .replace("@CORE@", &ids.core);
+                if sql(db, &check)?.trim() != "t" {
+                    return Err("verify PostgreSQL grants and scope".into());
+                }
+                Ok(())
+            },
+        )?;
         verify_peers(&sock, port, db, ids)?;
+        for (user, role) in CLIENTS {
+            if ![CONTROLLER, EDGE_IMPORT, WORK_IMPORT].contains(role) {
+                login(user, role, &sock, port, db, true)?;
+            }
+        }
+        login("root", "nex_backup", &sock, port, "postgres", true)?;
+        // Inside the socket group but not mapped to the controller login.
+        login("_nex_shadow", CONTROLLER, &sock, port, db, false)?;
     }
-    Ok(())
+    ensure_export()
+}
+
+// The first SQLx migration already creates control.authority. Only the
+// grant transaction has its own completion marker. Always run SQLx first.
+pub(crate) fn provision(
+    migrate: impl FnOnce() -> Result<()>,
+    grants_needed: impl FnOnce() -> Result<bool>,
+    grant: impl FnOnce() -> Result<()>,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    migrate()?;
+    if grants_needed()? {
+        grant()?;
+    }
+    verify()
 }
 
 // Use the same OS identity and socket as the pinned import hook. A bootstrap
@@ -320,27 +388,27 @@ fn verify_peers(socket: &str, port: &str, db: &str, ids: &Identities) -> Result<
 // it with pg_ctl here would race the controller on the first kickstart.
 fn ensure_primary() -> Result<()> {
     use std::process::{Command, Stdio};
-    let launch = |args: &[&str]| {
-        Command::new("/bin/launchctl")
+    let launch = |args: &[&str]| -> Result<bool> {
+        Ok(Command::new("/bin/launchctl")
             .env_clear()
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(admin_log()?))
             .status()
-            .is_ok_and(|s| s.success())
+            .is_ok_and(|s| s.success()))
     };
     let id = "system/cn.nexorai.core.pg17";
-    if !launch(&["print", id])
+    if !launch(&["print", id])?
         && !launch(&[
             "bootstrap",
             "system",
             "/Library/LaunchDaemons/cn.nexorai.core.pg17.plist",
-        ])
+        ])?
     {
         return Err("PG17 launchd bootstrap".into());
     }
-    if !launch(&["kickstart", id]) {
+    if !launch(&["kickstart", id])? {
         return Err("PG17 launchd start".into());
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
@@ -392,7 +460,7 @@ fn execute(mut cmd: std::process::Command, tool: &str, sql: Option<&str>) -> Res
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(admin_log()?))
         .spawn()
         .map_err(|_| fail())?;
     if let Some(text) = sql
@@ -412,4 +480,92 @@ fn execute(mut cmd: std::process::Command, tool: &str, sql: Option<&str>) -> Res
         return Err(fail());
     }
     String::from_utf8(out.stdout).map_err(|_| fail())
+}
+
+// Every positive probe authenticates a fresh connection as the actual OS
+// account. A broken sudo or unavailable socket is not a negative proof.
+fn login(os: &str, role: &str, socket: &str, port: &str, db: &str, allow: bool) -> Result<()> {
+    let bin = format!("{PG}/psql");
+    let mut cmd = if os == "root" {
+        std::process::Command::new(&bin)
+    } else {
+        let mut command = std::process::Command::new("/usr/bin/sudo");
+        command.args(["-n", "-u", os, "--", &bin]);
+        command
+    };
+    let query = format!(
+        "SELECT current_user='{role}' AND session_user=current_user AND inet_server_addr() IS NULL AND current_database()='{db}'"
+    );
+    let result = cmd
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LC_ALL", "C")
+        .args([
+            "-X",
+            "-w",
+            "-qAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-h",
+            socket,
+            "-p",
+            port,
+            "-U",
+            role,
+            "-d",
+            db,
+            "-c",
+            &query,
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|_| "psql probe")?;
+    let mut log = admin_log()?;
+    log.write_all(&result.stderr)
+        .map_err(|_| "write peer probe log")?;
+    let correct = if allow {
+        result.status.success() && result.stdout == b"t\n"
+    } else {
+        !result.status.success()
+            && String::from_utf8_lossy(&result.stderr)
+                .contains(&format!("Peer authentication failed for user \"{role}\""))
+    };
+    if correct {
+        Ok(())
+    } else {
+        Err(format!("unexpected socket login {os} {role}"))
+    }
+}
+
+const EXPORT: &str = "system/cn.nexorai.core.export";
+pub(crate) fn load_export(mut launch: impl FnMut(&[&str]) -> Result<bool>) -> Result<()> {
+    if !launch(&["enable", EXPORT])? {
+        return Err("enable export job".into());
+    }
+    if !launch(&["print", EXPORT])?
+        && !launch(&[
+            "bootstrap",
+            "system",
+            "/Library/LaunchDaemons/cn.nexorai.core.export.plist",
+        ])?
+    {
+        return Err("bootstrap export job".into());
+    }
+    if !launch(&["print", EXPORT])? {
+        return Err("export not loaded".into());
+    }
+    Ok(())
+}
+fn ensure_export() -> Result<()> {
+    load_export(|args| {
+        let status = std::process::Command::new("/bin/launchctl")
+            .env_clear()
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(admin_log()?))
+            .status()
+            .map_err(|_| "launchctl export")?;
+        Ok(status.success())
+    })
 }
