@@ -1,0 +1,150 @@
+{
+  "routes": [
+    {
+      "engine": "codex",
+      "liveIn": "nexbot",
+      "sendVia": "terminal",
+      "state": "idle",
+      "expected": true
+    },
+    {
+      "engine": "codex",
+      "liveIn": "nexbot",
+      "sendVia": "terminal",
+      "state": "stopped",
+      "expected": false
+    },
+    {
+      "engine": "claude",
+      "liveIn": "terminal",
+      "sendVia": "terminal",
+      "state": "idle",
+      "expected": false
+    },
+    {
+      "engine": "claude",
+      "liveIn": "terminal",
+      "sendVia": "terminal",
+      "state": "stopped",
+      "expected": false
+    },
+    {
+      "engine": "pi",
+      "liveIn": "background",
+      "sendVia": "rpc",
+      "state": "idle",
+      "expected": true
+    },
+    {
+      "engine": "pi",
+      "liveIn": "background",
+      "sendVia": "rpc",
+      "state": "stopped",
+      "expected": false
+    },
+    {
+      "engine": "agy",
+      "liveIn": "background",
+      "sendVia": "acp",
+      "state": "idle",
+      "expected": true
+    },
+    {
+      "engine": "agy",
+      "liveIn": "background",
+      "sendVia": "acp",
+      "state": "stopped",
+      "expected": false
+    },
+    {
+      "engine": "pi",
+      "liveIn": "background",
+      "sendVia": "acp",
+      "state": "idle",
+      "expected": false
+    },
+    {
+      "engine": "pi",
+      "liveIn": "background",
+      "sendVia": "acp",
+      "state": "stopped",
+      "expected": false
+    },
+    {
+      "engine": "claude",
+      "liveIn": "background",
+      "sendVia": "rpc",
+      "state": "idle",
+      "expected": false
+    },
+    {
+      "engine": "claude",
+      "liveIn": "background",
+      "sendVia": "rpc",
+      "state": "stopped",
+      "expected": false
+    }
+  ],
+  "msgs": [
+    {
+      "type": "cli.secret.result",
+      "callId": "test",
+      "ok": false,
+      "error": "电脑刚连上 NexBot，会话列表还没同步，请稍后重试",
+      "data": {
+        "retryable": true
+      }
+    },
+    {
+      "type": "cli.todo.result",
+      "callId": "test",
+      "ok": false,
+      "error": "电脑刚连上 NexBot，会话列表还没同步，请稍后重试",
+      "data": {
+        "retryable": true
+      }
+    },
+    {
+      "type": "cli.memory.result",
+      "callId": "test",
+      "ok": false,
+      "error": "电脑刚连上 NexBot，会话列表还没同步，请稍后重试",
+      "data": {
+        "retryable": true
+      }
+    },
+    {
+      "type": "cli.kb.result",
+      "callId": "test",
+      "ok": false,
+      "error": "电脑刚连上 NexBot，会话列表还没同步，请稍后重试",
+      "data": {
+        "retryable": true
+      }
+    },
+    {
+      "type": "cli.secret.result",
+      "callId": "test",
+      "ok": false,
+      "error": "只能在 NexBot 启动的活跃会话里使用密钥命令"
+    },
+    {
+      "type": "cli.todo.result",
+      "callId": "test",
+      "ok": false,
+      "error": "只能在 NexBot 启动的活跃会话里使用待办命令"
+    },
+    {
+      "type": "cli.memory.result",
+      "callId": "test",
+      "ok": false,
+      "error": "只能在 NexBot 启动的活跃会话里使用记忆命令"
+    },
+    {
+      "type": "cli.kb.result",
+      "callId": "test",
+      "ok": false,
+      "error": "只能在 NexBot 启动的活跃会话里使用知识库命令"
+    }
+  ]
+}

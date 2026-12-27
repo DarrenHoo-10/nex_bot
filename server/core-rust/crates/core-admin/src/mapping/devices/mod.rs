@@ -1,4 +1,6 @@
+mod review;
 use crate::import::{Column, Kind::*, Mapping, Value};
+pub use review::COMMANDS;
 pub const TABLES: &[Mapping] = &[
     Mapping::copy(
         "devices",

@@ -35,8 +35,23 @@ struct Subscriber {
 pub struct Streams(
     Mutex<HashMap<Uuid, Subscriber>>,
     Mutex<HashMap<Uuid, watch::Sender<i64>>>,
+    #[cfg(test)] std::sync::atomic::AtomicU64,
 );
 impl Streams {
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + Duration::from_millis(self.2.load(std::sync::atomic::Ordering::Relaxed));
+        now
+    }
+    // Advance this SSE hub only. SQLx, HTTP and lease deadlines use real time.
+    #[cfg(test)]
+    pub(super) fn elapse(&self, duration: Duration) {
+        self.2.fetch_add(
+            duration.as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     // The extra revision belongs to this worker boot, just like the live device
     // directory. Coalescing notifications cannot discard the latest revision.
     pub(super) fn changes(&self, wid: Uuid) -> watch::Receiver<i64> {
@@ -101,11 +116,11 @@ impl Streams {
             } else {
                 if sub
                     .last_refresh
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+                    .is_some_and(|t| self.now().duration_since(t) < Duration::from_secs(1))
                 {
                     continue;
                 }
-                sub.last_refresh = Some(Instant::now());
+                sub.last_refresh = Some(self.now());
                 Bytes::new()
             };
             let Ok(permit) = sub
@@ -121,7 +136,7 @@ impl Streams {
                 .try_send(Packet {
                     data,
                     _budget: permit,
-                    at: Instant::now(),
+                    at: self.now(),
                 })
                 .is_err()
             {
@@ -164,13 +179,13 @@ fn change(s: &Snapshot) -> core_domain::Result<Bytes> {
 }
 const HEARTBEAT: Duration = Duration::from_secs(15);
 
-async fn heartbeat_due(deadline: Instant) {
+async fn heartbeat_due(streams: &Streams, deadline: Instant) {
     // A ready packet can wake us before the timer driver catches up.
     // Check the deadline on every poll, including after a long suspension.
     let sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(sleep);
     std::future::poll_fn(|cx| {
-        if Instant::now() >= deadline {
+        if streams.now() >= deadline {
             std::task::Poll::Ready(())
         } else {
             sleep.as_mut().poll(cx)
@@ -240,8 +255,8 @@ impl Connection {
                 () = self.revoked.cancelled() => return Err(CoreError::Unauthorized),
                 () = self.slow.cancelled() => return Err(CoreError::Busy),
                 () = self.stream.cancelled() => return Err(CoreError::Busy),
-                () = heartbeat_due(self.heartbeat) => {
-                    self.heartbeat = Instant::now() + HEARTBEAT;
+                () = heartbeat_due(&self.sync.streams, self.heartbeat) => {
+                    self.heartbeat = self.sync.streams.now() + HEARTBEAT;
                     refresh = true;
                     None
                 },
@@ -258,6 +273,9 @@ impl Connection {
             };
             let call = self.stream.operation();
             let need_head = packet.as_ref().is_none_or(|p| p.data.is_empty());
+            // Only a snapshot consumes revisions. A rotation during verification
+            // must stay unread so the next poll immediately checks access again.
+            let live = need_head.then(|| *self.changes.borrow_and_update());
             let head = tokio::select! {
                 biased;
                 () = self.revoked.cancelled() => return Err(CoreError::Unauthorized),
@@ -274,7 +292,7 @@ impl Connection {
             }
             call.check()?;
             if let Some(packet) = packet {
-                if packet.at.elapsed() > HEARTBEAT {
+                if self.sync.streams.now().duration_since(packet.at) > HEARTBEAT {
                     return Err(CoreError::Busy);
                 }
                 if !packet.data.is_empty() {
@@ -282,15 +300,13 @@ impl Connection {
                 }
                 refresh = true;
             }
-            let head = head.ok_or(CoreError::Internal)?;
+            let (head, live) = head.zip(live).ok_or(CoreError::Internal)?;
             let reset = self.cursor < head.unsafe_before || self.cursor < head.minimum - 1;
             let mut snap = head.snapshot;
             if reset {
                 snap.reset = Some(true)
             }
-            snap.revision = snap
-                .revision
-                .saturating_add(*self.changes.borrow_and_update());
+            snap.revision = snap.revision.saturating_add(live);
             if !refresh && snap.cursor <= self.cursor && snap.revision <= self.revision {
                 continue;
             }
@@ -333,7 +349,7 @@ pub(super) async fn open(
         slow: slow.clone(),
         first: None,
         cursor: 0,
-        heartbeat: Instant::now() + HEARTBEAT,
+        heartbeat: sync.streams.now() + HEARTBEAT,
     };
     {
         let mut map = sync.streams.0.lock().map_err(|_| CoreError::Internal)?;
@@ -362,6 +378,8 @@ pub(super) async fn open(
             },
         );
     }
+    // Cover only changes that precede both the snapshot and its access check.
+    let live = *connection.changes.borrow_and_update();
     let mut tx = connection.app.store()?.read(&connection.ctx).await?;
     bootstrap(&sync, &mut tx, &mut q).await?;
     if incremental {
@@ -401,9 +419,7 @@ pub(super) async fn open(
     )
     .await
     .map_err(|_| CoreError::Timeout)??;
-    initial.revision = initial
-        .revision
-        .saturating_add(*connection.changes.borrow_and_update());
+    initial.revision = initial.revision.saturating_add(live);
     connection.revision = initial.revision;
     connection.cursor = initial.cursor;
     connection.first = Some(change(&initial)?);
