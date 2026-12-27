@@ -31,6 +31,16 @@ pub(super) fn key(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     }
     Ok(bytes)
 }
+/// The ordinary launcher looks up vault-key.bin under its own data directory.
+/// Checking just the probe's configured path could let Node create a new key.
+pub(super) fn check_node_keys(data: &Path, vault: &Path, edge: &Path) -> Result<()> {
+    let live = data.join("vault-key.bin");
+    let key_on_disk = key(&live)?;
+    if (vault != live && *key(vault)? != *key_on_disk) || *key(edge)? != *key_on_disk {
+        return Err(Failure::Permission);
+    }
+    Ok(())
+}
 fn real_dir(p: &Path) -> Result<bool> {
     match p.symlink_metadata() {
         Ok(m) if m.is_dir() => Ok(true),
@@ -53,38 +63,87 @@ fn entries(path: &Path) -> Result<Vec<String>> {
         })
         .collect()
 }
-fn intent(p: &Path, id: &str) -> Result<bool> {
+fn workspace_key(issuer: &str, subject: &str) -> Result<String> {
+    Ok(digest(
+        &serde_json::to_vec(&(issuer, subject)).map_err(|_| Failure::Isolation)?,
+    ))
+}
+// The key can outlive both the marker and the directory. Index the rows
+// like Node does so even a pending marker with no subject can be checked.
+fn tombstones(data: &Path, issuer: &str) -> Result<BTreeSet<String>> {
+    let path = data.join("core.db");
+    files::private(&path, false)?;
+    let core = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| Failure::Restore)?;
+    let mut stmt = core
+        .prepare("SELECT subject FROM deleted_subjects WHERE issuer=?")
+        .map_err(|_| Failure::Restore)?;
+    let rows = stmt
+        .query_map([issuer], |row| row.get::<_, String>(0))
+        .map_err(|_| Failure::Restore)?;
+    rows.map(|row| workspace_key(issuer, &row.map_err(|_| Failure::Restore)?))
+        .collect()
+}
+fn intent(p: &Path, id: &str, issuer: &str) -> Result<bool> {
     let value: Value = files::json(p)?;
     if value["key"].as_str() != Some(id) {
         return Err(Failure::Isolation);
     }
+    if let Some(subject) = value.get("subject") {
+        let subject = subject
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(Failure::Isolation)?;
+        if workspace_key(issuer, subject)? != id {
+            return Err(Failure::Isolation);
+        }
+    }
     match value["state"].as_str() {
         Some("unknown" | "prepared") => Ok(false),
-        Some("confirmed") if value["subject"].as_str().is_some_and(|s| !s.is_empty()) => Ok(true),
+        Some("confirmed") if value.get("subject").is_some() => Ok(true),
         _ => Err(Failure::Isolation),
     }
 }
-pub(super) fn check_accounts(data: &Path) -> Result<()> {
+fn checked_marker<'a>(
+    dir: &Path,
+    name: &'a str,
+    issuer: &str,
+    deleted: &BTreeSet<String>,
+) -> Result<(&'a str, bool)> {
+    let id = name
+        .strip_suffix(".json")
+        .filter(|s| valid_hash(s))
+        .ok_or(Failure::Isolation)?;
+    let confirmed = intent(&dir.join(name), id, issuer)?;
+    if confirmed != deleted.contains(id) {
+        return Err(Failure::Isolation);
+    }
+    Ok((id, confirmed))
+}
+pub(super) fn check_accounts(data: &Path, issuer: &str) -> Result<()> {
+    let deleted = tombstones(data, issuer)?;
     let live = data.join("account-workspaces");
     let trash = data.join("deleted-workspaces");
     for name in entries(&live)? {
-        if !valid_hash(&name) || !real_dir(&live.join(name))? {
+        if !valid_hash(&name) || !real_dir(&live.join(&name))? || deleted.contains(&name) {
             return Err(Failure::Isolation);
         }
     }
     if real_dir(&trash)? {
         for file in entries(&trash)? {
-            if let Some(id) = file.strip_suffix(".json") {
-                if !valid_hash(id) {
-                    return Err(Failure::Isolation);
-                }
-                let confirmed = intent(&trash.join(&file), id)?;
+            if file.ends_with(".json") {
+                let (id, confirmed) = checked_marker(&trash, &file, issuer, &deleted)?;
                 if confirmed == real_dir(&live.join(id))?
                     || (!confirmed && real_dir(&trash.join(id))?)
                 {
                     return Err(Failure::Isolation);
                 }
             } else if !valid_hash(&file)
+                || !deleted.contains(&file)
+                || !regular(&trash.join(format!("{file}.json")))?
                 || !real_dir(&trash.join(&file))?
                 || real_dir(&live.join(&file))?
             {
@@ -153,28 +212,11 @@ fn publish_intents(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
         files::directory(&trash)?;
         match_owner(data, &trash)?;
     }
+    let deleted = tombstones(candidate, issuer)?;
     for name in entries(&intents)? {
-        let id = name
-            .strip_suffix(".json")
-            .filter(|v| valid_hash(v))
-            .ok_or(Failure::Isolation)?;
-        let confirmed = intent(&intents.join(&name), id)?;
-        if confirmed {
-            let marker: Value = files::json(&intents.join(&name))?;
-            let subject = marker["subject"].as_str().ok_or(Failure::Isolation)?;
-            let subject_key =
-                digest(&serde_json::to_vec(&(issuer, subject)).map_err(|_| Failure::Isolation)?);
-            let core = Connection::open_with_flags(
-                candidate.join("core.db"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-            .map_err(|_| Failure::Restore)?;
-            if subject_key!=id || !core.query_row("SELECT EXISTS(SELECT 1 FROM deleted_subjects WHERE issuer=? AND subject=?)",[issuer,subject],|r|r.get::<_,bool>(0)).map_err(|_|Failure::Isolation)?{
-                return Err(Failure::Isolation);
-            }
-        }
+        let (id, confirmed) = checked_marker(&intents, &name, issuer, &deleted)?;
         let marker = trash.join(&name);
-        if regular(&marker)? && intent(&marker, id)? && !confirmed {
+        if regular(&marker)? && intent(&marker, id, issuer)? && !confirmed {
             return Err(Failure::Isolation);
         }
         let src = live.join(id);
@@ -231,6 +273,14 @@ pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> 
         check_db(&candidate.join(name))?;
         files::private(&data.join(name), false)?;
     }
+    // Reject conflicting candidate evidence before replacing either live file.
+    let intents = candidate.join("deleted-workspaces");
+    if real_dir(&intents)? {
+        let deleted = tombstones(candidate, issuer)?;
+        for name in entries(&intents)? {
+            checked_marker(&intents, &name, issuer, &deleted)?;
+        }
+    }
     let progress = candidate.join("published.json");
     let mut published: BTreeMap<String, String> = if regular(&progress)? {
         files::json(&progress)?
@@ -278,7 +328,7 @@ pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> 
         files::save(&progress, &published)?;
     }
     publish_intents(candidate, data, issuer)?;
-    check_accounts(data)
+    check_accounts(data, issuer)
 }
 
 #[cfg(test)]
@@ -292,24 +342,44 @@ mod tests {
         let trash = data.join("deleted-workspaces");
         files::directory(&live).unwrap();
         files::directory(&trash).unwrap();
-        let id = digest(b"legacy");
+        let id = workspace_key("issuer", "test").unwrap();
+        files::create(&data.join("core.db")).unwrap();
+        let db = Connection::open(data.join("core.db")).unwrap();
+        db.execute_batch("CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT)")
+            .unwrap();
         files::directory(&live.join(&id)).unwrap();
         files::save(&live.join("temporary"), &false).unwrap();
-        assert!(check_accounts(data).is_err());
+        assert!(check_accounts(data, "issuer").is_err());
         fs::remove_file(live.join("temporary")).unwrap();
         let marker = trash.join(format!("{id}.json"));
-        files::save(&marker, &json!({"key":id,"state":"unknown"})).unwrap();
-        check_accounts(data).unwrap();
+        db.execute_batch("INSERT INTO deleted_subjects VALUES('other','test')")
+            .unwrap();
+        for state in ["unknown", "prepared"] {
+            files::save(&marker, &json!({"key":id,"state":state})).unwrap();
+            check_accounts(data, "issuer").unwrap();
+            fs::remove_dir(live.join(&id)).unwrap();
+            assert_eq!(check_accounts(data, "issuer"), Err(Failure::Isolation));
+            files::directory(&live.join(&id)).unwrap();
+        }
         files::save(
             &marker,
             &json!({"key":id,"state":"confirmed","subject":"test"}),
         )
         .unwrap();
-        assert!(check_accounts(data).is_err());
+        assert!(check_accounts(data, "issuer").is_err());
         fs::rename(live.join(&id), trash.join(&id)).unwrap();
-        check_accounts(data).unwrap();
+        assert!(check_accounts(data, "issuer").is_err());
+        db.execute_batch("INSERT INTO deleted_subjects VALUES('issuer','test')")
+            .unwrap();
+        check_accounts(data, "issuer").unwrap();
+        files::save(
+            &marker,
+            &json!({"key":id,"state":"confirmed","subject":"different"}),
+        )
+        .unwrap();
+        assert_eq!(check_accounts(data, "issuer"), Err(Failure::Isolation));
         files::save(&marker, &json!({"key":id,"state":"unknown"})).unwrap();
-        assert!(check_accounts(data).is_err());
+        assert!(check_accounts(data, "issuer").is_err());
     }
 
     #[test]
@@ -386,5 +456,113 @@ mod tests {
         files::create(&path).unwrap();
         Connection::open(&path).unwrap().execute_batch("PRAGMA foreign_keys=OFF; CREATE TABLE a(id INTEGER PRIMARY KEY);CREATE TABLE b(id INTEGER REFERENCES a(id));INSERT INTO b VALUES(99)").unwrap();
         assert_eq!(check_db(&path), Err(Failure::Restore));
+    }
+
+    #[test]
+    fn pending_marker_for_tombstoned_account_cannot_be_published() {
+        let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let data = root.path().join("data");
+        let copy = root.path().join("copy");
+        let live = data.join("account-workspaces");
+        let intents = copy.join("deleted-workspaces");
+        let id = digest(br#"["issuer","pending"]"#);
+        for dir in [&data, &copy, &live, &live.join(&id), &intents] {
+            files::directory(dir).unwrap();
+        }
+        files::save(
+            &intents.join(format!("{id}.json")),
+            &json!({"key":id,"state":"unknown"}),
+        )
+        .unwrap();
+        for name in ["core.db", "runtime.db"] {
+            files::save(&data.join(name), &"original").unwrap();
+            files::create(&copy.join(name)).unwrap();
+            Connection::open(copy.join(name))
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT);
+                 INSERT INTO deleted_subjects VALUES('issuer','pending')",
+                )
+                .unwrap();
+        }
+        let original = files::hash(&data.join("core.db")).unwrap();
+        assert_eq!(
+            publish_candidate(&copy, &data, "issuer"),
+            Err(Failure::Isolation)
+        );
+        assert_eq!(files::hash(&data.join("core.db")).unwrap(), original);
+        assert!(live.join(id).is_dir());
+        assert!(!copy.join("published.json").exists());
+    }
+
+    #[test]
+    fn valid_probe_key_cannot_mask_missing_or_changed_node_key() {
+        let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let data = root.path();
+        let probe = data.join("probe.bin");
+        let vault = data.join("vault-key.bin");
+        files::create(&probe).unwrap();
+        fs::write(&probe, [7; 32]).unwrap();
+        assert_eq!(
+            check_node_keys(data, &probe, &probe),
+            Err(Failure::Permission)
+        );
+        assert!(!vault.exists());
+        files::create(&vault).unwrap();
+        fs::write(&vault, [1; 32]).unwrap();
+        assert_eq!(
+            check_node_keys(data, &probe, &probe),
+            Err(Failure::Permission)
+        );
+        assert_eq!(
+            check_node_keys(data, &vault, &probe),
+            Err(Failure::Permission)
+        );
+        fs::write(&vault, [7; 32]).unwrap();
+        check_node_keys(data, &probe, &probe).unwrap();
+        check_node_keys(data, &vault, &probe).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for mode in [0o400, 0o640, 0o700] {
+                fs::set_permissions(&vault, fs::Permissions::from_mode(mode)).unwrap();
+                assert!(check_node_keys(data, &probe, &probe).is_err());
+            }
+        }
+    }
+    #[test]
+    fn workspace_entries_must_be_real_lowercase_hash_directories() {
+        let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let data = root.path();
+        let accounts = data.join("account-workspaces");
+        files::directory(&accounts).unwrap();
+        files::create(&data.join("core.db")).unwrap();
+        Connection::open(data.join("core.db"))
+            .unwrap()
+            .execute_batch("CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT)")
+            .unwrap();
+        let valid = "a".repeat(64);
+        for name in [
+            ".tmp".to_string(),
+            "b".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            let bad = accounts.join(name);
+            files::directory(&bad).unwrap();
+            assert_eq!(check_accounts(data, "issuer"), Err(Failure::Isolation));
+            fs::remove_dir(bad).unwrap();
+        }
+        let path = accounts.join(valid);
+        files::create(&path).unwrap();
+        assert_eq!(check_accounts(data, "issuer"), Err(Failure::Isolation));
+        fs::remove_file(&path).unwrap();
+        let target = data.join("elsewhere");
+        files::directory(&target).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&target, &path).unwrap();
+        assert_eq!(check_accounts(data, "issuer"), Err(Failure::Isolation));
     }
 }

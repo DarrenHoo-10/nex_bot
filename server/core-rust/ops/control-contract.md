@@ -22,6 +22,12 @@ probe 只读。已完成返回 result=applied 和当次 Evidence。确认未启�
 
 site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、label、plist、Node 可执行文件、数据根、私有通道、密钥路径、旧区目录库、身份签发方、主账号及 12 个账号的批准摘要。账号摘要为 [issuer,subject] 无空格 JSON 的 SHA-256。vault 和 edge_root 必须同值，export_key 使用单独生成的 32 字节密钥，全部 0600。只允许同一版旧端产物。缺失密钥不得自行创建。
 
+每次启动原 Node 前（包括直接恢复和中断重试），控制器均检查以下条件。任一项失败，保持作业停用，核对原文件并修复后重跑同一命令。
+
+- `data/account-workspaces/` 只允许名称匹配 `^[a-f0-9]{64}$` 的真实目录。临时文件和暂存目录放在其外，禁止软链接。
+- Node 实际读取的 `data/vault-key.bin` 必须是 32 字节、权限 0600 的普通文件，内容与 vault、edge_root 一致。必须用同版 `decrypt-probe` 在待启动的主库解开至少一条已有密文。缺密钥时从可信备份找回原件，禁止启动 Node 生成新密钥。
+- 逐项核对 `deleted-workspaces/<key>.json`、同一签发方的 `deleted_subjects` 和目录位置。confirmed 必须有对应注销记录，原目录已移走。unknown 和旧版 prepared 必须保留原目录，不能有注销记录或已移走的目录。已清理完的历史注销记录可单独保留。
+
 下表是与其他交付件的接口。每个程序配置绝对 path 和 sha256，要求 root 0700，stdin 只接收本次 JSON，argv 只传固定动作名（export-return 另传私有配置路径），stdout 只写指定结果，失败返回非零。不得用恒真脚本、示例报告或缺项的映射代替。若相应交付件的入口不同，在受信安装目录放同版适配程序。所有输入都绑定 root、cut_id、cut_epoch、epoch、wid、edge、release、pg_system_id、batch_root、step、rollback_id、snapshot。旧库副本与运行时配置不得对外发送。
 
 | 配置名与动作 | 输入与成功输出 |

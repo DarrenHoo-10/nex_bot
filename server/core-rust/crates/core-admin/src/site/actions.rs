@@ -39,12 +39,8 @@ impl Armed {
 }
 impl Session<'_> {
     fn readiness(&self, dir: &Path) -> Result<()> {
-        let vault = install::key(&self.ops.vault)?;
-        let edge = install::key(&self.ops.edge_root)?;
-        if *vault != *edge {
-            return Err(Failure::Permission);
-        }
-        install::check_accounts(&self.ops.data)?;
+        install::check_node_keys(&self.ops.data, &self.ops.vault, &self.ops.edge_root)?;
+        install::check_accounts(&self.ops.data, &self.ops.issuer)?;
         let mut ctx = self.context();
         ctx["candidate"] = json!(dir);
         ctx["vault"] = json!(self.ops.vault);
@@ -248,15 +244,15 @@ impl Session<'_> {
                 self.readiness(&self.ops.data)?;
                 install::original(&self.ops.data)?;
             }
-            self.readiness(&self.ops.data)?;
-            // After this durable point, a boot may have accepted writes.
-            // Never replace the live files on a lost response or a retry.
             let installed = if let Some(expected) = &s.candidate {
                 Some(expected.installed(&self.ops.data)?)
             } else {
                 None
             };
+            self.readiness(&self.ops.data)?;
             self.current(false)?;
+            // After this durable point, a boot may have accepted writes.
+            // Never replace the live files on a lost response or a retry.
             files::save(
                 &armed,
                 &Armed {
