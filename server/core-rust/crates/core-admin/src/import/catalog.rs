@@ -34,6 +34,7 @@ pub(super) const DOMAINS: &[(&str, &[Mapping])] = &[
     ("D23", teams::TABLES),
     ("D24", cli_environment::TABLES),
     ("D25", cli_sessions::TABLES),
+    ("D26", library::TABLES),
 ];
 
 pub(super) fn validate(domains: &[(&str, &[Mapping])]) -> super::Result<()> {
@@ -119,6 +120,7 @@ mod tests {
             ("D23", teams::TABLES),
             ("D24", cli_environment::TABLES),
             ("D25", cli_sessions::TABLES),
+            ("D26", library::TABLES),
         ];
 
         assert_eq!(DOMAINS.len(), expected.len(), "DOMAINS entry count drifted");
@@ -160,12 +162,10 @@ mod tests {
                 .iter()
                 .any(|(code, maps)| *code == "D05" && maps.is_empty())
         );
-        for unmerged in ["D26", "D27"] {
-            assert!(
-                !DOMAINS.iter().any(|(code, _)| *code == unmerged),
-                "unmerged domain {unmerged} must not claim another module's tables"
-            );
-        }
+        assert!(
+            !DOMAINS.iter().any(|(code, _)| *code == "D27"),
+            "unmerged domain D27 must not claim another module's tables"
+        );
         assert!(external_bots::TABLES.iter().all(|m| domain(m) == "D22"));
     }
 }
