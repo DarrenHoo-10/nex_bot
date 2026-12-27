@@ -961,8 +961,8 @@ mod tests {
                        VALUES(app.current_wid(),'rs-p4','personal','local-owner','c1','b-p4','k','1','1','active',1);
                      INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
                        VALUES(app.current_wid(),'t-p4','b-p4','local-owner','c1','succeeded',1,100,2);
-                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
-                       VALUES(app.current_wid(),'run-p4','t-p4','personal','local-owner','c1','b-p4','rs-p4',1,'w','m',1,'m','ended',1);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                       VALUES(app.current_wid(),'run-p4','t-p4','personal','local-owner','c1','b-p4','rs-p4',1,'w','m',1,'m','ended',1,2);
                      INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at) VALUES
                        (app.current_wid(),'tc-p4','t-p4','run-p4','personal','local-owner','c1','b-p4','rs-p4','e1','p1','skill.delete','1','connector','s1','{{}}','{{}}','{h64}','awaiting_approval',1),
                        (app.current_wid(),'dc-p4','t-p4','run-p4','personal','local-owner','c1','b-p4','rs-p4','e2','p2','device.exec','1','device','dev-p4','{{}}','{{}}','{h64}','cancelled',1);
