@@ -243,3 +243,84 @@ async fn service_nonce_does_not_activate_a_cold_edge() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn workspace_push_client_verifies_global_binding_and_replacement() {
+    use core_domain::domains::sync_push::Directory as _;
+    use core_wire::domains::sync_push::Binding;
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let mut b: Binding = serde_json::from_value(binding(f.auth.wid)).unwrap();
+        assert!(!f.auth.current(&b, &call()).await.unwrap());
+        f.auth.bind(&b, &call()).await.unwrap();
+        assert!(f.auth.current(&b, &call()).await.unwrap());
+        let old = b.clone();
+        b.version = Uuid::new_v4();
+        f.auth.bind(&b, &call()).await.unwrap();
+        assert!(!f.auth.current(&old, &call()).await.unwrap());
+        b.target = db.wid;
+        assert_eq!(f.auth.bind(&b, &call()).await, Err(CoreError::Forbidden));
+        assert_eq!(f.auth.current(&b, &call()).await, Err(CoreError::Forbidden));
+        b.target = f.auth.wid;
+        assert!(f.auth.current(&b, &call()).await.unwrap());
+        let cancelled = call();
+        cancelled.cancel.cancel();
+        assert_eq!(f.auth.bind(&old, &cancelled).await, Err(CoreError::Busy));
+        assert!(f.auth.current(&b, &call()).await.unwrap());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn workspace_registry_client_checks_ownership_and_reads_full_pages() {
+    use core_domain::domains::wecom::{DUPLICATE, Registration, Registry as _, invalid};
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let wid = f.auth.wid;
+        let items = (0..65)
+            .map(|n| Registration {
+                bot: format!("bot-{n:03}-{}", "a".repeat(90)),
+                connector: format!("config-{n:03}"),
+                created_at: 1,
+                verified: true,
+            })
+            .collect();
+        let inventory = Inventory {
+            cut_id: db.cut,
+            cut_epoch: 1,
+            accounts: BTreeMap::from([(wid, items)]),
+        };
+        f.g.write(&call())
+            .await
+            .unwrap()
+            .install_wecom_inventory(&BTreeSet::from([wid]), &inventory)
+            .await
+            .unwrap();
+        let page = f.auth.verified(wid, "").await.unwrap();
+        assert_eq!(page.len(), 64);
+        assert_eq!(f.auth.verified(wid, &page[63].0).await.unwrap().len(), 1);
+        assert_eq!(f.auth.verified(db.wid, "").await, Err(CoreError::Forbidden));
+        assert_eq!(
+            f.auth.update(db.wid, "claim", "z", "app").await,
+            Err(CoreError::Forbidden)
+        );
+        assert_eq!(
+            f.auth.update(wid, "unknown", "z", "app").await,
+            Err(CoreError::Invalid)
+        );
+        for action in ["available", "claim", "verify", "held"] {
+            f.auth.update(wid, action, "z", "app").await.unwrap();
+        }
+        assert_eq!(
+            f.auth.update(wid, "available", "z", "other").await,
+            Err(invalid(DUPLICATE))
+        );
+        assert_eq!(
+            f.auth.verified(wid, "y").await.unwrap(),
+            [("z".into(), "app".into())]
+        );
+        f.auth.update(wid, "release", "z", "app").await.unwrap();
+        assert!(f.auth.verified(wid, "y").await.unwrap().is_empty());
+    })
+    .await
+}

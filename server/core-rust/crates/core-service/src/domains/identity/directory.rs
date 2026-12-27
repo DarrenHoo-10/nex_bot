@@ -36,30 +36,8 @@ impl WorkspaceAuth {
         op: &DirectoryOp,
         call: &Call,
     ) -> Result<Value> {
-        call.check()?;
-        let data = serde_json::to_vec(op).map_err(|_| CoreError::Invalid)?;
-        let mut env = envelope(
-            RouteTarget {
-                target: Target::Workspace,
-                wid: self.wid,
-            },
-            self.epoch,
-            Uuid::new_v4(),
-            session,
-            format!("POST {DIRECTORY}"),
-            DIRECTORY,
-        )?;
-        let (salt, path) = env.nonce.split_once('.').ok_or(CoreError::Busy)?;
-        env.nonce = format!("{salt}~directory~{}.{path}", hex(&sha(&data)));
-        let (raw, sig) = self.outgoing.sign(&env)?.encode();
-        let req = Request::post(DIRECTORY)
-            .header("host", "localhost")
-            .header("content-type", "application/json")
-            .header(ENVELOPE, raw)
-            .header(SIGNATURE, sig)
-            .body(Body::from(data))
-            .map_err(|_| CoreError::Busy)?;
-        tokio::select! {_=call.cancel.cancelled()=>Err(CoreError::Busy),r=tokio::time::timeout_at(call.deadline,self.send(req))=>r.map_err(|_|CoreError::Busy)?}
+        self.signed_json(services::Endpoint::Directory(session), op, call)
+            .await
     }
 }
 impl CallbackSink for WorkspaceAuth {

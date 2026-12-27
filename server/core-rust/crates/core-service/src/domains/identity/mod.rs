@@ -24,6 +24,7 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 mod directory;
+mod services;
 pub use directory::{ChangeReceiver, RemoteDirectory};
 mod avatar;
 mod ports;
@@ -286,11 +287,15 @@ async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let (mut client, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| CoreError::Busy)?;
+    let registry = request.uri().path() == services::REGISTRY;
     let receive = async move {
         let response = client
             .send_request(request)
             .await
             .map_err(|_| CoreError::Busy)?;
+        if registry && !response.status().is_success() {
+            return Err(services::registry_error(response).await);
+        }
         if !response.status().is_success() {
             return Err(if response.status().as_u16() == 401 {
                 CoreError::Unauthorized
@@ -298,7 +303,9 @@ async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 CoreError::Busy
             });
         }
-        let bytes = to_bytes(Body::new(response.into_body()), 4096)
+        // One verified inventory page may contain 64 escaped pairs of IDs.
+        let limit = if registry { 96 * 1024 } else { 4096 };
+        let bytes = to_bytes(Body::new(response.into_body()), limit)
             .await
             .map_err(|_| CoreError::Busy)?;
         let value: serde_json::Value =
