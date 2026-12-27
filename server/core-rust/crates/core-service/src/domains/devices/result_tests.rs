@@ -50,7 +50,7 @@ async fn large_device_receipt_stays_well_inside_the_write_limit() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        let (fixture, link) = pending_call(&store, &ctx, &f, &"a".repeat(64), "large").await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "large").await;
         let secret = "A".repeat(1023) + "B";
         add_mask(&store, &ctx, &f, &secret).await;
         let size = 35 * 1024 * 1024;
@@ -97,7 +97,7 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
-        let (fixture, link) = pending_call(&store, &ctx, &f, &"a".repeat(64), "rotated").await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "rotated").await;
         let data = json!({"text":"private-value"});
         let proof = ReceiptProof {
             id: "rotated",

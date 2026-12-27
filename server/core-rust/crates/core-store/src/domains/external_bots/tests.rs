@@ -263,7 +263,7 @@ impl Runtime<PgWrite> for Adapter {
             match v {
                 Lifecycle::Pair(info) => {
                     if info.rebind.is_none() {
-                        sqlx::query("INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'b','personal','local-owner','active',$1)").bind(info.name).execute(tx.connection()).await.map_err(db_error)?;
+                        sqlx::query("INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'b','local-owner','active',$1)").bind(info.name).execute(tx.connection()).await.map_err(db_error)?;
                     }
                     Ok(Some(Created {
                         id: "b".into(),
@@ -670,6 +670,49 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         tx.commit().await.expect("close");
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn external_wait_cannot_read_forgotten_summary_before_or_after_scrub() {
+    use crate::domains::conversations::fixture::Local;
+    isolated(|db|async move {
+        let key=VaultKey::from_root(&[9;32],None).unwrap();
+        let (grant,_,store)=seed(&db,"muse",&key).await;
+        let token=sha(get(&grant,"token").unwrap());
+        let bot=context(db.wid,Principal::ExternalBot("b".into())).await;
+        let owner=context(db.wid,Principal::User("local-owner".into())).await;
+        let fence=owner.claim(&store,&call()).await.unwrap();
+        let mut tx=store.write(&owner,&fence).await.unwrap();
+        let conv=tx.main_conversation("b").await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&store,&owner,&fence,&format!("INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at,workspace_id,result_summary)
+            VALUES(app.current_wid(),'t','b','local-owner','{conv}','succeeded',1,3,2,'personal','PRIVATE');
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+            SELECT app.current_wid(),'m'||i,'personal','b','local-owner',i,'assistant','message','PRIVATE','source'||i,'t',100,'{conv}'
+            FROM generate_series(1,65) i")).await;
+        let mut tx=store.write(&bot,&fence).await.unwrap();
+        assert_eq!(tx.external_task_wait(&token,"t").await.unwrap()["result"],"PRIVATE");
+        tx.commit().await.unwrap();
+        let mut tx=store.write(&owner,&fence).await.unwrap();
+        tx.revoke_chat("b",&["m1".into()],true,&Local).await.unwrap();
+        tx.commit().await.unwrap();
+        for pending in [true,false] {
+            let present:bool=sqlx::query_scalar("SELECT result_summary IS NOT NULL FROM app.tasks WHERE id='t'")
+                .fetch_one(&db.admin).await.unwrap();
+            assert_eq!(present,pending);
+            let mut tx=store.write(&bot,&fence).await.unwrap();
+            assert!(tx.external_task_wait(&token,"t").await.is_err());
+            tx.commit().await.unwrap();
+            if pending {
+                for _ in 0..4 {
+                    let mut tx=store.write(&owner,&fence).await.unwrap();
+                    let moved=tx.drain_erasure().await.unwrap();
+                    tx.commit().await.unwrap();
+                    if !moved {break}
+                }
+            }
+        }
+    }).await;
 }
 
 #[path = "review_tests.rs"]

@@ -24,7 +24,6 @@ function isKeptEntry(entry: Entry) {
 
 export class Bridge {
   private boundaries = new Map<string, { seq: number; ms: number }>();
-  private merged: string[] = [];
 
   boundary(id: string) {
     const entry = this.events.get(this.id(id));
@@ -325,7 +324,7 @@ export class Bridge {
         const first = this.boundary(details.sourceFirst), last = this.boundary(details.sourceLast);
         check(first && last && first.seq <= last.seq);
         this.append(item.id, { kind: "handover", payload: {
-          from: first.seq, through: last.seq, summary: item.summary, merged_summary_ids: [...this.merged],
+          from: first.seq, through: last.seq, summary: item.summary,
           source_first_id: this.id(details.sourceFirst), source_first_ms: first.ms,
           source_last_id: this.id(details.sourceLast), source_last_ms: last.ms,
           checkpoint: details.checkpoint, episode: details.episode, keep_from: this.id(item.firstKeptEntryId) } });
@@ -406,10 +405,6 @@ export class Bridge {
       case "snapshot": return event.invokeId ? this.pipe.request("Usage", this.usage(event), "Ack") : { saved: true };
       case "handover_context": {
         const coveredIds = event.coveredIds?.map(id => this.id(id)) ?? [];
-        this.merged = coveredIds.filter(id => {
-          const kind = this.events.get(id)?.kind;
-          return kind === "handover" || kind === "summary";
-        });
         return this.pipe.request("HandoverContext", { coveredIds }, "HandoverInfo");
       }
       case "handover_discard": return this.pipe.request("HandoverDiscard", undefined, "Ack");
@@ -417,13 +412,9 @@ export class Bridge {
         const { compactMode, firstEntry, lastEntry, startedAt, endedAt, gatheredAt, isEpisodeBoundary, contextTokens,
           originalTokens, text, invokeId, notesSnapshot, durationMs } = event;
         check(firstEntry && lastEntry);
-        const prepared = compactMode === "activate_prepared" ? this.config.preparedHandover : undefined;
-        if (prepared) this.merged = prepared.mergedSummaryIds;
         return this.pipe.request("Compact", { compactMode, firstEntry: this.id(firstEntry), lastEntry: this.id(lastEntry),
           startedAt: this.boundary(firstEntry)?.ms ?? startedAt, endedAt: this.boundary(lastEntry)?.ms ?? endedAt,
-          historyThrough: prepared?.historyThrough ?? this.state.checkpoint.through,
-          privacyEpoch: prepared?.privacyEpoch ?? this.state.checkpoint.privacy_epoch,
-          mergedSummaryIds: this.merged, gatheredAt, isEpisodeBoundary, contextTokens, originalTokens,
+          gatheredAt, isEpisodeBoundary, contextTokens, originalTokens,
           ...(compactMode === "record_failure" ? { failure: text } : { text }), invokeId, notesSnapshot, durationMs },
           compactMode === "activate" || compactMode === "activate_prepared" ? "Activated" : "Ack");
       }
