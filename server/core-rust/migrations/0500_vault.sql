@@ -24,7 +24,7 @@ CREATE INDEX vault_pending ON app.vault_requests(wid,expires_at) WHERE status='p
 CREATE INDEX vault_request_message ON app.vault_requests(wid,message_id,created_at DESC);
 CREATE INDEX vault_request_cli ON app.vault_requests(wid,cli_request_id,created_at DESC);
 CREATE INDEX vault_request_item ON app.vault_requests(wid,item_id);
-CREATE UNIQUE INDEX vault_request_tool_call ON app.vault_requests(wid,tool_call_id) WHERE tool_call_id IS NOT NULL;
+CREATE UNIQUE INDEX vault_request_tool_call ON app.vault_requests(wid,tool_call_id) WHERE tool_call_id IS NOT NULL AND tool_call_id <> '';
 CREATE TABLE app.vault_events (
   wid uuid REFERENCES control.workspace, id text NOT NULL, item_id text NOT NULL, actor text NOT NULL,
   action text NOT NULL CHECK(action IN ('create','update','rename','reveal','use','delete','restore','purge')),

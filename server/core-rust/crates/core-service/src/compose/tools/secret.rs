@@ -998,4 +998,60 @@ mod tests {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn vault_request_tool_call_index_excludes_empty_string() {
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let job = job_ctx(db.wid).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+                     VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at)
+                     VALUES(app.current_wid(),'c1','b1','local-owner','personal','Main','open',1);
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
+                     VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',1,1,9999999999999,'sess-1');
+                 INSERT INTO app.runtime_sessions(wid,id,conversation_id,bot_id,owner_user_id,workspace_id,storage_key,sdk_version,format_version,status,created_at)
+                     VALUES(app.current_wid(),'rs1','c1','b1','local-owner','personal','k1','1','1','active',1);
+                 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                     VALUES(app.current_wid(),'run1','t1','personal','local-owner','c1','b1','rs1',1,'w1','mc1',1,'gpt-test','active',1,NULL);
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,delivery_run) VALUES
+                     (app.current_wid(),'','t1','run1','personal','local-owner','c1','b1','rs1','e0','p0','secret.request','1','connector','b1','{}','{}',repeat('0',64),'executing',1,'run1'),
+                     (app.current_wid(),'tc-unique-1','t1','run1','personal','local-owner','c1','b1','rs1','e1','p1','secret.request','1','connector','b1','{}','{}',repeat('1',64),'executing',1,'run1');
+                 INSERT INTO app.vault_requests(wid,id,kind,scene,form_json,requester,tool_call_id,status,created_at,expires_at) VALUES
+                     (app.current_wid(),'empty-1','fill','x','{\"fields\":[]}'::jsonb,'bot:b1','','pending',1,9999999999999),
+                     (app.current_wid(),'empty-2','fill','x','{\"fields\":[]}'::jsonb,'bot:b1','','pending',1,9999999999999),
+                     (app.current_wid(),'null-1','fill','x','{\"fields\":[]}'::jsonb,'bot:b1',NULL,'pending',1,9999999999999),
+                     (app.current_wid(),'null-2','fill','x','{\"fields\":[]}'::jsonb,'bot:b1',NULL,'pending',1,9999999999999),
+                     (app.current_wid(),'real-1','fill','x','{\"fields\":[]}'::jsonb,'bot:b1','tc-unique-1','pending',1,9999999999999);",
+            )
+            .await;
+
+            let mut conn = db.admin.begin().await.unwrap();
+            sqlx::query("SELECT set_config('app.wid', $1::text, true)")
+                .bind(db.wid)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            let err = sqlx::query(
+                "INSERT INTO app.vault_requests(wid,id,kind,scene,form_json,requester,tool_call_id,status,created_at,expires_at)
+                 VALUES($1,'real-2','fill','x','{\"fields\":[]}'::jsonb,'bot:b1','tc-unique-1','pending',1,9999999999999)",
+            )
+            .bind(db.wid)
+            .execute(&mut *conn)
+            .await
+            .expect_err("non-empty duplicate tool_call_id must violate vault_request_tool_call");
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("23505")
+            );
+        })
+        .await;
+    }
 }
