@@ -508,6 +508,17 @@ impl Programs {
             .await
             .unwrap();
         let bot = bot["id"].as_str().unwrap();
+        let clients = get("/api/clients")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(clients["devices"].is_array());
+        assert!(!clients.to_string().contains("client_instance_hash"));
         eprintln!("FLOW login ok");
         let upload = post("/api/attachments")
             .json(&json!({"name":"ping.txt","botId":bot,"data":"cGluZw=="}))
