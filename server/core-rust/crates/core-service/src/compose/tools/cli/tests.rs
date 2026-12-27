@@ -185,7 +185,42 @@ impl ConfirmedCliSender for MockCliSender {
     }
 }
 
+#[derive(Default)]
+struct StockFixture(std::sync::OnceLock<(PgStore, WorkspaceContext, Uuid)>);
+impl CliStock for StockFixture {
+    fn active<'a>(
+        &'a self,
+        store: &'a PgStore,
+        job: &'a WorkspaceContext,
+        facts: &'a BotFinance,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            use core_store::ReadTx;
+            let (edge, authority, primary) = self.0.get().ok_or(CoreError::Forbidden)?;
+            let mut w = store.read(job).await?;
+            let wid = w.context().wid();
+            let binding = w.finance_session(&facts.session).await?;
+            drop(w);
+            if wid != *primary || facts.instance != "inst-1" || !facts.matches(&binding) {
+                return Err(CoreError::Forbidden);
+            }
+            // Replace only transport. Use the real G identity and revocation checks.
+            edge.read(authority)
+                .await?
+                .finance_active(
+                    wid,
+                    Some(&facts.session),
+                    binding["issuer"].as_str().ok_or(CoreError::Invalid)?,
+                    binding["subject"].as_str().ok_or(CoreError::Invalid)?,
+                )
+                .await
+                .map_err(|_| CoreError::Forbidden)
+        })
+    }
+}
+
 struct Harness {
+    stock: Arc<StockFixture>,
     db: Database,
     store: PgStore,
     job: WorkspaceContext,
@@ -200,9 +235,13 @@ struct Harness {
 impl Harness {
     async fn new(db: Database) -> Self {
         let store = db.store().await;
+        let wid = db.wid;
+        Self::with_store(db, store, wid).await
+    }
+    async fn with_store(db: Database, store: PgStore, wid: Uuid) -> Self {
         let auth = Arc::new(WorkspaceAuth {
             store: store.clone(),
-            wid: db.wid,
+            wid,
             epoch: 1,
             incoming: Key::new(&[1; 32]).unwrap(),
             outgoing: Key::new(&[2; 32]).unwrap(),
@@ -253,8 +292,10 @@ impl Harness {
         )
         .unwrap();
         let sender = MockCliSender::new(store.clone(), job.clone(), cipher.clone(), hub.clone());
+        let stock = Arc::new(StockFixture::default());
         registry
             .bind(Services {
+                stock: Some(stock.clone()),
                 store: store.clone(),
                 job: job.clone(),
                 workspace: workspace_arc.clone(),
@@ -284,6 +325,7 @@ impl Harness {
         tx.cli_link("dev-1", socket).await.unwrap();
         tx.commit().await.unwrap();
         Self {
+            stock,
             db,
             store,
             job,
@@ -469,6 +511,9 @@ impl Harness {
         session: &str,
         op: &Operation,
     ) -> Result<Value> {
+        if op.action == "cli.list" {
+            return super::list(self.registry.services()?, op, &call()).await;
+        }
         let fence = self.job.claim(&self.store, &call()).await?;
         let mut tx = self.store.write(&self.job, &fence).await?;
         let caller = tx.tool_caller(&op.task).await?;
@@ -535,7 +580,11 @@ async fn cli_read_uses_only_the_scoped_page_and_strips_private_context() {
 #[tokio::test]
 async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
     isolated(|db| async move {
-        let h = Harness::new(db).await;
+        // G and W own independent authorities in the same isolated fixture.
+        let primary:Uuid=sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
+            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        let workspace=db.other.clone();
+        let h = Harness::with_store(db,workspace,primary).await;
         h.seed_bot("bot-a", "Alpha", "conv-a").await;
         h.seed_bot("bot-b", "Beta", "conv-b").await;
         h.seed_sessions(
@@ -618,7 +667,8 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             VALUES(app.current_wid(),'grp-a','bot-a','conv-a',0)").await;
         assert_eq!(h.run_local("bot-a","conv-a","owner-sess",&priv_op).await.unwrap_err(),CoreError::Forbidden);
 
-        // An unprojected or revoked finance session cannot use the device.
+        // W does not project a native user session for Stock. An old local
+        // grant by itself is insufficient until the authority confirms it.
         h.seed(
             "INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,url,transport,created_at)
              VALUES(app.current_wid(),'conn-f','personal','local-owner','stock-finance','Stock','https://fixture.invalid','http',1);
@@ -645,14 +695,42 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             h.run_local("bot-fin", "conv-fin", "fin-sess", &fin_op).await.unwrap_err(),
             CoreError::Forbidden
         );
-        h.seed("INSERT INTO app.user_sessions VALUES(app.current_wid(),'fin-sess','personal','local-owner','native-v1',9999999999999,NULL,1);
+        let edge=h.db.edge_store().await;
+        let authority=core_store::test_support::workspace(h.db.wid,1).0;
+        let fence=authority.claim(&edge,&call()).await.unwrap();
+        h.db.seed(&edge,&authority,&fence,"INSERT INTO control.users(wid,id,display_name,status,created_at)
+             VALUES(app.current_wid(),'local-owner','owner','active',1);
+             INSERT INTO control.workspaces(wid,id,core_id,owner_user_id,name,status,created_at)
+             VALUES(app.current_wid(),'personal','co','local-owner','workspace','active',1);
+             INSERT INTO control.memberships(wid,workspace_id,user_id,status,created_at)
+             VALUES(app.current_wid(),'personal','local-owner','active',1);
+             INSERT INTO control.external_identities(wid,id,user_id,protocol,issuer,subject,status,created_at)
+             VALUES(app.current_wid(),'ext','local-owner','native-v1','test','owner','active',1);
+             INSERT INTO control.identity_provider VALUES(app.current_wid(),1,'nex-user','test','issuer','ext',true,1);").await;
+        let mut tx=edge.write(&authority,&fence).await.unwrap();
+        tx.finance_begin("synthetic-code","fin-sess").await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx=edge.write(&authority,&fence).await.unwrap();
+        tx.finance_issue("fin-sess",&hash("synthetic-session"),&json!({"issuer":"test","subject":"owner","expiresAt":9999999999999_i64}),primary).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(h.stock.0.set((edge.clone(),authority.clone(),primary)).is_ok());
+        h.seed("DO $$ BEGIN IF EXISTS (SELECT FROM app.user_sessions WHERE id='fin-sess') THEN RAISE EXCEPTION 'unexpected native projection'; END IF; END $$;
             INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at)
               VALUES(app.current_wid(),'d-fin','bot-fin','dev-1:pi:priv','conv-fin','private','running',1,1,1);").await;
         let allowed=h.run_local("bot-fin","conv-fin","fin-sess",&fin_op).await.unwrap();
         assert_eq!(allowed["total"],1);
         let status=h.seed_task_and_call("bot-fin","conv-fin","task-fin","fin-sess","call-fin-status","cli.status",&json!({"action":"cli.status"}),Some("owner")).await;
         assert_eq!(h.run_local("bot-fin","conv-fin","fin-sess",&status).await.unwrap()["dispatches"],json!([]));
-        h.seed("UPDATE app.user_sessions SET revoked_at=1 WHERE id='fin-sess'").await;
+        // The signed Stock session is inherited from the verified origin task.
+        h.seed("INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'bot-fin','local-owner') ON CONFLICT DO NOTHING;
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,status) VALUES(app.current_wid(),'fin-job','bot-fin','local-owner','personal','open');
+            INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at) VALUES(app.current_wid(),'job-fin','bot-fin','fin-job','task-fin','label','{}','job-key',1)").await;
+        let child=h.seed_task_and_call("bot-fin","fin-job","task-job","job-session","job-list","cli.list",&json!({"action":"cli.list"}),Some("job")).await;
+        assert!(matches!(h.registry.dispatch(&child,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Succeeded));
+        h.seed("UPDATE app.personal_connectors SET enabled=0 WHERE id='conn-f'").await;
+        assert!(matches!(h.registry.dispatch(&child,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        h.seed("UPDATE app.personal_connectors SET enabled=1 WHERE id='conn-f'").await;
+        h.db.seed(&edge,&authority,&fence,"UPDATE control.user_sessions SET revoked_at=2 WHERE id='fin-sess' AND protocol='local'").await;
         assert_eq!(h.run_local("bot-fin","conv-fin","fin-sess",&fin_op).await.unwrap_err(),CoreError::Forbidden);
     })
     .await;

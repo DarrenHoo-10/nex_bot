@@ -203,21 +203,23 @@ async fn send_confirmed_and_wait(
 }
 
 async fn load_call_info(services: &Services, op: &Operation, call: &Call) -> Result<BotCallInfo> {
+    let proof = super::finance_proof(services, op, call).await?;
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
     tx.lock_workflow().await?;
-    let result = locked_call(services, &mut tx, op, None).await;
+    let result = locked_call(services, &mut tx, op, None, proof.as_ref()).await;
     if matches!(result, Ok(_) | Err(CoreError::Cli { .. })) {
         tx.commit().await?;
     }
     result
 }
 
-async fn locked_call(
+pub(super) async fn locked_call(
     services: &Services,
     tx: &mut core_store::postgres::PgWrite,
     op: &Operation,
     prior: Option<&BotCallInfo>,
+    proof: Option<&super::BotFinance>,
 ) -> Result<BotCallInfo> {
     let stored = tx.operation(&op.call_id).await?;
     if stored.task != op.task
@@ -230,9 +232,10 @@ async fn locked_call(
         return Err(CoreError::Forbidden);
     }
     let port = services.workspace.bridge();
-    let info = tx.team_bot_call_info(&port, &op.call_id).await?;
+    let info = tx.team_bot_call_info(&port, &op.call_id, proof).await?;
     if prior.is_some_and(|old| {
         old.group_id != info.group_id
+            || old.finance.as_ref() != proof
             || old.bot_id != info.bot_id
             || old.conversation_id != info.conversation_id
             || old.session_id != info.session_id
@@ -242,12 +245,12 @@ async fn locked_call(
         return Err(CoreError::Forbidden);
     }
     let input = Value::Object(op.args.clone());
-    let target = if op.action == "cli.start" {
+    let target = if matches!(op.action.as_str(), "cli.start" | "cli.list") {
         input["deviceId"]
             .as_str()
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .unwrap_or("cli.start")
+            .unwrap_or(&op.action)
     } else {
         session_key(input["key"].as_str().ok_or(CoreError::Invalid)?)
             .ok_or(CoreError::Invalid)?
@@ -469,6 +472,10 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
         };
         let actor = format!("bot:{}", info.bot_id);
         let timeout_ms: i64 = 30_000;
+        let proof = match super::finance_proof(services, op, call).await {
+            Ok(p) => p,
+            Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
+        };
         let fence = services.job.claim(&services.store, call).await?;
         let mut tx = services.store.write(&services.job, &fence).await?;
         tx.lock_workflow().await?;
@@ -479,7 +486,7 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
                 Some("paused"),
             ));
         }
-        if let Err(e) = locked_call(services, &mut tx, op, Some(&info)).await {
+        if let Err(e) = locked_call(services, &mut tx, op, Some(&info), proof.as_ref()).await {
             if matches!(e, CoreError::Cli { .. }) {
                 tx.commit().await?;
             }
@@ -865,9 +872,10 @@ async fn deliver_bot_effect(
             if let Some((media,info,op))=prompt {
                 services.hub.register_images(&prepared.frame["args"]).await?;
                 if !media.ids.is_empty() || !media.existing.is_empty(){
+                    let proof=super::finance_proof(services,op,call).await?;
                     let mut tx=services.store.write(&services.job,&fence).await?;
                     tx.lock_workflow().await?;
-                    locked_call(services,&mut tx,op,Some(info)).await?;
+                    locked_call(services,&mut tx,op,Some(info),proof.as_ref()).await?;
                     tx.team_cli_device(&prepared.device,prepared.socket).await?;
                     media.check(&mut tx,info,scope.session).await?;
                     tx.commit().await?;
@@ -989,10 +997,14 @@ pub(super) async fn send_or_review(
     let live_session = &live["sessions"][key];
     let live_waiting = live_session["state"] == "waiting";
     let turn = live_session["turn"].as_i64().unwrap_or(0);
+    let proof = match super::finance_proof(services, op, call).await {
+        Ok(p) => p,
+        Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
+    };
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
     tx.lock_workflow().await?;
-    let current = match locked_call(services, &mut tx, op, Some(&info)).await {
+    let current = match locked_call(services, &mut tx, op, Some(&info), proof.as_ref()).await {
         Ok(i) => i,
         Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
     };
@@ -1125,10 +1137,14 @@ pub(super) async fn approve(services: &Services, op: &Operation, call: &Call) ->
     };
     let key = args["key"].as_str().unwrap_or("");
     let verdict = args["verdict"].as_str().unwrap_or("");
+    let proof = match super::finance_proof(services, op, call).await {
+        Ok(p) => p,
+        Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
+    };
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
     tx.lock_workflow().await?;
-    if let Err(e) = locked_call(services, &mut tx, op, Some(&info)).await {
+    if let Err(e) = locked_call(services, &mut tx, op, Some(&info), proof.as_ref()).await {
         return Ok(error_to_dispatch(&op.call_id, e));
     }
     let paused = tx.cli_paused().await?;
@@ -1198,10 +1214,14 @@ pub(super) async fn interrupt(
             ));
         }
     };
+    let proof = match super::finance_proof(services, op, call).await {
+        Ok(p) => p,
+        Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
+    };
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
     tx.lock_workflow().await?;
-    if let Err(e) = locked_call(services, &mut tx, op, Some(&info)).await {
+    if let Err(e) = locked_call(services, &mut tx, op, Some(&info), proof.as_ref()).await {
         return Ok(error_to_dispatch(&op.call_id, e));
     }
     let port = services.workspace.bridge();

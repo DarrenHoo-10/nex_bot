@@ -54,6 +54,41 @@ pub(super) struct Services {
     pub bots: Arc<domains::teams::BotTeams>,
     pub cli_sender: Arc<dyn ConfirmedCliSender>,
     pub files: Arc<domains::attachments::Files>,
+    pub stock: Option<Arc<dyn CliStock>>,
+}
+
+pub(super) trait CliStock: Send + Sync {
+    fn active<'a>(
+        &'a self,
+        store: &'a PgStore,
+        job: &'a WorkspaceContext,
+        facts: &'a core_store::domains::teams::BotFinance,
+    ) -> Pending<'a, ()>;
+}
+
+impl CliStock for std::sync::Weak<domains::finance::Finance> {
+    fn active<'a>(
+        &'a self,
+        store: &'a PgStore,
+        job: &'a WorkspaceContext,
+        facts: &'a core_store::domains::teams::BotFinance,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let finance = self.upgrade().ok_or(CoreError::Forbidden)?;
+            if finance.stock.instance != facts.instance {
+                return Err(CoreError::Forbidden);
+            }
+            // Reuse D21's G owner/session check and delegation verifier.
+            // Neither the token nor authorization comes from tool arguments.
+            let verified = finance
+                .verify_session(store, job, &facts.session, false)
+                .await?;
+            if !facts.matches(&verified) {
+                return Err(CoreError::Forbidden);
+            }
+            Ok(())
+        })
+    }
 }
 
 type Local = for<'a> fn(&'a Workspace, &'a mut PgWrite, ToolContext<'a>) -> Pending<'a, Value>;

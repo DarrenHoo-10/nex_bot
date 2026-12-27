@@ -13,7 +13,67 @@ use std::collections::{HashMap, HashSet};
 pub const WAITING_SESSION_ERROR: &str =
     "该会话正在等待用户处理授权或提问，请先让用户在 Agent 区处理后再继续";
 
+/// A lookup key and a comparison stamp, never the bearer or the lease.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BotFinance {
+    pub session: String,
+    pub instance: String,
+    stamp: String,
+    version: i64,
+}
+impl BotFinance {
+    pub fn matches(&self, binding: &V) -> bool {
+        self.stamp == core_domain::legacy_digest::hash(&binding.to_string())
+    }
+}
+impl<M: Send> PgTx<M> {
+    pub async fn bot_finance(&mut self, task: &str) -> Result<Option<BotFinance>> {
+        let caller = self.tool_caller(task).await?;
+        if caller.source != Source::Finance {
+            return Ok(None);
+        }
+        if caller.external || caller.channel.is_some() || caller.role == Origin::Group {
+            return Err(CoreError::Forbidden);
+        }
+        self.bot_finance_lineage(task).await.map(Some)
+    }
+
+    // Use the same verified parent walk as tool_caller. A job or delegated
+    // child may have a different internal session. Conflicting roots fail closed.
+    async fn bot_finance_lineage(&mut self, task: &str) -> Result<BotFinance> {
+        let ids = crate::domains::runtime::bridge::channel_tasks(self, task, true).await?;
+        let sessions:Vec<String>=sqlx::query_scalar("SELECT DISTINCT f.session_id
+            FROM app.tasks t JOIN app.stock_finance_sessions f ON (f.wid,f.session_id)=(t.wid,t.authorized_session_id)
+            WHERE t.wid=app.current_wid() AND t.id=ANY($1)")
+            .bind(&ids).fetch_all(self.connection()).await.map_err(db_error)?;
+        let [session] = sessions.as_slice() else {
+            return Err(CoreError::Forbidden);
+        };
+        let origin:Option<(String,i64)>=sqlx::query_as("SELECT b.instance_id,c.version
+            FROM app.stock_finance_sessions f JOIN app.stock_finance_bindings b USING(wid,instance_id,grant_id)
+            JOIN app.personal_connectors c ON (c.wid,c.id)=(b.wid,b.connector_id)
+            WHERE f.wid=app.current_wid() AND f.session_id=$1 AND f.session_id<>'desktop-owner' AND f.history_active
+              AND b.expires_at>$2 AND btrim(f.lease)<>'' AND btrim(b.lease)<>'' AND btrim(b.grant_id)<>''
+              AND c.kind='stock-finance' AND c.enabled=1 AND c.owner_user_id='local-owner' AND c.workspace_id='personal'
+              AND NOT EXISTS(SELECT FROM app.user_sessions s WHERE (s.wid,s.id)=(f.wid,f.session_id) AND s.protocol='native-v1')
+              AND NOT EXISTS(SELECT FROM app.tasks t WHERE t.wid=f.wid AND t.id=ANY($3) AND
+               (t.workspace_id<>'personal' OR t.owner_user_id<>'local-owner' OR t.authorized_session_id='external-bot'
+                OR EXISTS(SELECT FROM app.memory_forgotten_tasks g WHERE (g.wid,g.task_id)=(t.wid,t.id))
+                OR EXISTS(SELECT FROM app.chat_erase_batch a WHERE a.wid=t.wid AND a.kind='task' AND t.id=ANY(a.ids))))")
+            .bind(session).bind(self.team_time().await?).bind(&ids).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let (instance, version) = origin.ok_or(CoreError::Forbidden)?;
+        let binding = self.finance_session(session).await?;
+        Ok(BotFinance {
+            session: session.clone(),
+            instance,
+            version,
+            stamp: core_domain::legacy_digest::hash(&binding.to_string()),
+        })
+    }
+}
+
 pub struct BotCallInfo {
+    pub finance: Option<BotFinance>,
     pub bot_id: String,
     pub bot_name: String,
     pub conversation_id: String,
@@ -74,6 +134,7 @@ impl PgWrite {
         session: &str,
         action: &str,
         in_group: bool,
+        proof: Option<&BotFinance>,
     ) -> Result<bool> {
         let caller = self.tool_caller(task).await?;
         if caller.source == Source::Group && action == "cli.approve" {
@@ -95,26 +156,11 @@ impl PgWrite {
         {
             return Err(CoreError::Forbidden);
         }
-        if caller.source == Source::Finance
-            && (caller.channel.is_some()
-                || self.projected_version(session).await?.is_none()
-                || !sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(
-                  SELECT FROM app.stock_finance_sessions f
-                  JOIN app.stock_finance_bindings b USING(wid,instance_id,grant_id)
-                  JOIN app.personal_connectors c ON (c.wid,c.id)=(b.wid,b.connector_id)
-                  JOIN app.tasks t ON (t.wid,t.authorized_session_id)=(f.wid,f.session_id)
-                  WHERE f.wid=app.current_wid() AND t.id=$1 AND f.session_id=$2 AND f.history_active
-                    AND c.kind='stock-finance' AND c.enabled=1 AND c.owner_user_id='local-owner'
-                    AND c.workspace_id='personal' AND b.expires_at>$3)",
-                )
-                .bind(task)
-                .bind(session)
-                .bind(self.team_time().await?)
-                .fetch_one(self.connection())
-                .await
-                .map_err(db_error)?)
-        {
+        if caller.source == Source::Finance {
+            if caller.channel.is_some() || proof != Some(&self.bot_finance_lineage(task).await?) {
+                return Err(CoreError::Forbidden);
+            }
+        } else if proof.is_some() {
             return Err(CoreError::Forbidden);
         }
         Ok(caller.public)
@@ -135,6 +181,7 @@ impl PgWrite {
         &mut self,
         port: &(dyn groups::Runtime<PgWrite> + 'static),
         call_id: &str,
+        proof: Option<&BotFinance>,
     ) -> Result<BotCallInfo> {
         trusted(self.context())?;
         self.lock_workflow().await?;
@@ -158,10 +205,10 @@ impl PgWrite {
              JOIN app.conversations v ON (v.wid,v.id,v.bot_id,v.owner_user_id,v.workspace_id)
                 =(t.wid,t.conversation_id,t.bot_id,t.owner_user_id,t.workspace_id)
              JOIN app.users u ON (u.wid,u.id)=(t.wid,t.owner_user_id) AND u.status='active'
-             JOIN app.memberships m ON (m.wid,m.user_id,m.workspace_id)=(t.wid,t.owner_user_id,t.workspace_id) AND m.status='active'
              JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
              LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id,j.bot_id)=(t.wid,t.conversation_id,t.bot_id)
              WHERE c.wid=app.current_wid() AND c.id=$1 AND c.retention_stage=0 AND NOT c.interrupted
+               AND NOT EXISTS(SELECT FROM app.memberships m WHERE (m.wid,m.user_id,m.workspace_id)=(t.wid,t.owner_user_id,t.workspace_id) AND m.status<>'active')
                AND t.workspace_id='personal' AND (c.workspace_id,c.owner_user_id)=(t.workspace_id,t.owner_user_id)
                AND l.owner_epoch=$2 AND l.deadline_ms>floor(extract(epoch FROM clock_timestamp())*1000)::bigint
                AND r.status='active' AND r.ended_at IS NULL AND x.status='active'
@@ -184,7 +231,13 @@ impl PgWrite {
         let session_id = s(&row, "sessionId").to_owned();
         let group_id = self.bot_group_origin(port, &task_id).await?;
         let public_topic = self
-            .bot_audience(&task_id, &session_id, s(&row, "action"), group_id.is_some())
+            .bot_audience(
+                &task_id,
+                &session_id,
+                s(&row, "action"),
+                group_id.is_some(),
+                proof,
+            )
             .await?;
         // Do not rebuild or upload media to answer a replay. A previously
         // staged but unclaimed effect still needs the normal claim checks.
@@ -206,6 +259,7 @@ impl PgWrite {
         let defaults = self.team_defaults().await?;
         let team_settings = self.team_settings().await?;
         Ok(BotCallInfo {
+            finance: proof.cloned(),
             bot_id: s(&row, "botId").to_owned(),
             bot_name: s(&row, "botName").to_owned(),
             conversation_id,
@@ -290,6 +344,7 @@ impl PgWrite {
         task: &str,
         session_id: &str,
         device_filter: Option<&str>,
+        proof: Option<&BotFinance>,
     ) -> Result<BotListScope> {
         trusted(self.context())?;
         self.lock_workflow().await?;
@@ -304,7 +359,7 @@ impl PgWrite {
             return Err(invalid(reason));
         }
         let group_id = self.bot_group_origin(port, task).await?;
-        self.bot_audience(task, session_id, "cli.list", group_id.is_some())
+        self.bot_audience(task, session_id, "cli.list", group_id.is_some(), proof)
             .await?;
         let keys: Vec<String> = if let Some(group) = group_id.as_deref() {
             sqlx::query_scalar(

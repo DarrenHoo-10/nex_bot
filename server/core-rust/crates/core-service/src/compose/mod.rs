@@ -528,6 +528,9 @@ async fn compose(
                 .clone(),
             bots: state.service()?,
             files: state.service()?,
+            stock: state
+                .optional_service::<domains::finance::Finance>()
+                .map(|f| Arc::new(Arc::downgrade(&f)) as Arc<dyn tools::CliStock>),
             cli_sender: Arc::new(Arc::downgrade(
                 &state.service::<domains::devices::Gateway>()?,
             )),

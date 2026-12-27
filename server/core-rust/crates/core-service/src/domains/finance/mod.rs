@@ -213,7 +213,7 @@ impl Finance {
         )?;
         Ok(Some(verified))
     }
-    async fn verify_session(
+    pub(crate) async fn verify_session(
         &self,
         db: &PgStore,
         ctx: &WorkspaceContext,

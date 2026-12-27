@@ -532,7 +532,7 @@ mod batch;
 mod bot_approvals;
 mod bot_tools;
 mod bots;
-pub use bot_tools::{BotCallInfo, BotListDevice, BotListScope, BotStatusItem};
+pub use bot_tools::{BotCallInfo, BotFinance, BotListDevice, BotListScope, BotStatusItem};
 pub use effects::Work;
 mod cards;
 mod closure;

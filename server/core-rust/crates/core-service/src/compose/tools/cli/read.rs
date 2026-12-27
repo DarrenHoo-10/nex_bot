@@ -25,6 +25,7 @@ async fn scope(
     op: &Operation,
     args: &Value,
     key: &str,
+    proof: Option<&BotFinance>,
 ) -> Result<Option<String>> {
     tx.lock_workflow().await?;
     let stored = tx.operation(&op.call_id).await?;
@@ -40,7 +41,7 @@ async fn scope(
         return Err(CoreError::Forbidden);
     }
     let port = services.workspace.bridge();
-    let info = tx.team_bot_call_info(&port, &op.call_id).await?;
+    let info = tx.team_bot_call_info(&port, &op.call_id, proof).await?;
     if let ToolPermission::ConsentRequired(reason) = tx
         .check_group_tool(&port, &info.task_id, "cli.read", args)
         .await?
@@ -65,9 +66,10 @@ async fn read(services: &Services, op: &Operation, call: &Call) -> Result<Value>
     let args = Value::Object(op.args.clone());
     args::validate_cli_tool_args("cli.read", &args)?;
     let key = args["key"].as_str().ok_or(CoreError::Invalid)?;
+    let proof = finance_proof(services, op, call).await?;
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
-    let group = scope(services, &mut tx, op, &args, key).await?;
+    let group = scope(services, &mut tx, op, &args, key, proof.as_ref()).await?;
     tx.commit().await?;
 
     // D25 uses the live query lane and falls back to its current cached page
@@ -77,8 +79,11 @@ async fn read(services: &Services, op: &Operation, call: &Call) -> Result<Value>
         .bot_items(key, args["before"].as_str(), call)
         .await?;
     call.check()?;
+    if finance_proof(services, op, call).await? != proof {
+        return Err(CoreError::Forbidden);
+    }
     let mut tx = services.store.write(&services.job, &fence).await?;
-    if scope(services, &mut tx, op, &args, key).await? != group {
+    if scope(services, &mut tx, op, &args, key, proof.as_ref()).await? != group {
         return Err(CoreError::Forbidden);
     }
     let masks = tx.vault_masks(&services.workspace.vault).await?;
