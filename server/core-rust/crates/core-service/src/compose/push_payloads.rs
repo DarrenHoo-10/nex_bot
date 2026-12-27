@@ -2594,4 +2594,164 @@ mod tests {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn cli_mobile_notify_filters_dispatches_detached_segments_and_team_bot_fork_ops() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (job, _) = workspace(db.wid, 1);
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let cipher = WorkspaceCipher::from_root(&[13; 32], None).unwrap();
+            let vault = VaultKey::from_root(&[13; 32], None).unwrap();
+            let now = now_ms();
+            let exp = now + 600_000;
+            let req_summary = cipher.encrypt_json(&json!({"summary": "执行操作"})).unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,created_at)
+                       VALUES(app.current_wid(),'b1','personal','local-owner','active','助手',1);
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                       VALUES(app.current_wid(),'dev1','personal','local-owner','开发机','macos','1','bound','[]',1,1,'66666666-6666-6666-6666-666666666666');
+                     INSERT INTO app.cli_links(wid,device_id,socket)
+                       VALUES(app.current_wid(),'dev1','66666666-6666-6666-6666-666666666666');
+                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at) VALUES
+                       (app.current_wid(),'dev1:pi:root','dev1','pi','root','','/src','主会话','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:disp','dev1','pi','disp','','/src','派发会话','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:oldseg','dev1','pi','oldseg','','/src','离队旧段','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:teamop','dev1','pi','teamop','','/src','团队启动','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:botop','dev1','pi','botop','','/src','助手启动','waiting',{now},1,{now}),
+                       (app.current_wid(),'dev1:pi:forkop','dev1','pi','forkop','','/src','分叉启动','waiting',{now},1,{now});
+                     INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,kind,created_at,updated_at)
+                       VALUES(app.current_wid(),'wb-main','dev1:pi:root','dev1','pi','main',1,1);
+                     INSERT INTO app.cli_agent_workbench_segments(wid,workbench_id,seq,session_key,account_name,transition,created_at) VALUES
+                       (app.current_wid(),'wb-main',1,'dev1:pi:oldseg','a1','initial',1),
+                       (app.current_wid(),'wb-main',2,'dev1:pi:root','a2','handoff',2);
+                     INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at)
+                       VALUES(app.current_wid(),'bd-1','b1','dev1:pi:disp','后台派发','running',{now},{now},{now});
+                     INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at) VALUES
+                       (app.current_wid(),'op-root','dev1','dev1:pi:root','start','{{\"forkFrom\":null}}','succeeded','user',1),
+                       (app.current_wid(),'op-team','dev1','dev1:pi:teamop','start','{{}}','succeeded','team:run-1',1),
+                       (app.current_wid(),'op-bot','dev1','dev1:pi:botop','start','{{}}','succeeded','bot:b1',1),
+                       (app.current_wid(),'op-fork','dev1','dev1:pi:forkop','start','{{\"forkFrom\":\"dev1:pi:root\"}}','succeeded','user',1);
+                     INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at) VALUES
+                       (app.current_wid(),'c-root','dev1:pi:root','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-disp','dev1:pi:disp','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-oldseg','dev1:pi:oldseg','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-teamop','dev1:pi:teamop','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-botop','dev1:pi:botop','permission','read','{req_summary}','pending',{now},{exp}),
+                       (app.current_wid(),'c-forkop','dev1:pi:forkop','permission','read','{req_summary}','pending',{now},{exp});"
+                ),
+            )
+            .await;
+
+            let token = "ee".repeat(32);
+            let live_token = "ff".repeat(32);
+            let version = Uuid::new_v4();
+            let reg = Registration::parse(
+                &json!({
+                    "token": token,
+                    "activityToken": live_token,
+                    "activityBotEnabled": false,
+                    "activityCliEnabled": true,
+                    "platform": "ios",
+                    "environment": "sandbox",
+                    "bundleId": "cn.example.app",
+                    "cliEnabled": true,
+                    "replyMode": "all"
+                }),
+                "cn.example.app",
+            )
+            .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            tx.register_push("sess-1", &client(), &reg, &cipher, version)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            let reader = Authoritative::new(store.clone(), cipher, vault);
+            let sounds = Sounds::default();
+            let base = PushRef {
+                channel: Channel::Apns,
+                version,
+                digest: hash(&token),
+                event: String::new(),
+                expires_ms: exp,
+            };
+
+            // Positive control: active root session (even with forkFrom: null) renders card & Live Activity.
+            assert!(
+                reader
+                    .current(
+                        &job,
+                        &PushRef {
+                            event: "card:c-root".into(),
+                            ..base.clone()
+                        },
+                        "sess-1",
+                        &sounds,
+                        &call(),
+                    )
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            // Dispatched, detached-segment, team-started, bot-started, and forked sessions are all blocked.
+            for card in [
+                "card:c-disp",
+                "card:c-oldseg",
+                "card:c-teamop",
+                "card:c-botop",
+                "card:c-forkop",
+            ] {
+                assert!(
+                    reader
+                        .current(
+                            &job,
+                            &PushRef {
+                                event: card.into(),
+                                ..base.clone()
+                            },
+                            "sess-1",
+                            &sounds,
+                            &call(),
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{card} must be blocked by mobile-notify rules"
+                );
+            }
+
+            let act = reader
+                .current(
+                    &job,
+                    &PushRef {
+                        channel: Channel::Activity,
+                        version,
+                        digest: hash(&live_token),
+                        event: "live:update:0".into(),
+                        expires_ms: exp,
+                    },
+                    "sess-1",
+                    &sounds,
+                    &call(),
+                )
+                .await
+                .unwrap()
+                .expect("activity renders root only");
+            let act_json: Value = serde_json::from_str(&act.body).unwrap();
+            let items = act_json["aps"]["content-state"]["items"]
+                .as_array()
+                .unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["key"], "dev1:pi:root");
+        })
+        .await;
+    }
 }

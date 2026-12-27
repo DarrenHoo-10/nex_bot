@@ -251,7 +251,16 @@ impl<M: Send> PgTx<M> {
                AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
                  WHERE w.wid=s.wid AND w.session_key=s.key
                    AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
-               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)",
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments seg
+                 JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(seg.wid,seg.workbench_id)
+                 WHERE seg.wid=s.wid AND seg.session_key=s.key AND w.session_key IS DISTINCT FROM s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_ops o
+                 WHERE o.wid=s.wid AND o.session_key=s.key AND o.op='start' AND o.status='succeeded'
+                   AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
+                        OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
+               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
+                 AND bd.status IN ('running','reviewing','needs_user'))",
         )
         .bind(wid)
         .bind(card_id)
@@ -295,7 +304,14 @@ impl<M: Send> PgTx<M> {
                AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
                  WHERE w.wid=s.wid AND w.session_key=s.key
                    AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments seg
+                 JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(seg.wid,seg.workbench_id)
+                 WHERE seg.wid=s.wid AND seg.session_key=s.key AND w.session_key IS DISTINCT FROM s.key)
                AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_ops o
+                 WHERE o.wid=s.wid AND o.session_key=s.key AND o.op='start' AND o.status='succeeded'
+                   AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
+                        OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
                AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
                  AND (bd.status IN ('running','reviewing','needs_user')
                       OR (bd.created_at<=$3 AND bd.updated_at>=$3)))",
@@ -595,7 +611,14 @@ impl<M: Send> PgTx<M> {
                AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
                  WHERE w.wid=s.wid AND w.session_key=s.key
                    AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments seg
+                 JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(seg.wid,seg.workbench_id)
+                 WHERE seg.wid=s.wid AND seg.session_key=s.key AND w.session_key IS DISTINCT FROM s.key)
                AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_ops o
+                 WHERE o.wid=s.wid AND o.session_key=s.key AND o.op='start' AND o.status='succeeded'
+                   AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
+                        OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
                AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
                  AND bd.status IN ('running','reviewing','needs_user'))
              ORDER BY s.last_activity_at DESC, s.key
