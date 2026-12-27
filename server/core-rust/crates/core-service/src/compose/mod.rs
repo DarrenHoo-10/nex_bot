@@ -527,6 +527,7 @@ async fn compose(
                 .as_ref()
                 .clone(),
             bots: state.service()?,
+            files: state.service()?,
             cli_sender: Arc::new(Arc::downgrade(
                 &state.service::<domains::devices::Gateway>()?,
             )),

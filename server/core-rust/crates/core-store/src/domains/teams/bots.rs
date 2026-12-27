@@ -411,6 +411,19 @@ impl PgWrite {
         scope: &BotScope<'_>,
         a: &V,
     ) -> Result<V> {
+        self.team_bot_tool_body(cipher, port, scope, a, None).await
+    }
+
+    /// Compare the original arguments to the tool ledger. Only the privately
+    /// prepared prompt is staged in the encrypted effect.
+    pub async fn team_bot_tool_body(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        port: &dyn BotInputs<PgWrite>,
+        scope: &BotScope<'_>,
+        a: &V,
+        prepared: Option<(&str, usize)>,
+    ) -> Result<V> {
         self.lock_workflow().await?;
         let now = self.team_time().await?;
         trusted(self.context())?;
@@ -483,7 +496,7 @@ impl PgWrite {
             session
         );
         let title = field(a, &["title"], 40);
-        let text = s(a, "text").trim();
+        let text = prepared.map_or_else(|| s(a, "text"), |v| v.0).trim();
         if !title.is_empty() && (a.get("dispatchId").is_some() || !verdict.is_empty()) {
             return Err(invalid("新派活不能指定 dispatchId"));
         }
@@ -688,6 +701,14 @@ impl PgWrite {
                     scope.base_ended_at,
                     task
                 );
+            }
+            if let Some((_, count)) = prepared
+                && count > 0
+            {
+                if call["group"].is_string() {
+                    return Err(CoreError::Forbidden);
+                }
+                output["attachedImages"] = json!(count);
             }
             self.team_stage(cipher,json!({"id":format!("bot:{}",hash(&json!([bot,conversation,request]).to_string())),"op":"bot-send","sessionKey":session,"text":sender(s(&call,"name"),&prompt),"actor":format!("bot:{bot}"),"toolCallId":request,"dispatchId":dispatch,"sentAt":now,"receipt":{"caller":caller,"command":"bot-tool","request":request},"completion":output}),now).await?;
             output["queued"] = true.into()

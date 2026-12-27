@@ -8,6 +8,7 @@ use core_domain::domains::{sync_push::now_ms, teams::Snapshot};
 
 mod args;
 mod dispatch;
+mod media;
 mod read;
 mod status;
 #[cfg(test)]

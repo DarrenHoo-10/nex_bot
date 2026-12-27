@@ -163,7 +163,7 @@ impl Files {
         }
         Ok(row)
     }
-    async fn bytes(&self, blob: Blob, row: &Record) -> Result<Vec<u8>> {
+    pub(crate) async fn bytes(&self, blob: Blob, row: &Record) -> Result<Vec<u8>> {
         let chunks = match blob {
             Blob::Local(parts) => parts,
             Blob::Remote { key, digest } => {

@@ -89,6 +89,53 @@ impl<M: Send> PgTx<M> {
             ORDER BY a.legacy_seq")
             .bind(w).bind(bot).bind(messages).bind(linked_only).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(record).collect()
     }
+    /// A tool-supplied URL is not authority. Only an existing visible chat
+    /// link, generated transcript or assigned live todo authorizes the bytes.
+    pub async fn bot_cli_file(&mut self, id: &str, bot: &str) -> Result<Option<Record>> {
+        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.chat_attachments a
+            WHERE a.wid=app.current_wid() AND a.id=$1 AND (
+              (a.bot_id=$2 AND (
+                EXISTS(SELECT FROM app.chat_visible m WHERE m.id=a.message_id AND m.bot_id=a.bot_id
+                 AND strpos(m.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(
+                   SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=a.wid AND f.task_id=m.task_id))
+                OR (a.message_id IS NULL AND EXISTS(SELECT FROM app.transcript r
+                  JOIN app.tasks t ON (t.wid,t.id,t.conversation_id)=(r.wid,r.task_id,r.conversation_id)
+                  WHERE r.wid=a.wid AND t.bot_id=a.bot_id AND r.role='assistant'
+                    AND (r.source_key LIKE 'image:%' OR r.source_key LIKE 'attachment:%')
+                    AND strpos(r.content,'/api/attachments/'||a.id)>0 AND NOT EXISTS(
+                       SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))))))
+              OR EXISTS(SELECT FROM app.todo_attachments l JOIN app.todos d ON (d.wid,d.id)=(l.wid,l.todo_id)
+                WHERE (l.wid,l.attachment_id)=(a.wid,a.id) AND d.deleted_at IS NULL
+                AND d.workspace_id='personal' AND d.owner_user_id='local-owner' AND (a.bot_id=$2 OR d.bot_id=$2))))")
+            .bind(id).bind(bot).fetch_one(self.connection()).await.map_err(db_error)?;
+        if valid {
+            self.attachment(id).await
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn bot_cli_context_ids(&mut self, task: &str, bot: &str) -> Result<Vec<String>> {
+        sqlx::query_scalar("WITH current_task AS (
+            SELECT t.* FROM app.tasks t WHERE t.wid=app.current_wid() AND t.id=$1 AND t.bot_id=$2
+              AND t.ended_at IS NULL AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))
+            ), refs AS (
+              SELECT 1 p,a.attachment_id id,a.sort_order n,a.created_at seq FROM current_task t
+                JOIN app.agent_jobs j USING(wid,conversation_id,bot_id)
+                JOIN app.todos d ON (d.wid,d.id)=(j.wid,j.todo_id) AND d.deleted_at IS NULL
+                JOIN app.todo_attachments a ON (a.wid,a.todo_id)=(d.wid,d.id)
+              UNION ALL SELECT 2,r[1],m.seq,ord FROM current_task t JOIN app.chat_visible m
+                ON (m.task_id,m.bot_id,m.conversation_id)=(t.id,t.bot_id,t.conversation_id),
+                LATERAL regexp_matches(m.content,'/api/attachments/([A-Za-z0-9_-]{1,100})','g') WITH ORDINALITY AS hits(r,ord)
+                WHERE m.role='user'
+              UNION ALL SELECT 3,r[1],m.legacy_seq,ord FROM current_task t JOIN app.transcript m
+                ON (m.wid,m.task_id,m.conversation_id)=(t.wid,t.id,t.conversation_id),
+                LATERAL regexp_matches(m.content,'/api/attachments/([A-Za-z0-9_-]{1,100})','g') WITH ORDINALITY AS hits(r,ord)
+                WHERE m.role='user')
+            SELECT id FROM refs WHERE p=(SELECT min(p) FROM refs) ORDER BY n,seq")
+            .bind(task).bind(bot).fetch_all(self.connection()).await.map_err(db_error)
+    }
+
     pub async fn attachment_blob(&mut self, id: &str) -> Result<Blob> {
         let w = self.context().wid();
         if let Some((key,digest))=sqlx::query_as::<_,(String,String)>("SELECT object_key,ciphertext_hash FROM app.attachment_objects WHERE wid=$1 AND attachment_id=$2")

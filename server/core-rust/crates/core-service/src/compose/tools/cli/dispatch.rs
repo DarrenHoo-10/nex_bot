@@ -149,10 +149,22 @@ async fn send_confirmed_and_wait(
     call: &Call,
     notify: tokio::sync::watch::Receiver<u64>,
 ) -> ConfirmedOutcome {
-    let send_res = services
-        .cli_sender
-        .cli_send_confirmed(device, socket, Message::Text(frame.to_string().into()))
-        .await;
+    let publish = if matches!(frame["op"].as_str(), Some("send" | "steer")) {
+        services.hub.register_images(&frame["args"]).await
+    } else {
+        Ok(())
+    };
+    let send_res = match publish.and_then(|_| call.check()) {
+        Ok(()) => {
+            services
+                .cli_sender
+                .cli_send_confirmed(device, socket, Message::Text(frame.to_string().into()))
+                .await
+        }
+        // The device has not seen a frame, even if the ticket registration timed out.
+        Err(CoreError::UnknownEffect) => Err(CoreError::Busy),
+        Err(e) => Err(e),
+    };
     match send_res {
         Ok(()) => {
             match wait_op_receipt(services, device, socket, op_id, timeout_ms, call, notify).await {
@@ -187,6 +199,17 @@ async fn send_confirmed_and_wait(
 async fn load_call_info(services: &Services, op: &Operation, call: &Call) -> Result<BotCallInfo> {
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
+    tx.lock_workflow().await?;
+    let stored = tx.operation(&op.call_id).await?;
+    if stored.task != op.task
+        || stored.action != op.action
+        || stored.args != op.args
+        || stored.hash != op.hash
+        || stored.target != op.target
+        || stored.version != op.version
+    {
+        return Err(CoreError::Forbidden);
+    }
     let port = services.workspace.bridge();
     let info = tx.team_bot_call_info(&port, &op.call_id).await?;
     tx.commit().await?;
@@ -353,9 +376,7 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
         if !cand.effort.is_empty() {
             launch_args["effort"] = json!(cand.effort);
         }
-        if args["team"] == true {
-            launch_args["team"] = json!(true);
-        }
+        // Only D23 worker launches carry the device's team marker.
         let mut branch_used: Option<String> = None;
         if args["worktree"] == true {
             let base_branch = args["baseBranch"].as_str();
@@ -646,7 +667,7 @@ async fn prepare_delivery(
             return Err(CoreError::UnknownEffect);
         }
         let outbox = entry["messageId"].as_str().ok_or(CoreError::Invalid)?;
-        let claimed = tx
+        let mut claimed = tx
             .cli_claim_for(key, link.socket, via, c, Some(outbox))
             .await?
             .filter(|v| matches!(v.op.as_str(), "send" | "steer"))
@@ -654,6 +675,16 @@ async fn prepare_delivery(
                 code: CliErrorCode::Busy,
                 message: "".into(),
             })?;
+        services
+            .hub
+            .deliver_media(tx, device, &mut claimed.args)
+            .await?;
+        if claimed.args["text"]
+            .as_str()
+            .is_some_and(|s| s.len() > MAX_SEND_TEXT)
+        {
+            return Err(CoreError::TooLarge);
+        }
         tx.cli_bind_team_effect(action, Some(&claimed.id), Some(outbox), false)
             .await?;
         (claimed.id, claimed.op, claimed.args, claimed.timeout)
@@ -834,6 +865,7 @@ pub(super) async fn send_or_review(
     let is_send = action == "cli.send";
     let verdict = args["verdict"].as_str().unwrap_or("");
     let needs_delivery = is_send || verdict == "rework";
+    let mut team = None;
     if is_send && args.get("team").is_some_and(|v| !v.is_null()) {
         if info.group_id.is_some() || info.public_topic {
             return Ok(err_dispatch(&op.call_id, "多 Agent 协作派活仅限私聊", None));
@@ -854,7 +886,23 @@ pub(super) async fn send_or_review(
         if let Err(e) = check_team_engines(&live, &info.team_settings, device, engine, &workers) {
             return Ok(error_to_dispatch(&op.call_id, e));
         }
+        team = Some(workers);
     }
+    let prepared = if needs_delivery {
+        let mut prompt = match super::media::prepare(services, &info, &args, call).await {
+            Ok(p) => p,
+            Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
+        };
+        if let Some(workers) = team.as_ref() {
+            prompt.text.push_str(&super::media::instructions(workers));
+        }
+        if prompt.text.len() > MAX_SEND_TEXT {
+            return Ok(error_to_dispatch(&op.call_id, CoreError::TooLarge));
+        }
+        Some(prompt)
+    } else {
+        None
+    };
     let live = services.hub.team_snapshot(&services.job)?;
     let live_session = &live["sessions"][key];
     let live_waiting = live_session["state"] == "waiting";
@@ -874,11 +922,36 @@ pub(super) async fn send_or_review(
         if let Err(e) = tx.team_bot_assert_not_waiting(key, live_waiting).await {
             return Ok(error_to_dispatch(&op.call_id, e));
         }
-        if is_send
-            && args.get("team").is_some_and(|v| !v.is_null())
-            && let Err(e) = tx.team_bot_assert_team_allowed(Some(key)).await
+        let current = tx
+            .team_bot_call_info(&services.workspace.bridge(), &op.call_id)
+            .await?;
+        if current.group_id != info.group_id
+            || current.bot_id != info.bot_id
+            || current.task_id != op.task
         {
-            return Ok(error_to_dispatch(&op.call_id, e));
+            return Ok(error_to_dispatch(&op.call_id, CoreError::Forbidden));
+        }
+        if let Some(workers) = team.as_ref() {
+            if current.public_topic || current.group_id.is_some() {
+                return Ok(err_dispatch(&op.call_id, "多 Agent 协作派活仅限私聊", None));
+            }
+            let settings = match tx.team_bot_assert_team_allowed(Some(key)).await {
+                Ok(settings) => settings,
+                Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
+            };
+            if let Err(e) = check_team_engines(&live, &settings, device, engine, workers) {
+                return Ok(error_to_dispatch(&op.call_id, e));
+            }
+        }
+        if let Some(prompt) = prepared.as_ref() {
+            for id in &prompt.ids {
+                if tx.bot_cli_file(id, &info.bot_id).await?.is_none() {
+                    return Ok(error_to_dispatch(
+                        &op.call_id,
+                        invalid("附件不存在或不可访问"),
+                    ));
+                }
+            }
         }
     }
     let base_ended_at = tx.team_bot_turn_ended_at(key).await?;
@@ -893,7 +966,13 @@ pub(super) async fn send_or_review(
         git_base: None,
     };
     let res = match tx
-        .team_bot_tool(&services.cipher, services.bots.0.as_ref(), &scope, &args)
+        .team_bot_tool_body(
+            &services.cipher,
+            services.bots.0.as_ref(),
+            &scope,
+            &args,
+            prepared.as_ref().map(|p| (p.text.as_str(), p.ids.len())),
+        )
         .await
     {
         Ok(v) => v,
@@ -903,7 +982,7 @@ pub(super) async fn send_or_review(
         tx.commit().await?;
         return Ok(bot_outcome(&op.call_id, &res));
     }
-    let audit_detail = if is_send {
+    let mut audit_detail = if is_send {
         let mut d = json!({
             "botId": info.bot_id,
             "toolCallId": op.call_id,
@@ -924,6 +1003,9 @@ pub(super) async fn send_or_review(
         }
         d
     };
+    if let Some(p) = prepared.as_ref().filter(|p| !p.ids.is_empty()) {
+        audit_detail["imageCount"] = json!(p.ids.len());
+    }
     tx.audit_run(
         if is_send { "cli.send" } else { "cli.review" },
         "cli_session",

@@ -238,6 +238,9 @@ impl Harness {
                 hub: hub.clone(),
                 bots,
                 cli_sender: sender.clone(),
+                files: Arc::new(crate::domains::attachments::tests::fixture_files(
+                    job.clone(),
+                )),
             })
             .unwrap();
         let socket = Uuid::new_v4();
@@ -1141,4 +1144,90 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         ));
     })
     .await;
+}
+
+struct LocalImages(std::sync::atomic::AtomicUsize);
+impl crate::domains::cli_sessions::Resources for LocalImages {
+    fn register<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'static str,
+        _: String,
+        _: i64,
+        _: &'a Call,
+    ) -> Pending<'a, ()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+    fn origin(&self, device: &str) -> Result<String> {
+        assert_eq!(device, "dev-1");
+        Ok("https://media.invalid".into())
+    }
+    fn object(&self, _: &str) -> Result<String> {
+        Err(CoreError::Forbidden)
+    }
+    fn form(&self, _: &str, _: usize, _: i64) -> Result<Option<(String, Value)>> {
+        Err(CoreError::Forbidden)
+    }
+    fn prefix<'a>(
+        &'a self,
+        _: &'a str,
+        _: usize,
+        _: usize,
+        _: &'a Call,
+    ) -> Pending<'a, (Vec<u8>, String)> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+    fn get<'a>(
+        &'a self,
+        _: &'a str,
+        _: usize,
+        _: Option<&'a str>,
+        _: &'a Call,
+    ) -> Pending<'a, (Vec<u8>, String)> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+}
+
+#[tokio::test]
+async fn team_lead_uses_private_media_once_and_group_cannot_borrow_it() {
+    isolated(|db|async move{
+        let h=Harness::new(db).await;
+        h.seed_bot("bot-a","Alpha","conv-a").await;
+        h.seed_bot("bot-b","Beta","conv-b").await;
+        let images=Arc::new(LocalImages(Default::default()));
+        h.hub.bind_files(crate::domains::cli_sessions::Files::new(images.clone(),&[7;32]).unwrap()).unwrap();
+        h.seed_sessions(json!([{"engine":"pi","nativeId":"lead","cwd":"/demo","configDir":"","title":"Lead","state":"idle","lastActivityAt":500}]),HashMap::new()).await;
+        let start=h.seed_task_and_call("bot-a","conv-a","task-a","owner-sess","lead-start","cli.start",
+            &json!({"action":"cli.start","cwd":"/demo","deviceId":"dev-1","engine":"pi","team":true}),Some("owner")).await;
+        h.sender.push(SendBehavior::ConfirmReply(json!({"ok":true,"result":{"ref":"pi:lead"}})));
+        let Dispatch::Delivered(d)=h.registry.dispatch(&start,&call()).await.unwrap() else {panic!()};
+        assert_eq!(d.outcome,ToolOutcome::Succeeded,"{}",d.result);
+        assert!(h.sender.frames()[0].2["args"].get("team").is_none());
+        let ct=h.registry.services().unwrap().files.key.encrypt("iVBORw0KGgo=").unwrap();
+        h.seed(&format!("INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at)
+          VALUES(app.current_wid(),'pic','bot-a','owner-sess','demo.png','image/png',8,1);
+          INSERT INTO app.attachment_bytes(wid,id,ciphertext) VALUES(app.current_wid(),'pic','{ct}');
+          INSERT INTO app.transcript(wid,id,conversation_id,task_id,role,content,source_key,created_at)
+          VALUES(app.current_wid(),'picture','conv-a','task-a','assistant','![demo](/api/attachments/pic)','image:picture',1)")).await;
+        h.seed_group("grp","bot-a","bot-b","root","msg","del","task-g","bot-a","conv-g").await;
+        h.seed("INSERT INTO app.group_cli_sessions VALUES(app.current_wid(),'dev-1:pi:group','grp')").await;
+        let group=h.seed_task_and_call("bot-a","conv-g","task-g","owner-sess","no-files","cli.send",
+            &json!({"action":"cli.send","key":"dev-1:pi:group","title":"group","text":"go","attachmentIds":["pic"]}),None).await;
+        let Dispatch::Delivered(denied)=h.registry.dispatch(&group,&call()).await.unwrap() else{panic!()};
+        assert_eq!(denied.result["error"],"群派活不能引用私聊或待办附件");
+        assert_eq!(h.sender.frames().len(),1);
+        let send=h.seed_task_and_call("bot-a","conv-a","task-a","owner-sess","lead-send","cli.send",
+            &json!({"action":"cli.send","key":"dev-1:pi:lead","text":"go ![demo](/api/attachments/pic)","attachmentIds":["pic"],"title":"work","team":[{"role":"审查","engine":"codex"}]}),Some("owner")).await;
+        h.sender.push(SendBehavior::ConfirmReply(json!({"ok":true,"result":{"started":true,"turn":1,"delivery":"confirmed"}})));
+        let Dispatch::Delivered(r)=h.registry.dispatch(&send,&call()).await.unwrap() else{panic!()};
+        assert_eq!(r.outcome,ToolOutcome::Succeeded,"{}",r.result);
+        assert_eq!(r.result["attachedImages"],1);
+        let frames=h.sender.frames();
+        let wire=frames[1].2["args"]["text"].as_str().unwrap();
+        assert!(wire.contains("--review codex") && wire.contains("https://media.invalid/api/cli-agents/images/"));
+        assert!(!wire.contains("/api/attachments/"));
+        assert_eq!(wire.matches("?ticket=").count(),1);
+        assert_eq!(images.0.load(std::sync::atomic::Ordering::SeqCst),1);
+    }).await;
 }

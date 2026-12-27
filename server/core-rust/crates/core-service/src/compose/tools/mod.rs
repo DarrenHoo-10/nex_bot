@@ -53,6 +53,7 @@ pub(super) struct Services {
     pub hub: domains::cli_sessions::Hub,
     pub bots: Arc<domains::teams::BotTeams>,
     pub cli_sender: Arc<dyn ConfirmedCliSender>,
+    pub files: Arc<domains::attachments::Files>,
 }
 
 type Local = for<'a> fn(&'a Workspace, &'a mut PgWrite, ToolContext<'a>) -> Pending<'a, Value>;
