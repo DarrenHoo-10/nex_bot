@@ -44,9 +44,20 @@ init 只初始化一次。backup 与 restore-check 可独立执行。保留最�
 
 ### 安装五分钟导出作业
 
-1. 在 PG 数据目录外预建私有导出目录（0700），在两者之外放独立 32 字节导出密钥（0600）。在 operations.json 配置 pg_data、export_directory、export_key、export_role 和带 export-return 命令的 core-admin 路径及摘要。
-2. 配置本机 peer 认证的独立只读角色，允许 BYPASSRLS 及两区 schema USAGE、导出表 SELECT，禁止业务写入和超级用户权限。按[导出合同](control-contract.md)验收预检。
-3. 安装 cn.nexorai.core.export.plist。隔离演练时核对每五分钟产生一份密文、最多保留三代。在线切回先冻结两区再现导，离线核对最新密文摘要与 15 分钟时效。
+1. 在 operations.json 填入与 PG 作业 `-D` 一致的 pg_data（模板为 `/Users/Shared/nexbot-local/pg17`），在其外预建独立的 export_directory（0700），在两者之外保管单独随机生成的 32 字节二进制 export_key（0600）。用绝对路径，禁止软链接和复用业务密钥。将 exporter 固定到含 `export-return` 子命令的同版 core-admin 及其 SHA-256。
+2. 在源库为 export_role 单独创建 `nex_return_reader`，按 pg_hba.conf、pg_ident.conf 的模板配置本机 root 经私有 socket 的 peer 映射。授予 LOGIN、BYPASSRLS、源库 CONNECT、app 与 control 的 USAGE 和两区表 SELECT。禁止超级用户、管理权限、业务写权限及复用控制或备份角色。迁移后重新核对新增表权限。按[导出合同](control-contract.md)验收预检。
+3. 在隔离演练机上先执行控制器 init，再由管理员在已签核的 ops 目录安装系统作业。首次安装命令如下。
+
+```sh
+job=cn.nexorai.core.export
+plist="/Library/LaunchDaemons/$job.plist"
+/usr/bin/plutil -lint "launchd/$job.plist" &&
+  /usr/bin/install -o root -g wheel -m 0644 "launchd/$job.plist" "$plist" &&
+  /bin/launchctl bootstrap system "$plist" &&
+  /bin/launchctl print "system/$job"
+```
+
+检查任务每 300 秒运行一次。未交出公共区写权或已开始切回时，定时入口直接退出。其余时间每次调用 `core-admin export-return <配置文件绝对路径>`，非零退出丢弃输出。核对同批次的 latest.json 和密文摘要，最多保留三代。在线切回在两区冻结后重新导出，拒绝冻结前的结果。离线切回按当前批次索引读取，年龄须在 0 到 900000 毫秒之间（含端点），损坏或超时不向前回退。
 
 ## 切换时序
 

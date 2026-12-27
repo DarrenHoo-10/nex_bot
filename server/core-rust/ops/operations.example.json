@@ -45,5 +45,5 @@
   },
   "export_directory": "/Users/Shared/nexbot-local/control/return-exports",
   "export_role": "nex_return_reader",
-  "pg_data": "/Users/Shared/nexbot-local/postgres/data"
+  "pg_data": "/Users/Shared/nexbot-local/pg17"
 }

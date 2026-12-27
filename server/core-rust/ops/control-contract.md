@@ -63,7 +63,9 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 
 将 operations.json 中的 exporter 指向独立安装的同版 core-admin。控制器为每次调用写入临时 0600 配置，只含 scope（cut_id、cut_epoch、edge、wid）、cluster（源 socket、port、database 和独立 export_role）、directory 和 key_file。没有标准输入数据。非零退出或输出缺字段均不能取用结果。密钥目录、导出根和 PG 数据目录不得相互覆盖。
 
-按 pg_hba.conf 和 pg_ident.conf 的 peer 映射为作业单独创建本地登录角色 nex_return_reader。授予 BYPASSRLS、两区 schema USAGE、全部导出源和证据表 SELECT。禁止超级用户、创建角色或数据库、复制以及两区表和列的写权限。角色不可与控制和备份共用。导出程序在同一个 REPEATABLE READ READ ONLY 事务内读两区，控制器预检角色、证据表权限、目录和密钥。导出任务不能修改写权或访问 SQLite。
+按 pg_hba.conf 和 pg_ident.conf 的 peer 映射为作业单独创建本地登录角色 nex_return_reader。授予 BYPASSRLS、两区 schema USAGE、全部导出源和证据表 SELECT。禁止超级用户、创建角色或数据库、复制、在两区创建对象、写表和列或推进序列。角色不可与控制和备份共用。导出程序在同一个 REPEATABLE READ READ ONLY 事务内读两区。导出任务不能修改写权或访问业务 SQLite。
+
+停旧端之前，预检查验系统作业 cn.nexorai.core.export 已加载且未禁用，允许两次执行之间没有 PID。核对只读角色、证据表权限、目录和密钥。公共区取得写权后，定时任务核对本轮编号、代次、取证时效、索引和密文摘要。切回开始后停止定时任务取数。在线切回必须获得两区冻结后新导出的结果，定时任务先前的成功记录不能用于在线切回。
 
 在 pg_data 外单独建立 0700 的 export_directory，export_key 是二者之外的 0600 私有文件，内容为独立生成的 32 字节随机二进制。PG 离线时只接受同一轮同一代且年龄在 0 到 900000 毫秒内的最近一份。保护日志补查退出和删除。时间间隔内的解绑要人工核对，提醒和报告可能重复一次。应急切回还会停用 GitHub 监控、股票和历史同步。
 

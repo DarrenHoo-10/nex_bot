@@ -8,6 +8,9 @@ fn export_dir(root: &Path, s: &State) -> PathBuf {
 }
 fn selection(root: &Path, s: &State, item: &Supplement) -> Result<PathBuf> {
     item.check(s)?;
+    ciphertext(root, s, item)
+}
+fn ciphertext(root: &Path, s: &State, item: &Supplement) -> Result<PathBuf> {
     let dir = export_dir(root, s);
     files::private(root, true).map_err(|_| Failure::ProtectionUnavailable)?;
     files::private(&dir, true).map_err(|_| Failure::ProtectionUnavailable)?;
@@ -20,13 +23,19 @@ fn selection(root: &Path, s: &State, item: &Supplement) -> Result<PathBuf> {
 fn latest(root: &Path, s: &State) -> Result<Supplement> {
     let item: Supplement = files::json(&export_dir(root, s).join("latest.json"))
         .map_err(|_| Failure::ProtectionUnavailable)?;
-    selection(root, s, &item)?;
+    if s.periodic_export_allowed() {
+        item.check_generation(s, now())?;
+        ciphertext(root, s, &item)?;
+    } else {
+        selection(root, s, &item)?;
+    }
     Ok(item)
 }
 
 fn check_locations(root: &Path, pg_data: &Path, key: &Path) -> Result<()> {
     files::private(root, true)?;
     files::private(pg_data, true)?;
+    install::key(key)?;
     let canon = |p: &Path| fs::canonicalize(p).map_err(|_| Failure::Permission);
     let db = canon(pg_data)?;
     let root = canon(root)?;
@@ -48,15 +57,23 @@ fn check_locations(root: &Path, pg_data: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 async fn reader(pool: &sqlx::PgPool) -> Result<()> {
-    let allowed:bool=sqlx::query_scalar(
-        "SELECT rolbypassrls AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication)
+    // Derive sequence OIDs from pg_sequence. Filtering pg_class by relkind
+    // alone allows the planner to evaluate has_sequence_privilege on a table.
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT rolcanlogin AND rolbypassrls AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication)
           AND has_schema_privilege('app','USAGE') AND has_schema_privilege('control','USAGE')
+          AND NOT has_schema_privilege('control','CREATE') AND NOT has_schema_privilege('app','CREATE')
+          AND NOT EXISTS(SELECT FROM pg_catalog.pg_sequence seq
+           JOIN pg_catalog.pg_class c ON c.oid=seq.seqrelid
+           JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid
+           WHERE n.nspname IN ('control','app') AND has_sequence_privilege(seq.seqrelid,'USAGE,UPDATE'))
           AND NOT EXISTS(SELECT FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid
            WHERE n.nspname IN ('control','app') AND c.relkind IN ('r','p','v','f')
            AND (has_table_privilege(c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') OR has_any_column_privilege(c.oid,'INSERT,UPDATE')))
           AND NOT EXISTS(SELECT FROM unnest(ARRAY['control.authority','control.principal','control.import_batch',
           'control.identity','control.route','control.legacy_session','control.revocation','control.protection_commit',
-          'app.protection_commit','app.sync_head','app.device_dispatch','app.tool_calls']) t(name)
+          'app.protection_commit','app.sync_head','app.device_dispatch','app.tool_calls','app.device_calls',
+          'app.message','app.retired_call_keys','app.memory_forgotten_tasks']) t(name)
           WHERE NOT has_table_privilege(t.name,'SELECT')) FROM pg_catalog.pg_roles WHERE rolname=current_user")
           .fetch_one(pool).await.map_err(postgres::pg)?;
     if !allowed {
@@ -77,6 +94,7 @@ impl Session<'_> {
         Ok(cluster)
     }
     pub(super) fn export_preflight(&self) -> Result<()> {
+        system::export_job(self.machine)?;
         self.ops.exporter.verify()?;
         check_locations(
             &self.ops.export_directory,
@@ -147,6 +165,59 @@ impl Session<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn periodic_export_is_valid_before_freeze_but_cannot_authorize_online_return() {
+        let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 1).unwrap();
+        assert!(!s.periodic_export_allowed());
+        s.switched = true;
+        assert!(s.periodic_export_allowed());
+        s.started = now() - 10_000;
+        let dir = export_dir(root.path(), &s);
+        files::directory(&dir).unwrap();
+        let item = Supplement {
+            cut_id: s.cut_id,
+            cut_epoch: s.cut_epoch,
+            captured_ms: now() - 1_000,
+            sha256: digest(b"periodic"),
+        };
+        let path = dir.join(format!("{}-{}.enc", item.captured_ms, item.sha256));
+        files::create(&path).unwrap();
+        fs::write(&path, b"periodic").unwrap();
+        files::save(&dir.join("latest.json"), &item).unwrap();
+        assert_eq!(latest(root.path(), &s), Ok(item.clone()));
+        assert!(selection(root.path(), &s, &item).is_err());
+        s.begin_return();
+        assert!(!s.periodic_export_allowed());
+        assert_eq!(latest(root.path(), &s), Err(Failure::ProtectionUnavailable));
+        s.frozen_ms = Some(now());
+        assert_eq!(latest(root.path(), &s), Err(Failure::ProtectionUnavailable));
+        s.frozen_ms = None;
+        s.pg_offline = true;
+        assert_eq!(latest(root.path(), &s), Ok(item));
+    }
+
+    #[test]
+    fn export_age_limits_are_inclusive_and_cut_scoped() {
+        let mut state = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 2).unwrap();
+        let mut item = Supplement {
+            cut_id: state.cut_id,
+            cut_epoch: state.cut_epoch,
+            captured_ms: state.started,
+            sha256: digest(b"periodic"),
+        };
+        let at = state.started;
+        assert!(item.check_generation(&state, at - 1).is_err());
+        item.check_generation(&state, at).unwrap();
+        item.check_generation(&state, at + 900_000).unwrap();
+        assert!(item.check_generation(&state, at + 900_001).is_err());
+        item.cut_epoch -= 1;
+        assert!(item.check_generation(&state, at).is_err());
+        item.cut_epoch = state.cut_epoch;
+        state.started += 1;
+        assert!(item.check_generation(&state, at).is_err());
+    }
+
+    #[test]
     fn offline_reads_the_indexed_generation_and_never_falls_back() {
         let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
         let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 1).unwrap();
@@ -186,11 +257,14 @@ mod tests {
         files::directory(&root).unwrap();
         files::directory(&pg).unwrap();
         files::create(&key).unwrap();
+        assert_eq!(check_locations(&root, &pg, &key), Err(Failure::Permission));
+        fs::write(&key, [5; 32]).unwrap();
         check_locations(&root, &pg, &key).unwrap();
         let nested = pg.join("exports");
         files::directory(&nested).unwrap();
         assert!(check_locations(&nested, &pg, &key).is_err());
         files::create(&root.join("key")).unwrap();
+        fs::write(root.join("key"), [5; 32]).unwrap();
         assert!(check_locations(&root, &pg, &root.join("key")).is_err());
     }
     #[tokio::test]
@@ -228,6 +302,16 @@ mod tests {
                 .await
                 .unwrap();
             let valid = reader(&read).await;
+            db.admin.execute(format!("GRANT USAGE ON ALL SEQUENCES IN SCHEMA control TO {login}").as_str()).await.unwrap();
+            let sequence = reader(&read).await;
+            db.admin.execute(format!("REVOKE USAGE ON ALL SEQUENCES IN SCHEMA control FROM {login}").as_str()).await.unwrap();
+            db.admin.execute(format!("REVOKE SELECT ON app.message FROM {login}").as_str()).await.unwrap();
+            let incomplete = reader(&read).await;
+            db.admin.execute(format!("GRANT SELECT ON app.message TO {login}; GRANT CREATE ON SCHEMA control TO {login}").as_str()).await.unwrap();
+            let creates = reader(&read).await;
+            db.admin.execute(format!("REVOKE CREATE ON SCHEMA control FROM {login}; ALTER ROLE {login} NOBYPASSRLS").as_str()).await.unwrap();
+            let rls = reader(&read).await;
+            db.admin.execute(format!("ALTER ROLE {login} BYPASSRLS").as_str()).await.unwrap();
             db.admin
                 .execute(format!("GRANT UPDATE ON app.tasks TO {login}").as_str())
                 .await
@@ -239,7 +323,9 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(valid, Ok(()));
-            assert_eq!(writable, Err(Failure::Permission));
+            for denied in [sequence, incomplete, creates, rls, writable] {
+                assert_eq!(denied, Err(Failure::Permission));
+            }
         })
         .await;
     }

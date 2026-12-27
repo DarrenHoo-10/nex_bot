@@ -87,6 +87,15 @@ fn disabled(m: &dyn Machine, id: &str) -> Result<bool> {
         })
     }))
 }
+pub(super) fn export_job(m: &dyn Machine) -> Result<()> {
+    const JOB: &str = "system/cn.nexorai.core.export";
+    // StartInterval jobs are idle between runs, so a PID is not required.
+    if job(m, JOB)?.is_none() || disabled(m, JOB)? {
+        return Err(Failure::InvalidConfig);
+    }
+    Ok(())
+}
+
 fn listeners(m: &dyn Machine) -> Result<Option<u32>> {
     let text = lsof(m, &["-nP", "-a", "-iTCP:8799", "-sTCP:LISTEN", "-Fpn"])?;
     if text.is_empty() {
@@ -371,6 +380,19 @@ mod tests {
         fn run(&self, _: &str, _: &[&str]) -> Result<(i32, String, String)> {
             Ok((self.0, self.1.into(), self.2.into()))
         }
+    }
+    #[test]
+    fn export_schedule_must_be_loaded_and_enabled_even_when_idle() {
+        export_job(&Fixture(0, "state = not running", "")).unwrap();
+        assert_eq!(
+            export_job(&Fixture(113, "", "Could not find service")),
+            Err(Failure::InvalidConfig)
+        );
+        assert_eq!(
+            export_job(&Fixture(0, "\"cn.nexorai.core.export\" => disabled", "")),
+            Err(Failure::InvalidConfig)
+        );
+        assert!(export_job(&Fixture(1, "", "permission denied")).is_err());
     }
     #[test]
     fn no_listener_requires_a_clean_negative_observation() {

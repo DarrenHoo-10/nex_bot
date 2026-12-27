@@ -117,14 +117,22 @@ pub struct Supplement {
     pub sha256: String,
 }
 impl Supplement {
-    pub fn check(&self, s: &State) -> Result<()> {
+    /// Shared by periodic publication and rollback. A fresh generation is
+    /// necessary for either use, but cannot by itself authorize an online return.
+    pub(crate) fn check_generation(&self, s: &State, at_ms: i64) -> Result<()> {
         if self.cut_id != s.cut_id
             || self.cut_epoch != s.cut_epoch
             || !valid_hash(&self.sha256)
-            || !(0..=900_000).contains(&now().saturating_sub(self.captured_ms))
+            || !(0..=900_000).contains(&at_ms.saturating_sub(self.captured_ms))
             || self.captured_ms < s.started
-            || !s.pg_offline && s.frozen_ms.is_none_or(|t| self.captured_ms < t)
         {
+            return Err(Failure::ProtectionUnavailable);
+        }
+        Ok(())
+    }
+    pub fn check(&self, s: &State) -> Result<()> {
+        self.check_generation(s, now())?;
+        if !s.pg_offline && s.frozen_ms.is_none_or(|t| self.captured_ms < t) {
             return Err(Failure::ProtectionUnavailable);
         }
         Ok(())
@@ -181,6 +189,9 @@ impl State {
             supplement: None,
             boot: Uuid::new_v4(),
         })
+    }
+    pub(crate) fn periodic_export_allowed(&self) -> bool {
+        self.switched && self.rollback_id.is_none() && !self.pg_offline && self.frozen_ms.is_none()
     }
     pub fn epoch(&self) -> u64 {
         self.cut_epoch + u64::from(self.rollback_id.is_some())

@@ -210,7 +210,7 @@ impl Session<'_> {
             return Err(Failure::Stale);
         }
         if periodic {
-            if !state.switched || state.rollback_id.is_some() {
+            if !state.periodic_export_allowed() {
                 return Err(Failure::Stale);
             }
         } else if self.req.command != "status" {
@@ -270,7 +270,7 @@ fn execute(args: &[OsString]) -> Result<Value> {
     let req = if periodic {
         let root = PathBuf::from(step);
         let state = Journal::read(&root)?;
-        if !state.switched || state.rollback_id.is_some() {
+        if !state.periodic_export_allowed() {
             return Ok(Value::Null);
         }
         Request {
@@ -363,5 +363,41 @@ mod tests {
             ops.data.join("forget-journal.json")
         );
         assert_eq!(site.public_timeout_ms, 60_000);
+        let pg = include_str!("../../../../ops/launchd/cn.nexorai.core.pg17.plist");
+        assert!(pg.contains(&format!("<string>{}</string>", ops.pg_data.display())));
+        let schedule = include_str!("../../../../ops/launchd/cn.nexorai.core.export.plist");
+        assert!(schedule.contains("<key>StartInterval</key><integer>300</integer>"));
+        let args: Vec<_> = schedule
+            .split_once("<array>")
+            .unwrap()
+            .1
+            .split_once("</array>")
+            .unwrap()
+            .0
+            .split_whitespace()
+            .map(|v| {
+                v.strip_prefix("<string>")
+                    .unwrap()
+                    .strip_suffix("</string>")
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            args,
+            [
+                ops.exporter.path.to_str().unwrap(),
+                "site",
+                "export",
+                "--root",
+                "/Users/Shared/nexbot-local/control"
+            ]
+        );
+        let hba = include_str!("../../../../ops/pg_hba.conf");
+        let ident = include_str!("../../../../ops/pg_ident.conf");
+        assert!(hba.contains(&format!(
+            "local {} {} peer map=nex",
+            site.postgres.source.database, ops.export_role
+        )));
+        assert!(ident.contains(&format!("nex root {}", ops.export_role)));
     }
 }
