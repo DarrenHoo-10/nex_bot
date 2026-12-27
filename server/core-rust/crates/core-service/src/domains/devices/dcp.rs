@@ -164,6 +164,8 @@ pub(super) async fn connect(
                 reconcile_stop: Default::default(),
                 preview: watch::channel(None).0,
                 cli_data,
+                cli_eof: CancellationToken::new(),
+                shutdown: app.shutdown.clone(),
                 cli_done: watch::channel(None).0,
                 ping: Default::default(),
                 live: Mutex::default(),
@@ -312,7 +314,7 @@ impl Socket {
         ws: &mut WebSocket,
         rx: &mut mpsc::Receiver<Outbound>,
         stops: &mut mpsc::Receiver<Message>,
-        data: &mut mpsc::Receiver<Message>,
+        data: &mut mpsc::Receiver<cli_write::Frame>,
     ) -> Result<()> {
         use futures_util::{SinkExt, StreamExt};
         let (mut sink, mut source) = ws.split();
@@ -342,7 +344,9 @@ impl Socket {
                     .await
                     .map_err(|_| CoreError::Busy)?;
             }
-            // Preserve the last received result even if the peer then closes.
+            // Stop CLI admission immediately while still draining the final
+            // inbound device receipt before detaching this connection.
+            self.c.cli_eof.cancel();
             drop(send);
             std::future::pending::<Result<()>>().await
         };
@@ -379,7 +383,10 @@ impl Socket {
                             None
                         },
                         ()=self.c.ping.notified(), if bound=>Some(Message::Ping(Bytes::new())),
-                        Some(frame)=data.recv(), if bound=>Some(frame),
+                        Some(item)=data.recv(), if bound && !self.c.cli_eof.is_cancelled()=>{
+                            if !self.g.write_cli(&self.c,item,&mut sink).await { break; }
+                            None
+                        },
                         next=queue.recv()=>{
                             let Some((frame,_permit))=next else{break};
                             let mut call=self.stream.operation();
@@ -436,6 +443,7 @@ impl Socket {
         tokio::select! {
             biased;
             ()=self.c.stop.cancelled()=>Ok(()),
+            ()=self.c.shutdown.cancelled()=>Ok(()),
             ()=self.stream.cancelled()=>Ok(()),
             result=work=>result,
             result=heartbeat=>result,

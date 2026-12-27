@@ -1125,13 +1125,14 @@ fn device_app(
     ctx: &WorkspaceContext,
     device: &str,
 ) -> AppState {
-    device_app_with_auxiliary(store, ctx, device, None)
+    device_app_with_ports(store, ctx, device, None, None)
 }
-fn device_app_with_auxiliary(
+fn device_app_with_ports(
     store: &core_store::postgres::PgStore,
     ctx: &WorkspaceContext,
     device: &str,
     auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
 ) -> AppState {
     let s = Arc::new(Fixture {
         ctx: ctx.clone(),
@@ -1149,7 +1150,14 @@ fn device_app_with_auxiliary(
     )
     .with_service(vault_key())
     .with_service(crate::domains::sync_push::tests::fixture_sync(ctx.clone()))
-    .with_service(Gateway::new(
+    .with_service(fixture_gateway(s, auxiliary, cli))
+}
+fn fixture_gateway(
+    s: Arc<Fixture>,
+    auxiliary: Option<Arc<dyn AuxiliaryPort>>,
+    cli: Option<Arc<dyn Cli>>,
+) -> Gateway {
+    Gateway::new(
         owner(),
         Ports {
             identity: s.clone(),
@@ -1159,9 +1167,9 @@ fn device_app_with_auxiliary(
             wake: s.clone(),
             auxiliary: auxiliary.unwrap_or_else(|| s.clone()),
             updates: s,
-            cli: None,
+            cli,
         },
-    ))
+    )
 }
 
 #[tokio::test]
@@ -1200,7 +1208,8 @@ async fn missing_node_with_available_directory_returns_503_without_outbox() {
                 name: "local".into(),
             })
             .unwrap();
-        let app = device_app_with_auxiliary(&store, &ctx, "local-owner", Some(Arc::new(directory)));
+        let app =
+            device_app_with_ports(&store, &ctx, "local-owner", Some(Arc::new(directory)), None);
         let req = axum::http::Request::post("/api/node")
             .header("host", "fixture.test")
             .header("content-type", "application/json")
@@ -1842,6 +1851,8 @@ fn connection(link: Link) -> (Arc<Connection>, mpsc::Receiver<Outbound>) {
             cancel: mpsc::channel(1).0,
             reconcile_stop: Default::default(),
             cli_data: mpsc::channel(256).0,
+            cli_eof: Default::default(),
+            shutdown: Default::default(),
             cli_done: watch::channel(None).0,
             ping: Default::default(),
             stop: Default::default(),
@@ -2154,6 +2165,8 @@ async fn connect_device(addr: std::net::SocketAddr, token: &str) -> Client {
     node
 }
 
+#[path = "cli_write_tests.rs"]
+mod cli_write_tests;
 #[path = "result_tests.rs"]
 mod result_tests;
 use result_tests::{add_mask, prepared, vault_key};

@@ -1,3 +1,4 @@
+mod cli_write;
 mod dcp;
 mod directory;
 mod injections;
@@ -152,7 +153,9 @@ struct Connection {
     cancel: mpsc::Sender<Message>,
     reconcile_stop: tokio::sync::Notify,
     preview: watch::Sender<Option<Message>>,
-    cli_data: mpsc::Sender<Message>,
+    cli_data: mpsc::Sender<cli_write::Frame>,
+    cli_eof: CancellationToken,
+    shutdown: CancellationToken,
     cli_done: watch::Sender<Option<Uuid>>,
     ping: tokio::sync::Notify,
     live: Mutex<Live>,
@@ -275,20 +278,10 @@ impl Gateway {
         Ok(())
     }
     pub fn cli_send(&self, id: &str, socket: Uuid, frame: Message) -> Result<()> {
-        let c = self
-            .connection(id)
-            .filter(|c| c.link.socket == socket && c.live.lock().is_ok_and(|l| l.cli))
-            .ok_or(CoreError::Forbidden)?;
-        if !match &frame {
-            Message::Binary(_) => true,
-            Message::Text(s) => serde_json::from_str::<Value>(s)
-                .ok()
-                .is_some_and(|v| v["type"].as_str().is_some_and(|s| s.starts_with("cli."))),
-            _ => false,
-        } {
-            return Err(CoreError::Invalid);
-        }
-        c.cli_data.try_send(frame).map_err(|_| CoreError::Busy)
+        let c = self.cli_target(id, socket, &frame)?;
+        c.cli_data
+            .try_send(cli_write::Frame::Untracked(frame))
+            .map_err(|_| CoreError::Busy)
     }
 }
 fn message(v: Value) -> Message {
