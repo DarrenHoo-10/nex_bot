@@ -407,6 +407,7 @@ async fn scenario(db: Database, end: End) {
         origin: origin.clone(),
         cipher: WorkspaceCipher::from_root(&root, None).unwrap(),
         files_key: WorkspaceCipher::from_root(&root, None).unwrap(),
+        apple: None,
         vault: VaultKey::from_root(&root, None).unwrap(),
     };
     let shutdown = CancellationToken::new();

@@ -83,6 +83,7 @@ async fn run(db: core_store::postgres::fixture::Database) {
         origin: format!("http://{addr}"),
         cipher: WorkspaceCipher::from_root(&root, None).unwrap(),
         files_key: WorkspaceCipher::from_root(&root, None).unwrap(),
+        apple: None,
         vault: VaultKey::from_root(&root, None).unwrap(),
     };
     let stop = CancellationToken::new();

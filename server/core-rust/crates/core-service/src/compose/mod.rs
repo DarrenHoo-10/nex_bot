@@ -8,6 +8,7 @@ pub use legacy::{LEGACY, workspace_paths, workspace_routes};
 mod bridge;
 mod cli;
 mod devices;
+pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
 mod wecom;
@@ -47,19 +48,28 @@ pub struct Settings {
     pub origin: String,
     pub cipher: WorkspaceCipher,
     pub files_key: WorkspaceCipher,
+    pub apple: Option<push::Apple>,
     pub vault: VaultKey,
 }
 pub struct Application {
     pub state: http::AppState,
     pub router: axum::Router,
 }
-const JOBS: &[&[http::jobs::Job]] = &[
-    domains::sync_push::JOBS.split_at(1).0,
-    domains::identity::JOBS,
-    domains::dictation::JOBS,
-    domains::devices::JOBS.split_at(1).0,
-    domains::models::JOBS,
-];
+const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 5] {
+    [
+        if apple {
+            domains::sync_push::JOBS
+        } else {
+            domains::sync_push::JOBS.split_at(1).0
+        },
+        domains::identity::JOBS,
+        domains::dictation::JOBS,
+        domains::devices::JOBS.split_at(1).0,
+        domains::models::JOBS,
+    ]
+}
+const JOBS: &[&[http::jobs::Job]] = &jobs(false);
+const APPLE_JOBS: &[&[http::jobs::Job]] = &jobs(true);
 impl Application {
     #[cfg(feature = "compose-fixtures")]
     pub async fn serve(self, listener: tokio::net::TcpListener) -> io::Result<()> {
@@ -85,7 +95,18 @@ impl Application {
         L::Addr: std::fmt::Debug,
     {
         let server = http::serve(listener, self.router, self.state.shutdown.clone());
-        http::supervise_with(&self.state, JOBS, server).await
+        let registry = if self
+            .state
+            .service::<domains::sync_push::Sync>()
+            .map_err(|_| io::Error::other("missing sync service"))?
+            .push
+            .is_some()
+        {
+            APPLE_JOBS
+        } else {
+            JOBS
+        };
+        http::supervise_with(&self.state, registry, server).await
     }
 }
 
@@ -284,10 +305,7 @@ fn unavailable() -> http::UnavailableRoutes {
     // and the notification sources needed to recheck each payload.
     if std::env::var_os("NEXBOT_APNS_TOPIC").is_some() {
         for path in ["/api/client/push/register", "/api/client/push/unregister"] {
-            map.insert(
-                (Method::POST, path),
-                "D03 APNs / D02 directory / D25 notifications",
-            );
+            map.insert((Method::POST, path), "D03 APNs / D07 D08 D25 notifications");
         }
     }
     for path in [
@@ -340,6 +358,7 @@ async fn compose(
         origin,
         cipher,
         files_key,
+        apple,
         vault,
     } = settings;
     let local = match &auth.endpoint {
@@ -370,6 +389,11 @@ async fn compose(
         nex_user: None,
     };
     let mut unavailable = unavailable();
+    if apple.is_some() {
+        for path in ["/api/client/push/register", "/api/client/push/unregister"] {
+            unavailable.remove(&(axum::http::Method::POST, path));
+        }
+    }
     let placeholders: Vec<_> = legacy::missing_routes()
         .into_iter()
         .map(|(route, domain)| {
@@ -394,12 +418,21 @@ async fn compose(
     .with_service(cipher)
     .with_service(domains::teams::TeamLogins(Box::new(adapters::TeamOwner)));
     let links = Arc::new(adapters::Links::new(auth, origin, state.service()?, store)?);
+    let mut sync = links.sync(workspace_core);
+    let gateway = devices::gateway(owner, links.clone());
+    sync.push = apple.map(|apple| {
+        apple.install(
+            links.auth.clone(),
+            gateway.ports.identity.clone(),
+            job.clone(),
+        )
+    });
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
         .with_service(domains::identity::Publisher(links.auth.clone()))
         .with_service(vault)
-        .with_service(devices::gateway(owner, links.clone()))
-        .with_service(links.sync(workspace_core))
+        .with_service(gateway)
+        .with_service(sync)
         .with_service(domains::dictation::Dictation {
             permits: Default::default(),
             access: links.clone(),
@@ -529,6 +562,8 @@ pub async fn start() -> io::Result<()> {
             origin: c.origin,
             cipher: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
             files_key: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
+            // Authoritative D07/D08 notification content is not installed yet.
+            apple: None,
             vault: VaultKey::from_root(&*root, None).map_err(|_| invalid())?,
         },
         shutdown,
