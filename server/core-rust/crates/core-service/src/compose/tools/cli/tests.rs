@@ -1,0 +1,992 @@
+//! Real PostgreSQL integration tests covering all 8 `cli.*` broker actions,
+//! caller ownership boundaries, and `ConfirmedCliSender::cli_send_confirmed`
+//! outcomes (`Ok`, `UnknownEffect`, definite pre-send error).
+use super::*;
+use crate::domains::{cli_sessions::Hub, teams::BotTeams};
+use axum::extract::ws::Message;
+use core_domain::{
+    CoreError, Result,
+    access::WorkspaceContext,
+    domains::{
+        cli_sessions::{CliAgentsCapability, ExtensionReply},
+        groups,
+        runtime::{Dispatch, Operation},
+        sync_push::Pending,
+        teams::{BotInputs, InputRef, shots},
+    },
+    legacy_crypto::WorkspaceCipher,
+    legacy_digest::{canonical, hash},
+    ports::Call,
+};
+use core_store::{
+    Store, WriteTx,
+    domains::runtime::bridge::{ToolBindings, ToolContext, ToolGate, Workspace},
+    postgres::{
+        PgStore, PgWrite,
+        fixture::{Database, call, isolated},
+    },
+    test_support::workspace,
+};
+use core_wire::runner::v1::ToolOutcome;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+struct DummyExt;
+impl crate::domains::cli_sessions::Extensions for DummyExt {
+    fn wake<'a>(
+        &'a self,
+        _: &'a WorkspaceContext,
+        _: &'a str,
+        _: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn handle<'a>(&'a self, _: &'a str, _: Uuid, _: Value) -> Pending<'a, ExtensionReply> {
+        Box::pin(async { Err(CoreError::NotFound) })
+    }
+    fn write_result<'a>(&'a self, _: &'a str, _: Uuid, _: Value) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct TestBotInputs(core_store::domains::runtime::bridge::Bridge<Workspace>);
+impl BotInputs<PgWrite> for TestBotInputs {
+    fn groups(&self) -> &(dyn groups::Runtime<PgWrite> + 'static) {
+        &self.0
+    }
+    fn approval<'a>(&'a self, _: &'a mut PgWrite, _: &'a Value) -> InputRef<'a> {
+        Box::pin(async { Ok("approval-msg".into()) })
+    }
+    fn notice<'a>(&'a self, _: &'a mut PgWrite, _: &'a Value) -> InputRef<'a> {
+        Box::pin(async { Ok("notice-msg".into()) })
+    }
+    fn group_card<'a>(&'a self, _: &'a mut PgWrite, _: &'a Value) -> InputRef<'a> {
+        Box::pin(async { Ok("group-card-msg".into()) })
+    }
+    fn save_shot<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a shots::Image,
+    ) -> InputRef<'a> {
+        Box::pin(async { Ok("shot-1".into()) })
+    }
+    fn answer<'a>(&'a self, _: &'a mut PgWrite, _: &'a Value) -> InputRef<'a> {
+        Box::pin(async { Ok("answer-1".into()) })
+    }
+    fn result<'a>(&'a self, _: &'a mut PgWrite, _: &'a Value) -> InputRef<'a> {
+        Box::pin(async { Ok("result-1".into()) })
+    }
+}
+
+enum SendBehavior {
+    ConfirmReply(Value),
+    Unknown,
+    PreSendError(CoreError),
+}
+
+struct MockCliSender {
+    store: PgStore,
+    job: WorkspaceContext,
+    cipher: Arc<WorkspaceCipher>,
+    hub: Hub,
+    sent_frames: Mutex<Vec<(String, Uuid, Value)>>,
+    behaviors: Mutex<VecDeque<SendBehavior>>,
+}
+
+impl MockCliSender {
+    fn new(
+        store: PgStore,
+        job: WorkspaceContext,
+        cipher: Arc<WorkspaceCipher>,
+        hub: Hub,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            job,
+            cipher,
+            hub,
+            sent_frames: Mutex::new(Vec::new()),
+            behaviors: Mutex::new(VecDeque::new()),
+        })
+    }
+    fn push(&self, b: SendBehavior) {
+        self.behaviors.lock().unwrap().push_back(b);
+    }
+    fn frames(&self) -> Vec<(String, Uuid, Value)> {
+        self.sent_frames.lock().unwrap().clone()
+    }
+}
+
+impl ConfirmedCliSender for MockCliSender {
+    fn cli_send_confirmed<'a>(
+        &'a self,
+        id: &'a str,
+        socket: Uuid,
+        frame: Message,
+    ) -> Pending<'a, ()> {
+        let device = id.to_owned();
+        Box::pin(async move {
+            let text = match frame {
+                Message::Text(t) => t.to_string(),
+                _ => return Err(CoreError::Invalid),
+            };
+            let v: Value = serde_json::from_str(&text).map_err(|_| CoreError::Invalid)?;
+            self.sent_frames
+                .lock()
+                .unwrap()
+                .push((device.clone(), socket, v.clone()));
+            let behavior = self
+                .behaviors
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(SendBehavior::PreSendError(CoreError::Busy));
+            match behavior {
+                SendBehavior::ConfirmReply(mut reply) => {
+                    reply["opId"] = v["opId"].clone();
+                    let fence = self.job.claim(&self.store, &call()).await?;
+                    let mut tx = self.store.write(&self.job, &fence).await?;
+                    tx.cli_reply(&device, &reply, &self.cipher).await?;
+                    tx.commit().await?;
+                    self.hub.notify_receipts();
+                    Ok(())
+                }
+                SendBehavior::Unknown => Err(CoreError::UnknownEffect),
+                SendBehavior::PreSendError(e) => Err(e),
+            }
+        })
+    }
+}
+
+struct Harness {
+    db: Database,
+    store: PgStore,
+    job: WorkspaceContext,
+    cipher: Arc<WorkspaceCipher>,
+    workspace: Arc<Workspace>,
+    registry: Arc<Registry>,
+    hub: Hub,
+    sender: Arc<MockCliSender>,
+    socket: Uuid,
+}
+
+impl Harness {
+    async fn new(db: Database) -> Self {
+        let store = db.store().await;
+        let (job, _) = workspace(db.wid, 1);
+        let fence = job.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &job,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = Arc::new(WorkspaceCipher::from_root(&[9; 32], None).unwrap());
+        let vault =
+            Arc::new(core_domain::domains::vault::VaultKey::from_root(&[5; 32], None).unwrap());
+        let registry = Arc::new(Registry::new().unwrap());
+        let workspace_arc = Arc::new(Workspace {
+            tools: registry.clone(),
+            origin: "http://127.0.0.1:8799".into(),
+            devices: Default::default(),
+            public_core: "core-pub".into(),
+            workspace_core: "core-ws".into(),
+            cipher: cipher.clone(),
+            vault,
+            zone: "Asia/Shanghai".into(),
+        });
+        let bots = Arc::new(BotTeams(Box::new(TestBotInputs(workspace_arc.bridge()))));
+        let hub = Hub::with_teams(
+            store.clone(),
+            job.clone(),
+            cipher.clone(),
+            Arc::new(DummyExt),
+            bots.clone(),
+        )
+        .unwrap();
+        let sender = MockCliSender::new(store.clone(), job.clone(), cipher.clone(), hub.clone());
+        registry
+            .bind(Services {
+                store: store.clone(),
+                job: job.clone(),
+                workspace: workspace_arc.clone(),
+                cipher: cipher.clone(),
+                hub: hub.clone(),
+                bots,
+                cli_sender: sender.clone(),
+            })
+            .unwrap();
+        let socket = Uuid::new_v4();
+        db.seed(
+            &store,
+            &job,
+            &fence,
+            &format!(
+                "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                 VALUES
+                   (app.current_wid(),'dev-1','personal','local-owner','Mac Studio','darwin','1','bound','[]',1,1,'{socket}'),
+                   (app.current_wid(),'dev-2','personal','local-owner','Offline PC','windows','1','bound','[]',2,1,NULL)"
+            ),
+        )
+        .await;
+        let mut tx = store.write(&job, &fence).await.unwrap();
+        tx.cli_link("dev-1", socket).await.unwrap();
+        tx.commit().await.unwrap();
+        Self {
+            db,
+            store,
+            job,
+            cipher,
+            workspace: workspace_arc,
+            registry,
+            hub,
+            sender,
+            socket,
+        }
+    }
+
+    async fn seed(&self, sql: &str) {
+        let fence = self.job.claim(&self.store, &call()).await.unwrap();
+        self.db.seed(&self.store, &self.job, &fence, sql).await;
+    }
+
+    async fn seed_bot(&self, bot: &str, name: &str, main_conv: &str) {
+        self.seed(&format!(
+            "INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,instructions,status,version,created_at,updated_at)
+             VALUES(app.current_wid(),'{bot}','personal','local-owner','{name}','inst','active',1,1,1);
+             INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,version,updated_at)
+             VALUES(app.current_wid(),'{bot}','personal','local-owner','{{\"inheritDefaults\":true}}',1,1);
+             INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at,updated_at)
+             VALUES(app.current_wid(),'{main_conv}','personal','local-owner','{bot}','Main','open',1,1);
+             INSERT INTO app.assistant_conversations(wid,bot_id,conversation_id)
+             VALUES(app.current_wid(),'{bot}','{main_conv}');"
+        ))
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_task_and_call(
+        &self,
+        bot: &str,
+        conv: &str,
+        task: &str,
+        session: &str,
+        call_id: &str,
+        action: &str,
+        args: &Value,
+        origin: Option<&str>,
+    ) -> Operation {
+        let target = args["deviceId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                args["key"]
+                    .as_str()
+                    .and_then(|k| k.split_once(':').map(|(d, _)| d))
+            })
+            .unwrap_or(action);
+        let run_id = format!("run-{task}");
+        let rt_id = format!("rt-{task}");
+        let args_str = canonical(args);
+        let env = canonical(&json!({
+            "version": 1,
+            "callId": call_id,
+            "botId": bot,
+            "taskId": task,
+            "capability": action,
+            "targetId": target,
+            "arguments": args,
+        }));
+        let digest = hash(&env);
+        let link_sql = match origin {
+            Some(orig) => format!(
+                "INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+                 VALUES(app.current_wid(),'{task}','{bot}','{orig}','src:{task}') ON CONFLICT DO NOTHING;"
+            ),
+            None => String::new(),
+        };
+        let esc = |s: &str| s.replace('\'', "''");
+        self.seed(&format!(
+            "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,version,workspace_id,initiated_by_session_id,authorized_session_id,objective)
+             VALUES(app.current_wid(),'{task}','{bot}','local-owner','{conv}','running',1,1,9999999999999,1,'personal','{session}','{session}','demo objective')
+             ON CONFLICT(wid,id) DO NOTHING;
+             INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,status,created_at,updated_at)
+             VALUES(app.current_wid(),'{rt_id}','personal','local-owner','{conv}','{bot}','active',1,1)
+             ON CONFLICT(wid,id) DO NOTHING;
+             INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,status,started_at)
+             VALUES(app.current_wid(),'{run_id}','{task}','personal','local-owner','{conv}','{bot}','{rt_id}',1,'active',1)
+             ON CONFLICT(wid,id) DO NOTHING;
+             {link_sql}
+             INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,authorization_snapshot_json,created_at)
+             VALUES(app.current_wid(),'{call_id}','{task}','{run_id}','personal','local-owner','{conv}','{bot}','{rt_id}','entry-{call_id}','prov-{call_id}','{action}','1','device','{}','{}','{}','{digest}','executing','{{\"policyVersion\":1}}',1);",
+            esc(target),
+            esc(&args_str),
+            esc(&env),
+        ))
+        .await;
+        Operation {
+            call_id: call_id.to_owned(),
+            task: task.to_owned(),
+            action: action.to_owned(),
+            args: args.as_object().cloned().unwrap_or_default(),
+            hash: digest,
+            target: target.to_owned(),
+            version: 1,
+        }
+    }
+
+    async fn seed_sessions(&self, upserts: Value, turns: HashMap<String, i64>) {
+        let fence = self.job.claim(&self.store, &call()).await.unwrap();
+        let mut tx = self.store.write(&self.job, &fence).await.unwrap();
+        tx.cli_directory(
+            "dev-1",
+            &json!({"full": true, "seq": 1, "upserts": upserts, "removes": []}),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let cap = CliAgentsCapability::parse(&json!({
+            "version": 1,
+            "engines": ["claude", "codex", "pi"],
+            "features": ["permissions", "permissionModes", "gitBranch", "team", "launchOptions"],
+            "terminal": {"name": "herdr-core", "version": "1", "ready": true}
+        }))
+        .unwrap();
+        let mut sessions = HashMap::new();
+        for s in upserts.as_array().into_iter().flatten() {
+            let key = format!(
+                "dev-1:{}:{}",
+                s["engine"].as_str().unwrap(),
+                s["nativeId"].as_str().unwrap()
+            );
+            let mut v = s.clone();
+            v["key"] = json!(key);
+            v["deviceId"] = json!("dev-1");
+            v["online"] = json!(true);
+            sessions.insert(key, v);
+        }
+        self.hub
+            .install_test_link("dev-1", self.socket, true, cap, sessions, turns);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_group(
+        &self,
+        group: &str,
+        lead: &str,
+        member: &str,
+        root: &str,
+        msg: &str,
+        delivery: &str,
+        task: &str,
+        bot: &str,
+        conv: &str,
+    ) {
+        self.seed(&format!(
+            "INSERT INTO app.native_groups(wid,id,name,lead_bot_id,admin_bot_id,rules_json,archived,version,created_at,updated_at)
+             VALUES(app.current_wid(),'{group}','Group {group}','{lead}','{lead}','{{}}',0,1,1,1) ON CONFLICT DO NOTHING;
+             INSERT INTO app.group_members(wid,group_id,bot_id,position,joined_at)
+             VALUES(app.current_wid(),'{group}','{lead}',0,1),(app.current_wid(),'{group}','{member}',1,1) ON CONFLICT DO NOTHING;
+             INSERT INTO app.group_roots(wid,id,group_id,stopped,created_at)
+             VALUES(app.current_wid(),'{root}','{group}',0,1) ON CONFLICT DO NOTHING;
+             INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,route,created_at)
+             VALUES(app.current_wid(),'{msg}','{group}','{root}',NULL,'owner','go','[]','explicit',1) ON CONFLICT DO NOTHING;
+             INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at,updated_at)
+             VALUES(app.current_wid(),'{conv}','personal','local-owner','{bot}','GroupConv','open',1,1) ON CONFLICT DO NOTHING;
+             INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,version,workspace_id,initiated_by_session_id,authorized_session_id,objective)
+             VALUES(app.current_wid(),'{task}','{bot}','local-owner','{conv}','running',1,1,9999999999999,1,'personal','owner-sess','owner-sess','group task') ON CONFLICT DO NOTHING;
+             INSERT INTO app.group_task_origins(wid,task_id,group_id,root_id,execution)
+             VALUES(app.current_wid(),'{task}','{group}','{root}',1) ON CONFLICT DO NOTHING;
+             INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,task_id,attempt,detail,created_at,updated_at)
+             VALUES(app.current_wid(),'{delivery}','{group}','{root}','{msg}','{bot}','reply','running','{task}',1,'',1,1) ON CONFLICT DO NOTHING;"
+        ))
+        .await;
+    }
+
+    async fn run_local(
+        &self,
+        bot: &str,
+        conv: &str,
+        session: &str,
+        op: &Operation,
+    ) -> Result<Value> {
+        let fence = self.job.claim(&self.store, &call()).await?;
+        let mut tx = self.store.write(&self.job, &fence).await?;
+        let res = self
+            .registry
+            .local(
+                &self.workspace,
+                &mut tx,
+                ToolContext {
+                    operation: op,
+                    bot: bot.to_owned(),
+                    conversation: conv.to_owned(),
+                    session: session.to_owned(),
+                    private: true,
+                },
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(res.unwrap().result)
+    }
+}
+
+#[tokio::test]
+async fn cli_read_preserves_named_gap() {
+    let reg = Registry::new().unwrap();
+    let rule = reg.rule("cli.read").unwrap();
+    assert_eq!(
+        rule.gate,
+        ToolGate::Missing("codex-35 (feat/core-rust-cli-turns)")
+    );
+}
+
+#[tokio::test]
+async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
+    isolated(|db| async move {
+        let h = Harness::new(db).await;
+        h.seed_bot("bot-a", "Alpha", "conv-a").await;
+        h.seed_bot("bot-b", "Beta", "conv-b").await;
+        h.seed_sessions(
+            json!([
+                {"engine":"pi","nativeId":"priv","cwd":"/repo/a","configDir":"","state":"idle","title":"Private","waitingFor":"secret wait","lastActivityAt":500},
+                {"engine":"pi","nativeId":"grpa","cwd":"/repo/g","configDir":"","state":"waiting","title":"GroupA","waitingFor":"group secret wait","lastActivityAt":400},
+                {"engine":"pi","nativeId":"grpb","cwd":"/repo/g2","configDir":"","state":"idle","title":"GroupB","lastActivityAt":300}
+            ]),
+            HashMap::new(),
+        )
+        .await;
+        h.seed(
+            "INSERT INTO app.group_cli_sessions(wid,session_key,group_id)
+             VALUES(app.current_wid(),'dev-1:pi:grpa','grp-a'),(app.current_wid(),'dev-1:pi:grpb','grp-b');
+             INSERT INTO app.cli_dispatch_defaults(wid,id,settings_json,updated_at)
+             VALUES(app.current_wid(),1,'{\"global\":{\"primary\":{\"deviceId\":\"dev-1\",\"engine\":\"pi\",\"model\":\"\",\"effort\":\"\"},\"fallback\":null},\"bots\":{}}',1);",
+        )
+        .await;
+        let priv_op = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-priv",
+                "owner-sess",
+                "call-list-priv",
+                "cli.list",
+                &json!({"action":"cli.list"}),
+                Some("owner"),
+            )
+            .await;
+        let out = h.run_local("bot-a", "conv-a", "owner-sess", &priv_op).await.unwrap();
+        assert_eq!(out["total"], 1);
+        assert_eq!(out["sessions"][0]["key"], "dev-1:pi:priv");
+        assert_eq!(out["sessions"][0]["waitingFor"], "secret wait");
+        assert_eq!(out["defaults"]["primary"]["engine"], "pi");
+        assert_eq!(out["devices"][0]["status"], "online");
+        assert_eq!(out["devices"][1]["status"], "offline");
+
+        // Group-A lead sees ONLY grp-a and omits waitingFor.
+        h.seed_group("grp-a", "bot-a", "bot-b", "root-a", "msg-a", "del-a", "task-grpa", "bot-a", "conv-grpa").await;
+        let grp_op = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-grpa",
+                "task-grpa",
+                "owner-sess",
+                "call-list-grpa",
+                "cli.list",
+                &json!({"action":"cli.list"}),
+                None,
+            )
+            .await;
+        let out = h.run_local("bot-a", "conv-grpa", "owner-sess", &grp_op).await.unwrap();
+        assert_eq!(out["total"], 1);
+        assert_eq!(out["sessions"][0]["key"], "dev-1:pi:grpa");
+        assert!(out["sessions"][0].get("waitingFor").is_none());
+
+        // Group-A non-lead member is rejected.
+        h.seed_group("grp-a", "bot-a", "bot-b", "root-a", "msg-a", "del-b", "task-grpb", "bot-b", "conv-grpb").await;
+        let non_lead = h
+            .seed_task_and_call(
+                "bot-b",
+                "conv-grpb",
+                "task-grpb",
+                "owner-sess",
+                "call-list-nonlead",
+                "cli.list",
+                &json!({"action":"cli.list"}),
+                None,
+            )
+            .await;
+        let err = h
+            .run_local("bot-b", "conv-grpb", "owner-sess", &non_lead)
+            .await
+            .unwrap_err();
+        assert_eq!(err.public().status, 403);
+
+        // Finance session is forbidden.
+        h.seed(
+            "INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,config_json,tools_json,enabled,version,created_at,updated_at)
+             VALUES(app.current_wid(),'conn-f','personal','local-owner','stock-finance','Stock','{}','[]',1,1,1,1);
+             INSERT INTO app.stock_finance_bindings(wid,instance_id,grant_id,connector_id,bot_id,core_id,created_at,updated_at)
+             VALUES(app.current_wid(),'inst-1','grant-1','conn-f','bot-a','core-ws',1,1);
+             INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease,history_active,created_at)
+             VALUES(app.current_wid(),'fin-sess','inst-1','grant-1','lease-1',true,1);",
+        )
+        .await;
+        let fin_op = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-fin",
+                "fin-sess",
+                "call-list-fin",
+                "cli.list",
+                &json!({"action":"cli.list"}),
+                Some("owner"),
+            )
+            .await;
+        assert_eq!(
+            h.run_local("bot-a", "conv-a", "fin-sess", &fin_op).await.unwrap_err(),
+            CoreError::Forbidden
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cli_status_enforces_ownership_cross_check_and_redaction() {
+    isolated(|db| async move {
+        let h = Harness::new(db).await;
+        h.seed_bot("bot-a", "Alpha", "conv-a").await;
+        h.seed_bot("bot-b", "Beta", "conv-b").await;
+        h.seed_sessions(
+            json!([
+                {"engine":"pi","nativeId":"s1","cwd":"/repo/1","configDir":"","state":"running","title":"Main","lastActivityAt":500},
+                {"engine":"pi","nativeId":"s2","cwd":"/repo/2","configDir":"","state":"running","title":"Topic","lastActivityAt":500},
+                {"engine":"pi","nativeId":"sg","cwd":"/repo/g","configDir":"","state":"running","title":"Grp","lastActivityAt":500}
+            ]),
+            HashMap::new(),
+        )
+        .await;
+        h.seed_group("grp-1", "bot-a", "bot-b", "root-1", "msg-1", "del-1", "task-g", "bot-a", "conv-g").await;
+        h.seed(
+            "INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at,updated_at)
+             VALUES(app.current_wid(),'conv-topic','personal','local-owner','bot-a','Topic','open',1,1);
+             INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+             VALUES(app.current_wid(),'conv-topic','bot-a','private','{}',1);
+             INSERT INTO app.group_cli_sessions(wid,session_key,group_id)
+             VALUES(app.current_wid(),'dev-1:pi:sg','grp-1');
+             INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,title,status,sent_at,created_at,updated_at)
+             VALUES
+               (app.current_wid(),'d-main','bot-a','dev-1:pi:s1','conv-a','密钥 sk-abcdefghijklmnopqrst1234','running',100,100,200),
+               (app.current_wid(),'d-topic','bot-a','dev-1:pi:s2','conv-topic','话题任务','running',100,100,300),
+               (app.current_wid(),'d-other','bot-b','dev-1:pi:s1','conv-b','别人的任务','running',100,100,400);
+             INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,group_id,group_root_id,group_message_id,title,status,sent_at,created_at,updated_at)
+             VALUES(app.current_wid(),'d-grp','bot-a','dev-1:pi:sg','conv-g','grp-1','root-1','msg-1','群任务','running',100,100,500);",
+        )
+        .await;
+        // Main chat sees bot-a private + topic (with source="话题"), hides group & bot-b, redacts secret.
+        let main_op = h
+            .seed_task_and_call("bot-a", "conv-a", "task-main", "owner-sess", "c-st-main", "cli.status", &json!({"action":"cli.status"}), Some("owner"))
+            .await;
+        let out = h.run_local("bot-a", "conv-a", "owner-sess", &main_op).await.unwrap();
+        let ids: Vec<&str> = out["dispatches"].as_array().unwrap().iter().map(|d| d["dispatchId"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"d-main"));
+        assert!(ids.contains(&"d-topic"));
+        let main_card = out["dispatches"].as_array().unwrap().iter().find(|d| d["dispatchId"] == "d-main").unwrap();
+        assert_eq!(main_card["title"], "已隐藏");
+        let topic_card = out["dispatches"].as_array().unwrap().iter().find(|d| d["dispatchId"] == "d-topic").unwrap();
+        assert_eq!(topic_card["source"], "话题");
+
+        // Topic chat sees ONLY its own dispatch.
+        let topic_op = h
+            .seed_task_and_call("bot-a", "conv-topic", "task-topic", "owner-sess", "c-st-topic", "cli.status", &json!({"action":"cli.status"}), Some("owner"))
+            .await;
+        let out = h.run_local("bot-a", "conv-topic", "owner-sess", &topic_op).await.unwrap();
+        assert_eq!(out["dispatches"].as_array().unwrap().len(), 1);
+        assert_eq!(out["dispatches"][0]["dispatchId"], "d-topic");
+
+        // Mismatched dispatchId + key fails.
+        let bad_op = h
+            .seed_task_and_call("bot-a", "conv-a", "task-main", "owner-sess", "c-st-bad", "cli.status", &json!({"action":"cli.status","dispatchId":"d-main","key":"dev-1:pi:s2"}), Some("owner"))
+            .await;
+        assert!(h.run_local("bot-a", "conv-a", "owner-sess", &bad_op).await.is_err());
+
+        // Group lead sees ONLY d-grp.
+        let grp_op = h
+            .seed_task_and_call("bot-a", "conv-g", "task-g", "owner-sess", "c-st-g", "cli.status", &json!({"action":"cli.status"}), None)
+            .await;
+        let out = h.run_local("bot-a", "conv-g", "owner-sess", &grp_op).await.unwrap();
+        assert_eq!(out["dispatches"].as_array().unwrap().len(), 1);
+        assert_eq!(out["dispatches"][0]["dispatchId"], "d-grp");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cli_start_confirmed_fallback_unknown_and_group_binding() {
+    isolated(|db| async move {
+        let h = Harness::new(db).await;
+        h.seed_bot("bot-a", "Alpha", "conv-a").await;
+        h.seed_bot("bot-b", "Beta", "conv-b").await;
+        h.seed_sessions(json!([]), HashMap::new()).await;
+        h.seed(
+            "INSERT INTO app.cli_dispatch_defaults(wid,id,settings_json,updated_at)
+             VALUES(app.current_wid(),1,'{\"global\":{\"primary\":{\"deviceId\":\"dev-1\",\"engine\":\"claude\",\"model\":\"\",\"effort\":\"\"},\"fallback\":{\"deviceId\":\"dev-1\",\"engine\":\"pi\",\"model\":\"\",\"effort\":\"\"}},\"bots\":{}}',1);",
+        )
+        .await;
+
+        // 1. Pre-send failure on primary triggers fallback via cli_send_confirmed.
+        h.sender.push(SendBehavior::PreSendError(CoreError::Busy));
+        h.sender.push(SendBehavior::ConfirmReply(
+            json!({"ok":true,"result":{"ref":"pi:fb1","cwd":"/demo"}}),
+        ));
+        let op1 = h
+            .seed_task_and_call("bot-a", "conv-a", "task-s1", "owner-sess", "call-start-1", "cli.start", &json!({"action":"cli.start","cwd":"/demo"}), Some("owner"))
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&op1, &call()).await.unwrap() else {
+            panic!("expected delivered");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.result["started"], true);
+        assert_eq!(res.result["key"], "dev-1:pi:fb1");
+        assert_eq!(res.result["usedFallback"], true);
+        assert_eq!(h.sender.frames().len(), 2);
+
+        // 2. UnknownEffect on primary returns Dispatch::Unknown and NEVER tries fallback!
+        h.sender.push(SendBehavior::Unknown);
+        let op2 = h
+            .seed_task_and_call("bot-a", "conv-a", "task-s1", "owner-sess", "call-start-2", "cli.start", &json!({"action":"cli.start","cwd":"/demo"}), Some("owner"))
+            .await;
+        let d2 = h.registry.dispatch(&op2, &call()).await.unwrap();
+        assert!(matches!(d2, Dispatch::Unknown));
+        assert_eq!(h.sender.frames().len(), 3); // strictly no fallback attempt
+
+        // 3. Group lead cli.start binds app.group_cli_sessions; team=true is blocked in groups.
+        h.seed_group("grp-s", "bot-a", "bot-b", "root-s", "msg-s", "del-s", "task-gs", "bot-a", "conv-gs").await;
+        let op_team_grp = h
+            .seed_task_and_call("bot-a", "conv-gs", "task-gs", "owner-sess", "call-start-team-grp", "cli.start", &json!({"action":"cli.start","cwd":"/demo","team":true}), None)
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&op_team_grp, &call()).await.unwrap() else {
+            panic!("expected delivered error");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Failed);
+        assert_eq!(res.result["error"], "多 Agent 协作派活仅限私聊");
+
+        h.sender.push(SendBehavior::ConfirmReply(
+            json!({"ok":true,"result":{"ref":"pi:grpnew","cwd":"/demo"}}),
+        ));
+        let op_grp = h
+            .seed_task_and_call("bot-a", "conv-gs", "task-gs", "owner-sess", "call-start-grp", "cli.start", &json!({"action":"cli.start","deviceId":"dev-1","engine":"pi","cwd":"/demo"}), None)
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&op_grp, &call()).await.unwrap() else {
+            panic!("expected delivered");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.result["key"], "dev-1:pi:grpnew");
+        // Verify private cli.list cannot see the group-bound session.
+        let list_op = h
+            .seed_task_and_call("bot-a", "conv-a", "task-s1", "owner-sess", "call-list-after-grp", "cli.list", &json!({"action":"cli.list"}), Some("owner"))
+            .await;
+        let list_out = h.run_local("bot-a", "conv-a", "owner-sess", &list_op).await.unwrap();
+        assert_eq!(list_out["total"], 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cli_send_review_approve_and_interrupt_end_to_end() {
+    isolated(|db| async move {
+        let h = Harness::new(db).await;
+        h.seed_bot("bot-a", "Alpha", "conv-a").await;
+        h.seed_bot("bot-b", "Beta", "conv-b").await;
+        let mut turns = HashMap::new();
+        turns.insert("dev-1:pi:s1".into(), 1);
+        h.seed_sessions(
+            json!([
+                {"engine":"pi","nativeId":"s1","cwd":"/repo/1","configDir":"","state":"idle","title":"Work","lastActivityAt":500}
+            ]),
+            turns,
+        )
+        .await;
+
+        // 1. cli.send opens dispatch + delivers via cli_send_confirmed.
+        h.sender.push(SendBehavior::ConfirmReply(
+            json!({"ok":true,"result":{"started":true,"turn":2,"delivery":"confirmed"}}),
+        ));
+        let send_op = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-send-1",
+                "cli.send",
+                &json!({"action":"cli.send","key":"dev-1:pi:s1","title":"实现功能","text":"请实现 A"}),
+                Some("owner"),
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&send_op, &call()).await.unwrap() else {
+            panic!("expected delivered");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.result["sent"], true);
+        let dispatch_id = res.result["dispatchId"].as_str().unwrap().to_owned();
+
+        // 2. cli.approve: bot-b cannot approve bot-a's held permission; bot-a can allow via cli_send_confirmed, and escalate without device IO.
+        let now = core_domain::domains::sync_push::now_ms();
+        let sum_enc = h.cipher.encrypt_json(&json!({"summary":"run cargo test"})).unwrap();
+        let opt_enc = h.cipher.encrypt_json(&json!({"always":true})).unwrap();
+        h.seed(&format!(
+            "INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,team_held,created_at,expires_at)
+             VALUES
+               (app.current_wid(),'req-allow','dev-1:pi:s1','permission','Bash','{sum_enc}','{opt_enc}','pending',true,{now},{}),
+               (app.current_wid(),'req-esc','dev-1:pi:s1','permission','Bash','{sum_enc}','{opt_enc}','pending',true,{now},{});
+             INSERT INTO app.bot_cli_approvals(wid,session_key,request_id,bot_id,conversation_id,dispatch_id,tool,allow_always,due_at,updated_at,state)
+             VALUES
+               (app.current_wid(),'dev-1:pi:s1','req-allow','bot-a','conv-a','{dispatch_id}','Bash',true,{},{now},'held'),
+               (app.current_wid(),'dev-1:pi:s1','req-esc','bot-a','conv-a','{dispatch_id}','Bash',true,{},{now},'held');",
+            now + 600_000,
+            now + 600_000,
+            now + 600_000,
+            now + 600_000,
+        ))
+        .await;
+        let wrong_bot_approve = h
+            .seed_task_and_call(
+                "bot-b",
+                "conv-b",
+                "task-b",
+                "owner-sess",
+                "call-app-wrong",
+                "cli.approve",
+                &json!({"action":"cli.approve","key":"dev-1:pi:s1","requestId":"req-allow","verdict":"allow"}),
+                Some("owner"),
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&wrong_bot_approve, &call()).await.unwrap() else {
+            panic!("expected delivered failure");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Failed);
+
+        h.sender.push(SendBehavior::ConfirmReply(
+            json!({"ok":true,"result":{"outcome":"ok"}}),
+        ));
+        let ok_approve = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-app-ok",
+                "cli.approve",
+                &json!({"action":"cli.approve","key":"dev-1:pi:s1","requestId":"req-allow","verdict":"allow","always":true}),
+                Some("owner"),
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&ok_approve, &call()).await.unwrap() else {
+            panic!("expected delivered");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.result["approved"], true);
+
+        let esc_approve = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-app-esc",
+                "cli.approve",
+                &json!({"action":"cli.approve","key":"dev-1:pi:s1","requestId":"req-esc","verdict":"escalate","text":"高危操作"}),
+                Some("owner"),
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&esc_approve, &call()).await.unwrap() else {
+            panic!("expected delivered");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.result["escalated"], true);
+
+        // 3. cli.review: rework sends via cli_send_confirmed; accepted closes dispatch.
+        h.seed(&format!(
+            "UPDATE app.bot_cli_dispatches SET status='reviewing' WHERE wid=app.current_wid() AND id='{dispatch_id}';
+             UPDATE app.cli_agent_requests SET status='resolved' WHERE wid=app.current_wid() AND session_key='dev-1:pi:s1';"
+        ))
+        .await;
+        h.sender.push(SendBehavior::ConfirmReply(
+            json!({"ok":true,"result":{"started":true,"turn":3,"delivery":"confirmed"}}),
+        ));
+        let rework_op = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-rev-rework",
+                "cli.review",
+                &json!({"action":"cli.review","key":"dev-1:pi:s1","verdict":"rework","text":"补测试"}),
+                Some("owner"),
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&rework_op, &call()).await.unwrap() else {
+            panic!("expected delivered");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.result["reworks"], 1);
+
+        h.seed(&format!(
+            "UPDATE app.bot_cli_dispatches SET status='reviewing' WHERE wid=app.current_wid() AND id='{dispatch_id}';"
+        ))
+        .await;
+        let accept_op = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-rev-acc",
+                "cli.review",
+                &json!({"action":"cli.review","key":"dev-1:pi:s1","verdict":"accepted"}),
+                Some("owner"),
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&accept_op, &call()).await.unwrap() else {
+            panic!("expected delivered");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.result["status"], "accepted");
+
+        // 4. cli.send with UnknownEffect marks send_uncertain=true and blocks resend.
+        h.sender.push(SendBehavior::Unknown);
+        let send_unk = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-send-unk",
+                "cli.send",
+                &json!({"action":"cli.send","key":"dev-1:pi:s1","title":"不明确派活","text":"请做 B"}),
+                Some("owner"),
+            )
+            .await;
+        assert!(matches!(
+            h.registry.dispatch(&send_unk, &call()).await.unwrap(),
+            Dispatch::Unknown
+        ));
+        let send_after_unk = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-send-after-unk",
+                "cli.send",
+                &json!({"action":"cli.send","key":"dev-1:pi:s1","text":"再发一次"}),
+                Some("owner"),
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&send_after_unk, &call()).await.unwrap()
+        else {
+            panic!("expected delivered conflict");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Failed);
+        assert!(res.result["error"].as_str().unwrap().contains("派活投递未确认"));
+
+        // 5. Group ownership guards: group lead cannot cli.approve; private bot cannot cli.send/interrupt a group session.
+        h.seed_group("grp-x", "bot-a", "bot-b", "root-x", "msg-x", "del-x", "task-gx", "bot-a", "conv-gx").await;
+        h.seed(
+            "INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,first_seen_at,updated_at)
+             VALUES(app.current_wid(),'dev-1:pi:gx','dev-1','pi','gx','','/repo/gx','GX','idle',500,500,500);
+             INSERT INTO app.group_cli_sessions(wid,session_key,group_id)
+             VALUES(app.current_wid(),'dev-1:pi:gx','grp-x');",
+        )
+        .await;
+        let grp_app = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-gx",
+                "task-gx",
+                "owner-sess",
+                "call-grp-app",
+                "cli.approve",
+                &json!({"action":"cli.approve","key":"dev-1:pi:gx","requestId":"req-x","verdict":"allow"}),
+                None,
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&grp_app, &call()).await.unwrap() else {
+            panic!("expected delivered failure");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Failed);
+        assert_eq!(res.result["error"], "群协作的权限请求只能由主人处理");
+
+        let priv_on_grp = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-priv-on-grp",
+                "cli.interrupt",
+                &json!({"action":"cli.interrupt","key":"dev-1:pi:gx"}),
+                Some("owner"),
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&priv_on_grp, &call()).await.unwrap()
+        else {
+            panic!("expected delivered failure");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Failed);
+        assert_eq!(res.result["error"], "这是群协作会话，请交给本群负责助手");
+
+        // 6. cli.interrupt: confirmed succeeds; UnknownEffect returns Dispatch::Unknown.
+        h.sender.push(SendBehavior::ConfirmReply(
+            json!({"ok":true,"result":{"outcome":"interrupted"}}),
+        ));
+        let int_op = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-int-1",
+                "cli.interrupt",
+                &json!({"action":"cli.interrupt","key":"dev-1:pi:s1"}),
+                Some("owner"),
+            )
+            .await;
+        let Dispatch::Delivered(res) = h.registry.dispatch(&int_op, &call()).await.unwrap() else {
+            panic!("expected delivered");
+        };
+        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.result["interrupted"], true);
+
+        h.sender.push(SendBehavior::Unknown);
+        let int_unk = h
+            .seed_task_and_call(
+                "bot-a",
+                "conv-a",
+                "task-1",
+                "owner-sess",
+                "call-int-unk",
+                "cli.interrupt",
+                &json!({"action":"cli.interrupt","key":"dev-1:pi:s1"}),
+                Some("owner"),
+            )
+            .await;
+        assert!(matches!(
+            h.registry.dispatch(&int_unk, &call()).await.unwrap(),
+            Dispatch::Unknown
+        ));
+    })
+    .await;
+}

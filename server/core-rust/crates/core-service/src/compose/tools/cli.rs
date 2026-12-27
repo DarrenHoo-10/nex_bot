@@ -1,11 +1,216 @@
+//! Assistant broker handlers for `cli.*`:
+//! - `cli.status`, `cli.list`: transactional `LocalWith` handlers using D23/D13 scope + live `Hub` snapshot.
+//! - `cli.read`: named gap pending codex-35 (`feat/core-rust-cli-turns`).
+//! - `cli.start`, `cli.send`, `cli.review`, `cli.approve`, `cli.interrupt`:
+//!   `Remote` handlers wired to D23/D25 and `ConfirmedCliSender::cli_send_confirmed`.
 use super::*;
+use core_domain::domains::{sync_push::now_ms, teams::Snapshot};
+
+mod args;
+mod dispatch;
+mod status;
+#[cfg(test)]
+mod tests;
+
 pub(super) const ENTRIES: &[Entry] = &[
-    pending("cli.status", "codex-35"),
-    pending("cli.list", "codex-35"),
-    pending("cli.read", "codex-35"),
-    pending("cli.start", "codex-35"),
-    pending("cli.send", "codex-35"),
-    pending("cli.review", "codex-35"),
-    pending("cli.approve", "codex-35"),
-    pending("cli.interrupt", "codex-35"),
+    local_with("cli.status", Task, Direct, handle_status),
+    local_with("cli.list", Task, Direct, handle_list),
+    pending("cli.read", "codex-35 (feat/core-rust-cli-turns)"),
+    remote("cli.start", Task, Direct, handle_start),
+    remote("cli.send", Task, Direct, handle_send_or_review),
+    remote("cli.review", Task, Direct, handle_send_or_review),
+    remote("cli.approve", Task, Direct, handle_approve),
+    remote("cli.interrupt", Task, Direct, handle_interrupt),
 ];
+
+fn handle_status<'a>(
+    services: &'a Services,
+    w: &'a Workspace,
+    tx: &'a mut PgWrite,
+    c: ToolContext<'a>,
+) -> Pending<'a, Value> {
+    Box::pin(async move {
+        let v = Value::Object(c.operation.args.clone());
+        args::validate_cli_tool_args("cli.status", &v)?;
+        let live = services.hub.team_snapshot(&services.job)?;
+        let facts = Snapshot {
+            synced: true,
+            devices: live["devices"].as_array().cloned().unwrap_or_default(),
+            sessions: serde_json::from_value(live["sessions"].clone()).unwrap_or_default(),
+            ..Default::default()
+        };
+        let items = tx
+            .team_bot_status(&services.cipher, &w.bridge(), &facts, &c.operation.task, &v)
+            .await?;
+        let detail = v["dispatchId"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+            || v["key"].as_str().is_some_and(|s| !s.trim().is_empty());
+        Ok(status::format_status(items, &live, detail, now_ms()))
+    })
+}
+
+fn handle_list<'a>(
+    services: &'a Services,
+    w: &'a Workspace,
+    tx: &'a mut PgWrite,
+    c: ToolContext<'a>,
+) -> Pending<'a, Value> {
+    Box::pin(async move {
+        let v = Value::Object(c.operation.args.clone());
+        args::validate_cli_tool_args("cli.list", &v)?;
+        let only = v["deviceId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let scope = tx
+            .team_bot_list_scope(&w.bridge(), &c.operation.task, &c.session, only)
+            .await?;
+        let mut stored = tx.cli_list(None).await?;
+        let live = services.hub.team_snapshot(&services.job)?;
+        let live_sessions = live["sessions"].as_object();
+        let live_devices = live["devices"].as_array();
+        for s in &mut stored {
+            let dev = s["deviceId"].as_str().unwrap_or("");
+            let online = live_devices
+                .is_some_and(|ds| ds.iter().any(|d| d["id"] == dev && d["online"] == true));
+            s["online"] = json!(online);
+            if let Some(key) = s["key"].as_str()
+                && let Some(ls) = live_sessions.and_then(|m| m.get(key))
+            {
+                for field in [
+                    "state",
+                    "waitingFor",
+                    "liveIn",
+                    "title",
+                    "cwd",
+                    "lastActivityAt",
+                    "hidden",
+                    "archived",
+                ] {
+                    if let Some(val) = ls.get(field)
+                        && !val.is_null()
+                    {
+                        s[field] = val.clone();
+                    }
+                }
+            }
+        }
+        let in_group = scope.group_id.is_some();
+        let visible: Vec<&Value> = stored
+            .iter()
+            .filter(|s| {
+                s["hidden"] != true
+                    && s["archived"] != true
+                    && only.is_none_or(|d| s["deviceId"] == d)
+                    && s["key"]
+                        .as_str()
+                        .is_some_and(|k| scope.scoped_keys.contains(k) == in_group)
+            })
+            .collect();
+        let total = visible.len();
+        let sessions: Vec<Value> = visible
+            .into_iter()
+            .take(args::LIST_MAX)
+            .map(|s| {
+                let key = s["key"].as_str().unwrap_or("");
+                let mut entry = json!({
+                    "key": key,
+                    "deviceId": s["deviceId"],
+                    "engine": s["engine"],
+                    "title": args::cut_chars(s["title"].as_str().unwrap_or(""), 120),
+                    "cwd": s["cwd"],
+                    "state": s["state"],
+                    "online": s["online"] == true,
+                    "lastActivityAt": s["lastActivityAt"],
+                });
+                if !in_group && let Some(wait) = s["waitingFor"].as_str().filter(|w| !w.is_empty())
+                {
+                    entry["waitingFor"] = json!(args::cut_chars(wait, 200));
+                }
+                if let Some(live_in) = s["liveIn"].as_str().filter(|l| !l.is_empty()) {
+                    entry["liveIn"] = json!(live_in);
+                }
+                if let Some(dispatch) = scope.open_dispatches.get(key) {
+                    let mut d = dispatch.clone();
+                    d["title"] = json!(args::cut_chars(d["title"].as_str().unwrap_or(""), 120));
+                    entry["dispatch"] = d;
+                }
+                entry
+            })
+            .collect();
+        let devices: Vec<Value> = scope
+            .devices
+            .iter()
+            .map(|dev| {
+                let live_dev = live_devices
+                    .and_then(|ds| ds.iter().find(|d| d["id"] == dev.id && d["online"] == true));
+                let online = live_dev.is_some();
+                let status = if online {
+                    "online"
+                } else if dev.wakeable {
+                    "sleeping"
+                } else {
+                    "offline"
+                };
+                let engines = live_dev
+                    .and_then(|d| d.get("engines"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let mut row = json!({
+                    "id": dev.id,
+                    "name": dev.name,
+                    "online": online,
+                    "status": status,
+                    "engines": engines,
+                });
+                if dev.wakeable {
+                    row["wakeable"] = json!(true);
+                }
+                row
+            })
+            .collect();
+        let active_defaults = args::resolve_dispatch_config(&scope.defaults, &c.bot);
+        let mut out = json!({
+            "devices": devices,
+            "sessions": sessions,
+            "total": total,
+        });
+        if !active_defaults.is_empty() {
+            out["defaults"] = active_defaults.to_json();
+        }
+        Ok(out)
+    })
+}
+
+fn handle_start<'a>(
+    services: &'a Services,
+    op: &'a Operation,
+    call: &'a Call,
+) -> Pending<'a, Dispatch> {
+    Box::pin(dispatch::start(services, op, call))
+}
+
+fn handle_send_or_review<'a>(
+    services: &'a Services,
+    op: &'a Operation,
+    call: &'a Call,
+) -> Pending<'a, Dispatch> {
+    Box::pin(dispatch::send_or_review(services, op, call))
+}
+
+fn handle_approve<'a>(
+    services: &'a Services,
+    op: &'a Operation,
+    call: &'a Call,
+) -> Pending<'a, Dispatch> {
+    Box::pin(dispatch::approve(services, op, call))
+}
+
+fn handle_interrupt<'a>(
+    services: &'a Services,
+    op: &'a Operation,
+    call: &'a Call,
+) -> Pending<'a, Dispatch> {
+    Box::pin(dispatch::interrupt(services, op, call))
+}
