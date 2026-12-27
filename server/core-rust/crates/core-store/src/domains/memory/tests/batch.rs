@@ -91,7 +91,7 @@ async fn inbox_rollback_discards_reserved_inputs_effects_and_notices() {
         let ctx=workspace(db.wid,1).0;
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,"UPDATE app.workspace_memory_settings SET organizer_bot_id='external';
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'external','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'external','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='external';
             INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let mut notices=store.subscribe();

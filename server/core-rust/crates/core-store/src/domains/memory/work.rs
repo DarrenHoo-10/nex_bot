@@ -1,5 +1,47 @@
 use super::*;
 pub type Ports = dyn MemoryPorts<PgRead, PgWrite>;
+fn episode_fields(output: &Value) -> Result<(String, String)> {
+    fn checked(v: &Value) -> Result<String> {
+        let encoded = v.to_string();
+        if encoded.len() > 16 * 1024 {
+            return Err(CoreError::TooLarge);
+        }
+        validate_outbound(v)?;
+        validate_content("", &encoded)?;
+        // Object keys and values can themselves form a credential pair.
+        fn pairs(v: &Value) -> Result<()> {
+            match v {
+                Value::Array(a) => a.iter().try_for_each(pairs),
+                Value::Object(o) => o.iter().try_for_each(|(k, v)| {
+                    if let Some(s) = v.as_str() {
+                        validate_content("", &format!("{k}={s}"))?;
+                    }
+                    pairs(v)
+                }),
+                _ => Ok(()),
+            }
+        }
+        pairs(v)?;
+        Ok(encoded)
+    }
+    let items = match output.get("openItems") {
+        None => "[]".to_owned(),
+        Some(v)
+            if v.as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string)) =>
+        {
+            checked(v)?
+        }
+        _ => return Err(CoreError::Invalid),
+    };
+    let detail = match output.get("detail") {
+        None => "{}".to_owned(),
+        Some(v) if v.is_object() => checked(v)?,
+        _ => return Err(CoreError::Invalid),
+    };
+    Ok((items, detail))
+}
+
 enum Scheduled {
     Done(bool),
     Dispatch(Box<Work>),
@@ -51,7 +93,6 @@ impl PgWrite {
         if let Some(queue) = ports.organizer() {
             match self.check_organizer(owner, bot, queue).await {
                 Ok(organizer::Progress::Waiting) => return self.end_item(Ok(false)).await,
-                Ok(organizer::Progress::Finished) => return self.end_item(Ok(true)).await,
                 Ok(organizer::Progress::Model(job)) => {
                     return self.finish_dispatch(ports, *job).await;
                 }
@@ -121,8 +162,9 @@ impl PgWrite {
             if rows.is_empty() {
                 kind = "episode";
                 rows=vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
-                    FROM app.chat_visible m JOIN app.conversation_topic_marks a ON a.conversation_id=m.conversation_id
+                    FROM app.chat_visible m JOIN app.conversation_topic_marks a ON a.wid=app.current_wid() AND a.conversation_id=m.conversation_id
                     WHERE m.bot_id=$1 AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=m.task_id) AND m.seq>a.scan_seq AND m.seq<=a.input_seq
+                      AND NOT EXISTS(SELECT FROM app.topic_delegations d WHERE d.wid=app.current_wid() AND d.task_id=m.task_id AND (m.role='peer' OR (m.role='assistant' AND m.created_at>=d.created_at)))
                       AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='messages' AND h.id=m.id)
                       AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
                     ORDER BY a.created_at,a.conversation_id,m.seq LIMIT 128",bot);
@@ -156,14 +198,20 @@ impl PgWrite {
             .and_then(|v| v["seq"].as_i64())
             .unwrap_or(cursor);
         let input = json!(rows);
+        let organizer = match settings["organizerBotId"].as_str() {
+            Some(target)
+                if organizer::external_kind(kind)
+                    && self.memory_organizer_available(owner, target).await? =>
+            {
+                Some(target.to_owned())
+            }
+            _ => None,
+        };
         let job = Work {
             id: id(),
             bot: bot.into(),
             kind: kind.into(),
-            organizer: settings["organizerBotId"]
-                .as_str()
-                .filter(|_| organizer::external_kind(kind))
-                .map(str::to_owned),
+            organizer,
             settings,
             input,
         };
@@ -225,6 +273,13 @@ impl PgWrite {
                     // Cancel its parent without charging the same wait twice.
                     let _ = self.end_item::<()>(Err(CoreError::Conflict)).await?;
                     return Ok(Err(error));
+                }
+                Ok(()) if job.organizer.is_some() && ports.organizer().is_some() => {
+                    sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.memory_work WHERE bot_id=$1)")
+                        .bind(&job.bot)
+                        .fetch_one(self.connection())
+                        .await
+                        .map_err(db_error)
                 }
                 Ok(()) => Ok(true),
             };
@@ -348,13 +403,8 @@ impl PgWrite {
         };
         let kind = current.kind.as_str();
         let ts = now();
-        let correction = output["failed"] != true
-            && kind == "topic"
-            && output["topics"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|t| tokens(string(t, "body")) > 400);
+        let correction =
+            output["failed"] != true && kind == "topic" && super::topics::oversized_topic(output);
         if correction || output["failed"] == true {
             if !correction && !w["organizer"].is_string() {
                 self.memory_job_failed(bot, kind).await?;
@@ -443,7 +493,10 @@ impl PgWrite {
                 .0
         } else if kind == "episode" {
             vals!(self,"SELECT jsonb_build_object('id',m.id,'seq',m.seq,'role',m.role,'content',m.content,'conversation',m.conversation_id,'time',m.created_at)
-       FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=m.task_id) AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
+       FROM app.chat_visible m JOIN app.conversation_topic_marks a ON a.wid=app.current_wid() AND a.conversation_id=m.conversation_id
+       WHERE m.bot_id=$1 AND m.id=ANY($2) AND m.seq>a.scan_seq AND m.seq<=a.input_seq
+       AND NOT EXISTS(SELECT FROM app.topic_delegations d WHERE d.wid=app.current_wid() AND d.task_id=m.task_id AND (m.role='peer' OR (m.role='assistant' AND m.created_at>=d.created_at)))
+       AND m.content<>'[已遗忘]' AND NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=m.task_id) AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id) ORDER BY m.seq",bot,&ids)
         } else {
             return Err(CoreError::Internal);
         };
@@ -503,13 +556,18 @@ impl PgWrite {
             let title = required(output, "title", 200)?;
             let summary = required(output, "summary", 12000)?;
             validate_content(title, summary)?;
+            let (open_items, detail) = episode_fields(output)?;
             exec!(self,"INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json)
       VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) ON CONFLICT DO NOTHING",
-       id(),bot,conv,string(first,"id"),string(last,"id"),first["time"].as_i64(),last["time"].as_i64(),title,summary,string(output,"openItems"),w["source_ids"].to_string(),tokens(summary) as i64,ts,clip(summary,200),output["detail"].to_string());
+       id(),bot,conv,string(first,"id"),string(last,"id"),first["time"].as_i64(),last["time"].as_i64(),title,summary,open_items,w["source_ids"].to_string(),tokens(summary) as i64,ts,clip(summary,200),detail);
             self.advance_episode(conv, last["seq"].as_i64().ok_or(CoreError::Internal)?)
                 .await?;
         } else {
-            for item in output["items"].as_array().ok_or(CoreError::Invalid)? {
+            let items = output["items"]
+                .as_array()
+                .filter(|items| items.len() <= 30)
+                .ok_or(CoreError::Invalid)?;
+            for item in items {
                 if item["isPermissionGrant"] == true
                     || permission_memory(&format!(
                         "{}\n{}",
@@ -519,13 +577,22 @@ impl PgWrite {
                 {
                     continue;
                 }
-                let title = required(item, "title", 200)?;
-                let content = required(item, "content", 10000)?;
+                let title = required(item, "title", 120)?;
+                let content = required(item, "content", 4000)?;
                 validate_content(title, content)?;
                 let mut refs = Vec::new();
                 let mut user_source = false;
 
-                for source in item["sources"].as_array().ok_or(CoreError::Invalid)? {
+                let references = item["sources"]
+                    .as_array()
+                    .filter(|v| v.len() <= sources.len())
+                    .ok_or(CoreError::Invalid)?;
+                let mut seen = std::collections::HashSet::new();
+                for source in references {
+                    if !seen.insert(source.as_str().ok_or(CoreError::Invalid)?) {
+                        continue;
+                    }
+
                     let src = sources
                         .iter()
                         .find(|v| v["id"] == *source)

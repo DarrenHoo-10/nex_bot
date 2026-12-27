@@ -2,7 +2,7 @@
 CREATE TABLE app.memory_work(
  wid uuid REFERENCES control.workspace,id text,bot_id text NOT NULL,kind text NOT NULL,
  source_ids text[] NOT NULL,source_hash text NOT NULL,config_version bigint NOT NULL,
- import_id text,last_seq bigint NOT NULL,created_at bigint NOT NULL,
+ import_id text,last_seq bigint NOT NULL,created_at bigint NOT NULL,organizer_stamp text,
  PRIMARY KEY(wid,id),UNIQUE(wid,bot_id)
 );
 SELECT control.register_bot_table('app.memory_work','清理','D27 取消该助手在途的记忆整理任务，阻止迟到回执写回。');

@@ -1,6 +1,26 @@
 use super::*;
 use read::{SOURCES, VERIFIED};
 
+fn topic_items(answer: &Value) -> Option<&Vec<Value>> {
+    answer["topics"]
+        .as_array()
+        .or_else(|| answer["items"].as_array())
+}
+fn topic_body(item: &Value) -> &str {
+    let body = string(item, "body");
+    if body.is_empty() {
+        string(item, "content")
+    } else {
+        body
+    }
+}
+pub(super) fn oversized_topic(answer: &Value) -> bool {
+    topic_items(answer)
+        .into_iter()
+        .flatten()
+        .any(|item| tokens(topic_body(item)) > 400)
+}
+
 /// Only granted, source-verified rows may leave the workspace. A migration
 /// snapshot never absorbs facts written by a newer extraction pass.
 impl PgWrite {
@@ -148,21 +168,27 @@ impl PgWrite {
         rows: &[Value],
         out: &Value,
     ) -> Result<()> {
-        let items = out["topics"]
-            .as_array()
-            .or_else(|| out["items"].as_array())
+        let items = topic_items(out)
             .filter(|x| !x.is_empty() && x.len() <= 3)
             .ok_or_else(|| error("主题格式无效"))?;
         let mut used = std::collections::HashSet::new();
         let mut observations = Vec::new();
+        let mut used_targets = std::collections::HashSet::new();
+        for target in items
+            .iter()
+            .map(|v| string(v, "id"))
+            .filter(|id| !id.is_empty())
+        {
+            if !used_targets.insert(target) {
+                return Err(error("主题目标重复"));
+            }
+        }
         for item in items {
             let title = required(item, "title", 160)?;
-            let content = string(item, "body");
-            let content = if content.is_empty() {
-                required(item, "content", 12000)?
-            } else {
-                content
-            };
+            let content = topic_body(item);
+            if content.is_empty() || content.contains('\0') {
+                return Err(error("主题缺少正文"));
+            }
             let summary = string(item, "summary");
             let summary = clip(if summary.is_empty() { content } else { summary }, 60);
             validate_content(title, content)?;

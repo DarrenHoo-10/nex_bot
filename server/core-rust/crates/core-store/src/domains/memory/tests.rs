@@ -320,7 +320,7 @@ async fn only_one_work_receipt_survives_restart() {
     isolated(|db|async move{
     let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
     db.seed(&store,&ctx,&fence,BASE).await;
-    db.seed(&store,&ctx,&fence,"UPDATE app.workspace_memory_settings SET organizer_bot_id='ext'; INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
+    db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'ext','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'ext','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='ext'; INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     let due=tx.memory_due("fixture").await.unwrap();
     assert_eq!(tx.memory_batch("fixture",&Inbox,&due,&due,&Default::default()).await.unwrap(),1);
@@ -756,7 +756,7 @@ async fn ambiguous_inbox_delivery_does_not_start_a_second_worker() {
     isolated(|db|async move{
     let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
     db.seed(&store,&ctx,&fence,BASE).await;
-    db.seed(&store,&ctx,&fence,"UPDATE app.workspace_memory_settings SET organizer_bot_id='uncertain'; INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
+    db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'uncertain','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'uncertain','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='uncertain'; INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
     let mut tx=store.write(&ctx,&fence).await.unwrap();
     assert!(tx.memory_schedule("fixture","a",&Inbox).await.unwrap());
     tx.commit().await.unwrap();
@@ -1272,7 +1272,7 @@ async fn fallback_failure_settles_original_and_owner_can_close_accepted() {
     isolated(|db| async move{
         let store=db.store().await;let ctx=workspace(db.wid,1).0;let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
-        db.seed(&store,&ctx,&fence,"UPDATE app.workspace_memory_settings SET organizer_bot_id='inbox';
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'inbox','fixture','active'); INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'inbox','muse',repeat('e',64),1,1); UPDATE app.workspace_memory_settings SET organizer_bot_id='inbox';
          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
         for action in ["failed","close","correction"]{
             let mut tx=store.write(&ctx,&fence).await.unwrap();

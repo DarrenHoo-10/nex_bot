@@ -42,17 +42,30 @@ impl Organizer<PgWrite> for Queue {
                 .ok_or(CoreError::Internal)?;
             let (instruction, content) = material(job)?;
             let item = source(&job.id, version);
-            tx.organizer_enqueue(
-                self.runtime.as_ref(),
-                target,
-                &item,
-                &Material {
-                    instruction,
-                    content,
-                },
-            )
-            .await
-            .map(state)
+            let material = Material {
+                instruction,
+                content,
+            };
+            let digest = material.digest();
+            let Some((owner, stamp, _)) = binding(tx, target, &item, &digest).await? else {
+                return Ok(OrganizerState::RequestDropped);
+            };
+            if owner != job.bot {
+                return Err(CoreError::Forbidden);
+            }
+            if exec!(
+                tx,
+                "UPDATE app.memory_work SET organizer_stamp=$2 WHERE id=$1
+              AND (organizer_stamp IS NULL OR organizer_stamp=$2)",
+                &item.id,
+                &stamp
+            ) != 1
+            {
+                return Err(CoreError::Conflict);
+            }
+            tx.organizer_enqueue(self.runtime.as_ref(), target, &item, &material)
+                .await
+                .map(state)
         })
     }
     fn receipt<'a>(
@@ -68,7 +81,104 @@ impl Organizer<PgWrite> for Queue {
     }
 }
 
+// D22's cheap check must not hydrate the prompt. Bind the material
+// digest to the immutable attempt and its ordered source revisions. The
+// material and apply paths also rebuild the complete source snapshot.
+async fn binding(
+    tx: &mut PgWrite,
+    target: &str,
+    item: &Source,
+    digest: &str,
+) -> Result<Option<(String, String, Option<String>)>> {
+    if item.domain != Domain::Memory {
+        return Ok(None);
+    }
+    tx.lock_workflow().await?;
+    let row:Option<Value>=opt!(tx,"SELECT jsonb_build_object('bot',w.bot_id,'kind',w.kind,'ids',w.source_ids,
+        'hash',w.source_hash,'stamp',w.organizer_stamp,'import',w.import_id,
+        'cursor',CASE WHEN w.import_id IS NULL THEN jsonb_build_array(a.cursor_seq,a.cursor_offset)
+         ELSE jsonb_build_array(i.from_seq,i.to_seq,i.\"offset\") END)
+        FROM app.memory_work w JOIN app.assistant_memory_settings a ON a.wid=w.wid AND a.bot_id=w.bot_id
+        JOIN app.workspace_memory_settings s ON s.wid=w.wid AND s.id=1
+        JOIN app.bots b ON b.wid=w.wid AND b.id=w.bot_id
+        LEFT JOIN app.assistant_memory_imports i ON i.wid=w.wid AND i.id=w.import_id AND i.bot_id=w.bot_id
+        WHERE w.wid=app.current_wid() AND w.id=$1 AND w.config_version=$2 AND w.organizer=$3
+          AND s.version=w.config_version AND s.organizer_bot_id=w.organizer AND s.enabled=1 AND a.enabled=1
+          AND b.status='active' AND b.owner_user_id=$4 AND (w.import_id IS NULL OR i.id IS NOT NULL)
+          AND NOT EXISTS(SELECT FROM app.memory_blocked WHERE kind='bots' AND id=w.bot_id) FOR UPDATE OF w",
+        &item.id,item.version,target,OWNER);
+    let Some(row) = row else { return Ok(None) };
+    let kind = string(&row, "kind");
+    if !external_kind(kind) || !tx.memory_organizer_available(OWNER, target).await? {
+        return Ok(None);
+    }
+    let bot = required(&row, "bot", 100)?;
+    let ids: Vec<String> =
+        serde_json::from_value(row["ids"].clone()).map_err(|_| CoreError::Internal)?;
+    let revisions: Vec<Value> = if kind == "retain" {
+        vals!(tx,"SELECT jsonb_build_array(m.id,m.seq,m.role,m.task_id,m.conversation_id,m.created_at)
+          FROM app.chat_visible m WHERE m.bot_id=$1 AND m.id=ANY($2)
+          AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE (h.kind='messages' AND h.id=m.id)
+            OR (h.kind='tasks' AND h.id=m.task_id))
+          AND NOT EXISTS(SELECT FROM app.message_deletion_jobs j WHERE j.completed_at IS NULL AND j.message_ids::jsonb ? m.id)
+          AND NOT EXISTS(SELECT FROM app.topic_delegations d WHERE d.task_id=m.task_id
+            AND (m.role='peer' OR (m.role='assistant' AND m.created_at>=d.created_at))) ORDER BY m.id",bot,&ids)
+    } else {
+        vals!(tx,"SELECT jsonb_build_array(m.id,m.version,m.updated_at,m.sensitivity,t.role,t.owner,t.parent_id,t.sensitivity)
+          FROM app.assistant_memories m LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
+          WHERE m.wid=app.current_wid() AND m.bot_id=$1 AND m.id=ANY($2) AND m.status='active'
+          AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='memories' AND h.id=m.id)
+          AND NOT EXISTS(SELECT FROM jsonb_array_elements(m.refs_json::jsonb) r JOIN app.memory_blocked h
+            ON (h.kind='messages' AND h.id=r->>'id') OR (h.kind='episodes' AND 'episode:'||h.id=r->>'id'))
+          ORDER BY m.id",bot,&ids)
+    };
+    if ids.is_empty() || revisions.len() != ids.len() {
+        return Ok(None);
+    }
+    let stamp = hash(&canonical(&json!([
+        digest,
+        item.id,
+        item.version,
+        target,
+        bot,
+        kind,
+        row["hash"],
+        ids,
+        revisions,
+        row["import"],
+        row["cursor"]
+    ])));
+    Ok(Some((
+        bot.to_owned(),
+        stamp,
+        row["stamp"].as_str().map(str::to_owned),
+    )))
+}
+
 impl Sources<PgWrite> for MemorySource {
+    fn current<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+        item: &'a Source,
+        digest: &'a str,
+    ) -> Reply<'a, bool> {
+        Box::pin(async move {
+            match tx.context().principal() {
+                Principal::Job(job) if job == "external.organizer" => {}
+                Principal::ExternalBot(actor) if actor == bot => {}
+                _ => return Err(CoreError::Forbidden),
+            }
+            let Some((owner, actual, stored)) = binding(tx, bot, item, digest).await? else {
+                return Ok(false);
+            };
+            if stored.as_deref() != Some(&actual) {
+                return Ok(false);
+            }
+            self.access.allowed(tx, &owner).await
+        })
+    }
+
     fn material<'a>(
         &'a self,
         tx: &'a mut PgWrite,

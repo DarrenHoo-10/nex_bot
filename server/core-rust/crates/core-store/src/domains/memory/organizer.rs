@@ -88,11 +88,19 @@ const OWNER: &str = "local-owner";
 pub(super) enum Progress {
     Vacant,
     Waiting,
-    Finished,
     Model(Box<Work>),
 }
 
 impl PgWrite {
+    pub(super) async fn memory_organizer_available(
+        &mut self,
+        owner: &str,
+        bot: &str,
+    ) -> Result<bool> {
+        Ok(val!(self,"SELECT EXISTS(SELECT FROM app.bots b JOIN app.external_bots e ON e.wid=b.wid AND e.bot_id=b.id
+          WHERE b.wid=app.current_wid() AND b.id=$1 AND b.status='active' AND b.owner_user_id=$2
+          AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=b.id))",bot,owner))
+    }
     pub(super) async fn organizer_work(&mut self, bot: &str) -> Result<Option<Value>> {
         Ok(opt!(
             self,
@@ -166,8 +174,16 @@ impl PgWrite {
             key,
             bot
         );
-        self.notify_on_commit("memory.due");
-        Ok(Progress::Finished)
+        // Dropping a stale item does not advance its source cursor. Avoid
+        // both an immediate wake-up and the zero-delay "made progress" loop.
+        exec!(
+            self,
+            "UPDATE app.assistant_memory_settings SET next_attempt=greatest(next_attempt,$2)
+              WHERE bot_id=$1",
+            bot,
+            now() + 5000
+        );
+        Ok(Progress::Waiting)
     }
 }
 
@@ -209,7 +225,9 @@ impl MemorySource {
         let Some(row) = row else { return Ok(None) };
         // Also reject persisted jobs created by older schedulers. Do this
         // before rebuilding a deletion review or touching its source rows.
-        if !external_kind(string(&row, "kind")) {
+        if !external_kind(string(&row, "kind"))
+            || !tx.memory_organizer_available(OWNER, bot).await?
+        {
             return Ok(None);
         }
         if !self
@@ -264,12 +282,8 @@ impl MemorySource {
         {
             return Ok(Verdict::Invalid("请提交整理结果"));
         }
-        if work.kind == "topic"
-            && answer["topics"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|t| tokens(string(t, "body")) > 400)
+        if matches!(work.kind.as_str(), "topic" | "topic-correction")
+            && super::topics::oversized_topic(answer)
         {
             return Ok(Verdict::Invalid("请将主题正文精简到 400 Token 以内"));
         }

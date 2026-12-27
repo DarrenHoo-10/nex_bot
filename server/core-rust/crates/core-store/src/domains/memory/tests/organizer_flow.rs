@@ -71,6 +71,7 @@ pub(in crate::domains::memory) async fn setup(db: &Database) -> (PgStore, Worksp
     db.seed(&store, &ctx, &fence, &BASE.replace("fixture", OWNER))
         .await;
     db.seed(&store,&ctx,&fence,"UPDATE app.bots SET name='Muse' WHERE id='b';
+        INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'b','muse',repeat('e',64),1,1);
         UPDATE app.workspace_memory_settings SET organizer_bot_id='b',version=7;
         INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,1)").await;
     (store, ctx)
@@ -114,6 +115,7 @@ impl Organizer<PgWrite> for Desk {
             match self.0.load(Ordering::SeqCst) {
                 5 => Ok(OrganizerState::TaskUndelivered),
                 6 => Err(CoreError::NotFound),
+                7 => Ok(OrganizerState::RequestDropped),
                 _ => Ok(OrganizerState::Pending),
             }
         })
@@ -307,8 +309,13 @@ async fn only_explicit_non_delivery_can_replace_an_attempt() {
             assert_eq!(tx.organizer_work("a").await.unwrap().unwrap(), row);
         }
         desk.0.store(4, Ordering::SeqCst);
-        assert!(tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
+        assert!(!tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
         assert_eq!(work_count(&mut tx).await, 0);
+        assert!(!tx.memory_due(OWNER).await.unwrap().contains(&"a".into()));
+        sqlx::query("UPDATE app.assistant_memory_settings SET next_attempt=0 WHERE bot_id='a'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
         desk.0.store(5, Ordering::SeqCst);
         assert!(tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
         assert_eq!(work_count(&mut tx).await, 1);
@@ -343,7 +350,7 @@ async fn terminal_failure_does_not_authorize_newer_material() {
             .await
             .unwrap();
         desk.0.store(3, Ordering::SeqCst);
-        assert!(tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
+        assert!(!tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
         assert_eq!(work_count(&mut tx).await, 0);
         let cursor: i64 = sqlx::query_scalar(
             "SELECT cursor_seq FROM app.assistant_memory_settings WHERE bot_id='a'",
@@ -423,4 +430,68 @@ fn only_mapped_background_kinds_have_external_instructions() {
             assert!(result.is_ok(), "{kind}");
         }
     }
+}
+
+#[tokio::test]
+async fn inactive_or_forgotten_organizer_bypasses_the_queue_and_drop_yields() {
+    isolated(|db| async move {
+        let (store, owner) = setup(&db).await;
+        let desk = Arc::new(Desk(AtomicU8::new(6)));
+        let ports = Organized {
+            model: Arc::new(Inbox),
+            queue: desk.clone(),
+        };
+        for cause in ["blocked", "archived", "unlinked"] {
+            let mut tx = writer(&store, &owner).await;
+            tx.lock_workflow().await.unwrap();
+            match cause {
+                "blocked" => tx
+                    .queue_forget(
+                        &JournalEntry {
+                            id: id(),
+                            plan: ForgetPlan {
+                                bots: vec!["b".into()],
+                                ..Default::default()
+                            },
+                        },
+                        None,
+                        Some(&FixtureCleanup),
+                    )
+                    .await
+                    .unwrap(),
+                "archived" => {
+                    sqlx::query("UPDATE app.bots SET status='archived' WHERE id='b'")
+                        .execute(tx.connection())
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    sqlx::query("DELETE FROM app.external_bots WHERE bot_id='b'")
+                        .execute(tx.connection())
+                        .await
+                        .unwrap();
+                }
+            }
+            assert!(tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
+            assert!(tx.organizer_work("a").await.unwrap().is_none());
+            assert_eq!(work_count(&mut tx).await, 1);
+            drop(tx);
+        }
+        let mut tx = writer(&store, &owner).await;
+        assert!(
+            tx.save_memory_settings_with_organizer(
+                OWNER,
+                &json!({"version":7,"enabled":true,"organizerBotId":"a"}),
+                ports.organizer()
+            )
+            .await
+            .is_err()
+        );
+        desk.0.store(7, Ordering::SeqCst);
+        assert!(!tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
+        assert_eq!(work_count(&mut tx).await, 0);
+        assert!(!tx.memory_due(OWNER).await.unwrap().contains(&"a".into()));
+        assert!(!tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
+    })
+    .await;
 }

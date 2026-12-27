@@ -362,8 +362,10 @@ impl PgWrite {
                 .as_str()
                 .filter(|s| !s.is_empty())
         };
-        if let Some(bot) = get("organizerBotId") {
-            self.memory_bot(owner, bot).await?;
+        if let Some(bot) = get("organizerBotId")
+            && !self.memory_organizer_available(owner, bot).await?
+        {
+            return Err(error("请选择可用的外部整理助手"));
         }
         if get("organizerBotId") != old["organizerBotId"].as_str()
             || enabled == 0 && old["enabled"] == 1

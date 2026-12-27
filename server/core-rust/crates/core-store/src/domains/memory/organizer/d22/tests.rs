@@ -17,7 +17,9 @@ use core_domain::{
     access::WorkspaceContext,
     domains::{
         external_bots::{
-            Bot, Created, Device, Directory, Lifecycle, Mail, Op, Resource, Response, mcp::Request,
+            Bot, Created, Device, Directory, DmMessage, ExternalReader, Lifecycle, Mail,
+            MailReader, Op, Publish, Published, Resource, Response, ReturnMail, Started, Unread,
+            mcp::Request,
         },
         vault::VaultKey,
     },
@@ -41,10 +43,81 @@ impl Runtime<PgWrite> for Muse {
     ) -> Reply<'a, Option<(String, String)>> {
         unreachable!()
     }
-    fn device<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Reply<'a, Option<Device>> {
+}
+impl MailReader<PgWrite> for Muse {
+    fn unread<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Reply<'a, Unread> {
+        Box::pin(async { Ok(Unread { count: 0, seq: 0 }) })
+    }
+}
+impl Mail<PgWrite> for Muse {
+    fn read<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: i64,
+        _: i64,
+    ) -> Reply<'a, Vec<DmMessage>> {
         unreachable!()
     }
-    fn mail<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: Mail<'a>) -> Reply<'a, Value> {
+    fn visible<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+    ) -> Reply<'a, Option<String>> {
+        unreachable!()
+    }
+    fn intervening<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: i64) -> Reply<'a, bool> {
+        unreachable!()
+    }
+    fn published<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+    ) -> Reply<'a, Option<Published>> {
+        unreachable!()
+    }
+    fn attachment_name<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> Reply<'a, Option<String>> {
+        unreachable!()
+    }
+    fn publish<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: Publish<'a>,
+    ) -> Reply<'a, Published> {
+        unreachable!()
+    }
+    fn return_mail<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: ReturnMail<'a>,
+    ) -> Reply<'a, bool> {
+        unreachable!()
+    }
+    fn start_mail<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> Reply<'a, Started> {
+        unreachable!()
+    }
+}
+impl ExternalReader<PgWrite> for Muse {
+    fn group_workers<'a>(&'a self, _: &'a mut PgWrite, _: &'a [String]) -> Reply<'a, Vec<String>> {
+        unreachable!()
+    }
+    fn device<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Reply<'a, Option<Device>> {
         unreachable!()
     }
     fn resource<'a>(&'a self, _: &'a mut PgWrite, _: Resource<'a>) -> Reply<'a, Response> {
@@ -84,7 +157,7 @@ impl Fixture {
         let mut tx = writer(&store, &owner).await;
         tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,checkin_every_minutes,last_seen_at,created_at,updated_at)
-            VALUES(app.current_wid(),'b','muse',$1,2,$2,0,0)").bind(hash("fixture")).bind(now()).execute(tx.connection()).await.unwrap();
+            VALUES(app.current_wid(),'b','muse',$1,2,$2,0,0) ON CONFLICT(wid,bot_id) DO UPDATE SET token_hash=$1,checkin_every_minutes=2,last_seen_at=$2").bind(hash("fixture")).bind(now()).execute(tx.connection()).await.unwrap();
         tx.commit().await.unwrap();
         Self {
             store,
@@ -208,13 +281,17 @@ async fn pending_forget_drops_material_and_never_submits_it_to_the_model() {
         let item = t.schedule().await;
         let chat = t.open().await;
         let mut tx = writer(&t.store, &t.owner).await;
-        tx.queue_forget(&JournalEntry {
-            id: "pending".into(),
-            plan: ForgetPlan {
-                messages: vec!["msg".into()],
-                ..Default::default()
+        tx.queue_forget(
+            &JournalEntry {
+                id: "pending".into(),
+                plan: ForgetPlan {
+                    messages: vec!["msg".into()],
+                    ..Default::default()
+                },
             },
-        },None,Some(&crate::domains::memory::tests::FixtureCleanup))
+            None,
+            Some(&crate::domains::memory::tests::FixtureCleanup),
+        )
         .await
         .unwrap();
         tx.commit().await.unwrap();
@@ -244,7 +321,10 @@ async fn changing_or_disabling_the_organizer_cancels_work_and_rest() {
                 .await
                 .unwrap();
             let value = if enabled {
-                json!({"version":7,"enabled":true,"organizerBotId":"a"})
+                assert!(tx.save_memory_settings_with_organizer(OWNER,&json!({"version":7,"enabled":true,"organizerBotId":"a"}), t.ports.organizer()).await.is_err());
+                sqlx::query("INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'alternate','local-owner','active')").execute(tx.connection()).await.unwrap();
+                sqlx::query("INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'alternate','muse',repeat('a',64),1,1)").execute(tx.connection()).await.unwrap();
+                json!({"version":7,"enabled":true,"organizerBotId":"alternate"})
             } else {
                 json!({"version":7,"enabled":false})
             };
@@ -309,4 +389,47 @@ async fn skipped_item_is_rechecked_before_a_new_model_attempt() {
         tx.commit().await.unwrap();
     })
     .await
+}
+
+#[tokio::test]
+async fn current_matches_material_digest_and_rejects_stale_sources() {
+    isolated(|db| async move {
+        let t = Fixture::new(&db).await;
+        let item = t.schedule().await;
+        let src = t.runtime.organizer(Domain::Memory).unwrap();
+        let mut tx = writer(&t.store, &t.job).await;
+        let digest = src
+            .material(&mut tx, "b", &item)
+            .await
+            .unwrap()
+            .unwrap()
+            .digest();
+        assert!(src.current(&mut tx, "b", &item, &digest).await.unwrap());
+        assert!(!src.current(&mut tx, "b", &item, "different").await.unwrap());
+        assert!(
+            !src.current(
+                &mut tx,
+                "b",
+                &Source {
+                    domain: Domain::Library,
+                    ..item.clone()
+                },
+                &digest
+            )
+            .await
+            .unwrap()
+        );
+        tx.commit().await.unwrap();
+        let mut tx = writer(&t.store, &t.owner).await;
+        tx.lock_workflow().await.unwrap();
+        sqlx::query("UPDATE app.assistant_memory_settings SET cursor_seq=1 WHERE bot_id='a'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = writer(&t.store, &t.actor).await;
+        assert!(!src.current(&mut tx, "b", &item, &digest).await.unwrap());
+        assert!(src.material(&mut tx, "b", &item).await.unwrap().is_none());
+    })
+    .await;
 }
