@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::routines::WorkflowBatch;
 use crate::{
     Store, WriteTx,
     postgres::fixture::{Database, call, isolated},
@@ -348,7 +349,13 @@ async fn oauth_consume_refresh_race_and_revocation() {
                 tx.finish(&a, Outcome::Unknown)
                     .await
                     .expect("restart recovery");
-                tx.connector_tick(&svc).await.expect("recover");
+                tx.commit().await.expect("lost");
+                store
+                    .connector_tick(&worker, &f, &svc, &Default::default())
+                    .await
+                    .expect("recover");
+                tx = store.write(&worker, &f).await.expect("inspect");
+                tx.lock_workflow().await.expect("workflow");
             } else {
                 tx.settle_connector(&svc, &checked, &a, Completion::Unknown)
                     .await
@@ -616,9 +623,16 @@ async fn hook_poll_delivery_once_after_takeover() {
             HookAnswer::Reply(Ok(monitor::accepted("event not mapped")))
         );
         tx.commit().await.expect("done");
-        let mut tx = store.write(&worker, &f).await.expect("tx");
-        tx.connector_tick(&svc).await.expect("scan");
-        tx.connector_tick(&svc).await.expect("no overlap");
+        let stop = tokio_util::sync::CancellationToken::new();
+        store
+            .connector_tick(&worker, &f, &svc, &stop)
+            .await
+            .expect("scan");
+        store
+            .connector_tick(&worker, &f, &svc, &stop)
+            .await
+            .expect("no overlap");
+        let mut tx = store.read(&worker).await.expect("read");
         let ran: Option<i64> = sqlx::query_scalar(
             "SELECT last_run_at FROM app.personal_connector_monitors WHERE wid=$1 AND id=$2",
         )
@@ -628,7 +642,7 @@ async fn hook_poll_delivery_once_after_takeover() {
         .await
         .expect("not advanced");
         assert!(ran.is_none());
-        tx.commit().await.expect("saved");
+        drop(tx);
         sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1").bind(db.wid).execute(&db.admin).await.expect("expiry");
         let store = db.fresh_store().await;
         let f = worker.claim(&store, &call()).await.expect("restart");
@@ -671,10 +685,8 @@ async fn hook_poll_delivery_once_after_takeover() {
             .expect("lost commit acknowledgement");
         assert_eq!(mock.0.load(Ordering::SeqCst), 0);
         let scan = async {
-            let mut tx = store.write(&worker, &f).await?;
-            tx.connector_tick(&svc).await?;
-            tx.connector_tick(&svc).await?;
-            tx.commit().await
+            store.connector_tick(&worker, &f, &svc, &stop).await?;
+            store.connector_tick(&worker, &f, &svc, &stop).await
         };
         let webhook = async || {
             let mut tx = store.write(&hook, &f).await?;
@@ -1002,7 +1014,13 @@ async fn corrupt_device_poll_isolated_and_busy_before_send_is_retryable() {
             VALUES($1,'bad','owner',1,'github','',9999999999999,'pending','corrupt',0,5000),
             ($1,'good','owner',1,'github','',9999999999999,'pending',$2,1,5000)")
             .bind(db.wid).bind(&device).execute(tx.connection()).await.expect("seed");
-        tx.connector_tick(&svc).await.expect("one bad item");
+        tx.commit().await.expect("seed");
+        store
+            .connector_tick(&worker, &f, &svc, &Default::default())
+            .await
+            .expect("one bad item");
+        let mut tx = store.write(&worker, &f).await.expect("inspect");
+        tx.lock_workflow().await.expect("workflow");
         let states: Vec<String> =
             sqlx::query_scalar("SELECT status FROM app.connector_oauth WHERE wid=$1 ORDER BY id")
                 .bind(db.wid)
@@ -1093,7 +1111,13 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
             if restart {
                 tx.lock_workflow().await.expect("lock");
                 tx.finish(&a, Outcome::Unknown).await.expect("lost");
-                tx.connector_tick(&svc).await.expect("recover");
+                tx.commit().await.expect("lost");
+                store
+                    .connector_tick(&worker, &f, &svc, &Default::default())
+                    .await
+                    .expect("recover");
+                tx = store.write(&worker, &f).await.expect("inspect");
+                tx.lock_workflow().await.expect("workflow");
             } else {
                 tx.settle_connector(&svc, &checked, &a, Completion::Unknown)
                     .await
@@ -1177,9 +1201,12 @@ async fn locked_oauth_expiry_does_not_hold_other_sessions() {
             .fetch_one(&mut *holder)
             .await
             .expect("locked");
-        let mut tx = store.write(&ctx, &f).await.expect("write");
-        assert!(tx.connector_tick(&svc).await.expect("expiry"));
-        assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+        let (batch, delay) = store
+            .connector_tick(&ctx, &f, &svc, &stop)
+            .await
+            .expect("expiry");
+        assert_eq!(delay, 1);
+        assert!(matches!(batch, WorkflowBatch::Deferred(_)));
         let ids: Vec<String> =
             sqlx::query_scalar("SELECT id FROM app.connector_oauth WHERE wid=$1")
                 .bind(db.wid)
@@ -1188,9 +1215,11 @@ async fn locked_oauth_expiry_does_not_hold_other_sessions() {
                 .expect("rows");
         assert_eq!(ids, ["1"]);
         holder.rollback().await.expect("unlock");
-        let mut tx = store.write(&ctx, &f).await.expect("retry");
-        assert!(!tx.connector_tick(&svc).await.expect("retry"));
-        tx.commit_workflow_batch(&stop).await.expect("commit");
+        let (batch, _) = store
+            .connector_tick(&ctx, &f, &svc, &stop)
+            .await
+            .expect("retry");
+        assert_eq!(batch, WorkflowBatch::Complete);
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM app.connector_oauth WHERE wid=$1")
                 .bind(db.wid)
@@ -1329,8 +1358,12 @@ async fn two_github_scans_share_one_refresh_on_expiry_and_on_first_unauthorized(
         )
         .await;
         let tick = async || {
+            store
+                .connector_tick(&ctx, &f, &svc, &Default::default())
+                .await
+                .expect("schedule");
             let mut tx = store.write(&ctx, &f).await.expect("tick");
-            tx.connector_tick(&svc).await.expect("schedule");
+            tx.lock_workflow().await.expect("workflow");
             let due = tx.claim_due(WORK, 8).await.expect("due");
             tx.commit().await.expect("claim");
             due
@@ -1455,6 +1488,55 @@ async fn two_github_scans_share_one_refresh_on_expiry_and_on_first_unauthorized(
 }
 
 #[tokio::test]
+async fn single_locked_unknown_result_requests_a_short_retry() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::Job(TICK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, "INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at)
+            VALUES(app.current_wid(),'lost','test','github','g','fixture',1);
+            INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_epoch,attempt_id,attempts)
+            VALUES(app.current_wid(),'lost','connectors.work','lost','unknown',clock_timestamp(),1,gen_random_uuid(),1)").await;
+        let mock = Mock(AtomicUsize::new(0));
+        let svc = Services {
+            port: &mock,
+            config: &config(),
+            key: &VaultKey::from_root(&[2; 32], None).expect("key"),
+        };
+        let mut block = db.admin.begin().await.expect("hold");
+        sqlx::query("SELECT FROM app.connector_work WHERE wid=$1 AND id='lost' FOR UPDATE")
+            .bind(db.wid)
+            .fetch_one(&mut *block)
+            .await
+            .expect("locked");
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (batch, _) = store
+            .connector_tick(&ctx, &f, &svc, &stop)
+            .await
+            .expect("blocked");
+        assert_eq!(
+            batch,
+            WorkflowBatch::Deferred(std::time::Duration::from_millis(250))
+        );
+        block.rollback().await.expect("unlock");
+        let (batch, _) = store
+            .connector_tick(&ctx, &f, &svc, &stop)
+            .await
+            .expect("retry");
+        assert_eq!(batch, WorkflowBatch::Complete);
+        let state: Value =
+            sqlx::query_scalar("SELECT result FROM app.connector_work WHERE wid=$1 AND id='lost'")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("result");
+        assert_eq!(state, json!({"unknown":true}));
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
 async fn locked_unknown_work_does_not_starve_later_scans() {
     async fn scenario(db: Database) {
         let ctx = context(db.wid, Principal::Job(TICK.into())).await;
@@ -1462,7 +1544,7 @@ async fn locked_unknown_work_does_not_starve_later_scans() {
         let f = ctx.claim(&store, &call()).await.expect("claim");
         db.seed(&store, &ctx, &f, SEED).await;
         db.seed(&store,&ctx,&f,"INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,redirect,expires_at,status)
-            SELECT app.current_wid(),n::text,'owner',1,'github','local',1,'cancelled' FROM generate_series(1,2)n;
+            SELECT app.current_wid(),n::text,'owner',1,'github','local',1,'cancelled' FROM generate_series(1,3)n;
             INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at)
               VALUES(app.current_wid(),'lost','test','github','g','fixture',1);
             INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_epoch,attempt_id,attempts)
@@ -1502,19 +1584,59 @@ async fn locked_unknown_work_does_not_starve_later_scans() {
                 .await
                 .expect("locked");
         }
-        for _ in 0..2 {
-            let mut tx = store.write(&ctx, &f).await.expect("tick");
-            assert!(tx.connector_tick(&svc).await.expect("defer"));
-            assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+        let device = svc
+            .key
+            .encrypt_json(&json!({"deviceCode":"fixture"}))
+            .expect("device");
+        for (index, delay) in [250, 500, 1000, 2000].into_iter().enumerate() {
+            // Keep the same three expiry rows and the lost result locked.
+            // Each pass must still reach later steps, including the very
+            // first pass that consumes the entire three-error budget.
+            db.seed(&store,&ctx,&f,&format!("INSERT INTO app.personal_connector_monitors(wid,id,connector_id,bot_id,name,created_at)
+                  VALUES(app.current_wid(),'m{index}','g','b','fixture',1);
+                INSERT INTO app.personal_connector_deliveries(wid,monitor_id,fingerprint,kind,summary,delivered_at)
+                  VALUES(app.current_wid(),'m','old{index}','mention','fixture',1);
+                INSERT INTO app.connector_matches(wid,monitor_id,identity,fingerprint,via_hook,seen_at)
+                  VALUES(app.current_wid(),'m','old{index}','old{index}',false,1);
+                INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at,result)
+                  VALUES(app.current_wid(),'old{index}','test','github','g','fixture',1,'{{}}');
+                INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at,result)
+                  VALUES(app.current_wid(),'abandoned{index}','exchange','github','missing{index}','fixture',1,jsonb_build_object('unknown',true));
+                INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at,pending_scan)
+                  VALUES(app.current_wid(),'stale{index}','scan','github','missing{index}','fixture',1,'stale');
+                INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,redirect,expires_at,status,device,poll_after,interval_ms)
+                  VALUES(app.current_wid(),'poll{index}','owner',1,'github','local',9007199254740991,'pending','{device}',1,5000);
+                INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,redirect,expires_at,status)
+                  VALUES(app.current_wid(),'auth{index}','owner',1,'github','local',9007199254740991,'exchanging');
+                INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at)
+                  VALUES(app.current_wid(),'exchange{index}','exchange','github','auth{index}','fixture',2);
+                INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_epoch,attempt_id,attempts)
+                  VALUES(app.current_wid(),'exchange{index}','connectors.work','exchange{index}','unknown',clock_timestamp(),1,gen_random_uuid(),1);")).await;
+            let (batch, _) = store
+                .connector_tick(&ctx, &f, &svc, &stop)
+                .await
+                .expect("tick");
+            assert_eq!(
+                batch,
+                WorkflowBatch::Deferred(std::time::Duration::from_millis(delay))
+            );
+            let progress:bool=sqlx::query_scalar("SELECT
+                EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND operation='scan' AND target=$2)
+                AND EXISTS(SELECT FROM app.connector_oauth WHERE wid=$1 AND id=$3 AND status='error')
+                AND NOT EXISTS(SELECT FROM app.personal_connector_deliveries WHERE wid=$1)
+                AND NOT EXISTS(SELECT FROM app.connector_matches WHERE wid=$1)
+                AND EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND operation='device_poll' AND target=$4)
+                AND NOT EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND (id LIKE 'old%' OR id LIKE 'abandoned%' OR id LIKE 'stale%'))
+                AND (SELECT count(*) FROM app.connector_oauth WHERE wid=$1 AND status='cancelled')=3")
+                .bind(db.wid).bind(format!("m{index}")).bind(format!("auth{index}")).bind(format!("poll{index}")).fetch_one(&db.admin).await.expect("progress");
+            assert!(progress, "later steps stalled on tick {index}");
         }
-        let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND operation='scan' AND target='m')").bind(db.wid).fetch_one(&db.admin).await.expect("progress");
-        assert!(queued);
         block.rollback().await.expect("release");
-        let mut tx = store.write(&ctx, &f).await.expect("retry");
-        tx.connector_tick(&svc).await.expect("settle");
-        tx.commit_workflow_batch(&stop)
+        let (batch, _) = store
+            .connector_tick(&ctx, &f, &svc, &stop)
             .await
-            .expect("no more contention");
+            .expect("settle");
+        assert_eq!(batch, WorkflowBatch::Complete);
         let state: Value =
             sqlx::query_scalar("SELECT result FROM app.connector_work WHERE wid=$1 AND id='lost'")
                 .bind(db.wid)
@@ -1522,6 +1644,15 @@ async fn locked_unknown_work_does_not_starve_later_scans() {
                 .await
                 .expect("result");
         assert_eq!(state, json!({"unknown":true}));
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.connector_oauth WHERE wid=$1 AND status='cancelled')
+            OR EXISTS(SELECT FROM app.workflow_page WHERE wid=$1 AND lane LIKE '%connectors.%')",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("caught up");
+        assert!(!pending);
     }
     isolated(scenario).await;
 }

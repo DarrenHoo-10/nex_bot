@@ -48,6 +48,16 @@ CREATE TABLE cli_session_attention (session_key TEXT PRIMARY KEY, workspace_id T
                 )
                 .unwrap();
             src.execute("INSERT INTO cli_agent_items(rowid,session_key,item_id,ts,body) VALUES(29,'d:pi:n','i',3,?)",[b]).unwrap();
+            let compact = cipher
+                .encrypt_json(&serde_json::json!({
+                    "id":"reply","kind":"assistant","turnId":"turn","text":"synthetic","ts":4
+                }))
+                .unwrap();
+            src.execute(
+                "INSERT INTO cli_agent_conversation VALUES('d:pi:n','reply','turn',4,1,1,?)",
+                [compact],
+            )
+            .unwrap();
             for (id, body, checksum) in [
                 ("local", cipher.encrypt("YQ==").unwrap(), None),
                 ("offload", String::new(), Some("ab".repeat(32))),
@@ -74,7 +84,7 @@ CREATE TABLE cli_session_attention (session_key TEXT PRIMARY KEY, workspace_id T
         }];
         for _ in 0..2 {
             let r = plan.run(&db.import, &snapshot, |_| true).await.unwrap();
-            assert_eq!(r.checked, 6);
+            assert_eq!(r.checked, 7);
         }
         std::fs::remove_file(path).unwrap();
         let seq: i64 =
@@ -84,6 +94,9 @@ CREATE TABLE cli_session_attention (session_key TEXT PRIMARY KEY, workspace_id T
                 .await
                 .unwrap();
         assert_eq!(seq, 29);
+        let visible:String=sqlx::query_scalar("SELECT item_id FROM app.cli_current_conversation WHERE wid=$1 AND session_key='d:pi:n'")
+            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(visible, "reply");
     }
     isolated(run).await
 }

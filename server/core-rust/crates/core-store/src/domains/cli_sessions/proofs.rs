@@ -6,7 +6,7 @@ fn normalized(s: &str) -> String {
 impl PgWrite {
     pub(super) async fn cli_baseline(&mut self, key: &str, entry: &str) -> Result<()> {
         sqlx::query("INSERT INTO app.cli_input_proofs(wid,entry_id,session_key,previous_ids)
- SELECT app.current_wid(),$1,$2,ARRAY(SELECT item_id FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$2 UNION SELECT item_id FROM app.cli_agent_conversation WHERE wid=app.current_wid() AND session_key=$2)
+ SELECT app.current_wid(),$1,$2,ARRAY(SELECT item_id FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$2 UNION SELECT item_id FROM app.cli_current_conversation WHERE wid=app.current_wid() AND session_key=$2)
  ON CONFLICT(wid,entry_id) DO UPDATE SET previous_ids=excluded.previous_ids WHERE cli_input_proofs.item_id IS NULL")
  .bind(entry).bind(key).execute(self.connection()).await.map_err(db_error)?;
         Ok(())

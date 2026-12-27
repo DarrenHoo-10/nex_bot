@@ -791,3 +791,84 @@ async fn auth_outage_defers_each_unsent_operation_without_consuming_its_code() {
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn shutdown_between_partial_commit_and_scheduler_return_succeeds() {
+    use core_store::domains::routines::WorkflowBatch;
+    // Trigger the race inside the same future poll. With a Busy error the
+    // supervisor would report a failed drain even though the write committed.
+    const RACE: &[jobs::Job] = &[jobs::Job {
+        name: TICK,
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Due,
+        stop: jobs::Stop::Cancel,
+        run: |run| {
+            Box::pin(async move {
+                let port = run.state.service::<Connectors>()?;
+                let key = run.state.service::<VaultKey>()?;
+                let committed = run
+                    .state
+                    .store()?
+                    .connector_tick(&run.context, &run.fence, &port.services(&key), &run.stop)
+                    .await;
+                run.state.shutdown.cancel();
+                let (batch, delay) = committed?;
+                assert_eq!(batch, WorkflowBatch::Deferred(Duration::from_millis(250)));
+                Ok(crate::domains::routines::next_batch(batch, Duration::from_millis(delay)).await)
+            })
+        },
+    }];
+    async fn scenario(db: Database) {
+        let principal = Principal::Job(TICK.into());
+        let ctx = context(db.wid, principal.clone()).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,redirect,expires_at,status)
+             SELECT app.current_wid(),n::text,'owner',1,'github','local',1,'cancelled' FROM generate_series(1,2)n").await;
+        let state = AppState::new(
+            CancellationToken::new(),
+            HttpConfig {
+                core_id: "test".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Owner(db.wid, principal)),
+        )
+        .with_service(VaultKey::from_root(&[5; 32], None).expect("key"))
+        .with_service(Connectors {
+            port: Box::new(Mock::default()),
+            transport: Box::new(Mock::default()),
+            config: config(),
+        });
+        let mut holder = db.admin.begin().await.expect("holder");
+        sqlx::query("SELECT FROM app.connector_oauth WHERE wid=$1 AND id='1' FOR UPDATE")
+            .bind(db.wid)
+            .fetch_one(&mut *holder)
+            .await
+            .expect("lock");
+        let mut workers = jobs::start(&state, &ctx, RACE).expect("supervisor");
+        timeout(Duration::from_secs(5), workers.join_next())
+            .await
+            .expect("no drain timeout")
+            .expect("worker")
+            .expect("join")
+            .expect("committed partial batch");
+        assert!(state.shutdown.is_cancelled());
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM app.connector_oauth WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_all(&db.admin)
+                .await
+                .expect("rows");
+        assert_eq!(rows, ["1"]);
+        holder.rollback().await.expect("unlock");
+
+        // Genuine commit failure still escapes, even for a job that stopped.
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        tx.lock_workflow().await.expect("lock");
+        tx.begin_item().await.expect("open item");
+        assert!(tx.commit_workflow_batch(TICK).await.is_err());
+    }
+    isolated(scenario).await;
+}

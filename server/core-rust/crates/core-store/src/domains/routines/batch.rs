@@ -1,5 +1,13 @@
 use super::*;
-use tokio_util::sync::CancellationToken;
+use std::time::Duration;
+
+/// Both variants mean COMMIT succeeded. A delayed retry is scheduling
+/// information, independent of whether shutdown races with the return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkflowBatch {
+    Complete,
+    Deferred(Duration),
+}
 
 /// One ordered lane of a background job. Save the predecessor of the first
 /// deferred item, but finish the suffix before returning to that predecessor.
@@ -77,20 +85,43 @@ impl PgWrite {
             .map_err(db_error)?;
         Ok(())
     }
-    /// A committed partial batch needs scheduler backoff, not a drain error.
-    pub async fn commit_workflow_batch(mut self, stop: &CancellationToken) -> Result<()> {
-        let deferred: bool = sqlx::query_scalar(
+    async fn workflow_deferred(&mut self) -> Result<bool> {
+        sqlx::query_scalar(
             "SELECT current_setting('app.workflow_deferred',true) IS NOT DISTINCT FROM '1'",
         )
         .fetch_one(self.connection())
         .await
-        .map_err(db_error)?;
+        .map_err(db_error)
+    }
+    // Multi-transaction jobs carry this bit into their last transaction.
+    // Increment the retry delay once per tick, not once per blocked step.
+    pub(in crate::domains) async fn commit_workflow_step(mut self) -> Result<bool> {
+        let deferred = self.workflow_deferred().await?;
         self.commit().await?;
-        if deferred && !stop.is_cancelled() {
-            Err(CoreError::Busy)
+        Ok(deferred)
+    }
+    pub async fn commit_workflow_batch(mut self, topic: &'static str) -> Result<WorkflowBatch> {
+        let wid = self.context().wid();
+        let lane = format!("retry:{topic}");
+        let status = if self.workflow_deferred().await? {
+            // Store the delay with the cursors so that partial progress on
+            // later pages cannot turn a blocked first page into a hot loop.
+            let ms:i64=sqlx::query_scalar("INSERT INTO app.workflow_page AS p(wid,lane,position)
+                VALUES($1,$2,'250'::jsonb) ON CONFLICT(wid,lane) DO UPDATE
+                SET position=to_jsonb(least(p.position::bigint*2,30000)) RETURNING position::bigint")
+                .bind(wid).bind(lane).fetch_one(self.connection()).await.map_err(db_error)?;
+            WorkflowBatch::Deferred(Duration::from_millis(ms as u64))
         } else {
-            Ok(())
-        }
+            sqlx::query("DELETE FROM app.workflow_page WHERE wid=$1 AND lane=$2")
+                .bind(wid)
+                .bind(lane)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            WorkflowBatch::Complete
+        };
+        self.commit().await?;
+        Ok(status)
     }
     pub(in crate::domains) async fn finish_workflow_item<T>(
         &mut self,

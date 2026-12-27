@@ -153,6 +153,7 @@ impl Hub {
             {
                 if let Some(l) = links.get_mut(split(k)?.0) {
                     l.sessions.remove(k);
+                    l.generations.remove(k);
                 }
             }
             self.emit(json!({"type":"list.delta","upserts":[],"removes":result["deletedKeys"]}));

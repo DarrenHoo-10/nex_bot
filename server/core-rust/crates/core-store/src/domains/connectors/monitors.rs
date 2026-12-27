@@ -1,5 +1,12 @@
 use super::*;
+use crate::{
+    Store,
+    domains::routines::{WorkflowBatch, WorkflowItem},
+    postgres::PgStore,
+};
+use core_domain::access::{WorkspaceContext, WriteFence};
 use monitor::{Event, accepted};
+use tokio_util::sync::CancellationToken;
 pub(super) const CLEANUP:[(&str,i64);3]=[
     ("DELETE FROM app.personal_connector_deliveries WHERE wid=$1 AND ctid = ANY(ARRAY
         (SELECT ctid FROM app.personal_connector_deliveries WHERE wid=$1 AND delivered_at<$2 ORDER BY delivered_at LIMIT 500 FOR UPDATE SKIP LOCKED))",604800000),
@@ -9,6 +16,67 @@ pub(super) const CLEANUP:[(&str,i64);3]=[
         (SELECT ctid FROM app.connector_work WHERE wid=$1 AND result IS NOT NULL AND (result->>'unknown') IS DISTINCT FROM 'true'
         AND created_at<$2 ORDER BY created_at LIMIT 500 FOR UPDATE SKIP LOCKED))",3600000),
 ];
+#[derive(Clone, Copy)]
+enum Step {
+    Recover,
+    Expiry,
+    Unknown,
+    Authorization,
+    Abandoned,
+    Devices,
+    Admit,
+    Cleanup((&'static str, i64)),
+    Monitors,
+}
+
+impl PgStore {
+    /// Each step gets its own transaction, workflow lock and batch budget.
+    /// A contended first page cannot consume the next step's allowance.
+    pub async fn connector_tick(
+        &self,
+        ctx: &WorkspaceContext,
+        fence: &WriteFence,
+        svc: &Services<'_>,
+        stop: &CancellationToken,
+    ) -> Result<(WorkflowBatch, u64)> {
+        let mut deferred = false;
+        let mut more = false;
+        for step in [
+            Step::Recover,
+            Step::Expiry,
+            Step::Unknown,
+            Step::Authorization,
+            Step::Abandoned,
+            Step::Devices,
+            Step::Admit,
+        ]
+        .into_iter()
+        .chain(CLEANUP.map(Step::Cleanup))
+        {
+            if stop.is_cancelled() {
+                return Ok((WorkflowBatch::Complete, 1));
+            }
+            let mut tx = self.write(ctx, fence).await?;
+            more |= tx.connector_step(svc, step).await?;
+            deferred |= tx.commit_workflow_step().await?;
+        }
+        if stop.is_cancelled() {
+            return Ok((WorkflowBatch::Complete, 1));
+        }
+        let mut tx = self.write(ctx, fence).await?;
+        more |= tx.connector_step(svc, Step::Monitors).await?;
+        let delay = if more {
+            1
+        } else {
+            tx.next_connector_tick().await?
+        };
+        if deferred {
+            tx.defer_batch().await?;
+        }
+        Ok((tx.commit_workflow_batch(TICK).await?, delay))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum HookAnswer {
     Reply(monitor::HookResult),
@@ -343,36 +411,41 @@ impl PgWrite {
         }
         Ok(Reply(Ok(accepted(""))))
     }
-    pub async fn connector_tick(&mut self, svc: &Services<'_>) -> Result<bool> {
+    async fn connector_step(&mut self, svc: &Services<'_>, step: Step) -> Result<bool> {
         job(self)?;
         let now = self.connector_lock().await?;
+        if self.batch_full() {
+            return Ok(true);
+        }
+        match step {
+            Step::Recover => {
+                self.begin_item().await?;
+                let result = self.recover_effects().await;
+                self.finish_maintenance(result).await?;
+                Ok(false)
+            }
+            Step::Expiry => self.prune_oauth(svc.port, now).await,
+            Step::Unknown => self.close_unknown_connectors().await,
+            Step::Authorization => self.fail_unknown_oauth().await,
+            Step::Abandoned => self.close_abandoned_oauth(svc, now).await,
+            Step::Devices => self.poll_connector_devices(svc, now).await,
+            Step::Admit => self.admit_scans(svc, now).await,
+            Step::Cleanup((sql, age)) => {
+                self.begin_item().await?;
+                let removed = sqlx::query(sql)
+                    .bind(self.context().wid())
+                    .bind(now - age)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error);
+                let item = self.finish_maintenance(removed).await?;
+                Ok(matches!(item, WorkflowItem::Done(done) if done.rows_affected() == 500))
+            }
+            Step::Monitors => self.scan_due_monitors(svc, now).await,
+        }
+    }
+    async fn scan_due_monitors(&mut self, svc: &Services<'_>, now: i64) -> Result<bool> {
         let wid = self.context().wid();
-        self.recover_effects().await?;
-        if self.batch_full() {
-            return Ok(true);
-        }
-        let mut more = self.expire_connectors(svc, now).await?;
-        more |= self.admit_scans(svc, now).await?;
-        for (sql, age) in CLEANUP {
-            if self.batch_full() {
-                return Ok(true);
-            }
-            self.begin_item().await?;
-            let removed = sqlx::query(sql)
-                .bind(wid)
-                .bind(now - age)
-                .execute(self.connection())
-                .await
-                .map_err(db_error);
-            if let crate::domains::routines::WorkflowItem::Done(done) =
-                self.finish_maintenance(removed).await?
-            {
-                more |= done.rows_affected() == 500;
-            }
-        }
-        if self.batch_full() {
-            return Ok(true);
-        }
         let mut page = self.workflow_page("connectors.monitors").await?;
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM app.personal_connector_monitors m JOIN app.personal_connectors c ON (c.wid,c.id)=(m.wid,m.connector_id)
  WHERE m.wid=$1 AND c.enabled=1 AND c.provider='github' AND c.credential IS NOT NULL AND m.enabled=1 AND (m.last_run_at IS NULL OR m.last_run_at+m.interval_seconds*1000<=$2)
@@ -410,8 +483,7 @@ impl PgWrite {
                     .bind(wid).bind(mid).bind(now).execute(self.connection()).await.map_err(db_error)?;
             }
         }
-        more |= page.finish(self, full).await?;
-        Ok(more)
+        page.finish(self, full).await
     }
     async fn schedule_monitor_scan(
         &mut self,
@@ -500,7 +572,6 @@ impl PgWrite {
                 Ok(json!({"ok":true}))
             }
             .await;
-            use crate::domains::routines::WorkflowItem;
             let item = self.finish_workflow_item(applied).await?;
             page.advance(json!([r["created_at"], r["id"]]), &item);
             let result = match item {

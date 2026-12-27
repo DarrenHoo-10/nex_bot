@@ -71,11 +71,11 @@ impl<M> PgTx<M> {
     ) -> Result<Value> {
         if compact {
             let rows:Vec<(String,i64,String)>=sqlx::query_as("WITH turns AS (
- SELECT turn_id,max(seq) a,max(ts) b,max(legacy_seq) c FROM app.cli_agent_conversation
+ SELECT turn_id,max(seq) a,max(ts) b,max(legacy_seq) c FROM app.cli_current_conversation
  WHERE wid=app.current_wid() AND session_key=$1 GROUP BY turn_id),
  page AS (SELECT * FROM turns WHERE $2::text IS NULL OR (a,b,c)<(SELECT a,b,c FROM turns WHERE turn_id=$2)
  ORDER BY a DESC,b DESC,c DESC LIMIT 21)
- SELECT i.body,i.epoch,i.turn_id FROM page p JOIN app.cli_agent_conversation i ON i.wid=app.current_wid() AND i.session_key=$1 AND i.turn_id=p.turn_id
+ SELECT i.body,i.epoch,i.turn_id FROM page p JOIN app.cli_current_conversation i ON i.wid=app.current_wid() AND i.session_key=$1 AND i.turn_id=p.turn_id
  ORDER BY p.a DESC,p.b DESC,p.c DESC,i.seq DESC,i.ts DESC,i.legacy_seq DESC LIMIT 20001")
  .bind(key).bind(before).fetch_all(self.connection()).await.map_err(db_error)?;
             let mut items = vec![];

@@ -74,7 +74,7 @@ impl PgWrite {
             json!({"id":id,"expiresAt":expires,"authorizationUrl":authorization(svc.config,p,&state,&verifier,&uri)?}),
         ))
     }
-    async fn prune_oauth(&mut self, port: &Port, now: i64) -> Result<bool> {
+    pub(super) async fn prune_oauth(&mut self, port: &Port, now: i64) -> Result<bool> {
         if self.batch_full() {
             return Ok(true);
         }
@@ -235,9 +235,8 @@ impl PgWrite {
             .await
             .map(Some)
     }
-    pub(super) async fn expire_connectors(&mut self, svc: &Services<'_>, now: i64) -> Result<bool> {
+    pub(super) async fn close_unknown_connectors(&mut self) -> Result<bool> {
         let wid = self.context().wid();
-        let mut more = self.prune_oauth(svc.port, now).await?;
         // Never infer upstream refusal from a timeout, abandoned send or lost commit.
         // In particular, an unknown refresh releases single-flight without touching credentials.
         if self.batch_full() {
@@ -269,7 +268,10 @@ impl PgWrite {
             let item = self.finish_maintenance(result).await?;
             page.advance(json!([at, id]), &item);
         }
-        more |= page.finish(self, full).await?;
+        page.finish(self, full).await
+    }
+    pub(super) async fn fail_unknown_oauth(&mut self) -> Result<bool> {
+        let wid = self.context().wid();
         if self.batch_full() {
             return Ok(true);
         }
@@ -291,7 +293,14 @@ impl PgWrite {
             let item = self.finish_maintenance(result).await?;
             page.advance(Value::String(id), &item);
         }
-        more |= page.finish(self, full).await?;
+        page.finish(self, full).await
+    }
+    pub(super) async fn close_abandoned_oauth(
+        &mut self,
+        svc: &Services<'_>,
+        now: i64,
+    ) -> Result<bool> {
+        let wid = self.context().wid();
         // One-time codes cannot be replayed. Once an attempt is cancelled,
         // superseded, or expired, discard its local wait and keep the audit trail.
         if self.batch_full() {
@@ -313,7 +322,14 @@ impl PgWrite {
             let item = self.finish_maintenance(result).await?;
             page.advance(Value::String(id), &item);
         }
-        more |= page.finish(self, full).await?;
+        page.finish(self, full).await
+    }
+    pub(super) async fn poll_connector_devices(
+        &mut self,
+        svc: &Services<'_>,
+        now: i64,
+    ) -> Result<bool> {
+        let wid = self.context().wid();
         if self.batch_full() {
             return Ok(true);
         }
@@ -339,8 +355,7 @@ impl PgWrite {
                 self.oauth_error(&id, STALE).await?;
             }
         }
-        more |= page.finish(self, full).await?;
-        Ok(more)
+        page.finish(self, full).await
     }
     pub(super) async fn save_authorization(
         &mut self,
