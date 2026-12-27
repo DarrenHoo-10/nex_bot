@@ -8,6 +8,22 @@ impl Gateway {
     pub(crate) fn primary_workspace(&self) -> Uuid {
         self.network.primary
     }
+    pub(crate) async fn active_finance_delegation(
+        &self,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<u64> {
+        let wid = self.primary_workspace();
+        let (digest, version) = self
+            .read()
+            .await?
+            .finance_delegation(wid, id, issuer, subject)
+            .await?;
+        self.bindings.protection.check(&wid.to_string())?;
+        self.bindings.protection.check(&digest)?;
+        Ok(version)
+    }
     pub(crate) async fn revoke_finance(&self, id: &str, call: &Call) -> Result<()> {
         let mut tx = self.write(call).await?;
         tx.lock_owner().await?;

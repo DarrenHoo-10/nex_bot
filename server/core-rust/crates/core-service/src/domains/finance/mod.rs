@@ -245,8 +245,7 @@ impl Finance {
             Ok(()) => {}
             Err(
                 CoreError::Identity {
-                    status: 401 | 403,
-                    ..
+                    status: 401 | 403, ..
                 }
                 | CoreError::Legacy { status: 403, .. },
             ) => return Ok(false),
@@ -931,6 +930,93 @@ fn scrub_lease(value: Value, lease: &str) -> Value {
     }
 }
 
+#[derive(PartialEq)]
+struct ToolAuthority {
+    session: Option<String>,
+    delegation: Option<Value>,
+}
+impl Work<'_> {
+    /// Gather W evidence in one short read. No PgTx escapes this method.
+    async fn tool_authority(&self, req: &ToolRequest<'_>, row: &Value) -> Result<ToolAuthority> {
+        let mut read = self.db.read(self.ctx).await?;
+        if row["connector_id"] != req.connector
+            || row["version"] != req.version
+            || read
+                .finance_binding(&self.api.stock.instance)
+                .await?
+                .as_ref()
+                != Some(row)
+        {
+            return Err(error(409, "金融连接器已变化"));
+        }
+        let session = read
+            .finance_task_session(req.task, &self.api.stock.instance, s(&row["grant_id"]))
+            .await?;
+        let meta = read.assistant_connector(req.connector).await?;
+        if meta["version"] != req.version || meta["kind"] != "stock-finance" {
+            return Err(error(409, "金融连接器已变化"));
+        }
+        let caller = read.tool_caller(req.task).await?;
+        if caller.public && req.audience != "public" {
+            return Err(CoreError::Forbidden);
+        }
+        let delegation = match session.as_deref() {
+            Some(id) if read.is_finance_session(id).await? => {
+                let delegated = read.finance_session(id).await?;
+                if delegated["instance_id"] != self.api.stock.instance
+                    || delegated["grant_id"] != row["grant_id"]
+                {
+                    return Err(CoreError::Unauthorized);
+                }
+                Some(delegated)
+            }
+            _ => None,
+        };
+        Ok(ToolAuthority {
+            session,
+            delegation,
+        })
+    }
+
+    async fn verify_tool(
+        &self,
+        req: &ToolRequest<'_>,
+        row: &Value,
+        proof: &ToolAuthority,
+    ) -> Result<Option<u64>> {
+        let generation = if let Some(delegated) = &proof.delegation {
+            let id = proof.session.as_deref().ok_or(CoreError::Unauthorized)?;
+            let check = || {
+                self.api.identity.active_delegation(
+                    self.ctx.wid(),
+                    id,
+                    s(&row["issuer"]),
+                    s(&row["subject"]),
+                )
+            };
+            let generation = check().await?;
+            // A renewed binding may use a different lease. Its validity does
+            // not prove that this session's original delegation still exists.
+            self.api.verify_binding(delegated).await?;
+            if delegated["lease"] != row["lease"] {
+                self.api.verify_binding(row).await?;
+            }
+            if check().await? != generation {
+                return Err(CoreError::Unauthorized);
+            }
+            Some(generation)
+        } else {
+            self.recheck(row, proof.session.as_deref()).await?;
+            self.api.verify_binding(row).await?;
+            None
+        };
+        if &self.tool_authority(req, row).await? != proof {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(generation)
+    }
+}
+
 impl Finance {
     /// Execute a Stock Finance `connector.call` (`tools/call`) outside any DB
     /// transaction. Renews/verifies the live delegation binding, passes
@@ -950,23 +1036,16 @@ impl Finance {
             db: store,
             api: self.clone(),
         };
-        let row = w.live().await?;
-        if row["connector_id"] != req.connector {
-            return Err(error(401, "金融服务未绑定"));
-        }
-        let session = {
-            let mut read = store.read(ctx).await?;
-            let session = read
-                .finance_task_session(req.task, &self.stock.instance, s(&row["grant_id"]))
-                .await?;
-            let meta = read.assistant_connector(req.connector).await?;
-            if meta["version"].as_i64() != Some(req.version) {
-                return Err(error(409, "金融连接器已变化"));
-            }
-            session
+        let initial = w.binding().await?;
+        let authority = w.tool_authority(&req, &initial).await?;
+        // Only the ordinary owner path can renew a long-lived binding for
+        // this operation. Expired delegated task authority is never restored.
+        let row = if authority.delegation.is_some() {
+            initial
+        } else {
+            w.live().await?
         };
-        w.recheck(&row, session.as_deref()).await?;
-        self.verify_binding(&row).await?;
+        let generation = w.verify_tool(&req, &row, &authority).await?;
         if cancel.is_cancelled() {
             return Err(CoreError::Busy);
         }
@@ -986,7 +1065,7 @@ impl Finance {
             biased;
             () = cancel.cancelled() => return Err(CoreError::UnknownEffect),
             timed = timeout(Duration::from_secs(45), call_fut) => match timed {
-                Ok(Ok(v)) => v,
+                Ok(Ok(v)) => Ok(v),
                 Ok(Err(e)) if is_unsent(&e) => return Err(CoreError::Busy),
                 Ok(Err(
                     CoreError::Identity {
@@ -1004,29 +1083,19 @@ impl Finance {
                 )) => {
                     return Err(CoreError::UnknownEffect);
                 }
-                Ok(Err(e)) => return Err(e),
+                Ok(Err(e)) => Err(e),
                 Err(_) => return Err(CoreError::UnknownEffect),
             }
         };
-        let recheck = async {
-            w.recheck(&row, session.as_deref()).await?;
-            let mut read = store.read(ctx).await?;
-            let post_session = read
-                .finance_task_session(req.task, &self.stock.instance, s(&row["grant_id"]))
-                .await?;
-            if post_session != session {
-                return Err(CoreError::Forbidden);
-            }
-            let meta = read.assistant_connector(req.connector).await?;
-            if meta["version"].as_i64() != Some(req.version) {
-                return Err(CoreError::Conflict);
-            }
-            Ok::<_, CoreError>(())
-        }
-        .await;
-        if recheck.is_err() {
+        // A response is not publishable until both authorities and the
+        // original task still match. No post-send failure is retryable.
+        if cancel.is_cancelled()
+            || w.verify_tool(&req, &row, &authority).await.ok() != Some(generation)
+            || cancel.is_cancelled()
+        {
             return Err(CoreError::UnknownEffect);
         }
+        let answer = answer?;
         let scrubbed = scrub_lease(answer, &lease);
         let is_error = scrubbed["ok"] == false;
         Ok(json!({

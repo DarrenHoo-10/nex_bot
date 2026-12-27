@@ -26,17 +26,26 @@ pub(super) async fn command(
             } else {
                 Some(field(&v["session"], 250)?)
             };
-            gateway
-                .read()
-                .await?
-                .finance_active(
-                    wid,
-                    session,
-                    field(&v["issuer"], 2048)?,
-                    field(&v["subject"], 250)?,
-                )
-                .await?;
-            json!({"ok":true})
+            let issuer = field(&v["issuer"], 2048)?;
+            let subject = field(&v["subject"], 250)?;
+            match v.get("delegated") {
+                Some(Value::Bool(true)) => {
+                    let id = session.ok_or(CoreError::Unauthorized)?;
+                    let version = gateway
+                        .active_finance_delegation(id, issuer, subject)
+                        .await?;
+                    json!({"ok":true,"delegated":true,"version":version})
+                }
+                None => {
+                    gateway
+                        .read()
+                        .await?
+                        .finance_active(wid, session, issuer, subject)
+                        .await?;
+                    json!({"ok":true})
+                }
+                _ => return Err(CoreError::Forbidden.into()),
+            }
         }
         wire::REVOKE => {
             gateway

@@ -33,6 +33,11 @@ pub enum EdgeRequest<'a> {
     /// POST /internal/wecom/registry, service principal wecom:<wid>.
     Wecom(Value),
     /// D02 verifies the live owner and, when present, this exact session.
+    ActiveDelegation {
+        session: &'a str,
+        issuer: &'a str,
+        subject: &'a str,
+    },
     Active {
         session: Option<&'a str>,
         issuer: &'a str,
@@ -87,6 +92,42 @@ impl Peer {
     }
 }
 impl Identity for Peer {
+    fn active_delegation<'a>(
+        &'a self,
+        wid: WorkspaceId,
+        session: &'a str,
+        issuer: &'a str,
+        subject: &'a str,
+    ) -> Reply<'a, u64> {
+        Box::pin(async move {
+            self.check(wid)?;
+            if [session, issuer, subject]
+                .iter()
+                .any(|s| s.trim().is_empty())
+            {
+                return Err(CoreError::Unauthorized);
+            }
+            let v = self
+                .client
+                .call(
+                    wid,
+                    EdgeRequest::ActiveDelegation {
+                        session,
+                        issuer,
+                        subject,
+                    },
+                )
+                .await?;
+            // Older G returns only {ok:true} after checking an ordinary owner.
+            if v["ok"] != true || v["delegated"] != true {
+                return Err(CoreError::Unauthorized);
+            }
+            v["version"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or(CoreError::Unauthorized)
+        })
+    }
     fn active<'a>(
         &'a self,
         wid: WorkspaceId,
@@ -196,6 +237,15 @@ pub struct WorkspaceFinance {
     pub key: WorkspaceCipher,
     pub chat: Arc<Services>,
     pub model: Arc<dyn SummaryModel>,
+}
+#[cfg(all(test, feature = "local-compose"))]
+impl WorkspaceFinance {
+    pub(crate) fn test_identity(
+        wid: WorkspaceId,
+        client: Arc<dyn SignedEdge>,
+    ) -> Arc<dyn Identity> {
+        Arc::new(Peer { wid, client })
+    }
 }
 struct Publisher {
     wid: WorkspaceId,
@@ -373,6 +423,7 @@ mod tests {
                         issuer: "iss",
                         subject: "u",
                     } => Ok(json!({"ok":true})),
+                    EdgeRequest::ActiveDelegation { .. } => Ok(json!({"ok":true})),
                     EdgeRequest::Revoke { .. } => Err(CoreError::Busy),
                     _ => Err(CoreError::Forbidden),
                 }
@@ -396,6 +447,7 @@ mod tests {
         assert!(peer.update(other, "claim", "b", "c").await.is_err());
         assert!(peer.update(wid, "verified", "b", "c").await.is_err());
         peer.active(wid, Some("s"), "iss", "u").await.unwrap();
+        assert!(peer.active_delegation(wid, "s", "iss", "u").await.is_err());
         assert!(peer.active(wid, Some("s"), "iss", "other").await.is_err());
         assert!(peer.active(other, Some("s"), "iss", "u").await.is_err());
         assert!(matches!(peer.revoke(wid, "s").await, Err(CoreError::Busy)));

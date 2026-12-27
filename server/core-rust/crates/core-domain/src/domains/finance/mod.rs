@@ -251,6 +251,17 @@ impl Feed {
 }
 /// Issuer, membership, revocation and owner proofs are supplied by G, never by the HTTP body.
 pub trait Identity: Send + Sync {
+    /// A regular owner check cannot establish that G issued a Stock session.
+    /// Return its current generation, never a bearer or digest.
+    fn active_delegation<'a>(
+        &'a self,
+        _wid: Uuid,
+        _session: &'a str,
+        _issuer: &'a str,
+        _subject: &'a str,
+    ) -> Reply<'a, u64> {
+        Box::pin(async { Err(CoreError::Unauthorized) })
+    }
     fn active<'a>(
         &'a self,
         wid: Uuid,

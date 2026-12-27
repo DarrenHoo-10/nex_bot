@@ -27,6 +27,40 @@ impl PgRead {
         }
         Ok(())
     }
+    /// Read G's exchange and owner login in one snapshot. The W task has
+    /// no native session projection and must not be promoted to one.
+    pub async fn finance_delegation(
+        &mut self,
+        primary: Uuid,
+        id: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(String, u64)> {
+        self.finance_active(primary, Some(id), issuer, subject)
+            .await?;
+        let digest: String = sqlx::query_scalar(
+            "SELECT s.token_hash FROM control.user_sessions s
+             JOIN control.finance_exchange x ON (x.wid,x.session_id)=(s.wid,s.id)
+             WHERE s.wid=$1 AND s.id=$2 AND s.id<>'desktop-owner'
+               AND s.protocol='local' AND s.revocation_mode='local'
+               AND s.external_identity_id IS NULL AND x.state='sent'",
+        )
+        .bind(self.context().wid())
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Unauthorized)?;
+        let local = self.finance_local(&digest).await?;
+        if local["id"] != id || local["issuer"] != issuer || local["subject"] != subject {
+            return Err(CoreError::Unauthorized);
+        }
+        let version = local["version"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or(CoreError::Unauthorized)?;
+        Ok((digest, version))
+    }
     pub async fn finance_active(
         &mut self,
         primary: Uuid,

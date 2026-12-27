@@ -468,3 +468,76 @@ async fn stock_length_and_missing_service_precede_legacy_lookup() {
     })
     .await
 }
+
+#[tokio::test]
+async fn delegated_task_requires_a_live_exchange_and_checks_the_protection_log() {
+    use core_service::composition::{EdgeRequest, SignedEdge};
+    async fn run(db: Database) {
+        let f = fixture(&db).await;
+        let g = &f.g;
+        let primary = g.network.primary;
+        let issuer = g.provider.base.as_str();
+        let check = async |id: &str, subject: &str| {
+            f.auth
+                .call(
+                    primary,
+                    EdgeRequest::ActiveDelegation {
+                        session: id,
+                        issuer,
+                        subject,
+                    },
+                )
+                .await
+        };
+        // Native owner identity and unexchanged local sessions cannot stand
+        // in for a Stock exchange, even for this same external subject.
+        assert!(check("s", "one").await.is_err());
+        assert!(check("desktop-owner", "one").await.is_err());
+        let fence = g.ctx.claim(&g.store, &call()).await.unwrap();
+        db.seed(&g.store,&g.ctx,&fence,&format!(
+            "INSERT INTO control.user_sessions(wid,id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at)
+             VALUES(app.current_wid(),'unlinked','personal','local-owner','{}','local','local',1,{});",hash("unused"),now()+MONTH)).await;
+        assert!(check("unlinked", "one").await.is_err());
+        for (id, token) in [
+            (SID, TOKEN),
+            ("expires", "stock_expire"),
+            ("revoked", "stock_revoked"),
+        ] {
+            let mut tx = g.write(&call()).await.unwrap();
+            tx.finance_begin(&hash(id), id).await.unwrap();
+            tx.commit().await.unwrap();
+            let grant = json!({"issuer":issuer,"subject":"one","expiresAt":now()+MONTH});
+            let mut tx = g.write(&call()).await.unwrap();
+            tx.finance_issue(id, &hash(token), &grant, primary)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let proof = check(id, "one").await.unwrap();
+            assert_eq!(proof["delegated"], true);
+            assert!(proof["version"].as_u64().unwrap() > 0);
+            assert!(proof.get("token_hash").is_none());
+        }
+        assert!(check(SID, "old").await.is_err());
+        db.seed(
+            &g.store,
+            &g.ctx,
+            &fence,
+            "UPDATE control.user_sessions SET expires_at=created_at+1 WHERE id='expires';
+            UPDATE control.user_sessions SET revoked_at=created_at+1 WHERE id='revoked'",
+        )
+        .await;
+        assert!(check("expires", "one").await.is_err());
+        assert!(check("revoked", "one").await.is_err());
+        deny(g).await;
+        assert!(check(SID, "one").await.is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.user_sessions WHERE id=$1")
+                .bind(SID)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    isolated(run).await
+}

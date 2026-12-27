@@ -12,6 +12,14 @@ impl SignedEdge for WorkspaceAuth {
             }
             let (path, body) = match request {
                 EdgeRequest::Wecom(body) => (WECOM, body),
+                EdgeRequest::ActiveDelegation {
+                    session,
+                    issuer,
+                    subject,
+                } => (
+                    ACTIVE,
+                    json!({"session":session,"issuer":issuer,"subject":subject,"delegated":true}),
+                ),
                 EdgeRequest::Active {
                     session,
                     issuer,

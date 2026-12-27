@@ -1194,23 +1194,6 @@ mod tests {
 
     #[tokio::test]
     async fn finance_call_tool_verifies_session_membership_binding_and_upstream_delegation() {
-        struct RecordingFinanceIdentity(Arc<Mutex<Vec<Option<String>>>>);
-        impl FinanceIdentity for RecordingFinanceIdentity {
-            fn active<'a>(
-                &'a self,
-                _: Uuid,
-                session: Option<&'a str>,
-                _: &'a str,
-                _: &'a str,
-            ) -> FinanceReply<'a, ()> {
-                self.0.lock().unwrap().push(session.map(str::to_owned));
-                Box::pin(async { Ok(()) })
-            }
-            fn revoke<'a>(&'a self, _: Uuid, _: &'a str) -> FinanceReply<'a, ()> {
-                Box::pin(async { Ok(()) })
-            }
-        }
-
         isolated(|db: Database| async move {
             let store = db.store().await;
             let job = job_ctx(db.wid).await;
@@ -1233,52 +1216,84 @@ mod tests {
             let tc = tools_calls.clone();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let seen_sessions = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+            let seen = seen_sessions.clone();
+            let authorized = Arc::new(AtomicBool::new(true));
+            let allow = authorized.clone();
+            let revoke = authorized.clone();
+            let upstream = verify_reject.clone();
+            let generation = Arc::new(std::sync::atomic::AtomicU64::new(7));
+            let rotate = generation.clone();
             let stock_app = Router::new()
-                .route(
-                    "/api/v1/finance/delegations/verify",
-                    post(move || {
-                        let reject = vr.clone();
-                        async move {
-                            if reject.load(Ordering::SeqCst) {
-                                return (
-                                    axum::http::StatusCode::UNAUTHORIZED,
-                                    json!({"error": "delegation_revoked"}).to_string(),
-                                );
+                        .route(core_domain::domains::finance::internal::ACTIVE,post(move |headers:HeaderMap, Json(v):Json<Value>|{
+                            let seen=seen.clone();
+                            let allow=allow.clone();
+                            let version=generation.load(Ordering::SeqCst);
+                            async move{
+                                assert!(headers.contains_key(core_wire::domains::identity::ENVELOPE));
+                                assert!(headers.contains_key(core_wire::domains::identity::SIGNATURE));
+                                assert_eq!(v["issuer"],"https://issuer.example.com");
+                                assert_eq!(v["subject"],"sub-1");
+                                assert_eq!(v["delegated"],true);
+                                assert_eq!(v["session"],"sess-fin");
+                                seen.lock().unwrap().push(v["session"].as_str().map(str::to_owned));
+                                if !allow.load(Ordering::SeqCst) {
+                                    return (axum::http::StatusCode::UNAUTHORIZED,Json(json!({"ok":false})))
+                                }
+                                (axum::http::StatusCode::OK,Json(json!({"ok":true,"delegated":true,"version":version})))
                             }
-                            (
-                                axum::http::StatusCode::OK,
-                                json!({
-                                    "issuer": "https://issuer.example.com",
-                                    "subject": "sub-1",
-                                    "delegationId": "grant-1",
-                                    "instanceId": "inst-1",
-                                    "coreId": "core-1",
-                                    "expiresAt": 9_999_999_999_999_i64,
-                                })
-                                .to_string(),
-                            )
-                        }
-                    }),
-                )
-                .route(
-                    "/api/v1/finance/tools/call",
-                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
-                        let calls = tc.clone();
-                        async move {
-                            calls.fetch_add(1, Ordering::SeqCst);
-                            let audience = headers
-                                .get("x-finance-audience")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("")
-                                .to_owned();
-                            (
-                                axum::http::StatusCode::OK,
-                                json!({"ok": true, "op": body["operationId"], "audience": audience})
-                                    .to_string(),
-                            )
-                        }
-                    }),
-                );
+                        }))
+                        .route(
+                            "/api/v1/finance/delegations/verify",
+                            post(move |headers:HeaderMap| {
+                                let reject = vr.clone();
+                                async move {
+                                    if reject.load(Ordering::SeqCst) || headers.get("x-finance-delegation").is_some_and(|v| v=="expired-session-only") {
+                                        return (
+                                            axum::http::StatusCode::UNAUTHORIZED,
+                                            json!({"error": "delegation_revoked"}).to_string(),
+                                        );
+                                    }
+                                    (
+                                        axum::http::StatusCode::OK,
+                                        json!({
+                                            "issuer": "https://issuer.example.com",
+                                            "subject": "sub-1",
+                                            "delegationId": "grant-1",
+                                            "instanceId": "inst-1",
+                                            "coreId": "core-1",
+                                            "expiresAt": 9_999_999_999_999_i64,
+                                        })
+                                        .to_string(),
+                                    )
+                                }
+                            }),
+                        )
+                        .route(
+                            "/api/v1/finance/tools/call",
+                            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                                let calls = tc.clone();
+                                let revoke=revoke.clone();
+                                let upstream=upstream.clone();
+                                let rotate=rotate.clone();
+                                async move {
+                                    calls.fetch_add(1, Ordering::SeqCst);
+                                    if body["operationId"]=="fin-generation" {rotate.fetch_add(1,Ordering::SeqCst);}
+                                    if body["operationId"]=="fin-edge-lost" {revoke.store(false,Ordering::SeqCst);}
+                                    if body["operationId"]=="fin-stock-lost" {upstream.store(true,Ordering::SeqCst);}
+                                    let audience = headers
+                                        .get("x-finance-audience")
+                                        .and_then(|v| v.to_str().ok())
+                                        .unwrap_or("")
+                                        .to_owned();
+                                    (
+                                        axum::http::StatusCode::OK,
+                                        json!({"ok": true, "op": body["operationId"], "audience": audience})
+                                            .to_string(),
+                                    )
+                                }
+                            }),
+                        );
             let server = tokio::spawn(async move { axum::serve(listener, stock_app).await.unwrap() });
 
             struct NoBots;
@@ -1305,7 +1320,14 @@ mod tests {
                 allowed_private_model_hosts: vec![],
             };
 
-            let seen_sessions = Arc::new(Mutex::new(Vec::new()));
+            let edge = Arc::new(crate::domains::identity::WorkspaceAuth {
+                store: store.clone(),
+                wid: db.wid,
+                epoch: 1,
+                incoming: core_domain::domains::identity::Key::new(&[4; 32]).unwrap(),
+                outgoing: core_domain::domains::identity::Key::new(&[7; 32]).unwrap(),
+                endpoint: crate::domains::identity::EdgeEndpoint::Loopback(addr),
+            });
             let stock = Stock::new(
                 &format!("http://{addr}"),
                 "fixture-stock-service-token-0123456789abcdef".into(),
@@ -1317,7 +1339,7 @@ mod tests {
             let finance = Arc::new(domains::finance::Finance {
                 stock,
                 key: WorkspaceCipher::from_root(&root, None).unwrap(),
-                identity: Arc::new(RecordingFinanceIdentity(seen_sessions.clone())),
+                identity: crate::composition::WorkspaceFinance::test_identity(db.wid, edge),
                 assistant: Arc::new(NoFinanceAssistant),
                 chat: Arc::new(ws.clone()),
                 reports: Arc::new(NoFinanceReports),
@@ -1352,10 +1374,9 @@ mod tests {
                     "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
                      INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
                      INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
-                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,revoked_at,version)
-                         VALUES(app.current_wid(),'sess-fin','personal','local-owner','local',9999999999999,NULL,1);
                      INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
                          VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                     INSERT INTO app.agent_roles VALUES(app.current_wid(),'personal','local-owner','finance_assistant','b1');
                      INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
                          VALUES(app.current_wid(),'b1','local-owner',1);
                      INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at) VALUES
@@ -1389,6 +1410,15 @@ mod tests {
             )
             .await;
 
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM app.user_sessions WHERE id='sess-fin'"
+                )
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+                0
+            );
             let run_fin_for = |call_id: &str, task_id: &str| {
                 let op = Operation {
                     call_id: call_id.into(),
@@ -1422,6 +1452,7 @@ mod tests {
             assert_eq!(res.outcome, ToolOutcome::Succeeded);
             assert_eq!(res.result["structured"]["audience"], "private");
             assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+            assert!(seen_sessions.lock().unwrap().len() >= 2);
             assert!(
                 seen_sessions
                     .lock()
@@ -1458,7 +1489,8 @@ mod tests {
                 &store,
                 &job,
                 &fence,
-                "UPDATE app.user_sessions SET revoked_at=100 WHERE id='sess-fin'",
+                "INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,revoked_at,version)
+                   VALUES(app.current_wid(),'sess-fin','personal','local-owner','local',9999999999999,100,1)",
             )
             .await;
             let Dispatch::Delivered(res) = run_fin("fin-revoked").await else { panic!("expected failed") };
@@ -1468,7 +1500,7 @@ mod tests {
                 &store,
                 &job,
                 &fence,
-                "UPDATE app.user_sessions SET revoked_at=NULL WHERE id='sess-fin'",
+                "DELETE FROM app.user_sessions WHERE id='sess-fin'",
             )
             .await;
 
@@ -1491,6 +1523,100 @@ mod tests {
             )
             .await;
 
+            for (invalidate, restore) in [
+                (
+                    "UPDATE app.stock_finance_bindings SET expires_at=1",
+                    "UPDATE app.stock_finance_bindings SET expires_at=9999999999999",
+                ),
+                (
+                    "DELETE FROM app.agent_roles",
+                    "INSERT INTO app.agent_roles VALUES(app.current_wid(),'personal','local-owner','finance_assistant','b1')",
+                ),
+                (
+                    "UPDATE app.stock_finance_bindings SET connector_id='missing'",
+                    "UPDATE app.stock_finance_bindings SET connector_id='fin1'",
+                ),
+                (
+                    "UPDATE app.personal_connectors SET version=4",
+                    "UPDATE app.personal_connectors SET version=3",
+                ),
+                (
+                    "INSERT INTO app.memory_forgotten_tasks VALUES(app.current_wid(),'t-fin')",
+                    "DELETE FROM app.memory_forgotten_tasks WHERE task_id='t-fin'",
+                ),
+            ] {
+                db.seed(&store, &job, &fence, invalidate).await;
+                let Dispatch::Delivered(res) = run_fin("fin-local-reject").await else {
+                    panic!("expected local rejection")
+                };
+                assert_eq!(res.outcome, ToolOutcome::Failed, "{invalidate}");
+                db.seed(&store, &job, &fence, restore).await;
+            }
+            // A valid binding cannot rescue a revoked session lease or forgotten parent.
+            let expired = cipher.encrypt("expired-session-only").unwrap();
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!("UPDATE app.stock_finance_sessions SET lease='{expired}'"),
+            )
+            .await;
+            let Dispatch::Delivered(res) = run_fin("fin-lease").await else {
+                panic!("expected expired lease rejection")
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            db.seed(&store,&job,&fence,&format!("UPDATE app.stock_finance_sessions SET lease='{fin_lease}';
+                        INSERT INTO app.memory_forgotten_tasks VALUES(app.current_wid(),'t-fin-pub')")).await;
+            let Dispatch::Delivered(res) = run_fin_for("fin-parent", "t-fin-pub-job").await else {
+                panic!("expected forgotten ancestor rejection")
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            authorized.store(false, Ordering::SeqCst);
+            let Dispatch::Delivered(res) = run_fin("fin-edge-before").await else {
+                panic!("expected G denial")
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), baseline_calls);
+            authorized.store(true, Ordering::SeqCst);
+            assert!(matches!(run_fin("fin-edge-lost").await, Dispatch::Unknown));
+            authorized.store(true, Ordering::SeqCst);
+            assert!(matches!(run_fin("fin-stock-lost").await, Dispatch::Unknown));
+            verify_reject.store(false, Ordering::SeqCst);
+            assert!(matches!(run_fin("fin-generation").await, Dispatch::Unknown));
+            let baseline_calls = baseline_calls + 3;
+            assert_eq!(tools_calls.load(Ordering::SeqCst), baseline_calls);
+            // A regular owner task may use a verified background source.
+            // Never infer this from just the spelling of a session id.
+            db.seed(&store,&job,&fence,r#"
+                        INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at)
+                          SELECT app.current_wid(),id,'b1','local-owner','personal',id,'open',1
+                          FROM unnest(ARRAY['timer','outside','forged']) id;
+                        INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id,workspace_id)
+                          SELECT wid,id,bot_id,owner_user_id,id,'running',1,1,9999999999999,
+                                 CASE WHEN id='timer' THEN 'routine' ELSE 'external-bot' END,'personal'
+                          FROM app.conversations WHERE id IN ('timer','outside','forged');
+                        INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+                          VALUES(app.current_wid(),'timer','b1','routine','timer'),
+                                (app.current_wid(),'forged','b1','owner','forged');
+                        INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,
+                            sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+                          VALUES(app.current_wid(),'outside-input','personal','local-owner','b1','outside','outside','external-bot',
+                            'ext-bot:fixture',1,'start','{}',repeat('b',64),'accepted',1)"#).await;
+            let mut read = store.read(&job).await.unwrap();
+            for id in ["timer", "outside"] {
+                assert!(
+                    read.finance_task_session(id, "inst-1", "grant-1")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert!(
+                read.finance_task_session("forged", "inst-1", "grant-1")
+                    .await
+                    .is_err()
+            );
+            drop(read);
             // 5. Revoked membership rejects BEFORE tools/call.
             db.seed(
                 &store,
