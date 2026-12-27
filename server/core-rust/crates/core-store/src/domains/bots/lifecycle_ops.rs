@@ -312,12 +312,28 @@ impl PgWrite {
                 .await
                 .map_err(db_error)?;
 
-            sqlx::query("DELETE FROM app.device_resource_leases WHERE wid=$1 AND task_id=ANY($2)")
-                .bind(wid)
-                .bind(&tasks)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
+            sqlx::query(
+                "DELETE FROM app.device_resource_leases l
+                 WHERE l.wid=$1 AND l.task_id=ANY($2)
+                   AND NOT EXISTS(
+                       SELECT FROM app.device_calls c
+                       LEFT JOIN app.device_dispatch p ON (p.wid,p.id)=(c.wid,c.id)
+                       LEFT JOIN app.tool_calls tc ON (tc.wid,tc.id)=(c.wid,c.id)
+                       WHERE c.wid=l.wid AND c.device_id=l.device_id
+                         AND c.status IN ('delivered','running','unknown')
+                         AND (
+                             p.task_id=l.task_id
+                             OR tc.task_id=l.task_id
+                             OR (p.id IS NULL AND tc.id IS NULL
+                                 AND c.bot_id=(SELECT t.bot_id FROM app.tasks t WHERE t.wid=l.wid AND t.id=l.task_id))
+                         )
+                   )",
+            )
+            .bind(wid)
+            .bind(&tasks)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
 
             sqlx::query(
                 "UPDATE app.chat_dispatch SET stream_text='', due_ms=$3 WHERE wid=$1 AND task_id=ANY($2)",
@@ -876,18 +892,21 @@ impl Cleaner<PgWrite> for DomainCleaner {
                     .await
                     .map_err(db_error)?;
                     sqlx::query(
-                        "UPDATE app.device_calls
-                         SET status='cancelled', lease_issued_at=NULL, lease_expires_at=NULL, version=version+1
-                         WHERE wid=$1 AND bot_id=$2 AND status IN ('queued','delivered','running')",
-                    )
-                    .bind(wid)
-                    .bind(bot)
-                    .execute(tx.connection())
-                    .await
-                    .map_err(db_error)?;
-                    sqlx::query(
-                        "DELETE FROM app.device_resource_leases
-                         WHERE wid=$1 AND task_id IN (SELECT id FROM app.tasks WHERE wid=$1 AND bot_id=$2)",
+                        "DELETE FROM app.device_resource_leases l
+                         WHERE l.wid=$1
+                           AND l.task_id IN (SELECT id FROM app.tasks WHERE wid=$1 AND bot_id=$2)
+                           AND NOT EXISTS(
+                               SELECT FROM app.device_calls c
+                               LEFT JOIN app.device_dispatch p ON (p.wid,p.id)=(c.wid,c.id)
+                               LEFT JOIN app.tool_calls tc ON (tc.wid,tc.id)=(c.wid,c.id)
+                               WHERE c.wid=l.wid AND c.device_id=l.device_id
+                                 AND c.status IN ('delivered','running','unknown')
+                                 AND (
+                                     p.task_id=l.task_id
+                                     OR tc.task_id=l.task_id
+                                     OR (p.id IS NULL AND tc.id IS NULL AND c.bot_id=$2)
+                                 )
+                           )",
                     )
                     .bind(wid)
                     .bind(bot)
@@ -1178,8 +1197,23 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 CleanupOwner::D03 | CleanupOwner::D24 => true,
                 CleanupOwner::D04 => sqlx::query_scalar(
                     "SELECT NOT EXISTS(SELECT FROM app.device_grants WHERE wid=$1 AND bot_id=$2 AND status='active')
-                        AND NOT EXISTS(SELECT FROM app.device_calls WHERE wid=$1 AND bot_id=$2 AND status IN ('queued','delivered','running'))
-                        AND NOT EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND task_id IN (SELECT id FROM app.tasks WHERE wid=$1 AND bot_id=$2))",
+                        AND NOT EXISTS(
+                            SELECT FROM app.device_resource_leases l
+                            WHERE l.wid=$1
+                              AND l.task_id IN (SELECT id FROM app.tasks WHERE wid=$1 AND bot_id=$2)
+                              AND NOT EXISTS(
+                                  SELECT FROM app.device_calls c
+                                  LEFT JOIN app.device_dispatch p ON (p.wid,p.id)=(c.wid,c.id)
+                                  LEFT JOIN app.tool_calls tc ON (tc.wid,tc.id)=(c.wid,c.id)
+                                  WHERE c.wid=l.wid AND c.device_id=l.device_id
+                                    AND c.status IN ('delivered','running','unknown')
+                                    AND (
+                                        p.task_id=l.task_id
+                                        OR tc.task_id=l.task_id
+                                        OR (p.id IS NULL AND tc.id IS NULL AND c.bot_id=$2)
+                                    )
+                              )
+                        )",
                 )
                 .bind(wid)
                 .bind(bot)

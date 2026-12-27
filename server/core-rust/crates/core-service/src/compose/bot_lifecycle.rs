@@ -963,9 +963,10 @@ mod tests {
                        VALUES(app.current_wid(),'t-p4','b-p4','local-owner','c1','succeeded',1,100,2);
                      INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
                        VALUES(app.current_wid(),'run-p4','t-p4','personal','local-owner','c1','b-p4','rs-p4',1,'w','m',1,'m','ended',1);
-                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
-                       VALUES(app.current_wid(),'tc-p4','t-p4','run-p4','personal','local-owner','c1','b-p4','rs-p4','e1','p1','skill.delete','1','connector','s1','{{}}','{{}}','{h64}','awaiting_approval',1);
-                     -- D04 residuals (grant already revoked, but open device_calls and lease remain)
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at) VALUES
+                       (app.current_wid(),'tc-p4','t-p4','run-p4','personal','local-owner','c1','b-p4','rs-p4','e1','p1','skill.delete','1','connector','s1','{{}}','{{}}','{h64}','awaiting_approval',1),
+                       (app.current_wid(),'dc-p4','t-p4','run-p4','personal','local-owner','c1','b-p4','rs-p4','e2','p2','device.exec','1','device','dev-p4','{{}}','{{}}','{h64}','cancelled',1);
+                     -- D04 residuals (grant already revoked, queued device_call does not hold lease so lease must be released)
                      INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
                        VALUES(app.current_wid(),'dev-p4','personal','local-owner','Mac','macos','1','bound','[]',1,1);
                      INSERT INTO app.device_local_grants(wid,device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at)
@@ -1187,6 +1188,417 @@ mod tests {
             assert!(origin_exists);
             assert!(origin_chat.is_none());
             assert!(origin_sender.is_none());
+        })
+        .await;
+    }
+
+    struct DeviceVerifier(Uuid, String);
+    impl GrantVerifier for DeviceVerifier {
+        async fn verify(&self, request: Verification<'_>, _: &Call) -> Result<Grant> {
+            Ok(request.grant(
+                RouteTarget {
+                    wid: self.0,
+                    target: Target::Workspace,
+                },
+                Principal::Device(self.1.clone()),
+                BTreeSet::new(),
+                1,
+                None,
+            ))
+        }
+    }
+
+    async fn device_ctx(wid: Uuid, device: &str) -> WorkspaceContext {
+        let raw = serde_json::to_vec(&RouteEnvelope {
+            version: ROUTE_VERSION,
+            wid,
+            target: Target::Workspace,
+            route: "POST /dcp/v1/result".into(),
+            session_id: None,
+            session_version: None,
+            cut_epoch: 1,
+            request_id: Uuid::new_v4(),
+            deadline: i64::MAX,
+            nonce: "device-test".into(),
+        })
+        .unwrap();
+        DeviceVerifier(wid, device.to_owned())
+            .check(
+                SignedEnvelope {
+                    raw: &raw,
+                    signature: b"fixture",
+                },
+                "POST",
+                RouteId("/dcp/v1/result"),
+                &call(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn delete_bot_preserves_device_calls_and_allows_late_receipt_and_review() {
+        use core_domain::{
+            domains::{
+                devices::{Owner, ReceiptProof, ReceiptStatus, Resolution},
+                vault::VaultKey,
+            },
+            legacy_digest::hash,
+        };
+        use core_store::domains::runtime::bridge::DeviceRecovery;
+
+        isolated(|db| async move {
+            let store = db.store().await;
+            let ctx = owner_ctx(db.wid).await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let links = build_links(&db, &store).await;
+            let (dir, log) = open_journal(&db);
+            let h64 = "d".repeat(64);
+            let owner = Owner {
+                workspace: "personal".into(),
+                user: "local-owner".into(),
+                core: "core".into(),
+                public_core: "core".into(),
+                nex_user: None,
+                host: None,
+            };
+
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
+                   VALUES(app.current_wid(),'owner-sess','personal','local-owner','local',9007199254740991,1);
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
+                   (app.current_wid(),'b-dev','personal','local-owner','active','设备助手',1),
+                   (app.current_wid(),'b-stop','personal','local-owner','active','停任务助手',1),
+                   (app.current_wid(),'b-keep','personal','local-owner','active','留存助手',1);
+                 INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq) VALUES
+                   (app.current_wid(),'b-dev','local-owner',0,1),
+                   (app.current_wid(),'b-stop','local-owner',0,1),
+                   (app.current_wid(),'b-keep','local-owner',0,1);",
+            )
+            .await;
+
+            // Pair 4 devices:
+            // - dev_late: running call that receives a late receipt after bot delete
+            // - dev_rev:  unknown call closed via owner review after bot delete
+            // - dev_q:    queued call whose screen lease must be released on bot delete
+            // - dev_stop: running call on b-stop whose task is stopped via retire_bot_links/stop_bot_work
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let pair_late = tx
+                .pair_device(&owner, "MacLate", None, "macos", Some("m-late"), &[])
+                .await
+                .unwrap();
+            let link_late = tx.device_token(&pair_late.token).await.unwrap();
+            tx.attach_device(&link_late).await.unwrap();
+
+            let pair_rev = tx
+                .pair_device(&owner, "MacRev", None, "macos", Some("m-rev"), &[])
+                .await
+                .unwrap();
+            let link_rev = tx.device_token(&pair_rev.token).await.unwrap();
+            tx.attach_device(&link_rev).await.unwrap();
+
+            let pair_q = tx
+                .pair_device(&owner, "MacQueued", None, "macos", Some("m-q"), &[])
+                .await
+                .unwrap();
+
+            let pair_stop = tx
+                .pair_device(&owner, "MacStop", None, "macos", Some("m-stop"), &[])
+                .await
+                .unwrap();
+            let link_stop = tx.device_token(&pair_stop.token).await.unwrap();
+            tx.attach_device(&link_stop).await.unwrap();
+            tx.commit().await.unwrap();
+
+            let dev_late = &pair_late.device_id;
+            let dev_rev = &pair_rev.device_id;
+            let dev_q = &pair_q.device_id;
+            let dev_stop = &pair_stop.device_id;
+            let cut_id = fence.cut_id();
+            let cut_epoch = fence.cut_epoch() as i64;
+            let owner_epoch = fence.epoch() as i64;
+
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                &format!(
+                    "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
+                       (app.current_wid(),'c-dev','b-dev','local-owner','open','设备会话'),
+                       (app.current_wid(),'c-stop','b-stop','local-owner','open','停任务会话');
+                     INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at) VALUES
+                       (app.current_wid(),'rs-dev','personal','local-owner','c-dev','b-dev','k-dev','1','1','active',1),
+                       (app.current_wid(),'rs-stop','personal','local-owner','c-stop','b-stop','k-stop','1','1','active',1);
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,objective,created_at,deadline_at,ended_at) VALUES
+                       (app.current_wid(),'t-late','b-dev','local-owner','c-dev','running','执行命令',1,9007199254740991,NULL),
+                       (app.current_wid(),'t-rev','b-dev','local-owner','c-dev','cancelled','待核对命令',1,9007199254740991,2),
+                       (app.current_wid(),'t-q','b-dev','local-owner','c-dev','cancelled','排队命令',1,9007199254740991,2),
+                       (app.current_wid(),'t-stop','b-stop','local-owner','c-stop','running','停任务命令',1,9007199254740991,NULL);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at) VALUES
+                       (app.current_wid(),'run-late','t-late','personal','local-owner','c-dev','b-dev','rs-dev',1,'w','m',1,'m','active',1,NULL),
+                       (app.current_wid(),'run-rev','t-rev','personal','local-owner','c-dev','b-dev','rs-dev',1,'w','m',1,'m','ended',1,2),
+                       (app.current_wid(),'run-q','t-q','personal','local-owner','c-dev','b-dev','rs-dev',1,'w','m',1,'m','ended',1,2),
+                       (app.current_wid(),'run-stop','t-stop','personal','local-owner','c-stop','b-stop','rs-stop',1,'w','m',1,'m','active',1,NULL);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at) VALUES
+                       (app.current_wid(),'dc-late','t-late','run-late','personal','local-owner','c-dev','b-dev','rs-dev','e1','p1','device.exec','1','device','{dev_late}','{{}}','{{}}','{h64}','executing',1),
+                       (app.current_wid(),'dc-rev','t-rev','run-rev','personal','local-owner','c-dev','b-dev','rs-dev','e2','p2','device.exec','1','device','{dev_rev}','{{}}','{{}}','{h64}','unknown',1),
+                       (app.current_wid(),'dc-q','t-q','run-q','personal','local-owner','c-dev','b-dev','rs-dev','e3','p3','device.exec','1','device','{dev_q}','{{}}','{{}}','{h64}','cancelled',1),
+                       (app.current_wid(),'dc-stop','t-stop','run-stop','personal','local-owner','c-stop','b-stop','rs-stop','e4','p4','device.exec','1','device','{dev_stop}','{{}}','{{}}','{h64}','executing',1);
+                     INSERT INTO app.device_local_grants(wid,device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at) VALUES
+                       (app.current_wid(),'{dev_late}','shared','personal','local-owner',1,'{{}}','active',1),
+                       (app.current_wid(),'{dev_rev}','shared','personal','local-owner',1,'{{}}','active',1),
+                       (app.current_wid(),'{dev_q}','shared','personal','local-owner',1,'{{}}','active',1),
+                       (app.current_wid(),'{dev_stop}','shared','personal','local-owner',1,'{{}}','active',1);
+                     INSERT INTO app.device_grants(wid,id,workspace_id,owner_user_id,bot_id,device_id,local_grant_id,local_policy_version,scope_json,status,created_at,expires_at,version) VALUES
+                       (app.current_wid(),'dg-late','personal','local-owner','b-dev','{dev_late}','shared',1,'{{}}','active',1,9007199254740991,1),
+                       (app.current_wid(),'dg-rev','personal','local-owner','b-dev','{dev_rev}','shared',1,'{{}}','active',1,9007199254740991,1),
+                       (app.current_wid(),'dg-q','personal','local-owner','b-dev','{dev_q}','shared',1,'{{}}','active',1,9007199254740991,1),
+                       (app.current_wid(),'dg-stop','personal','local-owner','b-stop','{dev_stop}','shared',1,'{{}}','active',1,9007199254740991,1);
+                     INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,local_grant_id,grant_version,local_policy_version,status,delivery_count,lease_seq,lease_issued_at,lease_expires_at,deadline_at,result_hash,result_json,received_at,created_at,version,result_in_tool) VALUES
+                       (app.current_wid(),'dc-late','personal','local-owner','b-dev','device','{dev_late}','dg-late','shared',1,1,'running',1,1,1,20000,9007199254740991,NULL,'null',NULL,1,1,false),
+                       (app.current_wid(),'dc-rev','personal','local-owner','b-dev','device','{dev_rev}','dg-rev','shared',1,1,'unknown',1,1,NULL,NULL,9007199254740991,NULL,'null',NULL,1,1,false),
+                       (app.current_wid(),'dc-q','personal','local-owner','b-dev','device','{dev_q}','dg-q','shared',1,1,'queued',0,0,NULL,NULL,9007199254740991,NULL,'null',NULL,1,1,false),
+                       (app.current_wid(),'dc-stop','personal','local-owner','b-stop','device','{dev_stop}','dg-stop','shared',1,1,'running',1,1,1,20000,9007199254740991,NULL,'null',NULL,1,1,false);
+                     INSERT INTO app.device_dispatch(wid,id,device_id,credential_id,connection,cut_id,cut_epoch,owner_epoch,task_id,conversation_id,tool,operation,argument_hash,read_only) VALUES
+                       (app.current_wid(),'dc-late','{dev_late}','{}','{}','{cut_id}',{cut_epoch},{owner_epoch},'t-late','c-dev','device.exec',NULL,'{h64}',false),
+                       (app.current_wid(),'dc-rev','{dev_rev}','{}','{}','{cut_id}',{cut_epoch},{owner_epoch},'t-rev','c-dev','device.exec',NULL,'{h64}',false),
+                       (app.current_wid(),'dc-stop','{dev_stop}','{}','{}','{cut_id}',{cut_epoch},{owner_epoch},'t-stop','c-stop','device.exec',NULL,'{h64}',false);
+                     INSERT INTO app.device_resource_leases(wid,device_id,resource,task_id,acquired_at) VALUES
+                       (app.current_wid(),'{dev_late}','screen','t-late',1),
+                       (app.current_wid(),'{dev_rev}','screen','t-rev',1),
+                       (app.current_wid(),'{dev_q}','screen','t-q',1),
+                       (app.current_wid(),'{dev_stop}','screen','t-stop',1);",
+                    link_late.credential,
+                    link_late.socket,
+                    link_rev.credential,
+                    link_rev.socket,
+                    link_stop.credential,
+                    link_stop.socket,
+                ),
+            )
+            .await;
+
+            // 1. Stopping an open task via stop_bot_work (retire_bot_links) marks its tool_call
+            //    unknown while preserving device_calls.status='running' and its screen lease.
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.retire_bot_links("b-stop", "op-stop", None).await.unwrap();
+            tx.commit().await.unwrap();
+            let (stop_tc, stop_dc, stop_lease): (String, String, bool) = sqlx::query_as(
+                "SELECT
+                    (SELECT status FROM app.tool_calls WHERE wid=$1 AND id='dc-stop'),
+                    (SELECT status FROM app.device_calls WHERE wid=$1 AND id='dc-stop'),
+                    EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND device_id=$2 AND resource='screen')",
+            )
+            .bind(db.wid)
+            .bind(dev_stop)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(stop_tc, "unknown");
+            assert_eq!(stop_dc, "running");
+            assert!(stop_lease, "screen lease must stay held while device_call is running");
+
+            // 2. While t-late is open, preview_bot blocks only via the existing open-task blocker.
+            let history = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .bot_preview_history("b-dev")
+                .await
+                .unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let access = links
+                .authorize(&mut tx, Action::Preview, Some("b-dev"))
+                .await
+                .unwrap();
+            let blocked_preview = tx
+                .preview_bot(links.as_ref(), &access, "delete", "b-dev", history)
+                .await
+                .unwrap();
+            assert!(blocked_preview.blocked);
+            drop(tx);
+
+            // 3. Once t-late is stopped (tool_call transitions to unknown; device_call stays running),
+            //    preview_bot is unblocked and full bot deletion completes without mutating device_calls.status.
+            sqlx::query(
+                "UPDATE app.tasks SET status='cancelled', ended_at=2 WHERE wid=$1 AND id='t-late';
+                 UPDATE app.task_runs SET status='interrupted', ended_at=2 WHERE wid=$1 AND id='run-late';
+                 UPDATE app.tool_calls SET status='unknown', version=version+1 WHERE wid=$1 AND id='dc-late';",
+            )
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+            let history = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .bot_preview_history("b-dev")
+                .await
+                .unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let access = links
+                .authorize(&mut tx, Action::Preview, Some("b-dev"))
+                .await
+                .unwrap();
+            let preview = tx
+                .preview_bot(links.as_ref(), &access, "delete", "b-dev", history)
+                .await
+                .unwrap();
+            assert!(!preview.blocked, "stopped task with running/unknown device_calls must not block delete");
+            let op = tx
+                .execute_bot(links.as_ref(), &log, "del-dev-op", &preview.preview_id, None)
+                .await
+                .unwrap();
+            assert_eq!(op.status, "cleaning");
+            tx.commit().await.unwrap();
+
+            let cleaners = test_cleaners_without_d27_block(links.clone());
+            for _ in 0..40 {
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                let Some(work) = tx.next_cleanup().await.unwrap() else {
+                    break;
+                };
+                tx.clean_bot(&cleaners, &work).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+            let done = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .bot_operation("del-dev-op", links.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(done.status, "completed");
+
+            let (dc_late_st, dc_rev_st, dc_q_st, lease_late, lease_rev, lease_q, active_grants): (
+                String,
+                String,
+                String,
+                bool,
+                bool,
+                bool,
+                i64,
+            ) = sqlx::query_as(
+                "SELECT
+                    (SELECT status FROM app.device_calls WHERE wid=$1 AND id='dc-late'),
+                    (SELECT status FROM app.device_calls WHERE wid=$1 AND id='dc-rev'),
+                    (SELECT status FROM app.device_calls WHERE wid=$1 AND id='dc-q'),
+                    EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND device_id=$2 AND resource='screen'),
+                    EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND device_id=$3 AND resource='screen'),
+                    EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND device_id=$4 AND resource='screen'),
+                    (SELECT count(*) FROM app.device_grants WHERE wid=$1 AND bot_id='b-dev' AND status='active')",
+            )
+            .bind(db.wid)
+            .bind(dev_late)
+            .bind(dev_rev)
+            .bind(dev_q)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(dc_late_st, "running");
+            assert_eq!(dc_rev_st, "unknown");
+            assert_eq!(dc_q_st, "queued");
+            assert!(lease_late, "running device_call must retain its screen lease");
+            assert!(lease_rev, "unknown device_call must retain its screen lease");
+            assert!(!lease_q, "queued device_call must release its screen lease");
+            assert_eq!(active_grants, 0);
+
+            // 4. Late receipt for dc-late still settles cleanly after bot deletion, and sweep releases its lease.
+            let vault_key = VaultKey::from_root(&[9; 32], None).unwrap();
+            let dctx = device_ctx(db.wid, dev_late).await;
+            let wire_hash = hash("{\"ok\":true}");
+            let proof = ReceiptProof {
+                id: "dc-late",
+                device: dev_late,
+                digest: &h64,
+                wire_hash: &wire_hash,
+                failed: false,
+            };
+            let prepared = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .device_call_masks(&vault_key, &proof, None)
+                .await
+                .unwrap()
+                .prepare(&json!({"ok": true}))
+                .unwrap();
+            let mut tx = store.write(&dctx, &fence).await.unwrap();
+            assert_eq!(
+                tx.accept_device_result(&link_late, &proof, &prepared, &DeviceRecovery)
+                    .await
+                    .unwrap(),
+                ReceiptStatus::Settled
+            );
+            tx.commit().await.unwrap();
+
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.sweep_devices(false, &DeviceRecovery).await.unwrap();
+            tx.commit().await.unwrap();
+            let (dc_late_after, lease_late_after, lease_rev_still): (String, bool, bool) =
+                sqlx::query_as(
+                    "SELECT
+                        (SELECT status FROM app.device_calls WHERE wid=$1 AND id='dc-late'),
+                        EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND device_id=$2 AND resource='screen'),
+                        EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND device_id=$3 AND resource='screen')",
+                )
+                .bind(db.wid)
+                .bind(dev_late)
+                .bind(dev_rev)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+            assert_eq!(dc_late_after, "succeeded");
+            assert!(!lease_late_after, "late receipt must allow screen lease cleanup");
+            assert!(lease_rev_still, "unresolved unknown call must keep its screen lease");
+
+            // 5. Pending owner review for dc-rev still closes cleanly after bot deletion and releases its lease.
+            let reviews = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .pending_device_reviews(&owner)
+                .await
+                .unwrap();
+            let rev = reviews
+                .iter()
+                .find(|r| r.call == "dc-rev")
+                .expect("dc-rev pending review must exist");
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.resolve_device_review(
+                &owner,
+                rev,
+                Resolution::ClosedUnknown,
+                "已人工核对设备状态",
+                &DeviceRecovery,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+
+            let (dc_rev_after, rev_decision, lease_rev_after): (String, Option<String>, bool) =
+                sqlx::query_as(
+                    "SELECT
+                        (SELECT status FROM app.device_calls WHERE wid=$1 AND id='dc-rev'),
+                        (SELECT decision FROM app.device_receipt_reviews WHERE wid=$1 AND call_id='dc-rev'),
+                        EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND device_id=$2 AND resource='screen')",
+                )
+                .bind(db.wid)
+                .bind(dev_rev)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+            assert_eq!(dc_rev_after, "cancelled");
+            assert_eq!(rev_decision.as_deref(), Some("closed_unknown"));
+            assert!(!lease_rev_after, "closing pending review must release screen lease");
+
+            let _ = std::fs::remove_dir_all(&dir);
         })
         .await;
     }
