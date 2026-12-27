@@ -341,7 +341,8 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
         db.seed(&store,&ctx,&fence,BOT).await;
         db.seed(&store,&ctx,&fence,"
             INSERT INTO app.personal_connectors(wid,id,name,url,transport,enabled,version,created_at)
-                VALUES(app.current_wid(),'connector','test','','http',1,7,1);
+                VALUES(app.current_wid(),'connector','test','','http',1,7,1),(app.current_wid(),'shared','test','','http',1,7,1);
+            UPDATE app.personal_connectors SET kind='feishu';
             UPDATE app.bots SET name='Local Bot';
             INSERT INTO app.feishu_reply_cursors VALUES(app.current_wid(),'bot',9);
             INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,state,payload)
@@ -349,7 +350,7 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
             INSERT INTO app.feishu_shared_apps(wid,connector_id,app_id,brand,bot_id,created_at)
                 VALUES(app.current_wid(),'shared','shared-app','feishu','bot',2);
             INSERT INTO app.feishu_group_settings(wid,app_id,chat_id,in_group,updated_at)
-                VALUES(app.current_wid(),'a','first',1,1),(app.current_wid(),'a','second',0,1);
+                VALUES(app.current_wid(),'a','first',1,1),(app.current_wid(),'a','second',0,1),(app.current_wid(),'shared-app','history',1,1);
             UPDATE app.personal_feishu_apps SET connection='connected',profile_status='sending',
                 bot_name='Remote Bot',error='sensitive provider message',app_secret='sensitive key',
                 user_token='sensitive token',user_scopes_json='[\"docs\"]',user_token_expires_at=123,refresh_state='sending'").await;
@@ -362,6 +363,7 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
         assert!(!state.to_string().contains("sensitive"));
         db.seed(&store,&ctx,&fence,"UPDATE app.bots SET status='archived'").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert_eq!(store.read(&ctx).await.unwrap().feishu_state(&cipher).await.unwrap()["apps"][0]["status"],"idle");
         assert!(tx.feishu_private_ids().await.unwrap().is_empty());
         assert!(tx.feishu_next_group_refresh().await.unwrap().is_none());
         tx.feishu_maintenance().await.unwrap();
@@ -382,8 +384,10 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
             assert!(cleaner.verify(&mut tx,"retire","bot").await.unwrap());
             tx.commit().await.unwrap();
         }
-        let app:String=sqlx::query_scalar("SELECT app_id FROM app.feishu_cleanup").fetch_one(&db.admin).await.unwrap();
-        assert_eq!(app,"a");
+        let apps:Vec<String>=sqlx::query_scalar("SELECT app_id FROM app.feishu_cleanup ORDER BY app_id").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(apps,["a","shared-app"]);
+        let connectors:i64=sqlx::query_scalar("SELECT count(*) FROM app.personal_connectors WHERE kind='feishu'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(connectors,0);
         for _ in 0..10{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
             let more=tx.feishu_maintenance().await.unwrap();
@@ -439,9 +443,15 @@ async fn only_definitive_refusals_switch_cards_and_stickers_once() {
             assert_ne!(request(&next.part).source_key,request(&a.part).source_key);
             assert_ne!(request(&next.part).uuid,request(&a.part).uuid);
             let last=if expected=="upload_image"{
+                let mut next=next;
+                let expected_id=next.part.uuid.clone();
+                let replacement=Uuid::new_v4().to_string();
+                sqlx::query("UPDATE app.feishu_delivery_parts SET uuid=$1 WHERE id=$2").bind(&replacement).bind(&next.part.id).execute(tx.connection()).await.unwrap();
+                next.part.uuid=replacement;
                 tx.settle_feishu(&next,&Outcome{state:"sent".into(),message_id:Some("uploaded".into()),evidence:None}).await.unwrap();
                 let img=tx.claim_feishu_part().await.unwrap().unwrap();
                 assert_eq!(img.part.msg_type,"image");
+                assert_eq!(img.part.uuid,expected_id);
                 assert_ne!(request(&img.part).uuid,request(&next.part).uuid);
                 assert_ne!(request(&img.part).uuid,request(&a.part).uuid);
                 img

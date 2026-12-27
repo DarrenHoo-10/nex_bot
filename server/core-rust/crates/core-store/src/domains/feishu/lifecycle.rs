@@ -39,7 +39,9 @@ impl Cleaner<PgWrite> for FeishuCleanup {
                 ORDER BY connector_id LIMIT 64 FOR UPDATE
             ), retired AS (
                 DELETE FROM app.personal_feishu_apps a USING chosen c
-                WHERE a.wid=$1 AND a.bot_id=$2 AND a.connector_id=c.connector_id RETURNING a.app_id
+                WHERE a.wid=$1 AND a.bot_id=$2 AND a.connector_id=c.connector_id RETURNING a.app_id,a.connector_id
+            ), connectors AS (
+                DELETE FROM app.personal_connectors WHERE wid=$1 AND kind='feishu' AND id IN (SELECT connector_id FROM retired)
             ), queued AS (
                 INSERT INTO app.feishu_cleanup(wid,app_id) SELECT $1,app_id FROM retired ON CONFLICT DO NOTHING
             ) SELECT app_id FROM retired ORDER BY app_id")
@@ -58,13 +60,20 @@ impl Cleaner<PgWrite> for FeishuCleanup {
             let shared:Vec<String>=sqlx::query_scalar("WITH retired AS (
                 DELETE FROM app.feishu_shared_apps WHERE wid=$1 AND bot_id=$2
                 AND connector_id IN (SELECT connector_id FROM app.feishu_shared_apps
-                   WHERE wid=$1 AND bot_id=$2 ORDER BY connector_id LIMIT 64) RETURNING app_id
+                   WHERE wid=$1 AND bot_id=$2 ORDER BY connector_id LIMIT 64) RETURNING app_id,connector_id
+            ), connectors AS (
+                DELETE FROM app.personal_connectors WHERE wid=$1 AND kind='feishu' AND id IN (SELECT connector_id FROM retired)
+            ), queued AS (
+                INSERT INTO app.feishu_cleanup(wid,app_id) SELECT $1,app_id FROM retired ON CONFLICT DO NOTHING
             ), revoked AS (
                 DELETE FROM app.feishu_subscriptions WHERE wid=$1 AND app_id IN (SELECT app_id FROM retired)
             ), detached AS (
                 DELETE FROM app.feishu_destinations WHERE wid=$1 AND app_id IN (SELECT app_id FROM retired)
             ) SELECT app_id FROM retired ORDER BY app_id")
                 .bind(w).bind(bot).fetch_all(tx.connection()).await.map_err(db_error)?;
+            if !shared.is_empty() {
+                tx.notify_on_commit("feishu.maintenance");
+            }
             Ok(Page {
                 next: if shared.len() == 64 {
                     shared.last().map(|id| format!("shared:{id}"))
