@@ -72,7 +72,11 @@ async fn hidden(d: &Driver, run: &Run, start: &StartRun, entries: &[&str]) {
 }
 
 async fn erase(db: &Database, d: &Driver, delete: bool, entries: &[&str]) {
-    let ids: Vec<_> = (1..=65).map(|n| format!("m{n}")).collect();
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM app.message WHERE bot_id='b' ORDER BY seq")
+            .fetch_all(&db.admin)
+            .await
+            .unwrap();
     let mut tx = d.tx().await;
     tx.revoke_chat("b", &ids, delete, &Local).await.unwrap();
     tx.commit().await.unwrap();
@@ -221,4 +225,47 @@ async fn no_event_hit_preserves_an_unrelated_excerpt() {
         let value=d.store.read(&d.ctx).await.unwrap().search_history("b","entry:clip",&Local).await.unwrap();
         assert!(value.to_string().contains("KEEP-CLIP"));
     }).await;
+}
+
+// Only the second message has a matching event. The unbounded imported
+// text precedes it, so using the first direct hit as a floor leaks h1.
+// Enough dependent summaries keep physical erasure pending at COMMIT.
+async fn mixed_legacy_removal(db: Database, delete: bool) {
+    let d = driver(&db).await;
+    db.seed(
+        &d.store,
+        &d.ctx,
+        &d.fence,
+        &MESSAGES.replace("generate_series(1,65)", "generate_series(1,2)"),
+    )
+    .await;
+    db.seed(&d.store,&d.ctx,&d.fence,r#"
+        UPDATE app.message SET conversation_id=CASE WHEN id='m2' THEN 'c' END;
+        INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+          VALUES(app.current_wid(),'c',1,'h1','root',1,'handover',
+           '{"history_through":0,"from":0,"through":0,"summary":"PRIVATE-LEGACY","source_first_id":"root","source_first_ms":0,
+             "source_last_id":"root","source_last_ms":0,"checkpoint":"cp","keep_from":"root"}',1);
+        INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref)
+          SELECT app.current_wid(),'c',n,'e'||n,CASE WHEN n=2 THEN 'h1' ELSE 'e'||(n-1) END,1,
+            CASE WHEN n=10 THEN 'notice' ELSE 'summary' END,
+            CASE WHEN n=10 THEN '{"role":"user","content":[{"type":"text","text":"PRIVATE-2"}]}'::jsonb
+             ELSE jsonb_build_object('from',0,'through',n-1,'history_through',CASE WHEN n=2 THEN 0 ELSE n-1 END,
+               'content','[{"type":"text","text":"PRIVATE-SUMMARY"}]'::jsonb) END,n,
+            CASE WHEN n=10 THEN 'message:m2' END FROM generate_series(2,66) n;
+        UPDATE app.session_checkpoint SET through=66,branch_head='e66',summary_id='e66';
+        UPDATE app.session_branch SET head_id='e66';"#).await;
+    erase(&db, &d, delete, &["h1", "e2", "e9", "e10", "e66"]).await;
+    let erased:i64=sqlx::query_scalar("SELECT count(*) FROM app.session_event WHERE conversation_id='c' AND seq BETWEEN 1 AND 66 AND kind='redaction'")
+        .fetch_one(&db.admin).await.unwrap();
+    assert_eq!(erased, 66);
+}
+
+#[tokio::test]
+async fn mixed_delete_scrubs_legacy_handover_before_first_direct_hit() {
+    isolated(|db| mixed_legacy_removal(db, true)).await;
+}
+
+#[tokio::test]
+async fn mixed_bot_forget_scrubs_legacy_handover_before_first_direct_hit() {
+    isolated(|db| mixed_legacy_removal(db, false)).await;
 }

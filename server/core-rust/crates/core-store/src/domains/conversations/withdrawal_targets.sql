@@ -27,11 +27,11 @@ WITH RECURSIVE direct AS MATERIALIZED (
   SELECT * FROM direct
   UNION ALL
   -- A message already compacted out of the projection can survive in a
-  -- legacy summary. Excerpts only inherit from their actual target.
+  -- legacy summary even when another message hits a newer event in this
+  -- same batch. Excerpts only inherit from their actual target.
   SELECT e.conversation_id,e.event_id,e.seq FROM app.session_event e
    WHERE e.conversation_id=ANY($1) AND e.kind IN ('summary','handover')
     AND coalesce(e.payload->>'history_through','0')='0'
-    AND NOT EXISTS(SELECT FROM direct d WHERE d.conversation_id=e.conversation_id)
 ), first_hit AS (
   SELECT conversation_id,min(seq) AS seq FROM seed GROUP BY conversation_id
 ), derived AS MATERIALIZED (
