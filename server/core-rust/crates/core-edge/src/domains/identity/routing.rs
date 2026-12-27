@@ -11,6 +11,8 @@ use axum::{
 use core_domain::access::{Principal, Session};
 use core_wire::internal::{RouteTarget, Target};
 use std::time::Duration;
+#[path = "state_profile.rs"]
+mod state_profile;
 fn expired_scan(method: &Method) -> Response {
     use axum::http::StatusCode;
     if !matches!(*method, Method::GET | Method::HEAD) {
@@ -393,6 +395,12 @@ impl Gateway {
                 check: check.clone(),
             });
         }
-        Ok(self.network.route(target, &check, req, id).await?)
+        let state_profile =
+            req.method() == Method::GET && path == "/api/state" && target == self.network.main();
+        let response = self.network.route(target, &check, req, id).await?;
+        if state_profile {
+            return Ok(state_profile::attach(self, &check, response).await?);
+        }
+        Ok(response)
     }
 }
