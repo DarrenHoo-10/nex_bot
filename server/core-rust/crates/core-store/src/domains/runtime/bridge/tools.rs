@@ -31,6 +31,8 @@ pub struct ToolRule {
 pub struct ToolContext<'a> {
     pub operation: &'a Operation,
     pub source: Source,
+    pub public: bool,
+    pub channel: Option<&'static str>,
     pub bot: String,
     pub conversation: String,
     pub session: String,
@@ -62,6 +64,7 @@ struct Subject {
     standard: bool,
     mode_version: i64,
     channel: Option<&'static str>,
+    public: bool,
     grants: Grants,
 }
 impl Subject {
@@ -165,6 +168,7 @@ impl Workspace {
             version,
             mode_version: mode_version.unwrap_or(0),
             channel: caller.channel,
+            public: caller.public,
             standard: mode.as_deref() != Some("full"),
             grants,
         })
@@ -281,7 +285,7 @@ impl Workspace {
             policy_version: s.version.to_string(),
             facts: json!({"avatarVersion":avatar,"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":local_version.unwrap_or(0),"localVersion":local_version,"requireApproval":approval,
               "coveredByPlan":plan,"vaultVersions":pins,"secretOriginMismatch":mismatch,
-              "rule":remembered,"private":s.private,"channel":s.channel,"rememberDisabled":matches!(action,"plan.propose"|"user.avatar")}),
+              "rule":remembered,"private":s.private,"channel":s.channel,"public":s.public,"rememberDisabled":matches!(action,"plan.propose"|"user.avatar")}),
             grants: s.grants,
             gate,
         })
@@ -311,6 +315,7 @@ impl Workspace {
             || (op.action == "user.avatar"
                 && snapshot["avatarVersion"] != avatar_version(tx).await?)
             || snapshot["channel"] != json!(s.channel)
+            || snapshot["public"].as_bool().unwrap_or(false) != s.public
             || snapshot["policyVersion"] != s.version
             || snapshot["modeVersion"] != s.mode_version
             || !s.permits(rule.scope)
@@ -493,6 +498,8 @@ impl Workspace {
                 ToolContext {
                     operation: op,
                     source: s.grants.source,
+                    public: s.public,
+                    channel: s.channel,
                     bot: s.bot,
                     conversation: s.conversation,
                     session: s.session,

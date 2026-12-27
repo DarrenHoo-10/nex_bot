@@ -2,15 +2,17 @@
 use super::*;
 use core_domain::domains::runtime::{catalog::Origin, source::Source};
 
-pub(crate) struct Caller {
+pub struct Caller {
     pub source: Source,
     pub role: Origin,
     pub topic: Option<String>,
     pub external: bool,
+    /// Audience is independent of the authenticated source (including Finance).
+    pub public: bool,
     pub channel: Option<&'static str>,
 }
 impl<M: Send> PgTx<M> {
-    pub(crate) async fn tool_caller(&mut self, task: &str) -> Result<Caller> {
+    pub async fn tool_caller(&mut self, task: &str) -> Result<Caller> {
         let (conversation,link,topic,job,delegated,external):
             (String,Option<String>,Option<String>,bool,bool,bool)=get!(self,
             "SELECT t.conversation_id,l.origin,coalesce(p.conversation_id,ch.root_conversation_id),
@@ -29,6 +31,7 @@ impl<M: Send> PgTx<M> {
                 role: if job { Origin::Job } else { Origin::Delegated },
                 topic,
                 external,
+                public: true,
                 channel: None,
             });
         }
@@ -51,17 +54,13 @@ impl<M: Send> PgTx<M> {
             _ if delegated => Origin::Delegated,
             Some("job") => Origin::Job,
             Some("routine") => Origin::Routine,
-            Some("owner") if trace == origin::Origin::Local => Origin::Owner,
+            Some("owner") => Origin::Owner,
             _ => Origin::Delegated,
         };
         // Group chats also have a public topic. Resolve the actual inbound
         // channel first, using precisely the already validated ancestors.
         let mut channel = None;
-        let source = if finance {
-            Source::Finance
-        } else if external || trace == origin::Origin::External {
-            Source::ExternalBot
-        } else if let Some(m) = self.wecom_lineage_origin(&ids).await? {
+        let inbound = if let Some(m) = self.wecom_lineage_origin(&ids).await? {
             channel = Some("wecom");
             if m["chat_type"] == "single" && self.check_wecom_origin(task, &m).await? {
                 Source::ChannelOwner
@@ -83,6 +82,8 @@ impl<M: Send> PgTx<M> {
             Source::ChannelOther
         } else if group {
             Source::Group
+        } else if external || trace == origin::Origin::External {
+            Source::ExternalBot
         } else if public {
             Source::PublicTopic
         } else {
@@ -93,7 +94,8 @@ impl<M: Send> PgTx<M> {
             }
         };
         Ok(Caller {
-            source,
+            source: if finance { Source::Finance } else { inbound },
+            public: public || group || inbound == Source::ChannelOther,
             role,
             topic,
             external,

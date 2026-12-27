@@ -55,24 +55,21 @@ impl Workspace {
             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.status='open' AND b.id=$2 AND b.owner_user_id='local-owner' AND b.status='active'",
             conversation,bot).ok_or(CoreError::Forbidden)?;
         use core_domain::domains::runtime::source::Source;
-        let (role, source) = if let Some(task) = task {
+        let (role, source, public, channel) = if let Some(task) = task {
             let caller = tx.tool_caller(task).await?;
-            (caller.role, caller.source)
+            (caller.role, caller.source, caller.public, caller.channel)
         } else {
-            (catalog::Origin::Delegated, Source::Unknown)
+            (catalog::Origin::Delegated, Source::Unknown, false, None)
         };
-        let public = matches!(
-            source,
-            Source::PublicTopic | Source::ChannelOther | Source::Group
-        );
-        let external = matches!(
-            source,
-            Source::ExternalBot
-                | Source::ChannelOwner
-                | Source::ChannelOther
-                | Source::Unknown
-                | Source::Finance
-        );
+        let external = channel.is_some()
+            || matches!(
+                source,
+                Source::ExternalBot
+                    | Source::ChannelOwner
+                    | Source::ChannelOther
+                    | Source::Unknown
+                    | Source::Finance
+            );
         let mut grants = self.tool_grants(tx, bot, task, role, source).await?;
         grants.avatar &= source.owner();
         let note:String=val!(tx,"SELECT coalesce(string_agg(n.text,E'\\n' ORDER BY n.seq),'') FROM app.conversation_note_items n WHERE n.conversation_id=$1 AND n.bot_id=$2 AND n.deleted_at IS NULL
