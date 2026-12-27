@@ -1,6 +1,7 @@
 //! Broker boundary with real authorization, savepoints, claims and receipts.
 use super::*;
-use core_store::domains::runtime::bridge::Workspace;
+use core_domain::domains::approvals::{Decision, Via};
+use core_store::{domains::runtime::bridge::Workspace, postgres::Attempt};
 
 async fn fixture(db: &Database) -> (Driver, Workspace) {
     // policy_json from fixtures/D06/import.sql (no inheritDefaults key).
@@ -25,7 +26,7 @@ async fn fixture(db: &Database) -> (Driver, Workspace) {
     (d, ports)
 }
 
-async fn approve(db: &Database, d: &Driver, ports: &Workspace, args: Value) {
+async fn approve(d: &Driver, ports: &Workspace, args: Value) {
     let (run, intent) = proposal_args(d, args).await;
     let mut tx = d.tx().await;
     assert!(matches!(
@@ -33,20 +34,56 @@ async fn approve(db: &Database, d: &Driver, ports: &Workspace, args: Value) {
         Reply::Pending(PendingState::Approval)
     ));
     tx.commit().await.unwrap();
-    db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.approvals SET status='approved',decided_at=1,decided_by_session_id='session' WHERE tool_call_id='call'").await;
     let mut tx = d.tx().await;
     tx.lock_workflow().await.unwrap();
-    let op = tx.operation("call").await.unwrap();
-    tx.decide_tool("call", &op.hash, op.version, true)
+    let pending = tx.pending_approvals().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let approval = &pending[0];
+    let decision = Decision {
+        id: approval["id"].as_str().unwrap(),
+        hash: approval["argument_hash"].as_str().unwrap(),
+        allow: true,
+        remember: false,
+        discuss: false,
+        session: "session",
+        via: Via::Owner,
+    };
+    tx.decide_approval(&ports.bridge(), &decision)
         .await
         .unwrap();
     tx.commit().await.unwrap();
 }
-async fn claim(d: &Driver) -> (PgWrite, core_store::postgres::Attempt) {
+
+async fn claim(d: &Driver) -> (PgWrite, Attempt) {
     let mut tx = d.tx().await;
     tx.lock_workflow().await.unwrap();
     let a = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
-    (tx, a)
+    tx.commit().await.unwrap();
+    (d.tx().await, a)
+}
+
+async fn secret_ref(d: &Driver, ports: &Workspace, text: &str) -> String {
+    // The different URL origin requires one-shot approval even for GET/HEAD.
+    let body = json!({
+        "scene":"test",
+        "form":{"fields":[
+            {"key":"lines","label":"Text","type":"multiline"},
+            {"key":"site","label":"Site","type":"url"}
+        ]},
+        "values":{"lines":text,"site":"https://example.com/"}
+    });
+    let mut tx = d.tx().await;
+    let item = tx
+        .vault_create(
+            &ports.vault,
+            &body,
+            "user",
+            &core_store::domains::vault::Audit::app("user", None),
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    format!("{{{{secret:{}.lines}}}}", item["id"].as_str().unwrap())
 }
 
 #[tokio::test]
@@ -57,7 +94,7 @@ async fn remembered_device_rule_rechecks_the_pinned_resource_version() {
         Some("UPDATE app.device_local_grants SET status='revoked'"),
         Some("DELETE FROM app.agent_approval_rules"),
     ] {
-        isolated(|db| async move {
+        isolated(move |db| async move {
             let (d, ports) = fixture(&db).await;
             db.seed(&d.store, &d.ctx, &d.fence,
                 "INSERT INTO app.agent_approval_rules VALUES(app.current_wid(),'rule','b','device.exec','d','',2,7,1)"
@@ -84,38 +121,121 @@ async fn remembered_device_rule_rechecks_the_pinned_resource_version() {
 }
 
 #[tokio::test]
-async fn approved_attempt_binds_device_retries_only_proven_reads_and_consumes_failed_local() {
-    for args in [
-        json!({"action":"device.exec","deviceId":"d","command":"fixture"}),
-        json!({"action":"web.fetch","url":"https://example.org/","method":"GET"}),
-        json!({"action":"skill.delete","skillId":"absent","expectedVersion":1}),
-    ] {
-        isolated(|db| async move {
-            let (d,ports)=fixture(&db).await;
-            let action=args["action"].as_str().unwrap().to_owned();
-            approve(&db,&d,&ports,args).await;
-            let (mut tx,attempt)=claim(&d).await;
-            let op=tx.begin_effect(&attempt,&ports).await.unwrap();
+async fn interrupted_device_has_the_consumed_effect_and_is_never_retried() {
+    isolated(|db| async move {
+        let (d, ports) = fixture(&db).await;
+        approve(
+            &d,
+            &ports,
+            json!({"action":"device.exec","deviceId":"d","command":"fixture"}),
+        )
+        .await;
+        let (mut tx, attempt) = claim(&d).await;
+        let op = tx.begin_effect(&attempt, &ports).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = d.tx().await;
+        tx.settle_tool_effect(&attempt, &op, Dispatch::Unknown, &ports)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = d.tx().await;
+        tx.lock_workflow().await.unwrap();
+        let interrupted = tx.interrupted_device("call", &attempt.key).await.unwrap();
+        assert_eq!(interrupted["outcome"], "interrupted");
+        tx.recover_effects().await.unwrap();
+        assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn failed_local_action_keeps_consumption_outside_its_savepoint() {
+    isolated(|db| async move {
+        let (d, ports) = fixture(&db).await;
+        approve(
+            &d,
+            &ports,
+            json!({"action":"skill.delete","skillId":"absent","expectedVersion":1}),
+        )
+        .await;
+        let (mut tx, attempt) = claim(&d).await;
+        assert!(tx.begin_effect(&attempt, &ports).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        let terminal: bool = sqlx::query_scalar(
+            "SELECT a.status='consumed' AND a.effect_key IS NULL AND c.status='failed'
+             FROM app.approvals a JOIN app.tool_calls c ON c.id=a.tool_call_id WHERE c.id='call'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(terminal);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoked_device_closes_the_unconsumed_approval() {
+    isolated(|db| async move {
+        let (d, ports) = fixture(&db).await;
+        approve(
+            &d,
+            &ports,
+            json!({"action":"device.exec","deviceId":"d","command":"fixture"}),
+        )
+        .await;
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.device_local_grants SET status='revoked'",
+        )
+        .await;
+        let (mut tx, attempt) = claim(&d).await;
+        assert!(tx.begin_effect(&attempt, &ports).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM app.approvals WHERE tool_call_id='call'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(status, "cancelled");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_proven_unsent_reads_can_reuse_the_approved_effect() {
+    for method in ["GET", "HEAD", "POST"] {
+        isolated(move |db| async move {
+            let (d, ports) = fixture(&db).await;
+            let header = secret_ref(&d, &ports, "fixture-text").await;
+            approve(&d, &ports, json!({"action":"web.fetch","url":"https://example.org/",
+                "method":method,"headers":{"X-Test":header}})).await;
+            let (mut tx, attempt) = claim(&d).await;
+            let op = tx.begin_effect(&attempt, &ports).await.unwrap().unwrap();
+            assert!(ports.outbound(&mut tx, &op).await.unwrap().is_some());
             tx.commit().await.unwrap();
-            let (status,key,call):(String,Option<String>,String)=sqlx::query_as(
-                "SELECT a.status,a.effect_key,c.status FROM app.approvals a JOIN app.tool_calls c ON c.id=a.tool_call_id").fetch_one(&db.admin).await.unwrap();
-            assert_eq!(status,"consumed");
-            if action=="skill.delete" {
-                assert!(op.is_none());
-                assert_eq!(call,"failed");
+            let mut tx = d.tx().await;
+            tx.settle_tool_effect(&attempt, &op, Dispatch::NotExecuted, &ports).await.unwrap();
+            tx.commit().await.unwrap();
+            let (key, status): (String, String) = sqlx::query_as(
+                "SELECT a.effect_key,c.status FROM app.approvals a JOIN app.tool_calls c ON c.id=a.tool_call_id
+                 WHERE c.id='call' AND a.status='consumed'"
+            ).fetch_one(&db.admin).await.unwrap();
+            assert_eq!(key, attempt.key.as_str());
+            if method == "POST" {
+                assert_eq!(status, "cancelled");
                 return;
             }
-            assert_eq!(key.as_deref(),Some(attempt.key.as_str()));
-            let mut tx=d.tx().await;
-            tx.settle_tool_effect(&attempt,&op.unwrap(),Dispatch::NotExecuted,&ports).await.unwrap();
+            assert_eq!(status, "ready");
+            db.seed(&d.store, &d.ctx, &d.fence,
+                "UPDATE app.outbox SET due_at=clock_timestamp() WHERE kind='runtime.tool'").await;
+            let (mut tx, again) = claim(&d).await;
+            assert_eq!(attempt.key.as_str(), again.key.as_str());
+            assert_ne!(attempt.attempt_id, again.attempt_id);
+            let second = tx.begin_effect(&again, &ports).await.unwrap().unwrap();
+            assert!(ports.outbound(&mut tx, &second).await.unwrap().is_some());
             tx.commit().await.unwrap();
-            if action=="web.fetch" {
-                db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.outbox SET due_at=clock_timestamp() WHERE kind='runtime.tool'").await;
-                let (mut tx,again)=claim(&d).await;
-                assert_eq!(attempt.key.as_str(),again.key.as_str());
-                assert!(tx.begin_effect(&again,&ports).await.unwrap().is_some());
-                tx.commit().await.unwrap();
-            }
         }).await;
     }
 }
@@ -154,13 +274,8 @@ async fn imported_policy_preserves_actions_and_rechecks_phone_client() {
 async fn invalid_prepared_header_fails_once_before_network_io() {
     isolated(|db|async move{
         let (d,ports)=fixture(&db).await;
-        let mut tx=d.tx().await;
-        let field=json!({"key":"lines","label":"Text","type":"multiline"});
-        let body=json!({"scene":"test","form":{"fields":[field]},"values":{"lines":"line\r\nbreak"}});
-        let item=tx.vault_create(&ports.vault,&body,"user",&core_store::domains::vault::Audit::app("user",None)).await.unwrap();
-        tx.commit().await.unwrap();
-        let header=format!("{{{{secret:{}.lines}}}}",item["id"].as_str().unwrap());
-        approve(&db,&d,&ports,json!({"action":"web.fetch","url":"https://example.org/","headers":{"X-Test":header}})).await;
+        let header = secret_ref(&d, &ports, "line\r\nbreak").await;
+        approve(&d,&ports,json!({"action":"web.fetch","url":"https://example.org/","headers":{"X-Test":header}})).await;
         let (mut tx,a)=claim(&d).await;
         let op=tx.begin_effect(&a,&ports).await.unwrap().unwrap();
         assert!(prepare_outbound(&mut tx,&a,&op,&ports).await.unwrap().is_none());

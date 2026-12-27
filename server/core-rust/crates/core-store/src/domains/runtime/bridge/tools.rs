@@ -398,32 +398,36 @@ impl Workspace {
         }
         if snapshot["requireApproval"] == true {
             if let Some(id) = snapshot["rule"].as_str() {
-                if tx
-                    .approval_rule_preview(&approval_facts(
-                        &s,
-                        &op.action,
-                        &json!(op.args),
-                        &op.hash,
-                        policy.local_active,
-                    ))
-                    .await?
-                    .as_deref()
-                    != Some(id)
+                if policy.mismatch
+                    || policy.remember_disabled
+                    || tx
+                        .approval_rule_preview(&approval_facts(
+                            &s,
+                            &op.action,
+                            &json!(op.args),
+                            &op.hash,
+                            policy.local_active,
+                        ))
+                        .await?
+                        .as_deref()
+                        != Some(id)
                 {
                     return Err(CoreError::Forbidden);
                 }
             } else {
                 // Only the same effect may reuse approval, and only after a
                 // definite NotExecuted returned a read-only call to ready.
+                let retryable = self.tools.rule(&op.action).is_some_and(|rule| rule.remote)
+                    && effects::retryable_read(op);
                 let approved:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.approvals a
                     JOIN app.tool_calls c ON (c.wid,c.id)=(a.wid,a.tool_call_id)
                     JOIN app.outbox o ON (o.wid,o.effect_key)=(c.wid,c.effect_key) AND o.payload_ref=c.id AND o.kind=$6
                     WHERE a.wid=app.current_wid() AND a.tool_call_id=$1 AND a.argument_hash=$2 AND a.bot_policy_version=$3
-                    AND ((a.status='approved' AND a.expires_at>$4)
+                    AND ((a.status='approved' AND a.expires_at>$4 AND c.status='ready' AND o.state='claimed' AND o.attempts=0)
                       OR (a.status='consumed' AND a.effect_key=c.effect_key AND
                         ((c.status='executing' AND o.state='sending') OR
                          ($5 AND c.status='ready' AND o.state='claimed' AND o.attempts>0)))))",
-                    &op.call_id,&op.hash,s.version,now(),effects::retryable_read(op),TOOLS);
+                    &op.call_id,&op.hash,s.version,now(),retryable,TOOLS);
                 if !approved {
                     return Err(CoreError::Forbidden);
                 }
@@ -442,16 +446,24 @@ impl Workspace {
             return Ok(());
         }
         let rule = self.tools.rule(&op.action).ok_or(CoreError::Forbidden)?;
-        let (device,retry):(bool,bool)=get!(tx,"SELECT c.target_kind='device',
-            o.attempts>1 AND EXISTS(SELECT FROM app.approvals a WHERE (a.wid,a.tool_call_id)=(c.wid,c.id)
-              AND a.status='consumed' AND a.effect_key=o.effect_key AND a.argument_hash=c.argument_hash
-              AND a.bot_policy_version=$3)
+        // The same transaction already verified the approval under lock_workflow.
+        // Only a proven read retry may arrive here after the first sending attempt.
+        let (device, retry): (bool, bool) = get!(
+            tx,
+            "SELECT c.target_kind='device',o.attempts>1
             FROM app.tool_calls c JOIN app.outbox o ON (c.wid,c.effect_key)=(o.wid,o.effect_key)
-            WHERE c.wid=app.current_wid() AND c.id=$1 AND o.effect_key=$2 AND o.kind=$4
+            WHERE c.wid=app.current_wid() AND c.id=$1 AND o.effect_key=$2 AND o.kind=$3
               AND c.status='executing' AND o.state='sending' AND o.payload_ref=c.id",
-            &op.call_id,key.as_str(),s.version,TOOLS).ok_or(CoreError::Forbidden)?;
-        if retry && rule.remote && effects::retryable_read(op) {
-            return Ok(());
+            &op.call_id,
+            key.as_str(),
+            TOOLS
+        )
+        .ok_or(CoreError::Forbidden)?;
+        if retry {
+            if !rule.remote || !effects::retryable_read(op) {
+                return Err(CoreError::Forbidden);
+            }
+            return self.verify_tool(tx, op).await.map(|_| ());
         }
         let mut facts = approval_facts(
             &s,

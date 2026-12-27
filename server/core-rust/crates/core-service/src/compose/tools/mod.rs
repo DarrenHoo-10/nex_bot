@@ -156,7 +156,6 @@ pub(crate) async fn fixture_workspace(
     let device = tools.0.get_mut("device.exec").unwrap();
     device.gate = ToolGate::Standard;
     device.handler = Handler::Remote(|_, _| Box::pin(async { unreachable!() }));
-    tools.0.get_mut("web.fetch").unwrap().gate = ToolGate::Standard;
     let key = || Key::new(&random::<32>().unwrap()).unwrap();
     let auth = Arc::new(WorkspaceAuth {
         store: store.clone(),

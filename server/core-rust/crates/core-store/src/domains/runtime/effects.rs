@@ -337,6 +337,9 @@ impl PgWrite {
                 {
                     return Err(CoreError::StaleFence);
                 }
+                // Close any unconsumed approval with its denied call. A consumed
+                // approval for a previous read attempt must stay consumed.
+                self.cancel_approval(id).await?;
                 self.write_result(&ToolResult {
                     call_id: id.clone(),
                     outcome: ToolOutcome::Rejected,
