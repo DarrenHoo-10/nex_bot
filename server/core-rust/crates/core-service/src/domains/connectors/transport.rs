@@ -26,6 +26,15 @@ impl Resolve for SystemDns {
     }
 }
 
+// Overrides must be exhaustive. Never fall back to a second system
+// lookup if reqwest cannot match the name to the checked origin.
+struct RejectDns;
+impl Resolve for RejectDns {
+    fn resolve(&self, _: Name) -> Resolving {
+        Box::pin(async { Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()) })
+    }
+}
+
 pub(super) struct Http<R = SystemDns>(Arc<R>);
 impl Default for Http {
     fn default() -> Self {
@@ -34,10 +43,11 @@ impl Default for Http {
 }
 
 fn network(e: reqwest::Error) -> CoreError {
-    if e.is_timeout() {
-        CoreError::Timeout
-    } else {
+    // Only these failures prove that no request reached the provider.
+    if e.is_builder() || e.is_connect() {
         CoreError::Invalid
+    } else {
+        CoreError::UnknownEffect
     }
 }
 
@@ -75,11 +85,12 @@ impl<R: Resolve + 'static> Http<R> {
         Client::builder()
             .no_proxy()
             .retry(reqwest::retry::never())
+            .pool_max_idle_per_host(0)
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("NexBot/1")
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
-            .dns_resolver(self.0.clone())
+            .dns_resolver(Arc::new(RejectDns))
             .resolve_to_addrs(host, &addrs)
             .build()
             .map_err(|_| CoreError::Internal)
@@ -100,7 +111,16 @@ impl<R: Resolve + 'static> Http<R> {
             return Err(CoreError::Forbidden);
         }
         let ips = connector_addresses(self, url.as_str(), false).await?;
-        let client = self.pinned(&url, &ips)?;
+        self.send_pinned(url, &ips, req).await
+    }
+
+    async fn send_pinned(
+        &self,
+        url: Url,
+        ips: &[IpAddr],
+        req: provider::Request,
+    ) -> Result<provider::Reply> {
+        let client = self.pinned(&url, ips)?;
         let method = Method::from_bytes(req.method.as_bytes()).map_err(|_| CoreError::Invalid)?;
         let mut request = client.request(method, url);
         for (key, v) in req.headers.as_object().ok_or(CoreError::Invalid)? {
@@ -136,14 +156,23 @@ impl<R: Resolve + 'static> Http<R> {
             .and_then(|h| h.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        let bytes = body(response, req.limit).await?;
+        // A size limit protects memory, but cannot establish whether a
+        // POST/DELETE has already rotated or revoked a credential.
+        let bytes = body(response, req.limit).await.map_err(|error| {
+            if req.method == "GET" {
+                error
+            } else {
+                CoreError::UnknownEffect
+            }
+        })?;
         let body = if bytes.is_empty() {
             Value::Null
         } else {
             match serde_json::from_slice(&bytes) {
                 Ok(v) => v,
                 Err(_) if !status.is_success() => Value::Null,
-                Err(_) => return Err(CoreError::Invalid),
+                Err(_) if req.method == "GET" => return Err(CoreError::Invalid),
+                Err(_) => return Err(CoreError::UnknownEffect),
             }
         };
         Ok(provider::Reply {

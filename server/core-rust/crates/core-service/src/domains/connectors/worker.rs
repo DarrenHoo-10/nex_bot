@@ -135,10 +135,15 @@ impl Transport for Checked<'_> {
         Box::pin(async move {
             self.validate().await?;
             let limit = req.limit;
+            let read_only = req.method == "GET";
             self.sent.store(true, Ordering::SeqCst);
             let reply = self.port.transport.request(req).await?;
             if reply.body.to_string().len() > limit {
-                return Err(CoreError::TooLarge);
+                return Err(if read_only {
+                    CoreError::TooLarge
+                } else {
+                    CoreError::UnknownEffect
+                });
             }
             Ok(reply)
         })
@@ -156,9 +161,17 @@ impl Transport for Checked<'_> {
         credentials: provider::McpCredentials<'a>,
         pinned: Vec<std::net::IpAddr>,
     ) -> Pending<'a, Value> {
-        self.port
-            .transport
-            .mcp(url, transport, credentials.with_check(self), pinned)
+        Box::pin(async move {
+            let value = self
+                .port
+                .transport
+                .mcp(url, transport, credentials.with_check(self), pinned)
+                .await?;
+            if !self.sent.load(Ordering::SeqCst) {
+                return Err(CoreError::Internal);
+            }
+            Ok(value)
+        })
     }
 }
 async fn defer(run: &jobs::Run, a: &Attempt) -> Result<()> {

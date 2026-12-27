@@ -61,8 +61,8 @@ impl PgStore {
         let mut tx = self.write(ctx, fence).await?;
         job(&tx)?;
         tx.lock_workflow().await?;
-        // Commit the new starting position with the first step. It survives
-        // restarts and later contention, and is private to this workspace.
+        // Persist the cursor before executing any maintenance. A failing
+        // first step must not choose itself again on the next tick.
         let start: i64 = sqlx::query_scalar(
             "INSERT INTO app.workflow_page AS p(wid,lane,position)
              VALUES($1,'connectors.rotation','0'::jsonb)
@@ -70,24 +70,29 @@ impl PgStore {
              RETURNING position::bigint",
         )
         .bind(ctx.wid())
-        .bind((LANES.len() * CLEANUP.len()) as i64)
+        .bind((LANES.len() + CLEANUP.len()) as i64)
         .fetch_one(tx.connection())
         .await
         .map_err(db_error)?;
-        // History cleanup consumes the rows finalized by the work lanes.
-        // Rotate it separately, after those producers, never ahead of them.
-        let (before, after) = LANES.split_at(start as usize % LANES.len());
+        tx.commit().await?;
+        let start = start as usize;
+        let (before, after) = LANES.split_at(start % LANES.len());
+        // Each cleanup gets one turn at the front. Otherwise keep cleanup
+        // after the producers so newly finalized history can be pruned.
         let mut cleanup = CLEANUP.map(Step::Cleanup);
-        cleanup.rotate_left(start as usize % CLEANUP.len());
-        let order: Vec<Step> = after
-            .iter()
-            .chain(before)
-            .copied()
-            .flatten()
-            .copied()
-            .chain(cleanup)
-            .collect();
+        let first_cleanup = start.checked_sub(LANES.len());
+        cleanup.rotate_left(first_cleanup.unwrap_or(start % CLEANUP.len()));
+        let (early, late) = cleanup.split_at(usize::from(first_cleanup.is_some()));
+        let mut order = Vec::from(early);
+        for lane in after.iter().chain(before) {
+            order.extend_from_slice(lane);
+        }
+        order.extend_from_slice(late);
         let mut steps = order.into_iter().peekable();
+        if stop.is_cancelled() {
+            return Ok((WorkflowBatch::Complete, 1));
+        }
+        tx = self.write(ctx, fence).await?;
         let mut deferred = false;
         let mut more = false;
         while let Some(step) = steps.next() {

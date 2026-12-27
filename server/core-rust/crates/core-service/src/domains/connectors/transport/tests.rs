@@ -235,3 +235,83 @@ async fn sse_endpoint_cannot_change_origin_even_without_a_token() {
         assert_eq!(other.count(), 0);
     }
 }
+
+/// Test-only destination substitution. Real request encoding, pinned DNS,
+/// send, read limits and decoding run against a loopback listener.
+pub(crate) struct Loopback(pub(crate) Url);
+impl Transport for Loopback {
+    fn request<'a>(&'a self, req: provider::Request) -> Pending<'a, provider::Reply> {
+        Box::pin(async move {
+            assert_eq!(self.0.host_str(), Some("localhost"));
+            Http::default()
+                .send_pinned(self.0.clone(), &[IpAddr::from([127, 0, 0, 1])], req)
+                .await
+        })
+    }
+    fn resolve<'a>(&'a self, host: &'a str) -> Pending<'a, Vec<IpAddr>> {
+        assert_eq!(host, "localhost");
+        Box::pin(async { Ok(vec![IpAddr::from([127, 0, 0, 1])]) })
+    }
+    fn mcp<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: provider::McpCredentials<'a>,
+        _: Vec<IpAddr>,
+    ) -> Pending<'a, Value> {
+        // Deliberately omit before_send. The worker must reject the result.
+        Box::pin(async { Ok(json!([])) })
+    }
+}
+
+#[tokio::test]
+async fn an_unpinned_name_cannot_fall_back_to_dns() {
+    let remote = Fixture::start("", "").await;
+    let mut checked = Url::parse(&remote.url).unwrap();
+    checked.set_host(Some("approved.invalid")).unwrap();
+    let http = Http(Arc::new(ChangedDns::default()));
+    let client = http
+        .pinned(&checked, &[IpAddr::from([127, 0, 0, 1])])
+        .unwrap();
+    let error = client
+        .get(&remote.url)
+        .send()
+        .await
+        .expect_err("unlisted host");
+    assert!(matches!(network(error), CoreError::Invalid));
+    assert_eq!(http.0.lookups.load(Ordering::SeqCst), 0);
+    assert_eq!(remote.count(), 0);
+}
+
+#[tokio::test]
+async fn pinned_client_does_not_reuse_idle_connections() {
+    use axum::extract::ConnectInfo;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!(
+        "http://localhost:{}/",
+        listener.local_addr().unwrap().port()
+    ))
+    .unwrap();
+    let app = Router::new().fallback(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+        peer.port().to_string()
+    });
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+    let client = Http::default()
+        .pinned(&url, &[IpAddr::from([127, 0, 0, 1])])
+        .unwrap();
+    let peer = async || {
+        let response = client.get(url.clone()).send().await.unwrap();
+        body(response, 16).await.unwrap()
+    };
+    let first = peer().await;
+    tokio::task::yield_now().await;
+    assert_ne!(first, peer().await);
+    server.abort();
+}

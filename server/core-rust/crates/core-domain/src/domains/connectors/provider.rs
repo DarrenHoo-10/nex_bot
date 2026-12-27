@@ -312,11 +312,21 @@ async fn perform(t: &dyn Transport, c: &Config, task: &Task) -> Result<Completio
             if resp.body["error"] == "expired_token" {
                 return Ok(Completion::Failed("设备码已过期，请重新连接"));
             }
-            let cred = oauth_token(gmail, checked(resp)?, old, now)?;
+            // A successful token exchange with no usable credential may
+            // already have consumed the code or rotated the refresh token.
+            let cred =
+                oauth_token(gmail, checked(resp)?, old, now).map_err(|error| match error {
+                    CoreError::Invalid => CoreError::UnknownEffect,
+                    other => other,
+                })?;
             if task.operation == "refresh" {
                 json!({"credential":cred})
             } else {
-                let name = account(t, p, secret(&cred["accessToken"])?).await?;
+                // A failed profile lookup does not undo the preceding
+                // successful exchange. Never retry the single-use code.
+                let name = account(t, p, secret(&cred["accessToken"])?)
+                    .await
+                    .map_err(|_| CoreError::UnknownEffect)?;
                 json!({"credential":cred,"account":name})
             }
         }
@@ -796,6 +806,11 @@ mod tests {
         assert!(matches!(
             execute(&Mock(400), &config, &task).await,
             Completion::Denied
+        ));
+        // Well-formed JSON without an access token on a successful POST.
+        assert!(matches!(
+            execute(&Mock(200), &config, &task).await,
+            Completion::Unknown
         ));
     }
     fn mail() -> Task {

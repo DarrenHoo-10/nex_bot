@@ -1768,7 +1768,7 @@ async fn maintenance_lanes_rotate_across_restarts_and_wrap() {
             .expect("before");
         let mut store = store;
         let mut f = f;
-        for expected in (0..15i64).chain([0]) {
+        for expected in (0..8i64).cycle().take(17) {
             if expected == 4 {
                 sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
                     .bind(db.wid).execute(&db.admin).await.expect("expire old writer");
@@ -1790,6 +1790,69 @@ async fn maintenance_lanes_rotate_across_restarts_and_wrap() {
             .await
             .expect("sync head");
         assert_eq!(cursor, before);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn failing_expiry_cannot_rollback_rotation_or_starve_any_cleanup() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::Job(TICK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, "
+            INSERT INTO app.personal_connectors(wid,id,provider,name,url,transport,created_at)
+              VALUES(app.current_wid(),'g','github','GitHub','https://api.github.com','http',1);
+            INSERT INTO app.personal_connector_monitors(wid,id,connector_id,bot_id,name,enabled,created_at)
+              VALUES(app.current_wid(),'m','g','b','fixture',0,1);
+            INSERT INTO app.personal_connector_deliveries(wid,monitor_id,fingerprint,kind,summary,delivered_at)
+              VALUES(app.current_wid(),'m','old','mention','fixture',1);
+            INSERT INTO app.connector_matches(wid,monitor_id,identity,fingerprint,via_hook,seen_at)
+              VALUES(app.current_wid(),'m','old','old',false,1);
+            INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at,result)
+              VALUES(app.current_wid(),'old','test','github','g','fixture',1,'{}');").await;
+        let svc = Services {
+            port: &Mock(AtomicUsize::new(0)),
+            config: &config(),
+            key: &VaultKey::from_root(&[2; 32], None).expect("key"),
+        };
+        // Block the page query itself, outside the per-item savepoints.
+        let mut block = db.admin.begin().await.expect("hold");
+        sqlx::query("LOCK TABLE app.connector_oauth IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *block)
+            .await
+            .expect("lock expiry");
+        for expected in 0..8i64 {
+            let result = store
+                .connector_tick(&ctx, &f, &svc, &Default::default())
+                .await;
+            assert!(
+                matches!(result, Err(CoreError::Busy | CoreError::Timeout)),
+                "{result:?}"
+            );
+            let (position, deliveries, matches, work): (i64, bool, bool, bool) = sqlx::query_as(
+                "SELECT position::bigint,
+                    EXISTS(SELECT FROM app.personal_connector_deliveries WHERE wid=$1),
+                    EXISTS(SELECT FROM app.connector_matches WHERE wid=$1),
+                    EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND id='old')
+                 FROM app.workflow_page WHERE wid=$1 AND lane='connectors.rotation'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("committed rotation");
+            assert_eq!(position, expected);
+            assert_eq!(
+                (deliveries, matches, work),
+                (expected < 5, expected < 6, expected < 7)
+            );
+        }
+        block.rollback().await.expect("release");
+        store
+            .connector_tick(&ctx, &f, &svc, &Default::default())
+            .await
+            .expect("resume");
     }
     isolated(scenario).await;
 }
