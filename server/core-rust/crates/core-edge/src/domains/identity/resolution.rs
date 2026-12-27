@@ -37,18 +37,38 @@ impl Gateway {
         call: &Call,
     ) -> Result<()> {
         let mut tx = self.write(call).await?;
+        if call.cancel.is_cancelled() {
+            return Ok(());
+        }
         let next = tx.next_deletion_probe().await?;
+        if call.cancel.is_cancelled() {
+            return Ok(());
+        }
         tx.commit().await?;
         let Some((id, wid)) = next else { return Ok(()) };
-        let Some(receipt) = checks.lookup(wid, id, call).await? else {
+        // The committed reservation consumes a probe. Drain that read-only
+        // lookup even if shutdown races the commit, without starting a new
+        // isolation command. Keep the original three-second deadline.
+        #[cfg(test)]
+        if self.fault(20).is_err() {
+            call.cancel.cancel();
+        }
+        let pending = Call {
+            deadline: call.deadline,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        let Some(receipt) = checks.lookup(wid, id, &pending).await? else {
             return Ok(());
         };
         if receipt.operation != id || receipt.target != wid || receipt.reference.trim().is_empty() {
             return Err(CoreError::Busy);
         }
         if receipt.deleted {
-            self.reconcile_deleted(wid, id, &receipt.reference, call)
+            self.reconcile_deleted(wid, id, &receipt.reference, &pending)
                 .await
+        } else if call.cancel.is_cancelled() {
+            // Releasing an isolation would require another Node command.
+            Ok(())
         } else {
             self.reconcile_not_deleted(wid, id, &receipt.reference, call)
                 .await

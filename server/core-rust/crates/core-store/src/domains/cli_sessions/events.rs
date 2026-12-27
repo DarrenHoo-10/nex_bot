@@ -245,6 +245,19 @@ impl PgWrite {
     }
 }
 impl<M> PgTx<M> {
+    pub async fn cli_has_device_request(&mut self, device: &str, id: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.cli_agent_requests
+            WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2
+              AND tool NOT LIKE 'nexbot:%')",
+        )
+        .bind(id)
+        .bind(device)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     pub async fn cli_requests(
         &mut self,
         key: Option<&str>,
