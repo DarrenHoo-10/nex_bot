@@ -786,6 +786,8 @@ fn complete_prompts_match_legacy_runtime() {
                     .lines()
                     .next()
                     .unwrap()
+                    .strip_suffix('。')
+                    .unwrap()
                     .to_owned();
                 let tools = catalog["tools"].as_array().unwrap();
                 let names: Vec<_> = tools
