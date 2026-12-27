@@ -151,10 +151,13 @@ async fn direct_forget_and_late_publication_share_the_same_transcript_fence() {
             &d.fence,
             "
             INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,created_at)
-              VALUES(app.current_wid(),'existing','c','assistant','PRIVATE','feishu-report:old',1);
-            UPDATE app.message SET content='[已遗忘]' WHERE id IN ('m1','m2');
-            INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,created_at)
-              VALUES(app.current_wid(),'tr-legacy','c','assistant','PRIVATE','late',2);",
+              VALUES(app.current_wid(),'existing','c','assistant','PRIVATE','feishu-report:old',1),
+                    (app.current_wid(),'existing-null','c','assistant','PRIVATE','visual:private',1);
+            UPDATE app.message SET task_id='t' WHERE id='m1';
+            UPDATE app.message SET content='[已遗忘]' WHERE id IN ('m1','m2','m3','m4');
+            INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,created_at,task_id)
+              VALUES(app.current_wid(),'tr-legacy','c','assistant','PRIVATE','late',2,'t'),
+                    (app.current_wid(),'late-null','c','assistant','PRIVATE','message:m4',3,NULL);",
         )
         .await;
         for pending in [true, false] {
@@ -174,7 +177,7 @@ async fn direct_forget_and_late_publication_share_the_same_transcript_fence() {
                     .fetch_one(&db.admin)
                     .await
                     .unwrap();
-            assert_eq!(left, if pending { 2 } else { 0 });
+            assert_eq!(left, if pending { 4 } else { 0 });
             if pending {
                 let mut tx = d.tx().await;
                 assert!(tx.drain_erasure().await.unwrap());

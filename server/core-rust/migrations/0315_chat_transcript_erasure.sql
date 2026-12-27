@@ -33,7 +33,7 @@ CREATE VIEW app.chat_transcript_stale WITH (security_invoker=true) AS
  JOIN app.transcript t ON t.wid=s.wid AND t.id=s.transcript_id
  WHERE (m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]')
         OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id)
-        OR m.id IN (SELECT id FROM app.chat_hidden_messages))
+        OR (m.wid,m.id) IN (SELECT wid,unnest(ids) FROM app.chat_erase_batch WHERE kind='message'))
    AND (t.content<>'[已遗忘]' OR t.stream_progress IS NOT NULL);
 INSERT INTO app.chat_transcript_erase SELECT * FROM app.chat_transcript_stale ON CONFLICT DO NOTHING;
 SELECT control.protect('app.chat_transcript_erase'),control.guard('app.chat_transcript_erase');
@@ -55,18 +55,19 @@ BEGIN
     -- while the erasure worker is updating its own 64-message page.
     INSERT INTO app.chat_transcript_erase
       SELECT m.wid,t.id,m.id FROM changed m CROSS JOIN LATERAL (
-        SELECT id,conversation_id FROM app.transcript
+        SELECT id,conversation_id,task_id FROM app.transcript
          WHERE wid=m.wid AND source_key IN (m.source_key,'message:'||m.id)
            AND (content<>'[已遗忘]' OR stream_progress IS NOT NULL)
         UNION ALL
-        SELECT id,conversation_id FROM app.transcript
+        SELECT id,conversation_id,task_id FROM app.transcript
          WHERE wid=m.wid AND m.source_key LIKE 'legacy:%' AND id=substr(m.source_key,8)
            AND (content<>'[已遗忘]' OR stream_progress IS NOT NULL)
       ) t JOIN app.conversations c ON c.wid=m.wid AND c.id=t.conversation_id AND c.bot_id=m.bot_id
-      WHERE m.task_id IS NULL AND (m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]'))
+      WHERE (m.task_id IS NULL OR t.task_id IS NULL)
+        AND (m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]'))
         AND (m.conversation_id IS NULL OR m.conversation_id=t.conversation_id)
       ON CONFLICT DO NOTHING;
-  ELSIF EXISTS(SELECT FROM changed WHERE task_id IS NULL) THEN
+  ELSE
     INSERT INTO app.chat_transcript_erase
       SELECT t.wid,t.id,m.id FROM changed t
       JOIN app.conversations c ON c.wid=t.wid AND c.id=t.conversation_id
@@ -77,11 +78,11 @@ BEGIN
         SELECT id,conversation_id,bot_id,deleted_ms,content,task_id FROM app.message
          WHERE wid=t.wid AND t.source_key LIKE 'message:%' AND id=substr(t.source_key,9)
       ) m
-      WHERE t.task_id IS NULL AND m.bot_id=c.bot_id
+      WHERE (t.task_id IS NULL OR m.task_id IS NULL) AND m.bot_id=c.bot_id
         AND (m.conversation_id IS NULL OR m.conversation_id=t.conversation_id)
         AND (m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]')
           OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=m.task_id)
-          OR m.id IN (SELECT id FROM app.chat_hidden_messages))
+          OR (t.wid,m.id) IN (SELECT wid,unnest(ids) FROM app.chat_erase_batch WHERE kind='message'))
       ON CONFLICT DO NOTHING;
   END IF;
   RETURN NULL;
