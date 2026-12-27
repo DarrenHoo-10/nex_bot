@@ -1,7 +1,7 @@
 use crate::{
     ReadTx, WriteTx,
     events::{Effect, EffectKey},
-    postgres::{PgWrite, db_error},
+    postgres::{PgRead, PgTx, PgWrite, db_error},
 };
 use core_domain::{
     CoreError, Result,
@@ -26,6 +26,7 @@ pub use scope::ToolPermission;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
 mod views;
+pub use views::{PreparedUpload, SealedFile};
 pub struct Services<'a> {
     pub port: &'a Port,
     pub key: &'a VaultKey,
@@ -43,6 +44,8 @@ impl PgWrite {
             .await
             .map_err(db_error)
     }
+}
+impl<M: Send> PgTx<M> {
     async fn group_defaults(&mut self) -> Result<Value> {
         let (raw, version): (String, i64) =
             sqlx::query_as("SELECT rules,version FROM app.group_defaults WHERE wid=$1 AND id=1")
@@ -53,19 +56,21 @@ impl PgWrite {
                 .unwrap_or_else(|| ("{}".into(), 1));
         Ok(json!({"rules":rules(Some(&decode(&raw)?),&defaults())?,"version":version}))
     }
-    async fn room(&mut self, port: &Port, id: &str) -> Result<Room> {
+    async fn load_room(&mut self, port: &dyn Reader<Self>, id: &str, lock: bool) -> Result<Room> {
         let wid = self.context().wid();
-        let raw: Value = sqlx::query_scalar(
-            "SELECT to_jsonb(g)-'wid' FROM app.native_groups g WHERE wid=$1 AND id=$2 FOR UPDATE",
-        )
+        let raw: Value = sqlx::query_scalar(if lock {
+            "SELECT to_jsonb(g)-'wid' FROM app.native_groups g WHERE wid=$1 AND id=$2 FOR UPDATE"
+        } else {
+            "SELECT to_jsonb(g)-'wid' FROM app.native_groups g WHERE wid=$1 AND id=$2"
+        })
         .bind(wid)
         .bind(id)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?
         .ok_or_else(|| error(404, GROUP_MISSING))?;
-        let rows:Vec<(String,bool,i64)>=sqlx::query_as("SELECT m.bot_id,m.manager=1,m.external_join FROM app.group_members m JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
-            WHERE m.wid=$1 AND m.group_id=$2 AND b.status='active' AND b.owner_user_id='local-owner' ORDER BY m.position,m.bot_id FOR SHARE OF b")
+        let rows:Vec<(String,bool,i64)>=sqlx::query_as(&format!("SELECT m.bot_id,m.manager=1,m.external_join FROM app.group_members m JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
+            WHERE m.wid=$1 AND m.group_id=$2 AND b.status='active' AND b.owner_user_id='local-owner' ORDER BY m.position,m.bot_id {}",if lock{"FOR SHARE OF b"}else{""}))
             .bind(wid).bind(id).fetch_all(self.connection()).await.map_err(db_error)?;
         let mut members = vec![];
         for (member, manager, last) in rows {
@@ -95,6 +100,112 @@ impl PgWrite {
         };
         room.lead = room.select_lead(None)?;
         Ok(room)
+    }
+    async fn search_groups(&mut self, input: &Value) -> Result<Value> {
+        let wid = self.context().wid();
+        let values:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('groupId',m.group_id,'name',g.name,'id',m.id,'seq',m.seq,'content',m.content)
+                    FROM app.group_messages m JOIN app.native_groups g ON g.wid=m.wid AND g.id=m.group_id WHERE m.wid=$1 AND m.deleted_at IS NULL
+                    AND strpos(lower(m.content COLLATE \"C\"),lower($2 COLLATE \"C\"))>0 ORDER BY m.seq DESC LIMIT 40")
+                    .bind(wid).bind(text(&input["query"],200)?).fetch_all(self.connection()).await.map_err(db_error)?;
+        Ok(Value::Array(values))
+    }
+}
+impl PgRead {
+    async fn group_file_room(
+        &mut self,
+        port: &dyn Reader<Self>,
+        group: &str,
+    ) -> Result<(Room, i64)> {
+        let bot = match self.context().principal() {
+            Principal::ExternalBot(bot) => Some(bot.clone()),
+            Principal::User(id) if id == "local-owner" => {
+                self.context().session().ok_or(CoreError::Unauthorized)?;
+                None
+            }
+            _ => return Err(error(403, "群聊不属于此账号")),
+        };
+        let group = text(&json!(group), 100)?.to_owned();
+        let room = match self.load_room(port, &group, false).await {
+            Err(e) if bot.is_some() && e == error(404, GROUP_MISSING) => {
+                return Err(CoreError::Forbidden);
+            }
+            result => result?,
+        };
+        let joined = match bot {
+            Some(bot) => {
+                room.member(&bot)
+                    .filter(|m| m.bot.external)
+                    .ok_or(CoreError::Forbidden)?
+                    .joined
+            }
+            None => 0,
+        };
+        Ok((room, joined))
+    }
+    pub(in crate::domains) async fn check_group_upload(
+        &mut self,
+        port: &dyn Reader<Self>,
+        group: &str,
+    ) -> Result<()> {
+        let (room, _) = self.group_file_room(port, group).await?;
+        if room.archived() {
+            return Err(error(409, "群已归档"));
+        }
+        Ok(())
+    }
+    pub async fn group_file_snapshot(
+        &mut self,
+        port: &dyn Reader<Self>,
+        group: &str,
+        file: &str,
+    ) -> Result<SealedFile> {
+        let (room, joined) = self.group_file_room(port, group).await?;
+        let file = text(&json!(file), 100)?.to_string();
+        self.sealed_group_file(&room, &file, joined).await
+    }
+    pub async fn read_group(
+        &mut self,
+        port: &dyn Reader<Self>,
+        svc: &Services<'_>,
+        op: &str,
+        input: &Value,
+    ) -> Result<Value> {
+        let session = match self.context().principal() {
+            Principal::User(id) if id == "local-owner" => self
+                .context()
+                .session()
+                .map(|s| s.id.clone())
+                .ok_or(CoreError::Unauthorized)?,
+            _ => return Err(error(403, "群聊不属于此账号")),
+        };
+        let a = Actor {
+            session: &session,
+            bot: None,
+            task: None,
+            operation: None,
+        };
+        match op {
+            "defaults" => self.group_defaults().await,
+            "list" => self.group_list(port, &a, false).await,
+            "search" => self.search_groups(input).await,
+            "get" | "history" | "file" => {
+                let room = self
+                    .load_room(port, text(&input["groupId"], 100)?, false)
+                    .await?;
+                let joined = room.access(&a, false)?;
+                match op {
+                    "get" => self.group_view(&room, joined).await,
+                    "file" => self.group_file(svc, &room, &a, input, joined).await,
+                    _ => self.group_history(&room, input, joined, true).await,
+                }
+            }
+            _ => Err(CoreError::Forbidden),
+        }
+    }
+}
+impl PgWrite {
+    async fn room(&mut self, port: &Port, id: &str) -> Result<Room> {
+        self.load_room(port, id, true).await
     }
     pub async fn group_command(
         &mut self,
@@ -186,14 +297,8 @@ impl PgWrite {
         }
         match op {
             "defaults" if a.bot.is_none() => return self.group_defaults().await,
-            "list" => return self.group_list(port, a).await,
-            "search" if a.bot.is_none() => {
-                let values:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('groupId',m.group_id,'name',g.name,'id',m.id,'seq',m.seq,'content',m.content)
-                    FROM app.group_messages m JOIN app.native_groups g ON g.wid=m.wid AND g.id=m.group_id WHERE m.wid=$1 AND m.deleted_at IS NULL
-                    AND strpos(lower(m.content COLLATE \"C\"),lower($2 COLLATE \"C\"))>0 ORDER BY m.seq DESC LIMIT 40")
-                    .bind(wid).bind(text(&input["query"],200)?).fetch_all(self.connection()).await.map_err(db_error)?;
-                return Ok(Value::Array(values));
-            }
+            "list" => return self.group_list(port, a, true).await,
+            "search" if a.bot.is_none() => return self.search_groups(input).await,
             _ => {}
         }
         let group = if matches!(op, "create" | "update-defaults") {

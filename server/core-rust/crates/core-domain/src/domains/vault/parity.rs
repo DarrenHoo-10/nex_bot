@@ -191,3 +191,23 @@ fn overlapping_prefixes_and_rotated_masks_keep_the_longest_match() {
     assert_eq!(stream.push("B"), "[已隐藏]");
     assert_eq!(stream.flush(), "");
 }
+
+/// Protocol values may be a single character. They keep the label of their
+/// caller, take the longest match and survive a cut at every position.
+#[test]
+fn literals_hide_short_and_overlapping_values_across_chunks() {
+    let masks = Masks::literals(["a", "ab", "中", "", "token-1", "token-12"], "[x]");
+    let input = "cab 中文 token-12 token-1 ba";
+    let hidden = "c[x] [x]文 [x] [x] b[x]";
+    let mut count = 0;
+    assert_eq!(masks.redact_counted(input, &mut count), hidden);
+    assert_eq!(count, 5);
+    for (i, _) in input.char_indices() {
+        let mut stream = masks.stream();
+        let mut out = stream.push(&input[..i]);
+        out += &stream.push(&input[i..]);
+        out += &stream.flush();
+        assert_eq!((out.as_str(), stream.count), (hidden, 5), "cut at {i}");
+    }
+    assert!(masks.contains("xax") && !masks.contains("文b"));
+}

@@ -44,7 +44,7 @@ pub(super) async fn prepared(
 }
 
 #[tokio::test]
-async fn large_device_receipt_spends_under_200ms_in_write() {
+async fn large_device_receipt_stays_well_inside_the_write_limit() {
     async fn run(db: Database) {
         let store = db.store().await;
         let (ctx, _) = workspace(db.wid, 1);
@@ -83,7 +83,9 @@ async fn large_device_receipt_spends_under_200ms_in_write() {
           .fetch_one(&db.admin).await.unwrap();
         assert_eq!(len as usize, size + "\"[已隐藏]\"".len());
         assert!(redacted);
-        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+        // Masking used to run in here and took up to 13 s. Storing the body
+        // depends on the disk: 0.16 s on one machine, 0.32 s on another.
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
     }
     isolated(run).await;
 }

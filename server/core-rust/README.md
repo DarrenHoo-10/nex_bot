@@ -68,6 +68,12 @@ G 组合根分别创建 `public_state` 和 `internal_state`，**必须注入不�
 
 固定样本来自 `node scripts/legacy-crypto.mjs --generate`，使用合成密钥和旧版随机 IV。保留旧 TypeScript 源码且安装 Node 24 时，用 `cargo test -p core-domain --test legacy_crypto -- --include-ignored` 额外验证旧版读取本次 Rust 输出并重新加密。
 
+### 保险库遮罩
+
+`PgTx::vault_masks` 从当前工作区的有效密文构造 `Masks`。在同一工作流锁保护的批次内复用它，跨事务前重新核对密文快照。不要记录、序列化或向客户端发送遮罩表。动态遮罩按 UTF-16 长度忽略不足四个单元的值，凭据检测仍需使用对应域的规则。
+
+普通文本用 `redact`，需要计数时用 `redact_counted`。对有固定字段名的协议，`Masks::redact_strings` 仅处理 JSON 字符串值。对任意外部对象用 `mask_deep`，只有经审查的协议键和常量值可以通过 `MaskKeep` 传给 `mask_deep_with`。流式数据用 `Masks::stream()` 创建 `StreamMasker`，逐块 `push` 并消费已确认安全的前缀。完整结束时 `flush`，截断、取消或异常时 `discard`，避免发送半截密钥。
+
 ### 服务、提取器和后台任务
 
 在克隆状态、组装路由前，用 `state.with_service(Source("example"))` 注册具体类型。路由和后台任务通过 `state.service::<Source>()?` 取得同一个 `Arc<Source>`。相同类型后注册覆盖前者，需要多个同类客户端时用不同包装类型。缺失的服务返回 `CoreError::MissingService`，服务端记录类型，客户端收到脱敏的 500。
