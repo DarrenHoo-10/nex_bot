@@ -1,6 +1,7 @@
 //! Encrypted rollback evidence. No commands here start a service, change a
 //! lease or write the frozen SQLite copy. See README.md for the wire format.
 mod archive;
+pub(crate) mod cleaner;
 mod plan;
 mod postgres;
 

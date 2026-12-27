@@ -92,7 +92,7 @@ fn valid_hash(s: &str) -> bool {
 }
 
 impl Supplement {
-    fn path(&self, dir: &Path) -> Result<PathBuf> {
+    pub(super) fn path(&self, dir: &Path) -> Result<PathBuf> {
         if !valid_hash(&self.sha256) || self.captured_ms <= 0 {
             return Err(Error::Integrity);
         }
@@ -109,7 +109,7 @@ impl Supplement {
     }
 }
 
-fn directory(root: &Path, scope: Scope) -> PathBuf {
+pub(super) fn directory(root: &Path, scope: Scope) -> PathBuf {
     root.join(format!("{}-{}", scope.cut_id, scope.cut_epoch))
 }
 pub(super) struct Store {

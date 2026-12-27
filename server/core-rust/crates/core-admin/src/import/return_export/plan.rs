@@ -109,6 +109,7 @@ fn purpose(m: &Mapping) -> Option<Purpose> {
         | "feishu_delivery_parts"
         | "feishu_delivery_reconciliations"
         | "feishu_reply_waiting"
+        | "routine_occurrences"
         | "cli_agent_ops"
         | "cli_agent_requests"
         | "cli_team_dispatches"
@@ -124,6 +125,7 @@ fn purpose(m: &Mapping) -> Option<Purpose> {
         | "agent_routines"
         | "conversation_note_items"
         | "native_groups"
+        | "group_members"
         | "group_messages"
         | "group_files"
         | "vault_items"
@@ -146,6 +148,7 @@ fn purpose(m: &Mapping) -> Option<Purpose> {
         | "matter_lookups"
         | "cli_agent_workbench"
         | "cli_agent_notes"
+        | "cli_agent_pastes"
         | "cli_agent_images" => Inventory,
         _ => return None,
     })
@@ -167,6 +170,7 @@ fn select_column(m: &Mapping, c: &Column, purpose: Purpose) -> bool {
                 | "message_id"
                 | "task_id"
                 | "source_cursor"
+                | "next_due_at"
                 | "enabled"
                 | "document_id"
                 | "book_id"
@@ -189,7 +193,9 @@ fn select_column(m: &Mapping, c: &Column, purpose: Purpose) -> bool {
         ),
         Purpose::Evidence => matches!(
             c.source,
-            "id" | "source_key"
+            "id" | "routine_id"
+                | "scheduled_at"
+                | "source_key"
                 | "app_id"
                 | "tenant_key"
                 | "chat_id"
