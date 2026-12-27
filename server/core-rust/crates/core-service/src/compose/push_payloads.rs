@@ -1048,7 +1048,7 @@ fn notification_text(masks: &Masks, value: &str, question: bool, skip_hollow: bo
 
     if selected != value
         && selected != joined
-        && (masks.redact(&selected) != selected || looks_sensitive(&selected))
+        && (masks.contains(&selected) || looks_sensitive(&selected))
     {
         return String::new();
     }
@@ -1401,15 +1401,25 @@ mod tests {
     fn preview_redacts_secrets_strips_code_and_formats_approvals() {
         let mut masks = Masks::default();
         let form = core_domain::domains::vault::form(&json!({
-            "fields": [{"key": "token", "label": "令牌", "type": "password", "required": true}]
+            "fields": [
+                {"key": "token", "label": "令牌", "type": "password", "required": true},
+                {"key": "joined", "label": "拼接口令", "type": "password", "required": false}
+            ]
         }))
         .unwrap();
-        let values =
-            core_domain::domains::vault::merge(&form, &json!({"token": "topsecret-9988"}), None)
-                .unwrap();
+        let values = core_domain::domains::vault::merge(
+            &form,
+            &json!({"token": "topsecret-9988", "joined": "结论：secret9988"}),
+            None,
+        )
+        .unwrap();
         masks.include(&values);
         assert_eq!(
             notification_text(&masks, "token is topsecret-9988", false, false),
+            ""
+        );
+        assert_eq!(
+            notification_text(&masks, "结论：\nsecret9988", false, true),
             ""
         );
         assert_eq!(
