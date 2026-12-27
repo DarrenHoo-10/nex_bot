@@ -287,3 +287,45 @@ async fn removed_app_cleans_ten_thousand_parts_by_index_and_resumes() {
         assert!(slowest < std::time::Duration::from_secs(2));
     }).await;
 }
+
+#[tokio::test]
+async fn retired_inbox_history_never_blocks_a_live_reply() {
+    isolated(|db| async move {
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let f=ctx.claim(&store,&call()).await.unwrap();
+        let vault=VaultKey::from_root(&[5;32],None).unwrap();
+        db.seed(&store,&ctx,&f,SEED).await;
+        db.seed(&store,&ctx,&f,BOT).await;
+        db.seed(&store,&ctx,&f,"
+            INSERT INTO app.bots(wid,id,owner_user_id,status)
+                SELECT app.current_wid(),id,'fixture','active' FROM unnest(ARRAY['a-deleted','a-archived']) id;
+            INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+                SELECT wid,id,'fixture',2 FROM app.bots;
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+                SELECT wid,'c-'||id,id,'fixture','open' FROM app.bots;
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+                SELECT wid,'t-'||id,id,'fixture','c-'||id,'succeeded',1,100,2 FROM app.bots;
+            INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,task_id,created_at,state,conversation_id)
+                VALUES(app.current_wid(),'a','c','in','p2p','alice','t-bot',1,'routed','c-bot');
+            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms)
+                SELECT wid,'m-'||id,id,'fixture',1,'assistant','message','text','src-'||id,'t-'||id,1 FROM app.bots;
+            UPDATE app.bots SET status=substring(id from 3) WHERE id LIKE 'a-%'").await;
+        let mut lock=db.admin.begin().await.unwrap();
+        sqlx::query("SELECT id FROM app.bots WHERE id='bot' FOR UPDATE").fetch_one(&mut *lock).await.unwrap();
+        let mut tx=store.write(&ctx,&f).await.unwrap();
+        short_lock_wait(&mut tx).await;
+        assert!(!tx.feishu_publish_batch(&vault).await.unwrap());
+        tx.commit().await.unwrap();
+        lock.rollback().await.unwrap();
+        for publish in [true,false] {
+            let mut tx=store.write(&ctx,&f).await.unwrap();
+            assert_eq!(tx.feishu_publish_batch(&vault).await.unwrap(),publish);
+            tx.commit().await.unwrap();
+        }
+        let cursors:Vec<(String,i64)>=sqlx::query_as("SELECT bot_id,seq FROM app.feishu_reply_cursors").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(cursors,[("bot".into(),1)]);
+        let replies:i64=sqlx::query_scalar("SELECT count(*) FROM app.feishu_delivery_parts WHERE source_key LIKE 'reply:%'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(replies,1);
+    }).await;
+}
