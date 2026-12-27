@@ -175,6 +175,37 @@ impl Finance {
             .await?;
         Ok(bot)
     }
+    /// Confirms the workspace's Stock-bound owner authorization (matching legacy
+    /// `stock-finance.ts:200-210`): active binding in W, active owner identity
+    /// on G, and live delegation verified with Stock.
+    pub async fn authorize_bound_owner(
+        &self,
+        db: &PgStore,
+        ctx: &WorkspaceContext,
+    ) -> Result<bool> {
+        let Some(row) = db
+            .read(ctx)
+            .await?
+            .finance_binding(&self.stock.instance)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if row["expires_at"].as_i64().unwrap_or(0) <= now() {
+            return Ok(false);
+        }
+        self.identity
+            .active(ctx.wid(), None, s(&row["issuer"]), s(&row["subject"]))
+            .await?;
+        self.verify_binding(&row).await?;
+        Ok(db
+            .read(ctx)
+            .await?
+            .finance_binding(&self.stock.instance)
+            .await?
+            .as_ref()
+            == Some(&row))
+    }
     /// D02 and D04 can call before sensitive routes, including /api/devices/phone.
     pub async fn guard(
         &self,

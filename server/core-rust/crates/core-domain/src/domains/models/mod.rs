@@ -77,11 +77,20 @@ pub enum ImageAuth {
     /// `(session_id, version)` sessions; `recheck_job` verifies with G that at
     /// least one candidate is live and fails closed (`Unauthorized`) if none are.
     Sessions(Vec<(String, i64)>),
-    /// Same as [`Self::Sessions`], with a verified managed channel fallback
+    /// Same as [`Self::Sessions`], with a verified personal channel fallback
     /// (matching legacy `identity.ts:985-986`).
     SessionsOrChannel(Vec<(String, i64)>),
-    /// Explicitly authorized by a bound/managed channel (WeCom or Feishu) whose
-    /// live binding was verified in W.
+    /// Shared/managed Feishu task (`binding IS NOT NULL`): accepts a live
+    /// owner `native-v1` session verified on G; otherwise verifies the shared
+    /// `scope` on G (`Command::Check`) and for private chats (`private_chat`)
+    /// additionally requires Stock managed owner authorization.
+    SharedFeishu {
+        sessions: Vec<(String, i64)>,
+        scope: Value,
+        private_chat: bool,
+    },
+    /// Explicitly authorized by a bound personal channel (WeCom or personal
+    /// Feishu) whose live binding was verified in W.
     Channel,
 }
 /// Only this operation may contact G. The caller must first release the database snapshot.

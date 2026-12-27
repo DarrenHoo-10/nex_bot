@@ -21,6 +21,7 @@ pub(super) struct Links {
     store: PgStore,
     pub runtime:
         Arc<std::sync::OnceLock<std::sync::Weak<core_store::domains::runtime::bridge::Workspace>>>,
+    pub model_channels: super::models::ChannelChecks,
 }
 pub(super) fn owner(ctx: &WorkspaceContext) -> Result<&str> {
     if !matches!(ctx.principal(),Principal::User(id) if id=="local-owner") {
@@ -52,6 +53,7 @@ impl Links {
             cipher,
             store,
             runtime: Default::default(),
+            model_channels: Default::default(),
         })
     }
     pub fn sync(self: &Arc<Self>, workspace_core_id: String) -> domains::sync_push::Sync {
@@ -68,7 +70,11 @@ impl Links {
         files: Arc<domains::attachments::Files>,
     ) -> domains::models::Models {
         let links = core_store::domains::identity::ModelLinks {
-            auth: self.auth.clone(),
+            auth: Arc::new(super::models::session_check(
+                self.auth.clone(),
+                self.store.clone(),
+                self.model_channels.clone(),
+            )),
             events: super::models::events(files),
             network: models::network::Network::Public { exceptions: vec![] },
         };

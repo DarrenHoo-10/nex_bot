@@ -86,24 +86,10 @@ impl core_domain::domains::models::SessionCheck for WorkspaceAuth {
                 ImageAuth::Channel => return Ok(()),
                 ImageAuth::Sessions(list) => (list.as_slice(), false),
                 ImageAuth::SessionsOrChannel(list) => (list.as_slice(), true),
+                ImageAuth::SharedFeishu { sessions, .. } => (sessions.as_slice(), false),
             };
-            let mut transient = None;
-            for (id, version) in sessions {
-                let call = Call {
-                    deadline: Instant::now() + Duration::from_millis(TTL as u64),
-                    cancel: tokio_util::sync::CancellationToken::new(),
-                };
-                match self.active_session(ctx, id, *version, &call).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {}
-                    Err(e) => {
-                        if transient.is_none() {
-                            transient = Some(e);
-                        }
-                    }
-                }
-            }
-            if channel_fallback {
+            let (live, transient) = self.check_job_sessions(ctx, sessions).await?;
+            if live || channel_fallback {
                 return Ok(());
             }
             Err(transient.unwrap_or(CoreError::Unauthorized))
@@ -129,6 +115,35 @@ impl core_store::domains::identity::ConnectorSessionCheck for WorkspaceAuth {
     }
 }
 impl WorkspaceAuth {
+    pub(crate) async fn check_job_sessions(
+        &self,
+        ctx: &WorkspaceContext,
+        sessions: &[(String, i64)],
+    ) -> Result<(bool, Option<CoreError>)> {
+        if !matches!(ctx.principal(), Principal::Job(name) if name == "workspace") {
+            return Err(CoreError::Forbidden);
+        }
+        if ctx.wid() != self.wid || ctx.cut_epoch() != self.epoch {
+            return Err(CoreError::Forbidden);
+        }
+        let mut transient = None;
+        for (id, version) in sessions {
+            let call = Call {
+                deadline: Instant::now() + Duration::from_millis(TTL as u64),
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            match self.active_session(ctx, id, *version, &call).await {
+                Ok(true) => return Ok((true, None)),
+                Ok(false) => {}
+                Err(e) => {
+                    if transient.is_none() {
+                        transient = Some(e);
+                    }
+                }
+            }
+        }
+        Ok((false, transient))
+    }
     async fn active_session(
         &self,
         ctx: &WorkspaceContext,

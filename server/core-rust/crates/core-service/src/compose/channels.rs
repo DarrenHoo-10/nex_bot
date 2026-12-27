@@ -170,5 +170,13 @@ pub(super) fn install(
     } else {
         state
     };
+    if let Some(checks) = state.optional_service::<super::models::ChannelChecks>() {
+        if let Ok(feishu) = state.service::<domains::feishu::Feishu>() {
+            checks.bind_feishu(&feishu);
+        }
+        if let Some(finance) = state.optional_service::<domains::finance::Finance>() {
+            checks.bind_finance(&finance);
+        }
+    }
     Ok(state)
 }

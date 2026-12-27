@@ -204,22 +204,45 @@ impl<M: Send> PgTx<M> {
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;
-        let feishu_channel = match self.feishu_authorize_tool(task_id, false, false, None).await {
-            Ok(Some(_)) => true,
-            Ok(None) | Err(CoreError::Forbidden) => false,
+        enum FeishuFallback {
+            None,
+            Personal,
+            Shared {
+                scope: serde_json::Value,
+                private_chat: bool,
+            },
+        }
+        let feishu = match self.feishu_authorize_tool(task_id, false, false, None).await {
+            Ok(Some(origin)) if !origin["binding"].is_null() => FeishuFallback::Shared {
+                private_chat: origin["chat_type"] != "group",
+                scope: origin["binding"].clone(),
+            },
+            Ok(Some(_)) => FeishuFallback::Personal,
+            Ok(None) | Err(CoreError::Forbidden) => FeishuFallback::None,
             Err(e) => return Err(e),
         };
-        if !candidates.is_empty() {
-            return Ok(if feishu_channel {
-                ImageAuth::SessionsOrChannel(candidates)
+        match feishu {
+            FeishuFallback::Shared {
+                scope,
+                private_chat,
+            } => Ok(ImageAuth::SharedFeishu {
+                sessions: candidates,
+                scope,
+                private_chat,
+            }),
+            FeishuFallback::Personal => Ok(if candidates.is_empty() {
+                ImageAuth::Channel
             } else {
-                ImageAuth::Sessions(candidates)
-            });
+                ImageAuth::SessionsOrChannel(candidates)
+            }),
+            FeishuFallback::None => {
+                if candidates.is_empty() {
+                    Err(CoreError::Unauthorized)
+                } else {
+                    Ok(ImageAuth::Sessions(candidates))
+                }
+            }
         }
-        if feishu_channel {
-            return Ok(ImageAuth::Channel);
-        }
-        Err(CoreError::Unauthorized)
     }
 
     /// Authorizes an `image.generate` operation. Direct user callers use their

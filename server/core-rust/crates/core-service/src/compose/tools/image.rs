@@ -263,6 +263,7 @@ mod tests {
                     ImageAuth::Channel => return Ok(()),
                     ImageAuth::Sessions(list) => (list.as_slice(), false),
                     ImageAuth::SessionsOrChannel(list) => (list.as_slice(), true),
+                    ImageAuth::SharedFeishu { sessions, .. } => (sessions.as_slice(), false),
                 };
                 let revoked = self.revoked.lock().unwrap();
                 if sessions.iter().any(|(id, _)| !revoked.contains(id)) || fallback {
@@ -1107,6 +1108,523 @@ mod tests {
             assert_eq!(hits.load(Ordering::SeqCst), 4);
 
             server.abort();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn shared_feishu_private_chat_requires_live_login_or_stock_and_edge_check() {
+        use axum::http::StatusCode;
+        use core_domain::domains::{
+            finance::{self, Stock},
+            shared_feishu::Link,
+        };
+        use core_wire::domains::{identity::CHECK, shared_feishu::COMMAND};
+        use std::sync::atomic::AtomicBool;
+
+        struct StubChannels;
+        impl domains::feishu::Channels for StubChannels {
+            fn private(&self, _: &str) -> Result<CancellationToken> {
+                Err(CoreError::Forbidden)
+            }
+            fn scan<'a>(&'a self, _: &'a str, _: i64) -> Pending<'a, ()> {
+                Box::pin(async { Err(CoreError::Forbidden) })
+            }
+            fn profile<'a>(&'a self, _: &'a str) -> Pending<'a, String> {
+                Box::pin(async { Err(CoreError::Forbidden) })
+            }
+            fn profile_asset<'a>(&'a self, _: &'a str) -> Pending<'a, Option<Vec<u8>>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn configured(&self) -> bool {
+                false
+            }
+            fn judge<'a>(&'a self, _: &'a Value) -> Pending<'a, Value> {
+                Box::pin(async { Err(CoreError::Forbidden) })
+            }
+        }
+        struct FlagFinanceIdentity(Arc<AtomicBool>);
+        impl finance::Identity for FlagFinanceIdentity {
+            fn active<'a>(
+                &'a self,
+                _: Uuid,
+                _: Option<&'a str>,
+                _: &'a str,
+                _: &'a str,
+            ) -> Pending<'a, ()> {
+                let ok = self.0.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(CoreError::Unauthorized)
+                    }
+                })
+            }
+            fn revoke<'a>(&'a self, _: Uuid, _: &'a str) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct NoFinanceAssistant;
+        impl finance::Assistant<PgRead, PgWrite> for NoFinanceAssistant {
+            fn projection<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Value> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+            fn summarize<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Value,
+                _: i64,
+            ) -> Pending<'a, String> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+            fn compact<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+                _: &'a str,
+            ) -> Pending<'a, String> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+            fn invalidate<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct NoFinanceReports;
+        impl finance::Reports<PgWrite> for NoFinanceReports {
+            fn stage<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: &'a str,
+                _: &'a Value,
+            ) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct NoFinanceManaged;
+        impl finance::Managed for NoFinanceManaged {
+            fn ownership<'a>(&'a self, _: &'a str) -> Pending<'a, Value> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+            fn quiesce<'a>(&'a self, _: &'a str) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn resume<'a>(&'a self, _: &'a str) -> Pending<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+            fn transfer<'a>(&'a self, _: &'a str, _: i64, _: &'a str) -> Pending<'a, Value> {
+                Box::pin(async { Err(CoreError::MissingService) })
+            }
+        }
+
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let job = ctx_for(db.wid, Principal::Job("workspace".into()), None).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let root = [24u8; 32];
+            let cipher = WorkspaceCipher::from_root(&root, None).unwrap();
+            let vault = Arc::new(VaultKey::from_root(&root, None).unwrap());
+            let api_key = cipher.encrypt("fixture-image-key-4").unwrap();
+            let stock_lease = cipher.encrypt("fixture-stock-lease").unwrap();
+            let far_future = i64::MAX / 2;
+
+            // Mock image provider.
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            let img_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let img_endpoint = format!("http://{}", img_listener.local_addr().unwrap());
+            let img_app = Router::new().route(
+                "/images/generations",
+                post(move || {
+                    let hits_srv = hits_srv.clone();
+                    async move {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"data": [{"b64_json": "iVBORw0KGgo="}]}))
+                    }
+                }),
+            );
+            let img_srv =
+                tokio::spawn(async move { axum::serve(img_listener, img_app).await.unwrap() });
+
+            // Mock G (identity CHECK + shared Feishu COMMAND::Check).
+            let native_live = Arc::new(AtomicBool::new(false));
+            let feishu_live = Arc::new(AtomicBool::new(true));
+            let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let edge_addr = edge_listener.local_addr().unwrap();
+            let native_flag = native_live.clone();
+            let feishu_flag = feishu_live.clone();
+            let edge_app = Router::new()
+                .route(
+                    CHECK,
+                    post(move || {
+                        let native_flag = native_flag.clone();
+                        async move {
+                            if native_flag.load(Ordering::SeqCst) {
+                                (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "owner": "local-owner",
+                                        "session": {
+                                            "session": "native-1",
+                                            "version": 1,
+                                            "expires": far_future,
+                                            "revoked": null,
+                                            "name": null,
+                                            "machine": null,
+                                            "internal": false,
+                                        }
+                                    })),
+                                )
+                            } else {
+                                (StatusCode::UNAUTHORIZED, Json(json!({})))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    COMMAND,
+                    post(move || {
+                        let feishu_flag = feishu_flag.clone();
+                        async move {
+                            if feishu_flag.load(Ordering::SeqCst) {
+                                (StatusCode::OK, Json(json!({"ok": true})))
+                            } else {
+                                (StatusCode::FORBIDDEN, Json(json!({"ok": false})))
+                            }
+                        }
+                    }),
+                );
+            let edge_srv =
+                tokio::spawn(async move { axum::serve(edge_listener, edge_app).await.unwrap() });
+
+            // Mock Stock delegations/verify.
+            let stock_live = Arc::new(AtomicBool::new(true));
+            let stock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stock_addr = stock_listener.local_addr().unwrap();
+            let stock_flag = stock_live.clone();
+            let stock_app = Router::new().route(
+                "/api/v1/finance/delegations/verify",
+                post(move || {
+                    let stock_flag = stock_flag.clone();
+                    async move {
+                        if stock_flag.load(Ordering::SeqCst) {
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "issuer": "https://id.example.invalid",
+                                    "subject": "sub-owner",
+                                    "delegationId": "grant-1",
+                                    "instanceId": "inst-1",
+                                    "coreId": "core-1",
+                                    "expiresAt": far_future,
+                                })),
+                            )
+                        } else {
+                            (StatusCode::UNAUTHORIZED, Json(json!({"error": "revoked"})))
+                        }
+                    }
+                }),
+            );
+            let stock_srv =
+                tokio::spawn(async move { axum::serve(stock_listener, stock_app).await.unwrap() });
+
+            let p2p_scope = r#"{"appId":"app-shared","tenantKey":"t-1","chatId":"chat-p2p","actorOpenId":"ou_owner","group":false,"bindingVersion":1,"identityVersion":1}"#;
+            let grp_scope = r#"{"appId":"app-shared","tenantKey":"t-1","chatId":"chat-grp","actorOpenId":"ou_owner","group":true,"bindingVersion":1,"identityVersion":1}"#;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                     INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,version,expires_at,revoked_at) VALUES
+                         (app.current_wid(),'desktop-owner','personal','local-owner','local',1,{far_future},NULL);
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+                         VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+                         VALUES(app.current_wid(),'b1','local-owner',1);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at) VALUES
+                         (app.current_wid(),'c-p1','b1','local-owner','personal','P1','open',1),
+                         (app.current_wid(),'c-p2','b1','local-owner','personal','P2','open',1),
+                         (app.current_wid(),'c-p3','b1','local-owner','personal','P3','open',1),
+                         (app.current_wid(),'c-p4','b1','local-owner','personal','P4','open',1),
+                         (app.current_wid(),'c-g1','b1','local-owner','personal','G1','open',1),
+                         (app.current_wid(),'c-g2','b1','local-owner','personal','G2','open',1);
+                     INSERT INTO app.runtime_sessions(wid,id,conversation_id,bot_id,owner_user_id,workspace_id,storage_key,sdk_version,format_version,status,created_at) VALUES
+                         (app.current_wid(),'rs-p1','c-p1','b1','local-owner','personal','k1','1','1','active',1),
+                         (app.current_wid(),'rs-p2','c-p2','b1','local-owner','personal','k2','1','1','active',1),
+                         (app.current_wid(),'rs-p3','c-p3','b1','local-owner','personal','k3','1','1','active',1),
+                         (app.current_wid(),'rs-p4','c-p4','b1','local-owner','personal','k4','1','1','active',1),
+                         (app.current_wid(),'rs-g1','c-g1','b1','local-owner','personal','k5','1','1','active',1),
+                         (app.current_wid(),'rs-g2','c-g2','b1','local-owner','personal','k6','1','1','active',1);
+                     INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id) VALUES
+                         (app.current_wid(),'t-p1','personal','b1','local-owner','c-p1','running',1,1,{far_future},'desktop-owner'),
+                         (app.current_wid(),'t-p2','personal','b1','local-owner','c-p2','running',1,1,{far_future},'desktop-owner'),
+                         (app.current_wid(),'t-p3','personal','b1','local-owner','c-p3','running',1,1,{far_future},'desktop-owner'),
+                         (app.current_wid(),'t-p4','personal','b1','local-owner','c-p4','running',1,1,{far_future},'desktop-owner'),
+                         (app.current_wid(),'t-g1','personal','b1','local-owner','c-g1','running',1,1,{far_future},'desktop-owner'),
+                         (app.current_wid(),'t-g2','personal','b1','local-owner','c-g2','running',1,1,{far_future},'desktop-owner');
+                     INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id,version,enabled,binding) VALUES
+                         (app.current_wid(),'app-shared','chat-p2p','p2p','ou_owner',1,1,'{p2p_scope}'::jsonb),
+                         (app.current_wid(),'app-shared','chat-grp','group','ou_owner',1,1,'{grp_scope}'::jsonb);
+                     INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,task_id,created_at,state,conversation_id,legacy_seq,binding) VALUES
+                         (app.current_wid(),'app-shared','chat-p2p','m-p1','p2p','ou_owner','t-p1',1,'routed','c-p1',1,'{p2p_scope}'::jsonb),
+                         (app.current_wid(),'app-shared','chat-p2p','m-p2','p2p','ou_owner','t-p2',2,'routed','c-p2',2,'{p2p_scope}'::jsonb),
+                         (app.current_wid(),'app-shared','chat-p2p','m-p3','p2p','ou_owner','t-p3',3,'routed','c-p3',3,'{p2p_scope}'::jsonb),
+                         (app.current_wid(),'app-shared','chat-p2p','m-p4','p2p','ou_owner','t-p4',4,'routed','c-p4',4,'{p2p_scope}'::jsonb),
+                         (app.current_wid(),'app-shared','chat-grp','m-g1','group','ou_member','t-g1',5,'routed','c-g1',5,'{grp_scope}'::jsonb),
+                         (app.current_wid(),'app-shared','chat-grp','m-g2','group','ou_member','t-g2',6,'routed','c-g2',6,'{grp_scope}'::jsonb);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at) VALUES
+                         (app.current_wid(),'r-p1','t-p1','personal','local-owner','c-p1','b1','rs-p1',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-p2','t-p2','personal','local-owner','c-p2','b1','rs-p2',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-p3','t-p3','personal','local-owner','c-p3','b1','rs-p3',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-p4','t-p4','personal','local-owner','c-p4','b1','rs-p4',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-g1','t-g1','personal','local-owner','c-g1','b1','rs-g1',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-g2','t-g2','personal','local-owner','c-g2','b1','rs-g2',1,'w1','c1',1,'gpt-test','active',1,NULL);
+                     INSERT INTO app.secrets(wid,id,ciphertext) VALUES(app.current_wid(),'model:c1','{api_key}');
+                     INSERT INTO app.model_connections(wid,id,workspace_id,owner_user_id,display_name,provider_id,endpoint,credential_ref,default_model,status,created_at,enabled,is_default,version)
+                         VALUES(app.current_wid(),'c1','personal','local-owner','OpenAI','openai','{img_endpoint}','model:c1','gpt-test','active',1,true,true,1);
+                     INSERT INTO app.image_model_selections(wid,provider,endpoint,models_json,version)
+                         VALUES(app.current_wid(),'openai','{img_endpoint}','[\"gpt-image-1\"]',1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,delivery_run) VALUES
+                         (app.current_wid(),'call-p1','t-p1','r-p1','personal','local-owner','c-p1','b1','rs-p1','e1','p1','image.generate','1','connector','b1','{{}}','{{}}',repeat('a',64),'executing',1,'r-p1'),
+                         (app.current_wid(),'call-p2','t-p2','r-p2','personal','local-owner','c-p2','b1','rs-p2','e2','p2','image.generate','1','connector','b1','{{}}','{{}}',repeat('b',64),'executing',1,'r-p2'),
+                         (app.current_wid(),'call-p3','t-p3','r-p3','personal','local-owner','c-p3','b1','rs-p3','e3','p3','image.generate','1','connector','b1','{{}}','{{}}',repeat('c',64),'executing',1,'r-p3'),
+                         (app.current_wid(),'call-p4','t-p4','r-p4','personal','local-owner','c-p4','b1','rs-p4','e4','p4','image.generate','1','connector','b1','{{}}','{{}}',repeat('d',64),'executing',1,'r-p4'),
+                         (app.current_wid(),'call-g1','t-g1','r-g1','personal','local-owner','c-g1','b1','rs-g1','e5','p5','image.generate','1','connector','b1','{{}}','{{}}',repeat('e',64),'executing',1,'r-g1'),
+                         (app.current_wid(),'call-g2','t-g2','r-g2','personal','local-owner','c-g2','b1','rs-g2','e6','p6','image.generate','1','connector','b1','{{}}','{{}}',repeat('f',64),'executing',1,'r-g2');"
+                ),
+            )
+            .await;
+
+            let ws = dummy_workspace(&root, cipher);
+            let auth = Arc::new(WorkspaceAuth {
+                store: store.clone(),
+                wid: db.wid,
+                epoch: 1,
+                incoming: Key::new(&[31u8; 32]).unwrap(),
+                outgoing: Key::new(&[32u8; 32]).unwrap(),
+                endpoint: domains::identity::EdgeEndpoint::Loopback(edge_addr),
+            });
+            let shared_link = Link::new(
+                RouteTarget {
+                    wid: db.wid,
+                    target: Target::Workspace,
+                },
+                1,
+                auth.outgoing.clone(),
+                auth.incoming.clone(),
+                &edge_addr.to_string(),
+            )
+            .unwrap();
+            let feishu = Arc::new(domains::feishu::Feishu {
+                shared: Some(domains::feishu::SharedApp {
+                    app: "app-shared".into(),
+                    bot: "b1".into(),
+                    open_id: "ou_bot".into(),
+                    link: shared_link,
+                }),
+                cipher: WorkspaceCipher::from_root(&root, None).unwrap(),
+                vault: VaultKey::from_root(&root, None).unwrap(),
+                hooks: Arc::new(ws.clone()),
+                channels: Arc::new(StubChannels),
+                auth: auth.clone(),
+            });
+            let fin_id_ok = Arc::new(AtomicBool::new(true));
+            let finance = Arc::new(domains::finance::Finance {
+                stock: Stock::new(
+                    &format!("http://{stock_addr}"),
+                    "fixture-stock-service-token-0123456789abcdef".into(),
+                    "inst-1".into(),
+                    "core-1".into(),
+                    None,
+                )
+                .unwrap(),
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                identity: Arc::new(FlagFinanceIdentity(fin_id_ok)),
+                assistant: Arc::new(NoFinanceAssistant),
+                chat: Arc::new(ws.clone()),
+                reports: Arc::new(NoFinanceReports),
+                managed: Arc::new(NoFinanceManaged),
+                channel: Default::default(),
+                renewal: Default::default(),
+                history: Default::default(),
+                verification: Default::default(),
+                report_status: Default::default(),
+            });
+            let checks = super::super::models::ChannelChecks::default();
+            checks.bind_feishu(&feishu);
+            checks.bind_finance(&finance);
+
+            let refs = Arc::new(StubRefs);
+            let files = Arc::new(domains::attachments::Files {
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                objects: None,
+                root: None,
+                auth: refs.clone(),
+                references: refs,
+            });
+            let links = ModelLinks {
+                auth: Arc::new(super::super::models::session_check(
+                    auth,
+                    store.clone(),
+                    checks,
+                )),
+                events: super::super::models::events(files.clone()),
+                network: Network::Local,
+            };
+            let models = Arc::new(domains::models::Models::new(
+                Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
+                Arc::new(links),
+                true,
+            ));
+            let reg = Registry::new().unwrap();
+            reg.bind_services(Services {
+                store: store.clone(),
+                shutdown: CancellationToken::new(),
+                job: job.clone(),
+                files,
+                pdf: None,
+                models: Arc::downgrade(&models),
+                connectors: std::sync::Weak::new(),
+                feishu: Some(Arc::downgrade(&feishu)),
+                finance: Some(Arc::downgrade(&finance)),
+                vault,
+            })
+            .unwrap();
+            let make_op = |call_id: &str, task: &str| Operation {
+                call_id: call_id.into(),
+                task: task.into(),
+                action: "image.generate".into(),
+                args: json!({"action": "image.generate", "prompt": "a cloud"})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                hash: "a".repeat(64),
+                target: "b1".into(),
+                version: 1,
+            };
+
+            // 1. Shared Feishu p2p with local enabled=1 only (no native-v1, no Stock binding)
+            //    must be rejected before hitting the image provider.
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-p1", "t-p1"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                panic!("expected failed delivery without login or stock");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+            // 2. With valid Stock binding, if G has unbound the shared Feishu scope -> rejected.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+                     VALUES(app.current_wid(),'inst-1','https://id.example.invalid','sub-owner','grant-1','{stock_lease}',{far_future},'conn-fin')"
+                ),
+            )
+            .await;
+            feishu_live.store(false, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-p2", "t-p2"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                panic!("expected failed delivery when G unbound shared feishu");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+            // 3. Shared Feishu p2p with live G binding + live Stock delegation -> succeeds.
+            feishu_live.store(true, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-p3", "t-p3"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                panic!("expected succeeded delivery via stock bound owner");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+            // 4. Remove Stock binding; add live native-v1 login verified on G -> succeeds.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "DELETE FROM app.stock_finance_bindings WHERE wid=app.current_wid();
+                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,version,expires_at,revoked_at)
+                     VALUES(app.current_wid(),'native-1','personal','local-owner','native-v1',1,{far_future},NULL)"
+                ),
+            )
+            .await;
+            native_live.store(true, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-p4", "t-p4"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                panic!("expected succeeded delivery via live native-v1");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+            // 5. Shared Feishu group with no native-v1 / no Stock: succeeds when G claim is live,
+            //    fails when G unbinds the claim.
+            native_live.store(false, Ordering::SeqCst);
+            stock_live.store(false, Ordering::SeqCst);
+            feishu_live.store(true, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-g1", "t-g1"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                panic!("expected succeeded shared group delivery when G live");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+            feishu_live.store(false, Ordering::SeqCst);
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-g2", "t-g2"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                panic!("expected failed shared group delivery when G unbound");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+            img_srv.abort();
+            edge_srv.abort();
+            stock_srv.abort();
         })
         .await;
     }
