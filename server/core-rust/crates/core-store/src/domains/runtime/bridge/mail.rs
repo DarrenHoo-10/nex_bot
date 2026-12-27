@@ -110,15 +110,14 @@ async fn prior(tx: &mut PgWrite, bot: &str, source: &str) -> Result<Option<Publi
         bot,
         source
     );
-    row.map(|(message_id, conversation_id, seq)| {
-        Ok(Published {
-            message_id,
-            conversation_id: conversation_id.ok_or(CoreError::Conflict)?,
-            seq,
-            duplicate: true,
-        })
-    })
-    .transpose()
+    // Imported DMs may predate conversations. Their source still records
+    // delivery. A notice replay additionally has to match its conversation.
+    Ok(row.map(|(message_id, conversation_id, seq)| Published {
+        message_id,
+        conversation_id: conversation_id.unwrap_or_default(),
+        seq,
+        duplicate: true,
+    }))
 }
 
 impl<A: MailServices> external::Mail<PgWrite> for Bridge<A> {
@@ -361,7 +360,8 @@ impl<A: MailServices> external::Mail<PgWrite> for Bridge<A> {
             }
             if notice {
                 if let Some(existing) = prior(tx, bot, source).await? {
-                    if existing.conversation_id != conversation
+                    if existing.conversation_id.is_empty()
+                        || existing.conversation_id != conversation
                         || !val!(
                             tx,
                             "SELECT EXISTS(SELECT FROM app.message WHERE id=$1 AND content=$2 AND role='system')",

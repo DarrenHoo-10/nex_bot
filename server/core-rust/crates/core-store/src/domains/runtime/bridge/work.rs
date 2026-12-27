@@ -1,3 +1,4 @@
+use super::origin::Origin;
 use super::*;
 fn values(items: Vec<(Value,)>) -> Vec<Value> {
     items.into_iter().map(|(v,)| v).collect()
@@ -165,7 +166,7 @@ impl<A: JobFacts<PgTx<M>>, M: Send> jobs::Reader<PgTx<M>> for Bridge<A> {
  AND NOT EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=$2 AND audience='public'),coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$2),
  (SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$2)),EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='job'),
  EXISTS(SELECT FROM app.external_bots WHERE bot_id=$3)",task,&conv,bot).ok_or(CoreError::NotFound)?;
-            let from_external_bot = external_origin(tx, &conv, Some(task)).await?;
+            let from_external_bot = external_origin(tx, &conv, Some(task)).await? != Origin::Local;
             Ok(jobs::ToolContext {
                 from_external_bot,
                 private: private && !from_external_bot,
@@ -201,7 +202,8 @@ EXISTS(SELECT FROM app.tool_calls WHERE conversation_id=$1 AND task_id=$2),
 coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$1),(SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$1)),
 (SELECT id FROM app.chat_visible_transcript m WHERE conversation_id=$1 AND task_id=$2 AND source_key LIKE 'visual:%' AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id) ORDER BY created_at DESC,legacy_seq DESC LIMIT 1)",conversation,task).ok_or(CoreError::NotFound)?;
             Ok(jobs::Facts {
-                from_external_bot: external_origin(tx, conversation, task).await?,
+                from_external_bot: external_origin(tx, conversation, task).await?
+                    == Origin::External,
                 pending,
                 worker,
                 used_tool,
