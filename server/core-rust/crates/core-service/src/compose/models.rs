@@ -91,109 +91,71 @@ impl ModelEvents for Events {
         mime: &'a str,
         bytes: &'a [u8],
     ) -> Pending<'a, String> {
-        Box::pin(async move {
-            tx.lock_workflow().await?;
-            let Some((task_id, bot_id, conv_id, task_session)) =
-                tx.active_image_call(operation).await?
-            else {
-                return Err(CoreError::Forbidden);
-            };
-            let ext = match mime {
-                "image/png" => "png",
-                "image/jpeg" => "jpg",
-                "image/webp" => "webp",
-                "image/gif" => "gif",
-                _ => return Err(CoreError::Invalid),
-            };
-            let session = if !task_session.is_empty() {
-                task_session
-            } else {
-                tx.context()
-                    .session()
-                    .map(|s| s.id.clone())
-                    .unwrap_or_else(|| "system".into())
-            };
-            let upload = attachments::upload(
-                &json!({
-                    "botId": bot_id,
-                    "name": format!("生成图片.{ext}"),
-                    "data": STANDARD.encode(bytes),
-                }),
-                &self.files.key,
-            )?;
-            let id = upload.file.id.clone();
-            let cli = tx.cli_bytes().await?;
-            let key = self
-                .files
-                .objects
-                .as_ref()
-                .map(|o| o.key(&id))
-                .transpose()?;
-            tx.save_attachment(upload, &session, cli, key.as_deref())
-                .await?;
-            if key.is_some() {
-                tx.notify_on_commit("attachments.objects");
-            }
-            let url = format!("/api/attachments/{id}");
-            let content = format!("![生成图片]({url})\n\n[下载图片]({url})");
-            let source = format!("image:{operation}");
-            let message_id = tx
-                .publish_chat(Publication {
-                    bot: &bot_id,
-                    role: "assistant",
-                    kind: "message",
-                    content: &content,
-                    source: &source,
-                    task: Some(&task_id),
-                    conversation: Some(&conv_id),
-                    sender: None,
-                })
-                .await?;
-            tx.bind_attachments(std::slice::from_ref(&id), &bot_id, &session, &message_id)
-                .await?;
-            Ok(id)
-        })
+        Box::pin(save_image_in_tx(&self.files, tx, operation, mime, bytes))
     }
 }
 
-/// Assistant tool handlers for `image.models` and `image.generate`.
-/// Paid generation runs outside any DB transaction via `Models::generate` with
-/// durable outbox receipting and never auto-retries on `unknown`.
-pub(super) async fn execute_tool(req: &super::tools_a::ToolCall<'_>) -> Result<serde_json::Value> {
-    use core_store::Store;
-    let store = req.state.store()?;
-    match req.action {
-        "image.models" => {
-            let book = store.read(req.ctx).await?.model_book(None).await?;
-            let list: Vec<serde_json::Value> = book
-                .images()
-                .into_iter()
-                .map(|m| json!({"id": m["id"], "name": m["name"], "model": m["model"]}))
-                .collect();
-            Ok(json!({"models": list}))
-        }
-        "image.generate" => {
-            let service = req.state.service::<domains::models::Models>()?;
-            let image = service
-                .generate(store, req.ctx, req.fence, req.call_id, req.args)
-                .await?;
-            let attachment_id = store
-                .read(req.ctx)
-                .await?
-                .image_call_attachment(req.bot, req.call_id)
-                .await?
-                .ok_or(CoreError::Internal)?;
-            let url = format!("/api/attachments/{attachment_id}");
-            Ok(json!({
-                "attachmentId": attachment_id,
-                "url": url,
-                "modelId": image.model_id,
-                "model": image.model,
-                "mime": image.mime,
-            }))
-        }
-        _ => Err(CoreError::Invalid),
+pub(super) async fn save_image_in_tx(
+    files: &domains::attachments::Files,
+    tx: &mut PgWrite,
+    operation: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<String> {
+    tx.lock_workflow().await?;
+    let Some((task_id, bot_id, conv_id, task_session)) = tx.active_image_call(operation).await?
+    else {
+        return Err(CoreError::Forbidden);
+    };
+    let ext = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => return Err(CoreError::Invalid),
+    };
+    let session = if !task_session.is_empty() {
+        task_session
+    } else {
+        tx.context()
+            .session()
+            .map(|s| s.id.clone())
+            .unwrap_or_else(|| "system".into())
+    };
+    let upload = attachments::upload(
+        &json!({
+            "botId": bot_id,
+            "name": format!("生成图片.{ext}"),
+            "data": STANDARD.encode(bytes),
+        }),
+        &files.key,
+    )?;
+    let id = upload.file.id.clone();
+    let cli = tx.cli_bytes().await?;
+    let key = files.objects.as_ref().map(|o| o.key(&id)).transpose()?;
+    tx.save_attachment(upload, &session, cli, key.as_deref())
+        .await?;
+    if key.is_some() {
+        tx.notify_on_commit("attachments.objects");
     }
+    let url = format!("/api/attachments/{id}");
+    let content = format!("![生成图片]({url})\n\n[下载图片]({url})");
+    let source = format!("image:{operation}");
+    let message_id = tx
+        .publish_chat(Publication {
+            bot: &bot_id,
+            role: "assistant",
+            kind: "message",
+            content: &content,
+            source: &source,
+            task: Some(&task_id),
+            conversation: Some(&conv_id),
+            sender: None,
+        })
+        .await?;
+    tx.bind_attachments(std::slice::from_ref(&id), &bot_id, &session, &message_id)
+        .await?;
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -242,11 +204,15 @@ mod tests {
             wid,
             target: Target::Workspace,
         };
+        let sess = session.map(|id| Session {
+            id: id.to_owned(),
+            version: 1,
+        });
         let env = envelope(
             target,
             1,
             Uuid::new_v4(),
-            session.map(|id| (id.to_owned(), 1)),
+            sess.as_ref(),
             "POST /api/connections/save".into(),
             "/api/connections/save",
         )

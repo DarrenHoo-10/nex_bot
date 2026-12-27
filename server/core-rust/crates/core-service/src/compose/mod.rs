@@ -20,7 +20,6 @@ mod models;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
-pub mod tools_a;
 mod vault;
 mod wecom;
 use crate::{
@@ -496,7 +495,8 @@ async fn compose(
         .with_service(files)
         .with_service(domains::identity::Avatars(links.clone()))
         .with_unavailable(unavailable);
-    let state = state.with_service(links.models(state.service()?));
+    let models = links.models(state.service()?);
+    let state = state.with_service(models);
     models::watch_summary_changes(&state, auth.wid, hub.clone())?;
     let state = channels::install(state, auth.clone(), channel_keys, shared_feishu, stock)
         .inspect_err(|_| eprintln!("W missing or invalid D19/D21 dependencies"))?;
