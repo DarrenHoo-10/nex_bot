@@ -27,6 +27,13 @@ impl GrantVerifier for Job {
 }
 
 impl bridge::GroupState for Fake {
+    fn pending_answers<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+    ) -> Pending<'a, Vec<groups::PendingAnswer>> {
+        Box::pin(async { Ok(vec![]) })
+    }
     fn joined<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, i64> {
         unreachable!()
     }
