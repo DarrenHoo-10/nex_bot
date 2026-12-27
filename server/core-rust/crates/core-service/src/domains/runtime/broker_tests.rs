@@ -51,17 +51,36 @@ async fn claim(d: &Driver) -> (PgWrite, core_store::postgres::Attempt) {
 
 #[tokio::test]
 async fn remembered_device_rule_rechecks_the_pinned_resource_version() {
-    isolated(|db| async move {
-        let (d,ports)=fixture(&db).await;
-        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.agent_approval_rules VALUES(app.current_wid(),'rule','b','device.exec','d','',2,7,1)").await;
-        let (run,intent)=proposal(&d,"device.exec").await;
-        let mut tx=d.tx().await;
-        tx.propose(&run,&intent,&ports).await.unwrap();
-        tx.commit().await.unwrap();
-        let (mut tx,attempt)=claim(&d).await;
-        assert!(tx.begin_effect(&attempt,&ports).await.unwrap().is_some());
-        tx.commit().await.unwrap();
-    }).await
+    for change in [
+        None,
+        Some("UPDATE app.device_local_grants SET policy_version=8"),
+        Some("UPDATE app.device_local_grants SET status='revoked'"),
+        Some("DELETE FROM app.agent_approval_rules"),
+    ] {
+        isolated(|db| async move {
+            let (d, ports) = fixture(&db).await;
+            db.seed(&d.store, &d.ctx, &d.fence,
+                "INSERT INTO app.agent_approval_rules VALUES(app.current_wid(),'rule','b','device.exec','d','',2,7,1)"
+            ).await;
+            let (run, intent) = proposal(&d, "device.exec").await;
+            let mut tx = d.tx().await;
+            assert!(matches!(
+                tx.propose(&run, &intent, &ports).await.unwrap(),
+                Reply::Pending(PendingState::Executing)
+            ));
+            tx.commit().await.unwrap();
+            if let Some(sql) = change {
+                db.seed(&d.store, &d.ctx, &d.fence, sql).await;
+            }
+            let (mut tx, attempt) = claim(&d).await;
+            let send = tx.begin_effect(&attempt, &ports).await.unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(send.is_some(), change.is_none());
+            let status: String = sqlx::query_scalar("SELECT status FROM app.tool_calls WHERE id='call'")
+                .fetch_one(&db.admin).await.unwrap();
+            assert_eq!(status, if change.is_none() { "executing" } else { "rejected" });
+        }).await;
+    }
 }
 
 #[tokio::test]

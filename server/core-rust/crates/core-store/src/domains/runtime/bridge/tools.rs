@@ -96,6 +96,9 @@ fn target(action: &str, args: &Value, bot: &str) -> (&'static str, String) {
     };
     (kind, target.into())
 }
+fn needs_local_grant(kind: &str, action: &str) -> bool {
+    kind == "device" && !action.starts_with("cli.") && action != "device.wake"
+}
 impl Workspace {
     pub(super) async fn tool_grants<M: Send>(
         &self,
@@ -234,8 +237,7 @@ impl Workspace {
                         mismatch |= !origins.is_empty() && !origins.contains(&origin);
                     }
                 }
-                let device =
-                    kind == "device" && !action.starts_with("cli.") && action != "device.wake";
+                let device = needs_local_grant(kind, action);
                 if device {
                     local_version = local_grant(tx, &id).await?;
                 }
@@ -302,7 +304,7 @@ impl Workspace {
         &self,
         tx: &mut PgTx<M>,
         op: &Operation,
-    ) -> Result<(Subject, Value)> {
+    ) -> Result<(Subject, Value, Policy)> {
         let row:Option<(String,String,String,Value,Value)>=get!(tx,
           "SELECT bot_id,conversation_id,canonical_envelope,arguments_json::jsonb,authorization_snapshot_json::jsonb FROM app.tool_calls
            WHERE wid=app.current_wid() AND id=$1 AND task_id=$2 AND version=$3 AND retention_stage=0 AND tool_name=$4 AND target_id=$5
@@ -353,14 +355,40 @@ impl Workspace {
                 _ => return Err(CoreError::Forbidden),
             }
         }
-        Ok((s, snapshot))
+        // Proposal, remembered rule and dispatch must refer to the same live grant.
+        // A missing device pin must never fall back to a version-zero rule.
+        let local_snapshot = snapshot["localVersion"].as_i64();
+        let (kind, _) = target(&op.action, &args, &s.bot);
+        let local_active = if needs_local_grant(kind, &op.action) {
+            Some(
+                local_grant(tx, &op.target)
+                    .await?
+                    .ok_or(CoreError::Forbidden)?,
+            )
+        } else {
+            None
+        };
+        let resource_version = local_active.unwrap_or(0);
+        if local_snapshot != local_active || snapshot["resourceVersion"] != resource_version {
+            return Err(CoreError::Forbidden);
+        }
+        let policy = Policy {
+            bot_version: s.version,
+            resource_version,
+            local_active,
+            local_snapshot,
+            remember_disabled: snapshot["rememberDisabled"] == true,
+            mismatch: snapshot["secretOriginMismatch"] == true,
+            phone_allowed: s.private && s.grants.phone,
+        };
+        Ok((s, snapshot, policy))
     }
     pub(super) async fn verify_tool<M: Send>(
         &self,
         tx: &mut PgTx<M>,
         op: &Operation,
     ) -> Result<Policy> {
-        let (s, snapshot) = self.inspect_tool(tx, op).await?;
+        let (s, snapshot, policy) = self.inspect_tool(tx, op).await?;
         let live:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.tool_calls c JOIN app.tasks t ON (t.wid,t.id)=(c.wid,c.task_id)
             JOIN app.run_lease l ON (l.wid,l.task_id,l.generation)=(t.wid,t.id,t.run_generation)
             WHERE c.id=$1 AND (c.status='ready' OR (c.status='executing' AND c.delivery_run=l.run_id))
@@ -376,7 +404,7 @@ impl Workspace {
                         &op.action,
                         &json!(op.args),
                         &op.hash,
-                        snapshot["localVersion"].as_i64(),
+                        policy.local_active,
                     ))
                     .await?
                     .as_deref()
@@ -401,7 +429,7 @@ impl Workspace {
                 }
             }
         }
-        self.bound_policy(tx, op, false).await
+        Ok(policy)
     }
     pub(super) async fn start_approved_tool(
         &self,
@@ -409,7 +437,7 @@ impl Workspace {
         op: &Operation,
         key: &EffectKey,
     ) -> Result<()> {
-        let (s, snapshot) = self.inspect_tool(tx, op).await?;
+        let (s, snapshot, policy) = self.inspect_tool(tx, op).await?;
         if snapshot["requireApproval"] != true || !snapshot["rule"].is_null() {
             return Ok(());
         }
@@ -430,12 +458,9 @@ impl Workspace {
             &op.action,
             &json!(op.args),
             &op.hash,
-            snapshot["localVersion"].as_i64(),
+            policy.local_active,
         );
         facts.device = device;
-        if facts.local_snapshot.is_some() {
-            facts.local_active = local_grant(tx, &op.target).await?;
-        }
         let effect = (rule.remote || device).then(|| Effect {
             wid: tx.context().wid(),
             key: key.clone(),
@@ -451,7 +476,7 @@ impl Workspace {
         tx: &mut PgWrite,
         op: &Operation,
     ) -> Result<Option<ToolResult>> {
-        let (s, _) = self.inspect_tool(tx, op).await?;
+        let (s, _, _) = self.inspect_tool(tx, op).await?;
         let args = json!(op.args);
         match tx
             .check_group_tool(&self.bridge(), &op.task, &op.action, &args)
@@ -514,31 +539,11 @@ impl Workspace {
         remember: bool,
     ) -> Pending<'a, Policy> {
         Box::pin(async move {
-            let (s, f) = self.inspect_tool(tx, op).await?;
-            let local_snapshot = f["localVersion"].as_i64();
-            let local_active = if local_snapshot.is_some() {
-                local_grant(tx, &op.target).await?
-            } else {
-                None
-            };
-            if local_snapshot != local_active
-                || f["resourceVersion"].as_i64() != Some(local_snapshot.unwrap_or(0))
-            {
+            let (_, _, policy) = self.inspect_tool(tx, op).await?;
+            if remember && policy.remember_disabled {
                 return Err(CoreError::Forbidden);
             }
-            let remember_disabled = f["rememberDisabled"] == true;
-            if remember && remember_disabled {
-                return Err(CoreError::Forbidden);
-            }
-            Ok(Policy {
-                bot_version: s.version,
-                resource_version: f["resourceVersion"].as_i64().ok_or(CoreError::Forbidden)?,
-                local_active,
-                local_snapshot,
-                remember_disabled,
-                mismatch: f["secretOriginMismatch"] == true,
-                phone_allowed: s.private && s.grants.phone,
-            })
+            Ok(policy)
         })
     }
 }
