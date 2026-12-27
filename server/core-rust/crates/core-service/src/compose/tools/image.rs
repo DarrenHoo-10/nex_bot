@@ -481,6 +481,7 @@ mod tests {
                 shutdown: CancellationToken::new(),
                 job: job.clone(),
                 files: files.clone(),
+                pdf: None,
                 models: Arc::downgrade(&models),
                 connectors: std::sync::Weak::new(),
                 feishu: None,

@@ -1,8 +1,10 @@
 //! One slot covers the whole process tree, including handshaking and reaping.
 mod checkpoint;
+mod isolated;
 mod protocol;
 mod tree;
 use core_domain::session::v1::Snapshot;
+pub use isolated::{OneShot, OneShotError};
 pub use tree::Reaper;
 
 use crate::transport::{EXIT_BUDGET, TransportError, read_limited, write_limited};
