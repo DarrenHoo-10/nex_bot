@@ -21,6 +21,7 @@ mod csp;
 mod delivery;
 mod login_recovery;
 mod resolution;
+mod speech;
 struct Dependencies;
 impl Devices for Dependencies {
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {

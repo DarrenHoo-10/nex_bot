@@ -190,6 +190,7 @@ impl Gateway {
     }
 
     async fn hold_after_delete(&self, wid: Uuid, id: Uuid) {
+        self.speech.isolate(wid);
         let cleanup = Call {
             cancel: tokio_util::sync::CancellationToken::new(),
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(3),

@@ -48,12 +48,14 @@ impl Backend {
             limit: Arc::new(Semaphore::new(limit)),
         })
     }
-    pub(super) async fn send(&self, req: Request) -> Result<Response> {
-        let permit = self
-            .limit
+    pub(super) fn reserve(&self) -> Result<OwnedSemaphorePermit> {
+        self.limit
             .clone()
             .try_acquire_owned()
-            .map_err(|_| CoreError::Busy)?;
+            .map_err(|_| CoreError::Busy)
+    }
+    pub(super) async fn send(&self, req: Request) -> Result<Response> {
+        let permit = self.reserve()?;
         match &self.endpoint {
             #[cfg(unix)]
             Endpoint::Unix(p) => {

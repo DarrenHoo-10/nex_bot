@@ -287,24 +287,30 @@ impl http::RequestAuth for PublicAuth {
             let resolved = g
                 .resolve_token(credential(&p.headers)?, false, call)
                 .await?;
-            // Legacy routing is not permission to run an edge-local user action.
-            if matches!(resolved, Resolved::Old(_)) {
-                return Err(if route.0 == "/api/{*path}" {
-                    CoreError::NotFound
-                } else {
-                    CoreError::Forbidden
-                });
-            }
+            // Only D05's authenticate-only relay may use the N wid as a
+            // quota key. All database operations still use G's own context.
+            let (wid, owner) = match &resolved {
+                Resolved::Main(..) => (g.ctx.wid(), "local-owner"),
+                Resolved::Old(l)
+                    if route.0 == core_wire::domains::dictation::PATH
+                        && p.method == axum::http::Method::GET
+                        && p.uri.path() == route.0 =>
+                {
+                    (l.wid, speech::LEGACY_OWNER)
+                }
+                Resolved::Old(_) if route.0 == "/api/{*path}" => return Err(CoreError::NotFound),
+                Resolved::Old(_) => return Err(CoreError::Forbidden),
+            };
             let id = p
                 .extensions
                 .get::<http::RequestId>()
                 .ok_or(CoreError::Internal)?
                 .0;
             local(
-                g.ctx.wid(),
+                wid,
                 g.ctx.cut_epoch(),
                 id,
-                Principal::User("local-owner".into()),
+                Principal::User(owner.into()),
                 Some(resolved.session().clone()),
                 call,
             )
