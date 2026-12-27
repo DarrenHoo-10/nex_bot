@@ -183,7 +183,7 @@ impl Hooks<PgRead, PgWrite> for Workspace {
     fn group_execution<'a>(&'a self, tx: &'a mut PgRead, conv: &'a str) -> Pending<'a, bool> {
         Box::pin(async move {
             Ok(val!(tx,"SELECT EXISTS(SELECT FROM app.group_conversations WHERE wid=app.current_wid() AND conversation_id=$1)
-          OR EXISTS(SELECT FROM app.group_task_origins g JOIN app.tasks t ON (t.wid,t.id)=(g.wid,g.task_id) WHERE t.conversation_id=$1)",conv))
+          OR EXISTS(SELECT FROM app.group_task_origins g JOIN app.tasks t ON (t.wid,t.id)=(g.wid,g.task_id) WHERE t.conversation_id=$1 AND g.execution=1)",conv))
         })
     }
     fn external<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, bool> {

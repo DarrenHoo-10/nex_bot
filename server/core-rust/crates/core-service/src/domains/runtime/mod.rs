@@ -94,6 +94,7 @@ impl Engine {
 #[derive(Clone)]
 struct Driver {
     engine: Arc<Engine>,
+    sync: Option<Arc<crate::domains::sync_push::Sync>>,
     store: PgStore,
     ctx: WorkspaceContext,
     fence: WriteFence,
@@ -121,6 +122,7 @@ impl Driver {
     async fn new(job: jobs::Run) -> Result<Self> {
         let driver = Self {
             engine: job.state.service::<Engine>()?,
+            sync: job.state.service::<crate::domains::sync_push::Sync>().ok(),
             store: job.state.store()?.clone(),
             ctx: job.context,
             fence: job.fence,
@@ -353,8 +355,19 @@ impl Driver {
                         }));
                     }
                     Message::TextDelta { offset, text } => {
-                        tx.stream_run(run, offset, &text, ports).await?;
-                        None
+                        let visible = tx.stream_run(run, offset, &text, ports).await?;
+                        tx.commit().await?;
+                        if let (Some(sync), Some((topic, delta))) = (&self.sync, visible) {
+                            sync.streams.publish(
+                                self.ctx.wid(),
+                                &run.bot,
+                                &run.conversation,
+                                topic,
+                                false,
+                                &delta,
+                            );
+                        }
+                        return Ok(None);
                     }
                     Message::HandoverContext { covered_ids } => {
                         tx.assert_run(run).await?;

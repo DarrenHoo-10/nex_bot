@@ -319,3 +319,54 @@ async fn invalid_prepared_material_fails_once_before_network_io() {
         }).await;
     }
 }
+
+#[tokio::test]
+async fn private_group_send_preserves_history_job_scope_and_live_deltas() {
+    use crate::domains::sync_push::tests::{fixture_streams, sse_frames};
+    use contracts::jobs::Reader as _;
+    use futures_util::StreamExt;
+
+    isolated(|db| async move {
+        let (mut d, ports) = fixture(&db).await;
+        db.seed(&d.store, &d.ctx, &d.fence,
+            "INSERT INTO app.native_groups VALUES(app.current_wid(),'g','group','{}',1,0,0,0,NULL,NULL);
+             INSERT INTO app.group_members(wid,group_id,bot_id,position,manager)
+             VALUES(app.current_wid(),'g','b',1,1)").await;
+        let (run, intent) = proposal_args(&d, json!({
+            "action":"group.send","groupId":"g","content":"hello"
+        })).await;
+        let mut tx = d.tx().await;
+        assert!(matches!(tx.propose(&run, &intent, &ports).await.unwrap(),
+            Reply::Pending(PendingState::Executing)));
+        tx.commit().await.unwrap();
+        let (mut tx, attempt) = claim(&d).await;
+        assert!(tx.begin_effect(&attempt, &ports).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+
+        let owner = core_store::domains::finance::fixture::context(db.wid).await;
+        let mut read = d.store.read(&owner).await.unwrap();
+        assert!(matches!(read.lookup_tool(&run, "call").await.unwrap(),
+            Reply::Result(result) if result.outcome == ToolOutcome::Succeeded));
+        let entry = read.search_history("b", "entry:proposal", &ports).await.unwrap();
+        assert_eq!(entry[0]["id"], "proposal");
+        assert!(!ports.bridge().facts(&mut read, "c", Some("t"), None).await.unwrap().external_group);
+        drop(read);
+
+        let (sync, app) = fixture_streams(d.store.clone(), owner, None);
+        d.sync = Some(sync);
+        Arc::get_mut(&mut d.engine).unwrap().ports = Arc::new(ports);
+        let mut frames = sse_frames(app).await;
+        assert!(frames.next().await.unwrap().unwrap().starts_with(b"id: "));
+        d.process(&run, RunEvent::Message(Frame {
+            v: VERSION,
+            run: run.id.clone(),
+            generation: run.generation as u64,
+            seq: 2,
+            request_id: None,
+            message: Message::TextDelta { offset: 0, text: "private reply".into() },
+        }), &call()).await.unwrap();
+        let frame = timeout(Duration::from_secs(2), frames.next()).await.unwrap().unwrap().unwrap();
+        assert!(frame.starts_with(b"event: delta\n"));
+        assert!(String::from_utf8_lossy(&frame).contains("private reply"));
+    }).await;
+}
