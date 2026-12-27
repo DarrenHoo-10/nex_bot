@@ -1183,11 +1183,12 @@ fn mobile_device_subtitle(masks: &Masks, raw: &str, device_id: Option<&str>) -> 
     {
         return None;
     }
-    let without_local = if raw.len() >= 6 && raw[raw.len() - 6..].eq_ignore_ascii_case(".local") {
-        raw[..raw.len() - 6].trim()
-    } else {
-        raw
-    };
+    let without_local =
+        if raw.len() >= 6 && raw.as_bytes()[raw.len() - 6..].eq_ignore_ascii_case(b".local") {
+            raw[..raw.len() - 6].trim()
+        } else {
+            raw
+        };
     if without_local.is_empty()
         || FQDN.find(without_local).is_some()
         || uuid::Uuid::parse_str(without_local).is_ok()
@@ -1855,6 +1856,19 @@ mod tests {
             mobile_device_subtitle(&masks, "Office MacBook.local", None).as_deref(),
             Some("Office MacBook")
         );
+        for (input, expected) in [
+            ("开发机1", Some("开发机1")),
+            ("我的iPad", Some("我的iPad")),
+            ("办公室iMac", Some("办公室iMac")),
+            ("开发机1.local", Some("开发机1")),
+            ("办公电脑.LOCAL", Some("办公电脑")),
+        ] {
+            assert_eq!(
+                mobile_device_subtitle(&masks, input, None).as_deref(),
+                expected,
+                "{input}"
+            );
+        }
 
         // 2. extra["secret"] == true suppresses card summary even on non-secret kind/tool.
         assert_eq!(
