@@ -1636,9 +1636,26 @@ impl crate::domains::cli_sessions::Resources for LocalImages {
                         wid: ctx.wid(),
                         target: Target::Workspace,
                     },
-                    version: n as i64,
-                    principal: "local-owner".into(),
+                    version: expires,
+                    principal: format!("cli_image:{digest}"),
                 };
+                assert_eq!(kind, "cli_image");
+                assert!(
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                );
+                if let Ok(old) = tx.resource_route(kind, &digest).await {
+                    if old.destination != resource.destination
+                        || old.principal != resource.principal
+                    {
+                        return Err(CoreError::Forbidden);
+                    }
+                    if old.version >= expires {
+                        return Ok(());
+                    }
+                }
                 tx.register_resource(kind, &digest, &resource, expires)
                     .await?;
                 tx.commit().await?;
@@ -1666,6 +1683,13 @@ impl crate::domains::cli_sessions::Resources for LocalImages {
             if let Some((edge, auth)) = &self.edge {
                 let fence = auth.claim(edge, c).await?;
                 let mut tx = edge.write(auth, &fence).await?;
+                let old = tx.resource_route("cli_image", &digest).await?;
+                if old.destination.wid != ctx.wid()
+                    || old.destination.target != core_wire::internal::Target::Workspace
+                    || old.principal != format!("cli_image:{digest}")
+                {
+                    return Err(CoreError::Forbidden);
+                }
                 tx.revoke_resource("cli_image", &digest, ctx.wid()).await?;
                 tx.commit().await?;
             }

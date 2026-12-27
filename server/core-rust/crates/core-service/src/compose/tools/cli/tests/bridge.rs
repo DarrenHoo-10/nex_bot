@@ -233,3 +233,36 @@ async fn lost_membership_during_registration_never_opens_private_copy() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn signed_image_registration_uses_verified_expiry_and_one_workspace_digest() {
+    use crate::domains::cli_sessions::Resources;
+    isolated(|db|async move{
+        let wid:Uuid=sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1").bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        let workspace=db.other.clone();
+        let h=Harness::with_store(db,workspace,wid).await;
+        let edge=h.db.edge_store().await;
+        let auth=core_store::test_support::workspace(h.db.wid,1).0;
+        let resources=Arc::new(LocalImages{edge:Some((edge.clone(),auth.clone())),..Default::default()});
+        h.hub.bind_files(crate::domains::cli_sessions::Files::new(resources.clone(),&[7;32]).unwrap()).unwrap();
+        let id=Uuid::new_v4().to_string();
+        let digest=hash(&id);
+        let key=crate::domains::attachments::oss::ImageTickets::new(&[7;32]).unwrap();
+        let issued=now_ms()-120000;
+        let args=|ticket:&str|json!({"text":format!("![image](https://media.invalid/api/cli-agents/images/{id}?ticket={ticket})")});
+        for invalid in [key.issue(&id,issued-3600000),key.issue("other",issued),"bad".into()]{
+            assert!(matches!(h.hub.register_images(&args(&invalid)).await,Err(CoreError::Forbidden)));
+        }
+        assert_eq!(resources.count.load(Ordering::SeqCst),0);
+        for delta in [0,30000,0]{
+            h.hub.register_images(&args(&key.issue(&id,issued+delta))).await.unwrap();
+        }
+        let row=edge.read(&auth).await.unwrap().resource_route("cli_image",&digest).await.unwrap();
+        assert_eq!(row.destination.wid,wid);
+        assert!(row.principal==format!("cli_image:{digest}"));
+        assert_eq!(row.version,issued+30000+3600000);
+        let other=core_store::test_support::workspace(Uuid::new_v4(),1).0;
+        assert!(resources.revoke_image(&other,digest.clone(),&call()).await.is_err());
+        assert!(edge.read(&auth).await.unwrap().resource_route("cli_image",&digest).await.is_ok());
+    }).await;
+}

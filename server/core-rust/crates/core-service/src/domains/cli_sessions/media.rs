@@ -526,25 +526,41 @@ impl Hub {
     }
 
     pub(crate) async fn register_images(&self, args: &Value) -> Result<()> {
-        let Some(text) = args["text"].as_str().filter(|s| s.contains("?ticket=")) else {
+        let Some(text) = args["text"]
+            .as_str()
+            .filter(|s| s.contains("/api/cli-agents/images/") && s.contains("?ticket="))
+        else {
             return Ok(());
         };
-        let re =
-            Regex::new(r"/api/cli-agents/images/([0-9a-f-]{36})\?ticket=([0-9]{13}\.[0-9a-f]{64})")
-                .map_err(|_| CoreError::Internal)?;
+        let f = self.files()?;
+        let re = Regex::new(r"/api/cli-agents/images/([0-9a-f-]{36})\?ticket=([^)\s]*)")
+            .map_err(|_| CoreError::Internal)?;
+        let mut routes = HashMap::new();
+        let mut first_expiry = i64::MAX;
         for m in re.captures_iter(text) {
-            let f = self.files()?;
-            if verify(&f.signing, &m[1], &m[2], now_ms()).is_ok() {
-                f.resources
-                    .register(
-                        &self.0.job,
-                        "cli_image",
-                        hash(&m[1]),
-                        now_ms() + 3600000,
-                        &self.call(),
-                    )
-                    .await?
+            let id = m.get(1).ok_or(CoreError::Invalid)?.as_str();
+            let ticket = &m[2];
+            verify(&f.signing, id, ticket, now_ms())?;
+            let expires = ticket
+                .split_once('.')
+                .and_then(|(ts, _)| ts.parse::<i64>().ok())
+                .ok_or(CoreError::Forbidden)?;
+            first_expiry = first_expiry.min(expires);
+            routes
+                .entry(id)
+                .and_modify(|n: &mut i64| *n = (*n).max(expires))
+                .or_insert(expires);
+        }
+        for (&id, &expires) in &routes {
+            if expires <= now_ms() {
+                return Err(CoreError::Forbidden);
             }
+            f.resources
+                .register(&self.0.job, "cli_image", hash(id), expires, &self.call())
+                .await?;
+        }
+        if first_expiry <= now_ms() {
+            return Err(CoreError::Forbidden);
         }
         Ok(())
     }
