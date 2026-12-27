@@ -226,3 +226,9 @@ REVOKE EXECUTE ON FUNCTION app.group_join(),app.group_bot_inactive(),app.group_c
 -- native_groups.lead_bot_id and group_members.bot_id -> bots.id
 -- group_conversations.bot_id -> bots.id and conversation_id -> conversations.id
 -- D22 cursor join/leave and D23 dispatch decisions via transaction ports. Do not FK ext:* task ids or retained CLI labels.
+
+-- D07 history keeps an indexed execution key even after group deletion.
+CREATE TRIGGER chat_group_origin AFTER INSERT OR UPDATE OF task_id,execution ON app.group_task_origins
+  FOR EACH ROW WHEN (NEW.execution=1) EXECUTE FUNCTION app.chat_track_execution();
+CREATE TRIGGER chat_group_delivery AFTER INSERT OR UPDATE OF task_id ON app.group_deliveries
+  FOR EACH ROW WHEN (NEW.task_id IS NOT NULL) EXECUTE FUNCTION app.chat_track_execution();

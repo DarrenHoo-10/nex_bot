@@ -662,6 +662,9 @@ pub(crate) async fn import_sessions(
         .fetch_optional(&mut *tx)
         .await?;
         let Some((runtime, conv, seq, removed, private)) = next else {
+            // The import may copy group rows before their tasks. Preserve
+            // dissolved groups and derived sessions even in that order.
+            legacy.groups.remember(&mut tx).await?;
             // Keep the verified copy intact on resume. Imported tombstones
             // fence their taskless copies before the first runtime read.
             sqlx::query("INSERT INTO app.chat_transcript_erase SELECT * FROM app.chat_transcript_stale ON CONFLICT DO NOTHING")

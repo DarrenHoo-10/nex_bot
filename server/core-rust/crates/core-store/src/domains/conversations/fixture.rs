@@ -97,3 +97,68 @@ impl Hooks<PgRead, PgWrite> for Local {
         Box::pin(async move { Ok(()) })
     }
 }
+
+/// Same synthetic workspace for the importer and runtime plan checks.
+/// Generate large sets through the restricted import writer in short pages.
+pub async fn skew(db: &crate::postgres::fixture::Database) {
+    use sqlx::Executor;
+    db.phase("IMPORTING").await;
+    let mut batch = None::<Uuid>;
+    let sql = include_str!("../../../../../fixtures/D07/skew.sql");
+    for (i, section) in sql.split("-- page ").enumerate() {
+        let (size, statement) = if i == 0 {
+            (1, section)
+        } else {
+            let (size, statement) = section.split_once('\n').unwrap();
+            (size.trim().parse::<i32>().unwrap(), statement)
+        };
+        for first in (1..=size).step_by(2500) {
+            let mut tx = db.import.begin().await.unwrap();
+            sqlx::query("SELECT set_config('app.wid',$1,true)")
+                .bind(db.wid.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let id = if let Some(id) = batch {
+                id
+            } else {
+                let id: Uuid = sqlx::query_scalar(
+                    "SELECT control.start_batch(decode(repeat('ab',32),'hex'),'skew')",
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                batch = Some(id);
+                id
+            };
+            sqlx::query("SELECT control.bind_batch($1)")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let page = statement
+                .replace("@start", &first.to_string())
+                .replace("@end", &(first + 2499).min(size).to_string());
+            tx.execute(page.as_str()).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+    }
+    for table in [
+        "tasks",
+        "message",
+        "conversations",
+        "conversation_inputs",
+        "session_event",
+        "group_task_origins",
+        "group_deliveries",
+        "chat_group_executions",
+        "context_checkpoints",
+        "assistant_conversations",
+        "group_messages",
+    ] {
+        sqlx::query(&format!("ANALYZE app.{table}"))
+            .execute(&db.admin)
+            .await
+            .unwrap();
+    }
+}

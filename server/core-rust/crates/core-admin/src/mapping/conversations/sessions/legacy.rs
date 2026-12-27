@@ -100,6 +100,18 @@ impl Groups {
         Ok(groups)
     }
 
+    pub async fn remember(&self, conn: &mut PgConnection) -> Result<()> {
+        let ids: Vec<_> = self.sessions.keys().collect();
+        sqlx::query(
+            "INSERT INTO app.chat_group_executions
+            SELECT app.current_wid(),unnest($1::text[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(ids)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     pub fn scope(&self, conv: &str, private: bool, cleanup: bool, removed: bool) -> Scope {
         let ids = self.sessions.get(conv);
         let missing = ids.is_some_and(|all| {
