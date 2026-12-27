@@ -7,6 +7,8 @@ pub use channels::{ChannelKeys, Shared};
 pub mod admission;
 mod legacy;
 #[cfg(test)]
+mod regression;
+#[cfg(test)]
 mod routing;
 mod runtime;
 mod summary;
@@ -100,7 +102,7 @@ const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 21] {
         domains::wecom::JOBS,
         domains::groups::JOBS,
         domains::cli_environment::JOBS,
-        domains::cli_sessions::JOBS.split_at(6).1.split_at(2).0,
+        domains::cli_sessions::QUEUE_JOBS,
         if finance { domains::finance::JOBS } else { &[] },
     ]
 }

@@ -52,7 +52,7 @@ impl FinanceEdge {
     }
 
     fn scope(&self, session: &Session, bot: &str) -> String {
-        hash(&json!([self.primary, session.id, session.version, bot]).to_string())
+        core_domain::domains::finance::proxy_scope(self.primary, session, bot)
     }
 
     /// D02 selects the credential once and supplies ProtectionLog::check.

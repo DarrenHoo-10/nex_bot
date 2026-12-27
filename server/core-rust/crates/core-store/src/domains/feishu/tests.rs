@@ -2479,7 +2479,7 @@ async fn private_socket_and_profile_results_are_generation_bound() {
         db.seed(&store, &ctx, &f, SEED).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let attempt = Uuid::new_v4();
-        tx.claim_private_socket("a", attempt).await.unwrap();
+        tx.claim_private_socket("a", attempt, false).await.unwrap();
         tx.feishu_queue_profile("bot").await.unwrap();
         let (connector, _, _, revision) = tx.feishu_claim_profile().await.unwrap().unwrap();
         tx.commit().await.unwrap();
@@ -2526,7 +2526,9 @@ async fn private_socket_and_profile_results_are_generation_bound() {
             Err(CoreError::Conflict)
         );
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.claim_private_socket("a", Uuid::new_v4()).await.unwrap();
+        tx.claim_private_socket("a", Uuid::new_v4(), false)
+            .await
+            .unwrap();
         tx.feishu_queue_profile("bot").await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(
@@ -2539,4 +2541,59 @@ async fn private_socket_and_profile_results_are_generation_bound() {
         );
     })
     .await
+}
+
+#[tokio::test]
+async fn private_dial_requires_a_live_lease_for_managed_apps_even_after_restart() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let claim = |leased| {
+            let store = &store;
+            let ctx = &ctx;
+            let f = &f;
+            async move {
+                let mut tx = store.write(ctx, f).await.unwrap();
+                tx.claim_private_socket("a", Uuid::new_v4(), leased).await
+            }
+        };
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.finance_receipts(wid,operation,attempt,claim_epoch,state,created_at)
+            VALUES(app.current_wid(),'channel:another:1:core',gen_random_uuid(),1,'unknown',1)",
+        )
+        .await;
+        claim(false).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.finance_receipts(wid,operation,attempt,claim_epoch,state,created_at)
+            VALUES(app.current_wid(),'channel:a:2:core',gen_random_uuid(),1,'sending',2)",
+        )
+        .await;
+        for state in ["sending", "unknown"] {
+            db.seed(&store,&ctx,&f,&format!("UPDATE app.finance_receipts SET state='{state}' WHERE effect_object='channel:a'")).await;
+            for lease in [false, true] {
+                assert_eq!(claim(lease).await, Err(CoreError::UnknownEffect));
+            }
+        }
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.finance_receipts SET state='sent' WHERE effect_object='channel:a'",
+        )
+        .await;
+        assert_eq!(claim(false).await, Err(CoreError::Forbidden));
+        claim(true).await.unwrap();
+        db.seed(&store,&ctx,&f,"DELETE FROM app.finance_receipts WHERE effect_object='channel:a';
+            INSERT INTO app.finance_closed VALUES(app.current_wid(),gen_random_uuid(),'channel:a:3:stock','unknown','cancelled',3)").await;
+        assert_eq!(claim(false).await, Err(CoreError::Forbidden));
+    }
+    isolated(scenario).await
 }

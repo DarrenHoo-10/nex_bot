@@ -154,6 +154,15 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     if matches!((&workspace,&node),(Endpoint::Unix(w),Endpoint::Unix(n)) if w==n) {
         return Err(CoreError::Invalid);
     }
+    let links = channels::links(
+        &c.legacy,
+        &node,
+        &keys[2],
+        &workspace,
+        c.primary,
+        c.workspace_epoch,
+        [&keys[0], &keys[1]],
+    )?;
     let network = Network::new(
         c.primary,
         c.workspace_epoch,
@@ -194,21 +203,6 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             events,
         },
     )?);
-    let address = match &workspace {
-        Endpoint::Loopback(addr) => addr.to_string(),
-        #[cfg(unix)]
-        Endpoint::Unix(path) => path.to_str().ok_or(CoreError::Invalid)?.to_owned(),
-    };
-    let feishu_link = core_domain::domains::shared_feishu::Link::new(
-        core_wire::internal::RouteTarget {
-            wid: c.primary,
-            target: core_wire::internal::Target::Workspace,
-        },
-        c.workspace_epoch,
-        keys[0].clone(),
-        keys[1].clone(),
-        &address,
-    )?;
     let speech = speech::gate(
         &c.origin,
         workspace,
@@ -220,7 +214,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     let (public, internal) = channels::install(
         gateway,
         shutdown,
-        feishu_link,
+        links,
         core_domain::legacy_crypto::WorkspaceCipher::from_root(&*root, None)?,
         c.shared_feishu,
     )?;

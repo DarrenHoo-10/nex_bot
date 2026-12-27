@@ -366,7 +366,7 @@ impl Gateway {
         }
         Ok(())
     }
-    pub(super) async fn admit_legacy(&self, wid: Uuid) -> Result<()> {
+    pub(crate) async fn admit_legacy(&self, wid: Uuid) -> Result<()> {
         self.allow_legacy(wid).await?;
         self.read().await?.require_available(wid).await?;
         self.bindings.protection.check(&wid.to_string())

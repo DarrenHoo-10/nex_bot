@@ -29,6 +29,8 @@ use core_wire::{
 };
 use serde_json::{Value, json};
 
+mod shared;
+
 struct Folder(PathBuf);
 impl Drop for Folder {
     fn drop(&mut self) {

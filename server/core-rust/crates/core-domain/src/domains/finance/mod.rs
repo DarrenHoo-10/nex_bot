@@ -27,6 +27,11 @@ pub fn field(v: &Value, max: usize) -> Result<&str> {
 pub fn number(v: &Value) -> Option<i64> {
     v.as_i64().filter(|n| (0..=MAX).contains(n))
 }
+/// Scope carried by the signed proxy grant. Both sides must bind the
+/// same workspace, session generation and current finance assistant.
+pub fn proxy_scope(wid: Uuid, session: &crate::access::Session, bot: &str) -> String {
+    hash(&json!([wid, session.id, session.version, bot]).to_string())
+}
 pub fn scope(binding: &Value) -> String {
     hash(&canonical(
         &json!({"instanceId":binding["instance_id"],"issuer":binding["issuer"],"subject":binding["subject"]}),

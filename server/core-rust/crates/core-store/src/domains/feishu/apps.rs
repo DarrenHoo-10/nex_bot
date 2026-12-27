@@ -347,7 +347,14 @@ impl PgWrite {
         }
         Ok(())
     }
-    pub async fn claim_private_socket(&mut self, app: &str, attempt: Uuid) -> Result<()> {
+    pub async fn claim_private_socket(
+        &mut self,
+        app: &str,
+        attempt: Uuid,
+        leased: bool,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        self.admit_private_channel(app, leased).await?;
         self.lock_application_bot(Some(app), None).await?;
         let w = self.context().wid();
         if exec!(

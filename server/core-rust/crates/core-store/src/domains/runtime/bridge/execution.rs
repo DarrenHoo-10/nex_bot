@@ -332,7 +332,15 @@ impl Dependencies<PgWrite> for Workspace {
             let bridge = self.bridge();
             tx.settle_job(&bridge, &self.vault, task).await?;
             tx.settle_routine(&bridge, task).await?;
-            tx.todo_task_ended(task, None).await?;
+            // Follow-up turns may have no task link (or an owner link).
+            // The job owns settlement for the entire conversation.
+            let origin: Option<String> = val!(tx,
+                "SELECT (SELECT CASE WHEN j.id IS NOT NULL THEN 'job' ELSE l.origin END
+                 FROM app.tasks t
+                 LEFT JOIN app.agent_task_links l ON (l.wid,l.task_id,l.bot_id)=(t.wid,t.id,t.bot_id)
+                 LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id)=(t.wid,t.conversation_id)
+                 WHERE t.wid=app.current_wid() AND t.id=$1)", task);
+            tx.todo_task_ended(task, origin.as_deref()).await?;
             Ok(())
         })
     }
