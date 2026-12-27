@@ -349,3 +349,181 @@ async fn stopped_task_receipt_settles_once_without_reopening_the_task() {
     }
     isolated(run).await;
 }
+
+pub(super) async fn inject(tx: &mut PgWrite, op: &mut Operation) -> Result<()> {
+    let items = tx.vault_list("").await?;
+    let id = items["items"][0]["id"]
+        .as_str()
+        .ok_or(CoreError::NotFound)?;
+    let audit = Audit {
+        sink: Some("exec"),
+        ..Audit::app("bot:b", Some(&op.id))
+    };
+    let material = tx
+        .vault_resolve(&vault_key(), id, 1, &["field".into()], &audit)
+        .await?;
+    op.tool = "device.exec".into();
+    op.args = json!({"secretEnv":{"TOKEN":format!("{id}.field")}});
+    op.envelope = op.args.to_string();
+    op.digest = hash(&op.envelope);
+    op.secret = Some(json!({"env":{"TOKEN":material.field("field").unwrap()}}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleting_during_execution_keeps_injected_masks_until_settlement() {
+    isolated(|db| injected_result(db, false, false, false)).await;
+}
+
+#[tokio::test]
+async fn editing_during_execution_masks_both_the_new_and_injected_value() {
+    isolated(|db| injected_result(db, true, false, false)).await;
+}
+
+#[tokio::test]
+async fn restarting_after_edit_discards_the_unrecoverable_result() {
+    isolated(|db| injected_result(db, true, true, false)).await;
+}
+
+#[tokio::test]
+async fn restarting_after_delete_recovers_even_legacy_soft_deleted_fields() {
+    isolated(|db| injected_result(db, false, true, false)).await;
+    isolated(|db| injected_result(db, false, true, true)).await;
+}
+
+async fn injected_result(db: Database, edit: bool, restart: bool, legacy: bool) {
+    use core_store::domains::vault::Edit;
+    let (ctx, _) = workspace(db.wid, 1);
+    let mut store = db.store().await;
+    let mut f = ctx.claim(&store, &call()).await.unwrap();
+    db.seed(&store, &ctx, &f, SEED).await;
+    let original = "fixture-dispatch-canary";
+    let newer = "fixture-replaced-canary";
+    let item = add_mask(&store, &ctx, &f, original).await;
+    let machine = "e".repeat(64);
+    let mut tx = store.write(&ctx, &f).await.unwrap();
+    let link = attach(&mut tx, &machine).await;
+    let mut h = hello();
+    h["identity"]["supported"] = json!(["device.exec", "secret-material"]);
+    tx.device_hello(&link, &Hello::parse(&h, false, false).unwrap())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (mut c, mut frames) = connection(link);
+    let mut app = device_app(&store, &ctx, &c.link.device);
+    let digest = {
+        let g = app.service::<Gateway>().unwrap();
+        g.links
+            .lock()
+            .unwrap()
+            .insert(c.link.device.clone(), c.clone());
+        let op = call();
+        let frame = tokio::select! {
+            outbound=frames.recv()=>outbound.unwrap(),
+            _=Gateway::execute(&app,&ctx,&f,"injected",&c.link.device,&op)=>panic!("call was not dispatched"),
+        };
+        let command: Value = serde_json::from_str(frame.frame.to_text().unwrap()).unwrap();
+        assert!(command["secretMaterial"]["env"]["TOKEN"] == original);
+        assert_eq!(g.injections.lock().unwrap().len(), 1);
+        command["argumentHash"].as_str().unwrap().to_owned()
+    };
+    db.seed(&store, &ctx, &f, TOOL).await;
+    db.seed(&store,&ctx,&f,&format!("UPDATE app.tool_calls SET arguments_json='{{\"secretEnv\":{{\"TOKEN\":\"{item}.field\"}}}}'")).await;
+    if legacy {
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.device_dispatch SET mask_refs=NULL",
+        )
+        .await;
+    }
+    let mut tx = store.write(&ctx, &f).await.unwrap();
+    tx.vault_edit(
+        &vault_key(),
+        &item,
+        if edit { Edit::Patch } else { Edit::Delete },
+        &json!({"expectedVersion":1,"values":{"field":newer}}),
+        &Audit::app("test", None),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    if restart {
+        drop(app);
+        sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE boot IS NOT NULL")
+            .execute(&db.admin).await.unwrap();
+        store = db.fresh_store().await;
+        f = ctx.claim(&store, &call()).await.unwrap();
+        app = device_app(&store, &ctx, &c.link.device);
+        let g = app.service::<Gateway>().unwrap();
+        assert!(g.injections.lock().unwrap().is_empty());
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.sweep_devices(true, g.ports.runtime.as_ref())
+            .await
+            .unwrap();
+        c = connection(attach(&mut tx, &machine).await).0;
+        tx.commit().await.unwrap();
+    }
+    let body =
+        json!({"text": if edit {format!("{original} {newer}")} else {original.into()}, "masked":3});
+    let proof = ReceiptProof {
+        id: "injected",
+        device: &c.link.device,
+        digest: &digest,
+        wire_hash: &hash(&body.to_string()),
+        failed: false,
+    };
+    let g = app.service::<Gateway>().unwrap();
+    for _ in 0..2 {
+        dcp::register_device_result(
+            &app,
+            &ctx,
+            &f,
+            &c.link,
+            &proof,
+            body.clone(),
+            g.ports.runtime.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(g.injections.lock().unwrap().is_empty());
+    }
+    let saved = store
+        .read(&ctx)
+        .await
+        .unwrap()
+        .device_call_result(&owner(), &c.link.device, "injected")
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = if edit && restart {
+        json!("结果含已失效的密钥，未保存")
+    } else if edit {
+        json!({"text":"[已隐藏] [已隐藏]","masked":5})
+    } else {
+        json!({"text":"[已隐藏]","masked":4})
+    };
+    // Never include plaintext or a raw result in failure output.
+    assert!(saved == expected.to_string());
+    for table in [
+        "device_dispatch",
+        "device_calls",
+        "tool_calls",
+        "sync_event",
+        "outbox",
+        "vault_events",
+        "device_receipt_reviews",
+    ] {
+        let leaked: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT FROM app.{table} x
+            WHERE strpos(to_jsonb(x)::text,$1)>0 OR strpos(to_jsonb(x)::text,$2)>0)"
+        ))
+        .bind(original)
+        .bind(newer)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(!leaked, "unexpected plaintext in {table}");
+    }
+}

@@ -687,12 +687,26 @@ pub(super) async fn register_device_result(
 ) -> Result<ReceiptStatus> {
     let store = app.store()?;
     let key = app.service::<core_domain::domains::vault::VaultKey>()?;
+    let gateway = app.service::<Gateway>()?;
+    let cache_key = InjectionKey(
+        ctx.wid(),
+        proof.device.into(),
+        proof.id.into(),
+        proof.digest.into(),
+    );
+    let injected = gateway
+        .injections
+        .lock()
+        .map_err(|_| CoreError::Internal)?
+        .get(&cache_key)
+        .cloned();
     let raw = Arc::new(raw);
-    for pass in 0..2 {
+    for pass in 0..=3 {
         let masks = {
             let mut read = store.read(ctx).await?;
             read.check_device_connection(link).await?;
-            read.device_masks(&key).await?
+            read.device_call_masks(&key, proof, injected.as_deref())
+                .await?
         };
         let input = raw.clone();
         let result = tokio::task::spawn_blocking(move || masks.prepare(&input))
@@ -706,7 +720,7 @@ pub(super) async fn register_device_result(
         };
         let outcome = store.register_result(ctx, fence, &receipt).await;
         // A vault edit invalidates only the CPU work, never the original call.
-        if pass == 0
+        if pass < 3
             && matches!(
                 outcome,
                 Err(CoreError::Vault {
@@ -716,6 +730,13 @@ pub(super) async fn register_device_result(
             )
         {
             continue;
+        }
+        if outcome.is_ok() && injected.is_some() {
+            gateway
+                .injections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&cache_key);
         }
         return outcome;
     }
@@ -872,15 +893,21 @@ impl Gateway {
                 return Err(CoreError::InputMismatch);
             }
             let at = tx.begin_device_call(&c.link, &attempt, &op).await?;
+            let injection = if op.secret.is_some() {
+                let key = app.service::<core_domain::domains::vault::VaultKey>()?;
+                Some(tx.capture_device_injection(&op, &key).await?)
+            } else {
+                None
+            };
             call.check()?;
             if !c.ready() {
                 return Err(CoreError::Busy);
             }
             tx.commit().await?;
-            Ok((at, op))
+            Ok((at, op, injection))
         }
         .await;
-        let (at, op) = match started {
+        let (at, mut op, injection) = match started {
             Ok(op) => op,
             Err(error) => {
                 // Compare the attempt and state: a lost COMMIT reply may
@@ -925,8 +952,35 @@ impl Gateway {
             tx.commit().await?;
             return Err(admission.err().unwrap_or(CoreError::Busy));
         }
+        let frame = Message::Text(
+            serde_json::to_string(&cmd)
+                .map_err(|_| CoreError::Internal)?
+                .into(),
+        );
+        // The queue and the zeroizing mask cache own the remaining copies.
+        if let Some(mut secret) = op.secret.take() {
+            use zeroize::Zeroize;
+            let mut todo = vec![&mut secret];
+            while let Some(v) = todo.pop() {
+                match v {
+                    Value::String(s) => s.zeroize(),
+                    Value::Object(o) => todo.extend(o.values_mut()),
+                    Value::Array(a) => todo.extend(a),
+                    _ => {}
+                }
+            }
+        }
+        // Install before the frame becomes visible to the writer. Timeouts,
+        // stops and disconnects leave it in place until a receipt or review.
+        if let Some(injection) = injection {
+            let cache_key = InjectionKey(ctx.wid(), device.into(), id.into(), op.digest.clone());
+            g.injections
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, Arc::new(injection));
+        }
         slot.send(Outbound {
-            frame: message(json!(cmd)),
+            frame,
             _order: Some(order),
         });
         {

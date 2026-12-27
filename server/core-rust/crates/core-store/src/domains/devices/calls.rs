@@ -93,10 +93,10 @@ impl PgWrite {
     }
     async fn save_proof(&mut self, link: &Link, op: &Operation) -> Result<()> {
         let f = self.fence().clone();
-        sqlx::query("INSERT INTO app.device_dispatch(wid,id,device_id,credential_id,connection,cut_id,cut_epoch,owner_epoch,task_id,conversation_id,tool,operation,argument_hash,read_only)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)")
+        sqlx::query("INSERT INTO app.device_dispatch(wid,id,device_id,credential_id,connection,cut_id,cut_epoch,owner_epoch,task_id,conversation_id,tool,operation,argument_hash,read_only,mask_refs)
+ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,CASE WHEN $15 THEN '[]'::jsonb END)")
  .bind(f.wid()).bind(&op.id).bind(&link.device).bind(&link.credential).bind(link.socket).bind(f.cut_id()).bind(f.cut_epoch() as i64).bind(f.epoch() as i64)
- .bind(&op.task).bind(&op.conversation).bind(&op.tool).bind(op.operation()).bind(&op.digest).bind(op.read_only()).execute(self.connection()).await.map_err(db_error)?;
+ .bind(&op.task).bind(&op.conversation).bind(&op.tool).bind(op.operation()).bind(&op.digest).bind(op.read_only()).bind(op.secret.is_some()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn screen_conflict(
@@ -450,7 +450,7 @@ impl PgWrite {
         result: &PreparedDeviceResult,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<ReceiptStatus> {
-        result.verify(self).await?;
+        result.verify(self, proof).await?;
         self.guard_connection(link).await?;
         let f = self.fence().clone();
         if link.device != proof.device {
@@ -569,7 +569,10 @@ impl PgWrite {
                 };
             }
             let stored: String = row.try_get("result_hash").map_err(db_error)?;
-            if stored != proof.wire_hash && stored != result.digest {
+            if stored != proof.wire_hash
+                && stored != result.digest
+                && result.legacy_digest.as_ref() != Some(&stored)
+            {
                 return Err(CoreError::Conflict);
             }
             return Ok(ReceiptStatus::Duplicate);

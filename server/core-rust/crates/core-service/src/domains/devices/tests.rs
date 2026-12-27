@@ -84,8 +84,14 @@ impl Runtime<PgWrite> for Fixture {
     fn task_label<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, String> {
         Box::pin(async move { Ok(id.into()) })
     }
-    fn prepare<'a>(&'a self, _: &'a mut PgWrite, id: &'a str) -> Pending<'a, Operation> {
-        self.operation(id)
+    fn prepare<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, Operation> {
+        Box::pin(async move {
+            let mut op = self.operation(id).await?;
+            if id == "injected" {
+                result_tests::inject(tx, &mut op).await?;
+            }
+            Ok(op)
+        })
     }
     fn settle<'a>(
         &'a self,
@@ -1351,6 +1357,33 @@ async fn rotate_and_replay_before_sweep_and_after_legacy_import() {
         );
         assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
         tx.commit().await.unwrap();
+
+        // A pre-counter import may have hashed the masked object without
+        // the counter. It still gets the same ACK, never a second settle.
+        let old = hash(r#"{"2":1,"10":2,"z":0,"private":"[已隐藏]"}"#);
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &format!("UPDATE app.device_calls SET result_hash='{old}' WHERE id='op'"),
+        )
+        .await;
+        let app = device_app(&store, &ctx, &fresh.device);
+        assert_eq!(
+            dcp::register_device_result(
+                &app,
+                &ctx,
+                &f,
+                &fresh,
+                &proof,
+                json!({"z":-0.0,"10":2,"2":1.0,"private":"redact"}),
+                &fixture
+            )
+            .await
+            .unwrap(),
+            ReceiptStatus::Duplicate
+        );
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
     }
     isolated(run).await
 }

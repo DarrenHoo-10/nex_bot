@@ -1,4 +1,6 @@
 mod protocol;
+mod references;
+pub use references::device_secret_refs;
 pub mod review;
 pub mod upgrade_state;
 use crate::{access::WorkspaceContext, domains::sync_push::Pending, ports::Call};

@@ -130,7 +130,12 @@ pub struct Gateway {
     waking: wake::Flights,
     preview: preview::Hub,
     directory_cursor: Mutex<String>,
+    // Survive socket replacement, but not a process restart.
+    injections: Mutex<HashMap<InjectionKey, Arc<core_store::domains::devices::DeviceInjection>>>,
 }
+#[derive(Hash, PartialEq, Eq)]
+struct InjectionKey(Uuid, String, String, String);
+
 // Keep the call's place until the single WebSocket writer dequeues it.
 // A priority stop may overtake other traffic, never the call it stops.
 struct Outbound {
@@ -207,7 +212,16 @@ impl Gateway {
             waking: Default::default(),
             preview: Default::default(),
             directory_cursor: Default::default(),
+            injections: Default::default(),
         }
+    }
+    fn forget_injection(&self, wid: Uuid, device: &str, call: Option<&str>) {
+        self.injections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|InjectionKey(w, d, id, _), _| {
+                *w != wid || d != device || call.is_some_and(|c| id != c)
+            });
     }
     fn connection(&self, id: &str) -> Option<Arc<Connection>> {
         self.links
@@ -443,6 +457,9 @@ impl Request<'_> {
         tx.commit().await?;
         if let Some(reason) = reason {
             return Ok(json!({"ok":true,"revoked":false,"reason":reason}));
+        }
+        if !is_self_revoke(input) {
+            self.g.forget_injection(self.ctx.wid(), id, None);
         }
         // A socket may have finished installing while the revocation waited.
         // Re-read after commit, without terminating a later, valid re-pair.
@@ -818,6 +835,7 @@ impl Gateway {
         )
         .await?;
         tx.commit().await?;
+        gateway.forget_injection(ctx.wid(), &review.device, Some(&review.call));
         Ok(())
     }
 }
