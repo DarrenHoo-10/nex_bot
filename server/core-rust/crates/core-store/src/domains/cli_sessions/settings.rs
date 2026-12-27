@@ -64,7 +64,7 @@ impl<M> PgTx<M> {
         item: &str,
         c: &WorkspaceCipher,
     ) -> Result<Value> {
-        let s:String=sqlx::query_scalar("SELECT body FROM app.cli_agent_conversation WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2 UNION ALL SELECT body FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2 LIMIT 1")
+        let s:String=sqlx::query_scalar("SELECT body FROM app.cli_current_conversation WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2 UNION ALL SELECT body FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2 LIMIT 1")
  .bind(key).bind(item).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         c.decrypt_json(&s)
     }

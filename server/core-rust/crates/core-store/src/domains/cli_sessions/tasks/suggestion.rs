@@ -10,7 +10,7 @@ impl<M> PgTx<M> {
             .await?
             .pop()
             .ok_or(CoreError::NotFound)?;
-        let mut rows:Vec<String>=sqlx::query_scalar("SELECT body FROM app.cli_agent_conversation WHERE wid=app.current_wid() AND session_key=$1 ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 24")
+        let mut rows:Vec<String>=sqlx::query_scalar("SELECT body FROM app.cli_current_conversation WHERE wid=app.current_wid() AND session_key=$1 ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 24")
             .bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
         if rows.is_empty() {
             rows=sqlx::query_scalar("SELECT body FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 24")

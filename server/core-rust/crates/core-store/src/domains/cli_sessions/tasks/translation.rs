@@ -9,7 +9,7 @@ impl<M> PgTx<M> {
         item: &str,
         c: &WorkspaceCipher,
     ) -> Result<bool> {
-        for table in ["cli_agent_conversation", "cli_agent_items"] {
+        for table in ["cli_current_conversation", "cli_agent_items"] {
             let sql=format!("SELECT a.body,(s.state='running') FROM app.{table} a JOIN app.cli_agent_sessions s
               ON s.wid=a.wid AND s.key=a.session_key WHERE a.wid=app.current_wid() AND a.session_key=$1
               AND (a.seq,a.ts,a.legacy_seq)>=(SELECT seq,ts,legacy_seq FROM app.{table} WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2)

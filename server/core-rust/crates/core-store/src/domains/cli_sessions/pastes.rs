@@ -119,7 +119,7 @@ impl PgWrite {
                     continue;
                 };
                 if !bound {
-                    let n=sqlx::query("UPDATE app.cli_agent_pastes SET item_id=$2 WHERE wid=app.current_wid() AND session_key=$1 AND op_id=$3 AND item_id IS NULL AND NOT EXISTS (SELECT FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2 UNION ALL SELECT FROM app.cli_agent_conversation WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2)")
+                    let n=sqlx::query("UPDATE app.cli_agent_pastes SET item_id=$2 WHERE wid=app.current_wid() AND session_key=$1 AND op_id=$3 AND item_id IS NULL AND NOT EXISTS (SELECT FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2 UNION ALL SELECT FROM app.cli_current_conversation WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2)")
  .bind(key).bind(id).bind(op).execute(self.connection()).await.map_err(db_error)?;
                     if n.rows_affected() != 1 {
                         continue;
