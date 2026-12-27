@@ -177,7 +177,6 @@ fn unavailable() -> http::UnavailableRoutes {
         (routines::ROUTES, "D11 routines / D08 runtime"),
         (jobs::ROUTES, "D12 jobs / D08 runtime"),
         (groups::ROUTES, "D13 groups / D08 runtime"),
-        (attachments::ROUTES, "D14 attachments / D25 quota"),
         (dictation::ROUTES, "D05 dictation"),
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
@@ -201,20 +200,11 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
         "/api/todos",
-        "/api/attachments/{id}",
-        "/api/preview",
-        "/api/preview/raw",
         "/dcp/v1/connect",
     ] {
         map.remove(&(Method::GET, path));
     }
-    for path in [
-        "/api/todos/daily-panel",
-        "/api/preview/annotations",
-        "/api/preview/annotations/delete",
-    ] {
-        map.remove(&(Method::POST, path));
-    }
+    map.remove(&(Method::POST, "/api/todos/daily-panel"));
     // Only directory reads, limits, image selection and the operator
     // confirmation path are independent of D08 audit / D25 summaries.
     for path in [

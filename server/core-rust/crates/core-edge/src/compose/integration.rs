@@ -548,6 +548,14 @@ async fn scenario(db: Database, end: End) {
         assert_eq!(r.status(), 503, "{path}: {}", r.text().await.unwrap());
         assert!(r.text().await.unwrap().contains("D14"));
     }
+    let upload = post("/api/attachments")
+        .bearer_auth(token)
+        .json(&json!({"botId":"b","name":"one.txt","data":"YQ=="}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), 503);
+    assert!(upload.text().await.unwrap().contains("D25"));
     let list = get("/api/todos").bearer_auth(token).send().await.unwrap();
     assert_eq!(list.status(), 200);
     assert_eq!(list.json::<Value>().await.unwrap(), json!({"items":[]}));
@@ -626,7 +634,6 @@ async fn scenario(db: Database, end: End) {
         ("/api/todos/save", "D10"),
         ("/api/jobs/input", "D12"),
         ("/api/groups/list", "D13"),
-        ("/api/attachments", "D14"),
         ("/api/connections/save", "D15"),
     ] {
         let missing = post(path)

@@ -101,6 +101,10 @@ async fn action_names_are_ids_only_for_the_parameter_method() {
                     if template != Some(expected) {
                         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {action}");
                         assert!(!body.windows(3).any(|s| s == b"D22" || s == b"D14"));
+                    } else if expected == "/api/attachments/archive" {
+                        // D14 now rejects the empty upload in the JSON extractor.
+                        assert_eq!(status, StatusCode::BAD_REQUEST);
+                        assert!(!String::from_utf8_lossy(&body).contains("domain_unavailable"));
                     } else if expected == "/api/attachments/{id}" {
                         // The download handler runs. The synthetic context has
                         // no Files port, unlike a real composition.
@@ -108,12 +112,7 @@ async fn action_names_are_ids_only_for_the_parameter_method() {
                         assert!(!String::from_utf8_lossy(&body).contains("domain_unavailable"));
                     } else {
                         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method} {action}");
-                        let domain = if action.starts_with("/api/ext/") {
-                            "D22"
-                        } else {
-                            "D14"
-                        };
-                        assert!(String::from_utf8_lossy(&body).contains(domain));
+                        assert!(String::from_utf8_lossy(&body).contains("D22"));
                     }
                 }
             }

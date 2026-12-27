@@ -58,6 +58,33 @@ impl Pair<'_> {
         session: &str,
     ) {
         self.devices(user, db, wid).await;
+        self.fields(
+            user,
+            "GET",
+            "/api/attachments/notfound",
+            Value::Null,
+            400,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/attachments",
+            json!({"botId":"team","name":"empty.txt","data":""}),
+            400,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/attachments/archive",
+            json!({"botId":"team","uploadId":Uuid::new_v4(),"cancel":true}),
+            200,
+            &["/cancelled"],
+        )
+        .await;
         self.bots(user, db, wid).await;
         self.models(user).await;
         self.cli(user).await;

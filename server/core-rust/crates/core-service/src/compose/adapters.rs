@@ -12,6 +12,7 @@ use core_store::{
 };
 use serde_json::{Value, json};
 
+#[derive(Clone)]
 pub(super) struct Links {
     pub auth: Arc<WorkspaceAuth>,
     origin: String,
@@ -82,7 +83,11 @@ impl Links {
             phase = bots::Phase::parse(phase.next())?;
         }
         let cleaners = core_store::domains::bots::Cleaners::new(owners.into_iter().map(|owner| {
-            let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = self.clone();
+            let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = if owner == bots::CleanupOwner::D14 {
+                Arc::new(AttachmentCleaner(AttachmentLifecycle::new(self.clone())))
+            } else {
+                self.clone()
+            };
             (owner, cleaner)
         }))?;
         Ok(domains::bots::Bots {
@@ -225,20 +230,20 @@ impl files::References<PgRead, PgWrite> for Links {
             if row.session == session {
                 return Ok(true);
             }
-            Err(CoreError::MissingService)
+            Err(missing("D14 references / D10 D25 D27"))
         })
     }
     fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a files::Record) -> Pending<'a, bool> {
-        not_connected()
+        Box::pin(async { Err(missing("D14 references / D10 D25 D27")) })
     }
     fn cli_bytes<'a>(&'a self, _: &'a mut PgWrite) -> Pending<'a, i64> {
-        not_connected()
+        Box::pin(async { Err(missing("D14 attachments / D25 quota")) })
     }
     fn cli_object<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
-        not_connected()
+        Box::pin(async { Err(missing("D14 objects / D25 quota")) })
     }
     fn tool<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<files::Tool>> {
-        not_connected()
+        Box::pin(async { Err(missing("D14 tools / D08 runtime")) })
     }
     fn snapshot<'a>(
         &'a self,
@@ -246,7 +251,7 @@ impl files::References<PgRead, PgWrite> for Links {
         _: Option<&'a str>,
         _: &'a str,
     ) -> Pending<'a, Option<files::Snapshot>> {
-        not_connected()
+        Box::pin(async { Err(missing("D14 preview / D08 runtime")) })
     }
 }
 // D02 authorizes projected sessions and D06 owns model reassignment.
@@ -273,14 +278,46 @@ pub(super) fn not_connected<'a, T: Send + 'a>() -> Pending<'a, T> {
     Box::pin(async { Err(CoreError::MissingService) })
 }
 
-impl<T> bots::AttachmentStatus<T> for Links {
+use core_store::{
+    domains::attachments::{AttachmentLifecycle, AttachmentProgress},
+    postgres::PgTx,
+};
+struct AttachmentCleaner(AttachmentLifecycle);
+impl bots::Cleaner<PgWrite> for AttachmentCleaner {
+    fn clean<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        page: bots::Cleanup<'a>,
+    ) -> Pending<'a, bots::Page> {
+        Box::pin(async move {
+            Ok(bots::Page {
+                next: self.0.clean(tx, page).await?,
+            })
+        })
+    }
+    fn verify<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        operation: &'a str,
+        bot: &'a str,
+    ) -> Pending<'a, bool> {
+        Box::pin(self.0.verify(tx, operation, bot))
+    }
+}
+impl<M: Send> bots::AttachmentStatus<PgTx<M>> for Links {
     fn attachment_status<'a>(
         &'a self,
-        _: &'a mut T,
-        _: &'a str,
-        _: &'a str,
+        tx: &'a mut PgTx<M>,
+        operation: &'a str,
+        bot: &'a str,
     ) -> Pending<'a, bots::AttachmentState> {
-        Box::pin(async { Err(missing("D14 attachment status")) })
+        Box::pin(async move {
+            Ok(match tx.attachment_progress(operation, bot).await? {
+                AttachmentProgress::Complete => bots::AttachmentState::Complete,
+                AttachmentProgress::NeedsRetry => bots::AttachmentState::NeedsRetry,
+                AttachmentProgress::Pending => bots::AttachmentState::Pending,
+            })
+        })
     }
 }
 impl bots::ReadLinks<PgRead> for Links {
@@ -373,11 +410,15 @@ impl bots::Links<PgWrite> for Links {
     }
     fn reserve_object<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a str,
+        tx: &'a mut PgWrite,
+        key: &'a str,
+        token: &'a str,
     ) -> Pending<'a, bool> {
-        not_connected()
+        Box::pin(async move {
+            AttachmentLifecycle::new(Arc::new(self.clone()))
+                .reserve_object(tx, key, token)
+                .await
+        })
     }
 }
 impl bots::Cleaner<PgWrite> for Links {

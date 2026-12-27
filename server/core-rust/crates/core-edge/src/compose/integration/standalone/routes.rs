@@ -239,10 +239,11 @@ impl Programs {
             ("GET", "/api/finance/models"),
             ("GET", "/api/jobs/detail"),
             ("GET", "/api/routines/occurrence"),
-            ("POST", "/api/attachments/archive"),
         ] {
             pair.compare(method, path, owner, 503).await;
         }
+        pair.compare("POST", "/api/attachments/archive", owner, 400)
+            .await;
         pair.compare("GET", "/api/cli-agents/accounts", owner, 400)
             .await;
         // Use a paired, local-only Bot on the old server. The G fixture has
