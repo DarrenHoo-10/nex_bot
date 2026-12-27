@@ -24,8 +24,8 @@ pub(super) async fn settle(
         Principal::Device(device) if device == proof.device => None,
         _ => return Err(CoreError::NotFound),
     };
-    // Never interpret an unauthorized, forgotten or pruned tool as a
-    // device-only operation. The latter must have its own verified dispatch.
+    // Every device call has a tool parent (cross_device_calls_id).
+    // A missing or inaccessible parent cannot authorize settlement.
     let row: Option<(String,)> = get!(tx,
         "SELECT c.status
          FROM app.tool_calls c
@@ -41,22 +41,7 @@ pub(super) async fn settle(
              AND (p.task_id,p.conversation_id,p.device_id,p.argument_hash) IS DISTINCT FROM
                  (c.task_id,c.conversation_id,c.target_id,c.argument_hash))
          FOR UPDATE OF c",proof.id,proof.device,proof.digest,owner.as_deref());
-    let Some((status,)) = row else {
-        let native:bool=val!(tx,"SELECT EXISTS(
-             SELECT FROM app.device_calls d JOIN app.device_dispatch p USING(wid,id,device_id)
-             WHERE d.wid=app.current_wid() AND d.id=$1 AND d.device_id=$2 AND p.argument_hash=$3
-               AND d.status IN ('delivered','running','unknown') AND d.received_at IS NULL
-               AND ($4::text IS NULL OR d.owner_user_id=$4)
-               AND control.allowed(app.current_wid(),ARRAY['runtime'])
-               AND NOT EXISTS(SELECT FROM app.tool_calls c WHERE c.wid=d.wid AND c.id=d.id)
-               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=p.wid AND f.task_id=p.task_id))",
-               proof.id,proof.device,proof.digest,owner.as_deref());
-        return if native {
-            Ok(Settled::Kept)
-        } else {
-            Err(CoreError::NotFound)
-        };
-    };
+    let (status,) = row.ok_or(CoreError::NotFound)?;
     let outcome = if proof.failed {
         ToolOutcome::Failed
     } else {
