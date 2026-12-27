@@ -6,8 +6,9 @@ use crate::{
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::LazyLock};
 pub const DRAIN: &str = "groups.drain";
 pub const INACTIVE: &str = "群已归档或成员已离开";
 pub const NO_OPINIONS: &str = "暂无可汇总的发言";
@@ -73,6 +74,94 @@ pub fn prefix(s: &str, limit: usize) -> String {
             n <= limit
         })
         .collect()
+}
+/// Legacy `group-dispatch.ts` (`groupProgress` + `createGroupCard`):
+/// strip secrets, internal IDs, commands, code and paths when external members are present.
+pub fn dispatch_card_content(
+    raw: &str,
+    redacted: &str,
+    external: bool,
+    public_prose: impl FnOnce(&str) -> String,
+) -> String {
+    let shown = if external {
+        group_progress(raw, redacted, public_prose)
+    } else {
+        prefix(redacted.trim(), 80)
+    };
+    format!(
+        "开始：{}",
+        if shown.is_empty() {
+            "协作任务"
+        } else {
+            &shown
+        }
+    )
+}
+fn group_progress(raw: &str, redacted: &str, public_prose: impl FnOnce(&str) -> String) -> String {
+    static INTERNAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:requestId|dispatchId|sessionKey|diff --git|@@ |\bcli\.|\b(?:claude|codex|agy|zcode|pi):|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b)",
+        )
+        .expect("group progress filter")
+    });
+    static INLINE_CODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)`[^`\n]*(?:`|$)").expect("inline code"));
+    static LINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"!?\[([^\]\n]*)\]\([^)\n]*\)").expect("markdown link"));
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>\n]+>").expect("html tag"));
+    static PREFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*(?:#{1,6}|>+|[-+*]|\d+[.)])\s+").expect("prefix"));
+    static FLAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?:^|\s)--?[\w-]+(?:=\S+)?").expect("cli flag"));
+    static SLASH_WORD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"[^\s，。；、！？（）【】"'<>]+"#).expect("slash word"));
+    static DECOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[*_~#`>|\[\]]|（\s*）|\(\s*\)").expect("decor"));
+    static LEAD_PUNCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{P}").expect("punct"));
+    static BAD_PUNCT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\s[,，；;、：:！!?？.]|\p{P}\s*\p{P}").expect("bad punct"));
+    static TRAIL_PUNCT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\p{P}\s]+$").expect("trail punct"));
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw != redacted || crate::domains::approvals::sensitive(raw) {
+        return "已隐藏".into();
+    }
+    if INTERNAL.is_match(raw) {
+        return String::new();
+    }
+    let slice = prefix(raw, 4000);
+    let cleaned = public_prose(&slice);
+    let cleaned = INLINE_CODE.replace_all(&cleaned, " ");
+    let cleaned = LINK.replace_all(&cleaned, "$1");
+    let cleaned = TAG.replace_all(&cleaned, " ");
+    let cleaned = PREFIX.replace_all(&cleaned, "");
+    let cleaned = SLASH_WORD.replace_all(&cleaned, |m: &regex::Captures<'_>| {
+        if m[0].contains(['/', '\\']) {
+            " ".to_owned()
+        } else {
+            m[0].to_owned()
+        }
+    });
+    let cleaned = FLAG.replace_all(&cleaned, " ");
+    let cleaned = DECOR.replace_all(&cleaned, "");
+    for part in cleaned.split(['。', '！', '？', '\r', '\n']) {
+        let line = part
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if line.is_empty() || LEAD_PUNCT.is_match(&line) || BAD_PUNCT.is_match(&line) {
+            continue;
+        }
+        let clipped = prefix(&line, 60);
+        let clipped = TRAIL_PUNCT.replace(&clipped, "");
+        if clipped.chars().any(char::is_alphanumeric) {
+            return clipped.into_owned();
+        }
+    }
+    String::new()
 }
 pub struct Bot {
     pub name: String,

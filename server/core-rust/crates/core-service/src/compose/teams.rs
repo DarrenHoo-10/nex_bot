@@ -87,8 +87,8 @@ impl BotInputs<PgWrite> for Inputs {
             .await
         })
     }
-    fn group_card<'a>(&'a self, _: &'a mut PgWrite, _: &'a Value) -> InputRef<'a> {
-        Box::pin(async { Err(missing("D13 dispatch card")) })
+    fn group_card<'a>(&'a self, tx: &'a mut PgWrite, v: &'a Value) -> InputRef<'a> {
+        Box::pin(super::group_dispatch::group_card(&self.0, tx, v))
     }
     fn save_shot<'a>(
         &'a self,
@@ -128,7 +128,7 @@ impl BotInputs<PgWrite> for Inputs {
     fn answer<'a>(&'a self, tx: &'a mut PgWrite, v: &'a Value) -> InputRef<'a> {
         Box::pin(async move {
             if v["groupId"].is_string() {
-                return Err(missing("D13 dispatch answer"));
+                return super::group_dispatch::group_answer(&self.0, tx, v).await;
             }
             let session = sync_push::session(tx.context())?.to_owned();
             self.submit(

@@ -215,4 +215,130 @@ impl PgWrite {
         self.notify_on_commit(DRAIN);
         Ok(())
     }
+    /// D23 calls this inside `team_bot_tool` under the workflow lock to publish the public
+    /// dispatch card in the group timeline without setting `source_task` (which belongs to
+    /// the bot's settled reply).
+    pub async fn create_group_card(
+        &mut self,
+        svc: &Services<'_>,
+        group: &str,
+        root: &str,
+        bot: &str,
+        title: &str,
+    ) -> Result<String> {
+        trusted(self.context())?;
+        let now = self.group_lock().await?;
+        let wid = self.context().wid();
+        let r = self.room(svc.port, group).await?;
+        if r.archived() {
+            return Err(error(409, "群已归档"));
+        }
+        let member = r
+            .member(bot)
+            .filter(|m| !m.bot.external && r.lead.as_deref() == Some(bot))
+            .ok_or_else(|| error(403, "请交给本群负责助手操作"))?;
+        let active_root: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.group_roots WHERE wid=$1 AND id=$2 AND stopped=0)",
+        )
+        .bind(wid)
+        .bind(root)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !active_root {
+            return Err(invalid("接力已停止"));
+        }
+        let redacted = self.vault_redact(svc.key, title).await?;
+        let content = dispatch_card_content(title, &redacted, !r.outsiders().is_empty(), |s| {
+            svc.port.public_prose(s)
+        });
+        let id = Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,quote_id,route,note,source_task,created_at,return_pending)
+             VALUES($1,$2,$3,$4,$5,$6,$7,'[]',NULL,'quiet','',NULL,$8,0)",
+        )
+        .bind(wid)
+        .bind(&id)
+        .bind(group)
+        .bind(root)
+        .bind(bot)
+        .bind(&member.bot.name)
+        .bind(&content)
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        sqlx::query("UPDATE app.native_groups SET updated_at=$3 WHERE wid=$1 AND id=$2")
+            .bind(wid)
+            .bind(group)
+            .bind(now)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(id)
+    }
+    /// D23 calls this inside `team_bot_command("decide")` when answering a group dispatch.
+    /// Verifies the group, lead bot and quoted dispatch card are still live before delegating
+    /// to D13's owner `send` command.
+    pub async fn group_dispatch_answer(
+        &mut self,
+        svc: &Services<'_>,
+        group: &str,
+        bot: &str,
+        quote: &str,
+        client_id: &str,
+        answer: &str,
+    ) -> Result<String> {
+        self.lock_workflow().await?;
+        match self.context().principal() {
+            Principal::User(id) if id == "local-owner" => {
+                self.context().session().ok_or(CoreError::Unauthorized)?;
+            }
+            _ => return Err(error(403, "群聊不属于此账号")),
+        }
+        let unavailable = || error(409, "这段对话已经结束，请直接在对话里回复");
+        let r = match self.room(svc.port, group).await {
+            Ok(r) => r,
+            Err(e) if e == error(404, GROUP_MISSING) => return Err(unavailable()),
+            Err(e) => return Err(e),
+        };
+        if r.archived()
+            || r.lead.as_deref() != Some(bot)
+            || r.member(bot).is_none_or(|m| m.bot.external)
+        {
+            return Err(unavailable());
+        }
+        let card_live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT FROM app.native_groups g
+                JOIN app.group_messages m ON m.wid=g.wid AND m.group_id=g.id
+                WHERE g.wid=$1 AND g.id=$2 AND g.lead_bot_id=$3 AND g.archived=0
+                  AND m.id=$4 AND m.deleted_at IS NULL
+            )",
+        )
+        .bind(self.context().wid())
+        .bind(group)
+        .bind(bot)
+        .bind(quote)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !card_live {
+            return Err(unavailable());
+        }
+        let sent = self
+            .group_command(
+                svc,
+                "send",
+                &json!({
+                    "groupId": group,
+                    "mentions": [bot],
+                    "quoteId": quote,
+                    "clientId": client_id,
+                    "content": answer,
+                }),
+            )
+            .await?;
+        Ok(get(&sent, "id")?.to_owned())
+    }
 }

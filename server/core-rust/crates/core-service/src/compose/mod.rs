@@ -15,6 +15,7 @@ mod cli;
 mod devices;
 mod external;
 mod feishu_interaction;
+mod group_dispatch;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
