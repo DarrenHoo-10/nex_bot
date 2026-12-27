@@ -159,6 +159,25 @@ impl<M: Send> PgTx<M> {
 }
 
 impl PgRead {
+    /// Recheck one active dispatch on a post-commit lifecycle notification.
+    pub async fn device_injection_active(&mut self, link: &Link, call: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.device_calls c
+             JOIN app.device_dispatch p USING(wid,id,device_id)
+             WHERE c.wid=$1 AND c.id=$2 AND c.device_id=$3 AND p.connection=$4
+             AND c.status IN ('running','delivered') AND c.received_at IS NULL
+             AND NOT EXISTS (SELECT FROM app.bots b
+                WHERE b.wid=c.wid AND b.id=c.bot_id AND b.status IN ('archived','deleted')))",
+        )
+        .bind(self.context().wid())
+        .bind(call)
+        .bind(&link.device)
+        .bind(link.socket)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     #[cfg(feature = "test-support")]
     pub async fn device_masks(&mut self, key: &VaultKey) -> Result<DeviceMasks> {
         self.base_masks(key).await

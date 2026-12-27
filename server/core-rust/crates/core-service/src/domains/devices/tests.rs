@@ -87,8 +87,11 @@ impl Runtime<PgWrite> for Fixture {
     fn prepare<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, Operation> {
         Box::pin(async move {
             let mut op = self.operation(id).await?;
-            if id == "injected" {
+            if matches!(id, "injected" | "injected-read") {
                 result_tests::inject(tx, &mut op).await?;
+                if id == "injected-read" {
+                    op.tool = "device.info".into();
+                }
             }
             Ok(op)
         })

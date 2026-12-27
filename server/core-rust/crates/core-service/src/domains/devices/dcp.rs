@@ -145,7 +145,8 @@ pub(super) async fn connect(
     if let Some(old) = previous
         && old.link.socket != link.socket
     {
-        old.stop.cancel()
+        old.stop.cancel();
+        g.forget_socket(&old.link, None);
     }
     // Own cancellation here. The shared wrapper drops the callback on
     // cancellation, before DCP can detach CLI/preview and interrupt calls.
@@ -229,6 +230,7 @@ impl Socket {
             };
             if let Some(old) = previous {
                 old.stop.cancel();
+                self.g.forget_socket(&old.link, None);
                 self.g.preview.disconnect(&old.link.device, old.link.socket);
                 if let Some(cli) = &self.g.ports.cli {
                     cli.offline(&old.link.device, old.link.socket)
@@ -249,6 +251,7 @@ impl Socket {
     async fn cleanup(&self) {
         let l = &self.c.link;
         self.c.stop.cancel();
+        self.g.forget_socket(l, None);
         let current = if let Ok(mut map) = self.g.links.lock() {
             if map
                 .get(&l.device)
@@ -289,26 +292,18 @@ impl Socket {
     }
     async fn check_phone(&self) -> Result<()> {
         let l = &self.c.link;
-        if l.phone {
-            let call = self.stream.operation();
-            if !timeout_at(
-                call.deadline,
-                self.g.ports.identity.phone_active(
-                    &self.ctx,
-                    l.session.as_deref().ok_or(CoreError::Unauthorized)?,
-                    &call,
-                ),
-            )
-            .await
-            .map_err(|_| CoreError::Timeout)??
-            {
-                let mut tx = self.tx().await?;
-                tx.guard_connection(l).await?;
-                tx.revoke_device(&self.g.owner, &l.device, &Value::Null)
-                    .await?;
-                tx.commit().await?;
-                return Err(CoreError::Unauthorized);
-            }
+        if l.phone
+            && !self
+                .g
+                .phone_active(&self.ctx, l, &self.stream.operation())
+                .await?
+        {
+            let mut tx = self.tx().await?;
+            tx.guard_connection(l).await?;
+            tx.revoke_device(&self.g.owner, &l.device, &Value::Null)
+                .await?;
+            tx.commit().await?;
+            return Err(CoreError::Unauthorized);
         }
         Ok(())
     }
@@ -423,6 +418,7 @@ impl Socket {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
+                self.g.prune_injections();
                 if !liveness.tick() {
                     break;
                 }
@@ -640,6 +636,7 @@ impl Socket {
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 100)
                     .ok_or(CoreError::Invalid)?;
+                self.g.forget_socket(link, Some(id));
                 let record = DeviceUnknown {
                     link,
                     id,
@@ -698,6 +695,7 @@ impl Socket {
                 )
                 .await?;
                 tx.commit().await?;
+                self.g.forget_socket(link, None);
                 self.c.stop.cancel();
             }
             "collector.identity" => {
@@ -788,25 +786,14 @@ pub(super) async fn register_device_result(
     let store = app.store()?;
     let key = app.service::<core_domain::domains::vault::VaultKey>()?;
     let gateway = app.service::<Gateway>()?;
-    let cache_key = InjectionKey(
-        ctx.wid(),
-        proof.device.into(),
-        proof.id.into(),
-        proof.digest.into(),
-    );
-    let injected = gateway
-        .injections
-        .lock()
-        .map_err(|_| CoreError::Internal)?
-        .get(&cache_key)
-        .cloned();
+    let injected = gateway.take_injection(ctx.wid(), link, proof);
     let raw = Arc::new(raw);
     for pass in 0..=MASK_RETRIES {
         call.check()?;
         let masks = {
             let mut read = store.read(ctx).await?;
             read.check_device_connection(link).await?;
-            read.device_call_masks(&key, proof, injected.as_deref())
+            read.device_call_masks(&key, proof, injected.as_ref())
                 .await?
         };
         call.check()?;
@@ -833,13 +820,6 @@ pub(super) async fn register_device_result(
             )
         {
             continue;
-        }
-        if outcome.is_ok() && injected.is_some() {
-            gateway
-                .injections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&cache_key);
         }
         return outcome;
     }
@@ -875,12 +855,38 @@ fn bootstrap_response(response: Result<Value>) -> Value {
         }
     }
 }
+pub(super) fn command_frame(op: &mut Operation, at: i64, admission: Result<()>) -> Result<Message> {
+    let result = admission.and_then(|()| {
+        let cmd = Command {
+            kind: "call",
+            call_id: &op.id,
+            canonical_envelope: &op.envelope,
+            argument_hash: &op.digest,
+            local_policy_version: op.policy,
+            lease_seq: 1,
+            lease_ms: 30000,
+            lease_expires_at: at + 30000,
+            deadline_at: at + 120000,
+            args: &op.args,
+            secret_material: op.secret.as_ref(),
+        };
+        serde_json::to_string(&cmd)
+            .map(|text| Message::Text(text.into()))
+            .map_err(|_| CoreError::Internal)
+    });
+    op.clear_secret();
+    result
+}
+
 struct PendingCall<'a> {
+    gateway: &'a Gateway,
     connection: &'a Connection,
     id: &'a str,
 }
 impl Drop for PendingCall<'_> {
     fn drop(&mut self) {
+        self.gateway
+            .forget_socket(&self.connection.link, Some(self.id));
         if let Ok(mut live) = self.connection.live.lock() {
             live.pending.remove(self.id);
         }
@@ -895,6 +901,27 @@ fn previous_dispatch(id: &str, state: Option<EffectState>) -> Result<Option<Valu
     }
 }
 impl Gateway {
+    pub(super) async fn phone_active(
+        &self,
+        ctx: &WorkspaceContext,
+        link: &Link,
+        call: &Call,
+    ) -> Result<bool> {
+        let result = match link.session.as_deref() {
+            Some(id) => timeout_at(
+                call.deadline,
+                self.ports.identity.phone_active(ctx, id, call),
+            )
+            .await
+            .unwrap_or(Err(CoreError::Timeout)),
+            None => Err(CoreError::Unauthorized),
+        };
+        if !matches!(result, Ok(true)) {
+            self.forget_socket(link, None);
+        }
+        result
+    }
+
     /// Wait for the committed result, not just for the socket send. D08 owns
     /// the masked result. The return value is an acknowledgement only.
     pub async fn execute(
@@ -940,17 +967,7 @@ impl Gateway {
         if !c.ready() {
             return Err(bad("设备正在同步状态，请稍后重试"));
         }
-        if c.link.phone
-            && !g
-                .ports
-                .identity
-                .phone_active(
-                    ctx,
-                    c.link.session.as_deref().ok_or(CoreError::Forbidden)?,
-                    call,
-                )
-                .await?
-        {
+        if c.link.phone && !g.phone_active(ctx, &c.link, call).await? {
             return Err(bad("手机未授权或登录已失效"));
         }
         let mut tx = r.write().await?;
@@ -995,6 +1012,7 @@ impl Gateway {
             {
                 return Err(CoreError::InputMismatch);
             }
+            let issued = Instant::now();
             let at = tx.begin_device_call(&c.link, &attempt, &op).await?;
             let injection = if op.secret.is_some() {
                 let key = app.service::<core_domain::domains::vault::VaultKey>()?;
@@ -1006,11 +1024,15 @@ impl Gateway {
             if !c.ready() {
                 return Err(CoreError::Busy);
             }
+            let notices = injection
+                .as_ref()
+                .map(|_| app.store().map(|s| s.subscribe()))
+                .transpose()?;
             tx.commit().await?;
-            Ok((at, op, injection))
+            Ok((at, op, injection, issued, notices))
         }
         .await;
-        let (at, mut op, injection) = match started {
+        let (at, mut op, injection, issued, mut notices) = match started {
             Ok(op) => op,
             Err(error) => {
                 // Compare the attempt and state: a lost COMMIT reply may
@@ -1021,80 +1043,63 @@ impl Gateway {
                 return Err(error);
             }
         };
-        let cmd = Command {
-            kind: "call",
-            call_id: id,
-            canonical_envelope: &op.envelope,
-            argument_hash: &op.digest,
-            local_policy_version: op.policy,
-            lease_seq: 1,
-            lease_ms: 30000,
-            lease_expires_at: at + 30000,
-            deadline_at: at + 120000,
-            args: &op.args,
-            secret_material: op.secret.as_ref(),
-        };
         let (sender, mut rx) = oneshot::channel();
         c.live
             .lock()
             .map_err(|_| CoreError::Internal)?
             .pending
             .insert(id.into(), sender);
-        let _pending = PendingCall { connection: &c, id };
+        let pending = PendingCall {
+            gateway: &g,
+            connection: &c,
+            id,
+        };
         let admission = app
             .store()?
             .validate(ctx, fence)
             .await
-            .and_then(|()| call.check());
-        if admission.is_err() || !c.ready() || c.send.is_closed() {
-            let mut tx = app.store()?.write(ctx, fence).await?;
-            tx.mark_interrupted(Some(device), Some(id), true, g.ports.runtime.as_ref())
-                .await?;
-            tx.close_unsent_device_call(&g.owner, device, id, g.ports.runtime.as_ref())
-                .await?;
-            tx.commit().await?;
-            return Err(admission.err().unwrap_or(CoreError::Busy));
-        }
-        let frame = Message::Text(
-            serde_json::to_string(&cmd)
-                .map_err(|_| CoreError::Internal)?
-                .into(),
-        );
-        // The queue and the zeroizing mask cache own the remaining copies.
-        if let Some(mut secret) = op.secret.take() {
-            use zeroize::Zeroize;
-            let mut todo = vec![&mut secret];
-            while let Some(v) = todo.pop() {
-                match v {
-                    Value::String(s) => s.zeroize(),
-                    Value::Object(o) => todo.extend(o.values_mut()),
-                    Value::Array(a) => todo.extend(a),
-                    _ => {}
-                }
+            .and_then(|()| call.check())
+            .and_then(|()| {
+                (c.ready() && !c.send.is_closed())
+                    .then_some(())
+                    .ok_or(CoreError::Busy)
+            });
+        let frame = match command_frame(&mut op, at, admission) {
+            Ok(frame) => frame,
+            Err(error) => {
+                // Neither copy should survive even the rollback bookkeeping.
+                drop(injection);
+                let mut tx = app.store()?.write(ctx, fence).await?;
+                tx.mark_interrupted(Some(device), Some(id), true, g.ports.runtime.as_ref())
+                    .await?;
+                tx.close_unsent_device_call(&g.owner, device, id, g.ports.runtime.as_ref())
+                    .await?;
+                tx.commit().await?;
+                return Err(error);
             }
-        }
-        // Install before the frame becomes visible to the writer. Timeouts,
-        // stops and disconnects leave it in place until a receipt or review.
+        };
         if let Some(injection) = injection {
-            let cache_key = InjectionKey(ctx.wid(), device.into(), id.into(), op.digest.clone());
-            g.injections
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key, Arc::new(injection));
+            g.remember_injection(ctx.wid(), &c.link, &op, injection, issued);
         }
         slot.send(Outbound {
             frame,
             _order: Some(order),
         });
-        {
+        let deadline = call.deadline.min(issued + Duration::from_secs(125));
+        let store = app.store()?;
+        loop {
             tokio::select! {
-            result=&mut rx=>return result.map_err(|_|bad(INTERRUPTED))?,
-            ()=tokio::time::sleep_until(call.deadline.min(Instant::now()+Duration::from_secs(125)))=>{},
-            ()=c.stop.cancelled()=>{},
-            ()=call.cancel.cancelled()=>{}
+                result=&mut rx=>return result.map_err(|_|bad(INTERRUPTED))?,
+                ()=tokio::time::sleep_until(deadline)=>break,
+                ()=c.stop.cancelled()=>break,
+                ()=call.cancel.cancelled()=>break,
+                ()=injections::invalidated(store,ctx,&c.link,id,&mut notices), if notices.is_some()=>{
+                    g.forget_socket(&c.link,Some(id));
+                    notices=None;
+                }
             }
         }
-        drop(_pending);
+        drop(pending);
         let mut tx = app.store()?.write(ctx, fence).await?;
         tx.mark_interrupted(Some(device), Some(id), true, g.ports.runtime.as_ref())
             .await?;
@@ -1130,6 +1135,7 @@ impl Gateway {
                 .cancel_device_task(task, gateway.ports.runtime.as_ref(), after)
                 .await?;
             tx.commit().await?;
+            gateway.forget_task(ctx.wid(), task);
             error = error.or(page.error);
             gateway.deliver_stops(app, ctx, fence, page.targets).await?;
             after = page.next;

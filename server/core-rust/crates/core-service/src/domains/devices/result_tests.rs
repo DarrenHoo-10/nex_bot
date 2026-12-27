@@ -705,42 +705,91 @@ async fn restarting_after_delete_recovers_even_legacy_soft_deleted_fields() {
     isolated(|db| injected_result(db, false, true, true)).await;
 }
 
+#[path = "injection_tests.rs"]
+mod injection_tests;
+
+const ORIGINAL: &str = "fixture-dispatch-canary";
+
+struct Dispatch {
+    app: AppState,
+    c: Arc<Connection>,
+    digest: String,
+    request: Call,
+    waiting: futures_util::future::BoxFuture<'static, Result<Value>>,
+    _frames: mpsc::Receiver<Outbound>,
+}
+
+async fn dispatch(
+    store: &PgStore,
+    ctx: &WorkspaceContext,
+    f: &WriteFence,
+    id: &'static str,
+) -> Dispatch {
+    let mut tx = store.write(ctx, f).await.unwrap();
+    let link = attach(&mut tx, &"e".repeat(64)).await;
+    let mut h = hello();
+    h["identity"]["supported"] = json!(["device.info", "device.exec", "secret-material"]);
+    tx.device_hello(&link, &Hello::parse(&h, false, false).unwrap())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (c, mut frames) = connection(link);
+    let app = device_app(store, ctx, &c.link.device);
+    let g = app.service::<Gateway>().unwrap();
+    g.links
+        .lock()
+        .unwrap()
+        .insert(c.link.device.clone(), c.clone());
+    let request = Call {
+        deadline: Instant::now() + Duration::from_secs(180),
+        cancel: Default::default(),
+    };
+    let mut waiting = {
+        let (app, ctx, f, device, op) = (
+            app.clone(),
+            ctx.clone(),
+            f.clone(),
+            c.link.device.clone(),
+            request.clone(),
+        );
+        Box::pin(async move { Gateway::execute(&app, &ctx, &f, id, &device, &op).await })
+    };
+    let frame = tokio::select! {
+        outbound=frames.recv()=>outbound.unwrap(),
+        _=&mut waiting=>panic!("call was not dispatched"),
+    };
+    let command: Value = serde_json::from_str(frame.frame.to_text().unwrap()).unwrap();
+    assert!(command["secretMaterial"]["env"]["TOKEN"] == ORIGINAL);
+    assert_eq!(g.injections.lock().unwrap().len(), 1);
+    let digest = command["argumentHash"].as_str().unwrap().to_owned();
+    Dispatch {
+        app,
+        c,
+        digest,
+        request,
+        waiting,
+        _frames: frames,
+    }
+}
+
 async fn injected_result(db: Database, edit: bool, restart: bool, legacy: bool) {
     use core_store::domains::vault::Edit;
     let (ctx, _) = workspace(db.wid, 1);
     let mut store = db.store().await;
     let mut f = ctx.claim(&store, &call()).await.unwrap();
     db.seed(&store, &ctx, &f, SEED).await;
-    let original = "fixture-dispatch-canary";
+    let original = ORIGINAL;
     let newer = "fixture-replaced-canary";
     let item = add_mask(&store, &ctx, &f, original).await;
     let machine = "e".repeat(64);
-    let mut tx = store.write(&ctx, &f).await.unwrap();
-    let link = attach(&mut tx, &machine).await;
-    let mut h = hello();
-    h["identity"]["supported"] = json!(["device.exec", "secret-material"]);
-    tx.device_hello(&link, &Hello::parse(&h, false, false).unwrap())
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    let (mut c, mut frames) = connection(link);
-    let mut app = device_app(&store, &ctx, &c.link.device);
-    let digest = {
-        let g = app.service::<Gateway>().unwrap();
-        g.links
-            .lock()
-            .unwrap()
-            .insert(c.link.device.clone(), c.clone());
-        let op = call();
-        let frame = tokio::select! {
-            outbound=frames.recv()=>outbound.unwrap(),
-            _=Gateway::execute(&app,&ctx,&f,"injected",&c.link.device,&op)=>panic!("call was not dispatched"),
-        };
-        let command: Value = serde_json::from_str(frame.frame.to_text().unwrap()).unwrap();
-        assert!(command["secretMaterial"]["env"]["TOKEN"] == original);
-        assert_eq!(g.injections.lock().unwrap().len(), 1);
-        command["argumentHash"].as_str().unwrap().to_owned()
-    };
+    let Dispatch {
+        mut app,
+        mut c,
+        digest,
+        waiting,
+        _frames,
+        ..
+    } = dispatch(&store, &ctx, &f, "injected").await;
     db.seed(&store, &ctx, &f, TOOL).await;
     db.seed(&store,&ctx,&f,&format!("UPDATE app.tool_calls SET arguments_json='{{\"secretEnv\":{{\"TOKEN\":\"{item}.field\"}}}}'")).await;
     if legacy {
@@ -764,6 +813,7 @@ async fn injected_result(db: Database, edit: bool, restart: bool, legacy: bool) 
     .unwrap();
     tx.commit().await.unwrap();
     if restart {
+        drop(waiting);
         drop(app);
         sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE boot IS NOT NULL")
             .execute(&db.admin).await.unwrap();

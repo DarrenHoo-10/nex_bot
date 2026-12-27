@@ -1,5 +1,6 @@
 mod dcp;
 mod directory;
+mod injections;
 mod preview;
 mod review;
 mod upgrade;
@@ -92,6 +93,7 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let g = run.state.service::<Gateway>()?;
+                g.prune_injections();
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 let more = tx
                     .sweep_devices(
@@ -130,11 +132,10 @@ pub struct Gateway {
     waking: wake::Flights,
     preview: preview::Hub,
     directory_cursor: Mutex<String>,
-    // Survive socket replacement, but not a process restart.
-    injections: Mutex<HashMap<InjectionKey, Arc<core_store::domains::devices::DeviceInjection>>>,
+    injections: Mutex<HashMap<InjectionKey, injections::Cached>>,
 }
 #[derive(Hash, PartialEq, Eq)]
-struct InjectionKey(Uuid, String, String, String);
+struct InjectionKey(Uuid, String, String);
 
 // Keep the call's place until the single WebSocket writer dequeues it.
 // A priority stop may overtake other traffic, never the call it stops.
@@ -215,14 +216,6 @@ impl Gateway {
             injections: Default::default(),
         }
     }
-    fn forget_injection(&self, wid: Uuid, device: &str, call: Option<&str>) {
-        self.injections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|InjectionKey(w, d, id, _), _| {
-                *w != wid || d != device || call.is_some_and(|c| id != c)
-            });
-    }
     fn connection(&self, id: &str) -> Option<Arc<Connection>> {
         self.links
             .lock()
@@ -259,6 +252,7 @@ impl Gateway {
             return false;
         }
         current.stop.cancel();
+        self.forget_socket(&current.link, None);
         true
     }
     pub async fn wait_for_online(&self, id: &str, limit: Duration) -> bool {
@@ -458,9 +452,7 @@ impl Request<'_> {
         if let Some(reason) = reason {
             return Ok(json!({"ok":true,"revoked":false,"reason":reason}));
         }
-        if !is_self_revoke(input) {
-            self.g.forget_injection(self.ctx.wid(), id, None);
-        }
+        self.g.forget_injection(self.ctx.wid(), id, None);
         // A socket may have finished installing while the revocation waited.
         // Re-read after commit, without terminating a later, valid re-pair.
         if let Some(current) = self.g.connection(id)
@@ -618,6 +610,9 @@ async fn manage(
                     .await?;
             }
             tx.commit().await?;
+            if !phone {
+                g.forget_injection(ctx.wid(), &pair.device_id, None);
+            }
             r.paired(pair).await
         }
         "/api/devices/binding" => {

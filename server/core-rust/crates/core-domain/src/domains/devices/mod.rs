@@ -60,7 +60,30 @@ pub struct Operation {
     pub running: bool,
     pub secret: Option<Value>,
 }
+impl Drop for Operation {
+    fn drop(&mut self) {
+        self.clear_secret();
+    }
+}
+
 impl Operation {
+    /// Erase material on every exit, including abandoned preparation or a
+    /// failed admission. The sender can release it earlier after encoding.
+    pub fn clear_secret(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(mut secret) = self.secret.take() {
+            let mut todo = vec![&mut secret];
+            while let Some(v) = todo.pop() {
+                match v {
+                    Value::String(s) => s.zeroize(),
+                    Value::Object(o) => todo.extend(o.values_mut()),
+                    Value::Array(a) => todo.extend(a),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub fn operation(&self) -> Option<&str> {
         if self.tool == "device.info" {
             Some("info")
