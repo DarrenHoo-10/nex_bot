@@ -342,54 +342,30 @@ impl<'a> Sources<'a> {
     }
 }
 
-// A verified copy must still compare equal on an interrupted import. Stage
-// only a cursor, never message bodies. Descendant tasks have no group binding.
+// Keep the verified source row intact. Membership can lapse across the
+// cut. The first delivery after rejoining must still reset this cursor.
 pub(super) async fn restart_group(conn: &mut PgConnection, conv: &str) -> Result<()> {
-    use core_domain::domains::groups::{defaults, rules};
-    let row: Option<(String, String, String, i64)> = sqlx::query_as(
-        "SELECT g.id,g.rules,coalesce((SELECT rules FROM app.group_defaults WHERE id=1),'{}'),
-                greatest(0,m.external_join)
-         FROM app.group_conversations c JOIN app.native_groups g ON g.id=c.group_id
-         JOIN app.group_members m ON m.group_id=c.group_id AND m.bot_id=c.bot_id
-         WHERE c.conversation_id=$1",
+    let group: Option<String> = sqlx::query_scalar(
+        "SELECT c.group_id FROM app.group_conversations c
+         JOIN app.native_groups g ON g.wid=c.wid AND g.id=c.group_id WHERE c.conversation_id=$1",
     )
     .bind(conv)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((group, overrides, base, joined)) = row else {
-        return Ok(());
-    };
-    let decode = |text: &str| serde_json::from_str::<Value>(text).map_err(|_| Error::Invalid);
-    let base = rules(Some(&decode(&base)?), &defaults()).map_err(|_| Error::Invalid)?;
-    let limit = rules(Some(&decode(&overrides)?), &base).map_err(|_| Error::Invalid)?["history"]
-        .as_i64()
-        .ok_or(Error::Invalid)?;
-    let floor: i64 = sqlx::query_scalar(
-        "SELECT greatest($2::bigint,min(seq)-1) FROM (
-            SELECT seq FROM app.group_messages WHERE group_id=$1 AND deleted_at IS NULL AND seq>$2
-            ORDER BY seq DESC LIMIT $3) recent",
-    )
-    .bind(&group)
-    .bind(joined)
-    .bind(limit)
-    .fetch_one(&mut *conn)
-    .await?;
+    let Some(group) = group else { return Ok(()) };
     sqlx::query(
-        "INSERT INTO app.chat_group_restart(wid,conversation_id,group_id,through_seq)
-             VALUES(app.current_wid(),$1,$2,$3) ON CONFLICT DO NOTHING",
+        "INSERT INTO app.chat_group_restart(wid,conversation_id,group_id)
+        VALUES(app.current_wid(),$1,$2) ON CONFLICT DO NOTHING",
     )
     .bind(conv)
     .bind(&group)
-    .bind(floor)
     .execute(&mut *conn)
     .await?;
     let valid: bool = sqlx::query_scalar(
-        "SELECT group_id=$2 AND through_seq=$3 FROM app.chat_group_restart
-            WHERE conversation_id=$1",
+        "SELECT group_id=$2 FROM app.chat_group_restart WHERE conversation_id=$1",
     )
     .bind(conv)
     .bind(group)
-    .bind(floor)
     .fetch_one(conn)
     .await?;
     if !valid {

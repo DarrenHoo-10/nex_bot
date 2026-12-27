@@ -383,7 +383,8 @@ impl PgWrite {
             .map_err(db_error)?;
         }
         sqlx::query(
-            "UPDATE app.group_conversations SET through_seq=0 WHERE wid=$1 AND group_id=$2",
+            "WITH discarded AS (DELETE FROM app.chat_group_restart WHERE wid=$1 AND group_id=$2)
+             UPDATE app.group_conversations SET through_seq=0 WHERE wid=$1 AND group_id=$2",
         )
         .bind(wid)
         .bind(id)

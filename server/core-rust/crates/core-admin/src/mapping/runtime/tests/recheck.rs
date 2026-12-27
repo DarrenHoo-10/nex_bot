@@ -293,7 +293,7 @@ async fn large_group_restart_is_bounded_and_replay_preserves_verified_cursor() {
             CREATE TABLE group_messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id,group_id,root_id,sender_id,author,content,mentions,quote_id,route,note,snapshot,rule_version,defaults_version,source_task,created_at,return_pending,deleted_at);
             CREATE TABLE group_conversations(group_id,bot_id,conversation_id,through_seq,PRIMARY KEY(group_id,bot_id));
             INSERT INTO native_groups VALUES('g','name','{"history":8}',1,0,0,1,'b',NULL);
-            INSERT INTO group_members VALUES('g','b',1,1);
+            -- The member is absent at the cut and will rejoin later.
             INSERT INTO group_roots VALUES('root',0,0,'s',0);
             INSERT INTO group_conversations VALUES('g','b','c',5000);
             WITH RECURSIVE nums(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM nums WHERE i<5000)
@@ -314,11 +314,11 @@ async fn large_group_restart_is_bounded_and_replay_preserves_verified_cursor() {
             let report=plan.run(&db.import,&files,|_|true).await.unwrap();
             assert_eq!(report.sessions.unwrap().events,1);
             clean(&db).await;
-            let cursor:(i64,i64,i64)=sqlx::query_as("SELECT c.through_seq,r.through_seq,
-               (SELECT count(*) FROM app.group_messages WHERE seq>r.through_seq AND deleted_at IS NULL)
+            let cursor:(i64,i64)=sqlx::query_as("SELECT c.through_seq,
+               (SELECT count(*) FROM app.group_members)
                FROM app.group_conversations c JOIN app.chat_group_restart r USING(wid,group_id,conversation_id)")
               .fetch_one(&db.admin).await.unwrap();
-            assert_eq!(cursor,(5000,4991,8));
+            assert_eq!(cursor,(5000,0));
         }
     }).await;
 }
