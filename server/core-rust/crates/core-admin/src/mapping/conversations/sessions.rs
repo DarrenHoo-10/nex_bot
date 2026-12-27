@@ -1,14 +1,11 @@
-//! Private, offline conversion step between Plan::run(seal=false) and sealing.
+//! Offline conversion inside Plan::run, after verification and before sealing.
 //! The two runtime.db tables are source formats, never live PostgreSQL state.
 use crate::import::{Disposition, Error, Mapping, Result};
 use core_domain::{legacy_digest::hash, session::v1::*};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
-use sqlx::PgPool;
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use sqlx::{Connection as _, PgConnection};
+use std::collections::{HashMap, HashSet};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -80,8 +77,27 @@ fn projection(source: &Connection, runtime: &str) -> Result<Vec<Value>> {
     Ok(entries)
 }
 
+mod legacy;
+use legacy::{SessionPrivacy, Sources};
+
+/// Counts only. No message ID, task ID, body or database path is reported.
+#[derive(Default, Debug, serde::Serialize)]
+pub struct SessionReport {
+    pub events: u64,
+    pub placeholders: u64,
+    pub rebuilt_cleanups: u64,
+    pub unmatched_inputs: u64,
+    pub unmatched_history: u64,
+    pub unmatched_messages: u64,
+    pub kept_preparations: u64,
+    pub dropped_preparations: u64,
+    pub kept_checkpoints: u64,
+    pub dropped_checkpoints: u64,
+}
+
 #[derive(Default)]
 struct Facts {
+    privacy: SessionPrivacy,
     // original input id -> sequence, hash, delivery, body, originating task
     inputs: HashMap<String, (u64, String, String, String, String)>,
     calls: HashMap<(String, String), String>,
@@ -91,14 +107,19 @@ struct Converted {
     events: Vec<SessionEvent>,
     tasks: HashMap<String, String>,
     pending: Vec<String>,
+    counts: SessionReport,
+    aliases: HashMap<String, String>,
 }
 fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> {
+    let mut counts = SessionReport::default();
+    let mut aliases = HashMap::new();
     let mut events = Vec::<SessionEvent>::new();
     let mut positions = HashMap::<String, usize>::new();
     let mut calls = HashMap::<String, String>::new();
     let mut tasks = HashMap::new();
     let mut task = None::<String>;
     let mut revoked = HashSet::new();
+    let mut deleted = HashSet::new();
     for (i, row) in entries.into_iter().enumerate() {
         let raw = string(&row, "id")?;
         if positions.contains_key(raw) {
@@ -139,11 +160,48 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
             "custom_message" if row["customType"] == "nex.input" => {
                 let d = &row["details"];
                 let input = string(d, "inputId")?;
-                let (n, digest, mode, body, original) =
-                    facts.inputs.get(input).ok_or(Error::Integrity)?;
+                let (n, digest, mode, body, original) = if let Some(found) = facts.inputs.get(input)
+                {
+                    found
+                } else {
+                    // A lost intake row gives no authority to restore the
+                    // engine's private copy. Keep the original position.
+                    counts.unmatched_inputs += 1;
+                    revoked.insert(input.to_owned());
+                    positions.insert(raw.into(), events.len());
+                    events.push(SessionEvent {
+                        conversation_id: conv.into(),
+                        seq,
+                        event_id: input.into(),
+                        parent_id: parent.map(|i| events[i].event_id.clone()),
+                        schema_version: VERSION,
+                        source_ref: None,
+                        created_ms,
+                        event: Event::Redaction {
+                            event_ids: vec![input.into()],
+                            reason: RedactionReason::Deleted,
+                            privacy_epoch: 0,
+                        },
+                    });
+                    continue;
+                };
                 task = Some(original.clone());
                 event_id = input.to_string();
+                aliases.insert(raw.to_owned(), event_id.clone());
+                if !facts.privacy.matched_inputs.contains(input)
+                    && !facts.privacy.message_tasks.contains(original)
+                {
+                    counts.unmatched_inputs += 1;
+                    if facts.privacy.dirty {
+                        revoked.insert(event_id.clone());
+                    }
+                }
+                if facts.privacy.hidden_inputs.contains(input) {
+                    revoked.insert(event_id.clone());
+                    deleted.insert(event_id.clone());
+                }
                 if !facts.forgotten.contains(original)
+                    && !revoked.contains(&event_id)
                     && (d["hash"] != *digest || d["seq"] != *n || row["content"] != *body)
                 {
                     return Err(Error::Integrity);
@@ -163,9 +221,30 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
             "custom_message" if row["customType"] == "nex.history" => {
                 let data: Value =
                     serde_json::from_str(string(&row, "content")?).map_err(|_| Error::Invalid)?;
-                source_ref = Some(string(&data, "ref")?.to_string());
+                let reference = string(&data, "ref")?;
+                source_ref = Some(reference.to_owned());
+                match reference
+                    .strip_prefix("message:")
+                    .and_then(|id| facts.privacy.messages.get(id))
+                {
+                    Some(message) => {
+                        task = message.task.clone();
+                        if message.hidden {
+                            revoked.insert(event_id.clone());
+                            if message.deleted {
+                                deleted.insert(event_id.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        counts.unmatched_history += 1;
+                        task = None;
+                        revoked.insert(event_id.clone());
+                        deleted.insert(event_id.clone());
+                    }
+                }
                 let role = match string(&data, "role")? {
-                    "user" => NoticeRole::User,
+                    "user" | "peer" => NoticeRole::User,
                     "assistant" => NoticeRole::Assistant,
                     "system" => NoticeRole::System,
                     _ => return Err(Error::Invalid),
@@ -177,7 +256,21 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
             }
             "message" => {
                 let message = &row["message"];
-                match string(message, "role")? {
+                let role = string(message, "role")?;
+                if role != "system"
+                    && !task
+                        .as_ref()
+                        .is_some_and(|t| facts.privacy.message_tasks.contains(t))
+                {
+                    counts.unmatched_messages += 1;
+                    if facts.privacy.dirty
+                        || parent.is_some_and(|i| revoked.contains(&events[i].event_id))
+                    {
+                        revoked.insert(event_id.clone());
+                        deleted.insert(event_id.clone());
+                    }
+                }
+                match role {
                     "assistant" => {
                         let mut content = Vec::new();
                         for item in message["content"].as_array().ok_or(Error::Invalid)? {
@@ -251,13 +344,41 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
                     _ => return Err(Error::Invalid),
                 }
             }
+            "compaction"
+                if row["details"]["checkpoint"]
+                    .as_str()
+                    .is_none_or(str::is_empty) =>
+            {
+                // A plain Pi compaction (including stock-history) carries
+                // only a kept tail. It is not an episode boundary.
+                let keep = alias(string(&row, "firstKeptEntryId")?)?;
+                let source = |key: &str| {
+                    row["details"][key]
+                        .as_str()
+                        .map(|id| alias(id).map(|item| item.seq))
+                        .transpose()
+                };
+                let from = source("sourceFirst")?.unwrap_or(0);
+                let end = source("sourceLast")?.unwrap_or_else(|| {
+                    keep.parent_id
+                        .as_ref()
+                        .and_then(|id| events.iter().rev().find(|e| &e.event_id == id))
+                        .map_or(0, |e| e.seq)
+                });
+                Event::Summary {
+                    history_through: 0,
+                    from,
+                    through: end,
+                    content: vec![part(string(&row, "summary")?)],
+                }
+            }
             "compaction" => {
                 let details = &row["details"];
                 let keep = alias(string(&row, "firstKeptEntryId")?)?;
                 let first = alias(string(details, "sourceFirst")?)?;
                 let last = alias(string(details, "sourceLast")?)?;
                 Event::Handover {
-                    merged_summary_ids: Vec::new(),
+                    history_through: 0,
                     source_first_id: first.event_id.clone(),
                     source_first_ms: first.created_ms,
                     source_last_id: last.event_id.clone(),
@@ -273,14 +394,13 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
             "context_edit" => {
                 let target = alias(string(&row, "targetId")?)?.event_id.clone();
                 if row["replacement"].is_null() {
-                    revoked.insert(target.clone());
-                    Event::Redaction {
-                        event_ids: vec![target],
-                        reason: RedactionReason::Deleted,
-                        privacy_epoch: 0,
-                    }
+                    deleted.insert(target.clone());
+                    revoked.insert(target);
+                    positions.insert(raw.into(), parent.ok_or(Error::Integrity)?);
+                    continue;
                 } else {
                     Event::Excerpt {
+                        history_through: 0,
                         target_id: target,
                         content: blocks(&row["replacement"]["content"])?,
                     }
@@ -298,7 +418,9 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
         };
         if let Some(t) = &task {
             tasks.insert(event_id.clone(), t.clone());
-            if facts.forgotten.contains(t) {
+            if facts.forgotten.contains(t)
+                && !matches!(event, Event::Handover { .. } | Event::Summary { .. })
+            {
                 revoked.insert(event_id.clone());
             }
         }
@@ -316,30 +438,72 @@ fn convert(conv: &str, entries: Vec<Value>, facts: &Facts) -> Result<Converted> 
         record.check(seq).map_err(|_| Error::Integrity)?;
         events.push(record);
     }
-    link_legacy_handovers(&mut events).map_err(|_| Error::Integrity)?;
-    // Unattributed archived compactions must never bypass an old privacy edit.
-    if !revoked.is_empty() || !facts.forgotten.is_empty() {
-        for r in &mut events {
-            if revoked.contains(&r.event_id)
-                || matches!(
-                    r.event,
-                    Event::Summary { .. } | Event::Handover { .. } | Event::Excerpt { .. }
-                )
-            {
-                r.event = Event::Redaction {
-                    event_ids: vec![r.event_id.clone()],
-                    reason: RedactionReason::Deleted,
-                    privacy_epoch: 0,
-                };
-                r.source_ref = None;
+    // W=0 for all legacy derivatives. Scrub invalid bodies *before*
+    // persistence as well as applying the same rule in Snapshot::project.
+    // A tombstone is a withdrawal at its original position, never a new
+    // trailing event. Preserve unrelated branches.
+    if events
+        .first()
+        .is_some_and(|root| revoked.contains(&root.event_id))
+    {
+        return Err(Error::Integrity);
+    }
+    let mut erased_calls = HashSet::new();
+    for r in &events {
+        if revoked.contains(&r.event_id) {
+            erased_calls.extend(r.event.calls().map(|c| c.call_id.clone()));
+            if let Event::ToolResult(result) = &r.event {
+                erased_calls.insert(result.call_id.clone());
             }
         }
     }
-    let pending = calls.into_values().collect();
+    let mut affected = HashSet::new();
+    let mut partial = HashSet::new();
+    for r in &mut events {
+        let inherited = r.parent_id.as_ref().is_some_and(|p| affected.contains(p));
+        let strip = match &mut r.event {
+            Event::ToolResult(result) => erased_calls.contains(&result.call_id),
+            Event::Assistant { content } => {
+                let count = content.len();
+                content.retain(|part|!matches!(part,Content::ToolRequest(c) if erased_calls.contains(&c.call_id)));
+                if count != content.len() {
+                    partial.insert(r.event_id.clone());
+                }
+                count != 0 && content.is_empty()
+            }
+            Event::Summary { .. } | Event::Handover { .. } => inherited,
+            Event::Excerpt { target_id, .. } => {
+                revoked.contains(target_id) || partial.contains(target_id)
+            }
+            _ => false,
+        };
+        if inherited || strip || revoked.contains(&r.event_id) || partial.contains(&r.event_id) {
+            affected.insert(r.event_id.clone());
+        }
+        if strip || revoked.contains(&r.event_id) {
+            revoked.insert(r.event_id.clone());
+            r.event = Event::Redaction {
+                event_ids: vec![r.event_id.clone()],
+                reason: if strip || deleted.contains(&r.event_id) {
+                    RedactionReason::Deleted
+                } else {
+                    RedactionReason::Forgotten
+                },
+                privacy_epoch: 0,
+            };
+            r.source_ref = None;
+        }
+    }
+    let pending = calls
+        .into_values()
+        .filter(|id| !erased_calls.contains(id))
+        .collect();
     Ok(Converted {
         events,
         tasks,
         pending,
+        counts,
+        aliases,
     })
 }
 
@@ -347,32 +511,19 @@ fn json_of(value: &impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(|_| Error::Invalid)
 }
 
-/// Called after importing D07 and D08 rows, before sealing the same batch.
-/// The frozen runtime.db must already be included in that batch's fingerprint.
-/// Read one runtime at a time. Divergent reruns fail instead of overwriting.
-pub async fn import_sessions(
-    pool: &PgPool,
+/// Reuse the verified source snapshots. Read one runtime at a time.
+pub(crate) async fn import_sessions(
+    conn: &mut PgConnection,
     wid: Uuid,
     batch: Uuid,
-    runtime_db: &Path,
-) -> Result<u64> {
-    let meta = std::fs::symlink_metadata(runtime_db)?;
-    if !meta.is_file() || meta.is_symlink() {
-        return Err(Error::Source);
-    }
-    for suffix in ["-wal", "-journal"] {
-        let mut path = runtime_db.as_os_str().to_os_string();
-        path.push(suffix);
-        if Path::new(&path).try_exists()? {
-            return Err(Error::Source);
-        }
-    }
-    let source = Connection::open_with_flags(runtime_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    source.execute_batch("PRAGMA query_only=ON;PRAGMA trusted_schema=OFF;BEGIN")?;
+    core: &mut Connection,
+    source: &mut Connection,
+) -> Result<SessionReport> {
+    let mut legacy = Sources::read(core)?;
+    let mut report = SessionReport::default();
     let mut position = None::<i64>;
-    let mut total = 0;
     loop {
-        let mut tx = pool.begin().await?;
+        let mut tx = conn.begin().await?;
         sqlx::query(
             "SELECT set_config('app.wid',$1,true),set_config('transaction_timeout','300s',true)",
         )
@@ -391,18 +542,47 @@ pub async fn import_sessions(
         .fetch_optional(&mut *tx)
         .await?;
         let Some((runtime, conv, seq)) = next else {
+            // Rebuild mappings are not generic copies. Check explicitly
+            // for leftover rows on replay before allowing the batch to seal.
+            let (events,preparations,checkpoints,proofs):(i64,i64,i64,i64)=sqlx::query_as(
+                "SELECT (SELECT count(*) FROM app.session_event),
+                        (SELECT count(*) FROM app.conversation_handovers),
+                        (SELECT count(*) FROM app.context_checkpoints),
+                        (SELECT count(*) FROM app.runtime_handover_proof p JOIN app.session_checkpoint c USING(wid,conversation_id)
+                           WHERE p.history_through=0 AND p.privacy_epoch=c.privacy_epoch AND p.branch_head=c.branch_head)")
+                .fetch_one(&mut *tx).await?;
+            if (
+                events as u64,
+                preparations as u64,
+                checkpoints as u64,
+                proofs as u64,
+            ) != (
+                report.events,
+                report.kept_preparations,
+                report.kept_checkpoints,
+                report.kept_preparations,
+            ) {
+                return Err(Error::Integrity);
+            }
+            tx.commit().await?;
             break;
         };
         position = Some(seq);
+        let cleanup = legacy.cleanup.contains(&runtime);
         let mut facts = Facts::default();
+        legacy.populate(&mut tx, &conv, &mut facts).await?;
         let inputs:Vec<(String,i64,String,String,String,String,bool)>=sqlx::query_as(
            "SELECT i.id,i.input_seq,i.request_hash,i.input_kind,coalesce(i.content_json::jsonb->>'text',''),i.task_id,
              (i.discarded_reason='privacy' IS TRUE OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=i.task_id)
               OR EXISTS(SELECT FROM app.message m WHERE m.task_id=i.task_id AND (m.content IN ('[已遗忘]','[已替换]') OR m.deleted_ms IS NOT NULL)))
            FROM app.conversation_inputs i WHERE i.conversation_id=$1").bind(&conv).fetch_all(&mut *tx).await?;
         for (input, n, digest, mode, body, task, hidden) in inputs {
-            if hidden {
+            if hidden
+                || legacy.forgotten.contains(&task)
+                || facts.privacy.hidden_inputs.contains(&input)
+            {
                 facts.forgotten.insert(task.clone());
+                facts.privacy.dirty = true;
             }
             facts.inputs.insert(
                 input,
@@ -418,8 +598,16 @@ pub async fn import_sessions(
         for (entry,provider,id) in sqlx::query_as::<_,(String,String,String)>(
             "SELECT assistant_entry_id,provider_tool_call_id,id FROM app.tool_calls WHERE runtime_session_id=$1")
             .bind(&runtime).fetch_all(&mut *tx).await?{facts.calls.insert((entry,provider),id);}
-        let entries = projection(&source, &runtime)?;
+        let entries = if cleanup {
+            report.rebuilt_cleanups += 1;
+            vec![]
+        } else {
+            projection(source, &runtime)?
+        };
         let mut converted = convert(&conv, entries, &facts)?;
+        report.unmatched_inputs += converted.counts.unmatched_inputs;
+        report.unmatched_history += converted.counts.unmatched_history;
+        report.unmatched_messages += converted.counts.unmatched_messages;
         if converted.events.is_empty() {
             let mut head = None;
             let mut push =
@@ -447,18 +635,56 @@ pub async fn import_sessions(
                 0,
                 None,
             );
-            let transcripts:Vec<(String,String,String,i64,Option<String>)>=sqlx::query_as(
+            let query = if cleanup {
+                "SELECT m.id,m.role,m.content,m.created_at,m.task_id FROM app.chat_visible m
+                  JOIN app.conversations c ON c.id=m.conversation_id AND m.bot_id=c.bot_id
+                  WHERE m.conversation_id=$1 AND m.content NOT IN ('[已遗忘]','[已替换]')
+                  AND NOT EXISTS(SELECT FROM app.tasks a WHERE a.id=m.task_id AND a.ended_at IS NULL)
+                  ORDER BY m.seq"
+            } else {
                 "SELECT t.id,t.role,t.content,t.created_at,t.task_id FROM app.transcript t WHERE conversation_id=$1
-                 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.task_id)
                  AND NOT EXISTS(SELECT FROM app.tasks a WHERE a.id=t.task_id AND a.ended_at IS NULL)
-                 AND t.content NOT IN ('[已遗忘]','[已替换]') ORDER BY created_at,legacy_seq")
-                .bind(&conv).fetch_all(&mut *tx).await?;
+                 ORDER BY created_at,legacy_seq"
+            };
+            let transcripts: Vec<(String, String, String, i64, Option<String>)> =
+                sqlx::query_as(query)
+                    .bind(&conv)
+                    .fetch_all(&mut *tx)
+                    .await?;
             for (id, role, body, ms, task) in transcripts {
-                if task.as_ref().is_some_and(|t| facts.forgotten.contains(t)) {
+                let hidden = task
+                    .as_ref()
+                    .is_some_and(|t| facts.forgotten.contains(t) || legacy.forgotten.contains(t));
+                if cleanup && hidden {
+                    continue;
+                }
+                if !cleanup
+                    && (hidden
+                        || (task.is_none() && facts.privacy.dirty)
+                        || matches!(body.as_str(), "[已遗忘]" | "[已替换]"))
+                {
+                    // With no execution projection, keep the transcript
+                    // position but never restore a deleted turn's copy.
+                    let reason = if body == "[已替换]" {
+                        RedactionReason::Replaced
+                    } else {
+                        RedactionReason::Forgotten
+                    };
+                    push(
+                        id.clone(),
+                        Event::Redaction {
+                            event_ids: vec![id],
+                            reason,
+                            privacy_epoch: 0,
+                        },
+                        None,
+                        ms,
+                        task,
+                    );
                     continue;
                 }
                 let role = match role.as_str() {
-                    "user" => NoticeRole::User,
+                    "user" | "peer" => NoticeRole::User,
                     "assistant" => NoticeRole::Assistant,
                     "system" | "tool" => NoticeRole::System,
                     _ => return Err(Error::Invalid),
@@ -469,30 +695,48 @@ pub async fn import_sessions(
                         role,
                         content: vec![part(&body)],
                     },
-                    Some(format!("transcript:{id}")),
+                    Some(if cleanup {
+                        format!("message:{id}")
+                    } else {
+                        format!("transcript:{id}")
+                    }),
                     ms,
                     task,
                 );
             }
         }
         let events = &converted.events;
+        let placeholders = events
+            .iter()
+            .filter(|e| matches!(e.event, Event::Redaction { .. }))
+            .count() as u64;
+        report.placeholders += placeholders;
+        if !cleanup && placeholders == 0 && !facts.privacy.dirty {
+            legacy
+                .restore(&mut tx, &conv, &converted.aliases, &mut report)
+                .await?;
+        }
         let head = events.last().ok_or(Error::Integrity)?;
         let mut records = Vec::new();
         for event in events {
             let mut v = json_of(event)?;
+            v["work_tokens"] = json!(
+                core_domain::domains::runtime::event_cost(&event.event)
+                    .map_err(|_| Error::Invalid)?
+            );
             v["task"] = json!(converted.tasks.get(&event.event_id));
             records.push(v);
             if records.len() >= 256 || event.event_id == head.event_id {
                 sqlx::query(
                    "WITH data AS (SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(conversation_id text,seq bigint,event_id text,parent_id text,schema_version integer,
-                     kind text,payload jsonb,source_ref text,created_ms bigint,task text)),
-                   saved AS (INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms)
-                   SELECT app.current_wid(),conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms FROM data ORDER BY seq
+                     kind text,payload jsonb,source_ref text,created_ms bigint,work_tokens bigint,task text)),
+                   saved AS (INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens)
+                   SELECT app.current_wid(),conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens FROM data ORDER BY seq
                    ON CONFLICT(wid,conversation_id,seq) DO NOTHING RETURNING event_id)
                    INSERT INTO app.chat_provenance SELECT app.current_wid(),conversation_id,event_id,task FROM data JOIN saved USING(event_id) WHERE task IS NOT NULL")
                     .bind(json!(&records)).execute(&mut *tx).await?;
 
-                let actual:Vec<(Value,)>=sqlx::query_as("SELECT to_jsonb(e)-'wid' FROM app.session_event e WHERE conversation_id=$1 AND seq BETWEEN $2 AND $3 ORDER BY seq")
+                let actual:Vec<(Value,)>=sqlx::query_as("SELECT to_jsonb(e)-'wid'-'metadata' FROM app.session_event e WHERE conversation_id=$1 AND seq BETWEEN $2 AND $3 ORDER BY seq")
                    .bind(&conv).bind(records[0]["seq"].as_i64()).bind(event.seq as i64).fetch_all(&mut *tx).await?;
                 if actual.len() != records.len() {
                     return Err(Error::Integrity);
@@ -510,28 +754,19 @@ pub async fn import_sessions(
         }
         sqlx::query("INSERT INTO app.session_branch VALUES(app.current_wid(),$1,'main',$2,$3) ON CONFLICT DO NOTHING")
            .bind(&conv).bind(&events[0].event_id).bind(&head.event_id).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,model,pending_input_ids)
-           VALUES(app.current_wid(),$1,$2,$3,'',ARRAY(SELECT input_id FROM app.runtime_input_deliveries WHERE conversation_id=$1 AND status IN ('pending','applied'))) ON CONFLICT DO NOTHING")
-           .bind(&conv).bind(head.seq as i64).bind(&head.event_id).execute(&mut *tx).await?;
-        for call in converted.pending {
-            let origin = events
-                .iter()
-                .find(|e| e.event.calls().any(|c| c.call_id == call))
-                .ok_or(Error::Integrity)?;
-            sqlx::query("INSERT INTO app.pending_tool VALUES(app.current_wid(),$1,$2,$3,$4) ON CONFLICT DO NOTHING")
-                .bind(&conv).bind(head.seq as i64).bind(call).bind(&origin.event_id).execute(&mut *tx).await?;
-        }
-        total += events.len() as u64;
+        report.events += events.len() as u64;
+        super::super::runtime::index_session(&mut tx, converted.events, converted.pending).await?;
         tx.commit().await?;
     }
-    Ok(total)
+    legacy.finish(&mut report)?;
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn checked_projection_links_previous_summary_and_rejects_gaps() {
+    fn projection_zeroes_legacy_compactions_and_rejects_gaps() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE projections(id TEXT PRIMARY KEY,entries TEXT);CREATE TABLE projection_entries(runtime_id TEXT,seq INTEGER,entry_id TEXT,json TEXT,PRIMARY KEY(runtime_id,seq));").unwrap();
         let mut entries = vec![
@@ -566,6 +801,7 @@ mod tests {
                 }
             }
             let result = convert("conv", projection(&db, "r").unwrap(), &facts).unwrap();
+            assert_eq!(result.aliases["u"], "i");
             let events = result.events;
             assert!(
                 matches!(&events[1].event,Event::Input{content,..} if content==&[part("原文")])
@@ -573,7 +809,20 @@ mod tests {
             assert!(
                 matches!(&events[3].event,Event::Handover{source_first_id,..} if source_first_id=="i")
             );
-            assert_eq!(events[5].event.dependencies().collect::<Vec<_>>(), ["h1"]);
+            assert!(matches!(
+                events[5].event,
+                Event::Handover {
+                    history_through: 0,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                events[3].event,
+                Event::Handover {
+                    history_through: 0,
+                    ..
+                }
+            ));
             assert!(
                 matches!(&events[5].event,Event::Handover{keep_from,summary,..} if keep_from=="b"&&summary=="摘要二")
             );
@@ -581,8 +830,42 @@ mod tests {
                 matches!(&events[4].event,Event::Assistant{content} if content==&[part("保留")])
             );
         }
+        let mut mixed = entries.clone();
+        mixed[3]["details"] = json!({"sourceFirst":"u","sourceLast":"u","origin":"stock-history"});
+        let old = convert("conv", mixed, &facts).unwrap();
+        assert!(matches!(
+            old.events[3].event,
+            Event::Summary {
+                from: 1,
+                through: 1,
+                history_through: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            old.events[5].event,
+            Event::Handover {
+                history_through: 0,
+                ..
+            }
+        ));
+        let missing = convert("conv", entries.clone(), &Facts::default()).unwrap();
+        assert_eq!(missing.counts.unmatched_inputs, 1);
+        assert!(matches!(missing.events[1].event, Event::Redaction { .. }));
+        assert!(matches!(missing.events[5].event, Event::Redaction { .. }));
+        assert!(
+            !json_of(&missing.events)
+                .unwrap()
+                .to_string()
+                .contains("原文")
+        );
         facts.forgotten.insert("t".into());
         let erased = convert("conv", projection(&db, "r").unwrap(), &facts).unwrap();
+        assert_eq!(erased.events.len(), entries.len());
+        assert!(matches!(erased.events[1].event, Event::Redaction { .. }));
+        for idx in [3, 5] {
+            assert!(matches!(erased.events[idx].event, Event::Redaction { .. }));
+        }
         assert!(
             !json_of(&erased.events)
                 .unwrap()

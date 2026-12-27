@@ -237,19 +237,21 @@ pub trait Hooks<R, W>: Send + Sync {
         content: &'a str,
         client: &'a str,
     ) -> Pending<'a, core_wire::domains::conversations::Sent>;
+    fn export_group<'a>(&'a self, tx: &'a mut R, selection: &'a Selection) -> Pending<'a, Value>;
     fn groups<'a>(
         &'a self,
         tx: &'a mut W,
         action: &'a str,
         selection: &'a Selection,
     ) -> Pending<'a, Value>;
+    /// Validate attachments and rewrite references for this ordered batch.
+    /// Preserve the source IDs and order, including messages without files.
     fn copy_files<'a>(
         &'a self,
         tx: &'a mut W,
-        source: &'a str,
         target: &'a str,
-        content: &'a str,
-    ) -> Pending<'a, String>;
+        entries: &'a mut [(String, String)],
+    ) -> Pending<'a, ()>;
 }
 
 pub mod projection;

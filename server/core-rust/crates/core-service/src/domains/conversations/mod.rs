@@ -45,8 +45,9 @@ pub const ROUTES: &[Route] = &[
         post(write)
     }),
     Route::new("/api/agents/messages/export", Timeout::Normal, || {
-        post(write)
-    }),
+        post(export)
+    })
+    .authenticate_only(),
     Route::new("/api/agents/messages/forward", Timeout::Normal, || {
         post(write)
     }),
@@ -60,7 +61,7 @@ pub const ROUTES: &[Route] = &[
     Route::new("/api/conversations", Timeout::Normal, || post(write)),
     Route::new("/api/input", Timeout::Normal, || post(write))
         .errors(http::errors::conversation_input),
-    Route::new("/api/history/search", Timeout::Normal, || post(history)),
+    Route::new("/api/history/search", Timeout::Normal, || post(history)).authenticate_only(),
 ];
 
 fn required<'a>(body: &'a Value, key: &str, max: usize) -> Result<&'a str> {
@@ -145,6 +146,23 @@ async fn history(
     Ok(legacy(LegacyResponse { status: 200, body }))
 }
 
+async fn export(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    data: LegacyJson<Value>,
+) -> std::result::Result<Response, ApiError> {
+    owner_only(&ctx, "无权操作聊天记录")?;
+    let selection =
+        serde_json::from_value(data.value).map_err(|_| invalid("请选择 1 至 500 条消息"))?;
+    let body = state
+        .store()?
+        .read(&ctx)
+        .await?
+        .export_messages(selection, &*state.service::<Links>()?.0)
+        .await?;
+    Ok(legacy(LegacyResponse { status: 200, body }))
+}
+
 async fn write(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
@@ -156,6 +174,7 @@ async fn write(
     let session = &ctx.session().ok_or(CoreError::Unauthorized)?.id;
     let data = data.value;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
+    tx.lock_workflow().await?;
     let bot = || required(&data, "botId", 100);
     let conv = || required(&data, "conversationId", 100);
     let client = || required(&data, "clientId", 200);
@@ -363,6 +382,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     run: |run| {
         Box::pin(async move {
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+            tx.lock_workflow().await?;
             let moved = tx.drain_chat(&*run.state.service::<Links>()?.0).await?;
             tx.commit().await?;
             Ok(Some(

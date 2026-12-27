@@ -127,6 +127,13 @@ impl Hooks<PgRead, PgWrite> for Local {
     ) -> Pending<'a, Sent> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
+    fn export_group<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        selection: &'a Selection,
+    ) -> Pending<'a, Value> {
+        Box::pin(async move { Err(CoreError::MissingService) })
+    }
     fn groups<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -138,10 +145,9 @@ impl Hooks<PgRead, PgWrite> for Local {
     fn copy_files<'a>(
         &'a self,
         tx: &'a mut PgWrite,
-        source: &'a str,
         target: &'a str,
-        content: &'a str,
-    ) -> Pending<'a, String> {
-        Box::pin(async move { Ok(content.into()) })
+        entries: &'a mut [(String, String)],
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(()) })
     }
 }

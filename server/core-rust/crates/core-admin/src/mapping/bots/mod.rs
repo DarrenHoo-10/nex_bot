@@ -31,7 +31,7 @@ pub fn checked_tables(source: &rusqlite::Connection) -> Result<&'static [Mapping
     }
     Ok(TABLES)
 }
-const TABLES: &[Mapping] = &[
+pub(crate) const TABLES: &[Mapping] = &[
     Mapping {
         validate: |row| match row.get("workspace_id")? {
             crate::import::Value::Text(scope) if scope == "personal" => Ok(()),

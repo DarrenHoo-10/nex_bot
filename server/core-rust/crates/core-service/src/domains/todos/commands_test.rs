@@ -85,7 +85,18 @@ impl Hooks<PgWrite> for Fixture {
 const TASKS:&str="INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,result_summary,created_at,deadline_at,ended_at)
     VALUES(app.current_wid(),'ok','b','local-owner','c','succeeded','done',1,20,3),
           (app.current_wid(),'stop','b','local-owner','c','cancelled',NULL,1,20,4),
-          (app.current_wid(),'job','b','local-owner','c','succeeded','job',1,20,5)";
+          (app.current_wid(),'job','b','local-owner','c','succeeded','job',1,20,5);
+INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,
+    runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,
+    model_id,status,started_at,ended_at)
+    VALUES(app.current_wid(),'run','t','personal','local-owner','c','b','session',1,'worker','conn',1,'model','ended',1,2);
+INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,
+    runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
+    target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+    SELECT app.current_wid(),k,'t','run','personal','local-owner','c','b','session','entry',k,
+           tool,'1','memory','todo',args,args,encode(sha256(convert_to(args,'UTF8')),'hex'),'ready',1
+    FROM (VALUES ('save','todo.save','{\"title\":\"new\"}'),
+                 ('remove','todo.delete','{\"todoId\":\"tool:save\",\"expectedVersion\":1}')) calls(k,tool,args)";
 const TODAY: &str = "2026-12-26";
 
 #[tokio::test]
