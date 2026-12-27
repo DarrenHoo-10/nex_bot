@@ -65,6 +65,11 @@ pub struct Feishu {
     pub auth: Arc<WorkspaceAuth>,
 }
 impl Feishu {
+    pub async fn state(&self, tx: &mut core_store::postgres::PgRead) -> Result<Value> {
+        use core_store::ReadTx;
+        owner(tx.context(), "无权查看飞书应用")?;
+        tx.feishu_state(&self.cipher).await
+    }
     fn shared_id(&self) -> Option<&str> {
         self.shared.as_ref().map(|s| s.app.as_str())
     }

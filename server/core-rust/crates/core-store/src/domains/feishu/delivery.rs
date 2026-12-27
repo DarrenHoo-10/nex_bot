@@ -338,7 +338,7 @@ impl PgWrite {
             }
             exec!(
                 self,
-                "UPDATE app.feishu_delivery_parts SET msg_type='image',uuid=left(id,32),content=$3,first_post_at=NULL,next_at=0,attempts=0,state='pending',error=NULL WHERE wid=$1 AND id=$2",
+                "UPDATE app.feishu_delivery_parts SET msg_type='image',uuid=CASE WHEN fallback IS NULL THEN left(id,32) ELSE uuid END,content=$3,first_post_at=NULL,next_at=0,attempts=0,state='pending',error=NULL WHERE wid=$1 AND id=$2",
                 w,
                 &p.id,
                 json!({"image_key":mid}).to_string()
@@ -410,6 +410,80 @@ impl PgWrite {
         self.notify_on_commit(PUBLISH);
         Ok(())
     }
+    // Only a provider's definitive rejection may switch the representation.
+    // Neither the registration retry nor a timeout can start another send.
+    async fn feishu_fallback(&mut self, p: &Part, outcome: &Outcome) -> Result<bool> {
+        let w = self.context().wid();
+        if outcome.state != "failed" || outcome.message_id.is_some() || p.fallback.is_some() {
+            return Ok(false);
+        }
+        let evidence = outcome.evidence.as_deref().unwrap_or_default();
+        let rejection = evidence
+            .strip_prefix("api:")
+            .and_then(|s| s.parse::<i64>().ok())
+            .is_some_and(|n| n != 0)
+            || evidence
+                .strip_prefix("http:")
+                .and_then(|s| s.parse::<u16>().ok())
+                .is_some_and(|n| (400..500).contains(&n) && !matches!(n, 408 | 429));
+        let (kind, msg, content) = if p.operation == "patch"
+            && p.msg_type == "interactive"
+            && p.source_key.starts_with("reply:")
+            && evidence == "api:230011"
+        {
+            ("card", "interactive", p.content.clone())
+        } else if p.operation == "send" && p.msg_type == "sticker" && rejection {
+            let payload = parse(&p.content);
+            let Some(file) = payload["file_key"].as_str().filter(|s| !s.is_empty()) else {
+                return Ok(false);
+            };
+            let candidates:Vec<(String,Option<String>,String,Option<String>,bool)>=sqlx::query_as(
+                "SELECT s.id,nullif(k.image_key,''),s.mime,s.content_hash,i.sticker_id IS NOT NULL
+                 FROM app.feishu_sticker_keys k JOIN app.feishu_stickers s ON (s.wid,s.id)=(k.wid,k.sticker_id)
+                 LEFT JOIN app.feishu_images i ON (i.wid,i.sticker_id)=(k.wid,k.sticker_id)
+                 WHERE k.wid=$1 AND k.app_id=$2 AND k.sticker_file_key=$3 LIMIT 2")
+                .bind(w).bind(&p.app_id).bind(file).fetch_all(self.connection()).await.map_err(db_error)?;
+            let [(sticker, image, mime, digest, local)] = candidates.as_slice() else {
+                return Ok(false);
+            };
+            if let Some(key) = image {
+                ("sticker", "image", json!({"image_key":key}).to_string())
+            } else if *local && let Some(digest) = digest {
+                (
+                    "sticker",
+                    "upload_image",
+                    json!({"sticker":sticker,"digest":digest,"mime":mime}).to_string(),
+                )
+            } else {
+                return Ok(false);
+            }
+        } else {
+            return Ok(false);
+        };
+        let source = format!("fallback:{kind}:{}", p.id);
+        let uuid = part_key(&source, &p.app_id, &p.chat_id, p.part);
+        let n = exec!(
+            self,
+            "UPDATE app.feishu_delivery_parts SET fallback=$3,msg_type=$4,content=$5,
+            uuid=$6,operation='send',target_id=NULL,state='pending',error=$7,
+            first_post_at=NULL,next_at=0,attempts=0,lookup_count=0,post_tracking_version=1
+            WHERE wid=$1 AND id=$2 AND fallback IS NULL AND uuid=$8",
+            w,
+            &p.id,
+            kind,
+            msg,
+            content,
+            &uuid[..32],
+            evidence,
+            &p.uuid
+        );
+        if n != 1 {
+            return Err(CoreError::StaleFence);
+        }
+        self.notify_on_commit(SEND);
+        Ok(true)
+    }
+
     pub async fn settle_feishu(&mut self, a: &Attempt, outcome: &Outcome) -> Result<()> {
         let w = self.context().wid();
         let p = &a.part;
@@ -428,6 +502,9 @@ impl PgWrite {
             && let Some(mid) = &outcome.message_id
         {
             return self.record_feishu_delivery(p, mid).await;
+        }
+        if self.feishu_fallback(p, outcome).await? {
+            return Ok(());
         }
         let state = match outcome.state.as_str() {
             "retry" if p.source_key.starts_with("progress:") => "failed",
@@ -591,6 +668,10 @@ impl PgWrite {
             let mid = o.message_id.as_deref().ok_or(CoreError::Invalid)?;
             self.record_feishu_delivery(p, mid).await?;
             "delivered"
+        } else if self.feishu_fallback(p, o).await? {
+            // The failed request is now closed. A new, separately keyed
+            // outbound operation is pending, never a replay of the old one.
+            "closed"
         } else {
             exec!(
                 self,

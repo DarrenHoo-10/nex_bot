@@ -32,7 +32,9 @@ macro_rules! opt {($tx:expr,$sql:expr $(,$p:expr)* $(,)?)=>{sqlx::query_scalar($
 macro_rules! list {($tx:expr,$sql:expr $(,$p:expr)* $(,)?)=>{sqlx::query_scalar::<_,Value>($sql)$(.bind($p))*.fetch_all($tx.connection()).await.map_err(db_error)?};}
 
 mod apps;
+mod lifecycle;
 pub use apps::Access;
+pub use lifecycle::FeishuCleanup;
 mod delivery;
 mod inbound;
 mod media;

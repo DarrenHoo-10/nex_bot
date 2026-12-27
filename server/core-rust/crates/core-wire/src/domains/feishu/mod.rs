@@ -15,6 +15,8 @@ pub struct Part {
     pub content: String,
     pub part: i64,
     pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
     pub target_id: Option<String>,
     pub uuid: String,
     pub state: String,

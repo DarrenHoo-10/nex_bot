@@ -829,6 +829,46 @@ async fn group_scope_delivery_tools_and_late_gateway_receipt() {
         tx.feishu_accept_lookup(&before, &closed).await.unwrap();
         assert_eq!(tx.feishu_part(&before.id).await.unwrap().state, "failed");
         assert!(tx.claim_feishu_part().await.unwrap().is_none());
+        // The gateway may lose the initial HTTP response. Do not send
+        // another card until it confirms that the original patch failed.
+        let card = Intent {
+            source: "reply:shared-card",
+            target: Some("om_placeholder"),
+            msg_type: "interactive",
+            ..rejected
+        };
+        tx.enqueue_feishu(&card).await.unwrap();
+        let send = tx.claim_feishu_part().await.unwrap().unwrap();
+        tx.settle_feishu(&send, &transport::unknown())
+            .await
+            .unwrap();
+        let part = tx.feishu_part(&send.part.id).await.unwrap();
+        assert_eq!(part.state, "unknown");
+        assert!(tx.claim_feishu_part().await.unwrap().is_none());
+        tx.commit().await.unwrap();
+        let refused = Outcome {
+            state: "failed".into(),
+            message_id: None,
+            evidence: Some("api:230011".into()),
+        };
+        for _ in 0..2 {
+            let ack = store
+                .register_result(&ctx, &f, &Confirmation::Lookup(&part, &refused))
+                .await
+                .unwrap();
+            assert_eq!(ack["state"], "pending");
+        }
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let alternate = tx.claim_feishu_part().await.unwrap().unwrap();
+        assert_eq!(alternate.part.operation, "send");
+        assert_ne!(
+            request(&alternate.part).source_key,
+            request(&part).source_key
+        );
+        assert_ne!(alternate.part.uuid, part.uuid);
+        assert!(alternate.part.binding == part.binding);
+        tx.settle_feishu(&alternate, &response).await.unwrap();
+        assert!(tx.claim_feishu_part().await.unwrap().is_none());
         tx.commit().await.unwrap();
     }
     isolated(scenario).await
@@ -841,6 +881,7 @@ async fn interrupted_refresh_keeps_grant_and_retries_after_backoff() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, batches::BOT).await;
         let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
         let grant = json!({"accessToken":"old","refreshToken":"refresh","expiresAt":now()+2000,"refreshExpiresAt":now()+86400000,"scope":["doc"]});
         let encoded = cipher.encrypt_json(&grant).unwrap();
@@ -1205,6 +1246,7 @@ async fn stale_profiles_and_flows_require_explicit_restart() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, batches::BOT).await;
         let cipher = WorkspaceCipher::from_root(&[5; 32], None).unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.feishu_queue_profile("bot").await.unwrap();
@@ -1290,6 +1332,7 @@ async fn group_cache_reads_do_not_schedule_or_lock() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, batches::BOT).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.feishu_connect_state("a", "connected", None)
             .await
@@ -1874,6 +1917,7 @@ async fn parked_private_inbound_probes_twice_and_excludes_strangers() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, batches::BOT).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,state,payload,attempts)
@@ -2500,6 +2544,7 @@ async fn private_socket_and_profile_results_are_generation_bound() {
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, batches::BOT).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let attempt = Uuid::new_v4();
         tx.claim_private_socket("a", attempt).await.unwrap();
