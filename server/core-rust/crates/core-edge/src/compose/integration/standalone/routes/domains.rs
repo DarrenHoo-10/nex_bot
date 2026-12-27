@@ -165,6 +165,15 @@ impl Pair<'_> {
         self.models(user).await;
         self.cli(user).await;
         self.teams(user, db, wid).await;
+        let defaults = "/api/cli-agents/dispatch-defaults";
+        let fields = &["/global/primary", "/global/fallback", "/bots"];
+        self.fields(user, "GET", defaults, Value::Null, 200, fields)
+            .await;
+        self.fields(user,"PUT",defaults,json!({"global":{"primary":{"deviceId":null,"engine":"codex","model":"fixture","effort":""}}}),200,fields).await;
+        self.fields(user, "GET", defaults, Value::Null, 200, fields)
+            .await;
+        self.fields(user, "PUT", defaults, json!({"global":null}), 200, fields)
+            .await;
         let profile = &["/nickname", "/isCustom", "/quota/used", "/quota/limit"];
         self.fields(
             user,

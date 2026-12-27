@@ -242,6 +242,9 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.insert((Method::POST, path), "D24 cli_environment / D08 audit");
     }
+    for method in [Method::GET, Method::PUT] {
+        map.remove(&(method, "/api/cli-agents/dispatch-defaults"));
+    }
     // Accept/cancel are fully transactional D23 operations. Stopping a
     // session needs D25 delivery. A Bot answer requires D08 and D13.
     for path in ["/api/bots/dispatches/accept", "/api/bots/dispatches/cancel"] {
