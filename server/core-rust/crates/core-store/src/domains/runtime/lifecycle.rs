@@ -246,7 +246,7 @@ impl PgWrite {
             self,
             "UPDATE app.chat_dispatch SET stream_text=stream_text||$2 WHERE task_id=$1",
             task,
-            masked
+            &masked
         );
         self.notify_on_commit("runtime.delta");
         // Only an owner's chat or its named topic can be streamed. Never

@@ -3,7 +3,7 @@
 //! handler receives only the approved operation after the outbox commit.
 use super::*;
 use ToolGate::{Direct, Missing};
-use ToolScope::{Private, Task};
+use ToolScope::Task;
 use core_domain::domains::{
     conversations::Pending,
     runtime::{Dispatch, Operation, Outbound, catalog},

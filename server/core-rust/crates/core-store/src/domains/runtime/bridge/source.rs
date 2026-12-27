@@ -11,6 +11,36 @@ pub struct Caller {
     pub public: bool,
     pub channel: Option<&'static str>,
 }
+impl Caller {
+    pub(crate) fn manage_jobs(&self) -> bool {
+        self.role == Origin::Owner
+            && !self.public
+            && self.channel.is_none()
+            && (self.source.owner() || self.source == Source::Finance)
+    }
+    pub(crate) fn permits(&self, action: &str) -> bool {
+        if !self.source.permits(self.role, action) {
+            return false;
+        }
+        if self.public
+            && matches!(
+                action,
+                "memory.topic" | "memory.access" | "device.linux_command"
+            )
+            && self.source != Source::Group
+        {
+            return false;
+        }
+        match action {
+            "plan.propose" | "plan.update" | "ask.choice" | "ask.connect" => {
+                self.topic.is_none() && !self.public
+            }
+            "job.split" | "job.keep" | "job.archive" | "job.restore" => self.manage_jobs(),
+            "secret.request" | "secret.reveal" => self.channel.is_none(),
+            _ => true,
+        }
+    }
+}
 impl<M: Send> PgTx<M> {
     pub async fn tool_caller(&mut self, task: &str) -> Result<Caller> {
         let (conversation,link,topic,job,delegated,external):
@@ -55,6 +85,7 @@ impl<M: Send> PgTx<M> {
             Some("job") => Origin::Job,
             Some("routine") => Origin::Routine,
             Some("owner") => Origin::Owner,
+            _ if trace == origin::Origin::External => Origin::Owner,
             _ => Origin::Delegated,
         };
         // Group chats also have a public topic. Resolve the actual inbound

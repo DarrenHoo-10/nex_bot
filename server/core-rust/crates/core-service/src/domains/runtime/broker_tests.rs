@@ -8,6 +8,7 @@ async fn fixture(db: &Database) -> (Driver, Workspace) {
     let seed = format!(
         r#"{}
     INSERT INTO app.bot_policies VALUES(app.current_wid(),'b','personal','local-owner','{{"tools":[]}}','allow_scoped',2);
+    INSERT INTO app.agent_approval_settings VALUES(app.current_wid(),'b','standard',1);
     INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
        VALUES(app.current_wid(),'session','personal','local-owner','native-v1',9999999999999,1);

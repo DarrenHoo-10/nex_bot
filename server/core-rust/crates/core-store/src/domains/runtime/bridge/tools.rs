@@ -68,6 +68,14 @@ struct Subject {
     grants: Grants,
 }
 impl Subject {
+    fn secret_channel(&self) -> Option<&'static str> {
+        match self.grants.source {
+            Source::ChannelOwner => self.channel,
+            Source::Job | Source::Routine | Source::Delegated => Some("app"),
+            Source::OwnerChat | Source::PrivateTopic if self.private => Some("app"),
+            _ => None,
+        }
+    }
     fn permits(&self, scope: ToolScope) -> bool {
         match scope {
             ToolScope::Task => true,
@@ -109,9 +117,7 @@ impl Workspace {
         &self,
         tx: &mut PgTx<M>,
         bot: &str,
-        task: Option<&str>,
-        origin: Origin,
-        source: Source,
+        task: Option<(&str, &Caller)>,
     ) -> Result<Grants> {
         // Legacy policyTools grants the catalog to every active local bot.
         // A stored tools list predates later universal capabilities.
@@ -120,22 +126,28 @@ impl Workspace {
           AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(p.wid,p.bot_id)))",bot);
         let mut allowed = vec![];
         let mut phone = false;
-        if let Some(task) = task
+        let mut avatar = false;
+        let (source, origin) = task.map_or((Source::Unknown, Origin::Delegated), |(_, c)| {
+            (c.source, c.role)
+        });
+        if let Some((task, caller)) = task
             && active
         {
             for name in catalog::actions()? {
-                if source.permits(origin, name) && self.tools.rule(name).is_some() {
+                if caller.permits(name) && self.tools.rule(name).is_some() {
                     allowed.push(name.to_string())
                 }
             }
-            phone = source.owner() && phone_input(tx, task).await?;
+            if caller.permits("user.avatar") && !caller.public {
+                (phone, avatar) = client_input(tx, task).await?;
+            }
         }
         Ok(Grants {
             source,
             allowed,
             origin,
             phone,
-            avatar: source.owner(),
+            avatar,
         })
     }
     async fn subject<M: Send>(&self, tx: &mut PgTx<M>, task: &str) -> Result<Subject> {
@@ -155,10 +167,7 @@ impl Workspace {
         let owner = caller.source.owner();
         let private =
             owner && !session.is_empty() && tx.projected_version(&session).await?.is_some();
-        let mut grants = self
-            .tool_grants(tx, &bot, Some(task), caller.role, caller.source)
-            .await?;
-        grants.avatar = private;
+        let grants = self.tool_grants(tx, &bot, Some((task, &caller))).await?;
         Ok(Subject {
             bot,
             conversation,
@@ -169,7 +178,7 @@ impl Workspace {
             mode_version: mode_version.unwrap_or(0),
             channel: caller.channel,
             public: caller.public,
-            standard: mode.as_deref() != Some("full"),
+            standard: mode.as_deref() == Some("standard"),
             grants,
         })
     }
@@ -198,11 +207,12 @@ impl Workspace {
         let mut remembered = None;
         let mut plan = None;
         if let Some(rule) = rule
-            && s.grants.source.permits(s.grants.origin, action)
+            && s.grants.permits(action)?
+            && valid_metadata(&args, s.public)
         {
             if let ToolGate::Missing(owner) = rule.gate {
                 gate = Gate::Unavailable(owner)
-            } else if s.permits(rule.scope) && s.grants.permits(action)? {
+            } else if s.permits(rule.scope) {
                 let valid = match self.pins(tx, &args).await {
                     Ok(v) => {
                         pins = v;
@@ -248,7 +258,7 @@ impl Workspace {
                 if permitted
                     && valid
                     && valid_plan(action, &args)
-                    && (!has_refs || s.private)
+                    && (!has_refs || s.secret_channel().is_some())
                     && (!device || local_version.is_some())
                 {
                     approval = mismatch
@@ -312,6 +322,7 @@ impl Workspace {
             || conv != s.conversation
             || args != json!(op.args)
             || args["action"] != op.action
+            || !valid_metadata(&args, s.public)
             || (op.action == "user.avatar"
                 && snapshot["avatarVersion"] != avatar_version(tx).await?)
             || snapshot["channel"] != json!(s.channel)
@@ -333,7 +344,7 @@ impl Workspace {
             return Err(CoreError::Forbidden);
         }
         if snapshot["vaultVersions"] != json!({}) {
-            if !s.private {
+            if s.secret_channel().is_none() {
                 return Err(CoreError::Forbidden);
             }
             match self.pins(tx, &args).await {
@@ -534,8 +545,8 @@ fn approval_facts(
 
 // The latest accepted input can be a system notification or come from a
 // different client. Both sessions must still be signed-in owner clients.
-async fn phone_input<M: Send>(tx: &mut PgTx<M>, task: &str) -> Result<bool> {
-    Ok(val!(
+async fn client_input<M: Send>(tx: &mut PgTx<M>, task: &str) -> Result<(bool, bool)> {
+    Ok(get!(
         tx,
         "WITH input AS (
            SELECT t.wid,t.authorized_session_id AS auth,i.sender_session_id AS sender,i.content_json::jsonb AS body
@@ -543,19 +554,21 @@ async fn phone_input<M: Send>(tx: &mut PgTx<M>, task: &str) -> Result<bool> {
              ON (i.wid,i.task_id,i.bot_id,i.conversation_id)=(t.wid,t.id,t.bot_id,t.conversation_id)
            WHERE t.wid=app.current_wid() AND t.id=$1 AND i.status='accepted'
            ORDER BY i.input_seq DESC LIMIT 1)
-         SELECT EXISTS(SELECT FROM input i WHERE i.body->>'role' IS DISTINCT FROM 'system'
-           AND 2=(SELECT count(*) FROM unnest(ARRAY[i.auth,i.sender]) AS required(id)
-             JOIN app.user_sessions s ON s.wid=i.wid AND s.id=required.id
-             JOIN app.client_sessions c ON (c.wid,c.session_id)=(s.wid,s.id)
-             JOIN app.memberships m ON (m.wid,m.workspace_id,m.user_id)=(s.wid,s.workspace_id,s.user_id)
-             JOIN app.users u ON (u.wid,u.id)=(s.wid,s.user_id)
-             WHERE s.workspace_id='personal' AND s.user_id='local-owner' AND s.protocol='native-v1'
-               AND s.revoked_at IS NULL AND s.expires_at>$2 AND u.status='active' AND m.status='active'
-               AND btrim(c.name)<>'' AND NOT EXISTS(SELECT FROM app.stock_finance_sessions f
-                 WHERE (f.wid,f.session_id)=(s.wid,s.id))))",
+         SELECT count(*) FILTER (WHERE client)=2, count(*) FILTER (WHERE client OR local_session)=2
+         FROM input i CROSS JOIN LATERAL unnest(ARRAY[i.auth,i.sender]) AS required(id)
+         CROSS JOIN LATERAL (SELECT required.id='external-bot' AS local_session, EXISTS(
+           SELECT FROM app.user_sessions s
+           JOIN app.client_sessions c ON (c.wid,c.session_id)=(s.wid,s.id)
+           JOIN app.memberships m ON (m.wid,m.workspace_id,m.user_id)=(s.wid,s.workspace_id,s.user_id)
+           JOIN app.users u ON (u.wid,u.id)=(s.wid,s.user_id)
+           WHERE s.wid=i.wid AND s.id=required.id AND s.workspace_id='personal' AND s.user_id='local-owner'
+             AND s.protocol='native-v1' AND s.revoked_at IS NULL AND s.expires_at>$2
+             AND u.status='active' AND m.status='active' AND btrim(c.name)<>''
+             AND NOT EXISTS(SELECT FROM app.stock_finance_sessions f WHERE (f.wid,f.session_id)=(s.wid,s.id))
+         ) AS client) state WHERE i.body->>'role' IS DISTINCT FROM 'system'",
         task,
         now()
-    ))
+    ).unwrap_or_default())
 }
 
 async fn local_grant<M: Send>(tx: &mut PgTx<M>, device: &str) -> Result<Option<i64>> {
@@ -639,6 +652,20 @@ impl PgWrite {
     pub async fn approved_plan(&mut self, task: &str) -> Result<Option<Value>> {
         sqlx::query_scalar("SELECT arguments_json::jsonb FROM app.tool_calls WHERE wid=app.current_wid() AND task_id=$1 AND tool_name='plan.propose' AND status='succeeded' AND retention_stage=0 ORDER BY created_at DESC,legacy_seq DESC LIMIT 1").bind(task).fetch_optional(self.connection()).await.map_err(db_error)
     }
+}
+
+fn valid_metadata(args: &Value, public: bool) -> bool {
+    args.get("risk")
+        .is_none_or(|risk| matches!(risk.as_str(), Some("standard" | "dangerous")))
+        && args.get("riskReason").is_none_or(|reason| {
+            reason
+                .as_str()
+                .is_some_and(|s| s.encode_utf16().count() <= 500)
+        })
+        && !(public
+            && matches!(args["action"].as_str(), Some("cli.start" | "cli.send"))
+            && args.get("team").is_some_and(|v| !v.is_null() && v != false))
+        && !(public && args["action"] == "memory.core.update" && args["scope"] == "workspace")
 }
 
 fn valid_plan(action: &str, args: &Value) -> bool {

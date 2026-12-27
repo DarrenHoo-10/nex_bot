@@ -170,7 +170,7 @@ impl<M: Send> PgTx<M> {
         Ok(jobs::ToolContext {
             source: caller.source,
             from_external_bot: matches!(caller.source, Source::ExternalBot | Source::Unknown),
-            private: caller.source.owner(),
+            private: caller.manage_jobs(),
             topic: caller.topic,
             job: caller.role == catalog::Origin::Job,
             session,
