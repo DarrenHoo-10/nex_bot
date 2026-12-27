@@ -1112,6 +1112,18 @@ async fn legacy_book_mask_falls_back_only_when_match_list_is_missing() {
 
 #[tokio::test]
 async fn metadata_forget_keeps_live_pages_and_index_during_and_after_replay() {
+    async fn check_membership(bridge: &LibraryBridge, read: &mut PgRead, masked: bool) {
+        let catalog = bridge.catalog(read).await.unwrap().source;
+        let pages = bridge.pages(read, &["doc".into()]).await.unwrap();
+        assert_eq!(catalog.hidden_books.contains("book"), masked);
+        for docs in [&catalog.documents, &pages] {
+            assert_eq!(docs.len(), 1);
+            assert_eq!(docs[0].page.id, "doc");
+            assert_eq!(docs[0].book_id.as_deref(), (!masked).then_some("book"));
+        }
+        assert!(catalog.documents[0].page.content.is_empty());
+        assert_eq!(pages[0].page.content, "secret body");
+    }
     isolated(|db|async move{
         let store=db.store().await;
         let ctx=workspace(db.wid,1).0;
@@ -1120,6 +1132,8 @@ async fn metadata_forget_keeps_live_pages_and_index_during_and_after_replay() {
         db.seed(&store,&ctx,&fence,"INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,index_document_id)
             SELECT app.current_wid(),k,'personal','fixture',k,'待清书名','待清书名简介','workspace','active',1,1,1,CASE WHEN k='book' THEN 'doc' END FROM unnest(ARRAY['book','empty']) k;
             UPDATE app.memory_documents SET book_id='book',page_slug='weekly' WHERE id='doc'").await;
+        let bridge=LibraryBridge{wid:db.wid,gate:std::sync::Arc::new(Gate(false))};
+        check_membership(&bridge,&mut store.read(&ctx).await.unwrap(),false).await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let p=tx.memory_preview("fixture",&json!({"botId":"a","query":"待清书名"})).await.unwrap();
         assert_eq!(p.kb_books,["empty"]);assert_eq!(p.matched_books(),["book","empty"]);
@@ -1129,6 +1143,7 @@ async fn metadata_forget_keeps_live_pages_and_index_during_and_after_replay() {
         let mut read=store.read(&ctx).await.unwrap();
         let rows=read.memory_rows(&Reader::owner("fixture"),Pool::Document,&Filter::default(),10).await.unwrap();
         assert_eq!(rows[0].id,"doc");
+        check_membership(&bridge,&mut read,true).await;
         assert_eq!(read.agent_rows(&AgentScope{owner:"fixture",only:false,others:true,project:None},None,false).await.unwrap()[0][0].extra["bookSlug"],Value::Null);
         drop(read);
         complete_rule(&store,&ctx,&fence,"q").await;
@@ -1136,6 +1151,7 @@ async fn metadata_forget_keeps_live_pages_and_index_during_and_after_replay() {
         let books:Vec<(String,String,String,Option<String>)>=sqlx::query_as("SELECT status,title,description,index_document_id FROM app.kb_books ORDER BY id").fetch_all(tx.connection()).await.unwrap();
         assert_eq!(books[0],("active".into(),"[已遗忘]".into(),"".into(),Some("doc".into())));
         assert_eq!(books[1].0,"deleted");
+        check_membership(&bridge,&mut tx,false).await;
         assert_eq!(tx.memory_rows(&Reader::owner("fixture"),Pool::Document,&Filter::default(),10).await.unwrap()[0].content,"secret body");
     }).await;
 }

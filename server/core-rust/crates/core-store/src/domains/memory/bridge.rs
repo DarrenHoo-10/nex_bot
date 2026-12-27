@@ -129,6 +129,18 @@ impl LibraryBridge {
                 break;
             }
         }
+        // A pending title/description match must not expose the book
+        // metadata through D26. Keep unrelated pages independently readable.
+        let masked: Vec<String> = vals!(
+            tx,
+            "SELECT id FROM app.memory_blocked WHERE kind='matchedKbBooks'"
+        );
+        for doc in &mut result.documents {
+            if doc.book_id.as_ref().is_some_and(|id| masked.contains(id)) {
+                doc.book_id = None;
+            }
+        }
+        result.hidden_books.extend(masked);
         if !ids.is_empty() {
             return Ok(LibrarySnapshot {
                 owner_user_id: owner,
@@ -143,18 +155,6 @@ impl LibraryBridge {
             visible
         );
         result.hidden_books.extend(blocked);
-        // A pending title/description match must not expose the book
-        // metadata through D26. Keep unrelated pages independently readable.
-        let masked: Vec<String> = vals!(
-            tx,
-            "SELECT id FROM app.memory_blocked WHERE kind='matchedKbBooks'"
-        );
-        for doc in &mut result.documents {
-            if doc.book_id.as_ref().is_some_and(|id| masked.contains(id)) {
-                doc.book_id = None;
-            }
-        }
-        result.hidden_books.extend(masked);
         if !device {
             result.notes = self.notes(tx, &owner, headers).await?;
             result.folder_targets = tx.folder_targets().await?;
