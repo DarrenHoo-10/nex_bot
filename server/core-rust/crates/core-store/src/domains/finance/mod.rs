@@ -39,7 +39,20 @@ fn table(feed: Feed) -> &'static str {
         Feed::Private => "app.stock_report_cursors",
     }
 }
-const BINDING: &str = "SELECT (to_jsonb(b)-'wid')||jsonb_build_object('version',c.version) FROM app.stock_finance_bindings b JOIN app.personal_connectors c ON c.wid=b.wid AND c.id=b.connector_id AND c.enabled=1 AND c.kind='stock-finance' AND c.owner_user_id='local-owner' AND c.workspace_id='personal' WHERE b.wid=$1 AND b.instance_id=$2";
+// The local discovery check and the full provider must agree on which
+// connectors count as active. Keep the instance filter on keyed lookups.
+macro_rules! active_finance_bindings {
+    () => {
+        " FROM app.stock_finance_bindings b JOIN app.personal_connectors c
+          ON c.wid=b.wid AND c.id=b.connector_id AND c.enabled=1 AND c.kind='stock-finance'
+          AND c.owner_user_id='local-owner' AND c.workspace_id='personal' WHERE b.wid=$1"
+    };
+}
+const BINDING: &str = concat!(
+    "SELECT (to_jsonb(b)-'wid')||jsonb_build_object('version',c.version)",
+    active_finance_bindings!(),
+    " AND b.instance_id=$2"
+);
 impl<M: Send> PgTx<M> {
     /// D04 can use this on its own transaction. Old delegations remain restricted after rotation.
     pub async fn is_finance_session(&mut self, session: &str) -> Result<bool> {
@@ -49,12 +62,11 @@ impl<M: Send> PgTx<M> {
     /// Never infer "unbound" from missing configuration or an unavailable peer.
     pub async fn has_finance_binding(&mut self) -> Result<bool> {
         let w = self.context().wid();
-        sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM app.stock_finance_bindings b
-            JOIN app.personal_connectors c ON c.wid=b.wid AND c.id=b.connector_id
-            WHERE b.wid=$1 AND c.workspace_id='personal' AND c.owner_user_id='local-owner'
-              AND c.enabled=1 AND c.kind='stock-finance')",
-        )
+        sqlx::query_scalar(concat!(
+            "SELECT EXISTS(SELECT 1",
+            active_finance_bindings!(),
+            ")"
+        ))
         .bind(w)
         .fetch_one(self.connection())
         .await
