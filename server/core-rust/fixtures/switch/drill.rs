@@ -609,13 +609,32 @@ impl Platform for Node {
     fn prepare_pg(&mut self, _: &State) -> Result<()> {
         Ok(())
     }
-    fn switch_pg(&mut self, _: &State, change: Change) -> Result<()> {
+    fn analyze(&mut self, s: &State, public: bool, remaining_ms: u64) -> Result<Analysis> {
+        if self.fail == Some(s.next) {
+            return Err(Failure::Statistics);
+        }
+        assert!(remaining_ms > 0);
+        assert_eq!(self.public, !public);
+        assert!(!self.primary);
+        let proof = s.import_for(public)?;
+        Ok(Analysis {
+            batch: proof.batch,
+            wid: proof.wid,
+            started_us: now() * 1000,
+            relation_digest: digest(proof.wid.as_bytes()),
+            tables: proof.tables,
+            elapsed_ms: 0,
+        })
+    }
+    fn switch_pg(&mut self, s: &State, change: Change) -> Result<()> {
         match change {
             Change::Public => {
+                s.analysis_for(true)?;
                 assert!(!self.original);
                 self.public = true;
             }
             Change::Primary => {
+                s.analysis_for(false)?;
                 assert!(self.public && self.gateway);
                 self.primary = true;
             }
@@ -1246,4 +1265,42 @@ fn completed_cut_can_be_repeated_without_any_platform_action() {
     drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
     assert_eq!(hash, files::hash(&x.root.join("handoff.db")).unwrap());
     assert!(s.rollback_id.is_none() && n.workspace);
+}
+
+#[test]
+fn statistics_are_required_after_each_seal_and_failure_never_grants_that_scope() {
+    for (step, public) in [(AnalyzePublic, true), (AnalyzePrimary, false)] {
+        let x = Sandbox::new();
+        let (mut n, mut j, mut s) = start(&x);
+        until(step, &x, &mut n, &mut j, &mut s);
+        assert!(s.import_for(public).is_ok());
+        assert!(s.analysis_for(public).is_err());
+        assert_eq!(n.public, !public);
+        assert!(!n.primary);
+        n.fail = Some(step);
+        assert_eq!(
+            drive(&mut j, &mut s, &mut x.engine(&mut n)),
+            Err(Failure::Statistics)
+        );
+        assert!(n.original && s.rollback_id.is_some());
+        assert_eq!(s.switched, !public);
+        assert_eq!(s.exit(), 0);
+    }
+}
+#[test]
+fn statistics_share_the_original_outage_deadline() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    until(AnalyzePublic, &x, &mut n, &mut j, &mut s);
+    let clock = s.stopped_ms;
+    advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert_eq!(s.stopped_ms, clock);
+    assert!(s.analysis_for(true).is_ok());
+    assert_eq!(s.next, ActivatePublic);
+    s.stopped_ms = Some(now() - 60_001);
+    assert_eq!(
+        drive(&mut j, &mut s, &mut x.engine(&mut n)),
+        Err(Failure::Window)
+    );
+    assert!(n.original && !n.public && !n.primary);
 }

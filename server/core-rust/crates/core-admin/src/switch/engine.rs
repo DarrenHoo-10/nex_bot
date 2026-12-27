@@ -27,6 +27,7 @@ pub trait Platform {
     fn capacity(&self) -> Result<(u64, u64)>;
     fn pg_backup(&mut self, dir: &Path, kind: &str, restore: bool) -> Result<String>;
     fn prepare_pg(&mut self, s: &State) -> Result<()>;
+    fn analyze(&mut self, s: &State, public: bool, remaining_ms: u64) -> Result<Analysis>;
     fn switch_pg(&mut self, s: &State, change: Change) -> Result<()>;
 }
 
@@ -158,19 +159,37 @@ impl<T: Platform> Driver for Engine<'_, T> {
                     s.primary_import = Some(proof);
                 }
             }
+            AnalyzePublic | AnalyzePrimary => {
+                let public = s.next == AnalyzePublic;
+                let proof = s.import_for(public)?;
+                let ceiling = if public {
+                    self.public_timeout_ms
+                } else {
+                    600_000
+                };
+                let elapsed = now().saturating_sub(s.stopped_ms.ok_or(Failure::Window)?);
+                if !(0..ceiling).contains(&elapsed) {
+                    return Err(Failure::Window);
+                }
+                let start = std::time::Instant::now();
+                let mut analysis =
+                    action!(self.platform.analyze(s, public, (ceiling - elapsed) as u64))?;
+                analysis.elapsed_ms = start.elapsed().as_millis() as u64;
+                analysis.check(proof)?;
+                self.window(s)?;
+                if public {
+                    s.public_analysis = Some(analysis);
+                } else {
+                    s.primary_analysis = Some(analysis);
+                }
+            }
             ActivatePublic | ActivatePrimary => {
                 let public = s.next == ActivatePublic;
                 if Some(action!(self.platform.database_id())?) != s.pg_system_id {
                     return Err(Failure::Stale);
                 }
-                let proof = if public {
-                    &s.public_import
-                } else {
-                    &s.primary_import
-                }
-                .as_ref()
-                .ok_or(Failure::Import)?;
-                proof.check(s, public)?;
+                let proof = s.import_for(public)?;
+                s.analysis_for(public)?;
                 if proof.source_hash != backup::source_hash(&dir, s, public)? {
                     return Err(Failure::Import);
                 }
@@ -313,9 +332,11 @@ pub fn drive(j: &mut Journal, s: &mut State, d: &mut impl Driver) -> Result<()> 
                     StopNode
                         | Snapshot
                         | ImportPublic
+                        | AnalyzePublic
                         | ActivatePublic
                         | StartPublic
                         | ImportPrimary
+                        | AnalyzePrimary
                         | ActivatePrimary
                 )
                 && !matches!(

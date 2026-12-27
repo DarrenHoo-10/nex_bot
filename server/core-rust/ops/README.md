@@ -28,7 +28,7 @@ sw=/Users/Shared/nexbot-local/ops/core-switch
 
 - 将 ops、hooks、控制库和交接锁放在独立的管理员目录。使用签核版本的 core-admin、core-switch、core-site 和 core-launch。安装 Unix LF 脚本。hooks 目录及脚本为 root 0700，每个脚本的同名 .sha256 文件为 root 0600，仅包含 64 位小写摘要。按 site.example.json 和 operations.example.json 准备私有配置，替换全部示例值，计算实际 operations.json 和 core-site 的摘要，最后固定 site.json。控制目录 0700，文件 0600。
 - 按模板安装系统 PG、旧区、入口、主区和五分钟导出作业。旧区只用私有签名通道，不能接触主区双库。两份保护日志分属入口和主区用户。原 Node 用户作业及其配置原样保留。确认原密钥、入口派生根、路由密钥、独立导出加密密钥均到位。密钥和账号均不进入仓库。
-- 同机 PG 的私有 socket 组为 _nex_pg_clients。将 PG、Edge、Workspace、导入、影子与备份的本机账号加入此组，确认目录属组和 0750。预建日志目录和 startup.log，归 PG 用户、0600。核对 newsyslog 与按大小轮转的数据库日志保留期限。备份角色须授予 pg_read_all_data 和 BYPASSRLS；控制角色 nex_controller 仅保留只读 SELECT（及 authority/freeze 控制权限）并授予 BYPASSRLS（`ALTER ROLE nex_controller BYPASSRLS`），以便在 `SET LOCAL row_security=off` 下核对两张 protection_commit 与在途计数；权限或 RLS 配置错误（SQLSTATE 42501/28*）会立即报 `invalid_config` 停下，绝不视为数据库离线。备份按 pg_export_snapshot 同一快照从目录枚举 `app` 与 `control` 的全部表做逐表行数与内容 SHA-256 摘要，并记录两 schema 下全部序列的 `(last_value, is_called)` 与仅角色清单。恢复时不执行 globals.sql，只在全新隔离集群创建必要的无登录角色，跳过初始化角色，拒绝表空间路径。恢复角色须能切换为受限 runtime 与 edge，核实本区与跨区 RLS。
+- 同机 PG 的私有 socket 组为 _nex_pg_clients。将 PG、Edge、Workspace、导入、影子与备份的本机账号加入此组，确认目录属组和 0750。预建日志目录和 startup.log，归 PG 用户、0600。核对 newsyslog 与按大小轮转的数据库日志保留期限。备份角色须授予 pg_read_all_data 和 BYPASSRLS；控制角色 nex_controller 保留只读 SELECT（含 control.import_chunk）、authority/freeze 控制权限以及 app 与 control 表的 MAINTAIN 权限，并授予 BYPASSRLS（`ALTER ROLE nex_controller BYPASSRLS`），以便在 `SET LOCAL row_security=off` 下核对两张 protection_commit 与在途计数；权限或 RLS 配置错误（SQLSTATE 42501/28*）会立即报 `invalid_config` 停下，绝不视为数据库离线。备份按 pg_export_snapshot 同一快照从目录枚举 `app` 与 `control` 的全部表做逐表行数与内容 SHA-256 摘要，并记录两 schema 下全部序列的 `(last_value, is_called)` 与仅角色清单。恢复时不执行 globals.sql，只在全新隔离集群创建必要的无登录角色，跳过初始化角色，拒绝表空间路径。恢复角色须能切换为受限 runtime 与 edge，核实本区与跨区 RLS。
 
 在隔离 PG 和独立数据目录中分别完成 PG 在线、离线切回演练。用 switch-export-drill 从演练目录导出完整交接链，把报告放入受保护的 control/drills/<演练号>.json。两次均须在 24 小时内、60 秒内完整恢复、零重发，版本、控制程序、工作区与账号清单一致。应急结果不能代替正常演练。
 
@@ -55,11 +55,17 @@ init 只初始化一次。backup 与 restore-check 可独立执行。保留最�
 | 1 全量备份恢复并预检四关、空间、密钥和活跃任务 | 原 Node | 正常／正常 | 未停旧可重做预检 |
 | 2 记录进程树，禁自启并整停旧作业，核实所有进程、监听和数据句柄 | 空 | 停／停 | 重验停机 |
 | 3 两库截断 WAL 并只做一次冻结快照，含存在的遗忘日志 | 空 | 停／停 | 核清单、摘要和代次 |
-| 4 提取身份目录，导入公共域、核批次并交权，启动私有旧区和入口 | Rust | 503／恢复 | 查公共写权和进程 |
-| 5 导入主区，核批次后交权并启动 | Rust | 恢复／正常 | 查两区写权 |
+| 4 提取身份目录，导入并核验公共域，执行 ANALYZE，复核统计后交权，启动私有旧区和入口 | Rust | 503／恢复 | 查公共写权和进程 |
+| 5 导入并核验主区，执行 ANALYZE，复核统计后交权并启动 | Rust | 恢复／正常 | 查两区写权 |
 | 6 核实路由和旧库未变，封存 PG | Rust | 正常／正常 | 仅重试缺失归档 |
 
 第 2 步起，旧区目标 60 秒，主区目标 600 秒。主区交权前失败统一切回，公共域已接受的撤销随同一套日志恢复。锁冲突、过时代次与交权结果不明时停住。主区交权之后禁止自动切回，重跑已完成的 cut 仅观察。
+
+### 两次统计更新的预算与准入
+
+第 2 步开始计时，两个时限都包含 ANALYZE。旧区恢复按停机 8 秒、快照 7 秒、公共导入核验 25 秒、统计更新 3 秒、启动与探测 15 秒规划，共 58 秒，留 2 秒余量。主区后续按导入核验 515 秒、统计更新 10 秒、启动与探测 15 秒规划，共 540 秒。这些数字用于演练分配。实际超时按原有的 60 秒和 600 秒总窗口判断，不能重新起表。
+
+使用 PostgreSQL 17。预检要求 track_counts 开启，控制角色能读取导入分块，并对 app、control 中的目标表拥有 MAINTAIN。新增表或更新权限后重新预检。导出角色保持独立只读。status 和切换结果分别给出 public_analysis、primary_analysis，elapsed_ms 是该步实际耗时，tables 是核验表数。缺少统计、表集合变化或统计时间早于本次分析时禁止交权。先修复角色、配置或统计问题，再按 guidance.next_command 操作。
 
 ## 切回时序
 
@@ -78,7 +84,7 @@ PG 离线时按命令输出的时间段核对期间的解绑。切换后新内�
 1. 首先在隔离用户、独立端口环境核对 launchctl 的未加载返回、禁用状态、GUI 域、ps 进程路径和 lsof 的 IPv4、私有通道、跨用户可见性。注入孤儿 Pi、占用端口、打开数据文件、无法探测和作业自动拉起，任何一项未排除都不能落盘。
 2. 验证系统重启后旧许可失效，逐步断电，尤其是公共已上线时主区导入失败、每次文件替换后、正常 Node 首条写入后丢回包。确认没有双写、二次覆盖或旧账号误开。
 3. 使用同版真实结构的隔离副本核对 WAL、遗忘日志、投影、密钥解密、正常及新注册账号、注销和隔离、过期导出、停 PG、导出损坏及人工应急。实测 12 旧区的读写、主区 503 和恢复，检查请求重放与定时器。
-4. 冷盘、热盘分别记录停旧到 12 区恢复、到主区恢复的耗时。另记切回的退出、租约、恢复、导出、整理、复核、就位、启动各段耗时。Windows 合成数据不能作为目标机时限证明。
+4. 冷盘、热盘分别记录停旧到 12 区恢复、到主区恢复的耗时，并单列两次 ANALYZE 的表数和耗时，复核首批写入的触发器耗时。另记切回的退出、租约、恢复、导出、整理、复核、就位、启动各段耗时。Windows 合成数据不能作为目标机时限证明。
 
 ## 重试边界
 

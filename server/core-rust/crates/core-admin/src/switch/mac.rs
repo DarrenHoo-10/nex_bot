@@ -176,8 +176,10 @@ fn reconcile_with(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
         | Step::Preflight
         | Step::Snapshot
         | Step::ImportPublic
+        | Step::AnalyzePublic
         | Step::ActivatePublic => ops.ensure(DB),
         Step::ImportPrimary
+        | Step::AnalyzePrimary
         | Step::ActivatePrimary
         | Step::StartPrimary
         | Step::Observe
@@ -204,6 +206,7 @@ fn reconcile_with(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
         }
         Step::StartPrimary
         | Step::ImportPrimary
+        | Step::AnalyzePrimary
         | Step::ActivatePrimary
         | Step::Observe
         | Step::Archive => Err(Failure::SingleWriter),
@@ -264,7 +267,10 @@ pub(super) mod tests {
                 }
                 if matches!(
                     s.next,
-                    Step::StartPublic | Step::ImportPrimary | Step::ActivatePrimary
+                    Step::StartPublic
+                        | Step::ImportPrimary
+                        | Step::AnalyzePrimary
+                        | Step::ActivatePrimary
                 ) {
                     assert_eq!(active, role != "workspace");
                 }

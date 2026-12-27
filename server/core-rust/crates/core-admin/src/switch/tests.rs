@@ -44,10 +44,24 @@ async fn public_precedes_primary_and_both_freeze_atomically() {
             .await
             .unwrap();
         let mut state = State::new(db.wid, edge, digest(b"release"), 2).unwrap();
+        state.pg_system_id = Some(
+            sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+        );
+        db.admin
+            .execute(
+                "CREATE TABLE control.analyze_sample AS SELECT i FROM generate_series(1,3000) i;
+            CREATE TABLE app.analyze_sample AS SELECT i FROM generate_series(1,3000) i",
+            )
+            .await
+            .unwrap();
         sqlx::query("UPDATE control.authority SET phase='HOLD'")
             .execute(&db.admin)
             .await
             .unwrap();
+        postgres::analysis_preflight(&db.admin).await.unwrap();
         postgres::prepare(&db.admin, &state).await.unwrap();
         use postgres::Change::*;
         state.primary = Some(digest(b"snapshot"));
@@ -118,6 +132,24 @@ async fn public_precedes_primary_and_both_freeze_atomically() {
             };
             if public {
                 state.public_import = Some(report);
+                assert_eq!(
+                    postgres::transition(&db.admin, &state, Public).await,
+                    Err(Failure::Statistics)
+                );
+                let proof = postgres::analyze(&db.admin, &state, true, 60_000)
+                    .await
+                    .unwrap();
+                println!(
+                    "public ANALYZE {} tables {}ms",
+                    proof.tables, proof.elapsed_ms
+                );
+                state.public_analysis = Some(proof);
+                let mut stale = state.clone();
+                stale.public_analysis.as_mut().unwrap().started_us = i64::MAX;
+                assert_eq!(
+                    postgres::transition(&db.admin, &stale, Public).await,
+                    Err(Failure::Statistics)
+                );
                 postgres::transition(&db.admin, &state, Public)
                     .await
                     .unwrap();
@@ -126,6 +158,39 @@ async fn public_precedes_primary_and_both_freeze_atomically() {
                     .unwrap();
             } else {
                 state.primary_import = Some(report);
+                assert_eq!(
+                    postgres::transition(&db.admin, &state, Primary).await,
+                    Err(Failure::Statistics)
+                );
+                let proof = postgres::analyze(&db.admin, &state, false, 600_000)
+                    .await
+                    .unwrap();
+                println!(
+                    "primary ANALYZE {} tables {}ms",
+                    proof.tables, proof.elapsed_ms
+                );
+                state.primary_analysis = Some(proof);
+                let mut other = state.clone();
+                other.primary_analysis = state.public_analysis.clone();
+                assert_eq!(
+                    postgres::transition(&db.admin, &other, Primary).await,
+                    Err(Failure::Statistics)
+                );
+                sqlx::query(
+                    "SELECT pg_stat_reset_single_table_counters('app.analyze_sample'::regclass)",
+                )
+                .execute(&db.admin)
+                .await
+                .unwrap();
+                assert_eq!(
+                    postgres::transition(&db.admin, &state, Primary).await,
+                    Err(Failure::Statistics)
+                );
+                state.primary_analysis = Some(
+                    postgres::analyze(&db.admin, &state, false, 600_000)
+                        .await
+                        .unwrap(),
+                );
             }
         }
         let mut wrong = state.clone();
@@ -279,6 +344,10 @@ async fn controller_role_requires_bypassrls_and_permission_error_is_never_offlin
             .unwrap();
         let r_seals_after = postgres::seals(&ctrl_pool, &state).await;
         let r_status_after = postgres::status(&ctrl_pool, &state).await;
+        db.admin.execute(format!("GRANT SELECT ON control.import_chunk TO {role}").as_str()).await.unwrap();
+        let missing_maintain=postgres::analysis_preflight(&ctrl_pool).await;
+        db.admin.execute(format!("GRANT MAINTAIN ON ALL TABLES IN SCHEMA app,control TO {role}").as_str()).await.unwrap();
+        let can_analyze=postgres::analysis_preflight(&ctrl_pool).await;
 
         ctrl_pool.close().await;
         db.admin
@@ -289,6 +358,8 @@ async fn controller_role_requires_bypassrls_and_permission_error_is_never_offlin
         assert_eq!(r_seals_before, Err(Failure::InvalidConfig));
         assert_eq!(r_status_before.err(), Some(Failure::InvalidConfig));
 
+        assert_eq!(missing_maintain,Err(Failure::Statistics));
+        assert_eq!(can_analyze,Ok(()));
         let seals = r_seals_after.unwrap();
         assert_eq!(seals.edge.get(&edge_ev).map(String::as_str), Some("op-e"));
         assert_eq!(seals.workspace.get(&work_ev).map(String::as_str), Some("op-w"));

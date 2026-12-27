@@ -20,9 +20,11 @@ pub enum Step {
     StopNode,
     Snapshot,
     ImportPublic,
+    AnalyzePublic,
     ActivatePublic,
     StartPublic,
     ImportPrimary,
+    AnalyzePrimary,
     ActivatePrimary,
     StartPrimary,
     Observe,
@@ -41,10 +43,12 @@ impl Step {
             Preflight => StopNode,
             StopNode => Snapshot,
             Snapshot => ImportPublic,
-            ImportPublic => ActivatePublic,
+            ImportPublic => AnalyzePublic,
+            AnalyzePublic => ActivatePublic,
             ActivatePublic => StartPublic,
             StartPublic => ImportPrimary,
-            ImportPrimary => ActivatePrimary,
+            ImportPrimary => AnalyzePrimary,
+            AnalyzePrimary => ActivatePrimary,
             ActivatePrimary => StartPrimary,
             StartPrimary => Observe,
             Observe => Archive,
@@ -87,6 +91,10 @@ pub struct State {
     pub pg_backup: Option<String>,
     pub primary_import: Option<ImportProof>,
     pub public_import: Option<ImportProof>,
+    #[serde(default)]
+    pub public_analysis: Option<Analysis>,
+    #[serde(default)]
+    pub primary_analysis: Option<Analysis>,
     pub pg_offline: bool,
     pub pg_touched: bool,
     pub frozen_ms: Option<i64>,
@@ -159,6 +167,8 @@ impl State {
             pg_backup: None,
             primary_import: None,
             public_import: None,
+            public_analysis: None,
+            primary_analysis: None,
             pg_offline: false,
             pg_touched: false,
             frozen_ms: None,
@@ -324,5 +334,55 @@ impl ImportProof {
         } else {
             Err(Failure::Import)
         }
+    }
+}
+
+/// Durable evidence for a single sealed import. The clock and relation
+/// identities are PostgreSQL's, so comparing them needs no host clock sync.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Analysis {
+    pub batch: Uuid,
+    pub wid: Uuid,
+    pub started_us: i64,
+    pub relation_digest: String,
+    pub tables: u64,
+    pub elapsed_ms: u64,
+}
+impl Analysis {
+    pub fn check(&self, proof: &ImportProof) -> Result<()> {
+        if self.batch != proof.batch
+            || self.wid != proof.wid
+            || self.started_us <= 0
+            || self.tables == 0
+            || !valid_hash(&self.relation_digest)
+        {
+            return Err(Failure::Statistics);
+        }
+        Ok(())
+    }
+}
+impl State {
+    pub fn import_for(&self, public: bool) -> Result<&ImportProof> {
+        let proof = if public {
+            &self.public_import
+        } else {
+            &self.primary_import
+        }
+        .as_ref()
+        .ok_or(Failure::Import)?;
+        proof.check(self, public)?;
+        Ok(proof)
+    }
+    pub fn analysis_for(&self, public: bool) -> Result<&Analysis> {
+        let analysis = if public {
+            &self.public_analysis
+        } else {
+            &self.primary_analysis
+        }
+        .as_ref()
+        .ok_or(Failure::Statistics)?;
+        analysis.check(self.import_for(public)?)?;
+        Ok(analysis)
     }
 }

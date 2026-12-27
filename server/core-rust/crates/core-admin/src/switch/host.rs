@@ -318,6 +318,16 @@ impl Platform for Local<'_> {
     fn prepare_pg(&mut self, s: &State) -> Result<()> {
         run(async { postgres::prepare(&self.site.postgres.source.pool().await?, s).await })
     }
+    fn analyze(&mut self, s: &State, public: bool, remaining_ms: u64) -> Result<Analysis> {
+        run(async {
+            tokio::time::timeout(Duration::from_millis(remaining_ms), async {
+                let pool = self.site.postgres.source.pool().await?;
+                postgres::analyze(&pool, s, public, remaining_ms).await
+            })
+            .await
+            .map_err(|_| Failure::Window)?
+        })
+    }
     fn switch_pg(&mut self, s: &State, change: postgres::Change) -> Result<()> {
         run(async {
             postgres::transition(&self.site.postgres.source.pool().await?, s, change).await

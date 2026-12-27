@@ -222,6 +222,169 @@ pub enum Change {
     Freeze,
 }
 
+/// PostgreSQL can warn and skip an unauthorized table while returning success.
+/// Fail during preflight, while the original Node is still serving traffic.
+pub async fn analysis_preflight(pool: &PgPool) -> Result<()> {
+    let ready: bool = sqlx::query_scalar(
+        "SELECT current_setting('track_counts')='on'
+             AND has_table_privilege('control.import_chunk','SELECT')
+             AND count(DISTINCT n.nspname)=2
+             AND bool_and(has_table_privilege(c.oid,'MAINTAIN'))
+           FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+          WHERE c.relkind IN ('r','p') AND n.nspname IN ('control','app')",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(pg)?;
+    if !ready {
+        return Err(Failure::Statistics);
+    }
+    Ok(())
+}
+
+async fn sealed(conn: &mut sqlx::PgConnection, s: &State, public: bool) -> Result<()> {
+    let proof = s.import_for(public)?;
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM control.import_batch WHERE wid=$1 AND batch_id=$2
+           AND cut_id=$3 AND cut_epoch=$4 AND snapshot=decode($5,'hex') AND state='sealed')",
+    )
+    .bind(proof.wid)
+    .bind(proof.batch)
+    .bind(s.cut_id)
+    .bind(s.cut_epoch as i64)
+    .bind(&proof.source_hash)
+    .fetch_one(conn)
+    .await
+    .map_err(pg)?;
+    if !valid {
+        return Err(Failure::Import);
+    }
+    Ok(())
+}
+
+// Include empty targets and trigger-maintained tables in the scope. A split
+// mapping can also write to the other schema. Only catalog-quoted names, never
+// the importer's text, may enter the ANALYZE command.
+struct Relations {
+    names: Vec<String>,
+    digest: String,
+    oldest_us: i64,
+}
+async fn relations(conn: &mut sqlx::PgConnection, s: &State, public: bool) -> Result<Relations> {
+    let proof = s.import_for(public)?;
+    let rows: Vec<(i64, String, Option<i64>, bool)> = sqlx::query_as(
+        "WITH extra AS MATERIALIZED (
+           SELECT DISTINCT replace(split_part(source,':',-1),chr(34),'') AS dest
+           FROM control.import_chunk WHERE wid=$1 AND batch_id=$2
+         )
+         SELECT c.oid::bigint,pg_catalog.format('%I.%I',n.nspname,c.relname),
+                (extract(epoch FROM st.last_analyze)*1000000)::bigint,
+                has_table_privilege(c.oid,'MAINTAIN') AND current_setting('track_counts')='on'
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+           LEFT JOIN pg_catalog.pg_stat_all_tables st ON st.relid=c.oid
+          WHERE c.relkind IN ('r','p') AND n.nspname IN ('control','app')
+            AND (n.nspname=$3 OR n.nspname||'.'||c.relname IN (SELECT dest FROM extra)
+                 OR (n.nspname='app' AND c.relname::text IN (SELECT dest FROM extra)))
+          ORDER BY c.oid",
+    )
+    .bind(proof.wid)
+    .bind(proof.batch)
+    .bind(if public { "control" } else { "app" })
+    .fetch_all(conn)
+    .await
+    .map_err(pg)?;
+    if rows.is_empty() || rows.iter().any(|row| !row.3) {
+        return Err(Failure::Statistics);
+    }
+    let ids: Vec<_> = rows.iter().map(|(id, name, ..)| (*id, name)).collect();
+    let fingerprint = digest(&serde_json::to_vec(&ids).map_err(|_| Failure::Statistics)?);
+    let oldest_us = rows.iter().map(|v| v.2.unwrap_or(0)).min().unwrap_or(0);
+    Ok(Relations {
+        digest: fingerprint,
+        names: rows.into_iter().map(|v| v.1).collect(),
+        oldest_us,
+    })
+}
+
+async fn verify_analysis(
+    conn: &mut sqlx::PgConnection,
+    s: &State,
+    public: bool,
+    analysis: &Analysis,
+) -> Result<()> {
+    analysis.check(s.import_for(public)?)?;
+    let observed = relations(conn, s, public).await?;
+    if observed.digest != analysis.relation_digest
+        || observed.names.len() as u64 != analysis.tables
+        || observed.oldest_us < analysis.started_us
+    {
+        return Err(Failure::Statistics);
+    }
+    Ok(())
+}
+
+/// Run outside the authority transaction: sampling must never hold the
+/// gateway's writer lock. Only the short final catalog check runs under lock.
+pub async fn analyze(
+    pool: &PgPool,
+    s: &State,
+    public: bool,
+    remaining_ms: u64,
+) -> Result<Analysis> {
+    let start = std::time::Instant::now();
+    if remaining_ms == 0 {
+        return Err(Failure::Window);
+    }
+    let proof = s.import_for(public)?;
+    let mut conn = pool.acquire().await.map_err(pg)?;
+    conn.close_on_drop();
+    let (system, ready): (i64, bool) = sqlx::query_as(
+        "SELECT system_identifier,EXISTS(SELECT FROM control.authority WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3
+            AND phase='IMPORTING' AND owner_boot IS NULL AND first_write_at IS NULL) FROM pg_control_system()"
+    )
+    .bind(proof.wid).bind(s.cut_id).bind(s.cut_epoch as i64)
+    .fetch_one(&mut *conn).await.map_err(pg)?;
+    if s.pg_system_id != Some(system) || !ready {
+        return Err(Failure::Stale);
+    }
+    sealed(&mut conn, s, public).await?;
+    let set = relations(&mut conn, s, public).await?;
+    let left = remaining_ms.saturating_sub(start.elapsed().as_millis() as u64);
+    if left == 0 {
+        return Err(Failure::Window);
+    }
+    sqlx::query("SELECT set_config('statement_timeout',$1,false)")
+        .bind(format!("{left}ms"))
+        .execute(&mut *conn)
+        .await
+        .map_err(pg)?;
+    let started_us: i64 =
+        sqlx::query_scalar("SELECT (extract(epoch FROM clock_timestamp())*1000000)::bigint")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(pg)?;
+    sqlx::query(&format!("ANALYZE {}", set.names.join(",")))
+        .execute(&mut *conn)
+        .await
+        .map_err(pg)?;
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&mut *conn)
+        .await
+        .map_err(pg)?;
+    let mut proof = Analysis {
+        batch: proof.batch,
+        wid: proof.wid,
+        tables: set.names.len() as u64,
+        relation_digest: set.digest,
+        started_us,
+        elapsed_ms: 0,
+    };
+    verify_analysis(&mut conn, s, public, &proof).await?;
+    proof.elapsed_ms = start.elapsed().as_millis() as u64;
+    Ok(proof)
+}
+
 pub async fn transition(pool: &PgPool, s: &State, change: Change) -> Result<()> {
     let mut tx = pool.begin().await.map_err(pg)?;
     if let Some(id) = s.pg_system_id {
@@ -281,23 +444,11 @@ pub async fn transition(pool: &PgPool, s: &State, change: Change) -> Result<()> 
         };
         let proof = proof.as_ref().ok_or(Failure::Import)?;
         proof.check(s, public)?;
-        let valid: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM control.import_batch WHERE wid=$1 AND batch_id=$2
-                AND cut_id=$3 AND cut_epoch=$4 AND snapshot=decode($5,'hex') AND state='sealed')",
-        )
-        .bind(proof.wid)
-        .bind(proof.batch)
-        .bind(s.cut_id)
-        .bind(s.cut_epoch as i64)
-        .bind(&proof.source_hash)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(pg)?;
-        if !valid {
-            return Err(Failure::Import);
-        }
+        sealed(&mut tx, s, public).await?;
+        let analysis = s.analysis_for(public)?;
         match phase.as_str() {
             "IMPORTING" => {
+                verify_analysis(&mut tx, s, public, analysis).await?;
                 let n = sqlx::query(
                     "UPDATE control.authority SET phase='RUST_ACTIVE'
                  WHERE wid=$1 AND owner_boot IS NULL AND first_write_at IS NULL",

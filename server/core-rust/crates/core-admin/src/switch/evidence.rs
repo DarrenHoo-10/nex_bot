@@ -218,7 +218,9 @@ impl Evidence {
                 DeletedDirsChecked,
                 SidecarsClean,
             ],
-            Backup | Archive | Preserve | Complete => return Err(Failure::Stale),
+            Backup | AnalyzePublic | AnalyzePrimary | Archive | Preserve | Complete => {
+                return Err(Failure::Stale);
+            }
         };
         if !has(required) || (s.next == StopAll && s.pg_offline && !has(&[LeaseExpired])) {
             return Err(Failure::SingleWriter);

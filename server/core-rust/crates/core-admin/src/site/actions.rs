@@ -61,6 +61,9 @@ impl Session<'_> {
         }
         Key::load(&self.ops.routing_key).map_err(|_| Failure::Permission)?;
         self.export_preflight()?;
+        postgres::run(async {
+            postgres::analysis_preflight(&self.site.postgres.source.pool().await?).await
+        })?;
         let ready: bool = self.ops.importer.call("preflight", &self.context())?;
         if !ready {
             return Err(Failure::Import);

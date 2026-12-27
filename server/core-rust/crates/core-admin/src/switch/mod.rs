@@ -35,6 +35,7 @@ pub enum Failure {
     Backup,
     Restore,
     Import,
+    Statistics,
     SingleWriter,
     Isolation,
     Drill,

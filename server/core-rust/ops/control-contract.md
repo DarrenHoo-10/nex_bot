@@ -45,6 +45,14 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 - 整理程序处理状态写回、保护日志、设备和团队回执、遗忘原文与隐私文件、未决任务和外发、定时及协作。最后重置同步，仅保留一条新事件，同步 sqlite_sequence。序号及隐私代次取快照、导出及保护记录可见最大值再分别加 10 亿和 100 万。核对时检查安全整数范围。整理结果、报告与摘要一起原子发布。
 - 整理程序将待处理账号标记写入副本 deleted-workspaces。确认注销必须有匹配的 deleted_subjects 和签发方、主体摘要。先写标记再移走目录。未知隔离只写 unknown，原目录必须仍在。account-workspaces 仅允许 64 位小写十六进制目录，不得放任何临时文件。启动前清理目标双库残余 WAL、SHM，每个文件同目录刷盘再替换。写完启动标记后，无论回执是否丢失，都不能再次覆盖数据库。
 
+## 交权前的 PostgreSQL 统计检查
+
+公共域和主区分别按 import_public → analyze_public → activate_public、import_primary → analyze_primary → activate_primary 执行。分析由控制器直接连接源 PG 完成。入口或导入程序返回成功不能替代数据库核验。
+
+每次先核系统标识、写权仍在 IMPORTING、本区封存批次及来源摘要。对公共域的 control 表或主区的 app 表执行一次显式 ANALYZE，包含空表、触发器维护的表和分块记录中跨 schema 的实际目标。表名由 PG 目录安全引用。分析不持有写权行锁，超时受当前切换窗口剩余时间限制。断电后未记入完成状态的分析允许重做。
+
+控制器在分析后刷新 PG 统计，记录本批次、wid、PG 开始时间、表集合摘要和实际耗时。在交权事务里锁定写权后再次读取 pg_stat_all_tables，逐表要求 last_analyze 非空且不早于该步 PG 开始时间，核对表集合和批次。统计被清空或本批次证明不匹配均不开放写入。重复确认已交出的同批次写权不再跑分析。
+
 ## 导出作业
 
 将 operations.json 中的 exporter 指向独立安装的同版 core-admin。控制器为每次调用写入临时 0600 配置，只含 scope（cut_id、cut_epoch、edge、wid）、cluster（源 socket、port、database 和独立 export_role）、directory 和 key_file。没有标准输入数据。非零退出或输出缺字段均不能取用结果。密钥目录、导出根和 PG 数据目录不得相互覆盖。
