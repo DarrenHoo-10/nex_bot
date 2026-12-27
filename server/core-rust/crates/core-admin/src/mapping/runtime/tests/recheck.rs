@@ -416,3 +416,31 @@ async fn imported_taskless_copies_are_linked_even_after_the_legacy_delete_job_fi
         assert!(clean);
     }).await;
 }
+
+#[tokio::test]
+async fn imported_deleted_publication_also_fences_a_transcript_with_the_same_task() {
+    isolated(|db|async move {
+        import(&db,"UPDATE agent_messages SET deleted_at=1,task_id='task',source_key='linked' WHERE id='x';
+              UPDATE transcript SET task_id='task',source_key='linked',content='DELETED-BODY',stream_progress='DELETED-BODY' WHERE id='z';",false).await;
+        db.phase("RUST_ACTIVE").await;
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid()) ON CONFLICT DO NOTHING").await;
+        for pending in [true,false] {
+            let result=store.read(&ctx).await.unwrap().transcript("c").await.unwrap();
+            assert!(!result.to_string().contains("DELETED-BODY"));
+            let queued:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.chat_transcript_erase WHERE transcript_id='z')")
+                .fetch_one(&db.admin).await.unwrap();
+            assert_eq!(queued,pending);
+            if pending {
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                assert!(tx.drain_erasure().await.unwrap());
+                tx.commit().await.unwrap();
+            }
+        }
+        let erased:bool=sqlx::query_scalar("SELECT content='[已遗忘]' AND stream_progress IS NULL FROM app.transcript WHERE id='z'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert!(erased);
+    }).await;
+}

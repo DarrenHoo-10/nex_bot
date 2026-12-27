@@ -17,7 +17,7 @@ CREATE VIEW app.chat_transcript_sources WITH (security_invoker=true) AS
  SELECT l.wid,l.message_id,l.transcript_id,l.conversation_id FROM links l
  JOIN app.conversations c ON c.wid=l.wid AND c.id=l.conversation_id AND c.bot_id=l.bot_id
  WHERE (l.source_conversation IS NULL OR l.source_conversation=l.conversation_id)
-   AND (l.message_task IS NULL OR l.task_id IS NULL);
+   AND (l.message_task IS NULL OR l.task_id IS NULL OR l.message_task=l.task_id);
 
 -- A pending ID is both a read fence and a durable scrub request. The
 -- append-only import role must leave verified transcript bytes unchanged.
@@ -72,7 +72,7 @@ BEGIN
          WHERE wid=m.wid AND m.source_key LIKE 'legacy:%' AND id=substr(m.source_key,8)
            AND (content<>'[已遗忘]' OR stream_progress IS NOT NULL)
       ) t JOIN app.conversations c ON c.wid=m.wid AND c.id=t.conversation_id AND c.bot_id=m.bot_id
-      WHERE (m.task_id IS NULL OR t.task_id IS NULL)
+      WHERE (m.task_id IS NULL OR t.task_id IS NULL OR m.task_id=t.task_id)
         AND (m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]'))
         AND (m.conversation_id IS NULL OR m.conversation_id=t.conversation_id)
       ON CONFLICT DO NOTHING;
@@ -87,7 +87,7 @@ BEGIN
         SELECT id,conversation_id,bot_id,deleted_ms,content,task_id FROM app.message
          WHERE wid=t.wid AND t.source_key LIKE 'message:%' AND id=substr(t.source_key,9)
       ) m
-      WHERE (t.task_id IS NULL OR m.task_id IS NULL) AND m.bot_id=c.bot_id
+      WHERE (t.task_id IS NULL OR m.task_id IS NULL OR m.task_id=t.task_id) AND m.bot_id=c.bot_id
         AND (m.conversation_id IS NULL OR m.conversation_id=t.conversation_id)
         AND (m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]')
           OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=m.task_id)
