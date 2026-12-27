@@ -8,6 +8,7 @@ pub(super) const DOMAINS: &[(&str, &[Mapping])] = &[
     ("D02", identity::WORKSPACE),
     ("D03", sync_push::TABLES),
     ("D04", devices::TABLES),
+    ("D06", bots::TABLES),
     ("D07", conversations::TABLES),
     ("D08", runtime::TABLES),
     ("D08", conversations::sessions::PROJECTIONS),
@@ -17,7 +18,11 @@ pub(super) const DOMAINS: &[(&str, &[Mapping])] = &[
     ("D12", jobs::TABLES),
     ("D13", groups::TABLES),
     ("D14", attachments::TABLES),
+    ("D15", models::TABLES),
     ("D16", vault::TABLES),
+    ("D17", connectors::TABLES),
+    ("D18", external_bots::TABLES),
+    ("D24", cli_environment::TABLES),
 ];
 
 pub(super) fn validate(domains: &[(&str, &[Mapping])]) -> super::Result<()> {
