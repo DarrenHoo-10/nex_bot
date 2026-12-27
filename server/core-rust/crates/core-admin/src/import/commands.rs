@@ -85,11 +85,8 @@ async fn execute(
     }
     let layout = registry.scope(action)?;
     if let Batch::Sealed(batch) = current {
-        // A sealed replay needs only control-plane verification and statistics.
         let progress = Progress::new(r, action, layout, layout.targets()?.len() as u64);
-        let proof = progress.proof(batch)?;
-        Destination::analyze(&control, layout).await?;
-        return serde_json::to_value(proof).map_err(|_| Error::Integrity);
+        return serde_json::to_value(progress.proof(batch)?).map_err(|_| Error::Integrity);
     }
     let dst = Destination::open(&control, &inputs.cluster, r.target(action)).await?;
     dst.permissions(r.target(action), layout).await?;
@@ -192,11 +189,7 @@ async fn import(
     else {
         return Err(Error::Integrity);
     };
-    let proof = progress.proof(batch)?;
-    // On power loss between sealing and ANALYZE, a replay skips all DML
-    // but repeats this safe postcondition before returning the same proof.
-    Destination::analyze(&dst.control, layout).await?;
-    Ok(proof)
+    progress.proof(batch)
 }
 
 #[cfg(test)]

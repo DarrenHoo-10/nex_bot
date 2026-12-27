@@ -1,5 +1,5 @@
-//! Separate peer connections: the control login inspects the whole database
-//! and updates statistics. Only the pinned import login runs the data plan.
+//! The control login performs read-only checks. Only the pinned import
+//! login runs the data plan. Statistics are a separate controller step.
 use super::*;
 use sqlx::{
     Connection, PgConnection,
@@ -96,7 +96,6 @@ impl Destination {
         if !access {
             return Err(Error::Database);
         }
-        Self::statistics_targets(&self.control, layout).await?;
         let mut conn = self.importer.acquire().await?;
         let rebuildable = layout
             .core
@@ -119,44 +118,6 @@ impl Destination {
             target::Table::new(0).prepare(&mut tx, m).await?;
         }
         tx.commit().await?;
-        Ok(())
-    }
-
-    async fn statistics_targets(control: &PgPool, layout: &Layout) -> Result<Vec<String>> {
-        let mut names = layout.targets()?;
-        if layout.sessions() {
-            for table in [
-                "session_event",
-                "session_branch",
-                "session_checkpoint",
-                "chat_provenance",
-                "pending_tool",
-                "runtime_handover_proof",
-            ] {
-                names.insert(format!("app.{}", quote(table)));
-            }
-        }
-        // PostgreSQL can return success with only a warning on a privilege
-        // failure. Check every target before accepting that result.
-        let names: Vec<_> = names.into_iter().collect();
-        let ok: bool = sqlx::query_scalar(
-            "SELECT bool_and(has_table_privilege(current_user,t::regclass,'MAINTAIN'))
-            FROM unnest($1::text[]) t",
-        )
-        .bind(&names)
-        .fetch_one(control)
-        .await?;
-        if !ok || names.is_empty() {
-            return Err(Error::Database);
-        }
-        Ok(names)
-    }
-
-    pub(super) async fn analyze(control: &PgPool, layout: &Layout) -> Result<()> {
-        let names = Self::statistics_targets(control, layout).await?;
-        sqlx::query(&format!("ANALYZE {}", names.join(",")))
-            .execute(control)
-            .await?;
         Ok(())
     }
 }

@@ -335,6 +335,27 @@ async fn rejects_business_rows_even_when_the_batch_ledger_is_empty() {
 }
 
 #[tokio::test]
+async fn preflight_accepts_a_controller_without_maintenance_privileges() {
+    async fn run(db: Database) {
+        db.phase("HOLD").await;
+        let controller = db.shadow.clone();
+        let maintenance: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege(current_user,'app.user_preferences','MAINTAIN')",
+        )
+        .fetch_one(&controller)
+        .await
+        .unwrap();
+        assert!(!maintenance);
+        let dst = Destination {
+            control: controller,
+            importer: db.import.clone(),
+        };
+        dst.permissions(db.wid, &registry().primary).await.unwrap();
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
 async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
     async fn scenario(db: &Database, edge: Uuid, g: &Destination, system: i64) {
         let dir = Folder::new();
@@ -443,13 +464,6 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
         let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM control.user_preferences WHERE wid=$1),(SELECT count(*) FROM app.user_preferences WHERE wid=$2)")
             .bind(edge).bind(db.wid).fetch_one(&db.admin).await.unwrap();
         assert_eq!(counts, (1, 530));
-        let stats: bool = sqlx::query_scalar(
-            "SELECT reltuples=530 FROM pg_class WHERE oid='app.user_preferences'::regclass",
-        )
-        .fetch_one(&db.admin)
-        .await
-        .unwrap();
-        assert!(stats);
     }
     async fn run(db: Database) {
         let (edge, system) = scopes(&db).await;
@@ -460,7 +474,16 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
             importer: importer.clone(),
         };
         let admin = db.admin.clone();
-        let result = tokio::spawn(async move { scenario(&db, edge, &g, system).await }).await;
+        let result = tokio::spawn(async move {
+            // This lock allows inserts and verification reads, but would
+            // block statistics collection in either the import or its replay.
+            let mut hold=db.admin.begin().await.unwrap();
+            sqlx::query("LOCK TABLE control.user_preferences, app.user_preferences IN SHARE UPDATE EXCLUSIVE MODE")
+                .execute(&mut *hold).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(30),scenario(&db, edge, &g, system))
+                .await.expect("a sealed proof must not wait for statistics");
+            hold.rollback().await.unwrap();
+        }).await;
         importer.close().await;
         admin
             .execute(format!("DROP OWNED BY {login}; DROP ROLE {login}").as_str())
