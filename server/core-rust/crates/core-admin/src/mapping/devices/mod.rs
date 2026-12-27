@@ -1,7 +1,6 @@
-#[cfg(test)]
-mod receipts;
+pub mod receipts;
 mod review;
-use crate::import::{Column, Error, Kind::*, Mapping, Value};
+use crate::import::{Column, Kind::*, Mapping, Value};
 pub use review::COMMANDS;
 pub const TABLES: &[Mapping] = &[
     Mapping::copy(
@@ -121,8 +120,8 @@ pub const TABLES: &[Mapping] = &[
         ],
     ),
     Mapping {
-        // Both values are derived below. Keep the old columns in the source
-        // checksum without copying the body or trusting the old flag.
+        // The receipt proof survives without a second body. After the
+        // cross-domain FK is checked, each imported call has a tool parent.
         ignored: &["result_json", "result_in_tool"],
         defaults: &["recovery_after"],
         ..Mapping::copy(
@@ -169,20 +168,10 @@ pub const TABLES: &[Mapping] = &[
                 Column::new("created_at", Integer),
                 Column::new("version", Integer),
                 Column::derived("result_in_tool", Boolean, |row| {
-                    // The linked preflight has already proved ownership.
-                    let present = match row.get("result_json")? {
-                        Value::Null => false,
-                        Value::Text(s) => {
-                            !matches!(s.trim_matches([' ', '\t', '\r', '\n']), "" | "null")
-                        }
-                        _ => {
-                            return Err(Error::InvalidSource {
-                                table: "device_calls",
-                                column: "result_json",
-                            });
-                        }
-                    };
-                    Ok(Value::Integer(i64::from(present)))
+                    let received = !matches!(row.get("received_at")?, Value::Null);
+                    let terminal = matches!(row.get("status")?, Value::Text(s)
+                        if matches!(s.as_str(), "succeeded" | "failed"));
+                    Ok(Value::Integer(i64::from(received && terminal)))
                 }),
                 Column {
                     nullable: true,
@@ -214,7 +203,10 @@ mod tests {
             let path = std::env::temp_dir().join(format!("core_test_{}.db", uuid::Uuid::new_v4()));
             rusqlite::Connection::open(&path)
                 .unwrap()
-                .execute_batch(include_str!("../../../../../fixtures/D04/legacy.sql"))
+                .execute_batch(concat!(
+                    include_str!("../../../../../fixtures/D04/legacy.sql"),
+                    "UPDATE device_calls SET result_in_tool=1 WHERE id='op';"
+                ))
                 .unwrap();
             db.phase("IMPORTING").await;
             let plan = Plan {
@@ -233,6 +225,16 @@ mod tests {
             let report = plan.run(&db.import, &snapshots, |_| true).await;
             std::fs::remove_file(path).unwrap();
             assert_eq!(report.unwrap().inserted, 7);
+            let pending: bool = sqlx::query_scalar(
+                "SELECT legacy_unknown AND status='unknown' AND received_at IS NULL
+                 AND NOT result_in_tool AND result_json='null'
+                 FROM app.device_calls WHERE wid=$1 AND id='op'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(pending);
         })
         .await
     }
