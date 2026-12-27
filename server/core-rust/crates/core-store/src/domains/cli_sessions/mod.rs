@@ -279,7 +279,7 @@ mod steering;
 mod teams;
 mod turns;
 pub use ops::*;
-pub use organizer::OrganizerTurns;
+pub use organizer::{OrganizerTurns, TurnPass};
 mod queue;
 pub use queue::*;
 mod events;

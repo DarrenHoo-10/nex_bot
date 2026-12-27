@@ -825,6 +825,7 @@ async fn library_owner_http_and_conflicting_edits() {
 
 #[derive(Default, Clone)]
 struct Model {
+    cli: Option<Arc<core_store::domains::cli_sessions::OrganizerTurns>>,
     ten_folders: bool,
     same_project: bool,
     saved: Arc<std::sync::Mutex<String>>,
@@ -950,16 +951,22 @@ impl work::Organizer<PgWrite> for Model {
     }
     fn turns<'a>(
         &'a self,
-        _: &'a mut PgWrite,
+        tx: &'a mut PgWrite,
         c: &'a work::Cursor,
     ) -> Reply<'a, Option<work::Batch>> {
+        if let Some(source) = &self.cli {
+            return source.turns(tx, c);
+        }
         self.batch(c)
     }
     fn read_turns<'a>(
         &'a self,
-        _: &'a mut PgRead,
+        tx: &'a mut PgRead,
         c: &'a work::Cursor,
     ) -> Reply<'a, Option<work::Batch>> {
+        if let Some(source) = &self.cli {
+            return source.read_turns(tx, c);
+        }
         self.batch(c)
     }
 }
@@ -973,6 +980,7 @@ impl Model {
                 turns.push(json!({"turnId":"u","ref":"cli:d:e:s:u","at":124,"speaker":"user","prompt":"另一轮"}));
             }
             Ok((c.covered.0 == 0).then(|| work::Batch {
+                scanned: None,
                 project: if self.same_project {
                     "repo".into()
                 } else if self.loose {
@@ -1337,6 +1345,64 @@ pub(crate) fn synthetic_page(i: usize) -> Value {
 }
 
 #[tokio::test]
+async fn filtered_cli_pages_advance_without_a_model_even_on_single_retries() {
+    use crate::http::jobs::{Phase, Run};
+    use core_store::domains::cli_sessions::{OrganizerTurns, TurnPass};
+    isolated(|db| async move {
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        let cipher=WorkspaceCipher::from_root(&[48;32],None).unwrap();
+        let digest=cipher.encrypt_json(&json!({})).unwrap();
+        let automatic=cipher.encrypt_json(&json!({"kind":"user","text":"[NexAgent team] automatic"})).unwrap();
+        let human=cipher.encrypt_json(&json!({"kind":"user","text":"用户决定"})).unwrap();
+        db.seed(&store,&ctx,&fence,&format!("
+          INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,repo_root,state,last_activity_at,first_seen_at,updated_at)
+            VALUES(app.current_wid(),'d:pi:s','d','pi','s','','/work/repo','/work/repo','idle',1,1,1);
+          INSERT INTO app.cli_agent_turns(wid,session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at)
+            SELECT app.current_wid(),'d:pi:s','t'||lpad(i::text,2,'0'),1,42,'end','{digest}',42 FROM generate_series(1,12) i;
+          INSERT INTO app.cli_agent_conversation(wid,session_key,item_id,turn_id,ts,seq,epoch,body)
+            SELECT wid,session_key,turn_id,turn_id,2,legacy_seq,1,'{automatic}' FROM app.cli_agent_turns;
+          INSERT INTO app.matter_state(wid,project_key,covered_until,covered_turn,failures,next_at,retry_until,retry_turn,last_success)
+            VALUES(app.current_wid(),'repo',0,'',3,0,42,'t12',9);")).await;
+        let source=Arc::new(OrganizerTurns::new(cipher));
+        let model=Model{cli:Some(source.clone()),..Default::default()};
+        let m=Memory::default();
+        let scheduler=JOBS.iter().find(|j|j.name=="library.matters").unwrap().run;
+        let run=||Run{
+            state:command_tests::app(db.wid,store.clone(),&m).with_service(Workers(Box::new(model.clone()))),
+            context:ctx.clone(),fence:fence.clone(),phase:Phase::Recover,stop:CancellationToken::new()
+        };
+        let mut c=work::Cursor{key:"repo".into(),bot:"b".into(),limit:1,retry:(42,"t12".into()),..Default::default()};
+        let fetch=async |cursor:&work::Cursor| TurnPass::read(||async{
+            source.read_turns(&mut store.read(&ctx).await?,cursor).await
+        }).await.unwrap().unwrap();
+        let page=fetch(&c).await;
+        assert!(page.turns.is_empty());
+        assert_eq!(page.end(&c).unwrap(),(42,"t05".into()));
+        scheduler(run()).await.unwrap();
+        let saved:(i64,String,i64,i64)=sqlx::query_as(
+            "SELECT covered_until,covered_turn,failures,last_success FROM app.matter_state WHERE project_key='repo'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(saved,(42,"t12".into(),0,9));
+        assert_eq!(model.model.load(Ordering::SeqCst),0);
+        assert_eq!(model.inbox.load(Ordering::SeqCst),0);
+        db.seed(&store,&ctx,&fence,&format!("
+          INSERT INTO app.cli_agent_turns(wid,session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at)
+            VALUES(app.current_wid(),'d:pi:s','t13',1,42,'end','{digest}',42);
+          INSERT INTO app.cli_agent_conversation(wid,session_key,item_id,turn_id,ts,seq,epoch,body)
+            VALUES(app.current_wid(),'d:pi:s','t13','t13',2,13,1,'{human}')")).await;
+        c.limit=12;
+        c.retry=Default::default();
+        let page=fetch(&c).await;
+        assert_eq!(page.turns.len(),1);
+        assert_eq!(page.turns[0]["prompt"],"用户决定");
+        assert_eq!(page.end(&c).unwrap(),(42,"t13".into()));
+    }).await
+}
+
+#[tokio::test]
 async fn pending_turns_survive_restart_and_split_mixed_reply() {
     use crate::http::jobs::{Phase, Run};
     isolated(|db|async move{
@@ -1458,7 +1524,7 @@ async fn ten_thousand_page_organizer_write_lock() {
            VALUES(app.current_wid(),'atlas','w','local-owner','atlas','合成书','','workspace','active',1,1,1);").await;
         let m=Memory::default();
         m.0.lock().unwrap().extend((0..10000).map(|i|("atlas".into(),Page{id:format!("d{i}"),version:1,slug:format!("doc-{i}"),title:format!("合成示例{i}"),content:"示例".repeat(128),..Default::default()})));
-        let batch=work::Batch{project:"repo".into(),turns:vec![json!({"at":123,"turnId":"t","ref":"cli:d:e:s:t","speaker":"user","prompt":"采用试验数据"})]};
+        let batch=work::Batch{scanned:None,project:"repo".into(),turns:vec![json!({"at":123,"turnId":"t","ref":"cli:d:e:s:t","speaker":"user","prompt":"采用试验数据"})]};
         let changes=(0..8).map(synthetic_page).collect::<Vec<_>>();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let start=Instant::now();
@@ -1553,7 +1619,7 @@ async fn deleted_matter_titles_and_slugs_block_automatic_creation_only() {
         let mut inv=tx.library_projects(&m).await.unwrap();
         assert!(inv.source.retired_pages.contains(&("repo".into(),"有效事项2".into())));
         assert!(inv.retired_loose.contains("page-3") && inv.retired_loose.contains("有效事项4"));
-        let batch=work::Batch{project:"repo".into(),turns:vec![json!({"at":123,"turnId":"t","ref":"cli:d:e:s:t","speaker":"user","prompt":"采用试验数据"})]};
+        let batch=work::Batch{scanned:None,project:"repo".into(),turns:vec![json!({"at":123,"turnId":"t","ref":"cli:d:e:s:t","speaker":"user","prompt":"采用试验数据"})]};
         let pages=(1..=5).map(synthetic_page).collect::<Vec<_>>();
         let statuses=tx.library_apply_matters(&m,&mut inv,&batch,&HashMap::new(),&pages.iter().collect::<Vec<_>>(),200).await.unwrap();
         assert_eq!(statuses,[PageOutcome::Rejected,PageOutcome::Rejected,PageOutcome::Rejected,PageOutcome::Rejected,PageOutcome::Applied]);

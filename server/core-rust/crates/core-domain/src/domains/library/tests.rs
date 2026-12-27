@@ -112,6 +112,7 @@ fn reviewed_draft_cannot_cite_missing_evidence_or_invent_numbers() {
 fn matter_cursor_and_user_quote_checks() {
     let turn = json!({"turnId":"b","at":10,"ref":"cli:x","speaker":"assistant","prompt":"已确定"});
     let batch = work::Batch {
+        scanned: None,
         project: "p".into(),
         turns: vec![turn],
     };

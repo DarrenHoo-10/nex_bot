@@ -155,12 +155,19 @@ async fn read_turns_matches_writer_without_waiting_for_workflow_or_source_locks(
                 0,
             ),
         ] {
-            let expected = owner.turns(&mut tx, &c).await.unwrap();
-            let actual =
-                tokio::time::timeout(Duration::from_secs(1), owner.read_turns(&mut read, &c))
-                    .await
-                    .expect("reader blocked")
-                    .unwrap();
+            let pass = owner
+                .source
+                .prepare(store.read(&ctx).await.unwrap(), &c)
+                .await
+                .unwrap();
+            let expected = pass.scope(owner.turns(&mut tx, &c)).await.unwrap();
+            let actual = tokio::time::timeout(
+                Duration::from_secs(1),
+                pass.scope(owner.read_turns(&mut read, &c)),
+            )
+            .await
+            .expect("reader blocked")
+            .unwrap();
             assert_eq!(
                 actual.as_ref().map(|b| (&b.project, &b.turns)),
                 expected.as_ref().map(|b| (&b.project, &b.turns))
@@ -196,14 +203,32 @@ async fn revoked(sql: &'static str) {
         let owner = fixture(&mut tx, 1).await;
         tx.commit().await.unwrap();
         let c = cursor();
-        let mut read = store.read(&ctx).await.unwrap();
-        assert!(owner.read_turns(&mut read, &c).await.unwrap().is_some());
-        drop(read);
+        assert!(
+            TurnPass::read(|| async { owner.read_turns(&mut store.read(&ctx).await?, &c).await })
+                .await
+                .unwrap()
+                .is_some()
+        );
         db.seed(&store, &ctx, &fence, sql).await;
+        let pass = owner
+            .source
+            .prepare(store.read(&ctx).await.unwrap(), &c)
+            .await
+            .unwrap();
         let mut read = store.read(&ctx).await.unwrap();
-        assert!(owner.read_turns(&mut read, &c).await.unwrap().is_none());
+        assert!(
+            pass.scope(owner.read_turns(&mut read, &c))
+                .await
+                .unwrap()
+                .is_none_or(|b| b.turns.is_empty() && b.scanned.is_some())
+        );
         let mut write = store.write(&ctx, &fence).await.unwrap();
-        assert!(owner.turns(&mut write, &c).await.unwrap().is_none());
+        assert!(
+            pass.scope(owner.turns(&mut write, &c))
+                .await
+                .unwrap()
+                .is_none_or(|b| b.turns.is_empty() && b.scanned.is_some())
+        );
     })
     .await
 }
@@ -274,8 +299,8 @@ fn forgotten_and_quoted_content_stays_out_of_material() {
 }
 
 #[tokio::test]
-async fn bound_input_cannot_survive_forgetting_or_an_identical_replacement_generation() {
-    async fn run(db: Database) {
+async fn bound_turn_ignores_other_domains_but_refetches_changed_cli_sources() {
+    isolated(|db|async move{
         let store = db.store().await;
         let (ctx, _) = workspace(db.wid, 1);
         let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -286,40 +311,33 @@ async fn bound_input_cannot_survive_forgetting_or_an_identical_replacement_gener
             turn_refs: vec!["cli:d:pi:sample:t:01".into()],
             ..Default::default()
         };
-        tx.library_bind_input(&mut flight, "bot", String::new(), Vec::new())
-            .await
-            .unwrap();
-        let mut c = Cursor {
-            flight: Some(flight),
-            ..cursor()
-        };
+        tx.library_bind_input(&mut flight, "bot", String::new(), vec!["document:note".into(),"book:doc".into()])
+            .await.unwrap();
+        let binding=flight.binding.clone().unwrap();
+        let c = Cursor {flight: Some(flight), ..cursor()};
         tx.commit().await.unwrap();
-        let mut read = store.read(&ctx).await.unwrap();
-        assert!(owner.read_turns(&mut read, &c).await.unwrap().is_some());
+        db.seed(&store, &ctx, &fence,"UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1 WHERE wid=app.current_wid();
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+            VALUES(app.current_wid(),'doc','w','local-owner','doc','Library','','workspace','active',1,1,1,'demo')").await;
+        let versions=store.read(&ctx).await.unwrap().library_dependency_versions(&binding.keys).await.unwrap();
+        assert_ne!(binding.versions,dependency_stamp(&binding.keys,&versions));
+        let pass=owner.source.prepare(store.read(&ctx).await.unwrap(),&c).await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        assert!(pass.scope(owner.read_turns(&mut read,&c)).await.unwrap().is_some());
         drop(read);
-
-        let changes = [
-            "UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1 WHERE wid=app.current_wid()",
-            "UPDATE app.cli_agent_sessions SET conversation_generation=gen_random_uuid() WHERE wid=app.current_wid();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        assert!(pass.scope(owner.turns(&mut tx,&c)).await.unwrap().is_some());
+        tx.commit().await.unwrap();
+        db.seed(&store, &ctx, &fence,"UPDATE app.cli_agent_sessions SET conversation_generation=gen_random_uuid() WHERE wid=app.current_wid();
              UPDATE app.cli_agent_conversation c SET generation=s.conversation_generation FROM app.cli_agent_sessions s
-              WHERE c.wid=app.current_wid() AND c.wid=s.wid AND c.session_key=s.key",
-        ];
-        for change in changes {
-            db.seed(&store, &ctx, &fence, change).await;
-            let mut read = store.read(&ctx).await.unwrap();
-            assert!(owner.read_turns(&mut read, &c).await.unwrap().is_none());
-            drop(read);
-            let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
-            assert!(owner.turns(&mut tx, &c).await.unwrap().is_none());
-            tx.library_bind_input(c.flight.as_mut().unwrap(), "bot", String::new(), Vec::new())
-                .await
-                .unwrap();
-            assert!(owner.turns(&mut tx, &c).await.unwrap().is_some());
-            tx.commit().await.unwrap();
-        }
-    }
-    isolated(run).await
+              WHERE c.wid=app.current_wid() AND c.wid=s.wid AND c.session_key=s.key").await;
+        let mut read=store.read(&ctx).await.unwrap();
+        assert!(matches!(pass.scope(owner.read_turns(&mut read,&c)).await,Err(e) if e==changed()));
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        assert!(matches!(pass.scope(owner.turns(&mut tx,&c)).await,Err(e) if e==changed()));
+    }).await;
 }
 
 #[tokio::test]
@@ -339,7 +357,16 @@ async fn a_shared_folder_stops_at_the_first_different_repository_and_follows_ali
         let mut c = cursor();
         let mut read = store.read(&ctx).await.unwrap();
         for project in ["canonical", "second", "canonical"] {
-            let batch = owner.read_turns(&mut read, &c).await.unwrap().unwrap();
+            let pass = owner
+                .source
+                .prepare(store.read(&ctx).await.unwrap(), &c)
+                .await
+                .unwrap();
+            let batch = pass
+                .scope(owner.read_turns(&mut read, &c))
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(batch.project, project);
             assert_eq!(batch.turns.len(), 1);
             c.covered = batch.end(&c).unwrap();
@@ -347,4 +374,56 @@ async fn a_shared_folder_stops_at_the_first_different_repository_and_follows_ali
         assert!(owner.read_turns(&mut read, &c).await.unwrap().is_none());
     }
     isolated(run).await
+}
+
+#[tokio::test]
+async fn two_thousand_sessions_and_twenty_thousand_items_keep_both_ends_in_budget() {
+    isolated(|db| async move {
+        let store=db.store().await;
+        let (ctx,_) = workspace(db.wid,1);
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let owner=fixture(&mut tx,1).await;
+        tx.commit().await.unwrap();
+        let seal=|v:Value| owner.source.cipher.encrypt_json(&v).unwrap();
+        let body=seal(json!({"kind":"tool","text":"x".repeat(512)}));
+        let digest=seal(json!({}));
+        for start in (1..=1999).step_by(100) {
+            let end=(start+99).min(1999);
+            db.seed(&store,&ctx,&fence,&format!("
+              INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,repo_root,state,last_activity_at,first_seen_at,updated_at)
+              SELECT app.current_wid(),'s'||i,'d','pi','n'||i,'','/work/sample/other','/work/sample','idle',1,1,1 FROM generate_series({start},{end}) i;
+              INSERT INTO app.cli_agent_turns(wid,session_key,turn_id,started_at,ended_at,outcome,digest_json,updated_at)
+              SELECT app.current_wid(),'s'||i,'a'||i,1,2,'end','{digest}',2 FROM generate_series({start},{end}) i;
+              INSERT INTO app.cli_agent_conversation(wid,session_key,item_id,turn_id,ts,seq,epoch,body)
+              SELECT app.current_wid(),'s'||i,'id','a'||i,2,1,1,'{body}' FROM generate_series({start},{end}) i;")).await;
+            store.renew_current().await.unwrap();
+        }
+        let reply=seal(json!({"kind":"assistant","text":"last reply","replyPhase":"final"}));
+        for start in (7..=20000).step_by(250) {
+            let end=(start+249).min(20000);
+            db.seed(&store,&ctx,&fence,&format!("
+              INSERT INTO app.cli_agent_conversation(wid,session_key,item_id,turn_id,ts,seq,epoch,body)
+              SELECT app.current_wid(),'d:pi:sample','item'||i,'t:01',2,i,1,
+                  CASE WHEN i=20000 THEN '{reply}' ELSE '{body}' END FROM generate_series({start},{end}) i")).await;
+            if start%1000==7 { store.renew_current().await.unwrap(); }
+        }
+        for table in ["cli_agent_conversation","cli_agent_sessions","cli_agent_turns"] {
+            sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
+        }
+        let c=cursor();
+        let began=std::time::Instant::now();
+        let pass=owner.source.prepare(store.read(&ctx).await.unwrap(),&c).await.unwrap();
+        let elapsed=began.elapsed();
+        let began=std::time::Instant::now();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let batch=pass.scope(owner.turns(&mut tx,&c)).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        let confirm=began.elapsed();
+        eprintln!("D25 2000 sessions 20000 items read+decode={elapsed:?} write+commit={confirm:?}");
+        assert!(elapsed+confirm<Duration::from_secs(1));
+        assert_eq!(batch.turns.len(),1);
+        assert_eq!(batch.turns[0]["prompt"],"用户决定");
+        assert_eq!(batch.turns[0]["reply"],"last reply");
+    }).await
 }
