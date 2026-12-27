@@ -93,6 +93,7 @@ impl<M: Send> PgTx<M> {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.tasks t
             JOIN app.bots b ON (b.wid,b.id,b.owner_user_id,b.workspace_id)=(t.wid,t.bot_id,t.owner_user_id,t.workspace_id)
             JOIN app.users u ON (u.wid,u.id)=(t.wid,t.owner_user_id)
+            JOIN app.memberships h ON (h.wid,h.workspace_id,h.user_id)=(t.wid,t.workspace_id,t.owner_user_id) AND h.status='active'
             JOIN app.conversations v ON (v.wid,v.id,v.bot_id,v.owner_user_id,v.workspace_id)
                 =(t.wid,t.conversation_id,b.id,t.owner_user_id,t.workspace_id)
             WHERE t.wid=app.current_wid() AND t.id=$1 AND t.bot_id=$2 AND t.status='running' AND t.ended_at IS NULL
@@ -151,6 +152,75 @@ impl<M: Send> PgTx<M> {
         } else {
             Ok(None)
         }
+    }
+
+    /// An explicit attachment may also refer to an earlier owner turn.
+    /// Automatic context selection must use bot_cli_file (current task only).
+    pub async fn bot_cli_requested_file(
+        &mut self,
+        id: &str,
+        bot: &str,
+        task: &str,
+        explicit: bool,
+    ) -> Result<Option<Record>> {
+        let current = self.bot_cli_file(id, bot, task).await?;
+        if current.is_some()
+            || !explicit
+            || id.is_empty()
+            || id.len() > 100
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !self.bot_cli_media_task(task, bot).await?
+        {
+            return Ok(current);
+        }
+        use core_domain::domains::runtime::{catalog::Origin, source::Source};
+        let private = |c: &crate::domains::runtime::bridge::Caller| {
+            !c.public
+                && !c.external
+                && c.channel.is_none()
+                && c.role == Origin::Owner
+                && matches!(c.source, Source::OwnerChat | Source::PrivateTopic)
+        };
+        let audience = self.tool_caller(task).await?;
+        if !private(&audience) {
+            return Ok(None);
+        }
+        let prior:Vec<String>=sqlx::query_scalar(
+            "SELECT DISTINCT src.id FROM app.chat_attachments a
+            JOIN app.tasks t ON (t.wid,t.bot_id,t.id)=(a.wid,a.bot_id,$3)
+            JOIN app.tasks src ON (src.wid,src.bot_id,src.conversation_id,src.owner_user_id,src.workspace_id,src.authorized_session_id)
+                 =(t.wid,t.bot_id,t.conversation_id,t.owner_user_id,t.workspace_id,t.authorized_session_id)
+            JOIN app.user_sessions u ON (u.wid,u.id,u.workspace_id,u.user_id)=(t.wid,t.authorized_session_id,t.workspace_id,t.owner_user_id)
+            WHERE a.wid=app.current_wid() AND a.id=$1 AND a.bot_id=$2 AND a.session_id=u.id
+              AND u.protocol='native-v1' AND u.revoked_at IS NULL AND u.expires_at>$4
+              AND src.ended_at IS NOT NULL AND src.id<>t.id AND src.created_at<=t.created_at
+              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=src.id)
+              AND NOT EXISTS(SELECT FROM app.chat_erase_batch e WHERE e.wid=t.wid AND e.kind='task' AND src.id=ANY(e.ids))
+              AND NOT EXISTS(SELECT FROM app.group_conversations g WHERE (g.wid,g.conversation_id)=(t.wid,t.conversation_id))
+              AND (EXISTS(SELECT FROM app.chat_visible m WHERE m.id=a.message_id
+                    AND (m.bot_id,m.conversation_id,m.task_id,m.workspace_id,m.owner_user_id)
+                      =(src.bot_id,src.conversation_id,src.id,src.workspace_id,src.owner_user_id)
+                    AND m.sender_bot_id IS NULL AND m.kind='message' AND m.content NOT IN ('[已替换]','[已遗忘]')
+                    AND ((m.role='user' AND starts_with(m.source_key,'agent-input:'||a.bot_id||':'))
+                      OR (m.role='assistant' AND (m.source_key LIKE 'image:%' OR m.source_key LIKE 'attachment:%')))
+                    AND m.content ~ ('/api/attachments/'||a.id||'([^A-Za-z0-9_-]|$)')
+                    AND NOT EXISTS(SELECT FROM app.chat_transcript_erase x WHERE x.wid=a.wid AND x.message_id=m.id))
+                OR (a.message_id IS NULL AND EXISTS(SELECT FROM app.chat_visible_transcript r
+                    WHERE (r.wid,r.task_id,r.conversation_id)=(src.wid,src.id,src.conversation_id) AND r.role='assistant'
+                    AND (r.source_key LIKE 'image:%' OR r.source_key LIKE 'attachment:%')
+                    AND r.content ~ ('/api/attachments/'||a.id||'([^A-Za-z0-9_-]|$)'))))
+            LIMIT 2")
+            .bind(id).bind(bot).bind(task).bind(now_ms()).fetch_all(self.connection()).await.map_err(db_error)?;
+        let [old] = prior.as_slice() else {
+            return Ok(None);
+        };
+        let source = self.tool_caller(old).await?;
+        if !private(&source) || audience.source != source.source || audience.topic != source.topic {
+            return Ok(None);
+        }
+        self.attachment(id).await
     }
 
     /// A private path is not a grant. A native image must still belong to

@@ -103,7 +103,7 @@ impl Prompt {
         }
         for id in &self.ids {
             if tx
-                .bot_cli_file(id, &info.bot_id, &info.task_id)
+                .bot_cli_requested_file(id, &info.bot_id, &info.task_id, !self.automatic)
                 .await?
                 .is_none()
             {
@@ -118,13 +118,14 @@ async fn bridge(
     info: &BotCallInfo,
     key: &str,
     id: &str,
+    explicit: bool,
     call: &Call,
 ) -> Result<(String, String)> {
     call.check()?;
     let (row, blob) = {
         let mut tx = s.store.read(&s.job).await?;
         let row = tx
-            .bot_cli_file(id, &info.bot_id, &info.task_id)
+            .bot_cli_requested_file(id, &info.bot_id, &info.task_id, explicit)
             .await?
             .ok_or_else(|| invalid("附件不存在或不可访问"))?;
         if row.file.size > 25 * 1024 * 1024 {
@@ -139,7 +140,7 @@ async fn bridge(
         .store
         .read(&s.job)
         .await?
-        .bot_cli_file(id, &info.bot_id, &info.task_id)
+        .bot_cli_requested_file(id, &info.bot_id, &info.task_id, explicit)
         .await?
         .ok_or_else(|| invalid("附件不存在或不可访问"))?;
     if current.file != row.file || current.message != row.message || current.session != row.session
@@ -210,7 +211,7 @@ pub(super) async fn prepare(
             }
             continue;
         }
-        match bridge(s, info, key, &id, call).await {
+        match bridge(s, info, key, &id, true, call).await {
             Ok(file) => {
                 files.insert(id, file);
             }
@@ -267,7 +268,7 @@ pub(super) async fn prepare(
             if !seen.insert(id.clone()) {
                 continue;
             }
-            match bridge(s, info, key, &id, call).await {
+            match bridge(s, info, key, &id, false, call).await {
                 Ok(file) => {
                     append.push(reference(&file.0, &file.1));
                     files.insert(id, file);

@@ -1766,3 +1766,44 @@ async fn cli_consent_requested_after_preparation_survives_and_can_be_denied_once
             THEN RAISE EXCEPTION 'denial not final'; END IF; END $$").await;
     }).await
 }
+
+#[tokio::test]
+async fn cli_explicit_prior_private_attachment_is_never_automatic_or_cross_session() {
+    isolated(|db|async move{
+        let h=Harness::new(db).await;
+        h.seed_bot("bot-a","Alpha","conv-a").await;
+        h.seed_sessions(json!([{"engine":"pi","nativeId":"s","cwd":"/repo","configDir":"","state":"idle","title":"Work","lastActivityAt":500}]),HashMap::new()).await;
+        let key="dev-1:pi:s";
+        let args=json!({"action":"cli.send","title":"assign","key":key,"text":"go","attachmentIds":["previous"]});
+        let op=h.seed_task_and_call("bot-a","conv-a","now","owner-sess","explicit","cli.send",&args,Some("owner")).await;
+        let services=h.registry.cli_services().unwrap();
+        let cipher=services.files.key.encrypt("iVBORw0KGgo=").unwrap();
+        h.seed(&format!("INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,workspace_id,created_at,ended_at,deadline_at,authorized_session_id,initiated_by_session_id)
+            VALUES(app.current_wid(),'before','bot-a','local-owner','conv-a','succeeded','personal',1,2,3,'owner-sess','owner-sess');
+            INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES(app.current_wid(),'before','bot-a','owner','before');
+            INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'bot-a','local-owner');
+            INSERT INTO app.message(wid,id,bot_id,owner_id,workspace_id,task_id,conversation_id,seq,role,kind,source_key,content,created_ms)
+            VALUES(app.current_wid(),'orig','bot-a','local-owner','personal','before','conv-a',1,'user','message','agent-input:bot-a:old','[image](/api/attachments/previous)',1);
+            UPDATE app.inbox SET next_seq=2 WHERE bot_id='bot-a';
+            INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,message_id,name,mime,size,created_at)
+            VALUES(app.current_wid(),'previous','bot-a','owner-sess','orig','test.png','image/png',8,1);
+            INSERT INTO app.attachment_bytes(wid,id,ciphertext) VALUES(app.current_wid(),'previous','{cipher}')")).await;
+        let images=Arc::new(LocalImages::default());
+        h.hub.bind_files(crate::domains::cli_sessions::Files::new(images,&[9;32]).unwrap()).unwrap();
+        let info=dispatch::load_call_info(services,&op,&call(),None).await.unwrap();
+        let mut auto=args.clone();
+        auto.as_object_mut().unwrap().remove("attachmentIds");
+        assert!(media::prepare(services,&info,&auto,&call()).await.unwrap().ids.is_empty());
+        auto["text"]=json!("[image](/api/attachments/previous)");
+        assert_eq!(media::prepare(services,&info,&auto,&call()).await.unwrap().ids,["previous"]);
+        assert!(h.store.read(&h.job).await.unwrap().bot_cli_file("previous","bot-a","now").await.unwrap().is_none());
+        h.seed("UPDATE app.tasks SET authorized_session_id='different' WHERE id='before'").await;
+        assert!(media::prepare(services,&info,&args,&call()).await.is_err());
+        h.seed("UPDATE app.tasks SET authorized_session_id='owner-sess' WHERE id='before'").await;
+        h.sender.push(SendBehavior::ConfirmReply(json!({"ok":true,"result":{"started":true,"turn":1,"delivery":"confirmed"}})));
+        assert!(matches!(h.registry.dispatch(&op,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Succeeded));
+        assert!(h.sender.frames()[0].2["args"]["text"].as_str().unwrap().contains("?ticket="));
+        h.seed("UPDATE app.message SET deleted_ms=5 WHERE id='orig'").await;
+        assert!(media::prepare(services,&info,&args,&call()).await.is_err());
+    }).await
+}
