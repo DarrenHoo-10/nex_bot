@@ -648,21 +648,42 @@ async fn scenario(db: Database, end: End) {
     let list = get("/api/todos").bearer_auth(token).send().await.unwrap();
     assert_eq!(list.status(), 200);
     assert_eq!(list.json::<Value>().await.unwrap(), json!({"items":[]}));
+    // A workspace request without settings does not need the D17 catalog.
+    let scoped = get("/api/state?view=workspace&page=chat&bot=b")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scoped.status(), 200, "{}", scoped.text().await.unwrap());
+    assert!(scoped.json::<Value>().await.unwrap()["bots"].is_array());
     let state = get("/api/state?view=summary")
         .bearer_auth(token)
         .send()
         .await
         .unwrap();
-    assert_eq!(state.status(), 503);
-    assert!(state.text().await.unwrap().contains("D03"));
+    assert_eq!(state.status(), 503, "summary needs the connector catalog");
+    assert!(
+        state
+            .text()
+            .await
+            .unwrap()
+            .contains("D03 state / connectors")
+    );
     let denied = post("/api/todos/save")
         .json(&json!({}))
         .send()
         .await
         .unwrap();
     assert_eq!(denied.status(), 401);
+    // D01 rejects a missing platform locally, before fetching any manifest.
+    let update = get("/api/client/update")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(update.status(), 400);
+    assert!(update.text().await.unwrap().contains("不支持的平台"));
     for (path, domain) in [
-        ("/api/client/update", "D01"),
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),
         ("/api/finance/channel", "D21"),
