@@ -661,7 +661,12 @@ impl Directory for Mock {
         })
     }
     fn current<'a>(&'a self, b: &'a Binding, _: &'a Call) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(b.version != Uuid::nil()) })
+        Box::pin(async move {
+            if b.version == Uuid::from_u128(1) {
+                return Err(CoreError::Busy);
+            }
+            Ok(b.version != Uuid::nil())
+        })
     }
 }
 impl Notifications for Mock {
@@ -673,6 +678,11 @@ impl Notifications for Mock {
         _: &'a Call,
     ) -> Pending<'a, Option<Payload>> {
         Box::pin(async move {
+            // Preparing an APNs payload consumes the sound window.
+            assert_ne!(
+                p.event, "directory-busy",
+                "an unverified binding must not consume the sound window"
+            );
             if p.event == "read" {
                 return Ok(None);
             }
@@ -986,10 +996,13 @@ async fn preflight_never_records_an_apns_failure() {
             "read",
             "expired",
             "temporary",
+            "directory-busy",
             "activity-transferred",
             "transferred",
         ] {
-            let version = if event.ends_with("transferred") {
+            let version = if event == "directory-busy" {
+                Uuid::from_u128(1)
+            } else if event.ends_with("transferred") {
                 Uuid::nil()
             } else {
                 Uuid::new_v4()
@@ -1041,7 +1054,7 @@ async fn preflight_never_records_an_apns_failure() {
             );
             assert_eq!(
                 tx.effect_state(&key).await.unwrap(),
-                Some(if event == "temporary" {
+                Some(if matches!(event, "temporary" | "directory-busy") {
                     EffectState::Ready
                 } else {
                     EffectState::Cancelled

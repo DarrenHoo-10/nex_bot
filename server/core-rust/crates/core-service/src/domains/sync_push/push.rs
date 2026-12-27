@@ -107,13 +107,14 @@ async fn preflight(
         version: p.version,
         hashes: vec![p.digest.clone()],
     };
+    if !push.directory.current(&binding, call).await? {
+        return Ok(Preflight::Transferred);
+    }
+    // Payload preparation may consume the per-session sound window.
     let payload = push
         .provider
         .prepare(wid, p, address.as_ref().map(|a| a.session.as_str()), call)
         .await?;
-    if !push.directory.current(&binding, call).await? {
-        return Ok(Preflight::Transferred);
-    }
     let Some(payload) = payload else {
         return Ok(Preflight::Skip);
     };
