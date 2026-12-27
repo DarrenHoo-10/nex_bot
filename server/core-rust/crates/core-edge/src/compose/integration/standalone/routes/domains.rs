@@ -377,6 +377,40 @@ impl Pair<'_> {
 
 impl Pair<'_> {
     async fn cli(&mut self, user: (&str, &str)) {
+        for (method, input) in [
+            ("GET", Value::Null),
+            ("PUT", json!({"paused":true})),
+            ("GET", Value::Null),
+            ("PUT", json!({"paused":false})),
+        ] {
+            self.fields(
+                user,
+                method,
+                "/api/cli-agents/pause",
+                input,
+                200,
+                &["/paused"],
+            )
+            .await;
+        }
+        self.fields(
+            user,
+            "GET",
+            "/api/cli-agents/requests",
+            Value::Null,
+            200,
+            &["/requests"],
+        )
+        .await;
+        self.fields(
+            user,
+            "PUT",
+            "/api/cli-agents/supervision",
+            json!({"settings":{"transientRetry":false}}),
+            200,
+            &["/global/transientRetry"],
+        )
+        .await;
         self.fields(
             user,
             "GET",

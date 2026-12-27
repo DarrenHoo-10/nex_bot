@@ -243,8 +243,32 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.insert((Method::POST, path), "D24 cli_environment / D08 audit");
     }
-    for method in [Method::GET, Method::PUT] {
-        map.remove(&(method, "/api/cli-agents/dispatch-defaults"));
+    // These operations use D25's own stored data. They require neither a
+    // device command nor an automation lease.
+    for path in [
+        "/api/cli-agents/dispatch-defaults",
+        "/api/cli-agents/supervision",
+        "/api/cli-agents/pause",
+        "/api/cli-agents/next-step/settings",
+    ] {
+        for method in [Method::GET, Method::PUT] {
+            map.remove(&(method, path));
+        }
+    }
+    for path in [
+        "/api/cli-agents/requests",
+        "/api/cli-agents/queue",
+        "/api/cli-agents/send-receipt",
+        "/api/cli-agents/notes",
+    ] {
+        map.remove(&(Method::GET, path));
+    }
+    for path in [
+        "/api/cli-agents/notes",
+        "/api/cli-agents/notes/update",
+        "/api/cli-agents/notes/delete",
+    ] {
+        map.remove(&(Method::POST, path));
     }
     // Accept/cancel are fully transactional D23 operations. Stopping a
     // session needs D25 delivery. A Bot answer requires D08 and D13.
@@ -388,7 +412,7 @@ async fn compose(
         .with_service(domains::identity::Avatars(links))
         .with_unavailable(unavailable);
     let state = bridge::install(state, job.clone())?;
-    let state = cli::install(state);
+    let state = cli::install(state, job.clone())?;
     // D23/D24/D25 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.
     let routes: Vec<_> = domains::REGISTRY

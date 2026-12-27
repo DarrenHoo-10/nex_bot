@@ -230,8 +230,6 @@ impl Programs {
             ("POST", "/api/cli-agents/teams/run1/cancel"),
             ("POST", "/api/cli-agents/teams/run1/workers/worker1/stop"),
             ("POST", "/api/cli-agents/teams/run1/workers/worker1/retry"),
-            ("GET", "/api/cli-agents/supervision"),
-            ("PUT", "/api/cli-agents/supervision"),
             ("GET", "/api/memory/items"),
             ("GET", "/api/memory/library/book"),
             ("GET", "/api/feishu/accounts"),
@@ -240,6 +238,10 @@ impl Programs {
         ] {
             pair.compare(method, path, owner, 503).await;
         }
+        pair.compare("GET", "/api/cli-agents/supervision", owner, 200)
+            .await;
+        pair.compare("PUT", "/api/cli-agents/supervision", owner, 400)
+            .await;
         pair.compare("POST", "/api/attachments/archive", owner, 400)
             .await;
         pair.compare("GET", "/api/cli-agents/accounts", owner, 400)

@@ -1,124 +1,82 @@
-//! D24 owns persisted account and worktree views. D25 owns the connected
-//! sockets, permission prompts and session queue. Keep those operations
-//! closed until D25 can supply the authenticated link generation.
+//! D25 owns the workbench and CLI generation. D24 uses that same hub
+//! for operations, live command authorization and environment lookups.
 use super::{
-    domains::cli_environment::{self as cli, dcp, stats},
+    domains::{
+        cli_environment::{self as cli, dcp, stats},
+        cli_sessions::{Environment, Extensions, Hub},
+    },
     http, missing,
 };
 use core_domain::{
+    Result,
     access::WorkspaceContext,
-    domains::cli_environment::{Operation, Pending, calls, sessions::*},
+    domains::{cli_sessions::ExtensionReply, sync_push::Pending},
     ports::Call,
 };
-use core_store::postgres::{PgRead, PgStore, PgWrite};
+use core_store::postgres::{PgStore, PgWrite};
 use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub(super) fn install(state: http::AppState) -> http::AppState {
+pub(super) fn install(state: http::AppState, job: WorkspaceContext) -> Result<http::AppState> {
     let disconnected = Arc::new(Disconnected);
-    let state = state.with_service(cli::Services {
-        executor: disconnected.clone(),
-        sessions: disconnected.clone(),
+    let hub = Hub::new(
+        state.store()?.clone(),
+        job,
+        state.service()?,
+        disconnected.clone(),
+    )?;
+    hub.bind(&state.service()?)?;
+    let state = state.with_service(hub.clone()).with_service(cli::Services {
+        executor: Arc::new(hub.clone()),
+        sessions: Arc::new(Environment {
+            hub: hub.clone(),
+            audit: disconnected.clone(),
+        }),
         flows: Default::default(),
         stats: None,
         identity: disconnected.clone(),
-        audit: disconnected.clone(),
+        audit: disconnected,
     });
-    // Register providers only after their own services and permission
-    // handlers are installed. D04 has no CLI socket reader without D25.
-    let router = dcp::Router::new(disconnected, Default::default());
-    state.with_service(router)
+    // Add providers here only after their services are installed.
+    let router = dcp::Router::new(Arc::new(hub), Default::default());
+    Ok(state.with_service(router))
 }
 
+// The gateway has no CLI socket reader until D04 can confirm sink writes.
+// Keep external operations and uninstalled team hooks closed at this boundary.
 struct Disconnected;
 fn unavailable<'a, T: Send + 'a>() -> Pending<'a, T> {
-    Box::pin(async { Err(missing("D25 cli_sessions")) })
+    Box::pin(async { Err(missing("D25 cli_sessions / D04 delivery / D23 teams")) })
 }
-impl Executor for Disconnected {
-    fn link(&self, _: Uuid, _: &str) -> Option<Link> {
-        // No authenticated CLI link can be established in this process.
-        None
-    }
-    fn op<'a>(
-        &'a self,
-        _: &'a WorkspaceContext,
-        _: Uuid,
-        _: Uuid,
-        _: Operation<'a>,
-        _: &'a Call,
-    ) -> Pending<'a, Value> {
-        unavailable()
-    }
-    fn receipt<'a>(
+impl Extensions for Disconnected {
+    fn wake<'a>(
         &'a self,
         _: &'a WorkspaceContext,
         _: &'a str,
-        _: Uuid,
-        _: Uuid,
+        _: &'a str,
         _: &'a Call,
-    ) -> Pending<'a, ReceiptStatus> {
+    ) -> Pending<'a, ()> {
         unavailable()
     }
-    fn publish(&self, _: Uuid, _: &str, _: Value) {
-        eprintln!("ERROR: D25 publication unavailable");
-    }
-    fn capability(&self, _: Uuid, _: &str, _: Uuid, _: Value) {
-        eprintln!("ERROR: D25 capability update unavailable");
-    }
-}
-impl Sessions<PgRead, PgWrite> for Disconnected {
-    fn referenced<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, bool> {
+    fn turn<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a Value) -> Pending<'a, ()> {
         unavailable()
     }
-    fn cwd<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<String>> {
-        unavailable()
-    }
-    fn parent<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Parent> {
-        unavailable()
-    }
-    fn branch<'a>(
+    fn workers<'a>(
         &'a self,
         _: &'a mut PgWrite,
-        _: Parent,
-        _: Branch<'a>,
-        _: String,
-    ) -> Pending<'a, Value> {
+        _: &'a [String],
+        _: bool,
+    ) -> Pending<'a, Vec<String>> {
         unavailable()
     }
-    fn apply<'a>(
-        &'a self,
-        _: &'a WorkspaceContext,
-        _: SwitchRequest<'a>,
-        _: &'a Call,
-    ) -> Pending<'a, Switched> {
+    fn lifecycle<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a Value) -> Pending<'a, ()> {
         unavailable()
     }
-    fn materialize<'a>(
-        &'a self,
-        _: &'a WorkspaceContext,
-        _: TerminalRequest<'a>,
-        _: &'a Call,
-    ) -> Pending<'a, Value> {
+    fn handle<'a>(&'a self, _: &'a str, _: Uuid, _: Value) -> Pending<'a, ExtensionReply> {
         unavailable()
     }
-}
-impl calls::LiveSessions for Disconnected {
-    fn confirm<'a>(
-        &'a self,
-        _: &'a WorkspaceContext,
-        _: &'a calls::Live,
-        _: calls::Confirmation<'a>,
-        _: &'a Call,
-    ) -> Pending<'a, bool> {
-        unavailable()
-    }
-    fn lookup<'a>(
-        &'a self,
-        _: &'a WorkspaceContext,
-        _: &'a str,
-        _: Uuid,
-    ) -> Pending<'a, Option<calls::Live>> {
+    fn write_result<'a>(&'a self, _: &'a str, _: Uuid, _: Value) -> Pending<'a, ()> {
         unavailable()
     }
 }

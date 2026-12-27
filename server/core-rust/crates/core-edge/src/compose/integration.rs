@@ -597,7 +597,6 @@ async fn scenario(db: Database, end: End) {
         ("/api/client/update", "D01"),
         ("/api/cli-agents/stream", "D25"),
         ("/api/cli-agents", "D25"),
-        ("/api/cli-agents/supervision", "D25"),
         ("/api/cli-agents/dirs", "D24"),
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),
@@ -611,6 +610,15 @@ async fn scenario(db: Database, end: End) {
         assert_eq!(missing.status(), 503, "{path}");
         assert!(missing.text().await.unwrap().contains(domain), "{path}");
     }
+    let supervision = get("/api/cli-agents/supervision")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(supervision.status(), 200);
+    let prefs = supervision.json::<Value>().await.unwrap();
+    assert_eq!(prefs["defaults"]["transientRetry"], true);
+    assert!(prefs["actions"].is_array());
     for (method, path) in [
         ("PUT", "/api/cli-agents/supervision"),
         ("POST", "/api/cli-agents/hide"),
@@ -637,8 +645,14 @@ async fn scenario(db: Database, end: End) {
             403
         );
         let response = req().bearer_auth(token).send().await.unwrap();
-        assert_eq!(response.status(), 503, "{method} {path}");
-        assert!(response.text().await.unwrap().contains("D25"));
+        if path == "/api/cli-agents/supervision" {
+            // A missing settings object reaches D25 validation after auth and CSRF.
+            assert_eq!(response.status(), 400);
+            assert!(response.json::<Value>().await.unwrap()["error"].is_string());
+        } else {
+            assert_eq!(response.status(), 503, "{method} {path}");
+            assert!(response.text().await.unwrap().contains("D25"));
+        }
     }
     for (path, domain) in [
         ("/api/node", "D04"),
