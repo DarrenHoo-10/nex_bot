@@ -277,6 +277,7 @@ fn attachment_name(disposition: &str, image: bool) -> String {
 pub async fn download(file: &Value) -> Result<File> {
     let secret = text(&file["aeskey"], 128)?;
     let mut url = Url::parse(text(&file["url"], 8192)?).map_err(lost)?;
+    let proxy = core_domain::outbound::ProxyConfig::from_env();
     for _ in 0..=5 {
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
             return Err(CoreError::Forbidden);
@@ -285,6 +286,9 @@ pub async fn download(file: &Value) -> Result<File> {
             .host_str()
             .ok_or(CoreError::Invalid)?
             .trim_matches(['[', ']']);
+        if core_domain::domains::models::network::private_name(host) {
+            return Err(CoreError::Forbidden);
+        }
         let addresses: Vec<_> = tokio::net::lookup_host((host, url.port().unwrap_or(443)))
             .await
             .map_err(lost)?
@@ -292,12 +296,12 @@ pub async fn download(file: &Value) -> Result<File> {
         if addresses.is_empty() || !addresses.iter().all(|addr| public(addr.ip())) {
             return Err(CoreError::Forbidden);
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(host, &addresses)
-            .build()
-            .map_err(lost)?;
+        let builder = if let Some(proxy_url) = proxy.proxy_for(&url) {
+            core_domain::outbound::client_builder_for_proxy(proxy_url)?
+        } else {
+            core_domain::outbound::direct_client_builder().resolve_to_addrs(host, &addresses)
+        };
+        let client = builder.build().map_err(lost)?;
         let mut r = client.get(url.clone()).send().await.map_err(lost)?;
         let h = |k: &str| {
             r.headers()

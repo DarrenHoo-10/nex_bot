@@ -97,10 +97,7 @@ impl Oss {
             id,
             secret: Zeroizing::new(secret),
             prefix: format!("nexbot/attachments/v1/{}/", hash(core)),
-            client: Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
+            client: core_domain::outbound::client_builder()
                 .timeout(Duration::from_secs(60))
                 .build()
                 .map_err(|_| transport())?,

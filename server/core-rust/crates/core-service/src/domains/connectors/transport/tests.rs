@@ -198,7 +198,7 @@ async fn checked_dns_is_pinned_when_the_next_answer_changes() {
     for (mode, path, count) in [("http", "/mcp", 5), ("sse", "/sse", 5)] {
         let server = Fixture::start("fixture-key", "").await;
         let dns = Arc::new(ChangedDns::default());
-        let http = Http(dns.clone());
+        let http = Http::with_resolver(dns.clone());
         let Completion::Value(value) = server.probe(&http, path, mode).await else {
             panic!("probe failed: {mode}")
         };
@@ -269,7 +269,7 @@ async fn an_unpinned_name_cannot_fall_back_to_dns() {
     let remote = Fixture::start("", "").await;
     let mut checked = Url::parse(&remote.url).unwrap();
     checked.set_host(Some("approved.invalid")).unwrap();
-    let http = Http(Arc::new(ChangedDns::default()));
+    let http = Http::with_resolver(Arc::new(ChangedDns::default()));
     let client = http
         .pinned(&checked, &[IpAddr::from([127, 0, 0, 1])])
         .unwrap();
@@ -279,7 +279,7 @@ async fn an_unpinned_name_cannot_fall_back_to_dns() {
         .await
         .expect_err("unlisted host");
     assert!(matches!(network(error), CoreError::Invalid));
-    assert_eq!(http.0.lookups.load(Ordering::SeqCst), 0);
+    assert_eq!(http.resolver.lookups.load(Ordering::SeqCst), 0);
     assert_eq!(remote.count(), 0);
 }
 
@@ -314,4 +314,75 @@ async fn pinned_client_does_not_reuse_idle_connections() {
     tokio::task::yield_now().await;
     assert_ne!(first, peer().await);
     server.abort();
+}
+
+#[tokio::test]
+async fn proxied_connector_routes_via_proxy_and_preserves_vetted_checks() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy = core_domain::outbound::ProxyConfig::from_parts(
+        Some(&format!("http://{proxy_addr}")),
+        Some(&format!("http://{proxy_addr}")),
+        Some("direct.example.test"),
+    );
+    let http = Http::with_proxy(Arc::new(SystemDns), proxy);
+
+    // Even with a proxy configured, empty or mismatched literal IP sets are rejected.
+    let target = Url::parse("http://mcp.example.test/rpc").unwrap();
+    assert!(http.client_for_vetted(&target, &[]).is_err());
+    assert!(
+        http.client_for_vetted(
+            &Url::parse("http://93.184.216.34/rpc").unwrap(),
+            &[IpAddr::from([1, 1, 1, 1])]
+        )
+        .is_err()
+    );
+
+    // Non-NO_PROXY vetted external URL routes through the configured HTTP proxy.
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = proxy_listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            req.starts_with("GET http://mcp.example.test/rpc HTTP/1.1"),
+            "unexpected proxy request: {req}"
+        );
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            )
+            .await
+            .unwrap();
+    });
+    let reply = http
+        .send_pinned(
+            target,
+            &[IpAddr::from([93, 184, 216, 34])],
+            provider::Request {
+                method: "GET",
+                url: "http://mcp.example.test/rpc".into(),
+                headers: json!({}),
+                body: Value::Null,
+                limit: 1024,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, json!({"ok": true}));
+    server.await.unwrap();
+
+    // NO_PROXY host stays on the direct pinned path (RejectDns blocks unpinned names).
+    let direct_target = Url::parse("http://direct.example.test/rpc").unwrap();
+    let direct_client = http
+        .client_for_vetted(&direct_target, &[IpAddr::from([127, 0, 0, 1])])
+        .unwrap();
+    let err = direct_client
+        .get("http://other.example.test/rpc")
+        .send()
+        .await
+        .expect_err("direct pinned client must reject unpinned hostname");
+    assert!(matches!(network(err), CoreError::Invalid));
 }

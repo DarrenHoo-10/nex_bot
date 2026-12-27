@@ -141,6 +141,19 @@ impl Runner for Supervisor {
                 cmd.env(key, home.path());
             }
             cmd.env("PI_CODING_AGENT_DIR", home.path().join("pi"));
+            for key in [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "NO_PROXY",
+                "no_proxy",
+                "NODE_USE_ENV_PROXY",
+            ] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
+            }
             #[cfg(windows)]
             if let Some(root) = std::env::var_os("SystemRoot") {
                 cmd.env("SystemRoot", root);

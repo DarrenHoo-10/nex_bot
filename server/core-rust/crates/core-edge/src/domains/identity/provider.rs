@@ -311,15 +311,19 @@ pub struct ProviderClient {
 }
 impl ProviderClient {
     pub fn new(secret: Option<&[u8]>) -> Result<Self> {
-        Ok(Self {
-            base: ISSUER.into(),
-            client: Client::builder()
-                .retry(reqwest::retry::never())
-                .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
+        Self::with_client(
+            ISSUER.into(),
+            core_domain::outbound::client_builder()
                 .timeout(Duration::from_secs(5))
                 .build()
                 .map_err(|_| CoreError::Internal)?,
+            secret,
+        )
+    }
+    fn with_client(base: String, client: Client, secret: Option<&[u8]>) -> Result<Self> {
+        Ok(Self {
+            base,
+            client,
             secret: secret
                 .filter(|s| !s.is_empty())
                 .map(|s| hmac::Key::new(hmac::HMAC_SHA256, s)),
@@ -336,9 +340,14 @@ impl ProviderClient {
         if !addr.ip().is_loopback() || addr.port() == 0 {
             return Err(CoreError::Invalid);
         }
-        let mut client = Self::new(secret)?;
-        client.base = format!("http://{addr}");
-        Ok(client)
+        Self::with_client(
+            format!("http://{addr}"),
+            core_domain::outbound::direct_client_builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|_| CoreError::Internal)?,
+            secret,
+        )
     }
     pub fn attested(&self) -> bool {
         self.secret.is_some()

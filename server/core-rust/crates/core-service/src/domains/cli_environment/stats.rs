@@ -160,18 +160,18 @@ impl Client {
         if secret.is_empty() {
             return Err(CoreError::Invalid);
         }
-        let mut builder = reqwest::ClientBuilder::new()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(8));
-        if !connect.is_empty() {
+        let builder = if !connect.is_empty() {
             let host = url.host_str().ok_or(CoreError::Invalid)?;
             let addr = std::net::SocketAddr::new(
                 connect.parse().map_err(|_| CoreError::Invalid)?,
                 url.port_or_known_default().ok_or(CoreError::Invalid)?,
             );
-            builder = builder.no_proxy().resolve(host, addr);
-        }
+            core_domain::outbound::direct_client_builder()
+                .timeout(Duration::from_secs(8))
+                .resolve(host, addr)
+        } else {
+            core_domain::outbound::client_builder().timeout(Duration::from_secs(8))
+        };
         let base = base.trim_end_matches('/').to_owned();
         Ok(Self {
             http: builder.build().map_err(|_| CoreError::Internal)?,

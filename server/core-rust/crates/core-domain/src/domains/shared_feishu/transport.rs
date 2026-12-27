@@ -158,10 +158,8 @@ impl Credentials {
     }
 }
 pub fn client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::outbound::client_builder()
         .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
         .build()
         .map_err(|_| CoreError::Internal)
 }

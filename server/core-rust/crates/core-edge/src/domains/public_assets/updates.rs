@@ -246,10 +246,9 @@ impl Downloads {
     }
 
     pub fn new(mirror: Option<Mirror>) -> Result<Self> {
-        let client = Client::builder()
+        let client = core_domain::outbound::client_builder()
             .timeout(Duration::from_secs(8))
             .user_agent("NexBot-Core")
-            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| CoreError::Internal)?;
         Ok(Self {
