@@ -14,6 +14,7 @@ use std::{
 };
 use url::Url;
 pub const ISSUER: &str = "https://user.nexorai.com.cn";
+pub const EMAIL_CONTINUE: &str = "/v1/nexbot/email/continue";
 pub const CODE: &str = "/v1/nexbot/register/code";
 pub const REGISTER: &str = "/v1/nexbot/register";
 pub const SMS: &str = "/v1/nexbot/sms/code";
@@ -50,6 +51,41 @@ fn failure(path: &str, s: u16, code: &str) -> CoreError {
     let unavailable = error(503, "用户中心暂时不可用，请稍后重试");
     if matches!(path, "/v1/nexbot/session" | "/v1/session") && s != 401 {
         return unavailable;
+    }
+    if path == EMAIL_CONTINUE {
+        return match s {
+            400 => error(400, "请输入有效的邮箱地址"),
+            429 => error(429, "验证码发送太频繁，请稍后再试"),
+            404 => CoreError::Identity {
+                status: 503,
+                message: "邮箱注册暂未开放".into(),
+                code: Some("email_continue_unavailable"),
+            },
+            403 if matches!(
+                code,
+                "client_attestation_required" | "invalid_invite" | "invite_required"
+            ) =>
+            {
+                CoreError::Identity {
+                    status: 503,
+                    message: "邮箱注册暂未开放".into(),
+                    code: Some("email_continue_unavailable"),
+                }
+            }
+            409 if code == "invite_required" => CoreError::Identity {
+                status: 503,
+                message: "邮箱注册暂未开放".into(),
+                code: Some("email_continue_unavailable"),
+            },
+            503 if code == "registration_unavailable" => CoreError::Identity {
+                status: 503,
+                message: "邮箱注册暂未开放".into(),
+                code: Some("email_continue_unavailable"),
+            },
+            503 if code == "email_unavailable" => error(503, "邮件暂时无法发送，请稍后重试"),
+            503 => unavailable,
+            _ => error(502, "用户中心服务异常，请稍后重试"),
+        };
     }
     if matches!(path, CODE | REGISTER) {
         if matches!(
@@ -263,6 +299,67 @@ fn user(v: &Value) -> Result<User> {
         is_internal: u["isInternal"] == true,
     })
 }
+struct Attestation {
+    ip: String,
+    timestamp: String,
+    signature: String,
+    body: Option<(String, String)>,
+}
+
+fn client_attestation(
+    key: &hmac::Key,
+    method: &str,
+    route: &str,
+    ip: IpAddr,
+    at_ms: i64,
+) -> Attestation {
+    let ip = ip.to_canonical().to_string();
+    let timestamp = at_ms.div_euclid(1000).to_string();
+    let msg = format!("nexbot-client-v1\n{method}\n{route}\n{ip}\n{timestamp}");
+    let signature = URL_SAFE_NO_PAD.encode(hmac::sign(key, msg.as_bytes()));
+    Attestation {
+        ip,
+        timestamp,
+        signature,
+        body: None,
+    }
+}
+
+fn client_body_attestation(
+    key: &hmac::Key,
+    method: &str,
+    route: &str,
+    ip: IpAddr,
+    body: &[u8],
+    at_ms: i64,
+    nonce: &str,
+) -> Attestation {
+    let mut base = client_attestation(key, method, route, ip, at_ms);
+    let body_hash = hex(&sha(body));
+    let body_msg = format!(
+        "nexbot-body-v1\n{method}\n{route}\n{}\n{}\n{nonce}\n{body_hash}",
+        base.ip, base.timestamp
+    );
+    let body_signature = URL_SAFE_NO_PAD.encode(hmac::sign(key, body_msg.as_bytes()));
+    base.body = Some((nonce.to_owned(), body_signature));
+    base
+}
+
+fn resend_after(v: &Value) -> i64 {
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.is_finite() && f.fract() == 0.0 && (1.0..=600.0).contains(f))
+                    .map(|f| f as i64)
+            })
+            .filter(|n| (1..=600).contains(n))
+            .unwrap_or(60),
+        _ => 60,
+    }
+}
+
 pub enum Verified {
     Session(Upstream),
     Choice(Choice),
@@ -334,24 +431,33 @@ impl ProviderClient {
     ) -> Result<(u16, HeaderMap, Value)> {
         let url = format!("{}{path}", self.base);
         let mut r = if let Some(data) = data {
+            let body = serde_json::to_vec(data).map_err(|_| {
+                *rejected = true;
+                CoreError::Invalid
+            })?;
             let mut r = self
                 .client
                 .post(url)
                 .header("origin", &self.base)
-                .json(data);
+                .header("content-type", "application/json");
             if let (Some(key), Some(ip)) = (&self.secret, ip) {
-                let ip = ip.to_canonical();
-                let timestamp = now() / 1000;
-                let msg = format!("nexbot-client-v1\nPOST\n{path}\n{ip}\n{timestamp}");
+                let att = if path == EMAIL_CONTINUE {
+                    let nonce = hex(&random::<16>().inspect_err(|_| *rejected = true)?);
+                    client_body_attestation(key, "POST", path, ip, &body, now(), &nonce)
+                } else {
+                    client_attestation(key, "POST", path, ip, now())
+                };
                 r = r
-                    .header("X-NexBot-Client-IP", ip.to_string())
-                    .header("X-NexBot-Client-Timestamp", timestamp.to_string())
-                    .header(
-                        "X-NexBot-Client-Signature",
-                        URL_SAFE_NO_PAD.encode(hmac::sign(key, msg.as_bytes())),
-                    );
+                    .header("X-NexBot-Client-IP", att.ip)
+                    .header("X-NexBot-Client-Timestamp", att.timestamp)
+                    .header("X-NexBot-Client-Signature", att.signature);
+                if let Some((nonce, body_sig)) = att.body {
+                    r = r
+                        .header("X-NexBot-Client-Nonce", nonce)
+                        .header("X-NexBot-Client-Body-Signature", body_sig);
+                }
             }
-            r
+            r.body(body)
         } else {
             self.client.get(url)
         };
@@ -384,6 +490,7 @@ impl ProviderClient {
                             | EXCHANGE
                             | PASSWORD
                             | APPLE
+                            | EMAIL_CONTINUE
                             | REGISTER
                             | CODE
                             | "/v1/login"
@@ -594,11 +701,13 @@ impl ProviderClient {
             }
         }
         let (status, _, v) = self.request(path, Some(data), session, ip).await?;
-        let resend = v["resendAfterSeconds"]
-            .as_i64()
-            .filter(|n| (1..=600).contains(n))
-            .unwrap_or(60);
+        let resend = resend_after(&v["resendAfterSeconds"]);
         match path {
+            EMAIL_CONTINUE if v["status"] == "login" => Ok(json!({"status":"login"})),
+            EMAIL_CONTINUE if v["status"] == "register" => {
+                Ok(json!({"status":"register","resendAfterSeconds":resend}))
+            }
+            EMAIL_CONTINUE => Err(error(502, "用户中心返回了无效的邮箱验证结果")),
             CODE if v["status"] == "accepted" => Ok(json!({"status":"accepted"})),
             REGISTER if v["status"] == "registered" => Ok(json!({"status":"registered"})),
             REGISTER => Err(registration_uncertain()),
@@ -764,6 +873,198 @@ mod tests {
             if expected == 503 {
                 assert_eq!(response.code, Some("identity_unavailable"))
             }
+        }
+    }
+
+    #[test]
+    fn email_continue_failure_codes_and_public_wording() {
+        for (status, code, expected, wording, expected_code) in [
+            (400, "", 400, "请输入有效的邮箱地址", None),
+            (400, "invalid_request", 400, "请输入有效的邮箱地址", None),
+            (429, "", 429, "验证码发送太频繁，请稍后再试", None),
+            (
+                429,
+                "registration_unavailable",
+                429,
+                "验证码发送太频繁，请稍后再试",
+                None,
+            ),
+            (
+                404,
+                "",
+                503,
+                "邮箱注册暂未开放",
+                Some("email_continue_unavailable"),
+            ),
+            (
+                403,
+                "client_attestation_required",
+                503,
+                "邮箱注册暂未开放",
+                Some("email_continue_unavailable"),
+            ),
+            (
+                403,
+                "invalid_invite",
+                503,
+                "邮箱注册暂未开放",
+                Some("email_continue_unavailable"),
+            ),
+            (
+                403,
+                "invite_required",
+                503,
+                "邮箱注册暂未开放",
+                Some("email_continue_unavailable"),
+            ),
+            (
+                409,
+                "invite_required",
+                503,
+                "邮箱注册暂未开放",
+                Some("email_continue_unavailable"),
+            ),
+            (
+                503,
+                "registration_unavailable",
+                503,
+                "邮箱注册暂未开放",
+                Some("email_continue_unavailable"),
+            ),
+            (
+                503,
+                "email_unavailable",
+                503,
+                "邮件暂时无法发送，请稍后重试",
+                Some("identity_unavailable"),
+            ),
+            (
+                503,
+                "service_busy",
+                503,
+                "用户中心暂时不可用，请稍后重试",
+                Some("identity_unavailable"),
+            ),
+            (
+                503,
+                "",
+                503,
+                "用户中心暂时不可用，请稍后重试",
+                Some("identity_unavailable"),
+            ),
+            (
+                403,
+                "origin_rejected",
+                502,
+                "用户中心服务异常，请稍后重试",
+                None,
+            ),
+            (403, "", 502, "用户中心服务异常，请稍后重试", None),
+            (409, "exists", 502, "用户中心服务异常，请稍后重试", None),
+            (
+                500,
+                "internal_error",
+                502,
+                "用户中心服务异常，请稍后重试",
+                None,
+            ),
+            (
+                500,
+                "registration_unavailable",
+                502,
+                "用户中心服务异常，请稍后重试",
+                None,
+            ),
+            (
+                502,
+                "bad_gateway",
+                502,
+                "用户中心服务异常，请稍后重试",
+                None,
+            ),
+            (
+                504,
+                "gateway_timeout",
+                502,
+                "用户中心服务异常，请稍后重试",
+                None,
+            ),
+        ] {
+            let response = failure(EMAIL_CONTINUE, status, code).public();
+            assert_eq!(response.status, expected, "status={status} code={code}");
+            assert_eq!(response.message, wording, "status={status} code={code}");
+            assert_eq!(response.code, expected_code, "status={status} code={code}");
+        }
+    }
+
+    #[test]
+    fn client_body_attestation_matches_legacy_vectors() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"0123456789abcdef0123456789abcdef");
+        let at_ms = 1_766_800_000_987;
+        let nonce = "00112233445566778899aabbccddeeff";
+        let ipv4_body = br#"{"email":"freshuser@example.test"}"#;
+
+        for raw_ip in ["10.0.40.2", "::ffff:10.0.40.2"] {
+            let ip: IpAddr = raw_ip.parse().unwrap();
+            let base = client_attestation(&key, "POST", EMAIL_CONTINUE, ip, at_ms);
+            assert_eq!(base.ip, "10.0.40.2");
+            assert_eq!(base.timestamp, "1766800000");
+            assert_eq!(
+                base.signature,
+                "2JvUQl5ccXz9lLqXEHeRb_JtqoXfpohkfGD3TLPnTHA"
+            );
+            assert!(base.body.is_none());
+
+            let att =
+                client_body_attestation(&key, "POST", EMAIL_CONTINUE, ip, ipv4_body, at_ms, nonce);
+            assert_eq!(att.ip, "10.0.40.2");
+            assert_eq!(att.timestamp, "1766800000");
+            assert_eq!(att.signature, "2JvUQl5ccXz9lLqXEHeRb_JtqoXfpohkfGD3TLPnTHA");
+            assert_eq!(
+                att.body,
+                Some((
+                    nonce.to_owned(),
+                    "0GB2t9zxydzic_53RFduMnqGBBBBuMJMXlSD85W2LEk".to_owned(),
+                ))
+            );
+        }
+
+        let ipv6: IpAddr = "2001:0db8:0000:0000:0000:0000:0000:0001".parse().unwrap();
+        let utf8_body = "{\"email\":\"user@example.test\",\"note\":\"中文\"}".as_bytes();
+        let att6 =
+            client_body_attestation(&key, "POST", EMAIL_CONTINUE, ipv6, utf8_body, at_ms, nonce);
+        assert_eq!(att6.ip, "2001:db8::1");
+        assert_eq!(att6.timestamp, "1766800000");
+        assert_eq!(
+            att6.signature,
+            "1JFq3QsfhZQ5GtBP666DDJfk9vBed9TWBxUIe5bCYVI"
+        );
+        assert_eq!(
+            att6.body,
+            Some((
+                nonce.to_owned(),
+                "73h1CfcT9zDWmn_85e9sEFDFhos3qRAVXAPhpnsmDVI".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn resend_after_clamps_to_safe_integer_bounds() {
+        for (input, expected) in [
+            (json!(1), 1),
+            (json!(120), 120),
+            (json!(600), 600),
+            (json!(120.0), 120),
+            (json!(0), 60),
+            (json!(-5), 60),
+            (json!(601), 60),
+            (json!(120.5), 60),
+            (json!("invalid"), 60),
+            (json!(null), 60),
+            (json!(true), 60),
+            (json!({}), 60),
+        ] {
+            assert_eq!(resend_after(&input), expected, "input={input}");
         }
     }
 }
