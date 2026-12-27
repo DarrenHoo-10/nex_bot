@@ -266,6 +266,14 @@ impl Dependencies<PgWrite> for Workspace {
             Ok(())
         })
     }
+    fn start_tool<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+        key: &'a EffectKey,
+    ) -> Pending<'a, ()> {
+        Box::pin(self.start_approved_tool(tx, op, key))
+    }
     fn local<'a>(
         &'a self,
         tx: &'a mut PgWrite,

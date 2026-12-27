@@ -24,6 +24,7 @@ pub enum ToolGate {
 }
 #[derive(Clone, Copy)]
 pub struct ToolRule {
+    pub remote: bool,
     pub scope: ToolScope,
     pub gate: ToolGate,
 }
@@ -104,30 +105,46 @@ impl Workspace {
         origin: Origin,
         source: Source,
     ) -> Result<Grants> {
-        let row:Option<(Value,)>=get!(tx,"SELECT p.policy_json::jsonb FROM app.bot_policies p JOIN app.bots b ON (b.wid,b.id)=(p.wid,p.bot_id)
+        // Legacy policyTools grants the catalog to every active local bot.
+        // A stored tools list predates later universal capabilities.
+        let active:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.bot_policies p JOIN app.bots b ON (b.wid,b.id,b.workspace_id,b.owner_user_id)=(p.wid,p.bot_id,p.workspace_id,p.owner_user_id)
           WHERE p.wid=app.current_wid() AND p.bot_id=$1 AND b.status='active' AND p.owner_user_id='local-owner' AND p.workspace_id='personal'
-          AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(p.wid,p.bot_id))",bot);
+          AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(p.wid,p.bot_id)))",bot);
         let mut allowed = vec![];
-        if let Some((policy,)) = row
-            && task.is_some()
+        let mut phone = false;
+        if let Some(task) = task
+            && active
         {
-            let names = policy["tools"].as_array();
             for name in catalog::actions()? {
-                if source.permits(origin, name)
-                    && self.tools.rule(name).is_some()
-                    && (policy["inheritDefaults"] == true
-                        || names.is_some_and(|a| a.iter().any(|v| v == name)))
-                {
+                if source.permits(origin, name) && self.tools.rule(name).is_some() {
                     allowed.push(name.to_string())
                 }
+            }
+            if source.owner() {
+                phone=val!(tx,"WITH input AS (
+                    SELECT t.wid,t.authorized_session_id AS auth,i.sender_session_id AS sender,i.content_json::jsonb AS body
+                    FROM app.tasks t JOIN app.conversation_inputs i
+                    ON (i.wid,i.task_id,i.bot_id,i.conversation_id)=(t.wid,t.id,t.bot_id,t.conversation_id)
+                    WHERE t.wid=app.current_wid() AND t.id=$1 AND i.status='accepted'
+                    ORDER BY i.input_seq DESC LIMIT 1)
+                  SELECT EXISTS(SELECT FROM input i WHERE i.body->>'role' IS DISTINCT FROM 'system'
+                    AND NOT EXISTS(SELECT FROM unnest(ARRAY[i.auth,i.sender]) AS session(id)
+                      WHERE NOT EXISTS(SELECT FROM app.user_sessions s JOIN app.client_sessions c
+                        ON (c.wid,c.session_id)=(s.wid,s.id)
+                        JOIN app.memberships m ON (m.wid,m.workspace_id,m.user_id)=(s.wid,s.workspace_id,s.user_id)
+                        JOIN app.users u ON (u.wid,u.id)=(s.wid,s.user_id)
+                        WHERE s.wid=i.wid AND s.id=session.id AND s.workspace_id='personal' AND s.user_id='local-owner'
+                          AND s.protocol='native-v1' AND s.revoked_at IS NULL AND s.expires_at>$2
+                          AND u.status='active' AND m.status='active' AND btrim(c.name)<>''
+                          AND NOT EXISTS(SELECT FROM app.stock_finance_sessions f WHERE (f.wid,f.session_id)=(s.wid,s.id)))))",task,now());
             }
         }
         Ok(Grants {
             source,
             allowed,
             origin,
-            phone: false,
-            avatar: origin == Origin::Owner,
+            phone,
+            avatar: source.owner(),
         })
     }
     async fn subject<M: Send>(&self, tx: &mut PgTx<M>, task: &str) -> Result<Subject> {
@@ -254,8 +271,7 @@ impl Workspace {
                         && rule.gate == ToolGate::Standard
                         && catalog::missing(action, &intent.arguments)?.is_none()
                     {
-                        let facts =
-                            approval_facts(&s, action, &args, "", local_version.unwrap_or(0));
+                        let facts = approval_facts(&s, action, &args, "", local_version);
                         remembered = tx.approval_rule(&facts).await?;
                     }
                     gate = if approval && remembered.is_none() {
@@ -360,7 +376,7 @@ impl Workspace {
                         &op.action,
                         &json!(op.args),
                         &op.hash,
-                        0,
+                        snapshot["localVersion"].as_i64(),
                     ))
                     .await?
                     .as_deref()
@@ -369,8 +385,17 @@ impl Workspace {
                     return Err(CoreError::Forbidden);
                 }
             } else {
-                let approved:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.approvals WHERE tool_call_id=$1 AND argument_hash=$2 AND bot_policy_version=$3
-                   AND ((status='approved' AND expires_at>$4) OR (status='consumed' AND EXISTS(SELECT FROM app.tool_calls WHERE id=$1 AND status='executing'))))",&op.call_id,&op.hash,s.version,now());
+                // Only the same effect may reuse approval, and only after a
+                // definite NotExecuted returned a read-only call to ready.
+                let approved:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.approvals a
+                    JOIN app.tool_calls c ON (c.wid,c.id)=(a.wid,a.tool_call_id)
+                    JOIN app.outbox o ON (o.wid,o.effect_key)=(c.wid,c.effect_key) AND o.payload_ref=c.id AND o.kind=$6
+                    WHERE a.wid=app.current_wid() AND a.tool_call_id=$1 AND a.argument_hash=$2 AND a.bot_policy_version=$3
+                    AND ((a.status='approved' AND a.expires_at>$4)
+                      OR (a.status='consumed' AND a.effect_key=c.effect_key AND
+                        ((c.status='executing' AND o.state='sending') OR
+                         ($5 AND c.status='ready' AND o.state='claimed' AND o.attempts>0)))))",
+                    &op.call_id,&op.hash,s.version,now(),effects::retryable_read(op),TOOLS);
                 if !approved {
                     return Err(CoreError::Forbidden);
                 }
@@ -378,12 +403,55 @@ impl Workspace {
         }
         self.bound_policy(tx, op, false).await
     }
+    pub(super) async fn start_approved_tool(
+        &self,
+        tx: &mut PgWrite,
+        op: &Operation,
+        key: &EffectKey,
+    ) -> Result<()> {
+        let (s, snapshot) = self.inspect_tool(tx, op).await?;
+        if snapshot["requireApproval"] != true || !snapshot["rule"].is_null() {
+            return Ok(());
+        }
+        let rule = self.tools.rule(&op.action).ok_or(CoreError::Forbidden)?;
+        let (device,retry):(bool,bool)=get!(tx,"SELECT c.target_kind='device',
+            o.attempts>1 AND EXISTS(SELECT FROM app.approvals a WHERE (a.wid,a.tool_call_id)=(c.wid,c.id)
+              AND a.status='consumed' AND a.effect_key=o.effect_key AND a.argument_hash=c.argument_hash
+              AND a.bot_policy_version=$3)
+            FROM app.tool_calls c JOIN app.outbox o ON (c.wid,c.effect_key)=(o.wid,o.effect_key)
+            WHERE c.wid=app.current_wid() AND c.id=$1 AND o.effect_key=$2 AND o.kind=$4
+              AND c.status='executing' AND o.state='sending' AND o.payload_ref=c.id",
+            &op.call_id,key.as_str(),s.version,TOOLS).ok_or(CoreError::Forbidden)?;
+        if retry && rule.remote && effects::retryable_read(op) {
+            return Ok(());
+        }
+        let mut facts = approval_facts(
+            &s,
+            &op.action,
+            &json!(op.args),
+            &op.hash,
+            snapshot["localVersion"].as_i64(),
+        );
+        facts.device = device;
+        if facts.local_snapshot.is_some() {
+            facts.local_active = local_grant(tx, &op.target).await?;
+        }
+        let effect = (rule.remote || device).then(|| Effect {
+            wid: tx.context().wid(),
+            key: key.clone(),
+            kind: TOOLS.into(),
+            payload_ref: op.call_id.clone(),
+            due_ms: now(),
+        });
+        tx.consume_approval(&op.call_id, &facts, effect).await
+    }
+
     pub(super) async fn local_tool(
         &self,
         tx: &mut PgWrite,
         op: &Operation,
     ) -> Result<Option<ToolResult>> {
-        let (s, snapshot) = self.inspect_tool(tx, op).await?;
+        let (s, _) = self.inspect_tool(tx, op).await?;
         let args = json!(op.args);
         match tx
             .check_group_tool(&self.bridge(), &op.task, &op.action, &args)
@@ -393,14 +461,6 @@ impl Workspace {
             crate::domains::groups::ToolPermission::ConsentRequired(_) => {
                 return Err(CoreError::Forbidden);
             }
-        }
-        if snapshot["requireApproval"] == true && snapshot["rule"].is_null() {
-            tx.consume_approval(
-                &op.call_id,
-                &approval_facts(&s, &op.action, &args, &op.hash, 0),
-                None,
-            )
-            .await?;
         }
         self.tools
             .local(
@@ -422,7 +482,7 @@ fn approval_facts(
     tool: &str,
     args: &Value,
     hash: &str,
-    resource: i64,
+    local: Option<i64>,
 ) -> approvals::Call {
     approvals::Call {
         bot: s.bot.clone(),
@@ -430,11 +490,11 @@ fn approval_facts(
         args: args.clone(),
         argument_hash: hash.into(),
         policy: s.version,
-        resource,
+        resource: local.unwrap_or(0),
         live: true,
-        device: false,
-        local_snapshot: None,
-        local_active: None,
+        device: local.is_some(),
+        local_snapshot: local,
+        local_active: local,
         mismatch: false,
         remember_disabled: matches!(tool, "plan.propose" | "user.avatar"),
     }
@@ -461,7 +521,9 @@ impl Workspace {
             } else {
                 None
             };
-            if local_snapshot != local_active {
+            if local_snapshot != local_active
+                || f["resourceVersion"].as_i64() != Some(local_snapshot.unwrap_or(0))
+            {
                 return Err(CoreError::Forbidden);
             }
             let remember_disabled = f["rememberDisabled"] == true;
@@ -475,7 +537,7 @@ impl Workspace {
                 local_snapshot,
                 remember_disabled,
                 mismatch: f["secretOriginMismatch"] == true,
-                phone_allowed: s.private,
+                phone_allowed: s.private && s.grants.phone,
             })
         })
     }

@@ -185,6 +185,14 @@ impl Dependencies<PgWrite> for Fake {
     fn approval<'a>(&'a self, tx: &'a mut PgWrite, op: &'a Operation) -> Pending<'a, ()> {
         Box::pin(async move { Ok(()) })
     }
+    fn start_tool<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+        key: &'a core_domain::access::EffectKey,
+    ) -> Pending<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {
         Box::pin(async move { Ok(Dispatch::Unknown) })
     }
@@ -250,10 +258,13 @@ INSERT INTO app.runtime_input_deliveries(wid,input_id,workspace_id,owner_user_id
  VALUES(app.current_wid(),'i','personal','fixture','b','c','r','prompt','pending',100);
 ";
 async fn driver(db: &Database) -> Driver {
+    seeded_driver(db, FIXTURE).await
+}
+async fn seeded_driver(db: &Database, seed: &str) -> Driver {
     let store = db.store().await;
     let ctx = workspace(db.wid, 1).0;
     let fence = ctx.claim(&store, &call()).await.unwrap();
-    db.seed(&store, &ctx, &fence, FIXTURE).await;
+    db.seed(&store, &ctx, &fence, seed).await;
     let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|d| d.join(if cfg!(windows) { "node.exe" } else { "node" }))
         .find(|p| p.is_file())
@@ -436,6 +447,14 @@ async fn usage_is_single_and_superseded_generation_cannot_commit() {
 }
 
 async fn proposal(d: &Driver, action: &str) -> (Run, Intent) {
+    proposal_args(
+        d,
+        json!({"action":action,"deviceId":"d","command":"fixture","path":"."}),
+    )
+    .await
+}
+async fn proposal_args(d: &Driver, args: Value) -> (Run, Intent) {
+    let action = args["action"].as_str().unwrap();
     let (run, start) = d.claim(false).await;
     let mut read = d.store.read(&d.ctx).await.unwrap();
     let mut history = read.load_run(&run, start).await.unwrap().history;
@@ -444,10 +463,7 @@ async fn proposal(d: &Driver, action: &str) -> (Run, Intent) {
         call_id: "call".into(),
         provider_id: "provider".into(),
         name: "broker".into(),
-        arguments: json!({"action":action,"deviceId":"d","command":"fixture","path":"."})
-            .as_object()
-            .unwrap()
-            .clone(),
+        arguments: args.as_object().unwrap().clone(),
     };
     history.events = vec![SessionEvent {
         conversation_id: "c".into(),
@@ -1538,3 +1554,7 @@ async fn job_and_group_permissions_follow_the_locked_source_not_the_owner_link_a
         }
     }).await;
 }
+
+#[cfg(feature = "local-compose")]
+#[path = "broker_tests.rs"]
+mod broker;
