@@ -649,6 +649,7 @@ impl Hub {
     ) -> Result<()> {
         let (d, _) = split(key)?;
         let mut parts = Fragments::default();
+        let mut awaiting_reset = [false; 2];
         while let Some(mut v) = rx.recv().await {
             let _permit = slots.acquire().await.map_err(|_| CoreError::Busy)?;
             if !self.current(d, socket) {
@@ -675,16 +676,28 @@ impl Hub {
                 continue;
             }
             let result = if v["type"] == "cli.items" {
-                self.persist_history(d, socket, key, v).await
+                let view = usize::from(v["view"] == "conversation");
+                if awaiting_reset[view] && v["reset"] != true {
+                    continue;
+                }
+                let result = self.persist_history(d, socket, key, v).await;
+                if matches!(result, Err(CoreError::Busy | CoreError::Timeout)) {
+                    // Never let a delta stand in for a lost snapshot. Request a
+                    // fresh reset on the same socket without an epoch floor.
+                    awaiting_reset[view] = true;
+                    if self.current(d, socket) {
+                        self.watch_socket(key, socket, None)?;
+                    }
+                    continue;
+                }
+                if result.is_ok() {
+                    awaiting_reset[view] = false;
+                }
+                result
             } else {
-                retry_busy!(self.ingest(d, socket, key, &v))
+                self.retry_connected(d, socket, None, || self.ingest(d, socket, key, &v))
+                    .await
             };
-            if matches!(result, Err(CoreError::Busy | CoreError::Timeout)) {
-                // A congested store is not a socket failure. The next
-                // snapshot can repair this lane without a device-wide resync.
-                eprintln!("CLI history update deferred under database pressure");
-                continue;
-            }
             self.frame_result(result)?;
         }
         Ok(())
@@ -724,16 +737,19 @@ impl Hub {
             if !self.current(d, socket) {
                 return Ok(());
             }
-            let accepted = retry_busy!(async {
-                let mut tx = self.write(job, &self.call()).await?;
-                tx.cli_connected(d, socket).await?;
-                let accepted = tx.cli_history_batch(key, &prepared, index, epoch).await?;
-                if accepted.is_none() || !self.current(d, socket) {
-                    return Ok(None);
-                }
-                tx.commit().await?;
-                Ok(accepted)
-            })?;
+            let until = Instant::now() + Duration::from_secs(8);
+            let accepted = self
+                .retry_connected(d, socket, Some(until), || async {
+                    let mut tx = self.write(job, &self.call()).await?;
+                    tx.cli_connected(d, socket).await?;
+                    let accepted = tx.cli_history_batch(key, &prepared, index, epoch).await?;
+                    if accepted.is_none() || !self.current(d, socket) {
+                        return Ok(None);
+                    }
+                    tx.commit().await?;
+                    Ok(accepted)
+                })
+                .await?;
             if accepted.is_none() {
                 return Ok(());
             }
@@ -749,7 +765,7 @@ impl Hub {
                         .as_str()
                         .is_some_and(|s| !s.is_empty())
             }) {
-                retry_busy!(async {
+                self.retry_connected(d, socket, None, || async {
                     let mut tx = self.write_workflow(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     tx.cli_confirm_items(key, items, &self.0.cipher).await?;
@@ -757,7 +773,8 @@ impl Hub {
                         tx.commit().await?;
                     }
                     Ok(())
-                })?;
+                })
+                .await?;
                 let _ = self.publish_queue(key).await;
             }
         }

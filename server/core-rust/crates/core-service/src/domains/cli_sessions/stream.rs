@@ -186,12 +186,21 @@ impl Hub {
         }
     }
     pub(super) fn watch_key(&self, key: &str, epoch: Option<i64>) -> Result<()> {
+        let (d, _) = split(key)?;
+        let socket = self.links()?.get(d).map(|l| l.socket);
+        if let Some(socket) = socket {
+            self.watch_socket(key, socket, epoch)?;
+        }
+        Ok(())
+    }
+    pub(super) fn watch_socket(&self, key: &str, socket: Uuid, epoch: Option<i64>) -> Result<()> {
         let (d, r) = split(key)?;
         let target = self
             .links()?
             .get(d)
-            .map(|l| (l.socket, l.cap.has("conversation")));
-        if let Some((socket, conversation)) = target {
+            .filter(|l| l.socket == socket)
+            .map(|l| l.cap.has("conversation"));
+        if let Some(conversation) = target {
             let mut args = json!({"ref":r});
             if let Some(n) = epoch {
                 args["epochFloor"] = json!(n)
