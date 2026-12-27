@@ -263,7 +263,9 @@ impl Hub {
                 recheck()?;
                 tx.commit().await?;
                 if !self.links()?.get(device).is_some_and(|l| l.ready) {
-                    self.0.ext.wake(ctx, id, device, &call).await?;
+                    // The locked team intent and caller generation were verified
+                    // above. Only the workspace job may wake the destination.
+                    self.0.ext.wake(&self.0.job, id, device, &call).await?;
                     loop {
                         call.check()?;
                         if self.links()?.get(device).is_some_and(|l| l.ready) {

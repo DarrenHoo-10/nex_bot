@@ -179,6 +179,7 @@ enum End {
     Occupied,
     Flows,
     ToolFlow,
+    CliFlow,
     Processes(compare::Peer),
     Compare(compare::Peer),
     Logout,
@@ -446,6 +447,16 @@ async fn scenario(db: Database, end: End) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    if matches!(end, End::CliFlow) {
+        drop((public, internal, workspace));
+        standalone::Programs::new(&db, &dir, &cfg, addr, callback)
+            .await
+            .cli_flow(addr, callback, w, &db, &device)
+            .await;
+        old_server.abort();
+        upstream.abort();
+        return;
+    }
     if matches!(end, End::Flows | End::ToolFlow) {
         let key = std::fs::read(dir.key("workspace")).unwrap();
         let cipher = WorkspaceCipher::from_root(&key, None).unwrap();
@@ -1125,7 +1136,9 @@ async fn scenario(db: Database, end: End) {
     }
     match end {
         End::Collector => {}
-        End::Occupied | End::Processes(_) | End::Flows | End::ToolFlow => unreachable!(),
+        End::Occupied | End::Processes(_) | End::Flows | End::ToolFlow | End::CliFlow => {
+            unreachable!()
+        }
         End::Rotate => {
             // Simulate losing the wake after the receipt was committed. Only
             // the repeated control message should prompt an immediate recheck.

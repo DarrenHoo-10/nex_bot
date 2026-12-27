@@ -75,7 +75,7 @@ pub struct Settings {
     pub vault: VaultKey,
 }
 pub struct Application {
-    pub state: http::AppState,
+    pub state: Arc<http::AppState>,
     pub router: axum::Router,
 }
 const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 21] {
@@ -222,7 +222,7 @@ impl GrantVerifier for JobGrant {
         Ok(v.grant(
             self.target,
             Principal::Job("workspace".into()),
-            Default::default(),
+            ["device.wake".to_owned()].into(),
             self.epoch,
             None,
         ))
@@ -331,6 +331,14 @@ fn unavailable() -> http::UnavailableRoutes {
         "/dcp/v1/connect",
     ] {
         map.remove(&(Method::GET, path));
+    }
+    for path in [
+        "/api/cli-agents/start",
+        "/api/cli-agents/send",
+        "/api/cli-agents/interrupt",
+        "/api/cli-agents/answer",
+    ] {
+        map.remove(&(Method::POST, path));
     }
     map.remove(&(Method::POST, "/api/wecom/toggle"));
     // Lifecycle work requires a complete cleanup and object ownership graph.
@@ -533,8 +541,9 @@ async fn compose(
     let state = state.with_service(domains::teams::BotTeams(Box::new(teams::Inputs(
         ports.bridge(),
     ))));
-    let hub = cli::hub(&state, job.clone())?;
-    let mut gateway = devices::gateway(owner, links.clone(), collector);
+    let delivery = Arc::new(cli::Delivery::default());
+    let hub = cli::hub(&state, job.clone(), delivery.clone())?;
+    let mut gateway = devices::gateway(owner, links.clone(), collector, delivery.clone());
     gateway.ports.cli = Some(Arc::new(hub.clone()));
     sync.push = apple.map(|apple| {
         apple.install(
@@ -604,6 +613,8 @@ async fn compose(
     let router = http::router(&[&routes, &placeholders], state.clone()).merge(
         http::with_request_ids(bridge::router(state.clone(), job, bridge)),
     );
+    let state = Arc::new(state);
+    delivery.bind(&state)?;
     Ok(Application { state, router })
 }
 

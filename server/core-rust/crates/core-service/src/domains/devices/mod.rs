@@ -163,6 +163,8 @@ struct Connection {
 }
 #[derive(Default)]
 struct Live {
+    #[cfg(feature = "local-compose")]
+    cli_identity: Option<(WorkspaceContext, WriteFence)>,
     synced: bool,
     preview: bool,
     cli: bool,

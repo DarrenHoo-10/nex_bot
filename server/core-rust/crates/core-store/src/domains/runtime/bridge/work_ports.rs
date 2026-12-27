@@ -138,44 +138,7 @@ impl TodoServices for Workspace {
         tx: &'a mut PgWrite,
         todo: &'a str,
     ) -> Pending<'a, Option<(Value, String)>> {
-        Box::pin(async move {
-            // Derive provenance from committed receipts and visible attachments,
-            // never from the todo description or a caller-supplied channel ID.
-            let task:Option<(String,)>=get!(tx,"WITH sources AS (
-                SELECT c.task_id,c.created_at,c.bot_id FROM app.todo_tool_receipts r JOIN app.tool_calls c
-                ON (c.wid,c.id,c.argument_hash)=(r.wid,r.call_id,r.argument_hash)
-                WHERE r.wid=app.current_wid() AND r.todo_id=$1 AND c.tool_name='todo.save'
-                UNION ALL SELECT m.task_id,m.created_at,m.bot_id FROM app.todo_attachments a
-                JOIN app.chat_attachments f ON (f.wid,f.id)=(a.wid,a.attachment_id)
-                JOIN app.chat_visible m ON (m.id,m.bot_id)=(f.message_id,f.bot_id)
-                WHERE a.wid=app.current_wid() AND a.todo_id=$1 AND m.role='user')
-                SELECT s.task_id FROM sources s JOIN app.todos t ON t.wid=app.current_wid() AND t.id=$1
-                AND t.owner_user_id='local-owner' AND t.workspace_id='personal' AND t.deleted_at IS NULL AND t.bot_id=s.bot_id
-                WHERE s.task_id IS NOT NULL AND s.created_at>$2 AND NOT EXISTS
-                (SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=s.task_id)
-                ORDER BY s.created_at DESC,s.task_id LIMIT 1",todo,now()-86_400_000);
-            let Some((task,)) = task else { return Ok(None) };
-            let Some(v) = tx.feishu_origin(&task).await? else {
-                return Ok(None);
-            };
-            let chat = v["chat_id"]
-                .as_str()
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-                })
-                .ok_or(CoreError::Invalid)?;
-            let name = if v["chat_type"] == "group" {
-                "飞书群"
-            } else {
-                "飞书私聊"
-            };
-            Ok(Some((
-                json!({"channel":"feishu","chatId":chat,"chatType":v["chat_type"],"messageId":v["message_id"]}),
-                format!("来源通道：{name}（chat_id: {chat}）"),
-            )))
-        })
+        Box::pin(tx.todo_channel_source(todo))
     }
     fn propagate<'a>(
         &'a self,
@@ -223,5 +186,47 @@ impl TodoServices for Workspace {
                 ORDER BY seq DESC LIMIT 5").bind(tool.conversation).bind(tool.bot).bind(now()-300_000).bind(task).fetch_all(tx.connection()).await.map_err(db_error)?;
             Ok((quoted, recent))
         })
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn todo_channel_source(&mut self, todo: &str) -> Result<Option<(Value, String)>> {
+        let tx = self;
+        // Derive provenance from committed receipts and visible attachments,
+        // never from the todo description or a caller-supplied channel ID.
+        let task:Option<(String,)>=get!(tx,"WITH sources AS (
+                SELECT c.task_id,c.created_at,c.bot_id FROM app.todo_tool_receipts r JOIN app.tool_calls c
+                ON (c.wid,c.id,c.argument_hash)=(r.wid,r.call_id,r.argument_hash)
+                WHERE r.wid=app.current_wid() AND r.todo_id=$1 AND c.tool_name='todo.save'
+                UNION ALL SELECT m.task_id,m.created_at,m.bot_id FROM app.todo_attachments a
+                JOIN app.chat_attachments f ON (f.wid,f.id)=(a.wid,a.attachment_id)
+                JOIN app.chat_visible m ON (m.id,m.bot_id)=(f.message_id,f.bot_id)
+                WHERE a.wid=app.current_wid() AND a.todo_id=$1 AND m.role='user')
+                SELECT s.task_id FROM sources s JOIN app.todos t ON t.wid=app.current_wid() AND t.id=$1
+                AND t.owner_user_id='local-owner' AND t.workspace_id='personal' AND t.deleted_at IS NULL AND t.bot_id=s.bot_id
+                WHERE s.task_id IS NOT NULL AND s.created_at>$2 AND NOT EXISTS
+                (SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=s.task_id)
+                ORDER BY s.created_at DESC,s.task_id LIMIT 1",todo,now()-86_400_000);
+        let Some((task,)) = task else { return Ok(None) };
+        let Some(v) = tx.feishu_origin(&task).await? else {
+            return Ok(None);
+        };
+        let chat = v["chat_id"]
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            })
+            .ok_or(CoreError::Invalid)?;
+        let name = if v["chat_type"] == "group" {
+            "飞书群"
+        } else {
+            "飞书私聊"
+        };
+        Ok(Some((
+            json!({"channel":"feishu","chatId":chat,"chatType":v["chat_type"],"messageId":v["message_id"]}),
+            format!("来源通道：{name}（chat_id: {chat}）"),
+        )))
     }
 }

@@ -364,15 +364,19 @@ impl Hub {
         }
         Ok(list)
     }
-    fn dispatch(&self, op: Dispatch, socket: Uuid) -> Result<()> {
-        self.frame(
-            &op.device,
-            socket,
-            json!({"type":"cli.op","opId":op.id,"op":op.op,"args":op.args,"deadlineMs":op.timeout}),
-        )
+    async fn dispatch(&self, op: Dispatch, socket: Uuid) -> Result<()> {
+        let frame =
+            json!({"type":"cli.op","opId":op.id,"op":op.op,"args":op.args,"deadlineMs":op.timeout});
+        #[cfg(test)]
+        if self.0.test_frames.get().is_some() {
+            return self.frame(&op.device, socket, frame);
+        }
+        self.gateway()?
+            .cli_send_confirmed(&op.device, socket, Message::Text(frame.to_string().into()))
+            .await
     }
 
-    /// The producer owns the commit-to-admission interval. Dropping the
+    /// The producer owns the commit-to-flush interval. Dropping the
     /// HTTP future cannot strand a committed reservation in that interval.
     async fn commit_dispatch(
         &self,
@@ -396,20 +400,31 @@ impl Hub {
                 }
                 call.check()?;
                 if !h.current(&op.device, socket) {
-                    return Err(CoreError::Busy);
+                    return Err(CoreError::UnknownEffect);
                 }
-                h.dispatch(op, socket)
+                h.dispatch(op, socket).await.map_err(|error| match error {
+                    CoreError::Forbidden | CoreError::Timeout | CoreError::StaleFence => {
+                        CoreError::UnknownEffect
+                    }
+                    other => other,
+                })
             }
             .await;
             if let Err(error) = result {
-                // Gateway::cli_send errors are definite rejections by try_send.
-                // Once admitted, only the receipt or reconciliation can settle it.
+                // Never release a reservation if the connection disappeared or
+                // the writer could have started. A late receipt can still win.
+                let unknown = error == CoreError::UnknownEffect;
                 retry_busy!(async {
                     let mut tx = h.write(&h.0.job, &h.call()).await?;
                     tx.lock_workflow().await?;
-                    tx.cli_unsent(&id, socket, &h.0.cipher).await?;
+                    if unknown {
+                        tx.cli_write_unknown(&id, socket).await?;
+                    } else {
+                        tx.cli_unsent(&id, socket, &h.0.cipher).await?;
+                    }
                     tx.commit().await
-                })?;
+                })
+                .map_err(|e| if unknown { CoreError::UnknownEffect } else { e })?;
                 h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 return Err(error);
             }

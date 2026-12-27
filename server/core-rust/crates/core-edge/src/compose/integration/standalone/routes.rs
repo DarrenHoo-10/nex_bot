@@ -1,6 +1,7 @@
 //! Compare raw HTTP status on isolated child processes. Only emit a method,
 //! synthetic route and status codes. No URLs, bodies or credentials.
 use super::*;
+mod cli;
 mod domains;
 use reqwest::{Client, Method};
 use tokio::{net::TcpStream, process::Child, time::sleep};

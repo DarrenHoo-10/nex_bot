@@ -50,7 +50,7 @@ pub struct External {
     pub signals: Signals,
 }
 impl External {
-    fn services<'a>(&'a self, key: &'a VaultKey) -> Services<'a> {
+    pub(crate) fn services<'a>(&'a self, key: &'a VaultKey) -> Services<'a> {
         Services {
             port: &*self.port,
             key,

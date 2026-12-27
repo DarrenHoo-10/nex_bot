@@ -496,6 +496,17 @@ impl PgWrite {
     }
 }
 impl<M: Send> PgTx<M> {
+    pub async fn bound_hold_result(&mut self, ticket: &str) -> Result<Option<Value>> {
+        trusted(self.context())?;
+        sqlx::query_scalar(
+            "SELECT result FROM app.external_wakes
+            WHERE wid=app.current_wid() AND id=$1 AND kind='hold'",
+        )
+        .bind(ticket)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
     pub async fn wake_result(
         &mut self,
         receipt: &str,

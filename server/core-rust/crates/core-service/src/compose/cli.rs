@@ -6,23 +6,35 @@ use super::{
         cli_environment::{self as cli, dcp, stats},
         cli_sessions::{Environment, Extensions, Hub},
     },
-    http, missing,
+    http,
 };
+use axum::extract::ws::Message;
 use core_domain::{
-    Result,
+    CoreError, Result,
     access::WorkspaceContext,
-    domains::{cli_sessions::ExtensionReply, sync_push::Pending},
+    domains::{
+        cli_environment::calls::{Family, GroupScope},
+        cli_sessions::{ExtensionReply, NexScope},
+        sync_push::Pending,
+    },
     ports::Call,
 };
-use core_store::domains::cli_environment::StatsBinding;
+use core_store::{Store, domains::cli_environment::StatsBinding, postgres::PgRead};
+use domains::devices::Gateway;
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::{OnceLock, Weak};
+use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
 
-pub(super) fn hub(state: &http::AppState, job: WorkspaceContext) -> Result<Hub> {
+pub(super) fn hub(
+    state: &http::AppState,
+    job: WorkspaceContext,
+    transport: Arc<Delivery>,
+) -> Result<Hub> {
     let store = state.store()?.clone();
     let cipher = state.service()?;
-    let transport = Arc::new(Delivery);
     Hub::with_teams(store, job, cipher, transport, state.service()?)
 }
 
@@ -33,6 +45,7 @@ pub(super) fn install(
 ) -> Result<http::AppState> {
     let gateway = state.service::<domains::devices::Gateway>()?;
     hub.bind(&gateway)?;
+    hub.bind_nex_scope(Arc::new(Scope))?;
     let audit = Arc::new(domains::runtime::Audit);
     // Both D26 transaction modes use the same workspace key. D27 still
     // controls whether library jobs are installed in this process.
@@ -57,6 +70,15 @@ pub(super) fn install(
             audit,
         });
     let mut router = dcp::Router::new(Arc::new(hub), Default::default());
+    let external = state.service::<domains::external_bots::External>()?;
+    router.providers.insert(
+        Family::Todo,
+        Arc::new(domains::todos::nex::NexTodos {
+            store: state.store()?.clone(),
+            origin: external.origin.clone(),
+            channel: Box::new(Scope),
+        }),
+    );
     domains::library::register_commands(&state, &mut router)?;
     super::vault::register_commands(&state, &mut router)?;
     Ok(state.with_service(router))
@@ -90,26 +112,136 @@ impl stats::Directory for Directory {
     }
 }
 
-// D04's current sender only confirms queue admission. Until the confirmed
-// writer is available, never start a command that needs a delivery receipt.
-struct Delivery;
-fn unavailable<'a, T: Send + 'a>() -> Pending<'a, T> {
-    Box::pin(async { Err(missing("D25 cli_sessions / D04 delivery / D23 teams")) })
+struct Scope;
+impl NexScope<PgRead> for Scope {
+    fn group<'a>(&'a self, tx: &'a mut PgRead, key: &'a str) -> Pending<'a, GroupScope> {
+        Box::pin(tx.cli_group_scope(key))
+    }
+    fn project<'a>(
+        &'a self,
+        _: &'a mut PgRead,
+        _: &'a str,
+        _: &'a str,
+        _: Option<&'a str>,
+    ) -> Pending<'a, Option<String>> {
+        // No D27 resolver is installed. Never infer workspace-wide permission from a path.
+        Box::pin(async { Ok(None) })
+    }
+}
+impl domains::todos::nex::Channel for Scope {
+    fn source<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        id: &'a str,
+    ) -> Pending<'a, Option<(Value, String)>> {
+        Box::pin(tx.todo_channel_source(id))
+    }
+}
+
+// The application owns both the gateway and hub. Keep the back edge weak.
+#[derive(Default)]
+pub(super) struct Delivery(OnceLock<Weak<http::AppState>>);
+impl Delivery {
+    pub(super) fn bind(&self, app: &Arc<http::AppState>) -> Result<()> {
+        self.0
+            .set(Arc::downgrade(app))
+            .map_err(|_| CoreError::Conflict)
+    }
+    pub(super) fn app(&self) -> Result<Arc<http::AppState>> {
+        self.0
+            .get()
+            .and_then(Weak::upgrade)
+            .filter(|s| !s.shutdown.is_cancelled())
+            .ok_or(CoreError::StaleFence)
+    }
 }
 impl Extensions for Delivery {
     fn wake<'a>(
         &'a self,
-        _: &'a WorkspaceContext,
-        _: &'a str,
-        _: &'a str,
-        _: &'a Call,
+        ctx: &'a WorkspaceContext,
+        source: &'a str,
+        device: &'a str,
+        call: &'a Call,
     ) -> Pending<'a, ()> {
-        unavailable()
+        Box::pin(async move {
+            let app = self.app()?;
+            let fence = ctx.claim(app.store()?, call).await?;
+            let result = Gateway::wake_for_cli(&app, ctx, &fence, source, device, call).await?;
+            if !result.online {
+                return Err(CoreError::Cli {
+                    code: core_wire::public::CliErrorCode::DeviceOffline,
+                    message: result.detail.into(),
+                });
+            }
+            Ok(())
+        })
     }
-    fn handle<'a>(&'a self, _: &'a str, _: Uuid, _: Value) -> Pending<'a, ExtensionReply> {
-        unavailable()
+    fn handle<'a>(
+        &'a self,
+        device: &'a str,
+        socket: Uuid,
+        frame: Value,
+    ) -> Pending<'a, ExtensionReply> {
+        Box::pin(async move {
+            let app = self.app()?;
+            let gateway = app.service::<Gateway>()?;
+            let (ctx, fence) = gateway.cli_identity(device, socket)?;
+            let result = if frame["type"] == "cli.team.call" {
+                let call: core_wire::domains::teams::TeamCall =
+                    serde_json::from_value(frame).map_err(|_| CoreError::Invalid)?;
+                if !call.valid() {
+                    return Err(CoreError::Invalid);
+                }
+                let mut facts = app.service::<domains::teams::Teams>()?.0.snapshot(&ctx)?;
+                let key = format!(
+                    "{device}:{}",
+                    call.r#ref.as_deref().ok_or(CoreError::Invalid)?
+                );
+                let session = facts.sessions.get(&key).ok_or(CoreError::Forbidden)?;
+                if facts.generation != Some(socket)
+                    || session["synced"] != true
+                    || session["online"] != true
+                    || session["hidden"] == true
+                    || session["archived"] == true
+                    || session["state"] == "stopped"
+                {
+                    return Err(CoreError::Forbidden);
+                }
+                facts.device = device.into();
+                facts.key = key;
+                facts.current_link = true;
+                facts.active = true;
+                facts.managed = session["managed"] == true;
+                facts.cwd = session["cwd"].as_str().unwrap_or_default().into();
+                facts.automation_paused = app.store()?.read(&ctx).await?.cli_paused().await?;
+                domains::teams::team_frame(&app, &ctx, &fence, &call, &facts).await
+            } else {
+                let call = Call {
+                    deadline: Instant::now() + Duration::from_secs(300),
+                    cancel: app.shutdown.child_token(),
+                };
+                dcp::receive(
+                    dcp::Incoming {
+                        state: &app,
+                        ctx: &ctx,
+                        fence: Some(&fence),
+                        call: &call,
+                        device,
+                        socket,
+                    },
+                    &frame,
+                )
+                .await?
+            };
+            Ok((result, None))
+        })
     }
-    fn write_result<'a>(&'a self, _: &'a str, _: Uuid, _: Value) -> Pending<'a, ()> {
-        unavailable()
+    fn write_result<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, ()> {
+        Box::pin(async move {
+            self.app()?
+                .service::<Gateway>()?
+                .cli_send_confirmed(device, socket, Message::Text(frame.to_string().into()))
+                .await
+        })
     }
 }

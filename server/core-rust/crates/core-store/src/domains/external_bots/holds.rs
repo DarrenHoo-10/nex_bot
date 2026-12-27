@@ -172,6 +172,32 @@ impl PgWrite {
         self.save_slots(&bot, device, &s).await?;
         Ok(json!({"ok":true,"state":"releasing"}))
     }
+    /// D04 committed this exact wake before invoking its transport. D22
+    /// serializes the lease and issues the webhook from its own outbox.
+    pub async fn bound_device_hold(
+        &mut self,
+        svc: &Services<'_>,
+        key: &str,
+        device: &str,
+    ) -> Result<Response> {
+        trusted(self.context())?;
+        self.ext_lock().await?;
+        let sending = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM app.outbox
+            WHERE wid=app.current_wid() AND effect_key=$1 AND kind='device.wake'
+            AND payload_ref=$2 AND state='sending')",
+        )
+        .bind(key)
+        .bind(core_domain::legacy_digest::hash(device))
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !sending {
+            return Err(CoreError::StaleFence);
+        }
+        self.external_hold(svc, device, false).await
+    }
+
     pub(super) async fn external_hold(
         &mut self,
         svc: &Services<'_>,

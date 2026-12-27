@@ -360,3 +360,32 @@ async fn an_inactive_store_cannot_be_treated_as_an_ordinary_login() {
     })
     .await
 }
+
+#[test]
+fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
+    for registry in [JOBS, APPLE_JOBS, FINANCE_JOBS, BOTH_JOBS] {
+        assert_eq!(
+            registry
+                .iter()
+                .flat_map(|jobs| jobs.iter())
+                .filter(|job| job.name == "cli.queue")
+                .count(),
+            1
+        );
+    }
+    let absent = unavailable();
+    for path in [
+        "/api/cli-agents/start",
+        "/api/cli-agents/send",
+        "/api/cli-agents/interrupt",
+        "/api/cli-agents/answer",
+    ] {
+        assert!(
+            domains::cli_sessions::ROUTES
+                .iter()
+                .any(|r| r.path() == path),
+            "{path}"
+        );
+        assert!(!absent.contains_key(&(Method::POST, path)), "{path}");
+    }
+}

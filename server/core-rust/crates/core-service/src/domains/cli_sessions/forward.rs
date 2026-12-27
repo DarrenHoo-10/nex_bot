@@ -92,18 +92,14 @@ impl Hub {
         if !self.current(d, socket) || self.0.store.revoked().is_cancelled() {
             return;
         }
-        let written = if family.is_some() {
-            matches!(
-                tokio::time::timeout(
-                    Duration::from_secs(6),
-                    self.0.ext.write_result(d, socket, response)
-                )
-                .await,
-                Ok(Ok(()))
+        let written = matches!(
+            tokio::time::timeout(
+                Duration::from_secs(6),
+                self.0.ext.write_result(d, socket, response)
             )
-        } else {
-            self.frame(d, socket, response).is_ok()
-        };
+            .await,
+            Ok(Ok(()))
+        );
         if original && written {
             delivery.0.take();
         }

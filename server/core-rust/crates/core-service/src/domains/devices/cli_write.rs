@@ -15,6 +15,24 @@ pub(super) enum Frame {
 }
 
 impl Gateway {
+    /// The DCP handshake supplies both the device grant and its fence.
+    /// Neither may be reconstructed from a CLI frame or a replacement socket.
+    #[cfg(feature = "local-compose")]
+    pub(crate) fn cli_identity(
+        &self,
+        id: &str,
+        socket: Uuid,
+    ) -> Result<(WorkspaceContext, WriteFence)> {
+        let c = self
+            .connection(id)
+            .filter(|c| {
+                c.link.socket == socket && !c.cli_eof.is_cancelled() && !c.shutdown.is_cancelled()
+            })
+            .ok_or(CoreError::Forbidden)?;
+        let live = c.live.lock().map_err(|_| CoreError::Internal)?;
+        live.cli_identity.clone().ok_or(CoreError::Forbidden)
+    }
+
     pub(super) fn cli_target(
         &self,
         id: &str,

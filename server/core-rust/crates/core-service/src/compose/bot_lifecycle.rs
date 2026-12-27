@@ -1203,7 +1203,7 @@ mod tests {
                     target: Target::Workspace,
                 },
                 Principal::Device(self.1.clone()),
-                BTreeSet::new(),
+                std::collections::BTreeSet::new(),
                 1,
                 None,
             ))

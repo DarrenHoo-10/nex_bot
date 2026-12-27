@@ -29,13 +29,20 @@ async fn process(db: &Database, role: &str, program: &str) -> Command {
         "postgres://{login}:{password}@{host}:{}/{database}",
         options.get_port()
     );
-    let path = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(format!("core-{program}{}", std::env::consts::EXE_SUFFIX));
+    let executable = std::env::current_exe().unwrap();
+    let dir = executable.parent().unwrap();
+    // Cargo uses either <profile>/deps or <profile>/build/core-edge/<hash>/out.
+    let profile = if dir.ends_with("out")
+        && dir
+            .ancestors()
+            .nth(2)
+            .is_some_and(|p| p.ends_with("build/core-edge"))
+    {
+        dir.ancestors().nth(4).unwrap()
+    } else {
+        dir.parent().unwrap()
+    };
+    let path = profile.join(format!("core-{program}{}", std::env::consts::EXE_SUFFIX));
     assert!(path.is_file(), "build both local-compose binaries first");
     let mut cmd = Command::new(path);
     cmd.env_clear().kill_on_drop(true).stdin(Stdio::null());

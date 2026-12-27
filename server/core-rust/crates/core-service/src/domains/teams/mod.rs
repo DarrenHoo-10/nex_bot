@@ -144,7 +144,8 @@ async fn handle(
         && matches!(call.command.as_str(), "start" | "wake" | "approve" | "send")
     {
         for _ in 0..3 {
-            let progressed = drain(state, ctx, fence, false, Some(call))
+            let socket = facts.generation.ok_or(core_domain::CoreError::Forbidden)?;
+            let progressed = drain(state, ctx, fence, false, Some((call, socket)))
                 .await
                 .unwrap_or(false);
             let mut tx = state.store()?.read(ctx).await?;
@@ -163,7 +164,7 @@ async fn drain(
     ctx: &WorkspaceContext,
     fence: &WriteFence,
     lookup: bool,
-    inline: Option<&TeamCall>,
+    inline: Option<(&TeamCall, uuid::Uuid)>,
 ) -> Result<bool> {
     let sessions = state.service::<Teams>()?;
     let cipher = state.service::<WorkspaceCipher>()?;
@@ -172,7 +173,7 @@ async fn drain(
     let facts = sessions.0.snapshot(ctx)?;
     let paused = facts.automation_paused || !facts.synced;
     let next = match inline {
-        Some(call) => tx.team_claim_call(&cipher, call, paused).await?,
+        Some((call, _)) => tx.team_claim_call(&cipher, call, paused).await?,
         None => tx.team_claim(&cipher, lookup, paused).await?,
     };
     if state.shutdown.is_cancelled() {
@@ -182,7 +183,15 @@ async fn drain(
     tx.commit().await?;
     let Some(job) = next else { return Ok(false) };
     store.validate(ctx, fence).await?;
-    let result = bridge::invoke(state, ctx, fence, &job.operation, job.lookup()).await?;
+    let result = bridge::invoke(
+        state,
+        ctx,
+        fence,
+        &job.operation,
+        job.lookup(),
+        inline.map(|(_, socket)| socket),
+    )
+    .await?;
     // Never retry the claim or device call on a lost COMMIT response.
     let record = job.registration(&cipher, &result);
     store.register_result(ctx, fence, &record).await?;

@@ -83,6 +83,15 @@ impl TeamSessions for Hub {
     ) -> Reply<'a> {
         Box::pin(self.perform_team(ctx, fence, op))
     }
+    fn perform_device<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        fence: &'a WriteFence,
+        socket: Uuid,
+        op: &'a Value,
+    ) -> Reply<'a> {
+        Box::pin(Hub::perform_device(self, ctx, fence, socket, op))
+    }
     fn reconcile<'a>(&'a self, ctx: &'a WorkspaceContext, op: &'a Value) -> Reply<'a> {
         Box::pin(self.reconcile_team(ctx, op))
     }

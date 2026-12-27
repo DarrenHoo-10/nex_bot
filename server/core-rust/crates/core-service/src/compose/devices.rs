@@ -22,6 +22,7 @@ pub(super) fn gateway(
     owner: Owner,
     links: Arc<Links>,
     collector: Option<stats::Client>,
+    delivery: Arc<super::cli::Delivery>,
 ) -> Gateway {
     let blocked = Arc::new(Unavailable);
     let identity = Arc::new(DeviceIdentity {
@@ -41,7 +42,7 @@ pub(super) fn gateway(
             finance: Arc::new(core_store::domains::finance::FinanceSessions),
             runtime: Arc::new(core_store::domains::runtime::bridge::DeviceRecovery),
             views: blocked.clone(),
-            wake: blocked.clone(),
+            wake: delivery,
             auxiliary: Arc::new(super::domains::identity::RemoteDirectory {
                 auth: links.auth.clone(),
                 nodes,
@@ -80,7 +81,7 @@ impl Updates for Unavailable {
         not_connected()
     }
 }
-impl WakePort<PgRead> for Unavailable {
+impl WakePort<PgRead> for super::cli::Delivery {
     fn info<'a>(
         &'a self,
         tx: &'a mut PgRead,
@@ -112,12 +113,49 @@ impl WakePort<PgRead> for Unavailable {
     }
     fn request<'a>(
         &'a self,
-        _: &'a WorkspaceContext,
-        _: &'a str,
-        _: &'a str,
-        _: &'a Call,
+        ctx: &'a WorkspaceContext,
+        key: &'a str,
+        device: &'a str,
+        call: &'a Call,
     ) -> Pending<'a, WakeAck> {
-        not_connected()
+        Box::pin(async move {
+            use core_domain::domains::external_bots::Response;
+            use core_store::WriteTx;
+            let app = self.app()?;
+            let store = app.store()?;
+            let fence = ctx.claim(store, call).await?;
+            let external = app.service::<super::domains::external_bots::External>()?;
+            let vault = app.service::<core_domain::domains::vault::VaultKey>()?;
+            let mut tx = store.write(ctx, &fence).await?;
+            let result = tx
+                .bound_device_hold(&external.services(&vault), key, device)
+                .await?;
+            call.check()?;
+            tx.commit().await?;
+            let reply = match result {
+                Response::Json(reply) => reply,
+                Response::Pending(ticket) => loop {
+                    call.check()?;
+                    tokio::select! {
+                        _ = app.shutdown.cancelled()=>return Err(CoreError::UnknownEffect),
+                        _ = call.cancel.cancelled()=>return Err(CoreError::UnknownEffect),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(125))=>{}
+                    }
+                    if let Some(v) = store.read(ctx).await?.bound_hold_result(&ticket).await? {
+                        break v;
+                    }
+                },
+                Response::File(_) => return Err(CoreError::Internal),
+            };
+            if reply["unknown"] == true || reply["stale"] == true {
+                return Err(CoreError::UnknownEffect);
+            }
+            Ok(if reply["ok"] == true {
+                WakeAck::Accepted
+            } else {
+                WakeAck::Rejected(reply["detail"].as_str().unwrap_or("唤醒设备失败").into())
+            })
+        })
     }
 }
 struct LocalServices {

@@ -123,6 +123,7 @@ pub(super) async fn invoke(
     fence: &WriteFence,
     op: &Value,
     lookup: bool,
+    socket: Option<uuid::Uuid>,
 ) -> Result<Value> {
     let sessions = state.service::<Teams>()?;
     let action = request(op);
@@ -212,6 +213,8 @@ pub(super) async fn invoke(
     }
     let future = if lookup {
         sessions.0.reconcile(ctx, &action)
+    } else if let Some(socket) = socket {
+        sessions.0.perform_device(ctx, fence, socket, &action)
     } else {
         sessions.0.perform(ctx, fence, &action)
     };
