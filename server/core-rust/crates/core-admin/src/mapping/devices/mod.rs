@@ -1,5 +1,7 @@
+#[cfg(test)]
+mod receipts;
 mod review;
-use crate::import::{Column, Kind::*, Mapping, Value};
+use crate::import::{Column, Error, Kind::*, Mapping, Value};
 pub use review::COMMANDS;
 pub const TABLES: &[Mapping] = &[
     Mapping::copy(
@@ -119,6 +121,9 @@ pub const TABLES: &[Mapping] = &[
         ],
     ),
     Mapping {
+        // Both values are derived below. Keep the old columns in the source
+        // checksum without copying the body or trusting the old flag.
+        ignored: &["result_json", "result_in_tool"],
         defaults: &["recovery_after"],
         ..Mapping::copy(
             "device_calls",
@@ -156,17 +161,29 @@ pub const TABLES: &[Mapping] = &[
                     nullable: true,
                     ..Column::new("result_hash", Text)
                 },
-                Column {
-                    nullable: true,
-                    ..Column::new("result_json", Text)
-                },
+                Column::derived("result_json", Text, |_| Ok(Value::Text("null".into()))),
                 Column {
                     nullable: true,
                     ..Column::new("received_at", Integer)
                 },
                 Column::new("created_at", Integer),
                 Column::new("version", Integer),
-                Column::new("result_in_tool", Boolean),
+                Column::derived("result_in_tool", Boolean, |row| {
+                    // The linked preflight has already proved ownership.
+                    let present = match row.get("result_json")? {
+                        Value::Null => false,
+                        Value::Text(s) => {
+                            !matches!(s.trim_matches([' ', '\t', '\r', '\n']), "" | "null")
+                        }
+                        _ => {
+                            return Err(Error::InvalidSource {
+                                table: "device_calls",
+                                column: "result_json",
+                            });
+                        }
+                    };
+                    Ok(Value::Integer(i64::from(present)))
+                }),
                 Column {
                     nullable: true,
                     ..Column::new("wire_hash", Text)

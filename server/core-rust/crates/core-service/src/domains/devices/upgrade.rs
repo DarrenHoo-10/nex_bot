@@ -56,6 +56,20 @@ fn newer_version(candidate: &str, current: &str) -> bool {
     }
     parts(candidate).is_some_and(|next| parts(current).is_none_or(|old| next > old))
 }
+pub(super) async fn register_reconnect(
+    app: &AppState,
+    ctx: &WorkspaceContext,
+    fence: &WriteFence,
+    receipt: &core_store::domains::devices::UpgradeReconnect<'_>,
+) -> Result<()> {
+    match app.store()?.register_result(ctx, fence, receipt).await {
+        // A newer upgrade superseded the snapshot while hello was committing.
+        // Leave its state intact and continue binding the current socket.
+        Err(CoreError::Conflict) => Ok(()),
+        other => other,
+    }
+}
+
 pub(super) async fn connected<'a>(
     tx: &mut PgWrite,
     owner: &'a Owner,

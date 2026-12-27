@@ -1513,6 +1513,7 @@ mod registration;
 
 mod wake;
 
+mod late_device;
 mod masking;
 
 mod batch;

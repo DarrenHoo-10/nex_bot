@@ -219,7 +219,16 @@ impl PgWrite {
 impl<M: Send> PgTx<M> {
     pub async fn feishu_task_chat(&mut self, task: &str) -> Result<(String, String, String)> {
         let w = self.context().wid();
-        row!(self,"SELECT bot_id,conversation_id,authorized_session_id FROM app.tasks WHERE wid=$1 AND id=$2 AND ended_at IS NULL",w,task).ok_or(CoreError::Forbidden)
+        row!(
+            self,
+            "SELECT t.bot_id,t.conversation_id,t.authorized_session_id
+             FROM app.tasks t
+             WHERE t.wid=$1 AND t.id=$2 AND t.ended_at IS NULL AND t.status<>'cancelling'
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=t.id)",
+            w,
+            task
+        )
+        .ok_or(CoreError::Forbidden)
     }
     /// A sticker.save must point to the owner's visible chat, not to a
     /// Feishu task or another attachment accessible to the same assistant.

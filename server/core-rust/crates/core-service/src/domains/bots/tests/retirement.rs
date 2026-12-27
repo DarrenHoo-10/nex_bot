@@ -870,3 +870,772 @@ async fn bot_deletion_cleans_jobs_before_todos_in_a_single_pass() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn bot_deletion_cleans_private_library_books_and_releases_organizer_while_detaching_shared_books()
+ {
+    assert_eq!(
+        Phase::Memories.owners(),
+        &[CleanupOwner::D27, CleanupOwner::D26],
+        "D27 must scrub memory_documents before D26 marks private kb_books deleted"
+    );
+    isolated(|db| async move {
+        memory::install(&db).await;
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bot = create(&app, "lib-bot").await;
+        let other = create(&app, "other-bot").await;
+
+        let req_key = "a".repeat(64);
+        let req_hash = "b".repeat(64);
+        let receipt = "c".repeat(64);
+        let mat_hash = "d".repeat(64);
+        let ins_hash = "e".repeat(64);
+        let page_key = "1".repeat(64);
+        let state_flight = json!({
+            "unknown": true,
+            "key": "2".repeat(64),
+            "started": 10,
+            "binding": {"author": bot}
+        });
+        let sort_flight = json!({
+            "unknown": true,
+            "key": "3".repeat(64),
+            "started": 20,
+            "binding": {"author": bot}
+        });
+        let wait_range = "4".repeat(64);
+        let wait_flight = json!({
+            "unknown": true,
+            "key": "5".repeat(64),
+            "started": 30,
+            "binding": {"author": bot},
+            "range": ["p1", "p2"]
+        });
+        let max_at = i64::MAX;
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,bot_id,cover,index_document_id,status,version,created_at,updated_at)
+                 VALUES
+                   (app.current_wid(),'priv-book','personal','local-owner','secret-book','机密笔记','私有简介','bot','{bot}','emoji','doc-idx','active',1,1,1),
+                   (app.current_wid(),'shared-book','personal','local-owner','team-guide','团队手册','共享知识','workspace','{bot}',NULL,NULL,'active',1,1,1),
+                   (app.current_wid(),'other-book','personal','local-owner','other-book','他人私有','他人简介','bot','{other}',NULL,'other-idx','active',1,1,1);
+                 INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,bot_id,title,storage_key,content_hash,source_json,status,created_at,updated_at,book_id)
+                 VALUES
+                   (app.current_wid(),'doc-priv-page','personal','local-owner','bot','{bot}','私有章节','k-priv',repeat('a',64),'{{}}','active',1,1,'priv-book');
+                 INSERT INTO app.kb_links(wid,from_document_id,to_document_id,book_id,link_text,kind)
+                 VALUES
+                   (app.current_wid(),'doc-idx','doc-2','priv-book','ref','ref'),
+                   (app.current_wid(),'s-1','s-2','shared-book','keep','ref'),
+                   (app.current_wid(),'other-idx','o-2','other-book','keep','ref');
+                 INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,opened_at)
+                 VALUES
+                   (app.current_wid(),'ch-priv','priv-book',true,1),
+                   (app.current_wid(),'ch-shared','shared-book',true,1),
+                   (app.current_wid(),'ch-other','other-book',true,1);
+                 INSERT INTO app.library_command_receipts(wid,receipt,request_hash,created_at)
+                 VALUES(app.current_wid(),'{receipt}','{req_hash}',1);
+                 INSERT INTO app.library_command_results(wid,receipt,ciphertext)
+                 VALUES(app.current_wid(),'{receipt}','secret-cipher');
+                 INSERT INTO app.library_command_refs(wid,receipt,book_id,document_id)
+                 VALUES(app.current_wid(),'{receipt}','priv-book','');
+                 INSERT INTO app.matter_state(wid,project_key,covered_until,covered_turn,failures,next_at,retry_until,retry_turn,last_error,last_success,inflight)
+                 VALUES(app.current_wid(),'shared-proj',100,'t1',1,{max_at},0,'','uncertain',NULL,'{state_flight}'::jsonb);
+                 INSERT INTO app.matter_sorting(wid,id,since,failures,next_at,done_at,page_cursor,inflight)
+                 VALUES(app.current_wid(),1,100,1,{max_at},NULL,'cur-1','{sort_flight}'::jsonb);
+                 INSERT INTO app.library_sort_wait(wid,range_key,inflight,next_at)
+                 VALUES(app.current_wid(),'{wait_range}','{wait_flight}'::jsonb,{max_at});
+                 INSERT INTO app.organizer_state(wid,serial) VALUES(app.current_wid(),2) ON CONFLICT DO NOTHING;
+                 INSERT INTO app.organizer_tasks(wid,id,bot_id,created_at,last_at)
+                 VALUES(app.current_wid(),'0123456789ab','{bot}',1,1);
+                 INSERT INTO app.organizer_requests(wid,serial,bot_id,domain,source_id,version,material_hash,instruction_hash,parts,tokens,status,task_id,item)
+                 VALUES
+                   (app.current_wid(),1,'{bot}','library','src-open',1,'{mat_hash}','{ins_hash}',1,10,'open','0123456789ab',1),
+                   (app.current_wid(),2,'{bot}','memory','src-wait',1,'{mat_hash}','{ins_hash}',1,10,'waiting',NULL,NULL);"
+            ),
+        )
+        .await;
+
+        let ticket = preview(&app, &bot, "delete").await;
+        assert_eq!(execute(&app, &ticket, "clean-d26").await.0, 202);
+
+        // Seed staged library_actions after the retirement privacy_epoch bump so we
+        // directly exercise LibraryCleanup erasing only the retired bot's actions
+        // (both index_document_id and D27-scrubbed memory_documents anchor).
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.library_actions(wid,request_key,started,actions,documents,turns)
+                 VALUES
+                   (app.current_wid(),'{req_key}',1,'secret-action',ARRAY['doc-idx'],ARRAY[]::text[]),
+                   (app.current_wid(),'{page_key}',1,'secret-page-action',ARRAY['doc-priv-page'],ARRAY[]::text[]),
+                   (app.current_wid(),'{req_hash}',2,'other-action',ARRAY['other-idx'],ARRAY[]::text[]);"
+            ),
+        )
+        .await;
+
+        let cleaners = domain_cleaners(&partners, true);
+        for _ in 0..40 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let Some(work) = tx.next_cleanup().await.unwrap() else {
+                break;
+            };
+            tx.clean_bot(&cleaners, &work).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+
+        let op = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .bot_operation("clean-d26", partners.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(op.status, "completed");
+
+        // Private book is marked deleted and metadata scrubbed; private memory page scrubbed first.
+        let priv_row: (String, String, String, String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status,title,description,slug,cover,index_document_id
+                 FROM app.kb_books WHERE id='priv-book'",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(priv_row.0, "deleted");
+        assert_eq!(priv_row.1, "[已遗忘]");
+        assert_eq!(priv_row.2, "");
+        assert!(priv_row.3.starts_with("redacted-"), "slug={}", priv_row.3);
+        assert_eq!(priv_row.4, None);
+        assert_eq!(priv_row.5, None);
+        let priv_doc: (String, Option<String>) = sqlx::query_as(
+            "SELECT status,book_id FROM app.memory_documents WHERE id='doc-priv-page'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(priv_doc, ("deleted".into(), None));
+
+        // Private derived tables and open organizer entries are completely empty.
+        let priv_leftovers: (i64, i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT
+                (SELECT count(*) FROM app.kb_links WHERE book_id='priv-book'),
+                (SELECT count(*) FROM app.library_reading WHERE book_id='priv-book'),
+                (SELECT count(*) FROM app.library_actions WHERE documents && ARRAY['doc-idx','doc-priv-page']),
+                (SELECT count(*) FROM app.library_command_results WHERE receipt=$2),
+                (SELECT count(*) FROM app.organizer_tasks WHERE bot_id=$1 AND outcome IS NULL),
+                (SELECT count(*) FROM app.organizer_requests WHERE bot_id=$1 AND status IN ('waiting','open'))",
+        )
+        .bind(&bot)
+        .bind(&receipt)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(priv_leftovers, (0, 0, 0, 0, 0, 0));
+
+        // Shared-bookshelf uncertain flights (unknown=true) and pending regroup ranges
+        // must remain intact after bot deletion (never rewritten into retries or dropped).
+        let preserved_state: (serde_json::Value, i64, Option<String>) = sqlx::query_as(
+            "SELECT inflight,next_at,last_error FROM app.matter_state WHERE project_key='shared-proj'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(preserved_state, (state_flight, max_at, Some("uncertain".into())));
+        let preserved_sorting: (serde_json::Value, i64) = sqlx::query_as(
+            "SELECT inflight,next_at FROM app.matter_sorting WHERE id=1",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(preserved_sorting, (sort_flight, max_at));
+        let preserved_wait: (serde_json::Value, i64) = sqlx::query_as(
+            "SELECT inflight,next_at FROM app.library_sort_wait WHERE range_key=$1",
+        )
+        .bind(&wait_range)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(preserved_wait, (wait_flight, max_at));
+
+        // Workspace-shared book stays active with content intact and only bot_id detached.
+        let shared_row: (String, String, String, Option<String>, i64, i64) = sqlx::query_as(
+            "SELECT status,title,description,bot_id,
+                    (SELECT count(*) FROM app.kb_links WHERE book_id='shared-book'),
+                    (SELECT count(*) FROM app.library_reading WHERE book_id='shared-book')
+             FROM app.kb_books WHERE id='shared-book'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            shared_row,
+            ("active".into(), "团队手册".into(), "共享知识".into(), None, 1, 1)
+        );
+
+        // Unrelated bot's private book and derived rows are untouched.
+        let other_row: (String, String, i64, i64, i64) = sqlx::query_as(
+            "SELECT status,title,
+                    (SELECT count(*) FROM app.kb_links WHERE book_id='other-book'),
+                    (SELECT count(*) FROM app.library_reading WHERE book_id='other-book'),
+                    (SELECT count(*) FROM app.library_actions WHERE documents && ARRAY['other-idx'])
+             FROM app.kb_books WHERE id='other-book'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(other_row, ("active".into(), "他人私有".into(), 1, 1, 1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn feishu_tool_results_are_purged_on_revoke_forget_and_bot_deletion_but_preserved_while_active()
+ {
+    use core_store::domains::conversations::{Submission, fixture::Local};
+
+    isolated(|db| async move {
+        memory::install(&db).await;
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bot_keep = create(&app, "feishu-keep").await;
+        let bot_active = create(&app, "feishu-active").await;
+        let bot_del = create(&app, "feishu-del").await;
+
+        let mut created_turns = Vec::new();
+        for (bot, client, finish) in [
+            (&bot_keep, "fs-keep-settled", true),
+            (&bot_keep, "fs-rev-settled", true),
+            (&bot_keep, "fs-forget", true),
+            (&bot_keep, "fs-rev-unsettled", false),
+            (&bot_active, "fs-active", false),
+            (&bot_del, "fs-del", true),
+        ] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            let res = tx
+                .send_chat(
+                    Submission {
+                        bot,
+                        content: client,
+                        client,
+                        session: "owner",
+                        options: Default::default(),
+                        queued_model: None,
+                    },
+                    &Local,
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let task_id = res.task_id.clone().expect("task id");
+            if finish {
+                db.seed(
+                    store,
+                    &ctx,
+                    &fence,
+                    &format!(
+                        "UPDATE app.tasks SET status='succeeded',ended_at=created_at+1 WHERE id='{task_id}'"
+                    ),
+                )
+                .await;
+            }
+            created_turns.push((res.message_id, task_id));
+        }
+
+        let (_, t_keep_settled) = created_turns.remove(0);
+        let (msg_rev_settled, t_rev_settled) = created_turns.remove(0);
+        let (_, t_forget) = created_turns.remove(0);
+        let (msg_rev_unsettled, t_rev_unsettled) = created_turns.remove(0);
+        let (_, t_active) = created_turns.remove(0);
+        let (_, t_del) = created_turns.remove(0);
+
+        // Seed task runs + tool calls covering:
+        // - call-inflight (executing, result_json NULL) on open t_active
+        // - call-settled (executing -> succeeded) on unrevoked t_keep_settled
+        // - call-rev-settled (succeeded) & call-rev-unsettled (executing, result_json NULL!)
+        // - call-forget (succeeded)
+        // - call-del (succeeded) & call-del-scrubbed (already retention_stage=2) on bot_del
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                 SELECT wid,'run-'||t.id,t.id,t.workspace_id,t.owner_user_id,t.conversation_id,t.bot_id,
+                        (SELECT id FROM app.runtime_sessions rs WHERE rs.wid=t.wid AND rs.conversation_id=t.conversation_id LIMIT 1),
+                        1,'worker','model',1,'m','ended',1,2
+                 FROM app.tasks t WHERE t.id IN ('{t_active}','{t_keep_settled}','{t_rev_settled}','{t_rev_unsettled}','{t_forget}','{t_del}');
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,result_hash,created_at,retention_stage)
+                 SELECT wid,'call-inflight',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p1','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,1,0 FROM app.task_runs WHERE task_id='{t_active}'
+                 UNION ALL
+                 SELECT wid,'call-settled',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p2','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,2,0 FROM app.task_runs WHERE task_id='{t_keep_settled}'
+                 UNION ALL
+                 SELECT wid,'call-rev-settled',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p3','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'succeeded','{{\"ok\":true}}',repeat('b',64),3,0 FROM app.task_runs WHERE task_id='{t_rev_settled}'
+                 UNION ALL
+                 SELECT wid,'call-rev-unsettled',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p4','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,4,0 FROM app.task_runs WHERE task_id='{t_rev_unsettled}'
+                 UNION ALL
+                 SELECT wid,'call-forget',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p5','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'succeeded','{{\"ok\":true}}',repeat('b',64),5,0 FROM app.task_runs WHERE task_id='{t_forget}'
+                 UNION ALL
+                 SELECT wid,'call-del',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p6','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'succeeded','{{\"ok\":true}}',repeat('b',64),6,0 FROM app.task_runs WHERE task_id='{t_del}'
+                 UNION ALL
+                 SELECT wid,'call-del-scrubbed',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p7','feishu_manage','1','connector','c','{{}}','{{}}',repeat('a',64),'succeeded','null',repeat('b',64),7,2 FROM app.task_runs WHERE task_id='{t_del}';"
+            ),
+        )
+        .await;
+
+        // Write cached Feishu tool results; call-del-scrubbed is already scrubbed so
+        // 0661's BEFORE INSERT guard must silently drop it while returning Ok(()).
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for call in [
+            "call-inflight",
+            "call-settled",
+            "call-rev-settled",
+            "call-rev-unsettled",
+            "call-forget",
+            "call-del",
+            "call-del-scrubbed",
+        ] {
+            tx.feishu_save_result(call, &"f".repeat(64), &json!({"secret": call}))
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let scrubbed_inserted: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.feishu_tool_results WHERE call_id='call-del-scrubbed'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(scrubbed_inserted, 0, "scrubbed call write must be dropped");
+
+        // 1. Normal execution transitions (executing -> succeeded with result_json)
+        // must NOT prematurely drop feishu_tool_results.
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "UPDATE app.tool_calls SET status='succeeded',result_json='{\"ok\":true}',result_hash=repeat('c',64) WHERE id='call-settled';
+             UPDATE app.tool_calls SET version=version+1 WHERE id='call-inflight';",
+        )
+        .await;
+        let active_kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.feishu_tool_results WHERE call_id IN ('call-inflight','call-settled')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            active_kept, 2,
+            "normal executing/settled calls must keep results"
+        );
+
+        // 2. Revoke BOTH the settled call's message and the unsettled executing call's message.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.revoke_chat(
+            &bot_keep,
+            &[msg_rev_settled, msg_rev_unsettled],
+            false,
+            &Local,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        loop {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let more = tx.drain_erasure().await.unwrap();
+            tx.commit().await.unwrap();
+            if !more {
+                break;
+            }
+        }
+        let revoked_left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.feishu_tool_results WHERE call_id IN ('call-rev-settled','call-rev-unsettled')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            revoked_left, 0,
+            "revoked settled and unsettled calls must be purged"
+        );
+
+        // 3. Forget a task via memory_forgotten_tasks (D27 forget path).
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.memory_forgotten_tasks(wid,task_id) VALUES(app.current_wid(),'{t_forget}')"
+            ),
+        )
+        .await;
+        let forgotten_left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.feishu_tool_results WHERE call_id='call-forget'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            forgotten_left, 0,
+            "forgotten task feishu result must be purged"
+        );
+
+        // 4. Delete bot_del (verifies D08 scrub + FeishuCleanup::clean/verify + CLEANUP_REMAINS).
+        let ticket = preview(&app, &bot_del, "delete").await;
+        assert_eq!(execute(&app, &ticket, "clean-feishu-results").await.0, 202);
+        let cleaners = domain_cleaners(&partners, true);
+        for _ in 0..40 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let Some(work) = tx.next_cleanup().await.unwrap() else {
+                break;
+            };
+            tx.clean_bot(&cleaners, &work).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let op = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .bot_operation("clean-feishu-results", partners.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(op.status, "completed");
+
+        let remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT call_id FROM app.feishu_tool_results ORDER BY call_id",
+        )
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            remaining,
+            vec!["call-inflight".to_string(), "call-settled".to_string()],
+            "only normal active/settled calls must survive"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn feishu_late_writes_are_dropped_after_revoke_bot_delete_and_concurrent_forget() {
+    use core_store::domains::conversations::{Submission, fixture::Local};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    isolated(|db| async move {
+        memory::install(&db).await;
+        let (state, ctx, fence, _partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bot_rev = create(&app, "feishu-late-rev").await;
+        let bot_race_a = create(&app, "feishu-race-a").await;
+        let bot_race_b = create(&app, "feishu-race-b").await;
+        let bot_retiring = create(&app, "feishu-retiring").await;
+
+        let mut turns = Vec::new();
+        for (owner_bot, client, finish) in [
+            (&bot_rev, "late-revoke", false),
+            (&bot_race_a, "race-forget-first", false),
+            (&bot_race_b, "race-write-first", false),
+            (&bot_retiring, "late-bot-delete", true),
+        ] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            let res = tx
+                .send_chat(
+                    Submission {
+                        bot: owner_bot,
+                        content: client,
+                        client,
+                        session: "owner",
+                        options: Default::default(),
+                        queued_model: None,
+                    },
+                    &Local,
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let task_id = res.task_id.expect("task id");
+            if finish {
+                db.seed(
+                    store,
+                    &ctx,
+                    &fence,
+                    &format!(
+                        "UPDATE app.tasks SET status='succeeded',ended_at=created_at+1 WHERE id='{task_id}'"
+                    ),
+                )
+                .await;
+            }
+            turns.push((res.message_id, task_id));
+        }
+        let (msg_rev, t_rev) = turns.remove(0);
+        let (msg_race_a, t_race_a) = turns.remove(0);
+        let (msg_race_b, t_race_b) = turns.remove(0);
+        let (_, t_bot_del) = turns.remove(0);
+
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                 SELECT wid,'run-'||t.id,t.id,t.workspace_id,t.owner_user_id,t.conversation_id,t.bot_id,
+                        (SELECT id FROM app.runtime_sessions rs WHERE rs.wid=t.wid AND rs.conversation_id=t.conversation_id LIMIT 1),
+                        1,'worker','model',1,'m',
+                        CASE WHEN t.ended_at IS NULL THEN 'active' ELSE 'ended' END,
+                        1,
+                        CASE WHEN t.ended_at IS NULL THEN NULL ELSE 2 END
+                 FROM app.tasks t WHERE t.id IN ('{t_rev}','{t_race_a}','{t_race_b}','{t_bot_del}');
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,result_hash,created_at,retention_stage)
+                 SELECT wid,'call-late-rev',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p1','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,1,0 FROM app.task_runs WHERE task_id='{t_rev}'
+                 UNION ALL
+                 SELECT wid,'call-race-a',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p2','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,2,0 FROM app.task_runs WHERE task_id='{t_race_a}'
+                 UNION ALL
+                 SELECT wid,'call-race-b',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p3','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,3,0 FROM app.task_runs WHERE task_id='{t_race_b}'
+                 UNION ALL
+                 SELECT wid,'call-late-bot',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p4','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,4,0 FROM app.task_runs WHERE task_id='{t_bot_del}';"
+            ),
+        )
+        .await;
+
+        // 1. Revoke commits first while task is still cancelling (ended_at IS NULL);
+        // in-flight tool then attempts feishu_task_chat and feishu_save_result.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.revoke_chat(&bot_rev, &[msg_rev], false, &Local)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(
+            matches!(tx.feishu_task_chat(&t_rev).await, Err(CoreError::Forbidden)),
+            "cancelling/forgotten task must be rejected by feishu_task_chat"
+        );
+        // Late receipt persistence returns Ok(()) cleanly (no retry storm) and leaves 0 rows.
+        tx.feishu_save_result("call-late-rev", &"f".repeat(64), &json!({"late": true}))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // 2. Retiring bot commits status='deleting' before late feishu_save_result.
+        let ticket = preview(&app, &bot_retiring, "delete").await;
+        assert_eq!(execute(&app, &ticket, "late-bot-op").await.0, 202);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.feishu_save_result("call-late-bot", &"f".repeat(64), &json!({"late": true}))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // 3a. Concurrent overlap: revoke tx acquires the 0661 advisory lock first;
+        // overlapping late write must wait until revoke commits, then observe
+        // memory_forgotten_tasks and drop the row.
+        let mut tx_revoke_a = store.write(&ctx, &fence).await.unwrap();
+        let mut tx_write_a = store.write(&ctx, &fence).await.unwrap();
+        let forget_ready = Notify::new();
+        let write_finished = AtomicBool::new(false);
+        let (r1, r2) = tokio::join!(
+            async {
+                tx_revoke_a
+                    .revoke_chat(&bot_race_a, &[msg_race_a], false, &Local)
+                    .await
+                    .unwrap();
+                forget_ready.notify_one();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    !write_finished.load(Ordering::SeqCst),
+                    "late write must serialize behind in-progress revoke transaction"
+                );
+                tx_revoke_a.commit().await.unwrap();
+            },
+            async {
+                forget_ready.notified().await;
+                tx_write_a
+                    .feishu_save_result("call-race-a", &"f".repeat(64), &json!({"race": "a"}))
+                    .await
+                    .unwrap();
+                write_finished.store(true, Ordering::SeqCst);
+                tx_write_a.commit().await.unwrap();
+            }
+        );
+        let ((), ()) = (r1, r2);
+
+        // 3b. Reverse concurrent overlap: write tx acquires the 0661 advisory lock first;
+        // overlapping revoke tx must wait until write commits, then see and delete the row.
+        let mut tx_write_b = store.write(&ctx, &fence).await.unwrap();
+        let mut tx_revoke_b = store.write(&ctx, &fence).await.unwrap();
+        let write_ready = Notify::new();
+        let forget_finished = AtomicBool::new(false);
+        let (r1, r2) = tokio::join!(
+            async {
+                tx_write_b
+                    .feishu_save_result("call-race-b", &"f".repeat(64), &json!({"race": "b"}))
+                    .await
+                    .unwrap();
+                write_ready.notify_one();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(
+                    !forget_finished.load(Ordering::SeqCst),
+                    "revoke trigger must serialize behind in-progress write transaction"
+                );
+                tx_write_b.commit().await.unwrap();
+            },
+            async {
+                write_ready.notified().await;
+                tx_revoke_b
+                    .revoke_chat(&bot_race_b, &[msg_race_b], false, &Local)
+                    .await
+                    .unwrap();
+                forget_finished.store(true, Ordering::SeqCst);
+                tx_revoke_b.commit().await.unwrap();
+            }
+        );
+        let ((), ()) = (r1, r2);
+
+        let residual: i64 = sqlx::query_scalar("SELECT count(*) FROM app.feishu_tool_results")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(residual, 0, "no late or concurrent write may survive");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn forgetting_2500_tasks_purges_feishu_results_within_two_seconds() {
+    use core_store::domains::conversations::{Submission, fixture::Local};
+    use std::time::{Duration, Instant};
+
+    isolated(|db| async move {
+        let (state, ctx, fence, _partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bot = create(&app, "feishu-bulk").await;
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let seed_turn = tx
+            .send_chat(
+                Submission {
+                    bot: &bot,
+                    content: "seed",
+                    client: "bulk-seed",
+                    session: "owner",
+                    options: Default::default(),
+                    queued_model: None,
+                },
+                &Local,
+            )
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let keep_task = seed_turn.task_id.expect("task id");
+
+        // Seed 2,500 tasks + tool calls (with 500 Feishu tool results) + 1 kept call.
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "WITH base AS (
+                    SELECT wid,workspace_id,owner_user_id,conversation_id,bot_id,authorized_session_id,
+                           (SELECT id FROM app.runtime_sessions rs WHERE rs.wid=t.wid AND rs.conversation_id=t.conversation_id LIMIT 1) AS rs_id
+                    FROM app.tasks t WHERE t.id='{keep_task}'
+                 ), ins_tasks AS (
+                    INSERT INTO app.tasks(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,authorized_session_id,objective,status,created_at,deadline_at,ended_at)
+                    SELECT b.wid,'bulk-'||g,b.workspace_id,b.owner_user_id,b.conversation_id,b.bot_id,b.authorized_session_id,'bulk','succeeded',g,g+1000,g+1
+                    FROM base b CROSS JOIN generate_series(1,2500) g
+                    RETURNING wid,id,workspace_id,owner_user_id,conversation_id,bot_id
+                 ), ins_runs AS (
+                    INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                    SELECT t.wid,'run-'||t.id,t.id,t.workspace_id,t.owner_user_id,t.conversation_id,t.bot_id,b.rs_id,1,'w','m',1,'m','ended',1,2
+                    FROM (
+                        SELECT wid,id,workspace_id,owner_user_id,conversation_id,bot_id FROM ins_tasks
+                        UNION ALL
+                        SELECT wid,id,workspace_id,owner_user_id,conversation_id,bot_id FROM app.tasks WHERE id='{keep_task}'
+                    ) t CROSS JOIN base b
+                    RETURNING wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id
+                 ), ins_calls AS (
+                    INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,result_hash,created_at,retention_stage)
+                    SELECT r.wid,'call-'||r.task_id,r.task_id,r.id,r.workspace_id,r.owner_user_id,r.conversation_id,r.bot_id,r.runtime_session_id,'a','p-'||r.task_id,'feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'succeeded','{{\"ok\":true}}',repeat('b',64),1,0
+                    FROM ins_runs r
+                    RETURNING wid,id,task_id
+                 )
+                 INSERT INTO app.feishu_tool_results(wid,call_id,digest,result)
+                 SELECT wid,id,repeat('f',64),'{{\"ok\":true}}'::jsonb
+                 FROM ins_calls
+                 WHERE task_id='{keep_task}' OR task_id IN (SELECT 'bulk-'||g FROM generate_series(1,500) g);"
+            ),
+        )
+        .await;
+
+        let started = Instant::now();
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.memory_forgotten_tasks(wid,task_id)
+             SELECT app.current_wid(),'bulk-'||g FROM generate_series(1,2500) g",
+        )
+        .await;
+        let elapsed_non_empty = started.elapsed();
+        assert!(
+            elapsed_non_empty < Duration::from_secs(2),
+            "bulk forget of 2,500 tasks took {:?} (> 2s)",
+            elapsed_non_empty
+        );
+
+        let kept: Vec<String> = sqlx::query_scalar(
+            "SELECT call_id FROM app.feishu_tool_results ORDER BY call_id",
+        )
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(kept, vec![format!("call-{keep_task}")]);
+
+        // Also exercise the empty-table fast path with 2,500 tasks when feishu_tool_results is empty.
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "DELETE FROM app.feishu_tool_results;
+                 WITH base AS (
+                    SELECT wid,workspace_id,owner_user_id,conversation_id,bot_id,authorized_session_id
+                    FROM app.tasks WHERE id='{keep_task}'
+                 )
+                 INSERT INTO app.tasks(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,authorized_session_id,objective,status,created_at,deadline_at,ended_at)
+                 SELECT b.wid,'empty-'||g,b.workspace_id,b.owner_user_id,b.conversation_id,b.bot_id,b.authorized_session_id,'bulk','succeeded',g,g+1000,g+1
+                 FROM base b CROSS JOIN generate_series(1,2500) g;"
+            ),
+        )
+        .await;
+
+        let started_empty = Instant::now();
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.memory_forgotten_tasks(wid,task_id)
+             SELECT app.current_wid(),'empty-'||g FROM generate_series(1,2500) g",
+        )
+        .await;
+        let elapsed_empty = started_empty.elapsed();
+        assert!(
+            elapsed_empty < Duration::from_secs(2),
+            "empty-table fast-path forget of 2,500 tasks took {:?} (> 2s)",
+            elapsed_empty
+        );
+    })
+    .await;
+}

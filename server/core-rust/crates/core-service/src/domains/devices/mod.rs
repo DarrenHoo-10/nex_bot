@@ -1,5 +1,7 @@
+mod cli_write;
 mod dcp;
 mod directory;
+mod injections;
 mod preview;
 mod review;
 mod upgrade;
@@ -92,6 +94,7 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let g = run.state.service::<Gateway>()?;
+                g.prune_injections();
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 let more = tx
                     .sweep_devices(
@@ -130,7 +133,11 @@ pub struct Gateway {
     waking: wake::Flights,
     preview: preview::Hub,
     directory_cursor: Mutex<String>,
+    injections: Mutex<HashMap<InjectionKey, injections::Cached>>,
 }
+#[derive(Hash, PartialEq, Eq)]
+struct InjectionKey(Uuid, String, String);
+
 // Keep the call's place until the single WebSocket writer dequeues it.
 // A priority stop may overtake other traffic, never the call it stops.
 struct Outbound {
@@ -146,7 +153,9 @@ struct Connection {
     cancel: mpsc::Sender<Message>,
     reconcile_stop: tokio::sync::Notify,
     preview: watch::Sender<Option<Message>>,
-    cli_data: mpsc::Sender<Message>,
+    cli_data: mpsc::Sender<cli_write::Frame>,
+    cli_eof: CancellationToken,
+    shutdown: CancellationToken,
     cli_done: watch::Sender<Option<Uuid>>,
     ping: tokio::sync::Notify,
     live: Mutex<Live>,
@@ -207,6 +216,7 @@ impl Gateway {
             waking: Default::default(),
             preview: Default::default(),
             directory_cursor: Default::default(),
+            injections: Default::default(),
         }
     }
     fn connection(&self, id: &str) -> Option<Arc<Connection>> {
@@ -267,6 +277,7 @@ impl Gateway {
             return false;
         }
         current.stop.cancel();
+        self.forget_socket(&current.link, None);
         true
     }
     pub async fn wait_for_online(&self, id: &str, limit: Duration) -> bool {
@@ -289,20 +300,10 @@ impl Gateway {
         Ok(())
     }
     pub fn cli_send(&self, id: &str, socket: Uuid, frame: Message) -> Result<()> {
-        let c = self
-            .connection(id)
-            .filter(|c| c.link.socket == socket && c.live.lock().is_ok_and(|l| l.cli))
-            .ok_or(CoreError::Forbidden)?;
-        if !match &frame {
-            Message::Binary(_) => true,
-            Message::Text(s) => serde_json::from_str::<Value>(s)
-                .ok()
-                .is_some_and(|v| v["type"].as_str().is_some_and(|s| s.starts_with("cli."))),
-            _ => false,
-        } {
-            return Err(CoreError::Invalid);
-        }
-        c.cli_data.try_send(frame).map_err(|_| CoreError::Busy)
+        let c = self.cli_target(id, socket, &frame)?;
+        c.cli_data
+            .try_send(cli_write::Frame::Untracked(frame))
+            .map_err(|_| CoreError::Busy)
     }
 }
 fn message(v: Value) -> Message {
@@ -471,6 +472,7 @@ impl Request<'_> {
         if let Some(reason) = reason {
             return Ok(json!({"ok":true,"revoked":false,"reason":reason}));
         }
+        self.g.forget_injection(self.ctx.wid(), id, None);
         // A socket may have finished installing while the revocation waited.
         // Re-read after commit, without terminating a later, valid re-pair.
         if let Some(current) = self.g.connection(id)
@@ -628,6 +630,9 @@ async fn manage(
                     .await?;
             }
             tx.commit().await?;
+            if !phone {
+                g.forget_injection(ctx.wid(), &pair.device_id, None);
+            }
             r.paired(pair).await
         }
         "/api/devices/binding" => {
@@ -803,7 +808,7 @@ async fn manage(
     }
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 impl Gateway {
     /// D02 owner-only entry for manual investigation. No receipt body is
@@ -845,6 +850,7 @@ impl Gateway {
         )
         .await?;
         tx.commit().await?;
+        gateway.forget_injection(ctx.wid(), &review.device, Some(&review.call));
         Ok(())
     }
 }

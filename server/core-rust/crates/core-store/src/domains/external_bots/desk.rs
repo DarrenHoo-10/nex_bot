@@ -345,6 +345,13 @@ impl PgWrite {
             .bind(source.map(|s|s.version)).bind(if bot.is_some(){"failed"}else{"dropped"})
             .fetch_all(self.connection()).await.map_err(db_error)?;
         if closed.is_empty() {
+            if let Some(b) = bot
+                && let Some(t) = self.active_task().await?
+                && t.bot == b
+                && !self.has_open(&t).await?
+            {
+                return self.finish_task(&t, "dropped", now).await;
+            }
             return Ok(());
         }
         // A settings change can release the entire backlog. Wake all
@@ -434,7 +441,7 @@ impl PgWrite {
         let wid = self.context().wid();
         let (requests, tokens, accepted, skipped, dropped): (i64, i64, i64, i64, i64) =
             sqlx::query_as(
-                "SELECT count(*),sum(tokens)::bigint,
+                "SELECT count(*),coalesce(sum(tokens),0)::bigint,
             count(*) FILTER(WHERE status='accepted'),count(*) FILTER(WHERE status='skipped'),
             count(*) FILTER(WHERE status='dropped')
             FROM app.organizer_requests WHERE wid=$1 AND task_id=$2",

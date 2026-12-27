@@ -119,7 +119,8 @@ CREATE TABLE app.device_calls(
  lease_expires_at bigint,
  deadline_at bigint NOT NULL,
  result_hash text,
- result_json text CHECK(result_json IS NULL OR result_json IS JSON),
+ -- Only the tool ledger may retain the body, including before settlement.
+ result_json text NOT NULL DEFAULT 'null' CHECK(result_json='null'),
  received_at bigint,
  created_at bigint NOT NULL,
  version bigint NOT NULL,
@@ -131,7 +132,7 @@ CREATE TABLE app.device_calls(
  CHECK(deadline_at>created_at AND (lease_issued_at IS NULL)=(lease_expires_at IS NULL)),
  CHECK(lease_expires_at IS NULL OR (lease_expires_at>lease_issued_at AND lease_expires_at<=lease_issued_at+30000 AND lease_expires_at<=deadline_at)),
  CHECK(status NOT IN ('delivered','running') OR (lease_seq>0 AND lease_expires_at IS NOT NULL)),
- CHECK(status NOT IN ('succeeded','failed') OR (result_hash IS NOT NULL AND result_json IS NOT NULL AND received_at IS NOT NULL)),
+ CHECK(status NOT IN ('succeeded','failed') OR (result_hash IS NOT NULL AND received_at IS NOT NULL)),
  CHECK(result_hash IS NULL OR length(result_hash)=64),
  FOREIGN KEY(wid,grant_id,workspace_id,owner_user_id,bot_id,device_id,local_grant_id)
  REFERENCES app.device_grants(wid,id,workspace_id,owner_user_id,bot_id,device_id,local_grant_id)

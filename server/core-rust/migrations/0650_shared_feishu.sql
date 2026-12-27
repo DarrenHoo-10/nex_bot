@@ -130,11 +130,13 @@ BEGIN
     control.feishu_account_codes,
     control.feishu_group_claims,
     control.feishu_group_members,
-    control.feishu_router_inbox,
-    control.feishu_sends,
+    control.feishu_router_inbox TO %I',
+    CASE WHEN NEW.purpose='edge' THEN 'SELECT,INSERT,UPDATE,DELETE' ELSE 'SELECT,INSERT' END, NEW.login);
+   -- Only the running gateway writes these. The importer may check that they are empty.
+   EXECUTE format('GRANT %s ON control.feishu_sends,
     control.feishu_handoffs,
     control.feishu_private_chats TO %I',
-    CASE WHEN NEW.purpose='edge' THEN 'SELECT,INSERT,UPDATE,DELETE' ELSE 'SELECT,INSERT' END, NEW.login);
+    CASE WHEN NEW.purpose='edge' THEN 'SELECT,INSERT,UPDATE,DELETE' ELSE 'SELECT' END, NEW.login);
  END IF;
  RETURN NEW;
 END $$;
