@@ -1371,14 +1371,11 @@ async fn check_stopped_read(remove: bool) {
         };
         let peer = bridge();
         if remove {
-            db.seed(
-                &d.store,
-                &d.ctx,
-                &d.fence,
-                "UPDATE app.devices SET status='revoked' WHERE id='d'",
-            )
-            .await;
             let mut tx = d.tx().await;
+            assert_eq!(
+                tx.revoke_device(&owner, "d", &json!({})).await.unwrap(),
+                None
+            );
             tx.close_removed_device(&owner, "d", &peer).await.unwrap();
             tx.commit().await.unwrap();
         } else {
