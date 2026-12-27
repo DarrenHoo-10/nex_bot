@@ -90,6 +90,9 @@ impl Links {
             if owner == bots::CleanupOwner::D19 {
                 return core_store::domains::feishu::FeishuCleanup::registration();
             }
+            if owner == bots::CleanupOwner::D26 {
+                return core_store::domains::library::LibraryCleanup::registration();
+            }
             let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = if owner == bots::CleanupOwner::D14 {
                 Arc::new(AttachmentLifecycle::new(self.clone()))
             } else {
