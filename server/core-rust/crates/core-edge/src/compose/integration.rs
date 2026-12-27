@@ -687,6 +687,7 @@ async fn scenario(db: Database, end: End) {
         );
     }
     for path in [
+        "/api/approvals",
         "/api/cancel",
         "/api/resume",
         "/api/todos/save",
@@ -797,7 +798,6 @@ async fn scenario(db: Database, end: End) {
         ("/api/cli-agents/images", "D25"),
         ("/api/wecom/save", "D20"),
         ("/api/bots/lifecycle/preview", "D06"),
-        ("/api/approvals", "D09"),
         ("/api/connections/save", "D15"),
     ] {
         let missing = post(path)

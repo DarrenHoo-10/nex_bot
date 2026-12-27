@@ -168,6 +168,7 @@ impl PgWrite {
         let envelope = json!({"version":1,"callId":key,"botId":run.bot,"taskId":task,"capability":intent.action,"targetId":auth.target_id,"arguments":args});
         let digest = hash(&canonical(&envelope));
         let mut status = match auth.gate {
+            Gate::Unavailable(_) => "failed",
             Gate::Approval => "awaiting_approval",
             Gate::Execute => "ready",
             Gate::Reject => "rejected",
@@ -176,7 +177,12 @@ impl PgWrite {
             status = "rejected"
         }
         let invalid = catalog::missing(&intent.action, &intent.arguments)?;
-        let local = if status == "rejected" {
+        let local = if let Gate::Unavailable(owner) = auth.gate {
+            status = "failed";
+            Some(
+                json!({"error":format!("{} 暂未接入（{owner}）",intent.action),"code":"tool_unavailable","owner":owner,"action":intent.action}),
+            )
+        } else if status == "rejected" {
             Some(json!({"error":"该助手无权调用此工具"}))
         } else if invalid.is_some() {
             status = "failed";
@@ -352,7 +358,32 @@ impl PgWrite {
             json!({"attempt":attempt.attempt_id}),
         )
         .await?;
-        Ok(Some(op))
+        // A rollback must undo both the domain mutation and its receipt.
+        // Only the external lane may leave this transaction in "sending".
+        self.begin_item().await?;
+        let local = ports.local(self, &op).await;
+        let result = match self.end_item(local).await? {
+            Ok(None) => return Ok(Some(op)),
+            Ok(Some(result)) => result,
+            Err(
+                e @ (CoreError::Busy
+                | CoreError::Timeout
+                | CoreError::StaleFence
+                | CoreError::Internal),
+            ) => return Err(e),
+            Err(e) => {
+                let public = e.public();
+                ToolResult {
+                    call_id: id.clone(),
+                    outcome: ToolOutcome::Failed,
+                    media: vec![],
+                    result: json!({"error":public.message,"code":public.code}),
+                }
+            }
+        };
+        self.record_tool(attempt, &op, &Dispatch::Delivered(result), ports)
+            .await?;
+        Ok(None)
     }
     /// D04 owns the outer receipt transaction when a device reports back.
     /// Never open a nested PgStore transaction from that path.

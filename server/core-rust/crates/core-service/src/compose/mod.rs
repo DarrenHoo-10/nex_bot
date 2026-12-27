@@ -8,6 +8,7 @@ mod legacy;
 mod routing;
 mod runtime;
 mod teams;
+pub mod tools;
 pub use legacy::{LEGACY, workspace_paths, workspace_routes};
 mod bridge;
 mod cli;
@@ -63,7 +64,7 @@ pub struct Application {
     pub state: http::AppState,
     pub router: axum::Router,
 }
-const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 17] {
+const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 18] {
     [
         if apple {
             domains::sync_push::JOBS
@@ -77,6 +78,7 @@ const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 17] {
         domains::models::JOBS,
         domains::conversations::JOBS,
         domains::runtime::JOBS,
+        domains::approvals::JOBS.split_at(1).0,
         domains::jobs::JOBS,
         domains::routines::JOBS,
         domains::external_bots::JOBS,
@@ -221,7 +223,6 @@ fn unavailable() -> http::UnavailableRoutes {
     use domains::*;
     let mut map = HashMap::new();
     for (routes, why) in [
-        (approvals::ROUTES, "D09 approvals / D08 runtime"),
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
         (finance::ROUTES, "D21 finance / Stock"),
@@ -236,6 +237,11 @@ fn unavailable() -> http::UnavailableRoutes {
             disable_route(&mut map, r.path(), why);
         }
     }
+    disable_route(
+        &mut map,
+        "/api/cli-agents/auto-approval",
+        "D09 automatic review / D15",
+    );
     // Reads backed by a live Hub are available before the confirmed
     // command writer. Keep device mutations closed until that writer lands.
     for route in cli_environment::ROUTES {
