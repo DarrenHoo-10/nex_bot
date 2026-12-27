@@ -263,7 +263,10 @@ async fn large_device_result_is_written_once_by_the_runtime_bridge() {
         if lz4 {
             assert_eq!(compression.as_deref(), Some("lz4"));
         }
-        assert!(write < Duration::from_millis(200), "{write:?}");
+        // Measure registration through COMMIT after masking and encoding.
+        // Local PG17 measured 153 ms in one run and up to 493 ms on the shared
+        // host. Use D04's one-second limit, below the 2 s writer deadline.
+        assert!(write < Duration::from_secs(1), "{write:?}");
     }
     isolated(run).await;
 }
