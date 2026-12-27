@@ -1061,6 +1061,19 @@ impl Cleaner<PgWrite> for DomainCleaner {
                         .map_err(db_error)?;
                         tx.notify_on_commit("wecom.manage");
                     }
+                    // Wipe reply destination even if the connector was already detached or reassigned;
+                    // trigger `wecom_forget_destination` keeps the immutable origin row intact.
+                    sqlx::query(
+                        "UPDATE app.personal_wecom_task_origins
+                         SET connector_id=NULL, chat_id=NULL, chat_type=NULL, sender_userid=NULL
+                         WHERE wid=$1 AND bot_id=$2
+                           AND (connector_id IS NOT NULL OR chat_id IS NOT NULL OR chat_type IS NOT NULL OR sender_userid IS NOT NULL)",
+                    )
+                    .bind(wid)
+                    .bind(bot)
+                    .execute(tx.connection())
+                    .await
+                    .map_err(db_error)?;
                     None
                 }
                 CleanupOwner::D21 => {
@@ -1190,8 +1203,20 @@ impl Cleaner<PgWrite> for DomainCleaner {
                         AND NOT EXISTS(SELECT FROM app.agent_topics WHERE wid=$1 AND bot_id=$2)
                         AND NOT EXISTS(SELECT FROM app.agent_topic_inputs WHERE wid=$1 AND bot_id=$2)
                         AND NOT EXISTS(SELECT FROM app.agent_topic_edits WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.agent_topic_children WHERE wid=$1
+                            AND (conversation_id IN (SELECT id FROM app.conversations WHERE wid=$1 AND bot_id=$2)
+                                 OR root_conversation_id IN (SELECT id FROM app.conversations WHERE wid=$1 AND bot_id=$2)))
                         AND NOT EXISTS(SELECT FROM app.assistant_conversations WHERE wid=$1 AND bot_id=$2)
-                        AND NOT EXISTS(SELECT FROM app.agent_journal WHERE wid=$1 AND bot_id=$2)",
+                        AND NOT EXISTS(SELECT FROM app.agent_journal WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.conversation_note_items WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.conversation_note_item_history WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.conversation_note_counters WHERE wid=$1
+                            AND conversation_id IN (SELECT id FROM app.conversations WHERE wid=$1 AND bot_id=$2))
+                        AND NOT EXISTS(SELECT FROM app.conversation_handovers WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.pending_tool WHERE wid=$1
+                            AND conversation_id IN (SELECT id FROM app.conversations WHERE wid=$1 AND bot_id=$2))
+                        AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE wid=$1 AND bot_id=$2 AND completed_at IS NULL)
+                        AND NOT EXISTS(SELECT FROM app.inbox WHERE wid=$1 AND bot_id=$2 AND active_task_id IS NOT NULL)",
                 )
                 .bind(wid)
                 .bind(bot)
@@ -1202,7 +1227,23 @@ impl Cleaner<PgWrite> for DomainCleaner {
                     "SELECT NOT EXISTS(SELECT FROM app.tasks WHERE wid=$1 AND bot_id=$2 AND (ended_at IS NULL OR objective NOT IN ('','[已遗忘]') OR result_summary IS NOT NULL))
                         AND NOT EXISTS(SELECT FROM app.tool_calls WHERE wid=$1 AND bot_id=$2
                             AND (arguments_json<>'{}' OR canonical_envelope<>'{}' OR authorization_snapshot_json IS NOT NULL
-                                 OR result_artifact_id IS NOT NULL OR (result_json IS NOT NULL AND result_json<>'null')))
+                                 OR result_artifact_id IS NOT NULL OR (result_json IS NOT NULL AND result_json<>'null')
+                                 OR media<>'[]' OR retention_stage<2))
+                        AND NOT EXISTS(SELECT FROM app.a2a_messages WHERE wid=$1 AND (sender_bot_id=$2 OR receiver_bot_id=$2)
+                            AND (payload<>'{}' OR result IS NOT NULL))
+                        AND NOT EXISTS(SELECT FROM app.task_runs WHERE wid=$1 AND bot_id=$2 AND ended_at IS NULL)
+                        AND NOT EXISTS(SELECT FROM app.maintenance_runs WHERE wid=$1 AND bot_id=$2 AND status='active')
+                        AND NOT EXISTS(SELECT FROM app.model_invocations WHERE wid=$1 AND status='in_flight'
+                            AND run_id IN (SELECT id FROM app.task_runs WHERE wid=$1 AND bot_id=$2))
+                        AND NOT EXISTS(SELECT FROM app.run_lease WHERE wid=$1
+                            AND conversation_id IN (SELECT id FROM app.conversations WHERE wid=$1 AND bot_id=$2))
+                        AND NOT EXISTS(SELECT FROM app.runtime_maintenance_due WHERE wid=$1
+                            AND conversation_id IN (SELECT id FROM app.conversations WHERE wid=$1 AND bot_id=$2))
+                        AND NOT EXISTS(SELECT FROM app.compaction_failures WHERE wid=$1
+                            AND runtime_id IN (SELECT id FROM app.runtime_sessions WHERE wid=$1 AND bot_id=$2))
+                        AND NOT EXISTS(SELECT FROM app.agent_task_links WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.chat_dispatch WHERE wid=$1
+                            AND task_id IN (SELECT id FROM app.tasks WHERE wid=$1 AND bot_id=$2))
                         AND NOT EXISTS(SELECT FROM app.runtime_input_deliveries WHERE wid=$1 AND bot_id=$2)
                         AND NOT EXISTS(SELECT FROM app.runtime_sessions WHERE wid=$1 AND bot_id=$2)
                         AND NOT EXISTS(SELECT FROM app.context_checkpoints WHERE wid=$1 AND bot_id=$2)",
@@ -1287,7 +1328,9 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .await
                 .map_err(db_error)?,
                 CleanupOwner::D20 => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT FROM app.personal_wecom_apps WHERE wid=$1 AND bot_id=$2)",
+                    "SELECT NOT EXISTS(SELECT FROM app.personal_wecom_apps WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.personal_wecom_task_origins WHERE wid=$1 AND bot_id=$2
+                            AND (connector_id IS NOT NULL OR chat_id IS NOT NULL OR chat_type IS NOT NULL OR sender_userid IS NOT NULL))",
                 )
                 .bind(wid)
                 .bind(bot)

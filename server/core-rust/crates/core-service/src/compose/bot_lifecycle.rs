@@ -1069,4 +1069,114 @@ mod tests {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn d08_d07_d20_verify_catches_plaintext_runtime_and_wecom_origin_residuals() {
+        use core_domain::domains::bots::{Cleaner as _, Cleanup, CleanupOwner, Phase};
+        isolated(|db| async move {
+            let store = db.store().await;
+            let ctx = owner_ctx(db.wid).await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let h64 = "c".repeat(64);
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
+                       (app.current_wid(),'b-v','personal','local-owner','deleted','核验助手',1),
+                       (app.current_wid(),'b-other','personal','local-owner','active','协作助手',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq,active_task_id)
+                       VALUES(app.current_wid(),'b-v','local-owner',0,1,'t-v');
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
+                       (app.current_wid(),'c-v','b-v','local-owner','deleted','[已遗忘]'),
+                       (app.current_wid(),'c-child','b-other','local-owner','open','子会话');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,objective,created_at,deadline_at,ended_at) VALUES
+                       (app.current_wid(),'t-v','b-v','local-owner','c-v','succeeded','[已遗忘]',1,100,2),
+                       (app.current_wid(),'t-child','b-other','local-owner','c-child','succeeded','子任务',1,100,2);
+                     INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                       VALUES(app.current_wid(),'rs-v','personal','local-owner','c-v','b-v','k','1','1','active',1);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+                       VALUES(app.current_wid(),'run-v','t-v','personal','local-owner','c-v','b-v','rs-v',1,'w','m',1,'m','active',1);
+                     -- D08 residuals: tool_calls media + retention_stage<2, plaintext a2a_messages, active task_run
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,media,retention_stage,created_at)
+                       VALUES(app.current_wid(),'tc-v','t-v','run-v','personal','local-owner','c-v','b-v','rs-v','e1','p1','web.fetch','1','connector','c','{{}}','{{}}','{h64}','succeeded','null','[{{\"url\":\"x\"}}]',1,1);
+                     INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,result,created_at)
+                       VALUES(app.current_wid(),'a2a-v','tc-v','t-v','b-v','b-other','c-child','t-child','t-v',1,'succeeded','{{\"prompt\":\"私密委派\"}}','私密结果',1);
+                     -- D07 residuals: note items, history, handover, incomplete deletion job, inbox.active_task_id
+                     INSERT INTO app.conversation_note_items(wid,conversation_id,id,seq,bot_id,kind,text,task_id,created_at,updated_at)
+                       VALUES(app.current_wid(),'c-v','ni-1',1,'b-v','fact','笔记正文','t-v',1,1);
+                     INSERT INTO app.conversation_note_item_history(wid,id,conversation_id,item_id,bot_id,kind,text,task_id,edited_by_task_id,created_at,archived_at)
+                       VALUES(app.current_wid(),'nih-1','c-v','ni-1','b-v','fact','旧笔记','t-v','t-v',1,2);
+                     INSERT INTO app.conversation_handovers(wid,conversation_id,bot_id,first_entry,last_entry,started_at,ended_at,body,model,notes_snapshot_json,gathered_at,created_at)
+                       VALUES(app.current_wid(),'c-v','b-v','e1','e2',1,2,'交接正文','m','[]',2,2);
+                     INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at)
+                       VALUES(app.current_wid(),'mdj-1','b-v','[]',1);
+                     -- D20 residual: detached task origin still carrying reply address (connector_id already NULL)
+                     INSERT INTO app.personal_wecom_task_origins(wid,task_id,connector_id,bot_id,receiver_generation,chat_id,chat_type,sender_userid)
+                       VALUES(app.current_wid(),'t-v',NULL,'b-v',1,'chat-secret','single','user-secret');"
+                ),
+            )
+            .await;
+
+            for (owner, phase) in [
+                (CleanupOwner::D08, Phase::Tasks),
+                (CleanupOwner::D07, Phase::Messages),
+                (CleanupOwner::D20, Phase::Finish),
+            ] {
+                let cleaner = DomainCleaner(owner);
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                assert!(
+                    !cleaner.verify(&mut tx, "op-v", "b-v").await.unwrap(),
+                    "{owner:?} verify must catch residuals before clean"
+                );
+                let page = cleaner
+                    .clean(
+                        &mut tx,
+                        Cleanup {
+                            operation: "op-v",
+                            bot: "b-v",
+                            phase,
+                            cursor: "",
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(page.next.is_none());
+                assert!(
+                    cleaner.verify(&mut tx, "op-v", "b-v").await.unwrap(),
+                    "{owner:?} verify must pass after clean"
+                );
+                tx.commit().await.unwrap();
+            }
+
+            // Audit rows remain intact while private payloads/reply destinations are wiped.
+            let (a2a_exists, mdj_done, origin_exists, origin_chat, origin_sender): (
+                bool,
+                bool,
+                bool,
+                Option<String>,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT
+                    EXISTS(SELECT FROM app.a2a_messages WHERE wid=$1 AND id='a2a-v' AND payload='{}' AND result IS NULL),
+                    EXISTS(SELECT FROM app.message_deletion_jobs WHERE wid=$1 AND id='mdj-1' AND completed_at IS NOT NULL),
+                    EXISTS(SELECT FROM app.personal_wecom_task_origins WHERE wid=$1 AND task_id='t-v'),
+                    (SELECT chat_id FROM app.personal_wecom_task_origins WHERE wid=$1 AND task_id='t-v'),
+                    (SELECT sender_userid FROM app.personal_wecom_task_origins WHERE wid=$1 AND task_id='t-v')",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert!(a2a_exists);
+            assert!(mdj_done);
+            assert!(origin_exists);
+            assert!(origin_chat.is_none());
+            assert!(origin_sender.is_none());
+        })
+        .await;
+    }
 }
