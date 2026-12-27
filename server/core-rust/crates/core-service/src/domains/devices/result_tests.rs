@@ -290,6 +290,18 @@ async fn structured_35_mib_tool_result_is_prepared_before_writing() {
     isolated(|db| large_tool_result(db, false)).await;
 }
 
+// This isolated store has no service lease worker. Keep the same writer
+// generation alive during CPU work, including slow debug builds.
+async fn with_lease<T>(store: &PgStore, work: impl Future<Output = T>) -> T {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            value = &mut work => return value,
+            () = tokio::time::sleep(Duration::from_secs(5)) => store.renew_current().await.unwrap(),
+        }
+    }
+}
+
 async fn large_tool_result(db: Database, binary: bool) {
     const SIZE: usize = 35 * 1024 * 1024;
     let store = db.single_store().await;
@@ -299,7 +311,7 @@ async fn large_tool_result(db: Database, binary: bool) {
     let (fixture, link) = pending_call(&store, &ctx, &f, &"c".repeat(64), "large-tool").await;
     db.seed(&store, &ctx, &f, TOOL).await;
     add_mask(&store, &ctx, &f, "fixture-absent-mask").await;
-    let (frame, size) = tokio::task::spawn_blocking(move || {
+    let (frame, size) = with_lease(&store, tokio::task::spawn_blocking(move || {
         use std::fmt::Write;
         let mut body = String::with_capacity(SIZE+256);
         if binary {
@@ -323,11 +335,14 @@ async fn large_tool_result(db: Database, binary: bool) {
         }
         let frame=format!(r#"{{"type":"result","callId":"large-tool","argumentHash":"{}","resultHash":"{}","result":{body}}}"#,hash("{}"), hash(&body));
         (Message::Text(frame.into()),body.len())
-    }).await.unwrap();
+    })).await.unwrap();
+    store.renew_current().await.unwrap();
     let mut budget = call();
     let received = Instant::now();
     let dcp::Incoming::Text(mut frame, Some((id, digest, wire, failed))) =
-        dcp::Incoming::decode(frame, &mut budget).await.unwrap()
+        with_lease(&store, dcp::Incoming::decode(frame, &mut budget))
+            .await
+            .unwrap()
     else {
         panic!("missing receipt")
     };
@@ -345,10 +360,13 @@ async fn large_tool_result(db: Database, binary: bool) {
         .device_call_masks(&vault_key(), &proof, None)
         .await
         .unwrap();
-    let result = tokio::task::spawn_blocking(move || masks.prepare(&frame["result"].take()))
-        .await
-        .unwrap()
-        .unwrap();
+    let result = with_lease(
+        &store,
+        tokio::task::spawn_blocking(move || masks.prepare(&frame["result"].take())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let receipt = DeviceReceipt {
         link: &link,
         proof: &proof,

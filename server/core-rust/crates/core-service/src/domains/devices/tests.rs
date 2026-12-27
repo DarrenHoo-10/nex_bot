@@ -2531,9 +2531,12 @@ async fn active_grants_and_unknown_calls_use_partial_indexes() {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        for page in 0..20 {
-            let lo = page * 500 + 1;
-            let hi = lo + 499;
+        // Each synthetic call checks its matching grant. Keep both inserts
+        // within the normal transaction budget on a shared test server.
+        const ROWS: usize = 10_000;
+        const BATCH: usize = 100;
+        for lo in (1..=ROWS).step_by(BATCH) {
+            let hi = (lo + BATCH - 1).min(ROWS);
             db.seed(&store,&ctx,&f,&format!("INSERT INTO app.device_grants
                 SELECT wid,'grant'||n,workspace_id,owner_user_id,bot_id,device_id,local_grant_id,2,scope_json,
                     CASE WHEN n%2=0 THEN 'stale' ELSE 'revoked' END,created_at,expires_at,version
