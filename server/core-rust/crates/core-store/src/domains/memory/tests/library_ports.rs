@@ -190,10 +190,12 @@ async fn automatic_writers_cannot_recreate_deleted_page_by_id_slug_or_title() {
         .execute(tx.connection())
         .await
         .unwrap();
-        for (id, slug, title) in [
-            ("doc", "new", "changed"),
-            ("new-id", "old", "changed"),
-            ("fresh", "new", "weekly 周报"),
+        for (actor, id, slug, title) in [
+            ("owner", "doc", "new", "changed"),
+            ("owner", "new-id", "old", "changed"),
+            ("nexagent-matters", "doc", "new", "changed"),
+            ("nexagent-matters", "new-id", "old", "changed"),
+            ("nexagent-matters", "fresh", "new", "weekly 周报"),
         ] {
             let page = Page {
                 id: id.into(),
@@ -212,7 +214,7 @@ async fn automatic_writers_cannot_recreate_deleted_page_by_id_slug_or_title() {
                         page: &page,
                         previous: None,
                     },
-                    "nexagent-matters",
+                    actor,
                     5,
                 )
                 .await;

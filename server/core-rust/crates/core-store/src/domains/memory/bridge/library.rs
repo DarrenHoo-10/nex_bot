@@ -201,16 +201,18 @@ impl PgWrite {
         owner: &str,
         book: Option<&str>,
         page: &Page,
+        by_owner: bool,
     ) -> Result<()> {
         let retired:bool=val!(self,
             "SELECT EXISTS(SELECT FROM app.memory_documents d
                 LEFT JOIN app.matter_pages m ON (m.wid,m.document_id)=(d.wid,d.id)
                 WHERE d.wid=app.current_wid() AND d.owner_user_id=$1 AND d.workspace_id='personal'
-                AND (d.status='deleted' OR NOT EXISTS(
-                     SELECT FROM app.memory_content c WHERE (c.wid,c.document_id)=(d.wid,d.id) AND c.content<>''))
-                AND (d.id=$2 OR (d.book_id IS NOT DISTINCT FROM $3 AND
-                    ((d.page_slug=$4 AND $4<>'') OR d.title=$5)) OR (m.project_key='' AND d.title=$5)))",
-            owner,&page.id,book,&page.slug,&page.title);
+                AND ((d.book_id IS NOT DISTINCT FROM $3 AND d.id<>$2 AND d.page_slug=$4 AND $4<>'')
+                  OR (d.id=$2 AND d.status='deleted')
+                  OR (NOT $6 AND d.title=$5 AND (d.book_id IS NOT DISTINCT FROM $3 OR m.project_key='')
+                      AND (d.status='deleted' OR NOT EXISTS(
+                          SELECT FROM app.memory_content c WHERE (c.wid,c.document_id)=(d.wid,d.id) AND c.content<>'')))))",
+            owner,&page.id,book,&page.slug,&page.title,by_owner);
         if retired {
             return Err(lib::error(409, "事项已存在或被删除"));
         }

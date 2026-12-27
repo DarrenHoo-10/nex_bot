@@ -87,10 +87,11 @@ impl PgWrite {
                 .source
                 .retired_pages
                 .contains(&(b.id.clone(), string(&data["slug"]).to_owned()))
-                || inv
-                    .source
-                    .retired_pages
-                    .contains(&(b.id.clone(), string(&data["title"]).to_owned()))
+                || (actor != "owner"
+                    && inv
+                        .source
+                        .retired_pages
+                        .contains(&(b.id.clone(), string(&data["title"]).to_owned())))
             {
                 return Err(stale());
             }
