@@ -1,4 +1,5 @@
 use super::*;
+use core_store::domains::connectors::ConnectorResult;
 use futures_util::{StreamExt, stream};
 pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
@@ -10,11 +11,12 @@ pub const JOBS: &[jobs::Job] = &[
             Box::pin(async move {
                 let port = run.state.service::<Connectors>()?;
                 let key = run.state.service::<VaultKey>()?;
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.connector_tick(&port.services(&key)).await?;
-                let delay = tx.next_connector_tick().await?;
-                tx.commit().await?;
-                Ok(Some(Instant::now() + Duration::from_millis(delay)))
+                let (batch, delay) = run
+                    .state
+                    .store()?
+                    .connector_tick(&run.context, &run.fence, &port.services(&key), &run.stop)
+                    .await?;
+                Ok(crate::domains::routines::next_batch(batch, Duration::from_millis(delay)).await)
             })
         },
     },
@@ -26,7 +28,11 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
+                tx.lock_workflow().await?;
                 tx.recover_effects().await?;
+                if run.stop.is_cancelled() {
+                    return Ok(None);
+                }
                 let tasks = tx.claim_due(WORK, 4).await?;
                 let full = tasks.len() == 4;
                 tx.commit().await?;
@@ -50,22 +56,34 @@ struct Checked<'a> {
     port: &'a Connectors,
     key: &'a VaultKey,
     attempt: &'a Attempt,
+    sent: std::sync::atomic::AtomicBool,
 }
 impl Checked<'_> {
     async fn validate(&self) -> Result<()> {
-        let mut tx = self
-            .run
-            .state
-            .store()?
-            .write(&self.run.context, &self.run.fence)
-            .await?;
+        // Stay inside dispatch's overall deadline. In a multi-step exchange
+        // retry only this read, never a token request that already went out.
+        loop {
+            if self.run.stop.is_cancelled() {
+                return Err(CoreError::Busy);
+            }
+            match self.check().await {
+                Ok(()) if self.run.stop.is_cancelled() => return Err(CoreError::Busy),
+                Err(CoreError::Busy) => sleep(Duration::from_millis(100)).await,
+                Err(CoreError::Unauthorized) => return Err(CoreError::Forbidden),
+                other => return other,
+            }
+        }
+    }
+    async fn check(&self) -> Result<()> {
+        let store = self.run.state.store()?;
+        store.validate(&self.run.context, &self.run.fence).await?;
+        let mut tx = store.read(&self.run.context).await?;
         if !tx
             .connector_live(&self.port.services(self.key), self.attempt)
             .await?
         {
             return Err(CoreError::Forbidden);
         }
-        tx.commit().await?;
         Ok(())
     }
 }
@@ -74,6 +92,7 @@ impl Transport for Checked<'_> {
         Box::pin(async move {
             self.validate().await?;
             let limit = req.limit;
+            self.sent.store(true, std::sync::atomic::Ordering::Relaxed);
             let reply = self.port.transport.request(req).await?;
             if reply.body.to_string().len() > limit {
                 return Err(CoreError::TooLarge);
@@ -91,21 +110,32 @@ impl Transport for Checked<'_> {
         &'a self,
         url: &'a str,
         transport: &'a str,
-        token: &'a str,
+        credentials: provider::McpCredentials<'a>,
         pinned: Vec<std::net::IpAddr>,
     ) -> Pending<'a, Value> {
         Box::pin(async move {
             self.validate().await?;
-            self.port.transport.mcp(url, transport, token, pinned).await
+            self.sent.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.port
+                .transport
+                .mcp(url, transport, credentials, pinned)
+                .await
         })
     }
 }
 async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
+    if run.stop.is_cancelled() {
+        // Still claimed, so the next boot can safely return it to ready.
+        return Ok(());
+    }
     let store = run.state.store()?;
     let port = run.state.service::<Connectors>()?;
     let key = run.state.service::<VaultKey>()?;
     let svc = port.services(&key);
     let mut tx = store.write(&run.context, &run.fence).await?;
+    if run.stop.is_cancelled() {
+        return Ok(());
+    }
     let task = tx.start_connector(&svc, &a).await?;
     tx.commit().await?;
     let Some(task) = task else { return Ok(()) };
@@ -114,6 +144,7 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
         port: &port,
         key: &key,
         attempt: &a,
+        sent: false.into(),
     };
     let secs = match task.operation.as_str() {
         "revoke" => 10,
@@ -121,14 +152,39 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
         "test" if task.provider == "mcp" => 15,
         _ => 45,
     };
-    let answer = timeout(
-        Duration::from_secs(secs),
-        provider::execute(&guarded, svc.config, &task),
-    )
-    .await
-    .unwrap_or(provider::Completion::Unknown);
-    let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.settle_connector(&svc, &a, answer).await?;
-    tx.commit().await?;
-    Ok(())
+    // The supervisor drops this future at DRAIN_TIMEOUT. Lease renewal also
+    // stops at shutdown. Allow an in-flight reply one third of the window,
+    // leaving the registration budget (5s) and one renewal interval (5s).
+    let draining = async {
+        run.stop.cancelled().await;
+        if guarded.sent.load(std::sync::atomic::Ordering::Relaxed) {
+            sleep(crate::http::DRAIN_TIMEOUT / 3).await;
+        }
+    };
+    let answer = tokio::select! {
+        biased;
+        () = draining => provider::Completion::Busy,
+        result = timeout(Duration::from_secs(secs), provider::execute(&guarded, svc.config, &task)) =>
+            result.unwrap_or(provider::Completion::Busy),
+    };
+    let answer = if matches!(answer, provider::Completion::Busy)
+        && guarded.sent.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        provider::Completion::Unknown
+    } else {
+        answer
+    };
+    if matches!(answer, provider::Completion::Busy) {
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.defer_unsent_connector(&svc, &a).await?;
+        return tx.commit().await.map(|_| ());
+    }
+    let record = ConnectorResult {
+        svc: &svc,
+        attempt: &a,
+        reply: &answer,
+    };
+    store
+        .register_result(&run.context, &run.fence, &record)
+        .await
 }
