@@ -30,6 +30,7 @@ http-body.workspace = true
 http-body-util.workspace = true
 tokio = { workspace = true, features = ["fs"] }
 tokio-util.workspace = true
+tokio-tungstenite = "=0.29.0"
 uuid = { workspace = true, features = ["v4"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -41,6 +42,5 @@ libc.workspace = true
 sqlx.workspace = true
 core-service = { path = "../core-service" }
 tokio = { workspace = true, features = ["test-util"] }
-tokio-tungstenite = "=0.29.0"
 tower.workspace = true
 core-store = { path = "../core-store", features = ["test-support"] }

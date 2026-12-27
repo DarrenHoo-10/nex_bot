@@ -411,6 +411,20 @@ impl Run<'_> {
             }
             return self.complete(r, hash, answer).await;
         }
+        if matches!(r.op, Op::SendChat | Op::ReadChat) && r.object.starts_with("task:") {
+            let auth = hash.ok_or(CoreError::Forbidden)?;
+            let view = self
+                .state
+                .store()?
+                .read(self.ctx)
+                .await?
+                .external_task_view(&self.svc, auth, r)
+                .await?;
+            let mut tx = self.write().await?;
+            let answer = tx.external_task_chat(&self.svc, auth, r, view).await?;
+            tx.commit().await?;
+            return Ok(answer);
+        }
         let mut tx = self.write().await?;
         let answer = match r.op {
             Op::Pair => ext::Response::Json(tx.external_pair(&self.svc, &r.data).await?),

@@ -145,6 +145,10 @@ fn classify(r: &Request) -> Result<Option<(&'static str, String)>> {
 
 #[derive(Clone)]
 pub(super) enum Check {
+    Finance {
+        session: Session,
+        scope: String,
+    },
     Session {
         session: Session,
         digest: String,
@@ -173,6 +177,7 @@ impl Lifetime {
             let call = self.connection.operation();
             let verify = async {
                 match &self.check {
+                    Check::Finance { .. } => return Err(CoreError::Forbidden),
                     Check::Resource {
                         kind,
                         digest,
@@ -297,6 +302,15 @@ impl Gateway {
         id: Uuid,
         call: &Call,
     ) -> ResultResponse {
+        if let Ok(token) = auth::selected(req.headers())
+            && token.starts_with("stock_")
+        {
+            if token.len() > 200 {
+                return Err(CoreError::Unauthorized.into());
+            }
+            let selected = zeroize::Zeroizing::new(token.to_owned());
+            return self.finance_proxy(&state, selected, req, id).await;
+        }
         let path = req.uri().path().to_owned();
         if path.starts_with("/hooks/github/") && req.method() == Method::POST {
             let (parts, body) = req.into_parts();

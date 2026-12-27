@@ -42,21 +42,15 @@ pub fn verify_forget_state(db: &Connection, dir: &Path, secrets: Option<&Secrets
     }
     let mut encoded = zeroize::Zeroizing::new(String::new());
     source::regular_file(&path)?.read_to_string(&mut encoded)?;
-    secrets.ok_or(Error::Key)?.open(&encoded, |clear| {
-        #[derive(serde::Deserialize)]
-        struct Record<'a> {
-            id: &'a str,
+    let ids = secrets.ok_or(Error::Key)?.journal_ids(&encoded)?;
+    let mut done =
+        db.prepare("SELECT 1 FROM memory_forget_rules WHERE id=? AND status='completed'")?;
+    for id in ids {
+        if !done.exists([id])? {
+            return Err(Error::Integrity);
         }
-        let records: Vec<Record<'_>> = serde_json::from_str(clear).map_err(|_| Error::Invalid)?;
-        let mut done =
-            db.prepare("SELECT 1 FROM memory_forget_rules WHERE id=? AND status='completed'")?;
-        for record in records {
-            if record.id.is_empty() || !done.exists([record.id])? {
-                return Err(Error::Integrity);
-            }
-        }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -87,6 +81,12 @@ mod tests {
             .unwrap();
         assert_eq!(check(), Ok(()));
         assert_eq!(verify_forget_state(&db, &dir, None), Err(Error::Key));
+        let missing_plan = core_domain::legacy_crypto::WorkspaceCipher::from_root(&[9; 32], None)
+            .unwrap()
+            .encrypt(r#"[{"id":"f"}]"#)
+            .unwrap();
+        std::fs::write(&path, missing_plan).unwrap();
+        assert_eq!(check(), Err(Error::Invalid));
         std::fs::write(&path, "damaged").unwrap();
         assert_eq!(check(), Err(Error::Key));
         std::fs::remove_file(path).unwrap();

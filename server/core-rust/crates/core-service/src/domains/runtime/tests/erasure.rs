@@ -313,6 +313,14 @@ async fn job_transcript_and_visual_are_hidden_across_delegation_from_a_dissolved
           INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at) VALUES
             (app.current_wid(),'origin','b','fixture','group','succeeded',1,3,2),
             (app.current_wid(),'child','b','fixture','delegate','succeeded',1,3,2);
+          INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+              run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+            VALUES(app.current_wid(),'origin-run','origin','personal','fixture','group','b','origin-session',1,'worker','model',1,'model','ended',1,2);
+          INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+              assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,
+              argument_hash,status,result_json,result_hash,created_at)
+            VALUES(app.current_wid(),'call','origin','origin-run','personal','fixture','group','b','origin-session','entry','provider',
+              'agent.delegate','1','connector','b','{}','{}',repeat('a',64),'succeeded','{}',repeat('b',64),1);
           INSERT INTO app.a2a_messages VALUES(app.current_wid(),'a','call','origin','b','b','delegate','child','origin',1,'succeeded','{}',NULL,1,2);
           INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
             VALUES(app.current_wid(),'job','b','c','child','job','{}','job',1);

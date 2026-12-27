@@ -81,6 +81,18 @@ async fn old_inbox_orders_deadlock_but_workflow_first_serializes() {
         init.open_conversation("b", "one").await.unwrap();
         init.commit().await.unwrap();
 
+        // The live KEY SHARE trigger must remain compatible with a second reader.
+        {
+            let mut reader = store.write(&c, &f).await.unwrap();
+            sqlx::query(BOT).fetch_one(reader.connection()).await.unwrap();
+            let mut writer = store.write(&c, &f).await.unwrap();
+            let updated = sqlx::query("UPDATE app.conversations SET version=version+1 WHERE bot_id='b'")
+                .execute(writer.connection()).await.unwrap();
+            assert_eq!(updated.rows_affected(), 1);
+            writer.commit().await.unwrap();
+            reader.commit().await.unwrap();
+        }
+
         for (name, other, left, right) in [
             ("inbox", BOT, UPGRADE, INBOX),
             ("cross-domain", WORKFLOW, WORKFLOW, RETIRE),

@@ -26,13 +26,13 @@ async fn acl_is_checked_before_cli_paging_and_memory_updates() {
         tx.lock_workflow().await.expect("writer holds lock");
         let mut read = store.read(&ctx).await.expect("snapshot");
         let page = read
-            .external_query(&Adapter, Some(&auth), &req(Op::Sessions, json!({})))
+            .external_query(&EXTENDED, Some(&auth), &req(Op::Sessions, json!({})))
             .await
             .expect("read without writer");
         assert_eq!(json_response(page)["total"], 44);
         assert!(
             read.external_query(
-                &Adapter,
+                &EXTENDED,
                 Some(&auth),
                 &request(Op::Session, "team-worker", json!({}))
             )
@@ -40,7 +40,7 @@ async fn acl_is_checked_before_cli_paging_and_memory_updates() {
             .is_err()
         );
         assert!(
-            read.external_query(&Adapter, Some(&auth), &req(Op::Rotate, json!({})))
+            read.external_query(&EXTENDED, Some(&auth), &req(Op::Rotate, json!({})))
                 .await
                 .is_err()
         );
@@ -154,7 +154,7 @@ async fn imported_member_without_cursor_can_read_and_delete_is_idempotent() {
         assert_eq!(ro.external_joined("g", "b").await.expect("pre v128"), 0);
         assert!(ro.external_joined("g", "outsider").await.is_err());
         assert_eq!(
-            ro.external_signal_read(&Adapter, &signal)
+            ro.external_signal_read(&EXTENDED, &signal)
                 .await
                 .expect("unread")["wake"],
             true
@@ -222,7 +222,7 @@ async fn typed_dm_binds_files_only_for_sender_and_scopes_the_device_and_removal_
             true
         );
         assert!(tx.external_forget_device("device").await.is_err());
-        assert!(tx.remove_external(&Adapter, "b").await.is_err());
+        assert!(tx.remove_external(&EXTENDED, "b").await.is_err());
         tx.commit().await.expect("delivered");
         db.seed(&store,&ctx,&f,"UPDATE app.external_bots SET linked_device_id='device',wake_status='active',wake_url='https://test.example' WHERE wid=app.current_wid();
           INSERT INTO app.external_holds VALUES(app.current_wid(),'device','b','{}')").await;
@@ -256,8 +256,8 @@ async fn typed_dm_binds_files_only_for_sender_and_scopes_the_device_and_removal_
             .await
             .expect("cleared")
         );
-        assert!(tx.remove_external(&Adapter, "b").await.expect("remove"));
-        assert!(!tx.remove_external(&Adapter, "b").await.expect("again"));
+        assert!(tx.remove_external(&EXTENDED, "b").await.expect("remove"));
+        assert!(!tx.remove_external(&EXTENDED, "b").await.expect("again"));
         tx.commit().await.expect("done");
         let mut tx = store.write(&ctx, &f).await.expect("tx");
         assert!(
@@ -282,7 +282,7 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
         let f = ctx.claim(&store, &call()).await.expect("claim");
         let mut tx = store.write(&device, &f).await.expect("status");
         let Err(e) = tx
-            .external_hold_status(&Adapter, "device", &json!({"seq":1.5}))
+            .external_hold_status(&EXTENDED, "device", &json!({"seq":1.5}))
             .await
         else {
             panic!("invalid seq")
@@ -334,7 +334,10 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
             .expect("live");
         assert!(tx.sending_external(&svc, &a, &d).await.expect("send"));
         tx.finish_external(&a, &d, None).await.expect("uncertain");
-        assert!(tx.external_cutover().await.expect("fence").uncertain);
+        assert_eq!(
+            tx.effect_state(&a.key).await.expect("outbox"),
+            Some(crate::events::EffectState::Unknown)
+        );
         tx.commit().await.expect("timeout");
         let mut tx = store.write(&owner, &f).await.expect("owner");
         assert!(matches!(
@@ -381,12 +384,6 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
         db.seed(&store,&owner,&f,"UPDATE app.external_wakes SET created_at=1 WHERE wid=app.current_wid();
             UPDATE app.external_holds SET state=jsonb_build_object('unknown',true,'last',1,'unknownUntil',660001,'release',false,'renewing',true) WHERE wid=app.current_wid()").await;
         let mut tx = store.write(&job, &f).await.expect("job");
-        assert!(
-            !tx.external_cutover()
-                .await
-                .expect("expired receipt")
-                .uncertain
-        );
         tx.renew_external(&svc).await.expect("expiry");
         assert!(
             tx.claim_due(WAKE, 2)
@@ -486,7 +483,7 @@ async fn device_sequence_cannot_authorize_an_unissued_or_foreign_hold() {
             };
             for seq in [0, 1, now, now + 59000] {
                 let r = tx
-                    .external_hold_status(&Adapter, "device", &json!({"lease":wrong,"seq":seq}))
+                    .external_hold_status(&EXTENDED, "device", &json!({"lease":wrong,"seq":seq}))
                     .await
                     .expect("status");
                 assert_eq!(r["superseded"], true);
@@ -553,8 +550,13 @@ async fn late_hold_receipts_settle_issued_leases_after_pending_expires() {
             assert_eq!(state["issued"].is_null(), status == 500);
             assert_eq!(state["unknown"], false);
             assert_eq!(state["renewing"], false);
-            let mut tx = store.write(&worker, &f).await.expect("cutover");
-            assert!(!tx.external_cutover().await.expect("fence").uncertain);
+            let mut tx = store.read(&owner).await.expect("wake receipt");
+            let ack = tx
+                .wake_result(state["receipt"].as_str().expect("ticket"), None)
+                .await
+                .expect("settled")
+                .expect("recorded");
+            assert_eq!(ack["ok"], status == 204);
         }
         // The machine is still starting and has not reported its lease. Sleep
         // must reach that lease as well, or the first report would renew it.
@@ -573,7 +575,7 @@ async fn late_hold_receipts_settle_issued_leases_after_pending_expires() {
         let mut tx = store.write(&device, &f).await.expect("report");
         let lease = json!({"lease":state["issued"]["leaseId"]});
         let reply = tx
-            .external_hold_status(&Adapter, "device", &lease)
+            .external_hold_status(&EXTENDED, "device", &lease)
             .await
             .expect("status");
         assert_eq!(reply["release"], true);
@@ -584,6 +586,96 @@ async fn late_hold_receipts_settle_issued_leases_after_pending_expires() {
             .await
             .expect("asleep");
         assert!(state["current"].is_null());
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn sleep_before_device_report_settles_unknown_wake_without_promoting_lease() {
+    async fn scenario(db: Database) {
+        let key = VaultKey::from_root(&[9; 32], None).expect("key");
+        let (_, svc, store) = seed(&db, "grok", &key).await;
+        let owner = context(db.wid, Principal::User("local-owner".into())).await;
+        let worker = context(db.wid, Principal::Job(WAKE.into())).await;
+        let device = context(db.wid, Principal::Device("device".into())).await;
+        let f = owner.claim(&store, &call()).await.expect("claim");
+        db.seed(&store,&owner,&f,"UPDATE app.external_bots SET linked_device_id='device',wake_status='active',wake_url='https://test.example' WHERE wid=app.current_wid()").await;
+        let args = json!({"deviceId":"device"});
+        for late in [false, true] {
+            let mut tx = store.write(&owner, &f).await.expect("owner");
+            let Response::Pending(ticket) = tx
+                .external_owner(&svc, Op::Wake, &args)
+                .await
+                .expect("wake")
+            else {
+                panic!("missing ticket")
+            };
+            tx.commit().await.expect("queued");
+            let mut tx = store.write(&worker, &f).await.expect("dispatch");
+            tx.lock_workflow().await.expect("lock");
+            let a = tx.claim_due(WAKE, 1).await.expect("claim").remove(0);
+            let wake = tx
+                .external_dispatch(&svc, &a)
+                .await
+                .expect("dispatch")
+                .expect("live");
+            assert!(tx.sending_external(&svc, &a, &wake).await.expect("sending"));
+            tx.finish_external(&a, &wake, None).await.expect("unknown");
+            tx.commit().await.expect("sent");
+            if late {
+                db.seed(&store,&owner,&f,"UPDATE app.external_holds SET state=jsonb_set(state,'{pending,startedAt}','1') WHERE wid=app.current_wid()").await;
+            }
+            let mut tx = store.write(&owner, &f).await.expect("sleep");
+            assert_eq!(
+                tx.wake_result(&ticket, None).await,
+                Err(CoreError::UnknownEffect)
+            );
+            tx.external_owner(&svc, Op::Sleep, &args)
+                .await
+                .expect("request release");
+            tx.commit().await.expect("sleeping");
+            let held = "SELECT state FROM app.external_holds WHERE wid=$1 AND device_id='device'";
+            let before: Value = sqlx::query_scalar(held)
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("issued");
+            assert_eq!(before["pending"].is_null(), late);
+            assert_eq!(before["unknown"], true);
+            let mut tx = store.write(&device, &f).await.expect("device");
+            let reply = tx
+                .external_hold_status(
+                    &EXTENDED,
+                    "device",
+                    &json!({"lease":before["issued"]["leaseId"]}),
+                )
+                .await
+                .expect("reported");
+            assert_eq!(reply["release"], true);
+            assert_eq!(reply["superseded"], false);
+            tx.commit().await.expect("acknowledged");
+            let after: Value = sqlx::query_scalar(held)
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("released");
+            assert!(
+                ["unknownUntil", "current", "pending", "issued"]
+                    .iter()
+                    .all(|k| after[*k].is_null())
+            );
+            assert_eq!(after["release"], true);
+            assert_eq!(after["unknown"], false);
+            assert_eq!(after["renewing"], false);
+            let mut read = store.read(&owner).await.expect("read");
+            let result = read
+                .wake_result(&ticket, None)
+                .await
+                .expect("settled")
+                .expect("wake");
+            assert_eq!(result["acknowledged"], true);
+            assert_eq!(result["ok"], true);
+        }
     }
     isolated(scenario).await;
 }

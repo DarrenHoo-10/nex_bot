@@ -239,7 +239,10 @@ async fn deleted_group_messages_drop_saved_state_even_after_new_projection() {
 async fn withdrawn_group_projection_is_discarded_for_direct_delegate_and_job_sessions() {
     for route in [
         "INSERT INTO group_conversations VALUES('g','b','c')",
-        "INSERT INTO a2a_messages VALUES('a2a','call','parent','b','b','c','task','parent',1,'succeeded','{}','{}',1,2)",
+        "INSERT INTO task_runs VALUES('run','parent','personal','fixture','source','b','runtime',1,'worker','model',1,'test','ended',NULL,NULL,100,200,1);
+         INSERT INTO tool_calls VALUES('call','parent','run','personal','fixture','source','b','runtime','entry','provider',
+             'delegate','1','connector','bot','{}','{}',lower(hex(zeroblob(32))),1,'succeeded',NULL,'{}',lower(hex(zeroblob(32))),NULL,130,1,0);
+         INSERT INTO a2a_messages VALUES('a2a','call','parent','b','b','c','task','parent',1,'succeeded','{}','{}',1,2)",
         "INSERT INTO agent_jobs VALUES('parent','c')",
     ] {
         isolated(move |db| async move {
@@ -481,6 +484,9 @@ async fn withdrawn_group_inputs_never_resume_after_import_or_seal_replay() {
               FROM conversations WHERE id<>'c';
             INSERT INTO agent_topics(conversation_id,bot_id,audience,source_context,read_seq,created_at)
               VALUES('private','b','private','{}',0,42);
+            INSERT INTO task_runs VALUES('run','task','personal','fixture','c','b','r',1,'worker','model',1,'test','ended',NULL,NULL,100,200,1);
+            INSERT INTO tool_calls VALUES('call','task','run','personal','fixture','c','b','r','entry','provider',
+                'delegate','1','connector','bot','{}','{}',lower(hex(zeroblob(32))),1,'succeeded',NULL,'{}',lower(hex(zeroblob(32))),NULL,130,1,0);
             INSERT INTO a2a_messages VALUES('a2a','call','task','b','b','child','child','task',1,'succeeded','{}','{}',1,2);
             INSERT INTO agent_jobs VALUES('child','job');
             WITH states(n) AS (VALUES(1),(2),(3),(4),(5),(6))

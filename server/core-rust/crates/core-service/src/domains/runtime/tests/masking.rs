@@ -263,9 +263,8 @@ async fn large_device_result_is_written_once_by_the_runtime_bridge() {
         if lz4 {
             assert_eq!(compression.as_deref(), Some("lz4"));
         }
-        // Measure registration through COMMIT after masking and encoding.
-        // Local PG17 measured 153 ms in one run and up to 493 ms on the shared
-        // host. Use D04's one-second limit, below the 2 s writer deadline.
+        // Storing 35 MiB depends on the disk: 0.15 s on one machine, 0.30 s on
+        // another under a full run. Masking inside the write used to take seconds.
         assert!(write < Duration::from_secs(1), "{write:?}");
     }
     isolated(run).await;
@@ -332,44 +331,28 @@ async fn invalid_tool_proofs_and_forgotten_tasks_never_fall_back_to_device_stora
 }
 
 #[tokio::test]
-async fn only_a_device_dispatch_without_a_tool_keeps_its_body() {
+async fn a_device_call_cannot_exist_without_its_tool_call() {
     async fn run(db: Database) {
         let d = driver(&db).await;
-        let (_, _, op) = registration::sending(&d).await;
-        let link = device(&db, &d).await;
-        db.seed(&d.store,&d.ctx,&d.fence,"INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,
-          local_grant_id,grant_version,local_policy_version,status,delivery_count,lease_seq,deadline_at,created_at,version,result_in_tool)
-          VALUES(app.current_wid(),'native','personal','fixture','b','device','d','g','l',1,1,'unknown',1,1,100,1,1,false);
-          INSERT INTO app.device_dispatch(wid,id,device_id,credential_id,connection,cut_id,cut_epoch,owner_epoch,task_id,conversation_id,tool,argument_hash,read_only)
-          SELECT wid,'native',device_id,credential_id,connection,cut_id,cut_epoch,owner_epoch,task_id,conversation_id,tool,argument_hash,read_only
-            FROM app.device_dispatch WHERE id='call'").await;
-        let raw = json!({"native":true});
-        let wire = hash(&raw.to_string());
-        let p = devices::ReceiptProof {
-            id: "native",
-            ..proof(&op, &wire)
-        };
-        let result = outside(
-            &d,
-            &VaultKey::from_root(&[1; 32], None).unwrap(),
-            raw.clone(),
+        registration::sending(&d).await;
+        device(&db, &d).await;
+        // Same row shape as an accepted dispatch, only the owning tool call is
+        // missing. The ledger that keeps the body must exist first.
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "DO $$ BEGIN
+               INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,
+                 local_grant_id,grant_version,local_policy_version,status,delivery_count,lease_seq,deadline_at,created_at,version,result_in_tool)
+               SELECT wid,'native',workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,
+                 local_grant_id,grant_version,local_policy_version,'unknown',1,1,100,1,1,false
+               FROM app.device_calls WHERE id='call';
+               RAISE EXCEPTION 'a device call was stored without its tool call';
+             EXCEPTION WHEN foreign_key_violation THEN NULL;
+             END $$",
         )
         .await;
-        assert_eq!(
-            register(&d, &link, &p, &result).await,
-            Ok(ReceiptStatus::Settled)
-        );
-        let mut read = d.store.read(&d.ctx).await.unwrap();
-        assert_eq!(
-            read.device_call_result(&owner(), "d", "native")
-                .await
-                .unwrap(),
-            Some(raw.to_string())
-        );
-        let ok:bool=sqlx::query_scalar("SELECT (SELECT NOT result_in_tool AND result_json=$1 FROM app.device_calls WHERE id='native')
-          AND (SELECT status='executing' AND result_hash IS NULL FROM app.tool_calls)
-          AND NOT EXISTS(SELECT FROM app.runtime_receipt WHERE kind='tool')").bind(raw.to_string()).fetch_one(&db.admin).await.unwrap();
-        assert!(ok);
     }
     isolated(run).await;
 }

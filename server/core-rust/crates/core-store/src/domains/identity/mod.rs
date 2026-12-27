@@ -15,11 +15,15 @@ mod ports;
 mod projection;
 pub use ports::*;
 mod challenges;
+mod dispatch;
+mod grants;
+pub use dispatch::{DispatchOutcome, DispatchReceipt};
 mod directory;
 mod links;
 mod recovery;
 mod resolution;
 pub use recovery::Receipt;
+pub use resolution::InteractiveReceipt;
 mod resources;
 mod sessions;
 pub use challenges::*;
@@ -177,12 +181,10 @@ impl<M: Send> PgTx<M> {
             .filter(|l| l.wid == r.target && l.session == r.session)
             .ok_or(CoreError::Unauthorized)
     }
-    async fn legacy_at(&mut self, digest: &[u8], at: i64) -> Result<Option<Locator>> {
-        let sql = "SELECT r.target_wid,l.session_id,r.session_version,l.issuer,l.subject
-                   FROM control.route r
+    const LIVE_LEGACY: &str = "FROM control.route r
                    JOIN control.legacy_session l USING(wid,kind,digest)
                    JOIN control.identity i ON i.wid=r.wid AND i.issuer=l.issuer AND i.subject=l.subject AND i.target_wid=r.target_wid
-                   WHERE r.wid=$1 AND r.kind='session' AND r.digest=$2 AND r.target='N' AND r.revoked_at IS NULL AND r.expires_at>to_timestamp($3::bigint/1000.0)
+                   WHERE r.wid=$1 AND r.kind='session' AND r.target='N' AND r.revoked_at IS NULL AND r.expires_at>to_timestamp($3::bigint/1000.0)
                    AND i.revoked_at IS NULL AND i.version=r.route_version AND r.session_version>0
                    AND NOT EXISTS(SELECT FROM control.external_identities e
                    WHERE e.wid=i.wid AND e.issuer=i.issuer AND e.subject=i.subject)
@@ -190,7 +192,34 @@ impl<M: Send> PgTx<M> {
                    WHERE v.wid=r.wid AND v.kind=r.kind AND v.digest=r.digest)
                    AND NOT EXISTS(SELECT FROM control.deleted_subjects d
                    WHERE d.wid=r.wid AND d.issuer=i.issuer AND d.subject=i.subject)";
-        let row = sqlx::query_as::<_, (Uuid, String, i64, String, String)>(sql)
+    /// A running dictation stream belongs to a login, not to one generation
+    /// of its token. Use the same denial and expiry rules as a fresh login.
+    pub async fn speech_digest(&mut self, login: &Locator) -> Result<String> {
+        let sql = format!(
+            "SELECT encode(r.digest,'hex') {} AND r.target_wid=$2
+            AND l.session_id=$4 AND l.issuer=$5 AND l.subject=$6
+            ORDER BY r.session_version DESC LIMIT 1",
+            Self::LIVE_LEGACY
+        );
+        sqlx::query_scalar(&sql)
+            .bind(self.context().wid())
+            .bind(login.wid)
+            .bind(now())
+            .bind(&login.session.id)
+            .bind(&login.issuer)
+            .bind(&login.subject)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            .ok_or(CoreError::Unauthorized)
+    }
+    async fn legacy_at(&mut self, digest: &[u8], at: i64) -> Result<Option<Locator>> {
+        let sql = format!(
+            "SELECT r.target_wid,l.session_id,r.session_version,l.issuer,l.subject
+            {} AND r.digest=$2",
+            Self::LIVE_LEGACY
+        );
+        let row = sqlx::query_as::<_, (Uuid, String, i64, String, String)>(&sql)
             .bind(self.context().wid())
             .bind(digest)
             .bind(at)

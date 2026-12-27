@@ -226,7 +226,6 @@ impl<A: FileServices> attachments::References<PgRead, PgWrite> for Bridge<A> {
 /// Pairing, device gateway, attachment ACLs and non-chat resource operations
 /// remain with D02/D04/D06/D14/D22. No I/O is allowed during these calls.
 pub trait MailQueries<T>: Send + Sync {
-    fn organization_task<'a>(&'a self, tx: &'a mut T, bot: &'a str) -> Pending<'a, Option<String>>;
     fn device<'a>(&'a self, tx: &'a mut T, id: &'a str) -> Pending<'a, Option<external::Device>>;
     fn resource<'a>(
         &'a self,
@@ -256,14 +255,10 @@ pub trait MailServices: MailQueries<PgWrite> {
         tx: &'a mut PgWrite,
         hashed: &'a str,
     ) -> Pending<'a, Option<(String, String)>>;
-    fn organize<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        chat: &'a str,
-        limit: i64,
-        answer: Option<&'a Value>,
-    ) -> Pending<'a, Value>;
+    fn organizer(
+        &self,
+        domain: external::organizer::Domain,
+    ) -> Option<&dyn external::organizer::Sources<PgWrite>>;
 }
 impl<A: MailServices> external::Runtime<PgWrite> for Bridge<A> {
     fn directory<'a>(
@@ -287,17 +282,10 @@ impl<A: MailServices> external::Runtime<PgWrite> for Bridge<A> {
     ) -> Pending<'a, Option<(String, String)>> {
         self.adjacent.machine(tx, hashed)
     }
-    fn organize<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        chat: &'a str,
-        limit: i64,
-        answer: Option<&'a Value>,
-    ) -> Pending<'a, Value> {
-        Box::pin(async move {
-            super::mail::own_inbox(tx, bot).await?;
-            self.adjacent.organize(tx, bot, chat, limit, answer).await
-        })
+    fn organizer(
+        &self,
+        domain: external::organizer::Domain,
+    ) -> Option<&dyn external::organizer::Sources<PgWrite>> {
+        self.adjacent.organizer(domain)
     }
 }

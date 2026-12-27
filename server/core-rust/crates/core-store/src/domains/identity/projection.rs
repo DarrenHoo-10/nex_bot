@@ -2,6 +2,33 @@ use super::*;
 use core_domain::{access::Principal, domains::devices::Login};
 use sqlx::Row;
 impl<M: Send> PgTx<M> {
+    /// Minimal facts for an already rechecked delegation. A local financial
+    /// session cannot inherit native client metadata or internal privileges.
+    pub async fn finance_facts(&mut self, session: &Session) -> Result<Facts> {
+        let version = i64::try_from(session.version).map_err(|_| CoreError::Unauthorized)?;
+        let expires = sqlx::query_scalar(
+            "SELECT expires_at FROM control.user_sessions
+            WHERE wid=app.current_wid() AND id=$1 AND version=$2 AND protocol='local'
+              AND id<>'desktop-owner' AND workspace_id='personal' AND user_id='local-owner'
+              AND revoked_at IS NULL AND expires_at>$3",
+        )
+        .bind(&session.id)
+        .bind(version)
+        .bind(now())
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Unauthorized)?;
+        Ok(Facts {
+            session: session.id.clone(),
+            version,
+            expires,
+            revoked: None,
+            name: None,
+            machine: None,
+            internal: false,
+        })
+    }
     /// G only. Never transmit token hashes, upstream references or raw headers.
     pub async fn session_facts(&mut self, id: &str) -> Result<Option<Facts>> {
         let row=sqlx::query("SELECT s.version,s.expires_at,s.revoked_at,c.name,c.client_instance_hash,

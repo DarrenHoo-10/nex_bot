@@ -39,8 +39,8 @@ async fn external_tools_cannot_control_jobs_without_proven_external_origin() {
         let store=db.store().await;
         let ctx=crate::domains::todos::tests::job_context(db.wid).await;
         let fence=ctx.claim(&store,&call()).await.unwrap();
-        // Simulate a legacy orphan both before and after the cross-domain FK migration.
-        sqlx::query("ALTER TABLE app.agent_jobs DROP CONSTRAINT IF EXISTS cross_agent_jobs_origin_task_id")
+        // The isolated database simulates a legacy import before FK validation.
+        sqlx::query("ALTER TABLE app.agent_jobs DROP CONSTRAINT cross_agent_jobs_origin_task_id")
             .execute(&db.admin).await.unwrap();
         db.seed(&store,&ctx,&fence,&format!("{}{}",FIXTURE.replace("'fixture'","'local-owner'"),r#"
             DELETE FROM app.agent_task_links WHERE task_id='t';

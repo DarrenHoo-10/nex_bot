@@ -307,18 +307,44 @@ mod tests {
     };
     use serde_json::json;
     use uuid::Uuid;
-    struct Confirm;
+    struct Confirm(std::sync::Mutex<Live>);
+    impl Confirm {
+        fn current(live: &Live) -> Arc<Self> {
+            Arc::new(Self(std::sync::Mutex::new(session(
+                live.socket,
+                live.generation,
+            ))))
+        }
+        fn bind(self: &Arc<Self>, req: &mut Request<'_>, live: &Live) {
+            let sessions = self.clone();
+            let key = req.key.clone();
+            let (socket, generation) = (live.socket, live.generation);
+            req.bind_write_check(Arc::new(move || {
+                sessions
+                    .is_current(&key, socket, generation)
+                    .then_some(())
+                    .ok_or(SESSION_ENDED)
+            }));
+        }
+        fn rotate(&self) {
+            self.0.lock().expect("rotate").generation = Uuid::new_v4();
+        }
+    }
     impl LiveSessions for Confirm {
+        fn is_current(&self, key: &str, socket: Uuid, generation: Uuid) -> bool {
+            let live = self.0.lock().expect("session");
+            live.allows(key, socket) && live.generation == generation
+        }
         fn confirm<'a>(
             &'a self,
             _: &'a WorkspaceContext,
-            _: &'a Live,
+            live: &'a Live,
             card: Confirmation<'a>,
             _: &'a Call,
         ) -> Pending<'a, bool> {
             Box::pin(async move {
                 assert!(!card.preview.summary.contains("fixture-value"));
-                Ok(true)
+                Ok(self.is_current(&live.key, live.socket, live.generation))
             })
         }
         fn lookup<'a>(
@@ -330,6 +356,89 @@ mod tests {
             Box::pin(async { Err(CoreError::Forbidden) })
         }
     }
+    fn session(socket: Uuid, generation: Uuid) -> Live {
+        Live {
+            key: "dev:pi:s".into(),
+            socket,
+            generation,
+            stopped: false,
+            live_in: "nexbot".into(),
+            via: "rpc".into(),
+            started_or_continued: true,
+            project: None,
+            group: GroupScope::Personal,
+        }
+    }
+
+    #[tokio::test]
+    async fn vault_write_waiting_for_workflow_rejects_a_rotated_session_without_a_receipt() {
+        use core_store::domains::cli_environment::CommandReceipt;
+        async fn scenario(db: Database) {
+            let ctx = job_context(db.wid).await;
+            let store = db.store().await;
+            let f = ctx.claim(&store, &call()).await.expect("claim");
+            db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());").await;
+            let cli = NexSecrets {
+                store,
+                key: Arc::new(VaultKey::from_root(&[5; 32], None).expect("key")),
+            };
+            let socket = Uuid::new_v4();
+            let generation = Uuid::new_v4();
+            let live = session(socket, generation);
+            let current = Confirm::current(&live);
+            let frame = json!({"type":"cli.secret.call","ref":"pi:s","command":"put","callId":"queued",
+                "args":{"scene":"Queued","fields":[{"key":"p","type":"password","label":"PIN"}],"values":{"p":"fixture-value"}}});
+            let mut req = Request::parse("dev", &frame).expect("parse");
+            assert_eq!(
+                cli.execute(&ctx, &live, &req, "queued", &call())
+                    .await
+                    .err(),
+                Some(SESSION_ENDED)
+            );
+            current.bind(&mut req, &live);
+            let mut hold = cli.store.write(&ctx, &f).await.expect("blocker");
+            hold.lock_workflow().await.expect("workflow");
+            let rotate = async {
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks
+                        WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
+                        .fetch_one(&db.admin).await.expect("waiters") {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.expect("writer queued");
+                current.rotate();
+                hold.commit().await.expect("release");
+            };
+            let request_call = call();
+            let (result, ()) = tokio::join!(
+                cli.execute(&ctx, &live, &req, "queued", &request_call),
+                rotate
+            );
+            assert_eq!(result.err(), Some(SESSION_ENDED));
+
+            // A rotation after the business write must also roll back its receipt.
+            let live = session(socket, current.0.lock().expect("new session").generation);
+            current.bind(&mut req, &live);
+            let mut tx = cli.store.write(&ctx, &f).await.expect("second writer");
+            assert!(matches!(
+                tx.nex_vault_write(&cli.key, &live, &req, "queued").await,
+                Ok(Outcome::Saved(_))
+            ));
+            current.rotate();
+            assert_eq!(tx.commit().await.err(), Some(SESSION_ENDED));
+            let mut read = cli.store.read(&ctx).await.expect("check rollback");
+            assert!(matches!(
+                read.cli_command_receipt(&req).await.expect("receipt"),
+                CommandReceipt::Missing
+            ));
+            assert_eq!(
+                read.vault_list("").await.expect("no item")["items"],
+                json!([])
+            );
+        }
+        isolated(scenario).await;
+    }
+
     #[tokio::test]
     async fn cli_approval_once_material_not_replayed_and_fill_ack() {
         async fn scenario(db: Database) {
@@ -337,25 +446,19 @@ mod tests {
             let store = db.store().await;
             let f = ctx.claim(&store, &call()).await.expect("claim");
             db.seed(&store,&ctx,&f,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());").await;
-            let live = Live {
-                key: "dev:pi:s".into(),
-                socket: Uuid::new_v4(),
-                generation: Uuid::new_v4(),
-                stopped: false,
-                live_in: "nexbot".into(),
-                via: "rpc".into(),
-                started_or_continued: true,
-                project: None,
-                group: GroupScope::Personal,
-            };
+            let live = session(Uuid::new_v4(), Uuid::new_v4());
             let cli = NexSecrets {
                 store,
                 key: Arc::new(VaultKey::from_root(&[5; 32], None).expect("key")),
             };
+            let confirm = Confirm::current(&live);
             let frame = |op: &str, r: &str, args: Value| json!({"type":"cli.secret.call","ref":"pi:s","command":op,"callId":r,"args":args});
             let send = async |op: &str, r: &str, args: Value| {
                 let value = frame(op, r, args);
-                let req = Request::parse("dev", &value).expect("parse");
+                let mut req = Request::parse("dev", &value).expect("parse");
+                if !req.command.read_only() {
+                    confirm.bind(&mut req, &live);
+                }
                 cli.execute(&ctx, &live, &req, r, &call()).await
             };
             let fields = json!([{"key":"p","type":"password","label":"PIN"}]);
@@ -400,12 +503,13 @@ mod tests {
             assert!(send("material", "m", mat).await.is_err());
             let del = frame("delete", "delete", json!({"id":id,"version":1}));
             let mut req = Request::parse("dev", &del).expect("delete");
+            confirm.bind(&mut req, &live);
             assert!(
                 cli.execute(&ctx, &live, &req, "delete", &call())
                     .await
                     .is_err()
             );
-            req.confirm(&ctx, &live, "delete", &cli, &Confirm, &call())
+            req.confirm(&ctx, &live, "delete", &cli, &*confirm, &call())
                 .await
                 .expect("approved");
             send(
@@ -422,9 +526,10 @@ mod tests {
             let del = frame("delete", "confirmed", json!({"id":id,"version":2}));
             let mut del_req = Request::parse("dev", &del).expect("request");
             del_req
-                .confirm(&ctx, &live, "confirmed", &cli, &Confirm, &call())
+                .confirm(&ctx, &live, "confirmed", &cli, &*confirm, &call())
                 .await
                 .expect("approve deletion");
+            confirm.bind(&mut del_req, &live);
             cli.execute(&ctx, &live, &del_req, "confirmed", &call())
                 .await
                 .expect("delete");
@@ -451,7 +556,8 @@ mod tests {
                 "timed",
                 json!({"scene":"Waiting","fields":fields,"wait":true,"timeoutMs":1000}),
             );
-            let timed_req = Request::parse("dev", &timed).expect("request");
+            let mut timed_req = Request::parse("dev", &timed).expect("request");
+            confirm.bind(&mut timed_req, &live);
             let mut tx = cli.store.write(&ctx, &f).await.expect("issue");
             tx.nex_vault_write(&cli.key, &live, &timed_req, "timed")
                 .await
@@ -474,7 +580,8 @@ mod tests {
                 "fill",
                 json!({"scene":"Second","fields":fields,"wait":true}),
             );
-            let request = Request::parse("dev", &fill).expect("request");
+            let mut request = Request::parse("dev", &fill).expect("request");
+            confirm.bind(&mut request, &live);
             let Outcome::Waiting(rid, _) = tx
                 .nex_vault_write(&cli.key, &live, &request, "fill")
                 .await

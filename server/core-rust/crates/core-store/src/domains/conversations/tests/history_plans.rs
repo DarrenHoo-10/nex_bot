@@ -43,7 +43,15 @@ fn assert_bounded(node: &Value) {
 #[tokio::test]
 async fn entry_scope_and_checkpoint_purge_use_indexed_probes() {
     isolated(|db|async move {
-        super::super::fixture::skew(&db).await;
+        let batch=super::super::fixture::skew(&db).await;
+        // The evidence benchmark stays in IMPORTING. Runtime reads require
+        // a sealed batch and the same activation guard as a real cutover.
+        let mut seal=db.import.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string())
+            .execute(&mut *seal).await.unwrap();
+        sqlx::query("SELECT control.finish_batch($1)").bind(batch)
+            .execute(&mut *seal).await.unwrap();
+        seal.commit().await.unwrap();
         db.phase("RUST_ACTIVE").await;
         let store = db.store().await;
         let c=workspace(db.wid,1).0;

@@ -15,27 +15,58 @@ pub struct Reply {
     pub body: Value,
     pub modified: String,
 }
-/// A transport must obtain the bearer token from this guard for each
-/// destination, including SSE endpoint events. Never forward it on redirects.
+/// A multi-request probe rechecks the live operation before each send.
+pub trait McpCheck: Send + Sync {
+    fn before_send(&self) -> Pending<'_, ()>;
+}
+
+/// The destination policy applies with or without a bearer token.
 pub struct McpCredentials<'a> {
     origin: url::Origin,
     token: &'a str,
+    check: Option<&'a dyn McpCheck>,
 }
 impl<'a> McpCredentials<'a> {
     fn new(url: &str, token: &'a str) -> Result<Self> {
         Ok(Self {
             origin: Url::parse(url).map_err(|_| CoreError::Invalid)?.origin(),
             token,
+            check: None,
         })
     }
-    pub fn token_for(&self, destination: &Url) -> Result<&'a str> {
-        if destination.origin() != self.origin
+    pub fn with_check(mut self, check: &'a dyn McpCheck) -> Self {
+        self.check = Some(check);
+        self
+    }
+    fn destination(&self, destination: &Url) -> Result<()> {
+        if !matches!(destination.scheme(), "http" | "https")
+            || destination.origin() != self.origin
+            || destination.fragment().is_some()
             || !destination.username().is_empty()
             || destination.password().is_some()
         {
             return Err(CoreError::Forbidden);
         }
+        Ok(())
+    }
+    pub fn endpoint(&self, base: &Url, data: &str) -> Result<Url> {
+        self.destination(base)?;
+        if data.is_empty() || data.len() > 4096 || data.chars().any(char::is_control) {
+            return Err(CoreError::Invalid);
+        }
+        let endpoint = base.join(data).map_err(|_| CoreError::Invalid)?;
+        self.destination(&endpoint)?;
+        Ok(endpoint)
+    }
+    pub fn token_for(&self, destination: &Url) -> Result<&'a str> {
+        self.destination(destination)?;
         Ok(self.token)
+    }
+    pub async fn before_send(&self) -> Result<()> {
+        if let Some(check) = self.check {
+            check.before_send().await?;
+        }
+        Ok(())
     }
 }
 /// One bounded exchange, no redirects, implicit retries, diagnostics or response logging.
@@ -43,6 +74,10 @@ impl<'a> McpCredentials<'a> {
 pub trait Transport: Send + Sync {
     fn request<'a>(&'a self, req: Request) -> Pending<'a, Reply>;
     fn resolve<'a>(&'a self, host: &'a str) -> Pending<'a, Vec<std::net::IpAddr>>;
+    /// Never follow a redirect or use a proxy. Connect only to the supplied
+    /// pinned IPs, retaining the URL host for HTTP and TLS. Resolve SSE
+    /// endpoints through credentials.endpoint even for anonymous connections.
+    /// Reuse those pins and call before_send for every request in the session.
     fn mcp<'a>(
         &'a self,
         url: &'a str,
@@ -277,11 +312,21 @@ async fn perform(t: &dyn Transport, c: &Config, task: &Task) -> Result<Completio
             if resp.body["error"] == "expired_token" {
                 return Ok(Completion::Failed("设备码已过期，请重新连接"));
             }
-            let cred = oauth_token(gmail, checked(resp)?, old, now)?;
+            // A successful token exchange with no usable credential may
+            // already have consumed the code or rotated the refresh token.
+            let cred =
+                oauth_token(gmail, checked(resp)?, old, now).map_err(|error| match error {
+                    CoreError::Invalid => CoreError::UnknownEffect,
+                    other => other,
+                })?;
             if task.operation == "refresh" {
                 json!({"credential":cred})
             } else {
-                let name = account(t, p, secret(&cred["accessToken"])?).await?;
+                // A failed profile lookup does not undo the preceding
+                // successful exchange. Never retry the single-use code.
+                let name = account(t, p, secret(&cred["accessToken"])?)
+                    .await
+                    .map_err(|_| CoreError::UnknownEffect)?;
                 json!({"credential":cred,"account":name})
             }
         }
@@ -762,6 +807,11 @@ mod tests {
             execute(&Mock(400), &config, &task).await,
             Completion::Denied
         ));
+        // Well-formed JSON without an access token on a successful POST.
+        assert!(matches!(
+            execute(&Mock(200), &config, &task).await,
+            Completion::Unknown
+        ));
     }
     fn mail() -> Task {
         Task {
@@ -847,6 +897,28 @@ mod tests {
                     .expect("local DNS")
                     .is_empty()
             );
+        }
+    }
+    #[test]
+    fn anonymous_endpoints_require_the_same_protocol_host_and_port() {
+        let origin = Url::parse("https://check.example/sse").expect("base");
+        for token in ["", "fixture-key"] {
+            let auth = McpCredentials::new(origin.as_str(), token).expect("guard");
+            for bad in [
+                "//other.example/messages",
+                "http://check.example/messages",
+                "https://check.example:444/messages",
+                "https://name@check.example/messages",
+                "/messages#fragment",
+                "",
+            ] {
+                assert!(auth.endpoint(&origin, bad).is_err(), "{bad}");
+            }
+            let good = auth
+                .endpoint(&origin, "/messages?session=abc")
+                .expect("same origin");
+            assert_eq!(good.as_str(), "https://check.example/messages?session=abc");
+            assert_eq!(auth.token_for(&good).expect("guard"), token);
         }
     }
     #[test]

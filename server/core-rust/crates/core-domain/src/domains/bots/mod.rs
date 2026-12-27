@@ -187,9 +187,10 @@ impl Phase {
             Self::References | Self::Versions => &[D27],
             Self::Attachments => &[D14],
             Self::Messages => &[D07],
-            Self::Tasks => &[D09, D10, D11, D16, D08],
+            // D12 (agent_jobs.todo_id -> app.todos) must run before D10 (todos).
+            Self::Tasks => &[D09, D12, D10, D11, D16, D08],
             Self::Memories => &[D26, D27],
-            Self::Archives => &[D12, D13],
+            Self::Archives => &[D13],
             Self::Sessions => &[D23, D24, D25],
             Self::Finish => &[D03, D04, D17, D19, D20, D21, D22],
         }

@@ -200,15 +200,23 @@ async fn a_batch_stops_early_and_never_commits_an_open_item() {
 async fn a_cancelled_end_never_commits_the_failed_item() {
     isolated(|db| async move {
         let (store, ctx, fence) = open(&db).await;
-        let mut tx = store.write(&ctx, &fence).await.expect("write");
-        tx.begin_item().await.expect("item");
-        post(&mut tx, &db, "failed").await.expect("row");
-        // Poll once, so that it stops at the first answer from the server.
-        {
-            let mut end = pin!(tx.end_item(Err::<(), _>(CoreError::Invalid)));
-            assert!(poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx).is_pending())).await);
+        let mut cancelled = false;
+        // Poll once, so that it stops while waiting for the server. A quick
+        // server can answer within that poll. Then start over.
+        for _ in 0..200 {
+            let mut tx = store.write(&ctx, &fence).await.expect("write");
+            tx.begin_item().await.expect("item");
+            post(&mut tx, &db, "failed").await.expect("row");
+            cancelled = {
+                let mut end = pin!(tx.end_item(Err::<(), _>(CoreError::Invalid)));
+                poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx).is_pending())).await
+            };
+            if cancelled {
+                assert!(matches!(tx.commit().await, Err(CoreError::Internal)));
+                break;
+            }
         }
-        assert!(matches!(tx.commit().await, Err(CoreError::Internal)));
+        assert!(cancelled);
         let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM app.outbox")
             .fetch_one(&db.admin)
             .await

@@ -61,7 +61,9 @@ async fn stopped_read_only_result_is_acked_without_waking_or_reconciling() {
         drop(tx);
         let before: (String,i64,i64)=sqlx::query_as("SELECT t.status,t.run_generation,c.version FROM app.tasks t
             JOIN app.tool_calls c ON c.task_id=t.id WHERE c.status='cancelled'").fetch_one(&db.admin).await.unwrap();
-        for reconnect in [false,true] {
+        // A second round trip proves the original socket remains usable.
+        // Replaying once more after reconnect must not start a new review.
+        for reconnect in [false,false,true] {
             if reconnect {
                 socket=connect_device(addr,token).await;
             }

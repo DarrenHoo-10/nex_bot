@@ -5,6 +5,8 @@ use rusqlite::Connection;
 use std::path::PathBuf;
 use uuid::Uuid;
 
+mod sealing;
+
 struct Copy(PathBuf);
 impl Copy {
     fn create(sql: &str) -> Self {

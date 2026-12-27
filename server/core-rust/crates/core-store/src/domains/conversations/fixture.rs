@@ -111,7 +111,7 @@ impl Hooks<PgRead, PgWrite> for Local {
 
 /// Same synthetic workspace for the importer and runtime plan checks.
 /// Generate large sets through the restricted import writer in short pages.
-pub async fn skew(db: &crate::postgres::fixture::Database) {
+pub async fn skew(db: &crate::postgres::fixture::Database) -> Uuid {
     use sqlx::Executor;
     db.phase("IMPORTING").await;
     let mut batch = None::<Uuid>;
@@ -172,4 +172,5 @@ pub async fn skew(db: &crate::postgres::fixture::Database) {
             .await
             .unwrap();
     }
+    batch.expect("skew fixture opened its import batch")
 }
