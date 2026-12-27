@@ -137,3 +137,53 @@ impl Workspace {
         Ok(Some(result))
     }
 }
+
+impl Workspace {
+    pub async fn fetch_material(
+        &self,
+        tx: &mut PgWrite,
+        op: &Operation,
+    ) -> Result<(Value, core_domain::domains::vault::Masks, bool)> {
+        tx.lock_workflow().await?;
+        self.verify_tool(tx, op).await?;
+        let mut args = json!(op.args);
+        let (bot,pins):(String,Value)=get!(tx,"SELECT bot_id,authorization_snapshot_json::jsonb->'vaultVersions' FROM app.tool_calls
+            WHERE wid=app.current_wid() AND id=$1 AND status='executing' AND tool_name='web.fetch' FOR UPDATE",&op.call_id).ok_or(CoreError::Forbidden)?;
+        let actor = format!("bot:{bot}");
+        let audit = Audit {
+            actor: &actor,
+            call: Some(&op.call_id),
+            channel: "app",
+            sink: Some("fetch"),
+        };
+        let mut values = BTreeMap::new();
+        for (name, (id, key)) in refs(&args)? {
+            let version = pins[&id].as_i64().ok_or(CoreError::Forbidden)?;
+            let resolved = tx
+                .vault_resolve(
+                    &self.vault,
+                    &id,
+                    version,
+                    std::slice::from_ref(&key),
+                    &audit,
+                )
+                .await?;
+            values.insert(
+                name,
+                resolved.field(&key).ok_or(CoreError::Forbidden)?.to_owned(),
+            );
+        }
+        net::substitute(&mut args, &values)?;
+        args["method"] = json!(
+            args["method"]
+                .as_str()
+                .unwrap_or("GET")
+                .trim()
+                .to_ascii_uppercase()
+        );
+        if args.get("headers").is_none() {
+            args["headers"] = json!({});
+        }
+        Ok((args, tx.vault_masks(&self.vault).await?, !values.is_empty()))
+    }
+}

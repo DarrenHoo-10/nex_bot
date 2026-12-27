@@ -39,6 +39,12 @@ pub trait ToolBindings: Send + Sync {
         tx: &'a mut PgWrite,
         context: ToolContext<'a>,
     ) -> Pending<'a, Option<ToolResult>>;
+    fn outbound<'a>(
+        &'a self,
+        w: &'a Workspace,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+    ) -> Pending<'a, Option<Outbound>>;
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch>;
 }
 struct Subject {
@@ -198,6 +204,7 @@ impl Workspace {
         let mut mismatch = false;
         let mut approval = false;
         let mut remembered = None;
+        let mut plan = None;
         if let Some(rule) = rule {
             if let ToolGate::Missing(owner) = rule.gate {
                 gate = Gate::Unavailable(owner)
@@ -247,12 +254,17 @@ impl Workspace {
                 };
                 if permitted
                     && valid
+                    && valid_plan(action, &args)
                     && (!has_refs || s.private)
                     && (!device || local_version.is_some())
                 {
                     approval = mismatch
                         || rule.gate == ToolGate::Always
                         || (rule.gate == ToolGate::Standard && s.standard);
+                    if approval && !mismatch && covered(action) && s.private {
+                        plan = running_plan(tx, task).await?;
+                        approval = plan.is_none();
+                    }
                     if approval
                         && !mismatch
                         && rule.gate == ToolGate::Standard
@@ -270,12 +282,17 @@ impl Workspace {
                 }
             }
         }
+        let avatar = if action == "user.avatar" {
+            Some(avatar_version(tx).await?)
+        } else {
+            None
+        };
         Ok(Authorization {
             target_kind: kind.into(),
             target_id: id,
             policy_version: s.version.to_string(),
-            facts: json!({"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":local_version.unwrap_or(0),"localVersion":local_version,"requireApproval":approval,
-              "vaultVersions":pins,"secretOriginMismatch":mismatch,
+            facts: json!({"avatarVersion":avatar,"policyVersion":s.version,"modeVersion":s.mode_version,"resourceVersion":local_version.unwrap_or(0),"localVersion":local_version,"requireApproval":approval,
+              "coveredByPlan":plan,"vaultVersions":pins,"secretOriginMismatch":mismatch,
               "rule":remembered,"private":s.private,"rememberDisabled":matches!(action,"plan.propose"|"user.avatar")}),
             grants: s.grants,
             gate,
@@ -303,6 +320,8 @@ impl Workspace {
             || conv != s.conversation
             || args != json!(op.args)
             || args["action"] != op.action
+            || (op.action == "user.avatar"
+                && snapshot["avatarVersion"] != avatar_version(tx).await?)
             || snapshot["policyVersion"] != s.version
             || snapshot["modeVersion"] != s.mode_version
             || !s.permits(rule.scope)
@@ -310,6 +329,12 @@ impl Workspace {
             || matches!(rule.gate, ToolGate::Missing(_))
             || (rule.gate == ToolGate::Always || (rule.gate == ToolGate::Standard && s.standard))
                 && snapshot["requireApproval"] != true
+                && !(s.private
+                    && covered(&op.action)
+                    && snapshot["secretOriginMismatch"] == false
+                    && snapshot["coveredByPlan"].is_string()
+                    && running_plan(tx, &op.task).await?.as_deref()
+                        == snapshot["coveredByPlan"].as_str())
         {
             return Err(CoreError::Forbidden);
         }
@@ -519,4 +544,75 @@ impl PgWrite {
             None => Retention::InUse,
         })
     }
+}
+impl ToolContext<'_> {
+    pub fn record(&self) -> Value {
+        let op = self.operation;
+        json!({"id":op.call_id,"task_id":op.task,"conversation_id":self.conversation,"bot_id":self.bot,"argument_hash":op.hash,"tool_name":op.action,"arguments_json":json!(op.args).to_string()})
+    }
+}
+impl PgWrite {
+    pub async fn approved_plan(&mut self, task: &str) -> Result<Option<Value>> {
+        sqlx::query_scalar("SELECT arguments_json::jsonb FROM app.tool_calls WHERE wid=app.current_wid() AND task_id=$1 AND tool_name='plan.propose' AND status='succeeded' AND retention_stage=0 ORDER BY created_at DESC,legacy_seq DESC LIMIT 1").bind(task).fetch_optional(self.connection()).await.map_err(db_error)
+    }
+}
+
+fn valid_plan(action: &str, args: &Value) -> bool {
+    let proposal = action == "plan.propose";
+    if !proposal && action != "plan.update" {
+        return true;
+    }
+    let text = |s: &Value, n: usize| {
+        s.as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.encode_utf16().count() <= n)
+    };
+    let optional = |k: &str, n: usize| {
+        args[k].is_null()
+            || args[k]
+                .as_str()
+                .is_some_and(|s| s.encode_utf16().count() <= n)
+    };
+    (!proposal || text(&args["title"], 60))
+        && optional("note", 80)
+        && optional("summary", 160)
+        && args["steps"].as_array().is_some_and(|v| {
+            (2..=8).contains(&v.len())
+                && v.iter().all(|step| {
+                    text(&step["text"], 160)
+                        && step["done"].is_boolean()
+                        && (!proposal || step["done"] == false)
+                })
+        })
+}
+fn covered(action: &str) -> bool {
+    matches!(action, "skill.delete" | "secret.delete")
+}
+// The latest proposal always supersedes the previous one. Check again on consumption.
+async fn running_plan<M: Send>(tx: &mut PgTx<M>, task: &str) -> Result<Option<String>> {
+    let row:Option<(String,Option<Value>)>=get!(tx,"WITH p AS (SELECT * FROM app.tool_calls WHERE wid=app.current_wid() AND task_id=$1 AND tool_name='plan.propose'
+        ORDER BY created_at DESC,legacy_seq DESC LIMIT 1)
+        SELECT p.id,(SELECT u.arguments_json::jsonb FROM app.tool_calls u WHERE u.wid=p.wid AND u.task_id=p.task_id
+          AND u.tool_name='plan.update' AND u.status='succeeded' AND (u.created_at,u.legacy_seq)>(p.created_at,p.legacy_seq)
+          ORDER BY u.created_at DESC,u.legacy_seq DESC LIMIT 1)
+        FROM p WHERE p.status='succeeded' AND p.retention_stage=0 AND EXISTS(SELECT FROM app.approvals a
+         WHERE (a.wid,a.tool_call_id,a.argument_hash)=(p.wid,p.id,p.argument_hash) AND a.status='consumed')",task);
+    Ok(row.and_then(|(id, update)| {
+        if let Some(v) = update
+            && (!valid_plan("plan.update", &v)
+                || v["summary"].as_str().is_some_and(|s| !s.trim().is_empty())
+                || v["steps"]
+                    .as_array()
+                    .is_some_and(|s| s.iter().all(|x| x["done"] == true)))
+        {
+            return None;
+        }
+        Some(id)
+    }))
+}
+
+async fn avatar_version<M: Send>(tx: &mut PgTx<M>) -> Result<i64> {
+    Ok(val!(
+        tx,
+        "SELECT coalesce((SELECT version FROM app.user_preferences WHERE wid=app.current_wid() AND key='user.avatar'),0)"
+    ))
 }

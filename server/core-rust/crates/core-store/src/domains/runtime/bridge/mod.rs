@@ -7,6 +7,7 @@ use core_domain::domains::{
     runtime::contracts::{approvals, devices, groups, jobs, routines, vault},
 };
 use std::sync::Arc;
+mod agents;
 mod calls;
 pub use calls::DeviceRecovery;
 mod collaboration;

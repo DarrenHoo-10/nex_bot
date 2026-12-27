@@ -6,7 +6,7 @@ use ToolGate::{Direct, Missing};
 use ToolScope::{Private, Task};
 use core_domain::domains::{
     conversations::Pending,
-    runtime::{Dispatch, Operation, catalog},
+    runtime::{Dispatch, Operation, Outbound, catalog},
 };
 use core_store::{
     domains::runtime::bridge::{
@@ -24,6 +24,7 @@ pub enum Handler {
     Catalog,
     Local(Local),
     Remote(Remote),
+    Prepared(for<'a> fn(&'a Workspace, &'a mut PgWrite, &'a Operation) -> Pending<'a, Outbound>),
     Unavailable(&'static str),
 }
 #[derive(Clone, Copy)]
@@ -106,7 +107,7 @@ impl ToolBindings for Registry {
                 Handler::Local(run) => run(w, tx, c).await?,
                 Handler::Unavailable(owner) => return Err(missing(owner)),
                 Handler::Catalog => return Err(CoreError::Conflict),
-                Handler::Remote(_) => return Ok(None),
+                Handler::Remote(_) | Handler::Prepared(_) => return Ok(None),
             };
             Ok(Some(ToolResult {
                 call_id: op.call_id.clone(),
@@ -114,6 +115,19 @@ impl ToolBindings for Registry {
                 result,
                 media: vec![],
             }))
+        })
+    }
+    fn outbound<'a>(
+        &'a self,
+        w: &'a Workspace,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+    ) -> Pending<'a, Option<Outbound>> {
+        Box::pin(async move {
+            match self.0.get(op.action.as_str()).map(|e| e.handler) {
+                Some(Handler::Prepared(prepare)) => prepare(w, tx, op).await.map(Some),
+                _ => Ok(None),
+            }
         })
     }
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {

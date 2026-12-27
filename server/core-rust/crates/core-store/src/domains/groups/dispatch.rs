@@ -216,3 +216,51 @@ impl PgWrite {
         Ok(())
     }
 }
+
+impl PgWrite {
+    /// A card belongs to the lead's live delivery. Quiet progress must not
+    /// trigger another delivery or consume the lead's eventual reply.
+    pub async fn group_dispatch_card(&mut self, svc: &Services<'_>, v: &Value) -> Result<String> {
+        let now = self.group_lock().await?;
+        let group = get(v, "groupId")?;
+        let task = get(v, "taskId")?;
+        let bot = get(v, "botId")?;
+        let root = get(v, "rootId")?;
+        let room = self.room(svc.port, group).await?;
+        let member = room.member(bot).ok_or(CoreError::Forbidden)?;
+        if room.archived() || member.bot.external || room.lead.as_deref() != Some(bot) {
+            return Err(CoreError::Forbidden);
+        }
+        let wid = self.context().wid();
+        let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.group_deliveries d JOIN app.group_roots r ON (r.wid,r.id)=(d.wid,d.root_id)
+         JOIN app.group_messages m ON (m.wid,m.id,m.group_id,m.root_id)=(d.wid,d.message_id,d.group_id,d.root_id)
+         JOIN app.tasks t ON (t.wid,t.id,t.bot_id)=(d.wid,d.task_id,d.bot_id)
+         WHERE d.wid=$1 AND d.group_id=$2 AND d.root_id=$3 AND d.bot_id=$4 AND d.task_id=$5 AND d.status='running' AND t.ended_at IS NULL AND m.deleted_at IS NULL AND r.stopped=0)")
+           .bind(wid).bind(group).bind(root).bind(bot).bind(task).fetch_one(self.connection()).await.map_err(db_error)?;
+        if !live {
+            return Err(CoreError::Forbidden);
+        }
+        let title = self.vault_redact(svc.key, get(v, "title")?).await?;
+        let safe = if room.outsiders().is_empty() {
+            title
+        } else {
+            svc.port.public_prose(&title)
+        };
+        let label = if safe.trim().is_empty() {
+            "协作任务".to_owned()
+        } else {
+            prefix(safe.trim(), 80)
+        };
+        let id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,route,note,created_at,return_pending)
+            VALUES($1,$2,$3,$4,$5,$6,$7,'[]','quiet','',$8,0)").bind(wid).bind(&id).bind(group).bind(root).bind(bot).bind(&member.bot.name).bind(format!("开始：{label}")).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE app.native_groups SET updated_at=$3 WHERE wid=$1 AND id=$2")
+            .bind(wid)
+            .bind(group)
+            .bind(now)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(id)
+    }
+}

@@ -263,6 +263,13 @@ impl Dependencies<PgWrite> for Workspace {
     ) -> Pending<'a, Option<ToolResult>> {
         Box::pin(async move { self.local_tool(tx, op).await })
     }
+    fn outbound<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+    ) -> Pending<'a, Option<Outbound>> {
+        self.tools.outbound(self, tx, op)
+    }
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {
         self.tools.dispatch(op, call)
     }

@@ -13,6 +13,7 @@ use core_wire::domains::conversations::{Selection, Sent};
 
 #[derive(Clone)]
 pub struct Workspace {
+    pub bots: Arc<dyn core_domain::domains::bots::Links<PgWrite>>,
     pub tools: Arc<dyn ToolBindings>,
     pub origin: String,
     pub devices: Arc<std::sync::OnceLock<Arc<dyn super::LiveDevices>>>,
