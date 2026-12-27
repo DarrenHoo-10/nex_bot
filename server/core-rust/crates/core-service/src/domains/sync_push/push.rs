@@ -1,6 +1,6 @@
 use super::*;
 use crate::http::BoundedBody;
-use axum::http::{HeaderMap, Uri};
+use axum::http::Uri;
 use core_domain::access::WriteFence;
 use core_store::domains::sync_push::{PushBindingResult, PushResult};
 use core_store::postgres::Outcome;
@@ -14,19 +14,16 @@ pub(super) async fn register(
     Required(fence): Required<WriteFence>,
     Required(call): Required<Call>,
     uri: Uri,
-    headers: HeaderMap,
     body: BoundedBody,
 ) -> Result<Response, ApiError> {
     let id = session(&ctx)?;
+    // Only D02's verified G proof can attest the client credential.
+    if !ctx.capabilities().contains("native-bearer") {
+        return Err(error(403, "仅限本人登录的客户端").into());
+    }
     let sync = app.service::<Sync>()?;
     let client = sync.access.verify(&ctx, "", "", &call).await?;
-    // G strips credentials and attests the resolved bearer in its proof.
-    // A private request carrying raw browser credentials is rejected by D02.
-    let native = ctx.capabilities().contains("native-bearer")
-        || headers
-            .get("authorization")
-            .is_some_and(|s| s.as_bytes().starts_with(b"Bearer "));
-    if !client.owner || client.device_id.is_none() || !native {
+    if !client.owner || client.device_id.is_none() {
         return Err(error(403, "仅限本人登录的客户端").into());
     }
     let Some((push, topic)) = sync

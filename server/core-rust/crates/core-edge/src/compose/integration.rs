@@ -535,13 +535,21 @@ async fn scenario(db: Database, end: End) {
             json!({"enabled":false})
         );
     }
-    let browser = post("/api/client/push/register")
-        .header("cookie", format!("nex={token}"))
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(browser.status(), 403);
+    for path in ["/api/client/push/register", "/api/client/push/unregister"] {
+        let browser = post(path)
+            .header("cookie", format!("nex={token}"))
+            .header("native-bearer", "true")
+            .header("x-nex-native-bearer", "1")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(browser.status(), 403);
+        assert_eq!(
+            browser.json::<Value>().await.unwrap()["error"],
+            "仅限本人登录的客户端"
+        );
+    }
     let sid: String = sqlx::query_scalar(
         "SELECT id FROM control.user_sessions WHERE wid=$1 AND revoked_at IS NULL",
     )

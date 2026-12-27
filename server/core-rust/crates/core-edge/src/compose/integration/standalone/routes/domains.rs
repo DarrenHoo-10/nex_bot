@@ -113,6 +113,28 @@ impl Pair<'_> {
             self.fields(user, "POST", path, json!({}), 200, &["/enabled"])
                 .await;
         }
+        let browser = |origin: &str, token: &str| {
+            self.client
+                .post(format!("{origin}/api/client/push/register"))
+                .header("cookie", format!("nex={token}"))
+                .header("native-bearer", "true")
+                .header("x-nex-native-bearer", "1")
+                .json(&json!({}))
+                .send()
+        };
+        let (a, b) = tokio::join!(browser(self.legacy, user.0), browser(self.rust, user.1));
+        let (a, b) = (a.unwrap(), b.unwrap());
+        eprintln!(
+            "DOMAIN POST /api/client/push/register {} {}",
+            a.status().as_u16(),
+            b.status().as_u16()
+        );
+        assert_eq!((a.status().as_u16(), b.status().as_u16()), (403, 403));
+        assert_eq!(
+            a.json::<Value>().await.unwrap()["error"],
+            b.json::<Value>().await.unwrap()["error"]
+        );
+
         let cross = |origin: &str, token: &str| {
             self.client
                 .post(format!("{origin}/api/client/push/register"))

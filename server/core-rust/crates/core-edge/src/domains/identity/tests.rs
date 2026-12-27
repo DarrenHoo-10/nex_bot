@@ -520,7 +520,16 @@ async fn fixture_settings(
                             assert!(
                                 matches!(ctx.principal(),Principal::User(s) if s=="local-owner")
                             );
-                            assert!(!h.contains_key("cookie") && !h.contains_key("authorization"));
+                            for name in [
+                                "cookie",
+                                "authorization",
+                                "native-bearer",
+                                "x-native-bearer",
+                                "x-nex-native-bearer",
+                                "x-nexbot-native-bearer",
+                            ] {
+                                assert!(!h.contains_key(name), "{name}");
+                            }
                             Json(
                                 json!({"version":ctx.session().unwrap().version,"requestId":ctx.request_id(),"native":ctx.capabilities().contains("native-bearer")}),
                             )
@@ -607,6 +616,15 @@ async fn old_cookie_proxy_envelope_nonce_and_revocation() {
         request
             .headers_mut()
             .insert(ENVELOPE, "forged".parse().unwrap());
+        for name in [
+            "native-bearer",
+            "x-native-bearer",
+            "x-nex-native-bearer",
+            "x-nexbot-native-bearer",
+        ] {
+            request.headers_mut().append(name, "true".parse().unwrap());
+            request.headers_mut().append(name, "1".parse().unwrap());
+        }
         let (headers, v) = run(&f.public, request, 200).await;
         assert_eq!(v["version"], 9);
         assert_eq!(v["requestId"], headers["x-request-id"].to_str().unwrap());

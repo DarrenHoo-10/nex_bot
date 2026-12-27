@@ -303,6 +303,12 @@ impl RequestHash {
 pub mod test_support {
     use super::*;
 
+    pub fn native_workspace(wid: WorkspaceId, epoch: u64) -> (WorkspaceContext, WriteFence) {
+        let (mut context, fence) = workspace(wid, epoch);
+        context.capabilities.insert("native-bearer".into());
+        (context, fence)
+    }
+
     pub fn workspace(wid: WorkspaceId, epoch: u64) -> (WorkspaceContext, WriteFence) {
         let context = WorkspaceContext {
             wid,

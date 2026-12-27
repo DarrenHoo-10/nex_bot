@@ -1,4 +1,5 @@
 use super::*;
+use core_domain::access::test_support::native_workspace;
 #[test]
 fn permissions_and_views() {
     let q = Query {
@@ -358,17 +359,38 @@ async fn stream_resume_and_scope() {
         // Heartbeat has priority. The expired packet must never be sent.
         assert!(delayed.next().await.unwrap().unwrap().starts_with(b"id: "));
         assert!(delayed.next().await.is_none());
-        for (bearer, content, status) in [
-            (false, "application/json", 403),
-            (true, "text/plain", 403),
-            (true, "application/json", 200),
-        ] {
-            let mut request =
-                Request::post("/api/client/push/register").header("content-type", content);
-            if bearer {
-                request = request.header("authorization", "Bearer fixture")
+        // This identity fixture grants a client ID but no native capability.
+        // Neither browser input nor a raw Authorization header can confer it.
+        for path in ["register", "unregister"] {
+            for header in [
+                ("cookie", "nex=fixture"),
+                ("authorization", "Bearer fixture"),
+            ] {
+                let request = Request::post(format!("/api/client/push/{path}"))
+                    .header("content-type", "application/json")
+                    .header("native-bearer", "true")
+                    .header(header.0, header.1)
+                    .body(Body::from("{}"))
+                    .unwrap();
+                assert_eq!(router.clone().oneshot(request).await.unwrap().status(), 403);
             }
-            let response = router
+        }
+        let (native, _) = native_workspace(db.wid, 1);
+        let app = AppState::new(
+            Default::default(),
+            http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Sample(native.clone())),
+        )
+        .with_service(fixture_sync(native));
+        let native_router = http::router(&[ROUTES], app);
+        for (content, status) in [("text/plain", 403), ("application/json", 200)] {
+            let request =
+                Request::post("/api/client/push/register").header("content-type", content);
+            let response = native_router
                 .clone()
                 .oneshot(request.body(Body::from("{}")).unwrap())
                 .await
@@ -924,7 +946,7 @@ fn alert_masks_before_truncation_and_obeys_cooldown() {
 async fn preflight_never_records_an_apns_failure() {
     async fn run(db: core_store::postgres::fixture::Database) {
         let store = db.store().await;
-        let (ctx, _) = workspace(db.wid, 1);
+        let (ctx, _) = native_workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(
             &store,
@@ -1045,7 +1067,6 @@ async fn preflight_never_records_an_apns_failure() {
             });
             let router = http::router(&[ROUTES], app.clone().with_service(instance));
             let req = Request::post("/api/client/push/register")
-                .header("authorization", "Bearer fixture")
                 .header("content-type", "application/json")
                 .body(Body::from(data.to_string()))
                 .unwrap();
@@ -1054,7 +1075,6 @@ async fn preflight_never_records_an_apns_failure() {
         let router = http::router(&[ROUTES], app);
         for (path, body) in [("register", data), ("unregister", json!({}))] {
             let req = Request::post(format!("/api/client/push/{path}"))
-                .header("authorization", "Bearer fixture")
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap();
