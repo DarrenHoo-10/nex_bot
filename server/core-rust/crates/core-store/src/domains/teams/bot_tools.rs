@@ -20,9 +20,18 @@ pub struct BotFinance {
     pub session: String,
     pub instance: String,
     lineage: Vec<String>,
-    pub stamp: String,
-    pub version: i64,
+    stamp: String,
+    version: i64,
+    role: Origin,
+    topic: Option<String>,
+    public: bool,
     current_stamp: String,
+}
+
+impl BotFinance {
+    pub fn binding_version(&self) -> (&str, i64) {
+        (&self.stamp, self.version)
+    }
 }
 
 impl<M: Send> PgTx<M> {
@@ -31,28 +40,57 @@ impl<M: Send> PgTx<M> {
         if caller.source != Source::Finance {
             return Ok(None);
         }
+        self.bot_finance_lineage(task, &caller).await.map(Some)
+    }
+
+    // Identify the original session only. The D21 proof is still required for
+    // the actual task (including a job with a distinct internal session).
+    async fn bot_finance_lineage(
+        &mut self,
+        task: &str,
+        caller: &crate::domains::runtime::bridge::Caller,
+    ) -> Result<BotFinance> {
+        use crate::domains::runtime::bridge::origin;
         if caller.external || caller.channel.is_some() || caller.role == Origin::Group {
             return Err(CoreError::Forbidden);
         }
-        self.bot_finance_lineage(task).await.map(Some)
-    }
-
-    // D21 checks the exact authorized session throughout the lineage. A child
-    // cannot borrow an ancestor's grant by supplying a different session.
-    async fn bot_finance_lineage(&mut self, task: &str) -> Result<BotFinance> {
-        let lineage = crate::domains::runtime::bridge::channel_tasks(self, task, true).await?;
-        let root:Option<(String,String,String)>=sqlx::query_as(
+        let (trace, lineage) = origin::lineage(self, None, task, true).await?;
+        if trace != origin::Origin::Local {
+            return Err(CoreError::Forbidden);
+        }
+        // Count all roots, including those with no Stock credential. Filtering
+        // by grant first would let a mixed delegation hide a second root.
+        let roots:Vec<String>=sqlx::query_scalar(
+            "SELECT t.id FROM app.tasks t WHERE t.wid=app.current_wid() AND t.id=ANY($1)
+               AND NOT EXISTS(SELECT FROM app.a2a_messages a WHERE (a.wid,a.child_task_id)=(t.wid,t.id))
+               AND NOT EXISTS(SELECT FROM app.agent_jobs j WHERE (j.wid,j.conversation_id)=(t.wid,t.conversation_id)
+                   AND j.origin_task_id IS NOT NULL)")
+            .bind(&lineage).fetch_all(self.connection()).await.map_err(db_error)?;
+        let [root] = roots.as_slice() else {
+            return Err(CoreError::Forbidden);
+        };
+        let row:Option<(String,String,String)>=sqlx::query_as(
             "SELECT f.session_id,f.instance_id,f.grant_id FROM app.tasks t
              JOIN app.stock_finance_sessions f ON (f.wid,f.session_id)=(t.wid,t.authorized_session_id)
-             WHERE t.wid=app.current_wid() AND t.id=$1 AND f.history_active AND f.session_id<>'desktop-owner'
-               AND NOT EXISTS(SELECT FROM app.chat_erase_batch a WHERE a.wid=t.wid AND a.kind='task' AND a.ids && $2)")
-            .bind(task).bind(&lineage).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let (session, instance, grant) = root.ok_or(CoreError::Forbidden)?;
-        if self
-            .finance_task_session(task, &instance, &grant)
-            .await?
-            .as_ref()
-            != Some(&session)
+             JOIN app.agent_roles r ON (r.wid,r.workspace_id,r.owner_user_id,r.bot_id)=(t.wid,t.workspace_id,t.owner_user_id,t.bot_id)
+             WHERE t.wid=app.current_wid() AND t.id=$1 AND r.role='finance_assistant'
+               AND f.history_active AND f.session_id NOT IN ('','desktop-owner')
+               AND NOT EXISTS(SELECT FROM app.chat_erase_batch a WHERE a.wid=t.wid AND a.kind='task' AND a.ids && $2)
+               AND NOT EXISTS(SELECT FROM app.tasks d WHERE d.wid=t.wid AND d.id=ANY($2) AND
+                 (d.workspace_id<>'personal' OR d.owner_user_id<>'local-owner'
+                  OR coalesce(d.authorized_session_id,'') IN ('','desktop-owner','external-bot')
+                  OR EXISTS(SELECT FROM app.memory_forgotten_tasks z WHERE (z.wid,z.task_id)=(d.wid,d.id))
+                  OR (d.authorized_session_id<>f.session_id AND
+                      (EXISTS(SELECT FROM app.user_sessions u WHERE (u.wid,u.id)=(d.wid,d.authorized_session_id))
+                       OR EXISTS(SELECT FROM app.stock_finance_sessions s WHERE (s.wid,s.session_id)=(d.wid,d.authorized_session_id))))))")
+            .bind(root).bind(&lineage).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let (session, instance, grant) = row.ok_or(CoreError::Forbidden)?;
+        if root == task
+            && self
+                .finance_task_session(task, &instance, &grant)
+                .await?
+                .as_ref()
+                != Some(&session)
         {
             return Err(CoreError::Forbidden);
         }
@@ -72,6 +110,9 @@ impl<M: Send> PgTx<M> {
             lineage,
             stamp,
             current_stamp,
+            role: caller.role,
+            topic: caller.topic.clone(),
+            public: caller.public,
             version,
         })
     }
@@ -163,7 +204,9 @@ impl PgWrite {
             return Err(CoreError::Forbidden);
         }
         if caller.source == Source::Finance {
-            if caller.channel.is_some() || proof != Some(&self.bot_finance_lineage(task).await?) {
+            if caller.channel.is_some()
+                || proof != Some(&self.bot_finance_lineage(task, &caller).await?)
+            {
                 return Err(CoreError::Forbidden);
             }
         } else if proof.is_some() {

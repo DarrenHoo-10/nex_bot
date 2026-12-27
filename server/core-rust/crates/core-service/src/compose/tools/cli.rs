@@ -70,7 +70,8 @@ async fn finance_proof(
                 } => CoreError::Forbidden,
                 other => other,
             })?;
-        if !proof.matches(&facts.session, &facts.instance, &facts.stamp, facts.version) {
+        let (stamp, version) = facts.binding_version();
+        if !proof.matches(&facts.session, &facts.instance, stamp, version) {
             return Err(CoreError::Forbidden);
         }
         call.check()?;

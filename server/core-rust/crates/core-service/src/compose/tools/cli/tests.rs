@@ -563,6 +563,180 @@ async fn cli_read_uses_only_the_scoped_page_and_strips_private_context() {
     }).await
 }
 
+async fn issued_stock_task(
+    h: &Harness,
+) -> (
+    Operation,
+    PgStore,
+    WorkspaceContext,
+    core_domain::access::WriteFence,
+) {
+    let primary = h.job.wid();
+    // W does not project a native user session for Stock. An old local
+    // grant by itself is insufficient until the authority confirms it.
+    let original = h.cipher.encrypt("original-session").unwrap();
+    let current = h.cipher.encrypt("current-binding").unwrap();
+    h.seed(
+        &format!("INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,url,transport,created_at)
+         VALUES(app.current_wid(),'conn-f','personal','local-owner','stock-finance','Stock','https://fixture.invalid','http',1);
+         INSERT INTO app.stock_finance_bindings(wid,instance_id,grant_id,connector_id,issuer,subject,lease,expires_at)
+         VALUES(app.current_wid(),'inst-1','grant-1','conn-f','test','owner','{current}',9999999999999);
+         INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease,history_active)
+         VALUES(app.current_wid(),'fin-sess','inst-1','grant-1','{original}',true);"),
+    )
+    .await;
+    h.seed_bot("bot-fin", "Finance", "conv-fin").await;
+    h.seed("INSERT INTO app.agent_roles VALUES(app.current_wid(),'personal','local-owner','finance_assistant','bot-fin')").await;
+    let fin_op = h
+        .seed_task_and_call(
+            "bot-fin",
+            "conv-fin",
+            "task-fin",
+            "fin-sess",
+            "call-list-fin",
+            "cli.list",
+            &json!({"action":"cli.list"}),
+            Some("owner"),
+        )
+        .await;
+    let initial = h.registry.dispatch(&fin_op, &call()).await.unwrap();
+    assert!(
+        matches!(initial,Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed && r.result.get("sessions").is_none())
+    );
+    let edge = h.db.edge_store().await;
+    let authority = core_store::test_support::workspace(h.db.wid, 1).0;
+    let fence = authority.claim(&edge, &call()).await.unwrap();
+    h.db.seed(&edge,&authority,&fence,"INSERT INTO control.users(wid,id,display_name,status,created_at)
+         VALUES(app.current_wid(),'local-owner','owner','active',1);
+         INSERT INTO control.workspaces(wid,id,core_id,owner_user_id,name,status,created_at)
+         VALUES(app.current_wid(),'personal','co','local-owner','workspace','active',1);
+         INSERT INTO control.memberships(wid,workspace_id,user_id,status,created_at)
+         VALUES(app.current_wid(),'personal','local-owner','active',1);
+         INSERT INTO control.external_identities(wid,id,user_id,protocol,issuer,subject,status,created_at)
+         VALUES(app.current_wid(),'ext','local-owner','native-v1','test','owner','active',1);
+         INSERT INTO control.identity_provider VALUES(app.current_wid(),1,'nex-user','test','issuer','ext',true,1);").await;
+    assert!(
+        h.stock
+            .authority
+            .set((edge.clone(), authority.clone(), primary))
+            .is_ok()
+    );
+    let endpoint = &h._endpoints.as_ref().unwrap().finance;
+    let check = || {
+        endpoint
+            .identity
+            .active_delegation(primary, "fin-sess", "test", "owner")
+    };
+    h.stock.ordinary_ok.store(true, Ordering::SeqCst);
+    assert!(check().await.is_err(), "generic ok cannot prove delegation");
+    assert!(
+        matches!(h.registry.dispatch(&fin_op,&call()).await.unwrap(), Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed)
+    );
+    h.stock.ordinary_ok.store(false, Ordering::SeqCst);
+
+    let mut tx = edge.write(&authority, &fence).await.unwrap();
+    tx.finance_begin("synthetic-code", "fin-sess")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = edge.write(&authority, &fence).await.unwrap();
+    tx.finance_issue(
+        "fin-sess",
+        &hash("synthetic-session"),
+        &json!({"issuer":"test","subject":"owner","expiresAt":9999999999999_i64}),
+        primary,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        check().await.is_ok(),
+        "D21 must recognize its own issued session"
+    );
+    (fin_op, edge, authority, fence)
+}
+
+// A distinct internal session is routing metadata, never a new login.
+// Exercise the actual child operation, with the only signed grant at its root.
+async fn internal_finance_job(db: Database) -> (Harness, Operation) {
+    let primary: Uuid = sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+    let store = db.other.clone();
+    let h = Harness::with_store(db, store, primary).await;
+    h.seed_sessions(json!([{"engine":"pi","nativeId":"priv","cwd":"/demo","configDir":"","title":"Private","state":"idle","lastActivityAt":500}]),HashMap::new()).await;
+    let (root, _, _, _) = issued_stock_task(&h).await;
+    assert!(
+        matches!(h.registry.dispatch(&root,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Succeeded && r.result["total"]==1)
+    );
+    h.seed_task_and_call(
+        "bot-fin",
+        "conv-fin",
+        "task-fin",
+        "fin-sess",
+        "make-job",
+        "job.start",
+        &json!({"action":"job.start","title":"label"}),
+        Some("owner"),
+    )
+    .await;
+    h.seed("INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'bot-fin','local-owner') ON CONFLICT DO NOTHING;
+        INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,status) VALUES(app.current_wid(),'fin-job','bot-fin','local-owner','personal','open');
+        INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
+          VALUES(app.current_wid(),'job-fin','bot-fin','fin-job','task-fin','label','{}','job-start:make-job',1)").await;
+    let child = h
+        .seed_task_and_call(
+            "bot-fin",
+            "fin-job",
+            "task-job",
+            "job-session",
+            "job-list",
+            "cli.list",
+            &json!({"action":"cli.list"}),
+            Some("job"),
+        )
+        .await;
+    h.seed("UPDATE app.agent_task_links SET source_key='job:job-fin:1' WHERE task_id='task-job'")
+        .await;
+    let mut read = h.store.read(&h.job).await.unwrap();
+    let caller = read.tool_caller(&child.task).await.unwrap();
+    assert_eq!(
+        caller.role,
+        core_domain::domains::runtime::catalog::Origin::Job
+    );
+    assert_eq!(
+        caller.source,
+        core_domain::domains::runtime::source::Source::Finance
+    );
+    let facts = read.bot_finance(&child.task).await.unwrap().unwrap();
+    assert!(facts.task == child.task && facts.session == "fin-sess");
+    drop(read);
+    (h, child)
+}
+
+#[tokio::test]
+async fn cli_finance_job_rejects_other_credentials_and_multiple_roots() {
+    isolated(|db|async move{
+        let (h,child)=internal_finance_job(db).await;
+        h.seed("INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease,history_active)
+            SELECT wid,'other-login',instance_id,grant_id,lease,true FROM app.stock_finance_sessions WHERE session_id='fin-sess'").await;
+        for session in ["owner-sess","other-login","external-bot"] {
+            h.seed(&format!("UPDATE app.tasks SET authorized_session_id='{session}' WHERE id='task-job'")).await;
+            assert!(matches!(h.registry.dispatch(&child,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed && r.result.get("sessions").is_none()));
+        }
+        h.seed("UPDATE app.tasks SET authorized_session_id='job-session' WHERE id='task-job'").await;
+        h.seed_bot("another","Other","another-conv").await;
+        h.seed_task_and_call("another","another-conv","other-root","owner-sess","other-call","agent.delegate",&json!({"action":"agent.delegate"}),Some("owner")).await;
+        h.seed("INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,created_at)
+            VALUES(app.current_wid(),'conflict','other-call','other-root','another','bot-fin','fin-job','task-job','other-root',1,'running','{}',1)").await;
+        assert!(h.store.read(&h.job).await.unwrap().bot_finance(&child.task).await.is_err());
+        assert!(matches!(h.registry.dispatch(&child,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed && r.result.get("sessions").is_none()));
+        assert!(h.sender.frames().is_empty());
+    }).await;
+}
+
 #[tokio::test]
 async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
     isolated(|db| async move {
@@ -663,62 +837,8 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             VALUES(app.current_wid(),'grp-a','bot-a','conv-a',0)").await;
         assert_eq!(h.run_local("bot-a","conv-a","owner-sess",&priv_op).await.unwrap_err(),CoreError::Forbidden);
 
-        // W does not project a native user session for Stock. An old local
-        // grant by itself is insufficient until the authority confirms it.
-        let original=h.cipher.encrypt("original-session").unwrap();
-        let current=h.cipher.encrypt("current-binding").unwrap();
-        h.seed(
-            &format!("INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,url,transport,created_at)
-             VALUES(app.current_wid(),'conn-f','personal','local-owner','stock-finance','Stock','https://fixture.invalid','http',1);
-             INSERT INTO app.stock_finance_bindings(wid,instance_id,grant_id,connector_id,issuer,subject,lease,expires_at)
-             VALUES(app.current_wid(),'inst-1','grant-1','conn-f','test','owner','{current}',9999999999999);
-             INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease,history_active)
-             VALUES(app.current_wid(),'fin-sess','inst-1','grant-1','{original}',true);"),
-        )
-        .await;
-        h.seed_bot("bot-fin", "Finance", "conv-fin").await;
-        h.seed("INSERT INTO app.agent_roles VALUES(app.current_wid(),'personal','local-owner','finance_assistant','bot-fin')").await;
-        let fin_op = h
-            .seed_task_and_call(
-                "bot-fin",
-                "conv-fin",
-                "task-fin",
-                "fin-sess",
-                "call-list-fin",
-                "cli.list",
-                &json!({"action":"cli.list"}),
-                Some("owner"),
-            )
-            .await;
-        let initial=h.registry.dispatch(&fin_op,&call()).await.unwrap();
-        assert!(matches!(initial,Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed && r.result.get("sessions").is_none()));
-        let edge=h.db.edge_store().await;
-        let authority=core_store::test_support::workspace(h.db.wid,1).0;
-        let fence=authority.claim(&edge,&call()).await.unwrap();
-        h.db.seed(&edge,&authority,&fence,"INSERT INTO control.users(wid,id,display_name,status,created_at)
-             VALUES(app.current_wid(),'local-owner','owner','active',1);
-             INSERT INTO control.workspaces(wid,id,core_id,owner_user_id,name,status,created_at)
-             VALUES(app.current_wid(),'personal','co','local-owner','workspace','active',1);
-             INSERT INTO control.memberships(wid,workspace_id,user_id,status,created_at)
-             VALUES(app.current_wid(),'personal','local-owner','active',1);
-             INSERT INTO control.external_identities(wid,id,user_id,protocol,issuer,subject,status,created_at)
-             VALUES(app.current_wid(),'ext','local-owner','native-v1','test','owner','active',1);
-             INSERT INTO control.identity_provider VALUES(app.current_wid(),1,'nex-user','test','issuer','ext',true,1);").await;
-        assert!(h.stock.authority.set((edge.clone(),authority.clone(),primary)).is_ok());
+        let (fin_op,edge,authority,fence)=issued_stock_task(&h).await;
         let endpoint=&h._endpoints.as_ref().unwrap().finance;
-        let check=||endpoint.identity.active_delegation(primary,"fin-sess","test","owner");
-        h.stock.ordinary_ok.store(true,Ordering::SeqCst);
-        assert!(check().await.is_err(), "generic ok cannot prove delegation");
-        assert!(matches!(h.registry.dispatch(&fin_op,&call()).await.unwrap(), Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
-        h.stock.ordinary_ok.store(false,Ordering::SeqCst);
-
-        let mut tx=edge.write(&authority,&fence).await.unwrap();
-        tx.finance_begin("synthetic-code","fin-sess").await.unwrap();
-        tx.commit().await.unwrap();
-        let mut tx=edge.write(&authority,&fence).await.unwrap();
-        tx.finance_issue("fin-sess",&hash("synthetic-session"),&json!({"issuer":"test","subject":"owner","expiresAt":9999999999999_i64}),primary).await.unwrap();
-        tx.commit().await.unwrap();
-        assert!(check().await.is_ok(),"D21 must recognize its own issued session");
         // An otherwise active local session without exchange evidence cannot
         // take the place of the delegated session, including on older imports.
         h.db.seed(&edge,&authority,&fence,"INSERT INTO control.user_sessions(wid,id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at)
@@ -761,7 +881,7 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at) VALUES(app.current_wid(),'job-fin','bot-fin','fin-job','task-fin','label','{}','job-key',1)").await;
         let child=h.seed_task_and_call("bot-fin","fin-job","task-job","fin-sess","job-list","cli.list",&json!({"action":"cli.list"}),Some("job")).await;
         assert!(matches!(h.registry.dispatch(&child,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Succeeded));
-        h.seed("UPDATE app.tasks SET authorized_session_id='job-session' WHERE id='task-job'").await;
+        h.seed("UPDATE app.tasks SET authorized_session_id='owner-sess' WHERE id='task-job'").await;
         assert!(matches!(h.registry.dispatch(&child,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
         h.seed("UPDATE app.tasks SET authorized_session_id='fin-sess' WHERE id='task-job';
                 UPDATE app.personal_connectors SET enabled=0 WHERE id='conn-f'").await;
@@ -780,6 +900,17 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             assert!(matches!(result,Err(CoreError::Busy)));
         }
 
+        // A change in audience between the two snapshots invalidates the list
+        // even though G, the connector and both leases still match.
+        let gate=h.stock.pause_recheck();
+        let ctx=call();
+        let (changed,())=tokio::join!(h.registry.dispatch(&child,&ctx),async{
+            gate.wait().await;
+            h.seed("INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+                VALUES(app.current_wid(),'fin-job','bot-fin','public','{}',1)").await;
+            gate.resume.notify_one();
+        });
+        assert!(matches!(changed.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed && r.result.get("sessions").is_none()));
         // A command confirmed on the socket cannot be sent a second time
         // when its post-send check loses the original G generation.
         let interrupt=h.seed_task_and_call("bot-fin","conv-fin","task-fin","fin-sess","fin-interrupt","cli.interrupt",
