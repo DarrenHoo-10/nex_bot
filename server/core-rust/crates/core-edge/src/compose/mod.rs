@@ -159,7 +159,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         &workspace_routes(),
     )?;
     let legacy = Arc::new(network.accounts());
-    let speech = speech::gate(
+    let mut speech = speech::gate(
         &c.origin,
         workspace.clone(),
         keys[0].clone(),
@@ -193,6 +193,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             events,
         },
     )?);
+    speech.permits = gateway.speech.clone();
     let (public, internal) = gateway.install(shutdown);
     let assets = Assets::new(
         c.ui.as_deref(),

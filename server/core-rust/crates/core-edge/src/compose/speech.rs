@@ -136,6 +136,13 @@ impl Proxy for BackendSpeech {
         })
     }
 }
+async fn send<S: futures_util::Sink<M> + Unpin, M>(to: &mut S, msg: M) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), to.send(msg))
+        .await
+        .map_err(|_| CoreError::Timeout)?
+        .map_err(|_| CoreError::Busy)
+}
+
 trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
 struct SpeechRelay(WebSocketStream<Box<dyn Socket>>);
@@ -152,7 +159,7 @@ impl Relay for SpeechRelay {
                         Public::Close(_) => break,
                         Public::Ping(_) | Public::Pong(_) => continue,
                     };
-                    to_w.send(msg).await.map_err(|_| CoreError::Busy)?;
+                    send(&mut to_w, msg).await?;
                 }
                 Ok(())
             };
@@ -164,11 +171,47 @@ impl Relay for SpeechRelay {
                         Message::Close(_) => break,
                         _ => continue,
                     };
-                    to_client.send(msg).await.map_err(|_| CoreError::Busy)?;
+                    send(&mut to_client, msg).await?;
                 }
                 Ok(())
             };
             tokio::select! { result=upload=>result,result=download=>result }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_domain::domains::dictation::Permits;
+
+    #[tokio::test]
+    async fn nonreading_peer_returns_the_last_slot() {
+        let pool = Permits::default();
+        let wid = Uuid::new_v4();
+        let (stream, _stalled_peer) = tokio::io::duplex(8);
+        let mut ws = WebSocketStream::from_raw_socket(
+            stream,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        let ticket = pool.acquire(wid, "session", Uuid::new_v4(), 1).unwrap();
+        ticket.activate().unwrap();
+        assert!(matches!(
+            pool.acquire(wid, "other", Uuid::new_v4(), 1),
+            Err(CoreError::RateLimited)
+        ));
+        let blocked = async move {
+            let _hold = ticket;
+            send(&mut ws, Message::Binary(vec![1; 256].into())).await
+        };
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(7), blocked)
+                .await
+                .unwrap(),
+            Err(CoreError::Timeout)
+        );
+        assert!(pool.acquire(wid, "other", Uuid::new_v4(), 1).is_ok());
     }
 }

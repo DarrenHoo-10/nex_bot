@@ -60,7 +60,13 @@ async fn unknown_deletion_only_accepts_matching_receipts_and_never_resends() {
         assert!(alive(&f,"delete").await);
         assert_eq!(f.counts.delete_sent.load(SeqCst),1);
         run(&f.public,delete(),503).await;
+        let slot=f.g.speech.acquire(old.wid,"another-session",Uuid::new_v4(),2).unwrap();
+        slot.activate().unwrap();
+        let other=f.g.speech.acquire(db.wid,"another-session",Uuid::new_v4(),2).unwrap();
+        other.activate().unwrap();
         f.g.check_deletion(&ProofSource(Some(true),true),&call()).await.unwrap();
+        assert!(slot.cancelled.is_cancelled());
+        assert!(!other.cancelled.is_cancelled());
         assert!(f.g.bindings.protection.check(&old.wid.to_string()).is_err());
         assert_eq!(f.counts.delete_sent.load(SeqCst),2);
         let confirmed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM control.identity_effect e JOIN control.deleted_subjects d USING(wid)
@@ -284,6 +290,28 @@ async fn legacy_accept_ack_and_directory_are_atomic() {
             .unwrap();
             assert_eq!(state, if commit { "done" } else { "sending" });
         }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn legacy_logout_cancels_only_the_corresponding_live_speech_session() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let old = seed_old(&f, "speech").await;
+        let slot =
+            f.g.speech
+                .acquire(old.wid, &old.session.id, Uuid::new_v4(), 2)
+                .unwrap();
+        slot.activate().unwrap();
+        let other =
+            f.g.speech
+                .acquire(old.wid, "other", Uuid::new_v4(), 2)
+                .unwrap();
+        other.activate().unwrap();
+        f.g.logout_local("speech", &call()).await.unwrap();
+        assert!(slot.cancelled.is_cancelled());
+        assert!(!other.cancelled.is_cancelled());
     })
     .await
 }

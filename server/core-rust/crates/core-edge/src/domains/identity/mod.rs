@@ -99,6 +99,7 @@ async fn flight<T>(flights: &Flights<T>, id: &str) -> Arc<tokio::sync::OnceCell<
     cell
 }
 pub struct Gateway {
+    pub(crate) speech: core_domain::domains::dictation::Permits,
     #[cfg(test)]
     fault: std::sync::atomic::AtomicU8,
     checking: Flights<Result<()>>,
@@ -141,6 +142,7 @@ impl Gateway {
             return Err(CoreError::Invalid);
         }
         Ok(Self {
+            speech: Default::default(),
             #[cfg(test)]
             fault: Default::default(),
             store,

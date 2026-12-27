@@ -159,6 +159,7 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
         let (mut parts, _) = response.into_parts();
         strip(&mut parts.headers);
         ws_headers(&mut parts.headers);
+        let speech = watch.speech.is_some();
         tokio::spawn(async move {
             let _hold = driver;
             let relay = async {
@@ -168,8 +169,8 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
                 // A TCP half-close is terminal for a WebSocket. Dropping
                 // both halves promptly also releases a blocked opposite write.
                 tokio::select! {
-                    _=tokio::io::copy(&mut client_in,&mut backend_out)=>{},
-                    _=tokio::io::copy(&mut backend_in,&mut client_out)=>{},
+                    _=relay_bytes(&mut client_in,&mut backend_out,speech)=>{},
+                    _=relay_bytes(&mut backend_in,&mut client_out,speech)=>{},
                 }
             };
             tokio::select! {_=watch.expired()=>{},_=relay=>{}}
@@ -586,4 +587,42 @@ impl Backend {
     pub(super) async fn limit_for_test(&self) -> OwnedSemaphorePermit {
         self.limit.clone().acquire_many_owned(10).await.unwrap()
     }
+}
+
+async fn relay_bytes(
+    input: &mut (impl tokio::io::AsyncRead + Unpin),
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    speech: bool,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if !speech {
+        return tokio::io::copy(input, output).await.map(|_| ());
+    }
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let n = input.read(&mut buffer).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            output.write_all(&buffer[..n]),
+        )
+        .await
+        .map_err(|_| std::io::ErrorKind::TimedOut)??;
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn legacy_speech_write_is_bounded_when_the_receiver_stops_reading() {
+    let (mut stream, _stalled_peer) = tokio::io::duplex(8);
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(7),
+        relay_bytes(&mut &[0u8; 256][..], &mut stream, true),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
 }

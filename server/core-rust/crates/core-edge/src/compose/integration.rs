@@ -961,6 +961,16 @@ async fn scenario(db: Database, end: End) {
             return;
         }
         End::Logout | End::Compare(_) => {
+            // No W stream owns these tickets. Only a G-side post-commit
+            // revocation can release them, independent of delivery retries.
+            let active = speech_pool
+                .acquire(db.wid, &sid, Uuid::new_v4(), 2)
+                .unwrap();
+            active.activate().unwrap();
+            let other = speech_pool
+                .acquire(db.wid, "unrelated", Uuid::new_v4(), 2)
+                .unwrap();
+            other.activate().unwrap();
             let logout = post("/api/auth/logout")
                 .bearer_auth(token)
                 .json(&json!({}))
@@ -968,6 +978,13 @@ async fn scenario(db: Database, end: End) {
                 .await
                 .unwrap();
             assert_eq!(logout.status(), 200);
+            tokio::time::timeout(Duration::from_secs(1), active.cancelled.cancelled())
+                .await
+                .unwrap();
+            assert!(!other.cancelled.is_cancelled());
+            let _replacement = speech_pool
+                .acquire(db.wid, "replacement", Uuid::new_v4(), 2)
+                .unwrap();
             assert_eq!(
                 get("/api/todos")
                     .bearer_auth(token)

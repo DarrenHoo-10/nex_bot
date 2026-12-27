@@ -404,6 +404,19 @@ impl PgWrite {
 }
 
 impl PgWrite {
+    /// Capture only this transaction's session notices. G cancels its local
+    /// streams after commit, without consuming the durable W/N delivery.
+    pub async fn pending_session_revocations(&mut self) -> Result<Vec<(String, String)>> {
+        sqlx::query_as(
+            "SELECT kind,ref FROM control.identity_effect
+            WHERE wid=$1 AND state='ready' AND kind IN ('revoked','legacy_logout')
+            AND xmin=pg_current_xact_id()::text::xid",
+        )
+        .bind(self.context().wid())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)
+    }
     /// Only changes made by this transaction enter the recovery file. No
     /// passwords, session credentials or full provider responses leave PG.
     pub async fn protections(&mut self) -> Result<Vec<(String, String, i64)>> {
