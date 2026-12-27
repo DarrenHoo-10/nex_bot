@@ -94,6 +94,7 @@ pub struct Files {
     pub(super) resources: Arc<dyn Resources>,
     pub(super) signing: crate::domains::attachments::oss::ImageTickets,
     syncing: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    publishing: Mutex<HashMap<String, watch::Receiver<()>>>,
     sites: Mutex<HashMap<String, Site>>,
 }
 impl Files {
@@ -122,6 +123,7 @@ impl Files {
             resources,
             signing: crate::domains::attachments::oss::ImageTickets::new(signing)?,
             syncing: Mutex::default(),
+            publishing: Mutex::default(),
             sites: Mutex::default(),
         })
     }
@@ -277,6 +279,60 @@ impl Hub {
     }
     pub fn bind_files(&self, f: Files) -> Result<()> {
         self.0.files.set(f).map_err(|_| CoreError::Conflict)
+    }
+    // A one-shot GET can arrive before sink.flush notifies the producer.
+    // Only that producer holds the sender, until publication commits or the
+    // write is rejected. Waiters never publish, and own no SQL or map lock.
+    pub(crate) fn image_write(
+        &self,
+        copies: &[(String, Image)],
+    ) -> Result<Option<watch::Sender<()>>> {
+        if copies.is_empty() {
+            return Ok(None);
+        }
+        let mut map = self
+            .files()?
+            .publishing
+            .lock()
+            .map_err(|_| CoreError::Internal)?;
+        map.retain(|_, rx| rx.has_changed().is_ok());
+        let (tx, rx) = watch::channel(());
+        for (_, image) in copies {
+            map.insert(image.id.clone(), rx.clone());
+        }
+        Ok(Some(tx))
+    }
+    async fn wait_for_image_write(
+        &self,
+        ctx: &WorkspaceContext,
+        id: &str,
+        ticket: &str,
+        call: &Call,
+    ) -> Result<()> {
+        let f = self.files()?;
+        if ctx.wid() != self.0.job.wid()
+            || ctx.cut_epoch() != self.0.job.cut_epoch()
+            || !f.signing.valid(id, ticket, now_ms())
+        {
+            return Err(CoreError::Forbidden);
+        }
+        let pending = f
+            .publishing
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .get(id)
+            .cloned();
+        if let Some(mut pending) = pending {
+            tokio::select! {
+                biased;
+                _=call.cancel.cancelled()=>return Err(CoreError::Busy),
+                _=tokio::time::sleep_until(call.deadline)=>return Err(CoreError::Timeout),
+                _=pending.changed()=>{}
+            }
+            call.check()?;
+        }
+        // Both device_download and image validate the ticket again before reading.
+        Ok(())
     }
     pub(super) fn files(&self) -> Result<&Files> {
         self.0.files.get().ok_or(CoreError::MissingService)
@@ -608,6 +664,11 @@ pub(super) async fn image(
         async {
             let h = app.service::<Hub>()?;
             let ticket = q.get("ticket").map(String::as_str);
+            if let Some(t) = ticket
+                && method == Method::GET
+            {
+                h.wait_for_image_write(&ctx, &id, t, &call).await?;
+            }
             if let Some(t) = ticket
                 && method == Method::GET
                 && headers.get("accept").is_some_and(|v| v == media::OSS_MIME)

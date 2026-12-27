@@ -137,6 +137,7 @@ async fn wait_op_receipt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_confirmed_and_wait(
     services: &Services,
     (device, socket): (&str, Uuid),
@@ -145,12 +146,13 @@ async fn send_confirmed_and_wait(
     timeout_ms: i64,
     call: &Call,
     notify: tokio::sync::watch::Receiver<u64>,
+    copies: &[(String, core_store::domains::cli_sessions::Image)],
 ) -> ConfirmedOutcome {
     let team_effect = matches!(frame["op"].as_str(), Some("send" | "steer" | "answer"));
-    let has_images = team_effect
-        && frame["args"]["text"]
-            .as_str()
-            .is_some_and(|t| t.contains("/api/cli-agents/images/"));
+    let publication = match services.hub.image_write(copies) {
+        Ok(publication) => publication,
+        Err(e) => return ConfirmedOutcome::PreSendFailed(e),
+    };
     let send_res = match call.check() {
         Ok(()) => {
             services
@@ -160,13 +162,14 @@ async fn send_confirmed_and_wait(
         }
         Err(e) => Err(e),
     };
-    if has_images && matches!(&send_res, Ok(()) | Err(CoreError::UnknownEffect)) {
+    if publication.is_some() && matches!(&send_res, Ok(()) | Err(CoreError::UnknownEffect)) {
         // The writer may already have sent the frame. Publish now, before
         // waiting for the remote receipt. Recovery can finish this step.
         if services.hub.admit_bridge(op_id, socket).await.is_err() {
             return ConfirmedOutcome::Unknown;
         }
     }
+    drop(publication); // A device can need the image before sending its receipt.
     match send_res {
         Ok(()) => {
             match wait_op_receipt(services, device, socket, op_id, timeout_ms, call, notify).await {
@@ -634,6 +637,7 @@ async fn start(
                     timeout_ms,
                     call,
                     notify,
+                    &[],
                 )
                 .await
                 {
@@ -959,6 +963,7 @@ async fn deliver_bot_effect(
                 prepared.timeout,
                 call,
                 notify,
+                prompt.map_or(&[], |(media, _, _)| media.copies.as_slice()),
             )
             .await
         }
@@ -1340,6 +1345,7 @@ async fn interrupt(
                 timeout_ms,
                 call,
                 notify,
+                &[],
             )
             .await
             {

@@ -4,7 +4,9 @@ use super::*;
 const SWEEP:&str="WITH gone AS (
  DELETE FROM app.cli_agent_images WHERE wid=app.current_wid() AND id=ANY(ARRAY(
    SELECT i.id FROM app.cli_agent_images i WHERE i.wid=app.current_wid() AND i.published=0
-   AND i.created_at<$1::bigint-86400000 AND NOT EXISTS(
+   AND i.created_at<$1::bigint-86400000
+   AND NOT EXISTS(SELECT FROM app.cli_bridge_images b WHERE b.wid=i.wid AND b.id=i.id AND b.phase='armed')
+   AND NOT EXISTS(
      SELECT FROM app.cli_history_images h WHERE h.wid=app.current_wid() AND h.file_id=i.id)
    ORDER BY i.created_at,i.id LIMIT 64 FOR UPDATE OF i SKIP LOCKED))
  RETURNING object_key),

@@ -23,6 +23,28 @@ use core_wire::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 mod write;
 
+impl Hub {
+    pub(crate) fn test_image_router(&self) -> axum::Router {
+        use crate::http::{AppState, Config};
+        let state = AppState::new(
+            Default::default(),
+            Config {
+                core_id: "image-test".into(),
+                now: std::time::SystemTime::now,
+            },
+            self.0.store.clone(),
+            Arc::new(Adapter::default()),
+        )
+        .with_service(self.clone());
+        axum::Router::new()
+            .route(
+                "/api/cli-agents/images/{id}",
+                axum::routing::get(files::image),
+            )
+            .with_state(state)
+    }
+}
+
 pub(super) async fn recover_queue(
     h: &Hub,
     stop: tokio_util::sync::CancellationToken,

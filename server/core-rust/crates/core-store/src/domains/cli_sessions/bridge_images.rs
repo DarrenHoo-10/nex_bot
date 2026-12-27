@@ -124,7 +124,7 @@ impl PgWrite {
         let due: Vec<(String, Uuid, String, Uuid, String)> = sqlx::query_as(
             "SELECT DISTINCT op_id,socket,effect_key,attempt_id,phase
             FROM app.cli_bridge_images WHERE wid=app.current_wid() AND phase<>'revoke'
-            AND (owner_boot<>$1 OR next_check<=$2) LIMIT 4",
+            AND (owner_boot<>$1 OR (phase='registering' AND next_check<=$2)) LIMIT 4",
         )
         .bind(boot)
         .bind(now)
@@ -133,7 +133,8 @@ impl PgWrite {
         .map_err(db_error)?;
         for (op, socket, effect, attempt, phase) in &due {
             if phase == "armed" {
-                // No durable non-write evidence after crossing this boundary.
+                // Only takeover fences a possibly live producer. An elapsed
+                // registration deadline cannot overrule a later FIFO rejection.
                 self.cli_admit_bridge(op, *socket).await?;
             } else {
                 self.team_recover_bridge(c, op, *socket, effect, *attempt)

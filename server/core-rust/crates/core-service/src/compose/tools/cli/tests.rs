@@ -101,6 +101,7 @@ impl Barrier {
 }
 
 enum SendBehavior {
+    DelayedFlush(Arc<Barrier>, Arc<tokio::sync::Notify>),
     BeforeRejection(Arc<Barrier>),
     ConfirmReply(Value),
     Unknown,
@@ -172,6 +173,11 @@ impl ConfirmedCliSender for MockCliSender {
                     tx.cli_reply(&device, &reply, &self.cipher).await?;
                     tx.commit().await?;
                     self.hub.notify_receipts();
+                    Ok(())
+                }
+                SendBehavior::DelayedFlush(barrier, flushed) => {
+                    barrier.stop().await;
+                    flushed.notify_one();
                     Ok(())
                 }
                 SendBehavior::BeforeRejection(barrier) => {
