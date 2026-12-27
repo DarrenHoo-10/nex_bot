@@ -1,7 +1,10 @@
 //! W to G only. Neither the service identity nor the URL is caller input.
 use super::*;
 use core_domain::domains::{sync_push, wecom};
-use core_wire::domains::sync_push::Binding;
+use core_wire::domains::{
+    identity::{COLLECTOR_OWNER, CollectorOwner},
+    sync_push::Binding,
+};
 use serde_json::{Value, json};
 use tokio::time::{Duration, Instant};
 
@@ -11,6 +14,7 @@ pub(super) enum Endpoint<'a> {
     Bind,
     Current,
     Registry,
+    CollectorOwner,
 }
 
 impl WorkspaceAuth {
@@ -26,6 +30,7 @@ impl WorkspaceAuth {
             Endpoint::Bind => ("push", "/internal/push/bind", None),
             Endpoint::Current => ("push", "/internal/push/check", None),
             Endpoint::Registry => ("wecom", REGISTRY, None),
+            Endpoint::CollectorOwner => ("collector", COLLECTOR_OWNER, None),
         };
         let data = serde_json::to_vec(body).map_err(|_| CoreError::Invalid)?;
         let mut env = envelope(
@@ -54,6 +59,14 @@ impl WorkspaceAuth {
             _ = call.cancel.cancelled() => Err(CoreError::Busy),
             result = tokio::time::timeout_at(call.deadline, self.send(req)) => result.map_err(|_| CoreError::Busy)?,
         }
+    }
+
+    pub async fn collector_owner(&self, call: &Call) -> Result<Option<CollectorOwner>> {
+        let mut answer = self
+            .signed_json(Endpoint::CollectorOwner, &json!({"target":self.wid}), call)
+            .await?;
+        let value = answer.get_mut("owner").ok_or(CoreError::Busy)?.take();
+        serde_json::from_value(value).map_err(|_| CoreError::Busy)
     }
 
     async fn binding(&self, b: &Binding, endpoint: Endpoint<'_>, call: &Call) -> Result<bool> {

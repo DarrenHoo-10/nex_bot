@@ -348,6 +348,12 @@ pub const PROXY_ROUTES: &[Route] = &[
 ];
 pub const INTERNAL_ROUTES: &[Route] = &[
     Route::new(CHECK, Timeout::Normal, || post(auth::check)).authenticate_only(),
+    Route::new(
+        core_wire::domains::identity::COLLECTOR_OWNER,
+        Timeout::Normal,
+        || post(auth::collector_owner),
+    )
+    .authenticate_only(),
     Route::new(DIRECTORY, Timeout::Normal, || post(directory::command)).authenticate_only(),
 ];
 pub const PUBLIC_SECURITY: Option<crate::PublicSecurity> = Some(security::layer);

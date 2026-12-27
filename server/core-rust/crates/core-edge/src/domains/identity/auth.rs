@@ -5,7 +5,7 @@ use core_domain::{
     ports::{Authorize, CredentialKind, CredentialRef, Directory},
 };
 use core_wire::{
-    domains::identity::{CHECK, ENVELOPE, SIGNATURE},
+    domains::identity::{CHECK, COLLECTOR_OWNER, CollectorOwner, ENVELOPE, SIGNATURE},
     internal::{RouteTarget, Target},
     public::RouteId,
 };
@@ -411,7 +411,7 @@ pub(crate) async fn speech(
         }
     }
 }
-// Only the three service endpoints below execute under G's database scope.
+// Only the service endpoints below execute under G's database scope.
 // The two existing D02 endpoints use the verified peer scope directly.
 fn edge_service(path: &str) -> Result<Option<&'static str>> {
     use crate::domains::{sync_push, wecom};
@@ -419,6 +419,7 @@ fn edge_service(path: &str) -> Result<Option<&'static str>> {
         CHECK | DIRECTORY => Ok(None),
         sync_push::BIND | sync_push::CHECK => Ok(Some("push")),
         wecom::REGISTRY => Ok(Some("wecom")),
+        COLLECTOR_OWNER => Ok(Some("collector")),
         _ => Err(CoreError::Busy),
     }
 }
@@ -567,6 +568,34 @@ impl GrantVerifier for InternalAuth {
         ))
     }
 }
+pub(super) async fn collector_owner(
+    State(state): State<http::AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    input: http::LegacyJson<Value>,
+) -> ResultResponse {
+    check_service_body(&ctx, &input.raw)?;
+    let g = state.service::<Arc<Gateway>>()?;
+    let primary = g.network.main().wid;
+    if ctx.principal() != &Principal::Callback(format!("collector:{primary}"))
+        || input.value != json!({"target":primary})
+    {
+        return Err(CoreError::Forbidden.into());
+    }
+    // The identity rows belong to G. Never use the W wid as a G SQL scope.
+    let binding = state.store()?.read(&ctx).await?.cli_stats_binding().await?;
+    let owner = match binding {
+        Some(b) if b.wid == ctx.wid() && b.workspace == "personal" && b.user == "local-owner" => {
+            Some(CollectorOwner {
+                subject: b.subject,
+                display: b.display,
+            })
+        }
+        Some(_) => return Err(CoreError::Forbidden.into()),
+        None => None,
+    };
+    Ok(reply(200, json!({"owner":owner})))
+}
+
 pub(super) async fn check(
     axum::extract::State(app): axum::extract::State<http::AppState>,
     http::Required(ctx): http::Required<WorkspaceContext>,

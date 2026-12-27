@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 pub const ENVELOPE: &str = "x-nex-route";
 pub const SIGNATURE: &str = "x-nex-signature";
 pub const CHECK: &str = "/internal/identity/check";
+pub const COLLECTOR_OWNER: &str = "/internal/collector/owner";
+
+/// Public identity fields for a collector, scoped to the primary workspace.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub struct CollectorOwner {
+    pub subject: String,
+    pub display: Option<String>,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]

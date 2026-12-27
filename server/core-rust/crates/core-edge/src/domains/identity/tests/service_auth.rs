@@ -1,6 +1,6 @@
 use super::*;
 use core_domain::{domains::wecom::Inventory, ports::Authorize};
-use core_wire::{internal::RouteEnvelope, public::RouteId};
+use core_wire::{domains::identity::COLLECTOR_OWNER, internal::RouteEnvelope, public::RouteId};
 use std::collections::{BTreeMap, BTreeSet};
 
 const BIND: &str = "/internal/push/bind";
@@ -117,6 +117,10 @@ async fn valid_signature_with_wrong_service_identity_is_denied_before_dispatch()
             (BIND, "wecom"),
             (CURRENT, "wecom"),
             (REGISTRY, "push"),
+            (COLLECTOR_OWNER, "push"),
+            (COLLECTOR_OWNER, "wecom"),
+            (BIND, "collector"),
+            (REGISTRY, "collector"),
             (BIND, "directory"),
             (DIRECTORY, "push"),
             (CHECK, "wecom"),
@@ -321,6 +325,44 @@ async fn workspace_registry_client_checks_ownership_and_reads_full_pages() {
         );
         f.auth.update(wid, "release", "z", "app").await.unwrap();
         assert!(f.auth.verified(wid, "y").await.unwrap().is_empty());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn collector_only_reads_the_connected_primary_owner() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        let wid = f.auth.wid;
+        let req = |v: &Value| {
+            request(
+                COLLECTOR_OWNER,
+                &signed(&f.g, COLLECTOR_OWNER, "collector", v),
+                v,
+            )
+        };
+        run(&f.private, req(&json!({"target": db.wid})), 403).await;
+        run(
+            &f.private,
+            req(&json!({"target":wid,"subject":"other"})),
+            403,
+        )
+        .await;
+        let owner = f.auth.collector_owner(&call()).await.unwrap().unwrap();
+        assert_eq!(owner.subject, "one");
+        let proof = signed(&f.g, COLLECTOR_OWNER, "collector", &json!({"target":wid}));
+        let query = || request(COLLECTOR_OWNER, &proof, &json!({"target":wid}));
+        run(&f.private, query(), 200).await;
+        run(&f.private, query(), 503).await;
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "UPDATE control.identity_provider SET connected=false WHERE wid=app.current_wid()",
+        )
+        .await;
+        assert!(f.auth.collector_owner(&call()).await.unwrap().is_none());
     })
     .await
 }
