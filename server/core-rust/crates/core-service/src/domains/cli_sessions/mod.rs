@@ -34,6 +34,7 @@ mod steering;
 mod stream;
 mod switch;
 mod tasks;
+mod team_adapter;
 mod teams;
 pub use core_store::domains::cli_sessions::TeamReceipts;
 pub use teams::TeamHooks;

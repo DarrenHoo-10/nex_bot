@@ -83,6 +83,18 @@ impl PgWrite {
         now: i64,
     ) -> Result<()> {
         let key = EffectKey::new(TOPIC, s(&op, "id"), s(&op, "op"), 0)?;
+        let mut op = op;
+        // Never stop a recycled native key after a successful D25 delete.
+        if matches!(s(&op,"op"), "stop"|"publish-requests")
+            && one!(self,"SELECT to_jsonb(true) FROM app.cli_agent_workbench b WHERE b.wid=app.current_wid()
+                AND b.deleted_at IS NOT NULL AND (b.session_key=$1 OR EXISTS(
+                    SELECT FROM app.cli_agent_workbench_segments s WHERE (s.wid,s.workbench_id)=(b.wid,b.id) AND s.session_key=$1))
+                AND NOT EXISTS(SELECT FROM app.cli_agent_sessions x WHERE x.wid=b.wid AND x.key=$1) LIMIT 1",s(&op,"sessionKey"))==true {
+            return Ok(());
+        }
+        if op["lookupOnly"] != true && op["op"] == "send" && op["workerId"].is_string() {
+            op["assignmentId"] = self.team_task(s(&op, "workerId")).await?["assignment_id"].clone();
+        }
         let payload = cipher.encrypt_json(&op)?;
         if exec!(
             self,

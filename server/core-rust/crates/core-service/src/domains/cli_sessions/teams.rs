@@ -121,10 +121,11 @@ impl Hub {
         let mut devices = vec![];
         let mut sessions = json!({});
         for (device, link) in self.links()?.iter() {
-            devices.push(json!({"id":device,"online":true,"syncing":!link.ready,"generation":link.socket,"engines":link.cap.engines}));
+            devices.push(json!({"id":device,"online":true,"syncing":!link.ready,"generation":link.socket,"engines":link.cap.engines,"accountApi":link.cap.has("accounts")}));
             for (key, s) in &link.sessions {
                 let mut v = s.clone();
                 v["generation"] = json!(link.socket);
+                v["sessionGeneration"] = json!(link.generations.get(key));
                 v["online"] = json!(true);
                 v["synced"] = json!(link.ready);
                 v["managed"] = json!(nex::managed(s));
@@ -289,13 +290,21 @@ impl Hub {
                             .get(k)
                             .filter(|s| s["hidden"] != true && s["archived"] != true)
                             .ok_or(CoreError::NotFound)?;
-                        if live["sessions"][k]["generation"] != json!(l.socket)
+                        if live["sessions"][k]["sessionGeneration"] != json!(l.generations.get(k))
+                            || live["sessions"][k]["generation"] != json!(l.socket)
+                            || s["accountId"] != live["sessions"][k]["accountId"]
                             || s["turn"] != live["sessions"][k]["turn"]
                         {
                             return Err(err(CliErrorCode::Busy));
                         }
                         s
                     } else {
+                        if !live["devices"].as_array().is_some_and(|ds| {
+                            ds.iter()
+                                .any(|d| d["id"] == device && d["generation"] == json!(l.socket))
+                        }) {
+                            return Err(err(CliErrorCode::Busy));
+                        }
                         &Value::Null
                     };
                     (
@@ -394,7 +403,14 @@ impl Hub {
                 if !self.links()?.get(device).is_some_and(|l| {
                     l.socket == target
                         && l.ready
-                        && key.is_none_or(|k| l.sessions.get(k).is_some_and(|s| s["turn"] == turn))
+                        && key.is_none_or(|k| {
+                            l.sessions.get(k).is_some_and(|s| {
+                                s["turn"] == turn
+                                    && s["accountId"] == live["sessions"][k]["accountId"]
+                                    && live["sessions"][k]["sessionGeneration"]
+                                        == json!(l.generations.get(k))
+                            })
+                        })
                 }) {
                     return Err(err(CliErrorCode::Busy));
                 }

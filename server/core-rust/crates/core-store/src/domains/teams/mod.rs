@@ -332,6 +332,14 @@ impl PgWrite {
         if result["ok"] == true && c.worker.is_null() && cmd == "start" && c.run.is_null() {
             self.team_script(&c.key, cmd, &mut result, now).await?;
         }
+        if result["ok"] == true
+            && matches!(cmd, "report" | "ask" | "escalate")
+            && !c.worker.is_null()
+            && let Some(turn) = facts.sessions.get(&c.key).and_then(|s| s["turn"].as_i64())
+        {
+            exec!(self,"UPDATE app.cli_team_dispatches SET last_action_turn=greatest(last_action_turn,$2),nudge_due=NULL
+              WHERE wid=app.current_wid() AND worker_id=$1 AND status='running'",s(&c.worker,"id"),turn);
+        }
         self.team_pending_hint(&c, &mut result).await?;
         if matches!(cmd, "task" | "inbox") && result["ok"] == true {
             self.team_changed(now).await?;
@@ -514,6 +522,7 @@ impl PgRead {
 }
 
 mod approvals;
+mod authorize;
 mod batch;
 mod bot_approvals;
 mod bots;
@@ -540,6 +549,7 @@ fn legacy_cases() -> V {
 mod effects;
 mod help;
 mod life;
+mod lifecycle;
 mod mail;
 mod panel;
 mod receipts;
@@ -549,4 +559,5 @@ mod review;
 mod settings;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
+mod turn;
 mod views;

@@ -125,7 +125,7 @@ impl PgWrite {
         if let Some(w) = member.as_str() {
             exec!(
                 self,
-                "UPDATE app.cli_team_dispatches SET nudged_turn=NULL WHERE wid=app.current_wid() AND worker_id=$1 AND status='running'",
+                "UPDATE app.cli_team_dispatches SET nudged_turn=NULL,nudge_due=NULL WHERE wid=app.current_wid() AND worker_id=$1 AND status='running'",
                 w
             );
             exec!(
@@ -443,7 +443,7 @@ impl PgWrite {
                 let turn = active["turn"].as_i64().unwrap_or(0);
                 if exec!(
                     self,
-                    "UPDATE app.cli_team_dispatches SET nudged_turn=$2 WHERE wid=app.current_wid() AND id=$1 AND status='running' AND nudged_turn IS DISTINCT FROM $2",
+                    "UPDATE app.cli_team_dispatches SET nudged_turn=$2 WHERE wid=app.current_wid() AND id=$1 AND status='running' AND pending_end_turn IS NULL AND nudged_turn IS DISTINCT FROM $2",
                     s(&task, "assignment_id"),
                     turn
                 ) > 0
