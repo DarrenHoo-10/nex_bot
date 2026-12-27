@@ -1,6 +1,6 @@
-pub mod composition;
 #[cfg(feature = "local-compose")]
 pub mod compose;
+pub mod composition;
 pub mod domains;
 // G and W share only the HTTP boundary, never the other process's registry.
 #[path = "../../../http/mod.rs"]

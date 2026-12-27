@@ -237,3 +237,46 @@ async fn gateway_continues_after_busy_intents_and_reports_the_missing_stops() {
     }
     isolated(run).await;
 }
+
+#[tokio::test]
+async fn exhausted_stop_page_still_advances_and_shutdown_stops_paging() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "stop").await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        // Exhaust the same batch threshold deterministically, without a
+        // wall-clock race against the server's two-second transaction limit.
+        for _ in 0..3 {
+            tx.begin_item().await.unwrap();
+            assert_eq!(
+                tx.end_item::<()>(Err(CoreError::Busy)).await.unwrap(),
+                Err(CoreError::Busy)
+            );
+        }
+        assert!(tx.batch_full());
+        let page = tx.cancel_device_task("task", &fixture, None).await.unwrap();
+        assert_eq!(page.targets.len(), 1);
+        assert_eq!(page.next, Some((link.device.clone(), "stop".into())));
+        assert_eq!(tx.commit().await.unwrap().effects.len(), 1);
+        let app = device_app(&store, &ctx, &link.device);
+        app.shutdown.cancel();
+        assert_eq!(
+            Gateway::cancel_task(&app, &ctx, &f, "task").await,
+            Err(CoreError::Busy)
+        );
+        assert_eq!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .effect_state(&page.targets[0].3)
+                .await
+                .unwrap(),
+            Some(EffectState::Ready)
+        );
+    }
+    isolated(run).await;
+}

@@ -10,7 +10,8 @@ async fn transcript<M: Send>(
 ) -> Result<jobs::Transcript> {
     if val!(
         tx,
-        "SELECT EXISTS(SELECT FROM app.conversations WHERE id=$1 AND status='deleted')",
+        "SELECT app.chat_group_execution($1)
+             OR EXISTS(SELECT FROM app.conversations WHERE id=$1 AND status='deleted')",
         conversation
     ) {
         return Err(CoreError::NotFound);
@@ -202,7 +203,7 @@ EXISTS(SELECT FROM app.runtime_input_deliveries WHERE conversation_id=$1 AND sta
 EXISTS(SELECT FROM app.run_lease WHERE conversation_id=$1 AND task_id=$2),
 EXISTS(SELECT FROM app.tool_calls WHERE conversation_id=$1 AND task_id=$2),
 coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$1),(SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$1)),
-(SELECT id FROM app.chat_visible_transcript m WHERE conversation_id=$1 AND task_id=$2 AND source_key LIKE 'visual:%' AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id) ORDER BY created_at DESC,legacy_seq DESC LIMIT 1)",conversation,task).ok_or(CoreError::NotFound)?;
+(SELECT id FROM app.chat_visible_transcript m WHERE conversation_id=$1 AND task_id=$2 AND source_key LIKE 'visual:%' AND NOT app.chat_group_execution(m.conversation_id) AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id) ORDER BY created_at DESC,legacy_seq DESC LIMIT 1)",conversation,task).ok_or(CoreError::NotFound)?;
             Ok(jobs::Facts {
                 from_external_bot: external_origin(tx, conversation, task).await?
                     == Origin::External,
@@ -231,6 +232,7 @@ coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$1)
     ) -> Pending<'a, Option<(String, Value)>> {
         Box::pin(async move {
             let row:Option<(String,String)>=get!(tx,"SELECT conversation_id,content FROM app.chat_visible_transcript m WHERE id=$1 AND source_key LIKE 'visual:%'
+AND NOT app.chat_group_execution(m.conversation_id)
 AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.id=m.conversation_id AND c.status='deleted')
 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id)",entry);
             row.map(|(conv, body)| {

@@ -23,6 +23,8 @@ mod commands;
 mod embedding;
 mod index;
 mod jobs;
+mod lifecycle;
+pub use lifecycle::LibraryCleanup;
 mod mutations;
 mod organizer;
 pub use organizer::LibraryAttempt;

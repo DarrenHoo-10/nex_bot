@@ -205,6 +205,9 @@ fn domain_cleaners(links: &Arc<Partners>, integrated: bool) -> Cleaners {
         if integrated && d == CleanupOwner::D19 {
             return core_store::domains::feishu::FeishuCleanup::registration();
         }
+        if integrated && d == CleanupOwner::D26 {
+            return core_store::domains::library::LibraryCleanup::registration();
+        }
         let cleaner: Arc<dyn Cleaner<PgWrite>> = if integrated
             && matches!(
                 d,

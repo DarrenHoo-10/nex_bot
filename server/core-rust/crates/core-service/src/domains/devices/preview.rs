@@ -83,6 +83,7 @@ impl Gateway {
                 .filter(|c| c.link.phone && c.link.session.as_deref() == Some(id))
             {
                 connection.stop.cancel();
+                self.forget_socket(&connection.link, None);
             }
         }
         if let Ok(mut sessions) = self.preview.sessions.lock()

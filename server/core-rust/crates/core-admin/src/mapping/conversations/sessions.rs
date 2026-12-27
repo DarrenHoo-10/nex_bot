@@ -97,9 +97,8 @@ fn discarded_counts(source: &Connection, runtime: &str) -> Result<(u64, u64)> {
     Ok(source.query_row(&sql, [runtime], |r| Ok((r.get(0)?, r.get(1)?)))?)
 }
 
-mod estimate;
-pub use estimate::ESTIMATE;
 mod legacy;
+pub(crate) use legacy::GroupPrivacy;
 use legacy::{SessionPrivacy, Sources};
 
 /// Counts only. No message ID, task ID, body or database path is reported.
@@ -664,6 +663,9 @@ pub(crate) async fn import_sessions(
         .fetch_optional(&mut *tx)
         .await?;
         let Some((runtime, conv, seq, removed, private)) = next else {
+            // The import may copy group rows before their tasks. Preserve
+            // dissolved groups and derived sessions even in that order.
+            legacy.groups.remember(&mut tx).await?;
             // Keep the verified copy intact on resume. Imported tombstones
             // fence their taskless copies before the first runtime read.
             sqlx::query("INSERT INTO app.chat_transcript_erase SELECT * FROM app.chat_transcript_stale ON CONFLICT DO NOTHING")
@@ -720,12 +722,19 @@ pub(crate) async fn import_sessions(
         };
         let mut facts = Facts::default();
         if !entries.is_empty() {
-            legacy.populate(&mut tx, &conv, &mut facts).await?;
+            let input_ids: Vec<_> = entries
+                .iter()
+                .filter(|e| e["type"] == "custom_message" && e["customType"] == "nex.input")
+                .map(|e| string(&e["details"], "inputId"))
+                .collect::<Result<_>>()?;
+            legacy
+                .populate(&mut tx, &conv, &mut facts, &entries, &input_ids)
+                .await?;
             let inputs:Vec<(String,i64,String,String,String,String,bool)>=sqlx::query_as(
            "SELECT i.id,i.input_seq,i.request_hash,i.input_kind,coalesce(i.content_json::jsonb->>'text',''),i.task_id,
              (i.discarded_reason='privacy' IS TRUE OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=i.task_id)
               OR EXISTS(SELECT FROM app.message m WHERE m.task_id=i.task_id AND (m.content IN ('[已遗忘]','[已替换]') OR m.deleted_ms IS NOT NULL)))
-           FROM app.conversation_inputs i WHERE i.conversation_id=$1").bind(&conv).fetch_all(&mut *tx).await?;
+           FROM app.conversation_inputs i WHERE i.conversation_id=$1 AND i.id=ANY($2)").bind(&conv).bind(&input_ids).fetch_all(&mut *tx).await?;
             for (input, n, digest, mode, body, task, hidden) in inputs {
                 if hidden
                     || legacy.forgotten.contains(&task)

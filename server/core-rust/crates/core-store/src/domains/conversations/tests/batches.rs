@@ -147,6 +147,7 @@ async fn topic_2000_hides_copies_before_purge_and_resumes_after_restart() {
         assert_unreadable(&reopened,&fresh,conv,&copy).await;
         let done:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)
             AND NOT EXISTS(SELECT FROM app.chat_erase_batch)
+            AND NOT EXISTS(SELECT FROM app.session_event WHERE kind='redaction' AND jsonb_array_length(payload->'event_ids')>64)
             AND NOT EXISTS(SELECT FROM app.message WHERE content LIKE 'WITHDRAWN%')
             AND NOT EXISTS(SELECT FROM app.transcript WHERE content LIKE 'WITHDRAWN%')
             AND NOT EXISTS(SELECT FROM app.agent_topic_inputs WHERE content LIKE 'WITHDRAWN%')
@@ -202,8 +203,12 @@ fn assert_indexed_events(plan: &Value) {
             "{} was scanned",
             plan["Relation Name"]
         );
-        let read = plan["Actual Rows"].as_f64().unwrap_or_default()
-            + plan["Rows Removed by Filter"].as_f64().unwrap_or_default();
+        let read = (plan["Actual Rows"].as_f64().unwrap_or_default()
+            + plan["Rows Removed by Filter"].as_f64().unwrap_or_default()
+            + plan["Rows Removed by Index Recheck"]
+                .as_f64()
+                .unwrap_or_default())
+            * plan["Actual Loops"].as_f64().unwrap_or_default();
         assert!(read < 50.0, "unbounded session lookup {read}");
     }
     if let Some(children) = plan["Plans"].as_array() {
@@ -420,11 +425,53 @@ async fn twenty_thousand_events_allow_single_deletion_topic_removal_and_forgetti
             assert!(pages<700);
         }
         let clear:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%WITHDRAWN%')
+            AND NOT EXISTS(SELECT FROM app.session_event WHERE kind='redaction' AND jsonb_array_length(payload->'event_ids')>64)
+            AND EXISTS(SELECT FROM app.session_event WHERE kind='redaction' AND payload->'event_ids'='[]')
             AND NOT EXISTS(SELECT FROM app.message WHERE content LIKE 'WITHDRAWN%')
             AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)").fetch_one(&db.admin).await.unwrap();
         eprintln!("D07 20000 purge pages {pages} peak write {peak:?}");
         assert!(clear && peak<std::time::Duration::from_secs(2));
     }).await;
+}
+
+async fn assert_forgotten(store: &PgStore, c: &WorkspaceContext, topic: &str) {
+    let mut r = store.read(c).await.unwrap();
+    for data in [
+        r.chat_messages(
+            History {
+                bot: "b".into(),
+                ..Default::default()
+            },
+            &Local,
+        )
+        .await
+        .unwrap(),
+        r.search_chat("OLD-", None, &Local).await.unwrap(),
+        r.search_history("b", "OLD-", &Local).await.unwrap(),
+        r.transcript(topic).await.unwrap(),
+        r.topic_tasks("b", topic).await.unwrap(),
+    ] {
+        assert!(!data.to_string().contains("OLD-"));
+    }
+    for key in [
+        "entry:old-handover",
+        "entry:old-summary",
+        "entry:old-direct",
+        "message:old-1",
+    ] {
+        assert_eq!(r.search_history("b", key, &Local).await.unwrap(), json!([]));
+    }
+    let export = r
+        .export_messages(
+            Selection {
+                bot_id: Some("b".into()),
+                message_ids: vec!["old-1".into()],
+                ..Default::default()
+            },
+            &Local,
+        )
+        .await;
+    assert!(!export.is_ok_and(|v| v.to_string().contains("OLD-")));
 }
 
 #[tokio::test]
@@ -460,6 +507,35 @@ async fn forgetting_ten_thousand_bot_messages_fences_once_then_scrubs_in_pages()
                   CASE WHEN i>5000 THEN 'task-'||(i-1+i%2) END
                 FROM generate_series({start},{end}) i;",end=start+99)).await;
         }
+        db.seed(&store,&c,&f,&format!(r#"
+          INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms)
+            SELECT wid,conversation_id,1,'old-handover',event_id,1,'handover',
+             jsonb_build_object('history_through',0,'from',0,'through',0,'summary','OLD-HANDOVER','checkpoint','cp',
+               'keep_from',event_id,'source_first_id',event_id,'source_last_id',event_id,'source_first_ms',0,'source_last_ms',0),1
+             FROM app.session_event WHERE conversation_id='{main}' AND seq=0;
+          INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref) VALUES
+            (app.current_wid(),'{main}',2,'old-summary','old-handover',1,'summary',
+             '{{"from":0,"through":1,"content":[{{"type":"text","text":"OLD-SUMMARY"}}]}}',2,NULL),
+            (app.current_wid(),'{main}',3,'old-direct','old-summary',1,'notice',
+             '{{"role":"user","content":[{{"type":"text","text":"OLD-2"}}]}}',3,'message:old-2');
+          UPDATE app.session_branch SET head_id='old-direct' WHERE conversation_id='{main}';
+          UPDATE app.session_checkpoint SET through=3,branch_head='old-direct',summary_id='old-summary' WHERE conversation_id='{main}';
+          INSERT INTO app.transcript(wid,id,conversation_id,role,content,source_key,task_id,created_at)
+            VALUES(app.current_wid(),'tr-old','{topic}','assistant','OLD-TRANSCRIPT','message:old-5001','task-5001',1);
+          INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,
+                    client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+            VALUES(app.current_wid(),'old-in','personal','fixture','b','{topic}','task-5001','s','old',1,'start',
+                    '{{"text":"OLD-INPUT"}}',repeat('a',64),'accepted',1);
+          INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,
+               worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+            SELECT wid,'prior','task-5001','personal','fixture',conversation_id,'b',id,1,'w','m',1,'model','ended',1,2
+            FROM app.runtime_sessions WHERE conversation_id='{topic}';
+          INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
+            assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,
+            canonical_envelope,argument_hash,status,created_at,result_json,result_hash)
+            SELECT wid,'old-call','task-5001','prior','personal','fixture',conversation_id,'b',id,'a','p','device.info','1',
+              'device','d','{{}}','{{}}',repeat('a',64),'succeeded',1,'"OLD-TOOL"',repeat('a',64)
+            FROM app.runtime_sessions WHERE conversation_id='{topic}'"#)).await;
         for table in ["tasks","message"] {
             sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
         }
@@ -471,7 +547,11 @@ async fn forgetting_ten_thousand_bot_messages_fences_once_then_scrubs_in_pages()
             "SELECT id FROM app.chat_visible WHERE bot_id='b' AND content<>'[已遗忘]'"
         ).fetch_all(tx.connection()).await.unwrap();
         assert_eq!(all.len(), 10000);
-        tx.revoke_chat("b",&all,false,&Local).await.unwrap();
+        use super::super::fixture::REVOKED_TASKS;
+        REVOKED_TASKS.scope(std::cell::Cell::new((0,0)),async {
+            tx.revoke_chat("b",&all,false,&Local).await.unwrap();
+            assert_eq!(REVOKED_TASKS.with(std::cell::Cell::get),(1,2500));
+        }).await;
         tx.commit().await.unwrap();
         let foreground = start.elapsed();
         eprintln!("D07 10000 messages forget commit {foreground:?}");
@@ -487,12 +567,15 @@ async fn forgetting_ten_thousand_bot_messages_fences_once_then_scrubs_in_pages()
                 AND (SELECT count(*) FROM app.message WHERE content LIKE 'OLD-%')=10000
                 AND (SELECT count(*) FROM app.message_deletion_jobs WHERE completed_at IS NULL)=1
                 AND (SELECT count(*) FROM app.memory_forgotten_tasks)=2500
-                AND (SELECT count(*) FROM app.session_checkpoint WHERE conversation_id IN ($1,$2) AND privacy_epoch>0)=2"
+                AND (SELECT count(DISTINCT conversation_id) FROM app.session_checkpoint WHERE conversation_id IN ($1,$2) AND privacy_epoch>0)=2
+                AND EXISTS(SELECT FROM app.chat_erase_batch WHERE kind='event' AND cardinality(ids)=3)"
         ).bind(&main).bind(&topic).fetch_one(&db.admin).await.unwrap();
         assert!(fenced);
+        assert_forgotten(&store,&c,&topic).await;
 
         let mut peak = Duration::ZERO;
-        for page in 1..=queue.0+queue.1 {
+        let pages=queue.0+queue.1+1;
+        for page in 1..=pages {
             if page%20==1 {store.renew(&c,&f).await.unwrap();}
             let started = Instant::now();
             assert!(drain(&store,&c,&f).await);
@@ -505,13 +588,18 @@ async fn forgetting_ten_thousand_bot_messages_fences_once_then_scrubs_in_pages()
                 assert_eq!(fresh.conversation_id,main);
             }
         }
-        eprintln!("D07 10000 messages pages={} peak cleanup {peak:?}",queue.0+queue.1);
+        eprintln!("D07 10000 messages pages={pages} peak cleanup {peak:?}");
+        assert_forgotten(&store,&c,&topic).await;
         assert!(peak < Duration::from_secs(2));
         let complete:bool=sqlx::query_scalar(
             "SELECT NOT EXISTS(SELECT FROM app.chat_erase_batch)
              AND NOT EXISTS(SELECT FROM app.message_deletion_jobs WHERE completed_at IS NULL)
              AND (SELECT count(*) FROM app.message WHERE bot_id='b' AND content='[已遗忘]' AND deleted_ms IS NULL)=10000
              AND NOT EXISTS(SELECT FROM app.tasks WHERE objective='OLD')
+             AND NOT EXISTS(SELECT FROM app.session_event WHERE payload::text LIKE '%OLD-%')
+             AND NOT EXISTS(SELECT FROM app.transcript WHERE content LIKE 'OLD-%')
+             AND NOT EXISTS(SELECT FROM app.conversation_inputs WHERE content_json LIKE '%OLD-%')
+             AND NOT EXISTS(SELECT FROM app.tool_calls WHERE result_json LIKE '%OLD-%')
              AND EXISTS(SELECT FROM app.chat_visible WHERE bot_id='b' AND content='NEW')
              AND EXISTS(SELECT FROM app.chat_visible WHERE bot_id='foreign' AND content='UNRELATED')"
         ).fetch_one(&db.admin).await.unwrap();

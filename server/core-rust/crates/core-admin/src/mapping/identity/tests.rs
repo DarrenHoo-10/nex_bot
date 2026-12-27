@@ -206,6 +206,31 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
             prepare_directory(dir, &snapshots[0], sources, list, "issuer", 100, &key)
         };
         assert!(prepare(&out, &[], &[]).is_err());
+        let only_primary = out.join("only-primary");
+        std::fs::create_dir(&only_primary).unwrap();
+        let alone = super::directory::prepare_stopped_directory(
+            &only_primary,
+            &snapshots[0],
+            &[],
+            &[],
+            "issuer",
+            100,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(alone.counts.sessions, 0);
+        assert!(
+            super::directory::prepare_stopped_directory(
+                &only_primary,
+                &snapshots[0],
+                &snapshots[1..2],
+                &[],
+                "issuer",
+                100,
+                &key
+            )
+            .is_err()
+        );
         assert!(prepare(&out, &snapshots[1..12], &approved).is_err());
         assert!(prepare(&out, &snapshots[1..3], &[approved[0], approved[0]]).is_err());
         assert!(prepare(&out, &snapshots[1..2], &[(ids[1], &keys[2])]).is_err());
@@ -219,6 +244,25 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
             2
         );
         let stage = prepare(&out, &snapshots[1..], &approved).unwrap();
+        let stopped = out.join("stopped");
+        std::fs::create_dir(&stopped).unwrap();
+        let live = super::directory::prepare_stopped_directory(
+            &stopped,
+            &snapshots[0],
+            &snapshots[1..],
+            &approved,
+            "issuer",
+            100,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_dir(&stopped).unwrap().count(), 2);
+        assert_eq!(live.counts.sessions, stage.counts.sessions);
+        assert_eq!(live.counts.resources, stage.counts.resources);
+        assert_eq!(
+            sha(&std::fs::read(live.directory).unwrap()),
+            sha(&std::fs::read(&stage.directory).unwrap())
+        );
         assert_eq!(stage.counts.sessions, 12);
         assert_eq!(stage.counts.resources, 65);
         assert_eq!((stage.counts.expired, stage.counts.missing), (1, 3));

@@ -2,8 +2,9 @@ use super::*;
 
 fn assert_bounded(node: &Value) {
     if node["Relation Name"] == "conversations" && node["Node Type"] == "Seq Scan" {
-        let inspected = node["Actual Rows"].as_f64().unwrap_or_default()
-            + node["Rows Removed by Filter"].as_f64().unwrap_or_default();
+        let inspected = (node["Actual Rows"].as_f64().unwrap_or_default()
+            + node["Rows Removed by Filter"].as_f64().unwrap_or_default())
+            * node["Actual Loops"].as_f64().unwrap_or_default();
         assert!(inspected < 100., "scanned {inspected} conversations");
     }
     if matches!(
@@ -20,7 +21,17 @@ fn assert_bounded(node: &Value) {
     ) && node["Actual Loops"].as_f64().unwrap_or_default() > 0.
     {
         assert_ne!(node["Node Type"], "Seq Scan", "{}", node["Relation Name"]);
-        assert!(node["Actual Rows"].as_f64().unwrap_or_default() < 100.);
+        let inspected = (node["Actual Rows"].as_f64().unwrap_or_default()
+            + node["Rows Removed by Filter"].as_f64().unwrap_or_default()
+            + node["Rows Removed by Index Recheck"]
+                .as_f64()
+                .unwrap_or_default())
+            * node["Actual Loops"].as_f64().unwrap_or_default();
+        assert!(
+            inspected < 100.,
+            "read {inspected} rows in {}",
+            node["Relation Name"]
+        );
     }
     if let Some(children) = node["Plans"].as_array() {
         for child in children {
@@ -32,45 +43,48 @@ fn assert_bounded(node: &Value) {
 #[tokio::test]
 async fn entry_scope_and_checkpoint_purge_use_indexed_probes() {
     isolated(|db|async move {
-        let (store,c,f)=setup(&db).await;
-        let first=send(&store,&c,&f,submission("source","kept",None)).await.unwrap();
-        let conv=&first.conversation_id;
-        db.seed(&store,&c,&f,&format!(r#"
-            INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,created_ms,source_ref)
-            SELECT wid,conversation_id,1,'probe',event_id,1,'notice','{{"role":"user","content":[{{"type":"text","text":"kept"}}]}}',1,'message:probe'
-              FROM app.session_event WHERE conversation_id='{conv}' AND seq=0;
-            INSERT INTO app.native_groups VALUES(app.current_wid(),'g','name','{{}}',1,0,0,1,'b',NULL);
-            INSERT INTO app.group_roots VALUES(app.current_wid(),'root',0,0,'s',0);
-            INSERT INTO app.group_messages VALUES(app.current_wid(),NULL,'m','g','root',NULL,'owner','text','[]',NULL,'quiet','',NULL,NULL,NULL,NULL,1,0,NULL);
-        "#)).await;
-        for start in (1..=10000).step_by(250) {
-            if start%1000==1 {store.renew(&c,&f).await.unwrap();}
-            db.seed(&store,&c,&f,&format!("
-                INSERT INTO app.group_task_origins SELECT app.current_wid(),'old'||i,'root','g',1 FROM generate_series({start},{end}) i;
-                INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt)
-                  SELECT app.current_wid(),'d'||i,'g','root','m','b','op'||i,'done','','old'||i,0,1 FROM generate_series({start},{end}) i;
-                INSERT INTO app.context_checkpoints SELECT app.current_wid(),'k'||i,'b','old'||i,
-                   CASE WHEN i=1 THEN '{conv}' ELSE 'other'||i END,'summary','a','b',10,10 FROM generate_series({start},{end}) i;",
-                   end=start+249)).await;
+        let batch=super::super::fixture::skew(&db).await;
+        // The evidence benchmark stays in IMPORTING. Runtime reads require
+        // a sealed batch and the same activation guard as a real cutover.
+        let mut seal=db.import.begin().await.unwrap();
+        sqlx::query("SELECT set_config('app.wid',$1,true)").bind(db.wid.to_string())
+            .execute(&mut *seal).await.unwrap();
+        sqlx::query("SELECT control.finish_batch($1)").bind(batch)
+            .execute(&mut *seal).await.unwrap();
+        seal.commit().await.unwrap();
+        db.phase("RUST_ACTIVE").await;
+        let store = db.store().await;
+        let c=workspace(db.wid,1).0;
+        let f = c.claim(&store, &call()).await.unwrap();
+        let conv="c_main";
+        let mut read=store.read(&c).await.unwrap();
+        for id in ["e1","cold"] {
+            let plan: Value=sqlx::query_scalar(concat!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ",include_str!("../history_entry.sql")))
+                .bind(id).bind("b").fetch_one(read.connection()).await.unwrap();
+            let ms=plan[0]["Execution Time"].as_f64().unwrap();
+            eprintln!("D07 skew 500000 entry {id} ms={ms}");
+            assert_eq!(plan[0]["Plan"]["Actual Rows"],1);
+            assert_bounded(&plan[0]["Plan"]);
+            assert!(ms < 100.);
         }
-        for table in ["group_task_origins","group_deliveries","context_checkpoints"] {
-            sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
-        }
-        store.renew(&c,&f).await.unwrap();
+        let plan:Value=sqlx::query_scalar(concat!("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) ",include_str!("../withdrawal_targets.sql")))
+            .bind(vec![conv]).bind(vec!["message:m1"]).bind(Vec::<String>::new()).fetch_one(read.connection()).await.unwrap();
+        let visits=recursive_rows(&plan[0]["Plan"]);
+        let ms=plan[0]["Execution Time"].as_f64().unwrap();
+        eprintln!("D07 skew 20000 events 50 summaries visits={visits} ms={ms}");
+        assert_eq!(visits,20000);
+        assert!(ms<200.);
+        let (_,hit):(String,Vec<String>)=sqlx::query_as(include_str!("../withdrawal_targets.sql"))
+            .bind(vec![conv]).bind(vec!["message:m1"]).bind(Vec::<String>::new()).fetch_one(read.connection()).await.unwrap();
+        assert_eq!(hit.len(),51);
+        assert_eq!(hit.last().unwrap(),"e20000");
+        drop(read);
         let mut tx=store.write(&c,&f).await.unwrap();
         tx.lock_workflow().await.unwrap();
-        let entry:Value=sqlx::query_scalar(concat!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ",include_str!("../history_entry.sql")))
-            .bind("probe").bind("b").fetch_one(tx.connection()).await.unwrap();
         let erase:Value=sqlx::query_scalar("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) DELETE FROM app.context_checkpoints WHERE conversation_id=ANY($1)")
-            .bind(std::slice::from_ref(conv)).fetch_one(tx.connection()).await.unwrap();
-        assert_eq!(entry[0]["Plan"]["Actual Rows"],1);
-        for (name,plan) in [("entry",entry),("checkpoint",erase)] {
-            let root=&plan[0]["Plan"];
-            let mut indexes=vec![];
-            collect_indexes(root,&mut indexes);
-            eprintln!("D07 10000 {name} indexes={indexes:?} ms={}",plan[0]["Execution Time"]);
-            assert_bounded(root);
-        }
+            .bind(vec![conv]).fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(erase[0]["Plan"]["Plans"][0]["Actual Rows"],1);
+        assert_bounded(&erase[0]["Plan"]);
     }).await;
 }
 

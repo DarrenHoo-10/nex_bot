@@ -371,8 +371,8 @@ SELECT a.parent_task_id FROM app.a2a_messages a JOIN parents p ON p.id=a.child_t
                     tx,
                     "WITH restart AS (
                         DELETE FROM app.chat_group_restart WHERE conversation_id=$1 AND group_id=$2
-                        RETURNING conversation_id,group_id,through_seq)
-                    UPDATE app.group_conversations g SET through_seq=r.through_seq FROM restart r
+                        RETURNING conversation_id,group_id)
+                    UPDATE app.group_conversations g SET through_seq=0 FROM restart r
                      WHERE g.conversation_id=r.conversation_id AND g.group_id=r.group_id",
                     conv,
                     group

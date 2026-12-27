@@ -34,6 +34,27 @@ impl Cleaner<PgWrite> for FeishuCleanup {
             );
             exec!(tx,"DELETE FROM app.feishu_flows WHERE wid=$1 AND ((kind='register' AND owner_id=$2)
                 OR (kind='user-auth' AND owner_id IN (SELECT connector_id FROM app.personal_feishu_apps WHERE wid=$1 AND bot_id=$2)))",w,bot);
+            let results: Vec<String> = sqlx::query_scalar(
+                "WITH chosen AS (
+                    SELECT r.call_id FROM app.feishu_tool_results r
+                    JOIN app.tool_calls t ON (t.wid,t.id)=(r.wid,r.call_id)
+                    WHERE r.wid=$1 AND t.bot_id=$2
+                    ORDER BY r.call_id LIMIT 64 FOR UPDATE OF r
+                )
+                DELETE FROM app.feishu_tool_results r USING chosen c
+                WHERE r.wid=$1 AND r.call_id=c.call_id
+                RETURNING r.call_id",
+            )
+            .bind(w)
+            .bind(bot)
+            .fetch_all(tx.connection())
+            .await
+            .map_err(db_error)?;
+            if results.len() == 64 {
+                return Ok(Page {
+                    next: results.last().map(|id| format!("results:{id}")),
+                });
+            }
             let removed:Vec<String>=sqlx::query_scalar("WITH chosen AS (
                 SELECT connector_id FROM app.personal_feishu_apps WHERE wid=$1 AND bot_id=$2
                 ORDER BY connector_id LIMIT 64 FOR UPDATE
@@ -95,7 +116,9 @@ impl Cleaner<PgWrite> for FeishuCleanup {
                 SELECT FROM app.personal_feishu_apps WHERE wid=$1 AND bot_id=$2
                 UNION ALL SELECT FROM app.feishu_shared_apps WHERE wid=$1 AND bot_id=$2
                 UNION ALL SELECT FROM app.feishu_reply_cursors WHERE wid=$1 AND bot_id=$2
-                UNION ALL SELECT FROM app.feishu_flows WHERE wid=$1 AND kind='register' AND owner_id=$2)",w,bot))
+                UNION ALL SELECT FROM app.feishu_flows WHERE wid=$1 AND kind='register' AND owner_id=$2
+                UNION ALL SELECT FROM app.feishu_tool_results r JOIN app.tool_calls t ON (t.wid,t.id)=(r.wid,r.call_id)
+                  WHERE r.wid=$1 AND t.bot_id=$2)",w,bot))
         })
     }
 }
