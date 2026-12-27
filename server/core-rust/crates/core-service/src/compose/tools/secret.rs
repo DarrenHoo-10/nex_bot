@@ -70,21 +70,25 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
                     .ok_or(CoreError::Internal)?
                     .to_owned();
                 let update = created["card"]["update"].clone();
-                let content = format!("请填写「{scene}」");
-                let source = format!("secret:{rid}");
-                let message_id = tx
-                    .publish_chat(Publication {
-                        bot: &c.bot,
-                        role: "assistant",
-                        kind: "message",
-                        content: &content,
-                        source: &source,
-                        task: Some(&op.task),
-                        conversation: Some(&c.conversation),
-                        sender: None,
-                    })
-                    .await?;
-                tx.vault_attach(&rid, Some(&message_id), None).await?;
+                let reused = created["reused"] == true;
+                let attached = created["attached"] == true;
+                if status == "pending" && (!reused || !attached) {
+                    let content = format!("请填写「{scene}」");
+                    let source = format!("secret:{rid}");
+                    let message_id = tx
+                        .publish_chat(Publication {
+                            bot: &c.bot,
+                            role: "assistant",
+                            kind: "message",
+                            content: &content,
+                            source: &source,
+                            task: Some(&op.task),
+                            conversation: Some(&c.conversation),
+                            sender: None,
+                        })
+                        .await?;
+                    tx.vault_attach(&rid, Some(&message_id), None).await?;
+                }
                 Ok(json!({
                     "requestId": rid,
                     "status": status,
@@ -114,21 +118,25 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
                     .as_str()
                     .ok_or(CoreError::Internal)?
                     .to_owned();
-                let content = format!("查看「{scene}」");
-                let source = format!("secret:{rid}");
-                let message_id = tx
-                    .publish_chat(Publication {
-                        bot: &c.bot,
-                        role: "assistant",
-                        kind: "message",
-                        content: &content,
-                        source: &source,
-                        task: Some(&op.task),
-                        conversation: Some(&c.conversation),
-                        sender: None,
-                    })
-                    .await?;
-                tx.vault_attach(&rid, Some(&message_id), None).await?;
+                let reused = created["reused"] == true;
+                let attached = created["attached"] == true;
+                if status == "pending" && (!reused || !attached) {
+                    let content = format!("查看「{scene}」");
+                    let source = format!("secret:{rid}");
+                    let message_id = tx
+                        .publish_chat(Publication {
+                            bot: &c.bot,
+                            role: "assistant",
+                            kind: "message",
+                            content: &content,
+                            source: &source,
+                            task: Some(&op.task),
+                            conversation: Some(&c.conversation),
+                            sender: None,
+                        })
+                        .await?;
+                    tx.vault_attach(&rid, Some(&message_id), None).await?;
+                }
                 Ok(json!({
                     "requestId": rid,
                     "status": status,
@@ -310,6 +318,13 @@ mod tests {
                  INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
                      VALUES(app.current_wid(),'t-priv','b1','local-owner','c-priv','running',1,1,9999999999999,'sess-1'),
                            (app.current_wid(),'t-ext','b1','local-owner','c-ext','running',1,1,9999999999999,'sess-1');
+                 INSERT INTO app.runtime_sessions(wid,id,conversation_id,bot_id,owner_user_id,workspace_id,storage_key,sdk_version,format_version,status,created_at)
+                     VALUES(app.current_wid(),'rs1','c-priv','b1','local-owner','personal','k1','1','1','active',1);
+                 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                     VALUES(app.current_wid(),'run1','t-priv','personal','local-owner','c-priv','b1','rs1',1,'w1','mc1',1,'gpt-test','active',1,NULL);
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,delivery_run) VALUES
+                     (app.current_wid(),'c1','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e1','p1','secret.request','1','connector','b1','{}','{}',repeat('a',64),'executing',1,'run1'),
+                     (app.current_wid(),'c3','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e2','p2','secret.reveal','1','connector','b1','{}','{}',repeat('b',64),'executing',1,'run1');
                  INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
                      VALUES(app.current_wid(),'t-priv','b1','owner','src-priv'),
                            (app.current_wid(),'t-ext','b1','owner','src-ext');
@@ -503,10 +518,12 @@ mod tests {
                 &fence,
                 "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
                  INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
-                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
-                     VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status) VALUES
+                     (app.current_wid(),'b1','personal','local-owner','Helper','active'),
+                     (app.current_wid(),'b2','personal','local-owner','Other','active');
                  INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at) VALUES
                      (app.current_wid(),'c-priv','b1','local-owner','personal','Private','open',1),
+                     (app.current_wid(),'c-priv-2','b1','local-owner','personal','Private2','open',1),
                      (app.current_wid(),'c-group','b1','local-owner','personal','Group','open',1),
                      (app.current_wid(),'c-fin','b1','local-owner','personal','Finance','open',1);
                  INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id,dispatch_consent)
@@ -521,6 +538,14 @@ mod tests {
                      (app.current_wid(),'t-priv','b1','local-owner','c-priv','running',1,1,9999999999999,'sess-1'),
                      (app.current_wid(),'t-group','b1','local-owner','c-group','running',1,1,9999999999999,'sess-1'),
                      (app.current_wid(),'t-fin','b1','local-owner','c-fin','running',1,1,9999999999999,'sess-fin');
+                 INSERT INTO app.runtime_sessions(wid,id,conversation_id,bot_id,owner_user_id,workspace_id,storage_key,sdk_version,format_version,status,created_at)
+                     VALUES(app.current_wid(),'rs1','c-priv','b1','local-owner','personal','k1','1','1','active',1);
+                 INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                     VALUES(app.current_wid(),'run1','t-priv','personal','local-owner','c-priv','b1','rs1',1,'w1','mc1',1,'gpt-test','active',1,NULL);
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,delivery_run) VALUES
+                     (app.current_wid(),'dup-req','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e1','p1','secret.request','1','connector','b1','{}','{}',repeat('a',64),'executing',1,'run1'),
+                     (app.current_wid(),'dup-rev','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e2','p2','secret.reveal','1','connector','b1','{}','{}',repeat('b',64),'executing',1,'run1'),
+                     (app.current_wid(),'dup-upd','t-priv','run1','personal','local-owner','c-priv','b1','rs1','e3','p3','secret.request','1','connector','b1','{}','{}',repeat('c',64),'executing',1,'run1');
                  INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES
                      (app.current_wid(),'t-priv','b1','owner','src-priv'),
                      (app.current_wid(),'t-group','b1','owner','src-group'),
@@ -574,6 +599,93 @@ mod tests {
             let rid = first.result["requestId"].as_str().unwrap().to_owned();
             assert_eq!(second.result["requestId"], rid);
 
+            // P1-3: Reusing the same toolCallId with mismatched requester, conversation,
+            // scene, fields, or kind must return InputMismatch.
+            let diff_scene = op(
+                "dup-req",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "scene": "Different Scene",
+                    "fields": [{"key": "token", "label": "Token", "type": "password"}],
+                }),
+            );
+            let diff_fields = op(
+                "dup-req",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "scene": "Idempotent Demo",
+                    "fields": [{"key": "other", "label": "Other", "type": "password"}],
+                }),
+            );
+            assert_eq!(
+                reg.local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &diff_scene,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .err(),
+                Some(CoreError::InputMismatch)
+            );
+            assert_eq!(
+                reg.local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &diff_fields,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .err(),
+                Some(CoreError::InputMismatch)
+            );
+            assert_eq!(
+                reg.local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &req_op,
+                        bot: "b2".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .err(),
+                Some(CoreError::InputMismatch)
+            );
+            assert_eq!(
+                reg.local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &req_op,
+                        bot: "b1".into(),
+                        conversation: "c-priv-2".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .err(),
+                Some(CoreError::InputMismatch)
+            );
+
             let submitted = tx
                 .vault_decide(
                     &ws.vault,
@@ -586,6 +698,144 @@ mod tests {
                 .await
                 .unwrap();
             let sid = submitted["itemId"].as_str().unwrap().to_owned();
+
+            // Reusing dup-req for a different kind (secret.reveal) returns InputMismatch.
+            let wrong_kind = op(
+                "dup-req",
+                "t-priv",
+                "secret.reveal",
+                json!({"action": "secret.reveal", "secretId": sid}),
+            );
+            assert_eq!(
+                reg.local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &wrong_kind,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .err(),
+                Some(CoreError::InputMismatch)
+            );
+
+            // Replaying a terminal (provided) card returns its current status and NEVER
+            // republishes a chat message even if message_id was detached/cleared.
+            tx.commit().await.unwrap();
+            sqlx::query("UPDATE app.vault_requests SET message_id=NULL WHERE wid=$1 AND id=$2")
+                .bind(db.wid)
+                .bind(&rid)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM app.message WHERE wid=$1 AND source_key=$2")
+                .bind(db.wid)
+                .bind(format!("secret:{rid}"))
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let after_submit = reg
+                .local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &req_op,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after_submit.result["requestId"], rid);
+            assert_eq!(after_submit.result["status"], "provided");
+
+            // Update card verifies item_id and expectedVersion on toolCallId hit.
+            let upd_op = op(
+                "dup-upd",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "secretId": sid,
+                    "expectedVersion": 1,
+                }),
+            );
+            let upd1 = reg
+                .local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &upd_op,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let upd_bad_ver = op(
+                "dup-upd",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "secretId": sid,
+                    "expectedVersion": 2,
+                }),
+            );
+            assert_eq!(
+                reg.local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &upd_bad_ver,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .err(),
+                Some(CoreError::InputMismatch)
+            );
+            let upd_bad_item = op(
+                "dup-upd",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "secretId": "00000000-0000-0000-0000-000000000000",
+                    "expectedVersion": 1,
+                }),
+            );
+            assert_eq!(
+                reg.local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &upd_bad_item,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .err(),
+                Some(CoreError::InputMismatch)
+            );
+            assert!(upd1.result["requestId"].as_str().is_some());
 
             // Replaying secret.reveal with the same toolCallId returns the same card and never duplicates rows/messages.
             let rev_op = op(
@@ -627,6 +877,35 @@ mod tests {
             let rev_id = rev1.result["requestId"].as_str().unwrap().to_owned();
             assert_eq!(rev2.result["requestId"], rev_id);
             assert!(!rev1.result.to_string().contains("fixture-secret-idempotent-value"));
+
+            // Dismissing the reveal card and replaying returns status='dismissed' without republishing.
+            tx.vault_decide(
+                &ws.vault,
+                &rev_id,
+                Decision::Dismiss,
+                &json!({}),
+                "sess-1",
+                None,
+            )
+            .await
+            .unwrap();
+            let rev_after = reg
+                .local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &rev_op,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(rev_after.result["requestId"], rev_id);
+            assert_eq!(rev_after.result["status"], "dismissed");
 
             // Native group and stock-finance tasks are forbidden for secret.request and secret.reveal.
             for (tid, cid) in [("t-group", "c-group"), ("t-fin", "c-fin")] {
@@ -682,7 +961,10 @@ mod tests {
             }
             tx.commit().await.unwrap();
 
-            for (call_id, req_id) in [("dup-req", rid.as_str()), ("dup-rev", rev_id.as_str())] {
+            for (call_id, req_id, expected_msgs) in [
+                ("dup-req", rid.as_str(), 0i64),
+                ("dup-rev", rev_id.as_str(), 1i64),
+            ] {
                 let req_count: i64 = sqlx::query_scalar(
                     "SELECT count(*) FROM app.vault_requests WHERE wid=$1 AND tool_call_id=$2",
                 )
@@ -701,8 +983,18 @@ mod tests {
                 .fetch_one(&db.admin)
                 .await
                 .unwrap();
-                assert_eq!(msg_count, 1, "message count for {call_id}");
+                assert_eq!(msg_count, expected_msgs, "message count for {call_id}");
             }
+
+            // Verify (wid, tool_call_id) unique index rejects duplicate non-null tool_call_id.
+            let dup_insert = sqlx::query(
+                "INSERT INTO app.vault_requests(wid,id,kind,scene,form_json,requester,tool_call_id,status,created_at,expires_at)
+                 VALUES($1,'dup-id','fill','x','{\"fields\":[]}'::jsonb,'bot:b1','dup-req','pending',1,9999999999999)",
+            )
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await;
+            assert!(dup_insert.is_err(), "unique index on (wid, tool_call_id) must reject duplicates");
         })
         .await;
     }

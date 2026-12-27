@@ -64,19 +64,109 @@ impl PgWrite {
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        if let Some(call_id) = tool_call_id
-            && let Some((existing_id, existing_kind, existing_requester)) =
-                sqlx::query_as::<_, (String, String, String)>(
-                    "SELECT id,kind,requester FROM app.vault_requests
-                     WHERE wid=$1 AND tool_call_id=$2 ORDER BY created_at DESC,id LIMIT 1",
-                )
-                .bind(wid)
-                .bind(call_id)
-                .fetch_optional(self.connection())
-                .await
-                .map_err(db_error)?
+        let conv = input["conversationId"].as_str().filter(|c| !c.is_empty());
+        let req_item_id = if reveal || !(input["itemId"].is_null() || input["itemId"] == "") {
+            Some(vault::item_id(input["itemId"].as_str().unwrap_or(""))?)
+        } else {
+            None
+        };
+        let req_expected = input
+            .get("expectedVersion")
+            .filter(|v| !v.is_null())
+            .map(version)
+            .transpose()?;
+        let req_scene = if input.get("scene").is_some_and(|v| !v.is_null())
+            || (!reveal && req_item_id.is_none())
         {
-            if existing_kind != kind || existing_requester != requester {
+            Some(vault::scene(&input["scene"])?)
+        } else {
+            None
+        };
+        let req_form = if input.get("form").is_some_and(|v| !v.is_null())
+            || (!reveal && req_item_id.is_none())
+        {
+            Some(vault::form(&input["form"])?)
+        } else {
+            None
+        };
+        if let Some(call_id) = tool_call_id
+            && let Some((
+                existing_id,
+                existing_kind,
+                existing_requester,
+                existing_conv,
+                existing_item,
+                existing_scene,
+                existing_form,
+                existing_expected,
+                existing_status,
+                existing_msg,
+            )) = sqlx::query_as::<
+                _,
+                (
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<Value>,
+                    Option<i64>,
+                    String,
+                    Option<String>,
+                ),
+            >(
+                "SELECT id,kind,requester,conversation_id,item_id,scene,form_json,expected_version,status,message_id
+                 FROM app.vault_requests
+                 WHERE wid=$1 AND tool_call_id=$2 LIMIT 1",
+            )
+            .bind(wid)
+            .bind(call_id)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+        {
+            let item_matches = match req_item_id {
+                Some(want) => existing_item.as_deref() == Some(want),
+                None => {
+                    existing_expected.is_none()
+                        && (existing_item.is_none() || existing_status == "provided")
+                }
+            };
+            let version_matches = match req_expected {
+                Some(v) => existing_expected == Some(v),
+                None => req_item_id.is_some() || existing_expected.is_none(),
+            };
+            let mut scene_matches = match req_scene {
+                Some(s) => existing_scene.as_deref() == Some(s),
+                None => true,
+            };
+            let mut form_matches = match &req_form {
+                Some(f) => existing_form.as_ref() == Some(f),
+                None => true,
+            };
+            if !reveal
+                && req_item_id.is_some()
+                && existing_status == "pending"
+                && (req_scene.is_none() || req_form.is_none())
+                && let Some(item_id) = req_item_id
+                && let Ok(item) = self.vault_item(item_id, true).await
+            {
+                if req_scene.is_none() {
+                    scene_matches = existing_scene.as_deref() == item["scene"].as_str();
+                }
+                if req_form.is_none() {
+                    form_matches = existing_form.as_ref() == Some(&item["form"]);
+                }
+            }
+            if existing_kind != kind
+                || existing_requester != requester
+                || existing_conv.as_deref() != conv
+                || !item_matches
+                || !version_matches
+                || !scene_matches
+                || !form_matches
+            {
                 return Err(CoreError::InputMismatch);
             }
             let card = self
@@ -84,35 +174,35 @@ impl PgWrite {
                 .await?
                 .ok_or(CoreError::Internal)?;
             let status = card["status"].as_str().unwrap_or("pending").to_owned();
-            return Ok(json!({"requestId":existing_id,"card":card,"status":status}));
+            return Ok(json!({
+                "requestId": existing_id,
+                "card": card,
+                "status": status,
+                "reused": true,
+                "attached": existing_msg.is_some(),
+            }));
         }
-        let existing = if reveal || !(input["itemId"].is_null() || input["itemId"] == "") {
-            let id = vault::item_id(input["itemId"].as_str().unwrap_or(""))?;
-            self.vault_item(id, true).await?
+        let existing = if let Some(item_id) = req_item_id {
+            self.vault_item(item_id, true).await?
         } else {
             self.capacity().await?;
             Value::Null
         };
         let id = existing["id"].as_str();
         let expected = existing["version"].as_i64();
-        if !reveal
-            && id.is_some()
-            && let Some(v) = input.get("expectedVersion")
-            && Some(version(v)?) != expected
-        {
+        if !reveal && id.is_some() && req_expected.is_some() && req_expected != expected {
             return Err(error(409, CHANGED));
         }
-        let scene = if id.is_some() && (reveal || input["scene"].is_null()) {
+        let scene = if id.is_some() && (reveal || req_scene.is_none()) {
             string(&existing, "scene")?
         } else {
-            vault::scene(&input["scene"])?
+            req_scene.ok_or_else(|| error(400, "请输入场景名称"))?
         };
-        let form = if id.is_some() && (reveal || input["form"].is_null()) {
+        let form = if id.is_some() && (reveal || req_form.is_none()) {
             existing["form"].clone()
         } else {
-            vault::form(&input["form"])?
+            req_form.ok_or_else(|| error(400, "请输入字段定义"))?
         };
-        let conv = input["conversationId"].as_str().filter(|c| !c.is_empty());
         if !reveal {
             self.unique_scene(
                 scene,
