@@ -22,7 +22,11 @@ pub(super) const DOMAINS: &[(&str, &[Mapping])] = &[
     ("D16", vault::TABLES),
     ("D17", connectors::TABLES),
     ("D18", external_bots::TABLES),
+    ("D20", wecom::TABLES),
+    ("D21", finance::TABLES),
+    ("D23", teams::TABLES),
     ("D24", cli_environment::TABLES),
+    ("D25", cli_sessions::TABLES),
 ];
 
 pub(super) fn validate(domains: &[(&str, &[Mapping])]) -> super::Result<()> {
