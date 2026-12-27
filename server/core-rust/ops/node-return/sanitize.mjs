@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { openCopy, atomic, probe } from './files.mjs';
+import { audit } from './audit.mjs';
+import { openCopy, atomic } from './files.mjs';
 import { digest } from './rows.mjs';
 import { applyDirectory, protections } from './directory.mjs';
 import { restore, emergency } from './state.mjs';
@@ -46,8 +47,11 @@ export function sanitize({ctx,snapshot,records,missing_logs=0}) {
   snapshot??={state:{},inventory:{},evidence:{},unavailable:['emergency']};
   const report={version:1,binding:binding(ctx),at:Date.now(),accounts:{},skipped:{},removed:{},protections:{},
     missingLogs:missing_logs,unavailable:snapshot.unavailable,
+    inputs:Object.fromEntries(['state','inventory','evidence'].map(k=>[k,
+      Object.fromEntries(Object.entries(snapshot[k]).map(([name,rows])=>[name,rows.length]))])),
     warnings:['internal_summary_retry','matter_extraction','memory_vectors','book_composition',
       'organizer_wakeup','memory_health_notice','display_cache']};
+  if (!ctx.legacy_directory || !existsSync(ctx.legacy_directory)) report.warnings.push('legacy_directory_unavailable');
   if (ctx.offline) {
     report.reviewWindow={from:snapshot.captured_ms??null,to:report.at};
     report.warnings.push('review_unbindings','possible_duplicate_reports_or_reminders');
@@ -72,8 +76,9 @@ export function sanitize({ctx,snapshot,records,missing_logs=0}) {
       // A redaction may itself have cancelled a routine instance.
       settle(s,report.at,snapshot.evidence);
     });
-    probe(s,true);
+    report.disabledTokens=s.all("SELECT bot_id,token_hash FROM external_bots WHERE wake_status='disabled'").map(r=>digest([r.bot_id,r.token_hash]));
     reset(s,initial,snapshot.evidence.sync_head?.[0],events,report);
+    report.checks=audit(s,projection,ctx,snapshot,records,report);
   } finally {close();}
   atomic(ctx.report,JSON.stringify(report));
   return true;

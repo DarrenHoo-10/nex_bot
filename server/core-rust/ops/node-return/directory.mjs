@@ -21,7 +21,7 @@ export function protections(ctx, snapshot, records) {
 }
 
 function subjects(s, ctx, snapshot) {
-  const byWid=new Map(), byKey=new Map(), holds=new Set();
+  const byWid=new Map(), byKey=new Map(), holds=new Set(), released=new Set();
   function add(wid, subject, key) {
     if (typeof wid!=='string' || !wid || wid===ctx.wid || wid===ctx.edge || !/^[a-f0-9]{64}$/.test(key)
         || (subject && key!==digest([ctx.issuer,subject]))) throw Error('directory identity');
@@ -49,14 +49,18 @@ function subjects(s, ctx, snapshot) {
     const db=new DatabaseSync(ctx.legacy_directory,{readOnly:true});
     try {
       for (const a of db.prepare('SELECT wid,key,subject FROM enrollment').all()) add(a.wid,a.subject,a.key);
-      for (const a of db.prepare('SELECT DISTINCT wid FROM quarantine WHERE held=1').all()) holds.add(a.wid);
+      for (const a of db.prepare('SELECT wid,id,held FROM quarantine').all()) {
+        if (a.held===1) holds.add(a.wid);
+        else if (a.held===0) released.add(a.id);
+        else throw Error('invalid hold');
+      }
     } finally { db.close(); }
   }
-  return {byWid,byKey,holds};
+  return {byWid,byKey,holds,released};
 }
 
 export function intents(s, ctx, snapshot, records, at) {
-  const {byWid,byKey,holds}=subjects(s,ctx,snapshot);
+  const {byWid,byKey,holds,released}=subjects(s,ctx,snapshot);
   const result = new Map();
   for (const row of s.all('SELECT issuer,subject FROM deleted_subjects')) {
     const account=byKey.get(digest([row.issuer,row.subject]));
@@ -73,7 +77,7 @@ export function intents(s, ctx, snapshot, records, at) {
   for (const r of records) {
     if (r.result==='uncommitted') continue;
     if (r.action==='deleted') mark(r.object,r.result==='confirmed');
-    if (r.action==='isolate' && (holds.has(r.object) || r.result==='unknown')) mark(r.object,false);
+    if (r.action==='isolate' && (holds.has(r.object) || !released.has(r.operationId))) mark(r.object,false);
   }
   for (const row of [...(snapshot.state.deleted_subjects??[]),...s.all('SELECT issuer,subject FROM deleted_subjects')]) {
     if (row.issuer!==ctx.issuer) continue;

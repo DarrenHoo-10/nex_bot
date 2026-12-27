@@ -18,6 +18,7 @@ export const stateOrder = [
 
 const disable = {
   user_sessions: 'revoked_at=coalesce(revoked_at,:at),version=version+1',
+  identity_provider: 'connected=0,external_identity_id=NULL,version=version+1',
   external_identities: "status='revoked',revoked_at=coalesce(revoked_at,:at)",
   client_invites: 'consumed_at=coalesce(consumed_at,:at)',
   devices: "status='revoked',revoked_at=coalesce(revoked_at,:at),version=version+1",
@@ -37,7 +38,7 @@ const disable = {
   feishu_subscriptions: 'enabled=0,version=version+1',
   feishu_group_settings: "trigger='never',in_group=0,version=version+1",
 };
-const removeMissing = new Set(['identity_revocations','client_sessions','apns_devices','stock_finance_sessions','stock_report_cursors',
+const removeMissing = new Set(['account_flags','identity_revocations','client_sessions','apns_devices','stock_finance_sessions','stock_report_cursors',
   'stock_public_report_cursors','stock_history_cursors','feishu_group_members','feishu_account_bindings']);
 
 function retire(s, rel, table, old, at) {
@@ -185,7 +186,7 @@ export function revokeSession(s, digest, at) {
 
 export function emergency(s, at) {
   for (const table of [...Object.keys(disable),'apns_devices','stock_finance_sessions','stock_report_cursors','stock_public_report_cursors','stock_history_cursors','stock_finance_bindings']) {
-    if (!tableExists(s,table)) continue;
+    if (!tableExists(s,table) || table==='identity_provider') continue;
     const rel=relation(s,table);
     for (const row of s.all('SELECT * FROM '+rel.name)) retire(s,rel,table,row,at);
   }

@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { MemoryPrivacy } from '../../../personal-os/memory-privacy.ts';
+import { withoutAttachmentReference } from '../../../personal-os/chat-files.ts';
 import { CliAgentWorkbench } from '../../../personal-os/cli-agents/workbench.ts';
 import { MessageActions } from '../../../personal-os/message-actions.ts';
 import { AssistantLifecycle } from '../../../personal-os/assistant-lifecycle.ts';
@@ -93,6 +94,11 @@ function clearProjection(s, projection, plan) {
 }
 
 function attachments(s, at) {
+  // The old attachment authorizer treats a live todo as an independent
+  // reference. Removing its chat message must not remove that todo's file.
+  s.run(`UPDATE chat_attachments SET message_id=NULL WHERE message_id IN (SELECT id FROM agent_messages WHERE deleted_at IS NOT NULL)
+     AND EXISTS(SELECT 1 FROM todo_attachments ta JOIN todos t ON t.id=ta.todo_id
+       WHERE ta.attachment_id=chat_attachments.id AND t.deleted_at IS NULL)`);
   s.run(`UPDATE todos SET version=version+1,updated_at=? WHERE id IN
     (SELECT todo_id FROM todo_attachments WHERE attachment_id IN
       (SELECT id FROM chat_attachments WHERE message_id IN (SELECT id FROM agent_messages WHERE content=? OR deleted_at IS NOT NULL)))`,at,forgotten);
@@ -105,10 +111,11 @@ function attachments(s, at) {
   s.run("DELETE FROM pending_attachment_deletions");
 }
 
-function scrubMatters(s, affected) {
+function scrubMatters(s, affected, report) {
   // Lookups are caches and can contain free-form copies of the original
   // text even when no document identifier appears in results_json.
   if (affected || s.get("SELECT 1 FROM matter_pages p JOIN memory_documents d ON p.document_id=d.id WHERE d.status='deleted'")) {
+    report.matterCacheCleared=true;
     s.run("DELETE FROM matter_lookups");
   }
   s.run("DELETE FROM matter_pages WHERE document_id IN (SELECT id FROM memory_documents WHERE status='deleted')");
@@ -141,12 +148,14 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
     const rel=relation(s,table,inventory[table]);
     // Keep attachment ciphertext and message bodies out of the inventory pass.
     const fields = new Set([...rel.pk,...({
-      agent_messages:['id','source_key','bot_id','deleted_at'],
+      agent_messages:['id','source_key','bot_id','deleted_at'], chat_attachments:['message_id'],
+      stock_history_aliases:['conversation_id'],stock_history_messages:['message_id'],
       group_messages:['id','group_id','deleted_at'],vault_items:['secret_ref']
     }[table] ?? [])]);
     for (const old of s.all('SELECT '+[...fields].map(k=>'"'+k+'"').join(',')+' FROM '+rel.name)) {
       const row=rel.find(old);
       if (!row || row.deleted_at!=null || row.status==='deleted' || (table==='native_groups' && row.archived===1) ||
+          (table==='chat_attachments' && old.message_id && row.message_id===null) ||
           (table==='agent_routines' && row.enabled===0) || (table==='bots' && row.status==='archived') ||
           (['job_splits','agent_jobs'].includes(table) && row.stopped_at!=null)) {
         apply(old,row,rel);
@@ -182,6 +191,21 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
       if (!group) clear({bots:[],tasks:[],messages:[old.id]});
     });
   }
+  removed('stock_history_aliases',old=>{
+    if (old.conversation_id) topic(old.conversation_id);
+    s.run('UPDATE stock_history_aliases SET deleted_at=coalesce(deleted_at,?) WHERE scope_id=? AND session_id=?',at,old.scope_id,old.session_id);
+  });
+  removed('stock_history_messages',old=>{
+    if (old.message_id) pending.messages.add(old.message_id);
+    s.run('UPDATE stock_history_messages SET deleted_at=coalesce(deleted_at,?) WHERE scope_id=? AND external_id=?',at,old.scope_id,old.external_id);
+  });
+  removed('document_chunks',(old,row,rel)=>{
+    for (const table of ['document_chunk_search','document_chunk_vectors']) {
+      s.run('DELETE FROM '+table+' WHERE document_id=? AND chunk_index=?',old.document_id,old.chunk_index);
+    }
+    rel.remove(old);
+  });
+  removed('assistant_topics',old=>pending.memories.add(old.topic_id));
   removed('memory_documents',old=>pending.documents.add(old.id));
   removed('assistant_memories',old=>pending.memories.add(old.id));
   removed('workspace_memories',old=>pending.workspaceMemories.add(old.id));
@@ -230,6 +254,17 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
     rel.remove(old);
   });
   removed('chat_attachments',(old,row,rel)=>{
+    const message=old.message_id && s.get('SELECT * FROM agent_messages WHERE id=? AND deleted_at IS NULL',old.message_id);
+    if (message && message.content.includes('/api/attachments/'+old.id)) {
+      const rest=withoutAttachmentReference(message.content,old.id);
+      if (!rest) actions.remove({botId:message.bot_id},[message]);
+      s.run('UPDATE agent_messages SET content=? WHERE id=?',rest,message.id);
+      clear({bots:[],tasks:[],messages:[message.id]});
+    }
+    if (row) {
+      s.run('UPDATE chat_attachments SET message_id=NULL WHERE id=?',old.id);
+      return;
+    }
     s.run('UPDATE todos SET version=version+1,updated_at=? WHERE id IN (SELECT todo_id FROM todo_attachments WHERE attachment_id=?)',at,old.id);
     s.run('DELETE FROM todo_attachments WHERE attachment_id=?',old.id);
     rel.remove(old);
@@ -240,5 +275,5 @@ export function privacyCleanup(s, projection, snapshot, records, report) {
   retire(s,projection,privacy,targets,clear);
   attachments(s,at);
   for (const id of isolated) s.run('UPDATE agent_messages SET deleted_at=coalesce(deleted_at,?) WHERE id=?',at,id);
-  scrubMatters(s,pending.documents.size>0 || targets.size>0 || (state.memory_forget_rules??[]).some(r=>JSON.parse(r.plan_json).documents.length));
+  scrubMatters(s,pending.documents.size>0 || targets.size>0 || (state.memory_forget_rules??[]).some(r=>JSON.parse(r.plan_json).documents.length),report);
 }

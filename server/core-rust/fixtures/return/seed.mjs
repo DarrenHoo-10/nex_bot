@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { chmodSync, realpathSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,7 +12,7 @@ import { StockHistory } from '../../../personal-os/stock-history.ts';
 import { StockFinance } from '../../../personal-os/stock-finance.ts';
 
 export function fixture(run) {
-  const root = mkdtempSync(join(tmpdir(), 'return-site-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'return-site-')));
   const candidate = join(root, 'clean');
   mkdirSync(candidate, { mode: 0o700 });
   const vault = join(root, 'key');
@@ -24,13 +24,15 @@ export function fixture(run) {
   const registry = new DatabaseSync(ctx.legacy_directory);
   registry.exec('CREATE TABLE enrollment(wid TEXT PRIMARY KEY,key TEXT UNIQUE,subject TEXT,material BLOB); CREATE TABLE quarantine(id TEXT PRIMARY KEY,wid TEXT,held INTEGER,inventory TEXT)');
   registry.close();
+  chmodSync(ctx.legacy_directory,0o600);
   const s = new CoreStore(candidate,key,null);
   new FeishuWorkspaceRouter(s,()=>[]);
   ensureFeishuDeliverySchema(s);
   new ChatFiles(s);
   new StockHistory(s,{},null,null);
   new StockFinance(s,{});
-  s.db.exec(`CREATE TABLE IF NOT EXISTS deleted_subjects(issuer TEXT NOT NULL,subject TEXT NOT NULL,deleted_at INTEGER NOT NULL,PRIMARY KEY(issuer,subject)) STRICT;
+  s.db.exec(`CREATE TABLE IF NOT EXISTS account_flags(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at INTEGER NOT NULL) STRICT;
+    CREATE TABLE IF NOT EXISTS deleted_subjects(issuer TEXT NOT NULL,subject TEXT NOT NULL,deleted_at INTEGER NOT NULL,PRIMARY KEY(issuer,subject)) STRICT;
     INSERT INTO user_sessions(id,workspace_id,user_id,token_hash,protocol,revocation_mode,created_at,expires_at)
       VALUES('s','personal','local-owner',lower(hex(randomblob(32))),'local','local',1,8000000000000);
     INSERT INTO bots(id,workspace_id,owner_user_id,name,instructions,status,created_at)
@@ -39,8 +41,10 @@ export function fixture(run) {
     INSERT INTO conversations(id,workspace_id,owner_user_id,bot_id,title,status,created_at) VALUES('c','personal','local-owner','b','demo','open',1);
     INSERT INTO secrets VALUES('node-config','seed');`);
   s.run("UPDATE secrets SET ciphertext=? WHERE id='node-config'",s.encrypt('{}'));
+  s.run("INSERT INTO secrets VALUES('model-key',?)",s.encrypt('synthetic'));
   const runtime = new ProjectionStore(join(candidate,'runtime.db'));
   const snapshot = {format:1,public_ready:true,primary_ready:true,captured_ms:Date.now(),unavailable:[],state:{},evidence:{},inventory:{}};
+  for (const name of ['core.db','runtime.db']) chmodSync(join(candidate,name),0o600);
   const close = () => {if(s.db.isOpen)s.db.close();if(runtime.db.isOpen)runtime.close()};
   try { return run({ctx,s,runtime,close,snapshot,key}); }
   finally {close();rmSync(root,{force:true,recursive:true});}

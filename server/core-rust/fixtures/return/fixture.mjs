@@ -6,7 +6,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fixture, seedQueues, seedPrivacy } from './seed.mjs';
+import { verify } from '../../ops/node-return/verify.mjs';
 import { sanitize } from '../../ops/node-return/sanitize.mjs';
+import { stateOrder } from '../../ops/node-return/state.mjs';
 import { openCopy, probe } from '../../ops/node-return/files.mjs';
 import { digest } from '../../ops/node-return/rows.mjs';
 import { routineReports, blockedJobs, recoveredDispatch, recoveredMail } from '../../ops/node-return/settle.mjs';
@@ -17,6 +19,7 @@ function scenario(name, setup, check) {
     f.close();
     const request={ctx:f.ctx,snapshot:f.ctx.emergency?null:f.snapshot,records};
     assert.equal(sanitize(request),true);
+    assert.equal(verify(request),true);
     const copy=openCopy(f.ctx,'verify');
     try {
       assert.deepEqual(copy.s.all('PRAGMA foreign_key_check'),[]);
@@ -150,7 +153,7 @@ scenario('vault trash and hard purge follow the distinct old FK rules',({s,snaps
     s.run("INSERT INTO vault_items(id,workspace_id,owner_user_id,scene,form_json,secret_ref,created_by,created_at,updated_at) VALUES(?,'personal','local-owner',?,'{}',?,'user',1,1)",id,id,'vault:sec_'+id);
   }
   snapshot.inventory.vault_items=[{id:'soft',deleted_at:17}];
-  snapshot.inventory.secrets=[{id:'vault:sec_soft'}];
+  snapshot.inventory.secrets=[{id:'vault:sec_soft'},{id:'model-key'}];
 },s=>{
   assert.equal(s.get('SELECT deleted_at FROM vault_items').deleted_at,17);
   assert.ok(!s.get("SELECT 1 FROM secrets WHERE id='vault:sec_purge'"));
@@ -193,4 +196,42 @@ scenario('matched forget record removes task text and projection before reopenin
   assert.equal(projection.db.prepare("SELECT count(*) n FROM projections").get().n,0);
   assert.equal(projection.db.prepare("SELECT count(*) n FROM projection_entries").get().n,0);
   assert.ok(existsSync(join(request.ctx.candidate,'forget-journal.json')));
+});
+
+scenario('a deleted chat reference preserves an independently owned todo file',({s,snapshot})=>{
+  seedPrivacy(s);
+  s.run("INSERT INTO agent_messages VALUES('media','b','personal','local-owner',1,'user','message',NULL,NULL,?,'media',1,'c',NULL)",
+    'kept ![file](/api/attachments/file)');
+  s.run("UPDATE chat_attachments SET message_id='media' WHERE id='file'");
+  snapshot.inventory.chat_attachments=[{id:'file',message_id:null}];
+},s=>{
+  assert.equal(s.get("SELECT content FROM agent_messages WHERE id='media'").content,'kept');
+  assert.equal(s.get("SELECT message_id FROM chat_attachments WHERE id='file'").message_id,null);
+  assert.equal(s.get('SELECT attachment_id FROM todo_attachments').attachment_id,'file');
+});
+
+scenario('offline refresh uses the last snapshot cursors and the original reminder day',({s,snapshot,ctx})=>{
+  ctx.offline=true;
+  snapshot.state.stock_report_cursors=[{instance_id:'i',cursor:123}];
+  snapshot.state.stock_public_report_cursors=[{instance_id:'i',cursor:456}];
+  snapshot.state.stock_history_cursors=[{scope_id:'history',cursor:77,has_more:0,tombstones:1,last_error:null,updated_at:11,cursor_version:2}];
+  snapshot.state.user_preferences=[{key:'memory.reminders',value_json:'{"lastDay":"2026-01-02"}',version:3,updated_at:12}];
+},(s,{ctx,snapshot})=>{
+  assert.equal(s.get("SELECT cursor FROM stock_report_cursors").cursor,123);
+  assert.equal(s.get("SELECT cursor FROM stock_public_report_cursors").cursor,456);
+  assert.equal(s.get("SELECT cursor FROM stock_history_cursors").cursor,77);
+  assert.equal(s.get("SELECT value_json FROM user_preferences WHERE key='memory.reminders'").value_json,'{"lastDay":"2026-01-02"}');
+  assert.equal(JSON.parse(readFileSync(ctx.report)).reviewWindow.from,snapshot.captured_ms);
+});
+
+scenario('every current state mapping targets an old primary key and stale flags are dropped',({s,snapshot})=>{
+  seedQueues(s);
+  seedPrivacy(s);
+  for (const table of stateOrder) snapshot.state[table]=s.all('SELECT * FROM '+table);
+  snapshot.state.secrets=snapshot.state.secrets.filter(r=>r.id==='node-config');
+  s.run("INSERT INTO account_flags VALUES('is_internal','1',1)");
+},s=>{
+  assert.equal(s.get("SELECT count(*) n FROM account_flags").n,0);
+  assert.equal(s.get("SELECT count(*) n FROM user_sessions WHERE revoked_at IS NULL").n,1);
+  assert.equal(s.get("SELECT count(*) n FROM feishu_group_members").n,1);
 });

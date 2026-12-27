@@ -38,6 +38,11 @@ export function channels(s, at) {
        WHERE connector_id NOT IN (SELECT id FROM personal_connectors WHERE enabled=1)`);
   }
   s.run("UPDATE personal_connector_monitors SET enabled=0 WHERE bot_id NOT IN (SELECT id FROM bots WHERE status='active')");
+  // Stock report ingestion reads subscriptions even without a live socket.
+  for (const table of ['feishu_destinations','feishu_subscriptions']) {
+    s.run(`UPDATE ${table} SET enabled=0,version=version+1 WHERE enabled=1 AND app_id IN
+      (SELECT a.app_id FROM personal_feishu_apps a JOIN personal_connectors c ON c.id=a.connector_id WHERE c.enabled=0)`);
+  }
   s.run("UPDATE personal_feishu_apps SET profile_status='error' WHERE profile_status='pending'");
   s.run("UPDATE feishu_router_inbox SET payload='{}',state=CASE WHEN state='pending' THEN 'ignored' ELSE state END");
   s.run("UPDATE personal_feishu_messages SET state='ignored',payload=NULL WHERE state IN ('pending','retry')");
