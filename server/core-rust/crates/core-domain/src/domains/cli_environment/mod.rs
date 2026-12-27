@@ -202,7 +202,10 @@ impl<'a> Operation<'a> {
                 30,
             ),
             "accounts/remove" | "accounts/default" | "accounts/probe" => {
-                let id = v.get("id").filter(|x| !x.is_null()).or(v.get("accountId"));
+                let id = v
+                    .get("id")
+                    .filter(|x| !x.is_null())
+                    .or_else(|| v.get("accountId").filter(|x| !x.is_null()));
                 let mut a = json!({});
                 if let Some(i) = id {
                     a["id"] = json!(accounts::id(i)?)
@@ -282,6 +285,13 @@ impl<'a> Operation<'a> {
             args,
             deadline_ms: seconds * 1000,
         })
+    }
+    /// Read-only device RPCs must not enter the mutation journal.
+    pub fn read_only(&self) -> bool {
+        matches!(
+            self.name,
+            "branches" | "dirs" | "models" | "skills" | "harness_status" | "account_shell_scan"
+        ) || self.name == "git" && self.args["action"] == "info"
     }
     pub fn negotiate(&mut self, features: &[String]) -> Result<()> {
         let has = |f: &str| features.iter().any(|s| s == f);

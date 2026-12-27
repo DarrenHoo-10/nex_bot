@@ -11,6 +11,7 @@ workspace = true
 test-support = []
 
 [dependencies]
+aho-corasick = "=1.1.5"
 base64.workspace = true
 zeroize.workspace = true
 core-wire = { path = "../core-wire" }
@@ -25,6 +26,7 @@ ryu-js = { version = "=1.0.4", features = ["small"] }
 indexmap = { version = "=2.15.0", features = ["serde"] }
 uuid = { workspace = true, features = ["v4"] }
 time.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 url = "=2.5.9"
 percent-encoding = "2"
 futures-util = { workspace = true, features = ["sink"] }
@@ -50,3 +52,9 @@ icu_normalizer = { version = "=2.4.0", default-features = false }
 icu_normalizer_data = { version = "=2.4.0", default-features = false }
 icu_properties = { version = "=2.4.0", default-features = false }
 icu_provider = { version = "=2.4.0", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

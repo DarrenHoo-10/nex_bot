@@ -68,9 +68,13 @@ pub fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-/// All hooks receive the same scoped transaction. D02 must recheck the session,
-/// owner, account flags and any deleted bot before returning network policy.
+/// Only this operation may contact G. The caller must first release the database snapshot.
+pub trait SessionCheck: Send + Sync {
+    fn recheck<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext) -> Pending<'a, ()>;
+}
+/// D02 checks the local session projection, owner and bot inside the supplied transaction.
 pub trait Links<W, R>: Send + Sync {
+    fn recheck<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext) -> Pending<'a, ()>;
     /// Repeat the same session and scope checks in a read-only snapshot, without row locks.
     fn authorize_read<'a>(&'a self, tx: &'a mut R, bot: Option<&'a str>) -> Pending<'a, Account>;
     fn authorize<'a>(&'a self, tx: &'a mut W, bot: Option<&'a str>) -> Pending<'a, Account>;
@@ -82,10 +86,12 @@ pub trait Links<W, R>: Send + Sync {
         old: Option<&'a str>,
         new: Option<&'a str>,
     ) -> Pending<'a, ()>;
-    /// Resolve D08's authorized tool operation to its durable task ID.
+    /// D08 must bind the authorized operation to the current, unrevoked
+    /// task run. D15 also checks the status and generation before publishing.
     fn image_task<'a>(&'a self, tx: &'a mut W, operation: &'a str) -> Pending<'a, String>;
     /// Persist the authorized D08/D14 business result inside the receipt
     /// transaction. No external I/O. Return a stable, non-secret result id.
+    /// The receipt "models.image.discarded" is reserved for late results.
     fn save_image<'a>(
         &'a self,
         tx: &'a mut W,

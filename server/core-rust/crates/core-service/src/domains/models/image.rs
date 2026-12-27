@@ -95,6 +95,7 @@ impl Models {
             .build()
             .map_err(|_| fail("无法连接生图服务"))?;
         drop(secret);
+        request.recheck().await?;
         let mut tx = request.write().await?;
         tx.lock_workflow().await?;
         let task = self.links.image_task(&mut tx, operation).await?;
@@ -138,39 +139,49 @@ impl Models {
         };
         // Reuse the paid bytes across fenced writes. Only a separate,
         // short reconciliation may mark a failed save unknown.
-        let saved = request
-            .register(&ImageResult {
-                attempt: &attempt,
-                links: self.links.as_ref(),
-                target: &target,
-                model_id: &image.model_id,
-                mime: image.mime,
-                bytes: &image.bytes,
-            })
-            .await;
-        if let Err(err) = saved {
-            if err == CoreError::StaleFence {
-                return Err(err);
+        let result = ImageResult {
+            attempt: &attempt,
+            links: self.links.as_ref(),
+            target: &target,
+            model_id: &image.model_id,
+            mime: image.mime,
+            bytes: &image.bytes,
+        };
+        if let Err(error) = request.recheck().await {
+            match error {
+                CoreError::Unauthorized | CoreError::Forbidden => {
+                    request
+                        .register(&core_store::domains::models::RevokedImage(&result))
+                        .await?;
+                }
+                CoreError::StaleFence => {}
+                _ => {
+                    request.mark_unsaved(&result).await?;
+                }
             }
-            match request.mark_unsaved(&attempt).await {
-                Ok(true) => return Ok(image),
+            return Err(error);
+        }
+        let receipt = match request.register(&result).await {
+            Ok(receipt) => receipt,
+            Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+            Err(_) => match request.mark_unsaved(&result).await {
+                Ok(Some(receipt)) => receipt,
                 Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
                 _ => return Err(error(503, "图片可能已生成并计费，没有保存成功")),
-            }
+            },
+        };
+        if receipt == ImageResult::DISCARDED {
+            return Err(error(409, "任务已停止或已切换，生成的图片已丢弃"));
         }
         Ok(image)
     }
 }
 impl Request<'_> {
-    async fn mark_unsaved(&self, attempt: &Attempt) -> Result<bool> {
+    async fn mark_unsaved(&self, result: &ImageResult<'_>) -> Result<Option<String>> {
         let mut tx = self.write().await?;
-        match tx.image_attempt_state(attempt).await?.as_str() {
-            "sent" => return Ok(true),
-            "sending" => tx.finish(attempt, Outcome::Unknown).await?,
-            _ => return Ok(false),
-        }
+        let receipt = result.mark_unsaved(&mut tx).await?;
         tx.commit().await?;
-        Ok(false)
+        Ok(receipt)
     }
 }
 fn generation_url(endpoint: &str, network: &Network) -> Result<Url> {

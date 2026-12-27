@@ -1,10 +1,10 @@
 use super::*;
 impl PgWrite {
-    /// D23 calls this with the dispatch row locked. Only the current sent_at can claim
+    /// D23 calls lock_workflow() first, then locks the dispatch row. Only the current sent_at can claim
     /// a review. The corresponding D23 update is in this very same transaction.
     pub async fn queue_group_dispatch(&mut self, port: &Port, dispatch: &Value) -> Result<bool> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
+        self.require_workflow().await?;
         let group = get(dispatch, "group_id")?;
         let bot = get(dispatch, "bot_id")?;
         let message = get(dispatch, "group_message_id")?;
@@ -93,6 +93,46 @@ impl PgWrite {
         }
         self.invalidate_group(port, group, false).await
     }
+    async fn transfer_answer(
+        &mut self,
+        port: &Port,
+        group: &str,
+        lead: &str,
+        row: &PendingAnswer,
+    ) -> Result<Option<String>> {
+        let wid = self.context().wid();
+        let state:Option<(bool,bool)>=sqlx::query_as("SELECT m.deleted_at IS NULL AND r.stopped=0, EXISTS(
+            SELECT FROM app.group_dispatch_waits w WHERE w.wid=m.wid AND w.group_id=m.group_id AND w.message_id=m.id AND w.root_id=m.root_id AND w.bot_id=$5)
+            FROM app.group_messages m JOIN app.group_roots r ON r.wid=m.wid AND r.id=m.root_id
+            WHERE m.wid=$1 AND m.group_id=$2 AND m.id=$3 AND m.sender_id IS NULL AND m.quote_id=$4")
+            .bind(wid).bind(group).bind(&row.answer).bind(&row.message).bind(&row.bot).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let Some((valid, waiting)) = state else {
+            return Ok(None);
+        };
+        let deliveries:Vec<(String,String)>=sqlx::query_as("SELECT id,status FROM app.group_deliveries
+            WHERE wid=$1 AND group_id=$2 AND message_id=$3 AND bot_id=$4 AND (stage='reply' OR stage LIKE 'consent:%')
+            AND status IN ('queued','running') ORDER BY legacy_seq DESC FOR UPDATE")
+            .bind(wid).bind(group).bind(&row.answer).bind(&row.bot).fetch_all(self.connection()).await.map_err(db_error)?;
+        let mut moved = valid && waiting;
+        for (index, (id, status)) in deliveries.into_iter().enumerate() {
+            let next = valid && !waiting && index == 0;
+            if !next || status == "running" {
+                self.cancel_deliveries(port, group, None, None, Some(&id))
+                    .await?;
+            }
+            if next {
+                moved=sqlx::query("UPDATE app.group_deliveries d SET bot_id=$3,status='queued',task_id=NULL,attempt=attempt+$4,detail='',external_unread=0
+                    WHERE d.wid=$1 AND d.id=$2 AND d.status IN ('queued','stopped') AND NOT EXISTS(
+                    SELECT FROM app.group_deliveries x WHERE x.wid=d.wid AND x.message_id=d.message_id AND x.stage=d.stage AND x.bot_id=$3 AND x.id<>d.id)")
+                    .bind(wid).bind(&id).bind(lead).bind(i64::from(status=="running")).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1;
+                if !moved {
+                    self.cancel_deliveries(port, group, None, None, Some(&id))
+                        .await?;
+                }
+            }
+        }
+        Ok(moved.then(|| row.answer.clone()))
+    }
     pub(super) async fn transfer_group_work(
         &mut self,
         port: &Port,
@@ -114,9 +154,26 @@ impl PgWrite {
         {
             return Err(error(409, "群协作进行中，请选择本地负责助手"));
         }
-        // D23 withdraws screenshots and updates its own answer and dispatch rows.
+        let mut answers = Vec::new();
+        for row in port.pending_answers(self, group).await? {
+            let reference = self.transfer_answer(port, group, lead, &row).await?;
+            answers.push(json!({"id":row.id,"answerRef":reference}));
+        }
+        let cancel:Vec<String>=sqlx::query_scalar("SELECT id FROM app.group_deliveries WHERE wid=$1 AND group_id=$2 AND bot_id<>$3
+            AND ((dispatch_id IS NOT NULL AND status IN ('waiting','queued','running')) OR (stage LIKE 'consent:%' AND status='running')) ORDER BY legacy_seq FOR UPDATE")
+            .bind(wid).bind(group).bind(lead).fetch_all(self.connection()).await.map_err(db_error)?;
+        for id in cancel {
+            self.cancel_deliveries(port, group, None, None, Some(&id))
+                .await?;
+        }
+        // D23 withdraws screenshots, updates the locked answer and dispatch rows, then queues fresh reviews.
         if !port
-            .dispatch(self, group, "transfer", json!({"leadId":lead}))
+            .dispatch(
+                self,
+                group,
+                "transfer",
+                json!({"leadId":lead,"answers":answers}),
+            )
             .await?
         {
             return Err(CoreError::Conflict);

@@ -86,9 +86,11 @@ impl Apns {
         if !live && d.reference.channel != Channel::Apns {
             return Err(CoreError::Invalid);
         }
-        let token = d.token.ok_or(CoreError::Invalid)?;
+        let Some(token) = d.token else {
+            return Ok(ProviderResult::NotExecuted);
+        };
         if !(32..=512).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(CoreError::Invalid);
+            return Ok(ProviderResult::NotExecuted);
         }
         let host = if d.sandbox {
             "api.sandbox.push.apple.com"

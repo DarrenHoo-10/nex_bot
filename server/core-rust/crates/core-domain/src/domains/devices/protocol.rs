@@ -436,3 +436,21 @@ pub fn device_result_json(raw: &str) -> crate::Result<String> {
     let value: JsValue = serde_json::from_str(raw).map_err(|_| crate::CoreError::Invalid)?;
     json_stringify(&value).ok_or(crate::CoreError::Invalid)
 }
+
+/// Preserve the gateway's numeric key ordering and binary64 number semantics
+/// without printing and then parsing the entire masked result again.
+pub fn masked_device_json(value: &Value) -> Result<String> {
+    fn js(value: &Value) -> JsValue {
+        match value {
+            Value::Null => JsValue::Null,
+            Value::Bool(b) => JsValue::Bool(*b),
+            Value::Number(n) => JsValue::Number(n.as_f64().unwrap_or(f64::INFINITY)),
+            Value::String(s) => JsValue::String(s.clone()),
+            Value::Array(a) => JsValue::Array(a.iter().map(js).collect()),
+            Value::Object(m) => {
+                JsValue::Object(m.iter().map(|(k, v)| (k.clone(), js(v))).collect())
+            }
+        }
+    }
+    json_stringify(&js(value)).ok_or(CoreError::Invalid)
+}

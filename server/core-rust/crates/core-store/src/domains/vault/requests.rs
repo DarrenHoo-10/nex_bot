@@ -34,14 +34,16 @@ impl PgWrite {
         message: Option<&str>,
         cli: Option<&str>,
     ) -> Result<()> {
+        self.lock_workflow().await?;
         sqlx::query("UPDATE app.vault_requests SET message_id=coalesce($3,message_id),cli_request_id=coalesce($4,cli_request_id) WHERE wid=$1 AND id=$2")
             .bind(self.context().wid()).bind(id).bind(message).bind(cli).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
-    async fn expire_cards(&mut self, now: i64) -> Result<()> {
-        sqlx::query("UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND status='pending' AND expires_at<=$2")
-            .bind(self.context().wid()).bind(now).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+    async fn expire_cards(&mut self, now: i64) -> Result<bool> {
+        let n=sqlx::query("UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
+            SELECT ctid FROM app.vault_requests WHERE wid=$1 AND status='pending' AND expires_at<=$2 ORDER BY expires_at LIMIT 128))")
+            .bind(self.context().wid()).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        Ok(n == 128)
     }
     /// For callers in the Bot and CLI domains. requester is obtained from their authenticated context.
     pub async fn vault_issue(
@@ -96,11 +98,11 @@ impl PgWrite {
             )
             .await?;
             sqlx::query("UPDATE app.vault_requests SET status='superseded',decided_at=$5 WHERE wid=$1 AND requester=$2 AND kind='fill'
-                AND status='pending' AND (lower(scene COLLATE \"C\")=lower($3 COLLATE \"C\") OR item_id=$4)")
+                AND status='pending' AND expires_at>$5 AND (lower(scene COLLATE \"C\")=lower($3 COLLATE \"C\") OR item_id=$4)")
                 .bind(wid).bind(requester).bind(scene).bind(id).bind(now).execute(self.connection()).await.map_err(db_error)?;
             if conv.is_some() || requester.starts_with("cli:") {
                 let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.vault_requests WHERE wid=$1 AND status='pending' AND kind='fill'
-                    AND (conversation_id=$2 OR ($2 IS NULL AND requester=$3))").bind(wid).bind(conv).bind(requester).fetch_one(self.connection()).await.map_err(db_error)?;
+                    AND expires_at>$4 AND (conversation_id=$2 OR ($2 IS NULL AND requester=$3))").bind(wid).bind(conv).bind(requester).bind(now).fetch_one(self.connection()).await.map_err(db_error)?;
                 if n >= 3 {
                     return Err(error(
                         429,
@@ -220,23 +222,49 @@ impl PgWrite {
         Ok(result)
     }
 
-    pub async fn vault_purge(&mut self) -> Result<()> {
+    pub async fn vault_purge(&mut self) -> Result<bool> {
         let now = self.vault_lock().await?;
         let wid = self.context().wid();
-        self.expire_cards(now).await?;
-        sqlx::query("DELETE FROM app.vault_wakeups WHERE wid=$1 AND status IN ('delivered','dead') AND coalesce(delivered_at,created_at)<=$2")
-            .bind(wid).bind(now-604800000).execute(self.connection()).await.map_err(db_error)?;
+        let expired = self.expire_cards(now).await?;
+        let removed=sqlx::query("DELETE FROM app.vault_wakeups WHERE wid=$1 AND ctid=ANY(ARRAY(SELECT ctid FROM app.vault_wakeups WHERE wid=$1 AND status IN ('delivered','dead') AND coalesce(delivered_at,created_at)<=$2 ORDER BY coalesce(delivered_at,created_at) LIMIT 256))")
+            .bind(wid).bind(now-604800000).execute(self.connection()).await.map_err(db_error)?.rows_affected();
         let ids: Vec<String> =
-            sqlx::query_scalar("SELECT id FROM app.vault_items WHERE wid=$1 AND deleted_at<=$2")
+            sqlx::query_scalar("SELECT id FROM app.vault_items WHERE wid=$1 AND deleted_at<=$2 ORDER BY deleted_at,id LIMIT 32")
                 .bind(wid)
                 .bind(now - 2592000000)
                 .fetch_all(self.connection())
                 .await
                 .map_err(db_error)?;
+        // A single long-lived item may own many historical cards. Bound
+        // that work as well, leaving the parent until its final page.
+        let cards: i64 = sqlx::query_scalar(
+            "WITH cards AS (
+                DELETE FROM app.vault_requests WHERE wid=$1 AND ctid=ANY(ARRAY(
+                    SELECT ctid FROM app.vault_requests WHERE wid=$1 AND item_id=ANY($2) LIMIT 128))
+                RETURNING id), wakes AS (
+                DELETE FROM app.vault_wakeups WHERE wid=$1 AND request_id IN (SELECT id FROM cards))
+                SELECT count(*) FROM cards",
+        )
+        .bind(wid)
+        .bind(&ids)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        let more = expired || removed == 256 || ids.len() == 32 || cards == 128;
+        let pending: Vec<String> = sqlx::query_scalar(
+            "SELECT item FROM unnest($2::text[]) item WHERE EXISTS(
+            SELECT FROM app.vault_requests WHERE wid=$1 AND item_id=item)",
+        )
+        .bind(wid)
+        .bind(&ids)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
         for id in ids {
+            if pending.contains(&id) {
+                continue;
+            }
             for query in [
-                "DELETE FROM app.vault_wakeups WHERE wid=$1 AND request_id IN (SELECT id FROM app.vault_requests WHERE wid=$1 AND item_id=$2)",
-                "DELETE FROM app.vault_requests WHERE wid=$1 AND item_id=$2",
                 "DELETE FROM app.vault_items WHERE wid=$1 AND id=$2",
                 "DELETE FROM app.secrets WHERE wid=$1 AND id='vault:'||$2",
             ] {
@@ -250,6 +278,6 @@ impl PgWrite {
             self.audit_vault(&id, "purge", &Audit::app("system", None), now)
                 .await?;
         }
-        Ok(())
+        Ok(more)
     }
 }

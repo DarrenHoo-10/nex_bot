@@ -84,6 +84,7 @@ impl PgWrite {
             .map_err(db_error)
     }
     pub async fn set_approval_mode(&mut self, bot: &str, mode: &str, version: i64) -> Result<()> {
+        self.lock_workflow().await?;
         if !matches!(mode, "standard" | "full") {
             return Err(invalid("权限模式无效"));
         }
@@ -215,7 +216,7 @@ impl PgWrite {
         Ok(sqlx::query("UPDATE app.approvals SET status='cancelled',version=version+1 WHERE wid=$1 AND tool_call_id=$2 AND status IN ('pending','approved')")
             .bind(self.context().wid()).bind(call).execute(self.connection()).await.map_err(db_error)?.rows_affected()==1)
     }
-    /// The runtime first locks this call and re-evaluates policy, local grants and secrets.
+    /// D08 calls lock_workflow() first, then locks the call and re-evaluates policy, grants and secrets.
     /// Commit the transition with its local operation or durable outbox entry. Never reopen consumed.
     pub async fn consume_approval(
         &mut self,
@@ -223,7 +224,7 @@ impl PgWrite {
         facts: &Call,
         external: Option<Effect>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
+        self.require_workflow().await?;
         if facts.device && external.is_none() {
             return Err(CoreError::Forbidden);
         }
@@ -262,11 +263,18 @@ impl PgWrite {
             .bind(wid).fetch_one(self.connection()).await.map_err(db_error)?;
         Ok(next.map_or(60000, |t| t.saturating_sub(now).clamp(1, 60000) as u64))
     }
+}
+impl<M: Send> PgTx<M> {
     /// Called only on interruption after dispatch. D08 wraps this as runner/v1 Interrupted.
     pub async fn interrupted_device(&mut self, call: &str, key: &EffectKey) -> Result<Value> {
         let sealed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.approvals WHERE wid=$1 AND tool_call_id=$2 AND status='consumed' AND effect_key=$3)")
             .bind(self.context().wid()).bind(call).bind(key.as_str()).fetch_one(self.connection()).await.map_err(db_error)?;
-        if !sealed || self.unknown_attempt(key).await?.is_none() {
+        if !sealed
+            || !matches!(
+                self.effect_state(key).await?,
+                Some(crate::events::EffectState::Unknown)
+            )
+        {
             return Err(CoreError::Conflict);
         }
         Ok(
