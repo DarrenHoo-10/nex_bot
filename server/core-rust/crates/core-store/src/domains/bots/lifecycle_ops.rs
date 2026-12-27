@@ -519,6 +519,87 @@ impl PgWrite {
     ) -> Result<()> {
         let at = now();
         let wid = self.context().wid();
+        if let Some(fresh) = replacement {
+            self.lock_workflow().await?;
+            // Preserve enabled routines & pending unstarted occurrences before `stop_bot_work`
+            // disables the retiring bot's routines and cancels its remaining occurrences.
+            let old_routines: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM app.agent_routines WHERE wid=$1 AND bot_id=$2 AND deleted_at IS NULL",
+            )
+            .bind(wid)
+            .bind(bot)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            for old_id in old_routines {
+                let new_id = Uuid::new_v4().to_string();
+                sqlx::query(
+                    "INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,local_time,time_zone,enabled,next_due_at,version,created_at,task_kind,run_at,deleted_at)
+                     SELECT wid,$3,$4,name,prompt,schedule_kind,interval_ms,local_time,time_zone,enabled,next_due_at,1,created_at,task_kind,run_at,NULL
+                     FROM app.agent_routines WHERE wid=$1 AND id=$2",
+                )
+                .bind(wid)
+                .bind(&old_id)
+                .bind(&new_id)
+                .bind(fresh)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+                sqlx::query(
+                    "UPDATE app.routine_occurrences SET routine_id=$3
+                     WHERE wid=$1 AND routine_id=$2 AND status='pending' AND task_id IS NULL",
+                )
+                .bind(wid)
+                .bind(&old_id)
+                .bind(&new_id)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+            }
+
+            // Preserve group memberships, lead role, and pending summary deliveries on
+            // replacement before `stop_bot_work` retires the old bot's remaining work.
+            let members_moved =
+                sqlx::query("UPDATE app.group_members SET bot_id=$3 WHERE wid=$1 AND bot_id=$2")
+                    .bind(wid)
+                    .bind(bot)
+                    .bind(fresh)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?
+                    .rows_affected();
+            let summaries_moved = sqlx::query(
+                "UPDATE app.group_deliveries d SET bot_id=$3
+                 WHERE d.wid=$1 AND d.bot_id=$2
+                   AND d.stage='summary' AND d.status IN ('waiting','queued')
+                   AND d.group_id IN (SELECT id FROM app.native_groups WHERE wid=$1 AND lead_bot_id=$2)
+                   AND NOT EXISTS(
+                     SELECT FROM app.group_deliveries x
+                     WHERE x.wid=d.wid AND x.message_id=d.message_id AND x.stage=d.stage AND x.bot_id=$3
+                   )",
+            )
+            .bind(wid)
+            .bind(bot)
+            .bind(fresh)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+            let leads_moved = sqlx::query(
+                "UPDATE app.native_groups SET lead_bot_id=$3, version=version+1
+                 WHERE wid=$1 AND lead_bot_id=$2",
+            )
+            .bind(wid)
+            .bind(bot)
+            .bind(fresh)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+            if members_moved > 0 || summaries_moved > 0 || leads_moved > 0 {
+                self.notify_on_commit(core_domain::domains::groups::DRAIN);
+            }
+        }
         self.stop_bot_work(bot, "助手已删除", at).await?;
 
         // Immediate external bot credential & delegation teardown (no credentials survive retirement).
@@ -651,41 +732,6 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-
-            // Copy non-deleted routines to replacement and move pending occurrences.
-            let old_routines: Vec<String> = sqlx::query_scalar(
-                "SELECT id FROM app.agent_routines WHERE wid=$1 AND bot_id=$2 AND deleted_at IS NULL",
-            )
-            .bind(wid)
-            .bind(bot)
-            .fetch_all(self.connection())
-            .await
-            .map_err(db_error)?;
-            for old_id in old_routines {
-                let new_id = Uuid::new_v4().to_string();
-                sqlx::query(
-                    "INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,local_time,time_zone,enabled,next_due_at,version,created_at,task_kind,run_at,deleted_at)
-                     SELECT wid,$3,$4,name,prompt,schedule_kind,interval_ms,local_time,time_zone,enabled,next_due_at,1,created_at,task_kind,run_at,NULL
-                     FROM app.agent_routines WHERE wid=$1 AND id=$2",
-                )
-                .bind(wid)
-                .bind(&old_id)
-                .bind(&new_id)
-                .bind(fresh)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-                sqlx::query(
-                    "UPDATE app.routine_occurrences SET routine_id=$3
-                     WHERE wid=$1 AND routine_id=$2 AND status='pending' AND task_id IS NULL",
-                )
-                .bind(wid)
-                .bind(&old_id)
-                .bind(&new_id)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
-            }
 
             // Unfinished dispatches stay with the replacement; waiting results are re-delivered.
             sqlx::query(

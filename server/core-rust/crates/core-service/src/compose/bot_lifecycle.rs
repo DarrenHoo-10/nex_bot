@@ -724,4 +724,119 @@ mod tests {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn reset_memory_preserves_enabled_routines_pending_occurrences_and_group_membership() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let ctx = owner_ctx(db.wid).await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let links = build_links(&db, &store).await;
+            let (dir, log) = open_journal(&db);
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
+                   VALUES(app.current_wid(),'owner-sess','personal','local-owner','local',9007199254740991,1);
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,instructions,version) VALUES
+                   (app.current_wid(),'b-reset','personal','local-owner','active','周报助手','整理周报',1),
+                   (app.current_wid(),'b-peer','personal','local-owner','active','同伴助手','',1);
+                 INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,approval_mode,version)
+                   VALUES(app.current_wid(),'b-reset','personal','local-owner','{}','ask',1);
+                 INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq) VALUES
+                   (app.current_wid(),'b-reset','local-owner',0,1),
+                   (app.current_wid(),'b-peer','local-owner',0,1);
+                 INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+                   VALUES(app.current_wid(),'rt-on','b-reset','每日汇总','汇报今日要点','interval',3600000,'Asia/Shanghai',1,9999999999999,1,1,'routine');
+                 INSERT INTO app.routine_occurrences(wid,id,routine_id,name,scheduled_for,status,attempts,created_at) VALUES
+                   (app.current_wid(),'occ-pend','rt-on','每日汇总',9999999999999,'pending',0,1),
+                   (app.current_wid(),'occ-retry','rt-on','每日汇总',9999999999998,'retrying',1,1);
+                 INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id,dispatch_consent)
+                   VALUES(app.current_wid(),'g-reset','项目群','{}',1,0,0,1,'b-reset',0);
+                 INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES
+                   (app.current_wid(),'g-reset','b-reset',1,1),
+                   (app.current_wid(),'g-reset','b-peer',2,0);",
+            )
+            .await;
+
+            let history = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .bot_preview_history("b-reset")
+                .await
+                .unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let access = links
+                .authorize(&mut tx, Action::Preview, Some("b-reset"))
+                .await
+                .unwrap();
+            let preview = tx
+                .preview_bot(links.as_ref(), &access, "reset_memory", "b-reset", history)
+                .await
+                .unwrap();
+            assert!(!preview.blocked);
+            let op = tx
+                .execute_bot(links.as_ref(), &log, "reset-op-1", &preview.preview_id, None)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let fresh = op.replacement_id.expect("replacement bot created");
+
+            // 1. Replacement inherited the enabled routine and pending unstarted occurrence.
+            let (new_rt_id, new_enabled): (String, i64) = sqlx::query_as(
+                "SELECT id, enabled FROM app.agent_routines WHERE wid=$1 AND bot_id=$2",
+            )
+            .bind(db.wid)
+            .bind(&fresh)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(new_enabled, 1);
+
+            let (pend_rt, pend_status): (String, String) = sqlx::query_as(
+                "SELECT routine_id, status FROM app.routine_occurrences WHERE wid=$1 AND id='occ-pend'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(pend_rt, new_rt_id);
+            assert_eq!(pend_status, "pending");
+
+            // 2. Old bot's routine is disabled and non-pending occurrence cancelled.
+            let (old_enabled, retry_status): (i64, String) = sqlx::query_as(
+                "SELECT
+                    (SELECT enabled FROM app.agent_routines WHERE wid=$1 AND id='rt-on'),
+                    (SELECT status FROM app.routine_occurrences WHERE wid=$1 AND id='occ-retry')",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(old_enabled, 0);
+            assert_eq!(retry_status, "cancelled");
+
+            // 3. Replacement inherited group membership and lead role.
+            let (lead, fresh_member, old_member): (Option<String>, bool, bool) = sqlx::query_as(
+                "SELECT
+                    (SELECT lead_bot_id FROM app.native_groups WHERE wid=$1 AND id='g-reset'),
+                    EXISTS(SELECT FROM app.group_members WHERE wid=$1 AND group_id='g-reset' AND bot_id=$2 AND manager=1),
+                    EXISTS(SELECT FROM app.group_members WHERE wid=$1 AND group_id='g-reset' AND bot_id='b-reset')",
+            )
+            .bind(db.wid)
+            .bind(&fresh)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(lead.as_deref(), Some(fresh.as_str()));
+            assert!(fresh_member);
+            assert!(!old_member);
+            let _ = std::fs::remove_dir_all(&dir);
+        })
+        .await;
+    }
 }
