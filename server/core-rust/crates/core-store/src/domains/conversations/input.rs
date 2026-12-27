@@ -74,7 +74,7 @@ impl PgWrite {
         if let Some(task) = m.task {
             let live: Option<(i64,)> = get!(self,
                 "SELECT run_generation FROM app.tasks t WHERE t.id=$1 AND t.bot_id=$2
-                 AND NOT EXISTS (SELECT FROM app.chat_blocked_tasks f WHERE f.wid=t.wid AND f.task_id=t.id)
+                 AND NOT EXISTS (SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id)
                  FOR UPDATE OF t", task, m.bot);
             let (current,) = live.ok_or(CoreError::StaleFence)?;
             if generation.is_some_and(|expected| expected != current) {
@@ -444,8 +444,8 @@ impl PgWrite {
           "SELECT p.message_id,p.content,p.client_id,p.session_id,p.model_selection_json FROM app.agent_topic_inputs p
            JOIN app.conversations c ON c.id=p.conversation_id AND c.status='open'
            WHERE p.bot_id=$1 AND p.conversation_id=$2 AND p.status='pending'
-           AND NOT EXISTS(SELECT FROM app.chat_pending_messages h WHERE h.wid=p.wid AND h.id=p.message_id OFFSET 0)
-           AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks h WHERE h.wid=p.wid AND h.task_id=p.task_id OFFSET 0)
+           AND NOT EXISTS(SELECT FROM app.chat_hidden_messages h WHERE h.id=p.message_id)
+           AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks h WHERE h.wid=p.wid AND h.task_id=p.task_id)
            AND NOT EXISTS (SELECT FROM app.tasks WHERE conversation_id=$2 AND ended_at IS NULL)
            ORDER BY p.legacy_seq LIMIT 1 FOR UPDATE OF p",bot,conv);
         let Some((msg, content, client, session, selection)) = pending else {
@@ -491,8 +491,8 @@ impl PgWrite {
          JOIN app.conversations c ON c.id=p.conversation_id AND c.status='open'
          JOIN app.bots b ON b.id=p.bot_id AND b.status<>'deleted'
          WHERE p.status='pending'
-         AND NOT EXISTS(SELECT FROM app.chat_pending_messages h WHERE h.wid=p.wid AND h.id=p.message_id OFFSET 0)
-         AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks h WHERE h.wid=p.wid AND h.task_id=p.task_id OFFSET 0)
+         AND NOT EXISTS(SELECT FROM app.chat_hidden_messages h WHERE h.id=p.message_id)
+         AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks h WHERE h.wid=p.wid AND h.task_id=p.task_id)
          AND NOT EXISTS(SELECT FROM app.tasks t WHERE t.conversation_id=p.conversation_id AND t.ended_at IS NULL)
          ORDER BY p.legacy_seq LIMIT 1");
         match candidate {

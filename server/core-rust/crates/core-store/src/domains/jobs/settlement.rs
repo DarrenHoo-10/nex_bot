@@ -69,18 +69,31 @@ impl PgWrite {
             .execute(self.connection())
             .await
             .map_err(db_error)?;
-        let Some((id,status,result,started))=sqlx::query_as::<_,(String,String,Option<String>,i64)>("SELECT j.id,t.status,t.result_summary,t.created_at FROM app.tasks t
-            JOIN app.agent_jobs j ON t.wid=j.wid AND t.conversation_id=j.conversation_id JOIN app.bots b ON b.wid=j.wid AND b.id=j.bot_id
-            WHERE t.wid=$1 AND t.id=$2 AND t.ended_at IS NOT NULL AND b.status<>'deleted'
-            AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE wid=$1 AND task_id=$2)")
-            .bind(wid).bind(task).fetch_optional(self.connection()).await.map_err(db_error)? else{return Ok(())};
+        let Some((id, status, result, started, generation, forgotten)) =
+            sqlx::query_as::<_, (String, String, Option<String>, i64, i64, bool)>(
+                "SELECT j.id,t.status,t.result_summary,t.created_at,t.run_generation,
+                 EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=$2)
+                 FROM app.tasks t
+                 JOIN app.agent_jobs j ON t.wid=j.wid AND t.conversation_id=j.conversation_id
+                 JOIN app.bots b ON b.wid=j.wid AND b.id=j.bot_id
+                 WHERE t.wid=$1 AND t.id=$2 AND t.ended_at IS NOT NULL AND b.status<>'deleted'",
+            )
+            .bind(wid)
+            .bind(task)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+        else {
+            return Ok(());
+        };
         port.release_leases(self, task).await?;
         let job = self.job(port, &id).await?;
         let r = &job.raw;
-        if status == "cancelled" {
+        if status == "cancelled" || forgotten {
             if r["task_id"] == task {
-                self.mark_job_stopped(r, now).await?
+                self.mark_job_stopped(r, now).await?;
             }
+            self.notify_on_commit(RECOVER);
             return Ok(());
         }
         let prior = self.report(task).await?;
@@ -146,6 +159,7 @@ impl PgWrite {
                 .publish(
                     self,
                     Message {
+                        generation,
                         bot: get(r, "bot_id")?,
                         task: Some(task),
                         source: &format!("job-report:{}", get(&report, "id")?),

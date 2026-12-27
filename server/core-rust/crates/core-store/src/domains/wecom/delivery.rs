@@ -258,7 +258,7 @@ impl PgWrite {
             &r.bot
         );
         let message = self
-            .publish_chat(Publication {
+            .publish_input(Publication {
                 bot: &r.bot,
                 role: "user",
                 kind: "message",

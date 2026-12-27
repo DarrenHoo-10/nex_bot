@@ -567,3 +567,187 @@ async fn automatic_archive_wraps_before_sleep_and_keeps_unblocked_jobs_of_the_sa
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn forgotten_running_job_releases_leases_stops_todo_and_recovers_cleanly() {
+    async fn scenario(db: Database) {
+        let (store, ctx, f) = setup(&db).await;
+        let p = Adapter::default();
+        p.block_forgotten_context.store(true, Ordering::Relaxed);
+        let key = VaultKey::from_root(&[9; 32], None).expect("key");
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,bot_id,title,priority,status,created_at,updated_at)
+             VALUES(app.current_wid(),'todo1','personal','local-owner','b','写周报','普通','running',1,1),
+                   (app.current_wid(),'todo2','personal','local-owner','b','查账单','普通','running',2,2);",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.expect("start");
+        let j1 = tx
+            .start_job(
+                &p,
+                &json!({"botId":"b","title":"周报","prompt":"p1","todoId":"todo1","sourceKey":"s1","sessionId":"owner"}),
+            )
+            .await
+            .expect("j1");
+        let j2 = tx
+            .start_job(
+                &p,
+                &json!({"botId":"b","title":"账单","prompt":"p2","todoId":"todo2","sourceKey":"s2","sessionId":"owner"}),
+            )
+            .await
+            .expect("j2");
+        let job1 = get(&j1, "jobId").expect("job1").to_owned();
+        let task1 = get(&j1, "taskId").expect("task1").to_owned();
+        let job2 = get(&j2, "jobId").expect("job2").to_owned();
+        let task2 = get(&j2, "taskId").expect("task2").to_owned();
+        sqlx::query(
+            "UPDATE app.todos SET task_id=CASE id WHEN 'todo1' THEN $2 ELSE $3 END WHERE wid=$1 AND id IN ('todo1','todo2')",
+        )
+        .bind(db.wid)
+        .bind(&task1)
+        .bind(&task2)
+        .execute(tx.connection())
+        .await
+        .expect("todos");
+        sqlx::query(
+            "UPDATE app.tasks SET status='running',run_generation=1 WHERE wid=$1 AND id IN ($2,$3)",
+        )
+        .bind(db.wid)
+        .bind(&task1)
+        .bind(&task2)
+        .execute(tx.connection())
+        .await
+        .expect("running");
+        tx.commit().await.expect("commit");
+
+        // Running job 1 is forgotten, then its stop finalizes into cancelled.
+        let mut tx = store.write(&ctx, &f).await.expect("forget");
+        tx.forget_chat(
+            "b",
+            std::slice::from_ref(&task1),
+            &[],
+            &[],
+            &crate::domains::conversations::fixture::Local,
+        )
+        .await
+        .expect("forget1");
+        sqlx::query("UPDATE app.tasks SET status='cancelled',ended_at=50 WHERE wid=$1 AND id=$2")
+            .bind(db.wid)
+            .bind(&task1)
+            .execute(tx.connection())
+            .await
+            .expect("cancelled");
+        // Job 2 finished with PRIVATE summary just before being forgotten, prior to settlement.
+        sqlx::query(
+            "UPDATE app.tasks SET status='succeeded',ended_at=51,result_summary='PRIVATE' WHERE wid=$1 AND id=$2",
+        )
+        .bind(db.wid)
+        .bind(&task2)
+        .execute(tx.connection())
+        .await
+        .expect("ended2");
+        tx.forget_chat(
+            "b",
+            std::slice::from_ref(&task2),
+            &[],
+            &[],
+            &crate::domains::conversations::fixture::Local,
+        )
+        .await
+        .expect("forget2");
+        tx.commit().await.expect("commit");
+
+        // Trigger job_terminal queued both tasks into job_pending; restart recovery must
+        // settle both without hitting NotFound or retrying, release leases, unstick todos,
+        // and publish no reports.
+        let queued: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.job_pending WHERE wid=$1 AND task_id IN ($2,$3)",
+        )
+        .bind(db.wid)
+        .bind(&task1)
+        .bind(&task2)
+        .fetch_one(&db.admin)
+        .await
+        .expect("pending");
+        assert_eq!(queued, 2);
+
+        for pass in 0..2 {
+            let mut tx = store.write(&ctx, &f).await.expect("recover");
+            assert!(
+                !tx.recover_jobs(&p, &key).await.expect("recover_jobs"),
+                "pass {pass} should not defer"
+            );
+            tx.commit().await.expect("commit");
+        }
+
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.job_pending WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("empty");
+        assert_eq!(remaining, 0);
+
+        let released = p.releases.lock().expect("releases").clone();
+        assert!(released.contains(&task1), "lease not released for {task1}");
+        assert!(released.contains(&task2), "lease not released for {task2}");
+
+        let stopped: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.agent_jobs WHERE wid=$1 AND id IN ($2,$3) AND stopped_at IS NOT NULL",
+        )
+        .bind(db.wid)
+        .bind(&job1)
+        .bind(&job2)
+        .fetch_one(&db.admin)
+        .await
+        .expect("stopped");
+        assert_eq!(stopped, 2);
+
+        let todos: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id,status FROM app.todos WHERE wid=$1 AND id IN ('todo1','todo2') ORDER BY id",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("todos");
+        assert_eq!(
+            todos,
+            vec![
+                ("todo1".into(), "todo".into()),
+                ("todo2".into(), "todo".into()),
+            ]
+        );
+        let events: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.todo_events WHERE wid=$1 AND todo_id IN ('todo1','todo2') AND label='执行已停止'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("events");
+        assert_eq!(events, 2);
+
+        let reports: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.agent_job_reports WHERE wid=$1 AND task_id IN ($2,$3)",
+        )
+        .bind(db.wid)
+        .bind(&task1)
+        .bind(&task2)
+        .fetch_one(&db.admin)
+        .await
+        .expect("reports");
+        assert_eq!(reports, 0);
+
+        let published: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.message WHERE wid=$1 AND source_key LIKE 'job-report:%'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("messages");
+        assert_eq!(published, 0);
+    }
+    isolated(scenario).await;
+}

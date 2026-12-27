@@ -118,6 +118,7 @@ pub struct Message<'a> {
     pub bot: &'a str,
     pub source: &'a str,
     pub task: Option<&'a str>,
+    pub generation: i64,
     pub role: &'static str,
     pub kind: &'static str,
     pub content: String,

@@ -120,16 +120,19 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
     }
     fn publish<'a>(&'a self, tx: &'a mut PgWrite, msg: jobs::Message<'a>) -> Pending<'a, String> {
         Box::pin(async move {
-            tx.publish_chat(Publication {
-                bot: msg.bot,
-                role: msg.role,
-                kind: msg.kind,
-                source: msg.source,
-                content: &msg.content,
-                task: msg.task,
-                conversation: None,
-                sender: None,
-            })
+            tx.publish_chat_at(
+                Publication {
+                    bot: msg.bot,
+                    role: msg.role,
+                    kind: msg.kind,
+                    source: msg.source,
+                    content: &msg.content,
+                    task: msg.task,
+                    conversation: None,
+                    sender: None,
+                },
+                msg.generation,
+            )
             .await
         })
     }

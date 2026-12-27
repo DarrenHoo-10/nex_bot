@@ -5,10 +5,13 @@ pub(super) const BACKFILL:&str="WITH page AS MATERIALIZED (
 ), pending AS (
    INSERT INTO app.job_pending(wid,task_id)
     SELECT $1,t.id FROM page t JOIN app.agent_jobs j ON j.wid=$1 AND j.conversation_id=t.conversation_id
-    WHERE NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=t.id)
-      AND ((t.status IN ('failed','succeeded') AND NOT EXISTS(SELECT FROM app.agent_job_reports r WHERE r.wid=$1 AND r.task_id=t.id
-        AND (r.message_id IS NOT NULL OR (t.status='succeeded' AND r.state='dropped' AND j.todo_id IS NULL))))
-      OR (t.status='cancelled' AND j.stopped_at IS NULL AND t.id=(SELECT x.id FROM app.tasks x WHERE x.wid=$1 AND x.conversation_id=j.conversation_id ORDER BY x.created_at DESC,x.legacy_seq DESC LIMIT 1)))
+    WHERE (
+      (NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=t.id)
+        AND t.status IN ('failed','succeeded') AND NOT EXISTS(SELECT FROM app.agent_job_reports r WHERE r.wid=$1 AND r.task_id=t.id
+          AND (r.message_id IS NOT NULL OR (t.status='succeeded' AND r.state='dropped' AND j.todo_id IS NULL))))
+      OR (j.stopped_at IS NULL AND (t.status='cancelled' OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=t.id))
+        AND t.id=(SELECT x.id FROM app.tasks x WHERE x.wid=$1 AND x.conversation_id=j.conversation_id ORDER BY x.created_at DESC,x.legacy_seq DESC LIMIT 1))
+    )
     ON CONFLICT DO NOTHING
 ) SELECT count(*),max(legacy_seq) FROM page";
 pub(super) const RECOVERY: &str = "SELECT task_id,due_at FROM app.job_pending WHERE wid=$1 AND due_at<=$2 AND ($3::bigint IS NULL OR (due_at,task_id)>($3,$4)) ORDER BY due_at,task_id LIMIT 32";
@@ -74,11 +77,23 @@ impl PgWrite {
             }
             self.begin_item().await?;
             let outcome=async{
-                let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.tasks t JOIN app.agent_jobs j ON j.wid=t.wid AND j.conversation_id=t.conversation_id
-                    JOIN app.bots b ON b.wid=j.wid AND b.id=j.bot_id AND b.status<>'deleted'
-                    WHERE t.wid=$1 AND t.id=$2 AND t.ended_at IS NOT NULL AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id))")
-                    .bind(wid).bind(&task).fetch_one(self.connection()).await.map_err(db_error)?;
-                if live && port.context(self,&task).await?.job {self.settle_job_in_batch(port,key,&task,&mut masks).await?;}
+                let row: Option<(bool,)> = sqlx::query_as(
+                    "SELECT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=t.wid AND f.task_id=t.id)
+                     FROM app.tasks t JOIN app.agent_jobs j ON j.wid=t.wid AND j.conversation_id=t.conversation_id
+                     JOIN app.bots b ON b.wid=j.wid AND b.id=j.bot_id AND b.status<>'deleted'
+                     WHERE t.wid=$1 AND t.id=$2 AND t.ended_at IS NOT NULL",
+                )
+                .bind(wid)
+                .bind(&task)
+                .fetch_optional(self.connection())
+                .await
+                .map_err(db_error)?;
+                if let Some((forgotten,)) = row
+                    && (forgotten || port.context(self, &task).await?.job)
+                {
+                    self.settle_job_in_batch(port, key, &task, &mut masks)
+                        .await?;
+                }
                 sqlx::query("DELETE FROM app.job_pending WHERE wid=$1 AND task_id=$2").bind(wid).bind(&task).execute(self.connection()).await.map_err(db_error)?;
                 Ok(())
             }.await;

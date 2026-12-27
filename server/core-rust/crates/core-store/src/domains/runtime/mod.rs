@@ -104,7 +104,7 @@ impl PgWrite {
              JOIN LATERAL (SELECT id,run_generation FROM app.tasks WHERE conversation_id=c.id ORDER BY created_at DESC,legacy_seq DESC LIMIT 1) last ON true
              JOIN app.agent_task_links a ON a.task_id=last.id AND a.origin='owner'
              LEFT JOIN app.chat_dispatch d ON d.task_id=last.id
-             WHERE m.due_ms<=$1 AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks WHERE task_id=last.id) AND c.status='open' AND NOT EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
+             WHERE m.due_ms<=$1 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=last.id) AND c.status='open' AND NOT EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
              AND NOT EXISTS(SELECT FROM app.agent_topic_inputs WHERE conversation_id=c.id AND status='pending')
              AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=c.id)
              AND NOT EXISTS(SELECT FROM app.agent_topic_children WHERE conversation_id=c.id)
@@ -113,7 +113,7 @@ impl PgWrite {
             get!(self,"SELECT t.conversation_id,t.bot_id,r.id,t.id,d.selection,NULL::text,0::bigint,t.run_generation FROM app.tasks t
              JOIN app.chat_dispatch d ON d.task_id=t.id JOIN app.runtime_sessions r ON r.conversation_id=t.conversation_id AND r.status='active'
              WHERE t.status='queued' AND t.ended_at IS NULL AND d.due_ms<=$1 AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=t.conversation_id)
-             AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks WHERE task_id=t.id)
+             AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=t.id)
              ORDER BY d.due_ms,t.created_at,t.legacy_seq LIMIT 1",now())
         };
         let Some((conversation, bot, runtime, model_task, selection, reason, estimate, generation)) =

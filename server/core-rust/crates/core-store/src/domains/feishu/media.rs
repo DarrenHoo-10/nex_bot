@@ -335,6 +335,13 @@ impl PgWrite {
     ) -> Result<Value> {
         self.lock_workflow().await?;
         let (bot, conv, session) = self.feishu_task_chat(task).await?;
+        let generation: i64 = opt!(
+            self,
+            "SELECT run_generation FROM app.tasks WHERE wid=$1 AND id=$2 AND ended_at IS NULL FOR UPDATE",
+            self.context().wid(),
+            task
+        )
+        .ok_or(CoreError::Forbidden)?;
         if let Some(saved) = self.feishu_tool_result(call, digest).await? {
             return Ok(saved);
         }
@@ -349,16 +356,19 @@ impl PgWrite {
         self.save_attachment(image.upload, &session, cli, image.object.as_deref())
             .await?;
         let message = self
-            .publish_chat(crate::domains::conversations::Publication {
-                bot: &bot,
-                role: "assistant",
-                kind: "message",
-                content: &label,
-                source: &format!("attachment:feishu:{call}"),
-                task: Some(task),
-                conversation: Some(&conv),
-                sender: None,
-            })
+            .publish_chat_at(
+                crate::domains::conversations::Publication {
+                    bot: &bot,
+                    role: "assistant",
+                    kind: "message",
+                    content: &label,
+                    source: &format!("attachment:feishu:{call}"),
+                    task: Some(task),
+                    conversation: Some(&conv),
+                    sender: None,
+                },
+                generation,
+            )
             .await?;
         self.bind_attachments(&[id], &bot, &session, &message)
             .await?;

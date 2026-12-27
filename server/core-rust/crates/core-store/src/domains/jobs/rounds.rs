@@ -31,6 +31,16 @@ impl PgWrite {
         sources.messages.sort_by_key(|m| m.seq);
         Ok(sources)
     }
+    async fn job_generation(&mut self, task: Option<&str>) -> Result<i64> {
+        let Some(task) = task else { return Ok(0) };
+        sqlx::query_scalar("SELECT run_generation FROM app.tasks WHERE wid=$1 AND id=$2 FOR UPDATE")
+            .bind(self.context().wid())
+            .bind(task)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)?
+            .ok_or(CoreError::StaleFence)
+    }
     /// Internal only. Callers construct the input from trusted task facts, not a raw tool object.
     pub async fn start_job(&mut self, port: &dyn Runtime<Self>, input: &Value) -> Result<Value> {
         let now = self.job_lock().await?;
@@ -51,6 +61,7 @@ impl PgWrite {
         }
         let name = title(&input["title"], 40)?;
         let origin = input["originTaskId"].as_str();
+        let generation = self.job_generation(origin).await?;
         let todo = input["todoId"].as_str();
         let sources = if input.get("prompt").is_some() {
             Sources {
@@ -87,6 +98,7 @@ impl PgWrite {
             port.publish(
                 self,
                 Message {
+                    generation,
                     bot,
                     task: origin,
                     source: &format!("job-start:{id}"),
@@ -172,9 +184,11 @@ impl PgWrite {
             }
         }
         if via == "direct" {
+            let generation = self.job_generation(Some(&task)).await?;
             port.publish(
                 self,
                 Message {
+                    generation,
                     bot: get(row, "bot_id")?,
                     task: Some(&task),
                     source: &format!("job-input:{id}:{client}"),
@@ -255,6 +269,7 @@ impl PgWrite {
         }
         let name = title(&args["title"], 40)?;
         let parts = parts(args)?;
+        let generation = self.job_generation(Some(origin)).await?;
         let id = Uuid::new_v4().to_string();
         let inserted=sqlx::query("INSERT INTO app.job_splits(wid,id,bot_id,conversation_id,origin_task_id,title,source_key,created_at)
             SELECT $1,$2,$3,conversation_id,$4,$5,$6,$7 FROM app.tasks WHERE wid=$1 AND id=$4 AND bot_id=$3 AND owner_user_id='local-owner'")
@@ -280,6 +295,7 @@ impl PgWrite {
         port.publish(
             self,
             Message {
+                generation,
                 bot,
                 task: Some(origin),
                 source: &format!("job-split:{id}"),

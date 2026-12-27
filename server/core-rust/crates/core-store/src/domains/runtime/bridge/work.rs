@@ -17,17 +17,17 @@ async fn transcript<M: Send>(
     }
     let tasks=values(rows!(tx,"SELECT jsonb_build_object('id',id,'status',status,'objective',objective,'result_summary',result_summary,
         'created_at',created_at,'ended_at',ended_at,'version',version) FROM app.tasks t WHERE conversation_id=$1 AND ($2::text IS NULL OR t.id=$2)
-        AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks f WHERE f.task_id=t.id) ORDER BY created_at,legacy_seq",conversation,task));
+        AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id) ORDER BY created_at,legacy_seq",conversation,task));
     let messages=values(rows!(tx,"SELECT to_jsonb(m)-'wid'-'legacy_seq' FROM app.chat_visible_transcript m WHERE conversation_id=$1 AND ($2::text IS NULL OR m.task_id=$2)
         ORDER BY created_at,legacy_seq",conversation,task));
     let steps=values(rows!(tx,"SELECT jsonb_build_object('id',id,'task_id',task_id,'tool_name',tool_name,'status',status,'created_at',created_at)
         FROM app.tool_calls c WHERE conversation_id=$1 AND ($2::text IS NULL OR c.task_id=$2) AND retention_stage=0
-        AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks f WHERE f.task_id=c.task_id) ORDER BY created_at,legacy_seq",conversation,task));
+        AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=c.task_id) ORDER BY created_at,legacy_seq",conversation,task));
     let stream: Option<(String,)> = get!(
         tx,
         "SELECT stream_text FROM app.chat_dispatch d JOIN app.tasks t ON t.id=d.task_id
       WHERE t.conversation_id=$1 AND t.status='running' AND ($2::text IS NULL OR t.id=$2)
-      AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks f WHERE f.task_id=t.id)",
+      AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id)",
         conversation,
         task
     );
@@ -130,7 +130,7 @@ impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
         Box::pin(async move {
             tx.lock_workflow().await?;
             let row:Option<(String,String,String,String,i64)>=get!(tx,"SELECT t.bot_id,t.conversation_id,t.status,t.result_summary,t.run_generation FROM app.tasks t JOIN app.agent_task_links a ON t.id=a.task_id
- WHERE t.id=$1 AND a.origin='routine' AND t.ended_at IS NOT NULL AND t.result_summary IS NOT NULL AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks WHERE task_id=t.id)
+ WHERE t.id=$1 AND a.origin='routine' AND t.ended_at IS NOT NULL AND t.result_summary IS NOT NULL AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=t.id)
  AND NOT EXISTS(SELECT FROM app.message WHERE source_key IN ('routine-report:'||t.id,'answer:'||t.id,'error:'||t.id)) FOR UPDATE OF t",task);
             if let Some((bot, conv, status, content, generation)) = row {
                 tx.publish_chat_at(

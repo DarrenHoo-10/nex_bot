@@ -64,17 +64,32 @@ INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status) VALUES(app.curren
 INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'b','local-owner');";
 
 use core_domain::domains::todos::Pending;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[derive(Default)]
 struct Adapter {
     prompt: std::sync::Mutex<String>,
+    releases: std::sync::Mutex<Vec<String>>,
+    block_forgotten_context: AtomicBool,
     facts_calls: AtomicUsize,
     launches: AtomicUsize,
     merges: AtomicUsize,
 }
 impl Reader<PgWrite> for Adapter {
-    fn context<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ToolContext> {
+    fn context<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, ToolContext> {
         Box::pin(async move {
+            if self.block_forgotten_context.load(Ordering::Relaxed) {
+                let forgotten: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE wid=$1 AND task_id=$2)",
+                )
+                .bind(tx.context().wid())
+                .bind(task)
+                .fetch_one(tx.connection())
+                .await
+                .map_err(db_error)?;
+                if forgotten {
+                    return Err(CoreError::NotFound);
+                }
+            }
             Ok(ToolContext {
                 private: true,
                 from_external_bot: task == "external",
@@ -235,6 +250,7 @@ impl Runtime<PgWrite> for Adapter {
     fn release_leases<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
             assert!(task.starts_with("t:"));
+            self.releases.lock().expect("releases").push(task.into());
             Ok(())
         })
     }
