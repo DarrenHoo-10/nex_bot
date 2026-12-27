@@ -401,7 +401,7 @@ impl<M: Send> PgTx<M> {
         let w = self.context().wid();
         Ok(row!(
             self,
-            "SELECT app_id,groups_next_at FROM app.personal_feishu_apps WHERE wid=$1 AND connection='connected' AND groups_failures<5 ORDER BY groups_next_at,app_id LIMIT 1",
+            "SELECT app_id,groups_next_at FROM app.personal_feishu_apps WHERE wid=$1 AND connection='connected' AND groups_failures<5 AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND status='active') ORDER BY groups_next_at,app_id LIMIT 1",
             w
         ))
     }

@@ -339,7 +339,13 @@ impl PgWrite {
     pub(super) async fn probe_feishu_inbound(&mut self) -> Result<bool> {
         let w = self.context().wid();
         let n=exec!(self,"UPDATE app.personal_feishu_messages SET state='retry',next_at=0 WHERE wid=$1 AND ctid IN
-           (SELECT ctid FROM app.personal_feishu_messages WHERE wid=$1 AND state='parked' AND attempts<12 AND next_at<=$2 ORDER BY next_at LIMIT 32 FOR UPDATE SKIP LOCKED)",w,now());
+           (SELECT m.ctid FROM app.personal_feishu_messages m WHERE m.wid=$1 AND m.state='parked' AND m.attempts<12 AND m.next_at<=$2
+             AND EXISTS(SELECT FROM (
+                 SELECT wid,app_id,bot_id FROM app.personal_feishu_apps
+                 UNION ALL SELECT wid,app_id,bot_id FROM app.feishu_shared_apps
+             ) a JOIN app.bots b ON (b.wid,b.id)=(a.wid,a.bot_id)
+             WHERE a.wid=m.wid AND a.app_id=m.app_id AND b.status='active')
+             ORDER BY m.next_at LIMIT 32 FOR UPDATE OF m SKIP LOCKED)",w,now());
         if n > 0 {
             self.notify_on_commit(RECEIVE_JOB);
         }

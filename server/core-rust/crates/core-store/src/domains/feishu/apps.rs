@@ -110,7 +110,7 @@ impl<M: Send> PgTx<M> {
     }
     pub async fn feishu_private_ids(&mut self) -> Result<Vec<String>> {
         let w = self.context().wid();
-        sqlx::query_scalar("SELECT app_id FROM app.personal_feishu_apps WHERE wid=$1 AND connection<>'disabled' ORDER BY created_at,connector_id").bind(w).fetch_all(self.connection()).await.map_err(db_error)
+        sqlx::query_scalar("SELECT a.app_id FROM app.personal_feishu_apps a JOIN app.bots b ON (b.wid,b.id)=(a.wid,a.bot_id) WHERE a.wid=$1 AND a.connection<>'disabled' AND b.status='active' ORDER BY a.created_at,a.connector_id").bind(w).fetch_all(self.connection()).await.map_err(db_error)
     }
     pub async fn next_feishu_flow(&mut self) -> Result<i64> {
         let w = self.context().wid();
@@ -512,7 +512,7 @@ impl PgWrite {
         let w = self.context().wid();
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET profile_status='pending',profile_revision=profile_revision+1 WHERE wid=$1 AND bot_id=$2 AND profile_status IS DISTINCT FROM 'unknown' AND profile_status IS DISTINCT FROM 'sending'",
+            "UPDATE app.personal_feishu_apps SET profile_status='pending',profile_revision=profile_revision+1 WHERE wid=$1 AND bot_id=$2 AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND status='active') AND profile_status IS DISTINCT FROM 'unknown' AND profile_status IS DISTINCT FROM 'sending'",
             w,
             bot
         );
@@ -521,7 +521,7 @@ impl PgWrite {
     }
     pub async fn feishu_claim_profile(&mut self) -> Result<Option<(String, String, String, i64)>> {
         let w = self.context().wid();
-        Ok(row!(self,"WITH due AS (SELECT connector_id FROM app.personal_feishu_apps WHERE wid=$1 AND profile_status='pending' AND connection<>'disabled' ORDER BY created_at,connector_id LIMIT 1 FOR UPDATE SKIP LOCKED)
+        Ok(row!(self,"WITH due AS (SELECT connector_id FROM app.personal_feishu_apps WHERE wid=$1 AND profile_status='pending' AND connection<>'disabled' AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND status='active') ORDER BY created_at,connector_id LIMIT 1 FOR UPDATE SKIP LOCKED)
  UPDATE app.personal_feishu_apps SET profile_status='sending',profile_receipt=NULL,profile_started_at=$2,profile_epoch=$3 WHERE wid=$1 AND connector_id IN (SELECT connector_id FROM due) RETURNING connector_id,app_id,bot_id,profile_revision",w,now(),self.fence().epoch() as i64))
     }
     pub async fn feishu_profile_finish(
@@ -546,7 +546,7 @@ impl PgWrite {
         let w = self.context().wid();
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET profile_status='unknown' WHERE wid=$1 AND profile_status='sending'
+            "UPDATE app.personal_feishu_apps SET profile_status='unknown' WHERE wid=$1 AND profile_status='sending' AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND status='active')
             AND (profile_epoch IS DISTINCT FROM $2 OR profile_started_at IS NULL OR profile_started_at<$3-60000 OR profile_started_at>$3)",
             w,self.fence().epoch() as i64,now()
         );
@@ -719,7 +719,7 @@ impl PgWrite {
         );
         exec!(
             self,
-            "UPDATE app.personal_feishu_apps SET refresh_state='unknown',refresh_at=$3::bigint+60000 WHERE wid=$1 AND refresh_state='sending' AND (refresh_epoch IS DISTINCT FROM $2 OR refresh_at IS NULL OR refresh_at<$3 OR refresh_at>$3+60000)",
+            "UPDATE app.personal_feishu_apps SET refresh_state='unknown',refresh_at=$3::bigint+60000 WHERE wid=$1 AND refresh_state='sending' AND bot_id IN (SELECT id FROM app.bots WHERE wid=$1 AND status='active') AND (refresh_epoch IS DISTINCT FROM $2 OR refresh_at IS NULL OR refresh_at<$3 OR refresh_at>$3+60000)",
             w,
             self.fence().epoch() as i64,
             now() - 60000
@@ -799,3 +799,26 @@ pub(super) const REMOVE_RECONCILIATIONS: &str =
     "DELETE FROM app.feishu_delivery_reconciliations WHERE wid=$1 AND part_id=ANY($2::text[])";
 pub(super) const REMOVE_PARTS: &str =
     "DELETE FROM app.feishu_delivery_parts WHERE wid=$1 AND id=ANY($2::text[]) AND app_id=$3";
+
+impl crate::postgres::PgRead {
+    /// Owner state projection. Credentials, provider errors and receipts
+    /// never enter the app list, even in an intermediate JSON object.
+    pub async fn feishu_state(&mut self, cipher: &WorkspaceCipher) -> Result<Value> {
+        let mut state = self.feishu_flow_state(cipher).await?;
+        let w = self.context().wid();
+        state["apps"]=Value::Array(list!(self,"SELECT jsonb_build_object(
+            'id',a.connector_id,'appId',a.app_id,'brand',a.brand,'status',a.connection,
+            'error',CASE WHEN a.error IS NOT NULL THEN '飞书连接失败，请稍后重试' END,
+            'ownerBound',coalesce(a.owner_open_id<>'',false),'botId',a.bot_id,'botName',coalesce(b.name,''),
+            'enabled',c.enabled=1,'version',c.version,'name',nullif(a.bot_name,''),
+            'avatarUrl',nullif(a.bot_avatar,''),'profileStatus',a.profile_status,
+            'groupCount',(SELECT count(*) FROM app.feishu_group_settings g WHERE g.wid=a.wid AND g.app_id=a.app_id AND g.in_group=1),
+            'userAuthorized',coalesce(a.user_token<>'',false),'userScopes',a.user_scopes_json::jsonb,
+            'userExpiresAt',a.user_token_expires_at)
+          FROM app.personal_feishu_apps a
+          JOIN app.personal_connectors c ON (c.wid,c.id)=(a.wid,a.connector_id)
+          JOIN app.bots b ON (b.wid,b.id)=(a.wid,a.bot_id)
+          WHERE a.wid=$1 AND b.status<>'deleted' ORDER BY a.created_at,a.connector_id",w));
+        Ok(state)
+    }
+}

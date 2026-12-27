@@ -253,11 +253,13 @@ pub fn part_key(source: &str, app: &str, chat: &str, part: i64) -> String {
 }
 pub fn request(p: &Part) -> SendPart {
     let upload = p.msg_type == "upload_image";
-    let source_key = if upload {
-        format!("upload:{}", p.source_key)
-    } else {
-        p.source_key.clone()
+    let mut source_key = match &p.fallback {
+        Some(kind) => format!("fallback:{kind}:{}", p.id),
+        None => p.source_key.clone(),
     };
+    if upload {
+        source_key = format!("upload:{source_key}");
+    }
     let uuid = if upload && p.uuid.len() == 32 {
         part_key(&source_key, &p.app_id, &p.chat_id, p.part)[..32].to_owned()
     } else {

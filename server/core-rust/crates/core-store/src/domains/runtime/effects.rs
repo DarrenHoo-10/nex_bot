@@ -363,14 +363,7 @@ impl PgWrite {
         dispatch: Dispatch,
         ports: &Ports,
     ) -> Result<()> {
-        self.record_tool(
-            attempt,
-            op,
-            &dispatch,
-            ports,
-            registration::ReceiptSource::Worker,
-        )
-        .await
+        self.record_tool(attempt, op, &dispatch, ports).await
     }
 
     pub(super) async fn write_tool_outcome(
@@ -441,21 +434,16 @@ impl PgWrite {
             ToolOutcome::Cancelled => "cancelled",
             _ => "failed",
         };
-        exec!(
-            self,
-            "UPDATE app.tool_calls SET status=$2,result_json=$3,result_hash=$4,media=$5,version=version+1,interrupted=$6 WHERE id=$1",
-            call,
-            status,
-            content,
-            digest,
-            media,
-            outcome == ToolOutcome::Interrupted
-        );
-        exec!(self,"INSERT INTO app.runtime_deliveries(wid,runtime_session_id,tool_call_id,workspace_id,owner_user_id,conversation_id,result_hash,status,created_at)
-           SELECT wid,runtime_session_id,id,workspace_id,owner_user_id,conversation_id,result_hash,'pending',$2
-           FROM app.tool_calls c WHERE id=$1 AND c.retention_stage=0 AND EXISTS(
-             SELECT FROM app.tasks t WHERE t.id=c.task_id AND t.ended_at IS NULL AND t.status<>'cancelling')
-           ON CONFLICT DO NOTHING",call,now());
+        // Return only delivery metadata. Bind the potentially large text
+        // last, and never fetch it back into the write transaction.
+        exec!(self,"WITH stored AS (
+             UPDATE app.tool_calls SET status=$2,result_json=$7,result_hash=$3,media=$4,version=version+1,interrupted=$5
+             WHERE id=$1 RETURNING wid,runtime_session_id,id,workspace_id,owner_user_id,conversation_id,result_hash,retention_stage,task_id)
+           INSERT INTO app.runtime_deliveries(wid,runtime_session_id,tool_call_id,workspace_id,owner_user_id,conversation_id,result_hash,status,created_at)
+           SELECT wid,runtime_session_id,id,workspace_id,owner_user_id,conversation_id,result_hash,'pending',$6
+           FROM stored c WHERE c.retention_stage=0 AND EXISTS(
+             SELECT FROM app.tasks t WHERE t.wid=c.wid AND t.id=c.task_id AND t.ended_at IS NULL AND t.status<>'cancelling')
+           ON CONFLICT DO NOTHING",call,status,digest,media,outcome == ToolOutcome::Interrupted,now(),content);
         Ok(())
     }
 

@@ -4,7 +4,8 @@
 use super::*;
 
 // Unknown cannot establish either owner privileges for a caller or
-// permission for an external caller to control a target.
+// permission for an external caller to control a target. A job without an
+// initiating task is local only when the owner started it from a todo.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Origin {
     Local,
@@ -33,13 +34,13 @@ pub(super) async fn external_origin<M: Send>(
         )
         SELECT q.id,array_remove(ARRAY[a.parent_task_id,a.root_task_id,j.origin_task_id],NULL),
             CASE WHEN t.id IS NULL OR (q.id=$1 AND t.conversation_id IS DISTINCT FROM $2)
-                OR (j.id IS NOT NULL AND j.origin_task_id IS NULL) THEN NULL
+                OR (j.id IS NOT NULL AND j.origin_task_id IS NULL AND j.todo_id IS NULL) THEN NULL
             WHEN t.authorized_session_id IS NOT DISTINCT FROM 'external-bot'
             OR EXISTS(SELECT FROM app.conversation_inputs i WHERE (i.wid,i.task_id)=(t.wid,t.id)
                 AND i.client_message_id LIKE 'ext-bot:%')
             OR EXISTS(SELECT FROM app.message m WHERE (m.wid,m.task_id)=(t.wid,t.id)
                 AND m.role='user' AND m.sender_bot_id IS NOT NULL) THEN true
-            WHEN a.child_task_id IS NOT NULL OR j.origin_task_id IS NOT NULL
+            WHEN a.child_task_id IS NOT NULL OR j.origin_task_id IS NOT NULL OR j.todo_id IS NOT NULL
                 OR EXISTS(SELECT FROM app.agent_task_links l WHERE (l.wid,l.task_id,l.bot_id)=(t.wid,t.id,t.bot_id)
                     AND l.origin IN ('owner','routine'))
                 OR EXISTS(SELECT FROM app.conversation_inputs i WHERE (i.wid,i.task_id,i.conversation_id)=(t.wid,t.id,t.conversation_id)

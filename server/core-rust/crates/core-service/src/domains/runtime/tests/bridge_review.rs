@@ -14,7 +14,7 @@ impl bridge::Jobs for Fake {
         Box::pin(async { Err(CoreError::Forbidden) })
     }
     fn release<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
-        assert_eq!(task, "own");
+        assert!(matches!(task, "own" | "helper"));
         Box::pin(async { Ok(()) })
     }
     fn free<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Option<String>> {
@@ -48,22 +48,25 @@ async fn external_tools_cannot_control_jobs_without_proven_external_origin() {
             INSERT INTO app.memory_forgotten_tasks(wid,task_id) VALUES(app.current_wid(),'t');
             INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id)
                 SELECT app.current_wid(),id,'b','local-owner','open','personal'
-                FROM unnest(ARRAY['caller','forgotten','missing','empty','cycle','own']) id;
+                FROM unnest(ARRAY['caller','forgotten','missing','empty','cycle','own','todo','helper']) id;
             INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id,authorized_session_id)
                 SELECT wid,id,'b','local-owner',id,'queued',100,101,'personal',CASE WHEN id='caller' THEN 'external-bot' ELSE '' END
                 FROM app.conversations WHERE id<>'c';
-            INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
-                SELECT wid,id,'b',id,CASE id WHEN 'forgotten' THEN 't' WHEN 'missing' THEN 'absent' WHEN 'cycle' THEN 'cycle' WHEN 'own' THEN 'caller' END,
-                id,'{}',id,1 FROM app.conversations WHERE id NOT IN ('c','caller');
+            INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,bot_id,priority,status,created_at,updated_at)
+                VALUES(app.current_wid(),'item','personal','local-owner','item','b','普通','running',1,1);
+            INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,todo_id,title,brief_json,source_key,created_at)
+                SELECT wid,id,'b',id,CASE id WHEN 'forgotten' THEN 't' WHEN 'missing' THEN 'absent' WHEN 'cycle' THEN 'cycle' WHEN 'own' THEN 'caller' WHEN 'helper' THEN 'todo' END,
+                CASE id WHEN 'todo' THEN 'item' END,id,'{}',id,1 FROM app.conversations WHERE id NOT IN ('c','caller');
             INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
                 SELECT wid,id,'b','job',id FROM app.agent_jobs;
             INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
                 run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
-                VALUES(app.current_wid(),'run','caller','personal','local-owner','caller','b','session',1,'worker','model',1,'model','active',100);
+                SELECT app.current_wid(),'run-'||id,id,'personal','local-owner',id,'b','session-'||id,1,'worker','model',1,'model','active',100
+                FROM unnest(ARRAY['caller','todo']) id;
             INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,
                 assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
-                VALUES(app.current_wid(),'stop','caller','run','personal','local-owner','caller','b','session','entry','provider',
-                'job.stop','1','connector','b','{}','{}',repeat('a',64),'executing',100);
+                SELECT app.current_wid(),'stop-'||id,id,'run-'||id,'personal','local-owner',id,'b','session-'||id,'entry','provider',
+                'job.stop','1','connector','b','{}','{}',repeat('a',64),'executing',100 FROM unnest(ARRAY['caller','todo']) id;
         "#)).await;
         let port=bridge();
         let key=VaultKey::from_root(&[9;32],None).unwrap();
@@ -71,9 +74,11 @@ async fn external_tools_cannot_control_jobs_without_proven_external_origin() {
         let caller=port.context(&mut tx,"caller").await.unwrap();
         assert!(caller.from_external_bot && !caller.private);
         let command=|id:&str,name:&str|json!({"id":id,"bot_id":"b","task_id":"caller","tool_name":name,"argument_hash":"a".repeat(64)});
-        for id in ["forgotten","missing","empty","cycle"] {
+        // The owner starts "todo" from a todo item, so no task initiated it.
+        // It keeps control of the "helper" it started itself.
+        for id in ["forgotten","missing","empty","cycle","todo","helper"] {
             let origin=port.context(&mut tx,id).await.unwrap();
-            assert_eq!(origin.from_external_bot,id!="forgotten","caller {id}");
+            assert_eq!(origin.from_external_bot,!matches!(id,"forgotten"|"todo"|"helper"),"caller {id}");
             let job=tx.job(&port,id).await.unwrap();
             assert_eq!(job.view["canStop"],true);
             assert!(!job.facts.from_external_bot,"target {id}");
@@ -84,11 +89,15 @@ async fn external_tools_cannot_control_jobs_without_proven_external_origin() {
         }
         assert!(!port.facts(&mut tx,"empty",None,None).await.unwrap().from_external_bot);
         assert!(tx.job(&port,"own").await.unwrap().facts.from_external_bot);
-        let saved=tx.job_tool(&port,&key,&command("stop","job.stop"),&json!({"jobId":"own"})).await.unwrap();
+        let saved=tx.job_tool(&port,&key,&command("stop-caller","job.stop"),&json!({"jobId":"own"})).await.unwrap();
+        assert_eq!(saved["stopped"],true);
+        let mut own=command("stop-todo","job.stop");
+        own["task_id"]=json!("todo");
+        let saved=tx.job_tool(&port,&key,&own,&json!({"jobId":"helper"})).await.unwrap();
         assert_eq!(saved["stopped"],true);
         tx.commit().await.unwrap();
-        let stopped:Vec<String>=sqlx::query_scalar("SELECT id FROM app.agent_jobs WHERE stopped_at IS NOT NULL").fetch_all(&db.admin).await.unwrap();
-        assert_eq!(stopped,["own"]);
+        let stopped:Vec<String>=sqlx::query_scalar("SELECT id FROM app.agent_jobs WHERE stopped_at IS NOT NULL ORDER BY id").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(stopped,["helper","own"]);
         let inputs:i64=sqlx::query_scalar("SELECT count(*) FROM app.conversation_inputs WHERE conversation_id IN (SELECT conversation_id FROM app.agent_jobs)").fetch_one(&db.admin).await.unwrap();
         assert_eq!(inputs,0);
     }).await;

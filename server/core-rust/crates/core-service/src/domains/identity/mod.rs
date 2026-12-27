@@ -91,6 +91,22 @@ impl RequestAuth for WorkspaceAuth {
                 .check(proof.signed(), parts.method.as_str(), route, call)
                 .await
                 .map_err(private_failure)?;
+            if finance_capability_scope(&ctx).is_some() {
+                let session = ctx.session().ok_or(CoreError::Unauthorized)?;
+                if parts.headers.contains_key("upgrade")
+                    || !self
+                        .store
+                        .read(&ctx)
+                        .await?
+                        .is_finance_session(&session.id)
+                        .await?
+                {
+                    return Err(CoreError::Forbidden);
+                }
+                // A Stock grant is not a native client and cannot create or
+                // update the ordinary W session projection.
+                return Ok(ctx);
+            }
             if let Some(f) = verify.2.get()
                 && !self.store.read(&ctx).await?.projection_current(f).await?
             {
@@ -130,6 +146,15 @@ impl GrantVerifier for Check<'_> {
             CHECK,
         )?;
         let (salt, _) = e.nonce.split_once('.').ok_or(CoreError::Busy)?;
+        let scope = finance_scope(salt)?;
+        if scope.is_some() {
+            let (method, _) = e.route.split_once(' ').ok_or(CoreError::Forbidden)?;
+            let path = self.1.split('?').next().ok_or(CoreError::Forbidden)?;
+            core_domain::domains::finance::restriction(method, path)?;
+            if session.is_none() {
+                return Err(CoreError::Forbidden);
+            }
+        }
         back.nonce = format!("{salt}.{}", hash(CHECK));
         back.deadline = e.deadline;
         let (owner, facts) = self.0.confirm(&back).await.map_err(confirmed_failure)?;
@@ -159,10 +184,12 @@ impl GrantVerifier for Check<'_> {
             {
                 return Err(CoreError::Busy);
             }
-            if salt.ends_with("~native") {
+            if let Some(scope) = scope {
+                capabilities.insert(finance_capability(scope));
+            } else if salt.ends_with("~native") {
                 capabilities.insert("native-bearer".into());
             }
-            if f.internal {
+            if scope.is_none() && f.internal {
                 capabilities.insert("internal-account".into());
             }
             self.2.set(f).map_err(|_| CoreError::Busy)?;
@@ -182,7 +209,7 @@ impl WorkspaceAuth {
             wid: self.wid,
             target: Target::Workspace,
         };
-        let request = envelope(
+        let mut request = envelope(
             target,
             self.epoch,
             ctx.request_id(),
@@ -190,6 +217,9 @@ impl WorkspaceAuth {
             format!("POST {CHECK}"),
             CHECK,
         )?;
+        if let Some(scope) = finance_capability_scope(ctx) {
+            bind_finance_scope(&mut request.nonce, scope)?;
+        }
         let (owner, facts) = tokio::select! {
             _=call.cancel.cancelled()=>return Err(CoreError::Busy),
             result=tokio::time::timeout_at(call.deadline,self.confirm(&request))=>result.map_err(|_|CoreError::Timeout)??,

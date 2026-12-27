@@ -94,7 +94,7 @@ async fn wake_denied_missing_forgotten_and_expired_calls_are_indistinguishable()
     }).await;
 }
 
-async fn caller(
+pub(super) async fn caller(
     wid: uuid::Uuid,
     principal: core_domain::access::Principal,
     session: Option<&str>,

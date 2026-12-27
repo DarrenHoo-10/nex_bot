@@ -28,6 +28,7 @@ pub use resolution::{DeletionChecks, DeletionReceipt, DeletionVerifier};
 mod directory;
 pub use directory::DeviceDirectory;
 mod security;
+pub(crate) mod speech;
 pub(crate) use security::LocalJson;
 pub use security::{Security, serve_public};
 mod protection;
@@ -39,6 +40,7 @@ mod login;
 mod uploads;
 use uploads::UPLOADS;
 mod exchange;
+mod finance;
 mod proxy;
 mod routes;
 mod routing;
@@ -107,6 +109,8 @@ pub struct Gateway {
     core_id: String,
     origin: String,
     bindings: Bindings,
+    speech: speech::Sessions,
+    finance: finance::InFlight,
     security: Security,
     checked: Mutex<HashMap<String, (u64, i64, std::time::Instant)>>,
     budgets: limits::Budgets,
@@ -147,6 +151,8 @@ impl Gateway {
             origin: origin.into(),
             security: Security::new(origin, &[], None, None)?,
             bindings,
+            speech: Default::default(),
+            finance: Default::default(),
             checking: Mutex::default(),
             callbacks: Mutex::default(),
             exchanged: Mutex::default(),

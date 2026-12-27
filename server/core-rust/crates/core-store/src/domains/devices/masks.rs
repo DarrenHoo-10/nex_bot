@@ -16,7 +16,6 @@ pub struct DeviceMasks {
 
 pub struct PreparedDeviceResult {
     revision: Revision,
-    pub(super) masked: Value,
     pub(super) encoded: String,
     pub(super) digest: String,
 }
@@ -54,7 +53,6 @@ impl DeviceMasks {
         let digest = hash(&encoded);
         Ok(PreparedDeviceResult {
             revision: self.revision,
-            masked,
             encoded,
             digest,
         })

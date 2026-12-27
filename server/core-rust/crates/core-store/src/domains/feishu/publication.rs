@@ -9,8 +9,21 @@ impl PgWrite {
         let w = self.context().wid();
         // Writers in D07 serialize next_seq and message insertion on app.inbox.
         // Take a consistent upper bound; a later insert belongs to the next batch.
-        let inbox:Option<(String,i64,i64)>=row!(self,"SELECT i.bot_id,COALESCE(c.seq,0),i.next_seq-1 FROM app.inbox i LEFT JOIN app.feishu_reply_cursors c USING(wid,bot_id)
- WHERE i.wid=$1 AND i.next_seq-1>COALESCE(c.seq,0) ORDER BY COALESCE(c.seq,0),i.bot_id LIMIT 1 FOR UPDATE OF i SKIP LOCKED",w);
+        // Match retirement's lock order. A retired bot may still have inbox
+        // history, but creating a cursor for it would abort the whole batch.
+        let inbox: Option<(String, i64, i64)> = row!(
+            self,
+            "WITH ready AS MATERIALIZED (
+                SELECT b.wid,b.id,COALESCE(c.seq,0) AS seq FROM app.bots b
+                JOIN app.inbox i ON (i.wid,i.bot_id)=(b.wid,b.id)
+                LEFT JOIN app.feishu_reply_cursors c ON (c.wid,c.bot_id)=(b.wid,b.id)
+                WHERE b.wid=$1 AND b.status='active' AND i.next_seq-1>COALESCE(c.seq,0)
+                ORDER BY COALESCE(c.seq,0),b.id LIMIT 1 FOR UPDATE OF b SKIP LOCKED)
+             SELECT r.id,r.seq,i.next_seq-1 FROM ready r
+             JOIN app.inbox i ON (i.wid,i.bot_id)=(r.wid,r.id)
+             FOR UPDATE OF i SKIP LOCKED",
+            w
+        );
         let Some((bot, seq, end)) = inbox else {
             return Ok(false);
         };
@@ -140,6 +153,18 @@ impl PgWrite {
         if key.starts_with("routine-report:")
             || key.starts_with("secret:")
             || !matches!(value(&row["role"]), "assistant" | "system")
+        {
+            return Ok(None);
+        }
+        // app.chat_visible keeps the placeholder of an erased or replaced
+        // message for the inbox. It is not a reply and must not leave.
+        if matches!(value(&row["content"]), "[已遗忘]" | "[已替换]")
+            || val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE wid=$1 AND task_id=$2)",
+                w,
+                task
+            )
         {
             return Ok(None);
         }

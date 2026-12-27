@@ -20,14 +20,8 @@ impl sealed::Sealed for ToolReceipt<'_> {}
 impl Registration for ToolReceipt<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.record_tool(
-            self.attempt,
-            self.operation,
-            self.result,
-            self.mask,
-            ReceiptSource::Worker,
-        )
-        .await
+        tx.record_tool(self.attempt, self.operation, self.result, self.mask)
+            .await
     }
 }
 
@@ -51,7 +45,6 @@ impl PgWrite {
         op: &Operation,
         result: &Dispatch,
         mask: &dyn ToolResultMask<PgWrite>,
-        source: ReceiptSource,
     ) -> Result<()> {
         self.lock_workflow().await?;
         if attempt.kind != TOOLS
@@ -60,42 +53,42 @@ impl PgWrite {
         {
             return Err(CoreError::Conflict);
         }
-        // Compare the full observation, even when different raw results
-        // would be redacted to the same public text. Persist only a digest.
-        let observation = match result {
-            Dispatch::Delivered(value) => json!(["delivered", value]),
-            Dispatch::NotExecuted => json!(["not_executed"]),
-            Dispatch::Unknown => json!(["unknown"]),
+        // D04 can have settled a large result before this worker returns.
+        // Compute a worker digest only if it is needed for its own receipt.
+        let digest = || {
+            // Compare the full observation, even when different raw results
+            // would be redacted to the same public text. Persist only a digest.
+            let observation = match result {
+                Dispatch::Delivered(value) => json!(["delivered", value]),
+                Dispatch::NotExecuted => json!(["not_executed"]),
+                Dispatch::Unknown => json!(["unknown"]),
+            };
+            hash(
+                &json!([
+                    attempt.key.as_str(),
+                    op.call_id,
+                    op.version,
+                    op.hash,
+                    op.args,
+                    observation
+                ])
+                .to_string(),
+            )
         };
-        let digest = hash(
-            &json!([
-                attempt.key.as_str(),
-                op.call_id,
-                op.version,
-                op.hash,
-                op.args,
-                observation
-            ])
-            .to_string(),
-        );
-        if let Some(receipt) = self
-            .check_tool_receipt(attempt, op, &digest, source)
-            .await?
-        {
+        if let Some((run, through, digest)) = self.check_tool_receipt(attempt, op, digest).await? {
             self.write_tool_outcome(attempt, op, result, mask).await?;
-            self.save_tool_receipt(attempt, &receipt, &digest, source)
+            self.save_tool_receipt(attempt, &run, through, &digest, ReceiptSource::Worker)
                 .await?;
         }
         Ok(())
     }
 
-    pub(super) async fn check_tool_receipt(
+    async fn check_tool_receipt(
         &mut self,
         attempt: &Attempt,
         op: &Operation,
-        digest: &str,
-        source: ReceiptSource,
-    ) -> Result<Option<(String, i64)>> {
+        digest: impl FnOnce() -> String,
+    ) -> Result<Option<(String, i64, String)>> {
         // An explicit NotExecuted may have returned the outbox to ready
         // and cleared its attempt. In that state allow only a proven replay.
         let (run,sending,device_settled): (String,bool,bool)=get!(self,"SELECT c.delivery_run,o.state='sending',
@@ -118,10 +111,10 @@ impl PgWrite {
         if let Some((saved, from_device)) = prior {
             // D04 has already persisted and acknowledged this attempt. The
             // worker's later transport outcome (including timeout) adds no fact.
-            if source == ReceiptSource::Worker && from_device && device_settled {
+            if from_device && device_settled {
                 return Ok(None);
             }
-            return if from_device == (source == ReceiptSource::Device) && saved == digest {
+            return if !from_device && saved == digest() {
                 Ok(None)
             } else {
                 Err(CoreError::InputMismatch)
@@ -143,17 +136,17 @@ impl PgWrite {
             json!(op.args)
         )
         .ok_or(CoreError::StaleFence)?;
-        Ok(Some((run, through)))
+        Ok(Some((run, through, digest())))
     }
 
     pub(super) async fn save_tool_receipt(
         &mut self,
         attempt: &Attempt,
-        receipt: &(String, i64),
+        run: &str,
+        through: i64,
         digest: &str,
         source: ReceiptSource,
     ) -> Result<()> {
-        let (run, through) = receipt;
         self.audit_run(
             "tool.receipt",
             "tool_call",
