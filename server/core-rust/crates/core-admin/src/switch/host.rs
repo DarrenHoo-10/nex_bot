@@ -153,14 +153,21 @@ enum Observation {
     Unknown,
 }
 
-fn hook_timeout(verb: &str, s: &State, public_timeout_ms: i64, return_timeout_ms: i64) -> Duration {
+pub(crate) const ADMISSION_SECONDS: u64 = 120;
+
+pub(crate) fn hook_timeout(
+    verb: &str,
+    s: &State,
+    public_timeout_ms: i64,
+    return_timeout_ms: i64,
+) -> Duration {
     let limit = match (verb, s.next) {
         ("perform", Step::ImportPrimary) => 570_000,
         ("perform", Step::ImportPublic) => 30_000,
         // Two 900s cleaner processes plus controller-side verification.
         ("perform", Step::PrepareCandidate) => return_timeout_ms.max(return_limit()),
         ("perform", Step::StartNode) => 600_000,
-        ("probe" | "perform", Step::Preflight) => 120_000,
+        ("probe" | "perform", Step::Preflight) => 450_000 + ADMISSION_SECONDS as i64 * 1_000,
         ("supplement", Step::PrepareCandidate) => 60_000,
         (_, Step::StopAll) if s.pg_offline => 20_000,
         (_, Step::StartNode | Step::StartPublic | Step::StartPrimary) => 15_000,
