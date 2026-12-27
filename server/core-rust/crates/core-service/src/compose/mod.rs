@@ -55,6 +55,7 @@ pub struct Application {
 const JOBS: &[&[http::jobs::Job]] = &[
     domains::sync_push::JOBS.split_at(1).0,
     domains::identity::JOBS,
+    domains::dictation::JOBS,
     domains::devices::JOBS.split_at(1).0,
     domains::models::JOBS,
 ];
@@ -177,7 +178,6 @@ fn unavailable() -> http::UnavailableRoutes {
         (routines::ROUTES, "D11 routines / D08 runtime"),
         (jobs::ROUTES, "D12 jobs / D08 runtime"),
         (groups::ROUTES, "D13 groups / D08 runtime"),
-        (dictation::ROUTES, "D05 dictation"),
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
         (finance::ROUTES, "D21 finance / Stock"),
@@ -364,6 +364,12 @@ async fn compose(
         .with_service(vault)
         .with_service(devices::gateway(owner, links.clone()))
         .with_service(links.sync(workspace_core))
+        .with_service(domains::dictation::Dictation {
+            permits: Default::default(),
+            access: links.clone(),
+            provider: domains::dictation::configured_provider(),
+            account_workspaces: true,
+        })
         .with_service(links.models())
         .with_service(links.bots(protection)?)
         .with_service(links.files(files_key))

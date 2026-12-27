@@ -1,5 +1,6 @@
 //! Public G and return-only G use different verifiers and one PG lease.
 mod bridge;
+mod speech;
 use crate::{
     domains::{
         identity::{
@@ -158,6 +159,13 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         &workspace_routes(),
     )?;
     let legacy = Arc::new(network.accounts());
+    let speech = speech::gate(
+        &c.origin,
+        workspace.clone(),
+        keys[0].clone(),
+        c.primary,
+        c.workspace_epoch,
+    )?;
     let link = Arc::new(bridge::Bridge::new(
         workspace,
         keys[3].clone(),
@@ -201,16 +209,15 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             (Method::GET, "/api/client/installer/{platform}/{file}"),
             "D01 release mirror",
         ),
-        (
-            (Method::GET, core_wire::domains::dictation::PATH),
-            "D05 dictation",
-        ),
     ]);
     eprintln!(
-        "G unavailable: D01 downloads / D03 APNs / D04 client list / D05 dictation / D18 D20 D21"
+        "G unavailable: D01 downloads / D03 APNs / D04 client list / D05 legacy relay / D18 D20 D21"
     );
     Ok(Application {
-        public: public.with_service(assets).with_unavailable(disabled),
+        public: public
+            .with_service(assets)
+            .with_service(speech)
+            .with_unavailable(disabled),
         internal,
     })
 }

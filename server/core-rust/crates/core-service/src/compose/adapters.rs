@@ -469,3 +469,21 @@ impl core_domain::domains::teams::LoginSource for TeamOwner {
         )
     }
 }
+
+impl core_domain::domains::dictation::Access for Links {
+    fn session<'a>(
+        &'a self,
+        ctx: &'a WorkspaceContext,
+        call: &'a Call,
+    ) -> Pending<'a, core_domain::domains::dictation::Login> {
+        Box::pin(async move {
+            owner(ctx)?;
+            let expires_at = self.auth.recheck_expiry(ctx, call).await?;
+            // D02 revocation also cancels the W stream permit directly.
+            Ok(core_domain::domains::dictation::Login {
+                expires_at,
+                revoked: call.cancel.child_token(),
+            })
+        })
+    }
+}

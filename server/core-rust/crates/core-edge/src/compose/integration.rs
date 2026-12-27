@@ -597,7 +597,6 @@ async fn scenario(db: Database, end: End) {
         ("/api/feishu/accounts", "D19"),
         ("/api/wecom", "D20"),
         ("/api/finance/models", "D21"),
-        ("/api/dictation/stream", "D05"),
         ("/api/jobs/detail", "D12"),
         ("/api/routines/occurrence", "D11"),
     ] {

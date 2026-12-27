@@ -259,6 +259,10 @@ async fn notify(
     if kind == "revoked" {
         sync.streams.revoke(ctx.wid(), reference);
         state
+            .service::<domains::dictation::Dictation>()?
+            .permits
+            .revoke(ctx.wid(), reference);
+        state
             .service::<domains::devices::Gateway>()?
             .close_session(reference);
     }

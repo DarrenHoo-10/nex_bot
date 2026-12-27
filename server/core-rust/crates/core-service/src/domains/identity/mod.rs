@@ -159,6 +159,9 @@ impl GrantVerifier for Check<'_> {
 impl WorkspaceAuth {
     /// Revalidate a stream operation or late write with a fresh deadline.
     pub async fn recheck(&self, ctx: &WorkspaceContext, call: &Call) -> Result<()> {
+        self.recheck_expiry(ctx, call).await.map(|_| ())
+    }
+    pub(crate) async fn recheck_expiry(&self, ctx: &WorkspaceContext, call: &Call) -> Result<i64> {
         call.check()?;
         if ctx.wid() != self.wid || ctx.cut_epoch() != self.epoch {
             return Err(CoreError::Forbidden);
@@ -180,18 +183,18 @@ impl WorkspaceAuth {
             _=call.cancel.cancelled()=>return Err(CoreError::Busy),
             result=tokio::time::timeout_at(call.deadline,self.confirm(&request))=>result.map_err(|_|CoreError::Timeout)??,
         };
-        if facts.is_none_or(|f| {
-            f.session != session.id
-                || f.version as u64 != session.version
-                || f.revoked.is_some()
-                || f.expires <= now()
-        }) {
+        let f = facts.ok_or(CoreError::Busy)?;
+        if f.session != session.id
+            || f.version as u64 != session.version
+            || f.revoked.is_some()
+            || f.expires <= now()
+        {
             return Err(CoreError::Busy);
         }
         if ctx.principal() != &owner {
             return Err(CoreError::Forbidden);
         }
-        Ok(())
+        Ok(f.expires)
     }
     async fn confirm(
         &self,

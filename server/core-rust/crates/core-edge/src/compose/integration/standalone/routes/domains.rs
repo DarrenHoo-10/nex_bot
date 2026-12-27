@@ -57,6 +57,7 @@ impl Pair<'_> {
         wid: Uuid,
         session: &str,
     ) {
+        self.speech(user).await;
         self.devices(user, db, wid).await;
         for path in ["/api/client/push/register", "/api/client/push/unregister"] {
             self.fields(user, "POST", path, json!({}), 200, &["/enabled"])
@@ -448,5 +449,48 @@ impl Pair<'_> {
                 sleep(Duration::from_millis(100)).await;
             }
         }).await.expect("G must receive revocation from W");
+    }
+}
+
+impl Pair<'_> {
+    async fn speech(&mut self, user: (&str, &str)) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{Message, client::IntoClientRequest},
+        };
+        async fn run(origin: &str, token: &str, cmd: &Value) -> (u16, Value) {
+            let url = format!(
+                "{}/api/dictation/stream",
+                origin.replace("http://", "ws://")
+            );
+            let mut req = url.into_client_request().unwrap();
+            req.headers_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            let (mut ws, resp) = connect_async(req).await.unwrap();
+            ws.send(Message::Text(cmd.to_string().into()))
+                .await
+                .unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            (
+                resp.status().as_u16(),
+                serde_json::from_str(msg.to_text().unwrap()).unwrap(),
+            )
+        }
+        for (cmd, code) in [
+            (json!({"type":"start","version":1}), "unavailable"),
+            (json!({"type":"start","version":2}), "invalid"),
+            (json!({"type":"unknown"}), "invalid"),
+        ] {
+            let ((old, a), (new, b)) = timeout(Duration::from_secs(10), async {
+                tokio::join!(run(self.legacy, user.0, &cmd), run(self.rust, user.1, &cmd))
+            })
+            .await
+            .unwrap();
+            eprintln!("DOMAIN GET /api/dictation/stream {old} {new}");
+            assert_eq!((old, new), (101, 101));
+            assert_eq!(a, b);
+            assert_eq!(b, json!({"type":"error","code":code}));
+        }
     }
 }
