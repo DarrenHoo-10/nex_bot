@@ -1361,6 +1361,156 @@ async fn read_blob_supports_local_and_remote_objects_with_integrity_and_size_che
     task.abort();
 }
 
+#[tokio::test]
+async fn read_blob_enforces_size_limits_before_download_and_decryption() {
+    #[derive(Default)]
+    struct HugeOss {
+        requests: AtomicUsize,
+        bytes_sent: AtomicUsize,
+        send_content_length: AtomicBool,
+    }
+    let server_state = Arc::new(HugeOss::default());
+    let st = server_state.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let local = axum::Router::new().route(
+        "/{*path}",
+        axum::routing::get(move || {
+            let state = st.clone();
+            async move {
+                state.requests.fetch_add(1, Ordering::SeqCst);
+                let with_len = state.send_content_length.load(Ordering::SeqCst);
+                let stream_state = state.clone();
+                let stream = futures_util::stream::unfold(0usize, move |idx| {
+                    let stream_state = stream_state.clone();
+                    async move {
+                        if idx >= 1600 {
+                            return None;
+                        }
+                        let chunk = Bytes::from(vec![b'A'; 65_536]);
+                        stream_state
+                            .bytes_sent
+                            .fetch_add(chunk.len(), Ordering::SeqCst);
+                        if idx > 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        Some((Ok::<Bytes, std::io::Error>(chunk), idx + 1))
+                    }
+                });
+                let mut builder = axum::http::Response::builder().status(StatusCode::OK);
+                if with_len {
+                    builder = builder.header("content-length", (1600usize * 65_536).to_string());
+                }
+                builder.body(Body::from_stream(stream)).unwrap()
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, local).await.unwrap() });
+
+    let mut oss = storage("workspace");
+    oss::localhost(&mut oss, addr);
+    let id = "33333333-3333-3333-3333-333333333333";
+    let key = oss.key(id).unwrap();
+    let digest = "0".repeat(64);
+    let (ctx, _) = workspace(Uuid::new_v4(), 1);
+    let proof = Arc::new(Proof(ctx, AtomicBool::new(true)));
+    let files = Files {
+        key: WorkspaceCipher::from_workspace_key(&[11; 32]).unwrap(),
+        objects: Some(oss),
+        root: None,
+        auth: proof.clone(),
+        references: proof,
+    };
+
+    // 1. Oversized or negative expected_size is rejected before any OSS request.
+    assert_eq!(
+        files
+            .read_blob(
+                id,
+                Blob::Remote {
+                    key: key.clone(),
+                    digest: digest.clone(),
+                },
+                64,
+                Some(65),
+            )
+            .await,
+        Err(CoreError::TooLarge)
+    );
+    assert_eq!(
+        files
+            .read_blob(
+                id,
+                Blob::Remote {
+                    key: key.clone(),
+                    digest: digest.clone(),
+                },
+                64,
+                Some(-1),
+            )
+            .await,
+        Err(CoreError::TooLarge)
+    );
+    assert_eq!(server_state.requests.load(Ordering::SeqCst), 0);
+
+    // 2. Oversized Content-Length header is rejected before reading the 100 MiB body.
+    server_state
+        .send_content_length
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        files
+            .read_blob(
+                id,
+                Blob::Remote {
+                    key: key.clone(),
+                    digest: digest.clone(),
+                },
+                64,
+                None,
+            )
+            .await,
+        Err(CoreError::TooLarge)
+    );
+    assert_eq!(server_state.requests.load(Ordering::SeqCst), 1);
+    assert!(
+        server_state.bytes_sent.load(Ordering::SeqCst) < 1024 * 1024,
+        "Content-Length limit failed to abort before downloading full object"
+    );
+
+    // 3. Oversized chunked stream (no Content-Length) aborts mid-stream.
+    server_state
+        .send_content_length
+        .store(false, Ordering::SeqCst);
+    server_state.bytes_sent.store(0, Ordering::SeqCst);
+    assert_eq!(
+        files
+            .read_blob(id, Blob::Remote { key, digest }, 64, None)
+            .await,
+        Err(CoreError::TooLarge)
+    );
+    assert!(
+        server_state.bytes_sent.load(Ordering::SeqCst) < 2 * 1024 * 1024,
+        "streaming limit failed to abort mid-transfer"
+    );
+
+    // 4. Local oversized single-chunk and multi-chunk blobs are rejected BEFORE decrypt()
+    // (non-decryptable payloads would otherwise yield CoreError::Internal).
+    assert_eq!(
+        files
+            .read_blob(id, Blob::Local(vec!["A".repeat(100_000)]), 64, None)
+            .await,
+        Err(CoreError::TooLarge)
+    );
+    assert_eq!(
+        files
+            .read_blob(id, Blob::Local(vec!["A".repeat(60); 20]), 64, None)
+            .await,
+        Err(CoreError::TooLarge)
+    );
+
+    task.abort();
+}
+
 #[path = "batch_tests.rs"]
 mod batch_tests;
 #[path = "delete_tests.rs"]
