@@ -541,13 +541,16 @@ dependencies = [
  "sqlx",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tonic",
  "tonic-prost",
  "tower",
+ "url",
  "uuid",
  "webp",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 

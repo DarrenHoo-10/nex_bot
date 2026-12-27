@@ -15,7 +15,9 @@ use std::{
 
 /// Install after library Services, before attaching the D24 router to AppState.
 pub fn register_commands(state: &AppState, router: &mut dcp::Router) -> Result<()> {
-    state.service::<Services>()?;
+    if state.optional_service::<AwaitingMemory>().is_none() {
+        state.service::<Services>()?;
+    }
     let Entry::Vacant(slot) = router.providers.entry(calls::Family::Kb) else {
         return Err(CoreError::Conflict);
     };
@@ -284,7 +286,7 @@ impl Commands {
         if req.command()? != "delete" {
             return Err(CoreError::Invalid);
         }
-        let svc = state.service::<Services>()?;
+        let svc = Services::resolve(state)?;
         let mut tx = state.store()?.read(ctx).await?;
         let inv = tx.library_catalog(&*svc.reader, &svc.cipher).await?;
         cli::preview(&inv, req.args)
@@ -296,7 +298,7 @@ impl Commands {
         req: CommandRequest<'_>,
     ) -> Result<CommandReply> {
         let command = req.command()?;
-        let svc = state.service::<Services>()?;
+        let svc = Services::resolve(state)?;
         if req.command.read_only() {
             return cli::query(state, &svc, ctx, command, req.args).await;
         }
@@ -336,7 +338,7 @@ impl Commands {
         req: CommandRequest<'_>,
     ) -> Result<CommandReply> {
         let command = req.command()?;
-        let svc = state.service::<Services>()?;
+        let svc = Services::resolve(state)?;
         if req.command.read_only() {
             return cli::query(state, &svc, ctx, command, req.args).await;
         }

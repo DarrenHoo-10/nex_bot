@@ -82,6 +82,8 @@ async fn run(db: core_store::postgres::fixture::Database) {
         workspace_core: "personal".into(),
         origin: format!("http://{addr}"),
         cipher: WorkspaceCipher::from_root(&root, None).unwrap(),
+        channel_keys: ChannelKeys::from_root(&root).unwrap(),
+        shared_feishu: None,
         files_key: WorkspaceCipher::from_root(&root, None).unwrap(),
         apple: None,
         collector: None,

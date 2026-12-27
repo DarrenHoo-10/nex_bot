@@ -401,21 +401,33 @@ impl bots::Links<PgWrite> for Links {
     }
     fn update<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
         change: bots::Update<'a>,
     ) -> Pending<'a, ()> {
-        // Reject inside the transaction. No profile or avatar can commit
-        // without its mandatory audit and downstream updates.
-        let dependency = match change {
-            bots::Update::Audit { .. } => "D06 bots / D08 audit",
-            bots::Update::Approval { .. } => "D06 bots / D09 approval and D08 audit",
-            bots::Update::ProfileChanged
-            | bots::Update::Created { .. }
-            | bots::Update::Bootstrap => "D06 bots / D07 conversations and D08 audit",
-            bots::Update::Archive | bots::Update::Retire { .. } => "D06 lifecycle / D08 D14",
-        };
-        Box::pin(async move { Err(missing(dependency)) })
+        Box::pin(async move {
+            let (action, detail) = match change {
+                bots::Update::Audit { action, detail } => (action, detail),
+                bots::Update::Approval { mode, version } => {
+                    let version = version.as_i64().ok_or(CoreError::Invalid)?;
+                    tx.set_approval_mode(bot, mode, version).await?;
+                    ("bot.approval", json!({"mode":mode}))
+                }
+                bots::Update::Created { external } => {
+                    tx.lock_inbox(bot).await?;
+                    ("bot.create", json!({"external":external}))
+                }
+                bots::Update::Bootstrap => {
+                    tx.lock_inbox(bot).await?;
+                    ("bot.bootstrap", json!({}))
+                }
+                bots::Update::ProfileChanged => ("bot.profile", json!({})),
+                bots::Update::Archive | bots::Update::Retire { .. } => {
+                    return Err(missing("D06 lifecycle / D08 D14"));
+                }
+            };
+            tx.audit_run(action, "bot", bot, detail).await
+        })
     }
     fn approval_version<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, i64> {
         Box::pin(async move { Ok(tx.approval_mode(bot).await?.map_or(0, |(_, v)| v)) })

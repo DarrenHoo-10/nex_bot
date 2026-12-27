@@ -1,13 +1,18 @@
 //! One workspace per process. There is no default account or implicit job grant.
 mod adapters;
+mod channels;
+pub use channels::{ChannelKeys, Shared};
 pub mod admission;
 mod legacy;
 #[cfg(test)]
 mod routing;
+mod runtime;
+mod teams;
 pub use legacy::{LEGACY, workspace_paths, workspace_routes};
 mod bridge;
 mod cli;
 mod devices;
+mod external;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
@@ -48,6 +53,8 @@ pub struct Settings {
     pub origin: String,
     pub cipher: WorkspaceCipher,
     pub files_key: WorkspaceCipher,
+    pub channel_keys: ChannelKeys,
+    pub shared_feishu: Option<Shared>,
     pub apple: Option<push::Apple>,
     pub collector: Option<domains::cli_environment::stats::Client>,
     pub vault: VaultKey,
@@ -56,7 +63,7 @@ pub struct Application {
     pub state: http::AppState,
     pub router: axum::Router,
 }
-const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 6] {
+const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 17] {
     [
         if apple {
             domains::sync_push::JOBS
@@ -68,10 +75,23 @@ const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 6] {
         domains::devices::JOBS.split_at(1).0,
         domains::devices::JOBS.split_at(2).1,
         domains::models::JOBS,
+        domains::conversations::JOBS,
+        domains::runtime::JOBS,
+        domains::jobs::JOBS,
+        domains::routines::JOBS,
+        domains::external_bots::JOBS,
+        domains::teams::JOBS,
+        domains::feishu::JOBS,
+        domains::groups::JOBS,
+        domains::cli_environment::JOBS,
+        domains::cli_sessions::JOBS.split_at(6).1.split_at(2).0,
+        if finance { domains::finance::JOBS } else { &[] },
     ]
 }
-const JOBS: &[&[http::jobs::Job]] = &jobs(false);
-const APPLE_JOBS: &[&[http::jobs::Job]] = &jobs(true);
+const JOBS: &[&[http::jobs::Job]] = &jobs(false, false);
+const APPLE_JOBS: &[&[http::jobs::Job]] = &jobs(true, false);
+const FINANCE_JOBS: &[&[http::jobs::Job]] = &jobs(false, true);
+const BOTH_JOBS: &[&[http::jobs::Job]] = &jobs(true, true);
 impl Application {
     #[cfg(feature = "compose-fixtures")]
     pub async fn serve(self, listener: tokio::net::TcpListener) -> io::Result<()> {
@@ -97,16 +117,21 @@ impl Application {
         L::Addr: std::fmt::Debug,
     {
         let server = http::serve(listener, self.router, self.state.shutdown.clone());
-        let registry = if self
+        let apple = self
             .state
             .service::<domains::sync_push::Sync>()
             .map_err(|_| io::Error::other("missing sync service"))?
             .push
-            .is_some()
-        {
-            APPLE_JOBS
-        } else {
-            JOBS
+            .is_some();
+        let finance = self
+            .state
+            .optional_service::<domains::finance::Finance>()
+            .is_some();
+        let registry = match (apple, finance) {
+            (true, true) => BOTH_JOBS,
+            (true, false) => APPLE_JOBS,
+            (false, true) => FINANCE_JOBS,
+            (false, false) => JOBS,
         };
         http::supervise_with(&self.state, registry, server).await
     }
@@ -196,21 +221,11 @@ fn unavailable() -> http::UnavailableRoutes {
     use domains::*;
     let mut map = HashMap::new();
     for (routes, why) in [
-        (conversations::ROUTES, "D07 conversations / D08 runtime"),
-        (runtime::ROUTES, "D08 runtime"),
-        (library::ROUTES, "D26 library / D27 memory"),
         (approvals::ROUTES, "D09 approvals / D08 runtime"),
-        (todos::ROUTES, "D10 todos / D08 audit"),
-        (routines::ROUTES, "D11 routines / D08 runtime"),
-        (jobs::ROUTES, "D12 jobs / D08 runtime"),
-        (groups::ROUTES, "D13 groups / D08 runtime"),
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
-        (feishu::ROUTES, "D19 Feishu"),
         (finance::ROUTES, "D21 finance / Stock"),
         (domains::wecom::ROUTES, "D20 wecom / D07 D08"),
-        (external_bots::ROUTES, "D22 external_bots"),
-        (teams::ROUTES, "D23 teams / D25 cli_sessions"),
         (cli_sessions::ROUTES, "D25 cli_sessions / D04 delivery"),
         (
             cli_environment::ROUTES,
@@ -221,13 +236,21 @@ fn unavailable() -> http::UnavailableRoutes {
             disable_route(&mut map, r.path(), why);
         }
     }
+    // Reads backed by a live Hub are available before the confirmed
+    // command writer. Keep device mutations closed until that writer lands.
+    for route in cli_environment::ROUTES {
+        map.remove(&(Method::GET, route.path()));
+    }
     for path in [
+        "/api/cli-agents/stream",
+        "/api/cli-agents/timeline",
         "/api/wecom",
         "/api/agents/finance",
         "/api/finance/models",
         "/api/finance/aliases",
         "/api/finance/alias",
         "/api/finance/alias/context",
+        "/api/cli-agents",
         "/api/cli-agents/accounts",
         "/api/cli-agents/worktrees",
         "/api/agents/topics",
@@ -238,7 +261,7 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.remove(&(Method::GET, path));
     }
-    map.remove(&(Method::POST, "/api/todos/daily-panel"));
+    map.remove(&(Method::POST, "/api/cli-agents/hide"));
     map.remove(&(Method::POST, "/api/wecom/toggle"));
     // Only directory reads, limits, image selection and the operator
     // confirmation path are independent of D08 audit / D25 summaries.
@@ -265,9 +288,8 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/cli-agents/worktrees",
         "/api/cli-agents/worktrees/rename",
         "/api/cli-agents/worktrees/delete",
-        "/api/cli-agents/harnesses/close",
     ] {
-        map.insert((Method::POST, path), "D24 cli_environment / D08 audit");
+        map.remove(&(Method::POST, path));
     }
     // These operations use D25's own stored data. They require neither a
     // device command nor an automation lease.
@@ -296,8 +318,7 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.remove(&(Method::POST, path));
     }
-    // Accept/cancel are fully transactional D23 operations. Stopping a
-    // session needs D25 delivery. A Bot answer requires D08 and D13.
+    // A Bot answer still needs the D13 group dispatch card.
     for path in ["/api/bots/dispatches/accept", "/api/bots/dispatches/cancel"] {
         map.remove(&(Method::POST, path));
     }
@@ -364,6 +385,8 @@ async fn compose(
         origin,
         cipher,
         files_key,
+        channel_keys,
+        shared_feishu,
         apple,
         collector,
         vault,
@@ -396,6 +419,11 @@ async fn compose(
         nex_user: None,
     };
     let mut unavailable = unavailable();
+    let stock = stock()?;
+    if stock.is_some() {
+        unavailable
+            .retain(|(_, path), _| !domains::finance::ROUTES.iter().any(|r| r.path() == *path));
+    }
     if apple.is_some() {
         for path in ["/api/client/push/register", "/api/client/push/unregister"] {
             unavailable.remove(&(axum::http::Method::POST, path));
@@ -410,13 +438,13 @@ async fn compose(
         .collect();
     let missing: std::collections::BTreeSet<_> = unavailable.values().copied().collect();
     eprintln!(
-        "W unavailable: {} / D03 state projections / D18-D21 / D23-D27",
+        "W unavailable: {} / D03 state projections / D09 Feishu approval / D15 SummaryModel / D27 memory",
         missing.into_iter().collect::<Vec<_>>().join(", ")
     );
     let state = http::AppState::new(
         shutdown,
         http::Config {
-            core_id: public_core.into(),
+            core_id: public_core.clone().into(),
             now: std::time::SystemTime::now,
         },
         store.clone(),
@@ -426,13 +454,23 @@ async fn compose(
     .with_service(domains::teams::TeamLogins(Box::new(adapters::TeamOwner)));
     let links = Arc::new(adapters::Links::new(
         auth.clone(),
-        origin,
+        origin.clone(),
         state.service()?,
         store,
     )?);
     let mut files = links.files(files_key);
     files.objects = domains::attachments::oss::Oss::from_environment(&workspace_core)?;
+    let state = runtime::install(
+        state.with_service(vault),
+        public_core,
+        workspace_core.clone(),
+        origin.clone(),
+    )?;
     let mut sync = links.sync(workspace_core);
+    let ports = state.service::<Arc<core_store::domains::runtime::bridge::Workspace>>()?;
+    let state = state.with_service(domains::teams::BotTeams(Box::new(teams::Inputs(
+        ports.bridge(),
+    ))));
     let hub = cli::hub(&state, job.clone())?;
     let mut gateway = devices::gateway(owner, links.clone(), collector);
     gateway.ports.cli = Some(Arc::new(hub.clone()));
@@ -446,7 +484,6 @@ async fn compose(
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
         .with_service(domains::identity::Publisher(links.auth.clone()))
-        .with_service(vault)
         .with_service(gateway)
         .with_service(sync)
         .with_service(domains::dictation::Dictation {
@@ -461,7 +498,13 @@ async fn compose(
         .with_service(files)
         .with_service(domains::identity::Avatars(links))
         .with_unavailable(unavailable);
+    let state = channels::install(state, auth.clone(), channel_keys, shared_feishu, stock)
+        .inspect_err(|_| eprintln!("W missing or invalid D19/D21 dependencies"))?;
     let state = bridge::install(state, job.clone(), auth.clone())?;
+    let state = external::install(state, origin)?;
+    // D27 is deliberately not in candidate M. D26 must never fall back
+    // to unfiltered reads from the legacy tables.
+    let state = domains::library::Services::install(state, None);
     let state = cli::install(state, hub, auth)?;
     // D23/D24/D25 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.
@@ -503,6 +546,7 @@ struct Config {
     workspace_key: PathBuf,
     protection: PathBuf,
     edge_internal: SocketAddr,
+    shared_feishu: Option<Shared>,
     #[cfg(unix)]
     edge_internal_socket: Option<PathBuf>,
 }
@@ -556,7 +600,6 @@ pub async fn start() -> io::Result<()> {
     )
     .await
     .map_err(|_| invalid())?;
-    let _ = stock().map_err(|_| io::Error::other("invalid D21 Stock configuration"))?;
     let app = compose(
         store.clone(),
         Settings {
@@ -580,6 +623,8 @@ pub async fn start() -> io::Result<()> {
             workspace_core: c.workspace_core_id,
             origin: c.origin,
             cipher: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
+            channel_keys: ChannelKeys::from_root(&*root).map_err(|_| invalid())?,
+            shared_feishu: c.shared_feishu,
             files_key: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
             // Authoritative D07/D08 notification content is not installed yet.
             apple: None,

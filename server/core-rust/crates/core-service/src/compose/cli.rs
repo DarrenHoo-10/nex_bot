@@ -14,7 +14,7 @@ use core_domain::{
     domains::{cli_sessions::ExtensionReply, sync_push::Pending},
     ports::Call,
 };
-use core_store::{domains::cli_environment::StatsBinding, postgres::PgWrite};
+use core_store::domains::cli_environment::StatsBinding;
 use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -23,11 +23,7 @@ pub(super) fn hub(state: &http::AppState, job: WorkspaceContext) -> Result<Hub> 
     let store = state.store()?.clone();
     let cipher = state.service()?;
     let transport = Arc::new(Delivery);
-    if let Some(bots) = state.optional_service::<domains::teams::BotTeams>() {
-        Hub::with_teams(store, job, cipher, transport, bots)
-    } else {
-        Hub::new(store, job, cipher, transport)
-    }
+    Hub::with_teams(store, job, cipher, transport, state.service()?)
 }
 
 pub(super) fn install(
@@ -38,26 +34,24 @@ pub(super) fn install(
     let gateway = state.service::<domains::devices::Gateway>()?;
     hub.bind(&gateway)?;
     let audit = Arc::new(domains::runtime::Audit);
-    let state = state.with_service(hub.clone()).with_service(cli::Services {
-        executor: Arc::new(hub.clone()),
-        sessions: Arc::new(Environment {
-            hub: hub.clone(),
-            audit: audit.clone(),
-        }),
-        flows: Default::default(),
-        stats: stats::Client::from_env()?,
-        identity: Arc::new(stats::GatewayIdentity {
-            directory: Arc::new(Directory { auth, gateway }),
-        }),
-        audit,
-    });
+    let state = state
+        .with_service(domains::teams::Teams(Box::new(hub.clone())))
+        .with_service(hub.clone())
+        .with_service(cli::Services {
+            executor: Arc::new(hub.clone()),
+            sessions: Arc::new(Environment {
+                hub: hub.clone(),
+                audit: audit.clone(),
+            }),
+            flows: Default::default(),
+            stats: stats::Client::from_env()?,
+            identity: Arc::new(stats::GatewayIdentity {
+                directory: Arc::new(Directory { auth, gateway }),
+            }),
+            audit,
+        });
     let mut router = dcp::Router::new(Arc::new(hub), Default::default());
-    if state
-        .optional_service::<domains::library::Services>()
-        .is_some()
-    {
-        domains::library::register_commands(&state, &mut router)?;
-    }
+    domains::library::register_commands(&state, &mut router)?;
     Ok(state.with_service(router))
 }
 
@@ -103,20 +97,6 @@ impl Extensions for Delivery {
         _: &'a str,
         _: &'a Call,
     ) -> Pending<'a, ()> {
-        unavailable()
-    }
-    fn turn<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a Value) -> Pending<'a, ()> {
-        unavailable()
-    }
-    fn workers<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: &'a [String],
-        _: bool,
-    ) -> Pending<'a, Vec<String>> {
-        unavailable()
-    }
-    fn lifecycle<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a Value) -> Pending<'a, ()> {
         unavailable()
     }
     fn handle<'a>(&'a self, _: &'a str, _: Uuid, _: Value) -> Pending<'a, ExtensionReply> {

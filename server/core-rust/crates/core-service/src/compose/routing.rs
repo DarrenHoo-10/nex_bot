@@ -47,10 +47,13 @@ async fn state(db: &Database) -> http::AppState {
 #[tokio::test]
 async fn action_names_are_ids_only_for_the_parameter_method() {
     isolated(|db| async move {
-        let app = http::router(
-            domains::REGISTRY,
-            state(&db).await.with_unavailable(unavailable()),
-        );
+        // This fixture tests template selection before a domain is called.
+        // A live D22 installation uses an authenticated external principal.
+        let mut absent = unavailable();
+        for route in domains::external_bots::ROUTES {
+            disable_route(&mut absent, route.path(), "D22");
+        }
+        let app = http::router(domains::REGISTRY, state(&db).await.with_unavailable(absent));
         for (action, item, action_method, item_method) in [
             (
                 "/api/ext/v1/cli/sessions/start",

@@ -225,6 +225,23 @@ impl Gateway {
         self.connection(id)
             .is_some_and(|c| c.link.socket == socket && c.ready())
     }
+    #[cfg(feature = "local-compose")]
+    pub(crate) fn external_status(&self, id: &str, socket: Uuid) -> Result<(bool, Value)> {
+        let Some(link) = self
+            .connection(id)
+            .filter(|c| c.link.socket == socket && c.ready())
+        else {
+            return Ok((false, json!([])));
+        };
+        let state = link.live.lock().map_err(|_| CoreError::Internal)?;
+        let engines = state
+            .info
+            .as_ref()
+            .and_then(|i| i["cliAgents"]["engines"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok((true, Value::Array(engines)))
+    }
     pub fn online(&self, id: &str) -> bool {
         self.connection(id).is_some_and(|c| c.ready())
     }

@@ -36,6 +36,28 @@ use commands::CommandReply;
 pub use commands::register_commands;
 pub use worker::{JOBS, Workers};
 
+// The candidate can contain the library before the D27 migration. Keep
+// the real owner and DCP handlers, but never supply an empty source snapshot.
+struct AwaitingMemory;
+impl Services {
+    pub fn install(state: AppState, bound: Option<Self>) -> AppState {
+        match bound {
+            Some(services) => state.with_service(services),
+            None => state.with_service(AwaitingMemory),
+        }
+    }
+    fn resolve(state: &AppState) -> Result<std::sync::Arc<Self>> {
+        if state.optional_service::<AwaitingMemory>().is_some() {
+            return Err(CoreError::Legacy {
+                status: 503,
+                message: "D26 library / D27 memory 服务不可用".into(),
+                code: Some("domain_unavailable"),
+            });
+        }
+        state.service::<Self>()
+    }
+}
+
 pub struct Services {
     pub reader: Box<dyn Sources<PgRead>>,
     pub memory: Box<dyn MemoryWrite<PgWrite>>,
@@ -150,7 +172,7 @@ async fn read(
     if !matches!(ctx.principal(), Principal::User(_)) {
         return Err(CoreError::Forbidden.into());
     }
-    let svc = state.service::<Services>()?;
+    let svc = Services::resolve(&state)?;
     let mut tx = state.store()?.read(&ctx).await?;
     if path(&p) == "unknown" {
         let source = svc.reader.catalog(&mut tx).await?;
@@ -257,7 +279,7 @@ async fn detail(
     if !matches!(ctx.principal(), Principal::User(_)) {
         return Err(CoreError::Forbidden.into());
     }
-    let svc = state.service::<Services>()?;
+    let svc = Services::resolve(&state)?;
     let store = state.store()?;
     let mut tx = store.read(&ctx).await?;
     let inv = svc.read(&mut tx).await?;
@@ -301,7 +323,7 @@ async fn write(
     if !matches!(ctx.principal(), Principal::User(_)) {
         return Err(CoreError::Forbidden.into());
     }
-    let svc = state.service::<Services>()?;
+    let svc = Services::resolve(&state)?;
     let at = now(&state)?;
     let mut tx = state.store()?.write(&ctx, &fence).await?;
     let body = &input.value;
@@ -399,7 +421,7 @@ async fn lookup(
     if !matches!(ctx.principal(), Principal::User(_)) {
         return Err(CoreError::Forbidden.into());
     }
-    let svc = state.service::<Services>()?;
+    let svc = Services::resolve(&state)?;
     if path(&p) == "sources" {
         let id = string(&input.value["bookId"]);
         let mut tx = state.store()?.read(&ctx).await?;
@@ -640,7 +662,7 @@ pub async fn can_notify(
     bot: &str,
     source: &str,
 ) -> Result<bool> {
-    let svc = state.service::<Services>()?;
+    let svc = Services::resolve(state)?;
     let at = now(state)?;
     let mut tx = state.store()?.read(ctx).await?;
     let inv = svc.read(&mut tx).await?;

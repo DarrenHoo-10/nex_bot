@@ -1,0 +1,288 @@
+use super::{workspace::dependency, *};
+use core_domain::domains::{
+    attachments,
+    external_bots::{self as ext, Op, Response},
+    todos,
+};
+use std::time::SystemTime;
+
+pub trait LiveDevices: Send + Sync {
+    fn status(&self, id: &str, socket: Uuid) -> Result<(bool, Value)>;
+}
+
+impl groups::Reader<PgRead> for Workspace {
+    fn bot<'a>(&'a self, tx: &'a mut PgRead, id: &'a str) -> Pending<'a, groups::Bot> {
+        Box::pin(async move {
+            let (name, connection, external) = self.profile_row(tx, id).await?;
+            let book = tx.selection_book(Some(id)).await?;
+            let ready = book.status(&core_domain::domains::models::Bot {
+                id,
+                connection: connection.as_deref(),
+                external,
+            })["ready"]
+                == true;
+            Ok(groups::Bot {
+                name,
+                external,
+                ready,
+            })
+        })
+    }
+    fn joined<'a>(&'a self, tx: &'a mut PgRead, group: &'a str, bot: &'a str) -> Pending<'a, i64> {
+        Box::pin(tx.external_joined(group, bot))
+    }
+}
+impl GroupState for Workspace {
+    fn membership<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        group: &'a str,
+        bot: &'a str,
+        joined: Option<i64>,
+    ) -> Pending<'a, ()> {
+        Box::pin(tx.external_membership(group, bot, joined))
+    }
+    fn dispatch<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        group: &'a str,
+        op: &'static str,
+        info: Value,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move { tx.team_group_dispatch(group, op, &info).await })
+    }
+    fn erase<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: bool) -> Pending<'a, Vec<String>> {
+        Box::pin(async { Err(dependency("D27 group erasure")) })
+    }
+    fn cleanup<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
+        Box::pin(async { Err(dependency("D27 group cleanup")) })
+    }
+    fn public_prose(&self, content: &str) -> String {
+        core_domain::domains::teams::summary::public_prose(content)
+    }
+    fn mime(&self, bytes: &[u8]) -> Result<String> {
+        Ok(attachments::mime(bytes).into())
+    }
+    fn read_file(&self, name: &str, mime: &str, base64: &str) -> Result<Value> {
+        let file = ext::file_from_group(&json!({"name":name,"mime":mime,"data":base64}))?;
+        if let Some(image) = ext::file_read("", &file) {
+            return Ok(image);
+        }
+        let content = std::str::from_utf8(&file.bytes).map_err(|_| CoreError::Invalid)?;
+        Ok(json!({"name":name,"mime":mime,"text":ext::material(name,content)}))
+    }
+}
+
+impl Workspace {
+    async fn external_devices<M: Send>(
+        &self,
+        tx: &mut PgTx<M>,
+        filter: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let live = self.devices.get().ok_or(CoreError::MissingService)?;
+        let rows:Vec<(String,String,String,Option<Uuid>,bool)>=rows!(tx,"SELECT d.id,d.name,d.platform,d.connection,
+            EXISTS(SELECT FROM app.external_bots e JOIN app.bots b ON (b.wid,b.id)=(e.wid,e.bot_id)
+            WHERE e.wid=d.wid AND e.linked_device_id=d.id AND b.status='active' AND e.wake_status='active' AND e.wake_url<>'')
+            FROM app.devices d WHERE d.wid=app.current_wid() AND status='bound' AND workspace_id='personal'
+              AND owner_user_id='local-owner' AND ($1::text IS NULL OR d.id=$1) ORDER BY created_at,id",filter);
+        rows.into_iter().map(|(id,name,platform,socket,wakeable)|{
+            let (online,engines)=match socket{Some(s)=>live.status(&id,s)?,None=>(false,json!([]))};
+            Ok(json!({"id":id,"name":name,"platform":platform,"online":online,"wakeable":wakeable,"engines":engines}))
+        }).collect()
+    }
+}
+impl<M: Send> MailQueries<PgTx<M>> for Workspace {
+    fn device<'a>(&'a self, tx: &'a mut PgTx<M>, id: &'a str) -> Pending<'a, Option<ext::Device>> {
+        Box::pin(async move {
+            let Some(device) = self.external_devices(tx, Some(id)).await?.pop() else {
+                return Ok(None);
+            };
+            let (sessions,running,calls):(i64,i64,i64)=get!(tx,"SELECT count(*),count(*) FILTER(WHERE state IN ('running','waiting')),
+                (SELECT count(*) FROM app.device_calls WHERE device_id=$1 AND status IN ('delivered','running'))
+                FROM app.cli_agent_sessions WHERE device_id=$1 AND hidden=0",id).ok_or(CoreError::Internal)?;
+            Ok(Some(ext::Device {
+                online: device["online"] == true,
+                sessions,
+                running,
+                calls,
+            }))
+        })
+    }
+    fn resource<'a>(&'a self, tx: &'a mut PgTx<M>, r: ext::Resource<'a>) -> Pending<'a, Response> {
+        Box::pin(async move {
+            if !matches!(tx.context().principal(),Principal::ExternalBot(id) if id==&r.actor.id) {
+                return Err(CoreError::Forbidden);
+            }
+            let v = r.input;
+            let result = match r.operation {
+                Op::Todos | Op::Todo => {
+                    let single = r.operation == Op::Todo;
+                    let today = todos::today(SystemTime::now())?;
+                    let mut items = tx.todo_views(&today, single.then_some(r.object)).await?;
+                    if single {
+                        items
+                            .pop()
+                            .ok_or_else(|| todos::invalid("待办不存在或已删除"))?
+                    } else {
+                        let status = v["status"]
+                            .as_str()
+                            .unwrap_or("open")
+                            .trim()
+                            .to_ascii_lowercase();
+                        items.retain(|t| match status.as_str() {
+                            "all" => true,
+                            "open" | "" => t["status"] != "done",
+                            x => t["status"] == x,
+                        });
+                        let names: Vec<(String, String)> = rows!(
+                            tx,
+                            "SELECT id,name FROM app.bots WHERE wid=app.current_wid() AND owner_user_id='local-owner'"
+                        );
+                        let names: HashMap<_, _> = names.into_iter().collect();
+                        for t in &mut items {
+                            let who = t["owner"].as_str().ok_or(CoreError::Internal)?;
+                            t["ownerName"] = json!(if who == "me" {
+                                "我"
+                            } else {
+                                names.get(who).map_or(who, String::as_str)
+                            });
+                        }
+                        json!({"todos":items})
+                    }
+                }
+                Op::Secrets => {
+                    let mut list = tx
+                        .vault_list(v["query"].as_str().unwrap_or_default())
+                        .await?;
+                    json!({"items":list["items"].take()})
+                }
+                Op::Rename | Op::DeleteSecret => {
+                    core_domain::domains::vault::item_id(r.object)?;
+                    core_domain::domains::vault::version(&v["expectedVersion"])?;
+                    return Err(dependency("D16 external secret operation"));
+                }
+                Op::RequestSecret => {
+                    core_domain::domains::vault::scene(&v["scene"])?;
+                    return Err(dependency("D16 external card"));
+                }
+                Op::Devices => json!({"devices":self.external_devices(tx,None).await?}),
+                Op::Sessions | Op::Session => {
+                    let device = v["deviceId"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty());
+                    let devices = self.external_devices(tx, device).await?;
+                    let single = r.operation == Op::Session;
+                    let mut entries:Vec<(Value,i64)>=rows!(tx,"SELECT jsonb_build_object('key',s.key,'deviceId',s.device_id,'deviceName',coalesce(d.name,s.device_id),
+                       'engine',s.engine,'title',left(s.title,120),'cwd',s.cwd,'state',s.state,'lastActivityAt',s.last_activity_at),count(*) OVER()
+                       FROM app.cli_agent_sessions s JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id)
+                       WHERE s.wid=app.current_wid() AND s.hidden=0 AND NOT(s.key=ANY($1)) AND ($2::text IS NULL OR s.device_id=$2)
+                       AND ($3::text IS NULL OR s.key=$3) AND d.status='bound' AND d.owner_user_id='local-owner'
+                       ORDER BY s.last_activity_at DESC,s.key LIMIT 40",r.excluded_sessions,device,single.then_some(r.object));
+                    if single {
+                        if entries.is_empty() {
+                            return Err(ext::error(404, "NexAgent 会话不存在"));
+                        }
+                        return Err(dependency("D25 read_turns"));
+                    }
+                    let total = entries.first().map_or(0, |r| r.1);
+                    for (s, _) in &mut entries {
+                        s["online"] = json!(
+                            devices
+                                .iter()
+                                .any(|d| d["id"] == s["deviceId"] && d["online"] == true)
+                        )
+                    }
+                    json!({"sessions":entries.into_iter().map(|(v,_)|v).collect::<Vec<_>>(),"total":total,"devices":devices})
+                }
+                Op::Download | Op::ReadFile => {
+                    let row = tx
+                        .attachment(r.object)
+                        .await?
+                        .filter(|a| {
+                            a.file.bot_id == r.actor.id
+                                && a.session == format!("ext-bot:{}", r.actor.id)
+                        })
+                        .ok_or_else(|| attachments::bad("附件不存在或不可访问"))?;
+                    let crate::domains::attachments::Blob::Local(parts) =
+                        tx.attachment_blob(r.object).await?
+                    else {
+                        return Err(dependency("D14 external object"));
+                    };
+                    let mut data = String::new();
+                    for part in parts {
+                        data.push_str(&self.cipher.decrypt(&part)?)
+                    }
+                    let file = ext::file_from_group(
+                        &json!({"name":row.file.name,"mime":row.file.mime,"data":data}),
+                    )?;
+                    if file.bytes.len() as i64 != row.file.size {
+                        return Err(CoreError::Invalid);
+                    }
+                    if r.operation == Op::Download {
+                        return Ok(Response::File(file));
+                    }
+                    if let Some(image) = ext::file_read(r.object, &file) {
+                        image
+                    } else {
+                        json!({"name":file.name,"text":ext::material(&file.name,std::str::from_utf8(&file.bytes).map_err(|_|CoreError::Invalid)?)})
+                    }
+                }
+                Op::Books
+                | Op::Page
+                | Op::Toc
+                | Op::EditPage
+                | Op::NewPage
+                | Op::Search
+                | Op::NewBook => return Err(dependency("D26 library / D27 memory")),
+                Op::Memory
+                | Op::EditMemory
+                | Op::NewMemory
+                | Op::Memories
+                | Op::Recall
+                | Op::SaveMemory
+                | Op::Find => return Err(dependency("D27 memory")),
+                Op::Start | Op::SendCli | Op::Interrupt => {
+                    return Err(dependency("D25 confirmed delivery"));
+                }
+                _ => return Err(dependency("D22 external resource operation")),
+            };
+            Ok(Response::Json(result))
+        })
+    }
+    fn result<'a>(
+        &'a self,
+        _: &'a mut PgTx<M>,
+        _: &'a ext::Bot,
+        _: &'a str,
+    ) -> Pending<'a, Response> {
+        Box::pin(async { Err(dependency("D25 confirmed delivery receipt")) })
+    }
+}
+impl MailServices for Workspace {
+    fn directory<'a>(&'a self, _: &'a mut PgWrite, _: ext::Directory<'a>) -> Pending<'a, ()> {
+        Box::pin(async { Err(dependency("D02 external directory publication")) })
+    }
+    fn lifecycle<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: ext::Lifecycle<'a>,
+    ) -> Pending<'a, Option<ext::Created>> {
+        Box::pin(async { Err(dependency("D06 external lifecycle")) })
+    }
+    fn machine<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        digest: &'a str,
+    ) -> Pending<'a, Option<(String, String)>> {
+        Box::pin(async move {
+            sqlx::query_as("SELECT id,name FROM app.devices WHERE wid=app.current_wid() AND status='bound' AND owner_user_id='local-owner' AND machine_id=$1").bind(digest).fetch_optional(tx.connection()).await.map_err(db_error)
+        })
+    }
+    fn organizer(
+        &self,
+        _: ext::organizer::Domain,
+    ) -> Option<&dyn ext::organizer::Sources<PgWrite>> {
+        None
+    }
+}

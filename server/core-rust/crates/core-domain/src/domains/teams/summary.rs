@@ -338,3 +338,63 @@ mod tests {
         }
     }
 }
+
+/// D13 shows a worker's conclusion to other participants. Strip private
+/// terminal output before truncating so a partial key cannot survive the cut.
+pub fn public_prose(raw: &str) -> String {
+    static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?im)^[ \t]*(?:[$%] |PS [^>\n]*>).*|\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?::(?:claude|codex|agy|zcode|pi):[\w-]+)?|\b(?:claude|codex|agy|zcode|pi):[\w-]{8,}|\b(?:git|gh|npm|pnpm|npx|yarn|pip3?|curl|wget|sudo|ssh|scp|xcodebuild|kubectl|nex|bash|pwsh|sh|zsh|docker|node|python3?|cargo|cmd|powershell)[ \t]+[ -~]+"
+    ).expect("team privacy filter")
+    });
+    static PATH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r#"https?://[^\s)\]>"'，。；、）】]+|[^\s，。；、！？（）【】"'<>]*[/\\][^\s，。；、！？（）【】"'<>]*"#
+    ).expect("team path filter")
+    });
+    let mut prose = String::new();
+    let mut rest = raw;
+    while let Some(i) = rest.find(['`', '~']) {
+        prose.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let marker = if rest.starts_with("```") {
+            "```"
+        } else if rest.starts_with("~~~") {
+            "~~~"
+        } else {
+            prose.push(' ');
+            rest = &rest[1..];
+            continue;
+        };
+        rest = &rest[3..];
+        let Some((_, after)) = rest.split_once(marker) else {
+            rest = "";
+            break;
+        };
+        rest = after;
+    }
+    prose.push_str(rest);
+    let text = PRIVATE.replace_all(&prose, "");
+    let text = PATH.replace_all(&text, |m: &regex::Captures<'_>| {
+        let token = &m[0];
+        if token.starts_with("https://")
+            || token.starts_with("http://")
+            || token
+                .split('/')
+                .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            token.to_owned()
+        } else {
+            String::new()
+        }
+    });
+    text.trim().into()
+}
+
+#[test]
+fn public_report_does_not_expose_worker_terminal_or_session() {
+    let shown = public_prose(
+        "通过 9/10 https://example.org/pr/1\n```sh\ngit push origin main\n```\n/Users/test/app.rs C:\\work\\a.txt codex:123456789\nnex report --outcome succeeded",
+    );
+    assert_eq!(shown.trim(), "通过 9/10 https://example.org/pr/1");
+}

@@ -83,10 +83,30 @@ impl Updates for Unavailable {
 impl WakePort<PgRead> for Unavailable {
     fn info<'a>(
         &'a self,
-        _: &'a mut PgRead,
-        _: &'a [String],
+        tx: &'a mut PgRead,
+        ids: &'a [String],
     ) -> Pending<'a, HashMap<String, WakeInfo>> {
-        not_connected()
+        use core_wire::domains::devices::WakeState;
+        Box::pin(async move {
+            let mut linked = HashMap::new();
+            for id in ids {
+                if let Some(wake) = tx.external_device_wake_info(id).await? {
+                    linked.insert(
+                        id.clone(),
+                        WakeInfo {
+                            wakeable: wake.wakeable,
+                            wake_error: wake.wake_error,
+                            wake_state: match wake.wake_state {
+                                "waking" => WakeState::Waking,
+                                "failed" => WakeState::Failed,
+                                _ => WakeState::Idle,
+                            },
+                        },
+                    );
+                }
+            }
+            Ok(linked)
+        })
     }
     fn request<'a>(
         &'a self,

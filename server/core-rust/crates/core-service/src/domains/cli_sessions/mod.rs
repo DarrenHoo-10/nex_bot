@@ -35,6 +35,7 @@ mod stream;
 mod switch;
 mod tasks;
 mod team_adapter;
+mod team_binding;
 mod team_results;
 mod teams;
 pub use core_store::domains::cli_sessions::TeamReceipts;

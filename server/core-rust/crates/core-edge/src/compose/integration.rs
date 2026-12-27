@@ -384,10 +384,14 @@ async fn scenario(db: Database, end: End) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    db.seed(&db.other, &wctx,&wf,&format!("INSERT INTO app.bots(wid,id,name,owner_user_id,status) VALUES(app.current_wid(),'external','External fixture','local-owner','active');
+        INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id) VALUES(app.current_wid(),'external','local-owner','personal');
+        INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at) VALUES(app.current_wid(),'external','grok','{}',1,1)",
+        core_domain::legacy_digest::hash("nbext_fixture"))).await;
     let mut tx = gstore.write(&ctx, &f).await.unwrap();
     tx.register_resource(
         "ext",
-        &core_domain::legacy_digest::hash("fixture-ext"),
+        &core_domain::legacy_digest::hash("nbext_fixture"),
         &core_store::domains::identity::Resource {
             destination: RouteTarget {
                 wid: primary,
@@ -430,6 +434,8 @@ async fn scenario(db: Database, end: End) {
         workspace_core: "personal".into(),
         origin: origin.clone(),
         cipher: WorkspaceCipher::from_root(&root, None).unwrap(),
+        channel_keys: workspace::ChannelKeys::from_root(&root).unwrap(),
+        shared_feishu: None,
         files_key: WorkspaceCipher::from_root(&root, None).unwrap(),
         apple: None,
         collector: collector.as_ref().map(collector::Probe::client),
@@ -491,12 +497,17 @@ async fn scenario(db: Database, end: End) {
         404
     );
     let ext = get("/api/ext/v1/tasks/task1")
-        .bearer_auth("fixture-ext")
+        .bearer_auth("nbext_fixture")
         .send()
         .await
         .unwrap();
-    assert_eq!(ext.status(), 503);
-    assert!(ext.text().await.unwrap().contains("D22"));
+    assert_eq!(ext.status(), 404);
+    let me = get("/api/ext/v1/me")
+        .bearer_auth("nbext_fixture")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), 200);
     assert_eq!(
         get("/api/cli-agents/stream").send().await.unwrap().status(),
         401
@@ -632,15 +643,9 @@ async fn scenario(db: Database, end: End) {
     assert_eq!(denied.status(), 401);
     for (path, domain) in [
         ("/api/client/update", "D01"),
-        ("/api/cli-agents/stream", "D25"),
-        ("/api/cli-agents", "D25"),
-        ("/api/cli-agents/dirs", "D24"),
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),
-        ("/api/bots/collaborations", "D23"),
         ("/api/finance/channel", "D21"),
-        ("/api/jobs/detail", "D12"),
-        ("/api/routines/occurrence", "D11"),
     ] {
         let missing = get(path).bearer_auth(token).send().await.unwrap();
         assert_eq!(missing.status(), 503, "{path}");
@@ -653,6 +658,37 @@ async fn scenario(db: Database, end: End) {
         .unwrap();
     assert_eq!(accounts.status(), 200);
     assert_eq!(accounts.json::<Value>().await.unwrap(), json!([]));
+    for (path, status) in [
+        ("/api/cli-agents", 200),
+        ("/api/cli-agents/dirs", 400),
+        ("/api/bots/collaborations", 200),
+        ("/api/jobs/detail", 400),
+        ("/api/routines/occurrence", 400),
+    ] {
+        assert_eq!(
+            get(path).bearer_auth(token).send().await.unwrap().status(),
+            status,
+            "{path}"
+        );
+    }
+    for path in [
+        "/api/cancel",
+        "/api/resume",
+        "/api/todos/save",
+        "/api/jobs/input",
+    ] {
+        assert_eq!(
+            post(path)
+                .bearer_auth(token)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400,
+            "{path}"
+        );
+    }
     let supervision = get("/api/cli-agents/supervision")
         .bearer_auth(token)
         .send()
@@ -688,13 +724,14 @@ async fn scenario(db: Database, end: End) {
             403
         );
         let response = req().bearer_auth(token).send().await.unwrap();
-        if path == "/api/cli-agents/supervision" {
+        if matches!(path, "/api/cli-agents/supervision" | "/api/cli-agents/hide") {
             // A missing settings object reaches D25 validation after auth and CSRF.
             assert_eq!(response.status(), 400);
             assert!(response.json::<Value>().await.unwrap()["error"].is_string());
         } else {
-            assert_eq!(response.status(), 503, "{method} {path}");
-            assert!(response.text().await.unwrap().contains("D25"));
+            // The store verifies the run before looking up the retry receipt.
+            let expected = 404;
+            assert_eq!(response.status(), expected, "{method} {path}");
         }
     }
     for path in ["/api/node", "/api/node/reconcile"] {
@@ -720,20 +757,32 @@ async fn scenario(db: Database, end: End) {
         .unwrap(),
         0
     );
+    assert_eq!(
+        post("/api/groups/list")
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for path in ["/api/feishu/stickers/import", "/api/feishu/stickers/create"] {
+        let invalid = post(path)
+            .bearer_auth(token)
+            .json(&json!({"items":[null]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), 400, "{path}");
+    }
     for (path, domain) in [
-        ("/api/cancel", "D08"),
         ("/api/devices/clean-offline", "D04"),
         ("/api/cli-agents/attach", "D25"),
         ("/api/cli-agents/images", "D25"),
-        ("/api/feishu/stickers/import", "D19"),
-        ("/api/feishu/stickers/create", "D19"),
-        ("/api/resume", "D08"),
         ("/api/wecom/save", "D20"),
         ("/api/bots/lifecycle/preview", "D06"),
         ("/api/approvals", "D09"),
-        ("/api/todos/save", "D10"),
-        ("/api/jobs/input", "D12"),
-        ("/api/groups/list", "D13"),
         ("/api/connections/save", "D15"),
     ] {
         let missing = post(path)

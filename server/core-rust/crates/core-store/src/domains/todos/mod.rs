@@ -20,7 +20,11 @@ impl<M: Send> PgTx<M> {
         }
         self.todo_views(today, None).await
     }
-    async fn todo_views(&mut self, today: &str, id: Option<&str>) -> Result<Vec<Value>> {
+    pub(in crate::domains) async fn todo_views(
+        &mut self,
+        today: &str,
+        id: Option<&str>,
+    ) -> Result<Vec<Value>> {
         let rows: Vec<String> = sqlx::query_scalar(include_str!("list.sql"))
             .bind(self.context().wid())
             .bind(OWNER)
