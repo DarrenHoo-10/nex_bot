@@ -612,6 +612,14 @@ impl Platform for Node {
     fn pg_backup(&mut self, _: &Path, kind: &str, _: bool) -> Result<String> {
         Ok(digest(kind.as_bytes()))
     }
+    fn check_empty(&self, _: &State) -> Result<()> {
+        assert!(!self.primary && !self.public);
+        Ok(())
+    }
+    fn retire_target(&self, _: &State) -> Result<()> {
+        assert!(!self.primary && !self.public);
+        Ok(())
+    }
     fn prepare_pg(&mut self, _: &State) -> Result<()> {
         Ok(())
     }

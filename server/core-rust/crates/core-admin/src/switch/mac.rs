@@ -509,9 +509,10 @@ pub(super) mod tests {
             &node_bin.join("node"),
             &format!("#!/bin/sh\necho \"node:$*\" >> '{}'\n", ran.display()),
         );
+        let cut = Uuid::new_v4();
         for f in [
-            config.join("edge.json"),
-            config.join("workspace.json"),
+            config.join(format!("edge-{cut}.json")),
+            config.join(format!("workspace-{cut}.json")),
             legacy.join("config.json"),
             node_core.join("service.js"),
         ] {
@@ -533,7 +534,6 @@ pub(super) mod tests {
         let launcher = root.join("core-launch");
         write_exec(&launcher, &script);
 
-        let cut = Uuid::new_v4();
         let boot = Uuid::new_v4();
         let set_permit = |name: &str, body: &str| {
             let p = permits.join(name);

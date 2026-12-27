@@ -104,7 +104,7 @@ fn guidance(state: Option<&State>, failure: Option<Failure>) -> serde_json::Valu
                 "status",
                 "主区和所有旧账号已交给新入口。健康异常时先核实流量，切回须由人决定。",
             ),
-            Complete if s.switched && !s.preserved => (
+            Complete if s.needs_preservation() => (
                 "preserve",
                 "旧 Node 已接管主区和所有旧账号。PG 恢复后补做封存。",
             ),
@@ -239,7 +239,7 @@ fn status(host: &Local<'_>, s: &State) -> Option<Health> {
         json!({"guidance":guidance(Some(s),pg_error),"cleaner_logs":crate::site::diagnostics::paths(host.root,s.cut_id),"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
         "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,"pg_error":pg_error,
         "disk":capacity,"daily":latest,"backup_ms":s.backup_ms,"emergency":s.emergency,
-        "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
+        "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.needs_preservation(),"target_database":s.database_oid.map(|_| target::name(s.cut_id)), "database_oid":s.database_oid,
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
         "primary_window_ms":s.stopped_ms.map(|t|s.work_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t)),
         "public_window_ms":s.stopped_ms.map(|t|s.public_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t))})
@@ -269,6 +269,24 @@ fn accepted(h: &Health, returning: bool, accounts: usize) -> bool {
                 && h.postgres == Process::Healthy
         }
 }
+fn abandon(j: &mut Journal, s: &mut State) -> Result<()> {
+    if s.rollback_id.is_some()
+        || s.switched
+        || s.pg_touched
+        || !matches!(s.next, Step::Backup | Step::Preflight)
+    {
+        return Err(Failure::Stale);
+    }
+    let mut rejected = s.clone();
+    rejected.begin_return();
+    rejected.next = Step::Preserve;
+    rejected.phase = Phase::NodeActive;
+    rejected.returned_ms = Some(now());
+    j.append(&rejected)?;
+    *s = rejected;
+    Ok(())
+}
+
 fn command(action: Action, args: &[OsString]) -> Result<u8> {
     let [scope, value, flag, path, extra @ ..] = args else {
         return Err(Failure::Usage);
@@ -355,13 +373,40 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     }
     let (mut journal, mut s) = Journal::resume(&root)?;
     site.bind(&s)?;
+    let prepared;
+    if matches!(action, Cut | Backup)
+        && s.next == Step::Backup
+        && !s.pending
+        && s.rollback_id.is_none()
+    {
+        host.reconcile_jobs(&s)?;
+        prepared = match target::prepare(&root, &site, &mut journal, &mut s) {
+            Ok(bound) => bound,
+            Err(reason) => {
+                // A CREATE collision, failed migration, or interrupted allocation
+                // cannot be repaired by adopting a database on the next run.
+                if s.database_oid.is_none() && !matches!(reason, Failure::Locked | Failure::Journal)
+                {
+                    abandon(&mut journal, &mut s)?;
+                    s.preserved = true;
+                    s.next = Step::Complete;
+                    journal.append(&s)?;
+                }
+                return Err(reason);
+            }
+        };
+        host.site = &prepared;
+    }
+    if action == Cut && s.rollback_id.is_none() && s.database_oid.is_none() {
+        return Err(Failure::Stale);
+    }
     match action {
         Init | Status | ExportDrill => return Err(Failure::Usage),
         Next => {
             if s.rollback_id.is_none()
                 || s.phase != Phase::NodeActive
                 || s.exit() != 0
-                || (s.switched && !s.preserved)
+                || s.needs_preservation()
                 || !accepted(&host.health(&s)?, true)
             {
                 return Err(Failure::Stale);
@@ -391,7 +436,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             if action == Backup {
                 let stage = files::Temporary::dir(&location)?;
                 check.backup_hash = Some(site.inventory.snapshot(stage.path(), &s, "backup")?);
-                check.pg_backup = Some(site.postgres.dump(stage.path(), "postgres")?);
+                check.pg_backup = Some(host.site.postgres.dump(stage.path(), "postgres")?);
                 check.backup_ms = Some(now());
                 files::save(&stage.path().join("point.json"), &check)?;
                 std::fs::rename(stage.path(), &dir).map_err(|_| Failure::Disk)?;
@@ -416,7 +461,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         }
         Preserve => {
             if s.rollback_id.is_none()
-                || !s.switched
+                || (!s.switched && s.database_oid.is_none())
                 || s.pending
                 || s.next != Step::Complete
                 || !accepted(&host.health(&s)?, true)
@@ -426,8 +471,13 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             if !s.preserved {
                 let (total, free) = host.capacity()?;
                 site.inventory.budget.check(total, free)?;
-                host.switch_pg(&s, postgres::Change::Freeze)?;
-                host.pg_backup(&files::generation(&root, &s)?, "returned", false)?;
+                if s.pg_touched && s.pg_offline && !target::retained(host.site, &s)? {
+                    host.switch_pg(&s, postgres::Change::Freeze)?;
+                }
+                host.retire_target(&s)?;
+                if s.switched {
+                    host.pg_backup(&files::generation(&root, &s)?, "returned", false)?;
+                }
                 s.preserved = true;
                 journal.append(&s)?;
             }
@@ -450,6 +500,16 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         public_timeout_ms: site.public_timeout_ms,
     };
     let result = drive(&mut journal, &mut s, &mut driver);
+    if result.is_err_and(|err| !matches!(err, Failure::Locked | Failure::Stale | Failure::Journal))
+        && matches!(s.next, Step::Backup | Step::Preflight)
+        && s.database_oid.is_some()
+        && s.rollback_id.is_none()
+    {
+        // Nothing on Node was stopped. Close this cut without triggering a
+        // handback or attempting to import into the rejected database again.
+        abandon(&mut journal, &mut s)?;
+        drive(&mut journal, &mut s, &mut driver)?;
+    }
     let health = driver.platform.health(&s).ok();
     if may_escalate(&s) && result.is_err() {
         eprintln!(
@@ -480,7 +540,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"traffic":health.map(|h|h.traffic),
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
         "recorded_route":s.traffic(),"error":result.err(),"next_step":s.next,
-        "pg_preservation_pending":s.switched && s.rollback_id.is_some()&&!s.preserved,
+        "pg_preservation_pending":s.needs_preservation(),"target_database":s.database_oid.map(|_| target::name(s.cut_id)), "database_oid":s.database_oid,
         "guidance":guidance(Some(&s),result.err()),"cleaner_logs":crate::site::diagnostics::paths(&root,s.cut_id),"exit":code})
     );
     Ok(code)
@@ -553,5 +613,33 @@ mod tests {
         s.emergency = false;
         s.report_hash = Some(digest(b"verified"));
         assert!(guidance(Some(&s), None)["emergency_command"].is_null());
+    }
+
+    #[test]
+    fn failed_preflight_requires_retention_before_the_next_cut() {
+        let dir = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 1).unwrap();
+        s.next = Step::Preflight;
+        s.database_oid = Some(71);
+        s.intent();
+        let mut j = Journal::init(dir.path(), &s).unwrap();
+        abandon(&mut j, &mut s).unwrap();
+        assert_eq!(s.next, Step::Preserve);
+        assert!(s.needs_preservation() && !s.pg_touched && !s.switched);
+        assert_eq!(Journal::read(dir.path()).unwrap().database_oid, Some(71));
+        s.next = Step::Complete;
+        assert!(
+            guidance(Some(&s), None)["next_command"]
+                .as_str()
+                .unwrap()
+                .contains(" preserve ")
+        );
+        s.preserved = true;
+        assert!(
+            guidance(Some(&s), None)["next_command"]
+                .as_str()
+                .unwrap()
+                .contains(" next ")
+        );
     }
 }

@@ -119,3 +119,11 @@ cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结�
 - files 是关闭数据库且已处理 WAL 后的文件原始字节摘要，core、runtime、forget 分别对应 core.db、runtime.db、forget-journal.json。遗忘文件不存在时 forget 为 null。intents 为候选 deleted-workspaces 目录内每个标记的文件名（含 .json）到摘要的映射。不得再写数据库。
 - violations 为每种阻断问题的条数，两份报告都必须覆盖全部 required_checks 且全为零。cursor_base、privacy_base 是实测基数，cursor、privacy 是旧端重置后实际值。控制器自行读取原快照和候选的 sync_state、sync_events、sqlite_sequence，另验完整性和外键。
 - 非阻断提醒与逐表统计可写同一私有目录的 details.json。核对失败时不启动。本次目录作废，重新 rollback 重探 PG 后另建尝试。正式替换前后要核同一组 files，已记录原端启动时禁止再覆盖。
+
+## 新目标库和保留规则
+
+- 控制器只对固定安装根的专用 PG17 实例建库。安装器预先提供本机 peer 映射、control/grants.sql、current/bin/core-admin 和 current/migrations。管理命令切换到系统用户 _nex_pg，使用 nex_bootstrap，应用和导入器不接收管理连接。
+- 目标库名使用 nexbot_ 和切换号的 32 位小写十六进制串。首次分配始终从 template0 创建，默认不接受连接。只对创建成功的本轮库启用已安装的本地 peer 角色、迁移和授权。没有本轮回执就不接受已存在的库。安装器授权模板中的库名只在该轮的内存副本中替换。
+- 控制器、导入器与导出器从 control/site.json 读取同一目标。core-launch 按许可中的切换号选择 config/edge-{切换号}.json 和 config/workspace-{切换号}.json，保留原有配置模板。演练和正式切换的安装配置摘要相同，数据库身份按切换号、OID 和 PG 集群编号另行绑定。
+- 预检和导入前都在 REPEATABLE READ READ ONLY 事务中设置 row_security=off，拒绝任何导入批次、app 内的存量行、不可验证的数据源及已封存库。已开始导入的合法断点从对应导入步骤继续，不重做初始化。
+- 切回或停旧前的准备失败只保留旧库。封存前先核对身份和写权，撤销业务角色与导入角色的连接权和控制角色的写权限，强制默认只读并排空写连接。离线时把未完成的封存记入交接记录，重新联网后执行 preserve。封存未完成时禁止进入下一轮。

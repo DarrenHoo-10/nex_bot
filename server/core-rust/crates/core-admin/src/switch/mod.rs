@@ -13,6 +13,7 @@ pub mod protections;
 pub use protections::{ProtectionDir, ProtectionDirs};
 mod restore_check;
 pub(crate) mod return_check;
+pub(crate) mod target;
 pub use engine::*;
 pub use evidence::*;
 mod plan;
@@ -28,6 +29,7 @@ pub(crate) type Result<T> = std::result::Result<T, Failure>;
 pub enum Failure {
     Usage,
     InvalidConfig,
+    NotEmpty,
     Locked,
     Journal,
     Stale,

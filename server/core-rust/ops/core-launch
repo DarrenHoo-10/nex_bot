@@ -51,7 +51,7 @@ case "$role" in
         load_permit "$base/permits/first-cut"
         case "$mode/$role" in gateway/edge|workspace/edge|workspace/workspace) ;; *) exit 0 ;; esac
         export CORE_PERMIT_FILE="$permit"
-        export CORE_CONFIG_FILE="$base/config/$role.json"
+        export CORE_CONFIG_FILE="$base/config/$role-$cut.json"
         [ -f "$CORE_CONFIG_FILE" ] && [ ! -L "$CORE_CONFIG_FILE" ] || exit 0
         case "$(stat -f '%Lp' "$CORE_CONFIG_FILE")" in 400|600) ;; *) exit 0 ;; esac
         if [ "$role" = edge ]; then

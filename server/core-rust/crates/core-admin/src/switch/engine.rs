@@ -26,6 +26,8 @@ pub trait Platform {
     fn online_seals(&self, s: &State) -> Result<postgres::ScopedSeals>;
     fn capacity(&self) -> Result<(u64, u64)>;
     fn pg_backup(&mut self, dir: &Path, kind: &str, restore: bool) -> Result<String>;
+    fn check_empty(&self, s: &State) -> Result<()>;
+    fn retire_target(&self, s: &State) -> Result<()>;
     fn prepare_pg(&mut self, s: &State) -> Result<()>;
     fn analyze(&mut self, s: &State, public: bool, remaining_ms: u64) -> Result<Analysis>;
     fn switch_pg(&mut self, s: &State, change: Change) -> Result<()>;
@@ -133,12 +135,20 @@ impl<T: Platform> Driver for Engine<'_, T> {
         action!(self.platform.reconcile_jobs(s))?;
         match s.next {
             Backup => {
-                s.pg_system_id = Some(action!(self.platform.database_id())?);
+                let cluster = action!(self.platform.database_id())?;
+                if s.pg_system_id.is_some_and(|p| p != cluster) {
+                    return Err(Failure::Stale);
+                }
+                s.pg_system_id = Some(cluster);
                 s.expected_files = self.inventory.count(s)?;
                 self.budget(&dir)?;
                 s.backup_hash = Some(action!(self.inventory.snapshot(&dir, s, "backup"))?);
                 action!(backup::restore(&dir, s, true))?;
                 s.before_pg = Some(action!(self.platform.pg_backup(&dir, "before", true))?);
+            }
+            Preflight => {
+                action!(self.platform.check_empty(s))?;
+                self.confirm(s)?;
             }
             Snapshot => {
                 if Some(action!(self.platform.database_id())?) != s.pg_system_id {
@@ -292,10 +302,13 @@ impl<T: Platform> Driver for Engine<'_, T> {
             }
             Preserve => {
                 // A lost PG connection after Node takeover must not reopen Rust.
-                s.preserved = !s.switched
+                s.preserved = !s.needs_preservation()
                     || (!s.pg_offline
-                        && self.budget(&dir).is_ok()
-                        && action!(self.platform.pg_backup(&dir, "returned", false)).is_ok());
+                        && action!(self.platform.retire_target(s)).is_ok()
+                        && (!s.switched
+                            || self.budget(&dir).is_ok()
+                                && action!(self.platform.pg_backup(&dir, "returned", false))
+                                    .is_ok()));
             }
             Complete => return Err(Failure::Stale),
             _ => {

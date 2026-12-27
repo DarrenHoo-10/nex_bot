@@ -176,6 +176,7 @@ struct Operations {
     pg_data: PathBuf,
     issuer: String,
     primary_account: String,
+    #[serde(default)]
     accounts: BTreeMap<Uuid, String>,
     importer: Program,
     exporter: Program,
@@ -189,8 +190,26 @@ impl Operations {
         if files::hash(&path)? != site.operations_sha256 {
             return Err(Failure::Stale);
         }
-        let cfg: Self = files::json(&path)?;
+        let mut cfg: Self = files::json(&path)?;
         let inv = &site.inventory;
+        if cfg.accounts.is_empty() {
+            // New installers keep the approved directory names in site.json.
+            let base = cfg.data.join("account-workspaces");
+            for (wid, file) in &inv.accounts {
+                let folder = file.parent().ok_or(Failure::Isolation)?;
+                if folder.parent() != Some(base.as_path())
+                    || file.file_name() != Some("core.db".as_ref())
+                {
+                    return Err(Failure::Isolation);
+                }
+                let key = folder
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|key| valid_hash(key))
+                    .ok_or(Failure::Isolation)?;
+                cfg.accounts.insert(*wid, key.to_owned());
+            }
+        }
         if cfg.uid == 0
             || cfg.label.is_empty()
             || !cfg
@@ -269,6 +288,10 @@ impl Session<'_> {
           "edge":s.edge,"release":s.release,"batch_root":self.dir,"rollback_id":s.rollback_id,"epoch":s.epoch(),
           "step":s.next,"pg_system_id":s.pg_system_id,"primary_started":s.work_live_ms.is_some(),"snapshot":s.primary})
     }
+}
+
+pub(crate) fn approved_accounts(root: &Path, site: &Site) -> Result<BTreeMap<Uuid, String>> {
+    Ok(Operations::load(root, site)?.accounts)
 }
 
 pub(crate) fn export_directory(root: &Path, site: &Site) -> Result<PathBuf> {
@@ -390,12 +413,12 @@ mod tests {
         assert!(hook(Step::Complete, "perform").is_err());
     }
     #[test]
-    fn examples_declare_the_same_twelve_accounts_and_primary_files() {
+    fn examples_declare_the_same_accounts_and_primary_files() {
         let site: Site =
             serde_json::from_str(include_str!("../../../../ops/site.example.json")).unwrap();
         let ops: Operations =
             serde_json::from_str(include_str!("../../../../ops/operations.example.json")).unwrap();
-        assert_eq!(ops.accounts.len(), 12);
+        assert_eq!(ops.accounts.len(), site.inventory.accounts.len());
         assert!(ops.accounts.keys().eq(site.inventory.accounts.keys()));
         assert_eq!(site.inventory.main, ops.data.join("core.db"));
         assert_eq!(site.inventory.runtime, ops.data.join("runtime.db"));

@@ -70,7 +70,7 @@ impl Session<'_> {
             || h.public_writer != Traffic::Node
             || h.node_tasks != 0
             || h.permit_live
-            || h.other_accounts_healthy != 12
+            || h.other_accounts_healthy as usize != self.ops.accounts.len()
         {
             return Err(Failure::SingleWriter);
         }
@@ -316,7 +316,7 @@ impl Session<'_> {
             if let Ok(h) = self.inspect()
                 && h.traffic == traffic
                 && h.public_writer == traffic
-                && h.other_accounts_healthy == 12
+                && h.other_accounts_healthy as usize == self.ops.accounts.len()
                 && h.permit_live == (traffic == Traffic::Gateway)
                 && (if primary {
                     h.primary_writer == traffic

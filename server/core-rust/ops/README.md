@@ -42,6 +42,14 @@ sw=/Users/Shared/nexbot-local/ops/core-switch
 
 init 只初始化一次。backup 与 restore-check 可独立执行。保留最近五套核实过的日常备份，切前、手工及待核实点单独保留。磁盘按六项预算之外另留 10 GiB 或总盘 15% 的较高值。切回完成后用 preserve 补做 PG 封存，确认独立的新导入目标已就绪后才可用 next 生成新代次。
 
+### 每轮使用新库
+
+安装时的 nex_core 只提供初始配置。init 或 next 生成切换号后，首次 backup 或 cut 在交接锁下用 template0 建立 以 nexbot_ 为前缀、后接去掉连字符的完整切换号的数据库，由本机 PG 管理用户运行当前版本的全部迁移。控制器记录库的 OID、集群编号和切换号，更新 site.json 中的目标库，并为入口、工作区分别生成带切换号的服务配置。已存在同名库但没有创建回执时禁止接用。
+
+preflight 在只读快照里验证 control.import_batch 没有任何批次，并逐表确认 app 没有数据。准备写入前再查一次。只有同一切换号可以续做已登记的尝试。切换失败或切回后，旧目标库设为默认只读，撤掉各写入角色的连接权并断开残留连接，保留数据供核查。PG 不可用时先恢复旧服务，按 status 提示运行 preserve，完成后才可 next。不删除数据库，也不用清表恢复空库。
+
+status 的 target_database、database_oid 标识已登记的目标库。整理和核对各允许 15 分钟，解密探针允许 30 秒。故障时查看 cleaner_logs 中的私有日志路径。只记录固定步骤、计数、进度和错误码。
+
 ### 安装五分钟导出作业
 
 1. 在 operations.json 填入与 PG 作业 `-D` 一致的 pg_data（模板为 `/Users/Shared/nexbot-local/pg17`），在其外预建独立的 export_directory（0700），在两者之外保管单独随机生成的 32 字节二进制 export_key（0600）。用绝对路径，禁止软链接和复用业务密钥。将 exporter 固定到含 `export-return` 子命令的同版 core-admin 及其 SHA-256。

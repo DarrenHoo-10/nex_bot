@@ -73,6 +73,8 @@ pub struct State {
     #[serde(default)]
     pub pg_system_id: Option<i64>,
     #[serde(default)]
+    pub database_oid: Option<i64>,
+    #[serde(default)]
     pub expected_files: u64,
     pub phase: Phase,
     pub next: Step,
@@ -162,6 +164,7 @@ impl State {
             release,
             config_digest: None,
             pg_system_id: None,
+            database_oid: None,
             expected_files: 0,
             phase: Phase::NodeActive,
             next: Backup,
@@ -197,6 +200,11 @@ impl State {
     }
     pub(crate) fn periodic_export_allowed(&self) -> bool {
         self.switched && self.rollback_id.is_none() && !self.pg_offline && self.frozen_ms.is_none()
+    }
+    pub fn needs_preservation(&self) -> bool {
+        (self.switched || self.database_oid.is_some())
+            && self.rollback_id.is_some()
+            && !self.preserved
     }
     pub fn epoch(&self) -> u64 {
         self.cut_epoch + u64::from(self.rollback_id.is_some())

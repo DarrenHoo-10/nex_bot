@@ -1,0 +1,307 @@
+//! Only the local PG owner can allocate and retire databases. This module
+//! never accepts an operator-supplied database name or deletes a database.
+use super::*;
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const BASE: &str = "/Users/Shared/nexbot-local";
+const BIN: &str = "/opt/homebrew/opt/postgresql@17/bin";
+const OWNER: &str = "nex_bootstrap";
+const WRITERS: &str = "nex_edge,nex_workspace,nex_import_edge,nex_import_workspace,nex_shadow";
+
+pub(super) fn create_sql(cut: Uuid) -> String {
+    format!(
+        "CREATE DATABASE {} WITH TEMPLATE template0 ALLOW_CONNECTIONS false",
+        name(cut)
+    )
+}
+pub(super) fn restrict_sql(cut: Uuid) -> String {
+    let db = name(cut);
+    format!(
+        "REVOKE ALL ON DATABASE {db} FROM PUBLIC;
+             ALTER DATABASE {db} ALLOW_CONNECTIONS true;"
+    )
+}
+
+pub(super) fn archive_sql(cut: Uuid, oid: i64, system: i64) -> String {
+    let db = name(cut);
+    format!("BEGIN READ WRITE;
+        DO $check$ BEGIN
+            IF current_database()<>'{db}' OR (SELECT oid::bigint FROM pg_database WHERE datname=current_database())<>{oid}
+             OR (SELECT system_identifier FROM pg_control_system())<>{system}
+             OR EXISTS(SELECT FROM control.authority WHERE phase NOT IN ('FROZEN','HOLD','NODE_ACTIVE') OR owner_boot IS NOT NULL)
+            THEN RAISE EXCEPTION 'unconfirmed handoff'; END IF;
+        END $check$;
+        ALTER DATABASE {db} SET default_transaction_read_only=on;
+        REVOKE CONNECT,CREATE,TEMPORARY ON DATABASE {db} FROM PUBLIC,{WRITERS};
+        REVOKE UPDATE(phase,cut_id,cut_epoch,owner_boot) ON control.authority FROM nex_controller;
+        REVOKE DELETE ON control.lease FROM nex_controller;
+        REVOKE EXECUTE ON FUNCTION control.freeze(uuid,uuid,bigint) FROM nex_controller;
+        COMMIT;
+        SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity
+          WHERE datname=current_database() AND pid<>pg_backend_pid() AND backend_type='client backend'
+           AND usename NOT IN ('nex_return_reader','nex_backup');
+        DO $check$ BEGIN
+            IF EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()
+                AND backend_type='client backend' AND usename NOT IN ('nex_return_reader','nex_backup'))
+               OR EXISTS(SELECT FROM pg_roles WHERE rolname IN ('nex_edge','nex_workspace','nex_import_edge',
+                     'nex_import_workspace','nex_shadow') AND has_database_privilege(oid,current_database(),'CONNECT'))
+            THEN RAISE EXCEPTION 'target still writable'; END IF;
+        END $check$;")
+}
+
+fn safe_install(root: &Path, site: &Site) -> Result<()> {
+    let source = &site.postgres.source;
+    if !cfg!(target_os = "macos")
+        || root != Path::new(BASE).join("control")
+        || site.postgres.bin != Path::new(BIN)
+        || source.socket != Path::new(BASE).join("run/pg")
+        || source.port != 55432
+        || source.role != "nex_controller"
+    {
+        return Err(Failure::InvalidConfig);
+    }
+    Ok(())
+}
+
+fn run(tool: &str, args: &[&str], input: &str, limit: u64) -> Result<()> {
+    let mut child = Command::new("/usr/bin/sudo")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .args(["-n", "-u", "_nex_pg", "--", tool])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Failure::Process)?;
+    let mut stdin = child.stdin.take().ok_or(Failure::Process)?;
+    let bytes = input.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || stdin.write_all(&bytes));
+    let end = Instant::now() + Duration::from_secs(limit);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() || !writer.join().is_ok_and(|result| result.is_ok()) {
+                    return Err(Failure::Postgres);
+                }
+                return Ok(());
+            }
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Failure::Uncertain);
+            }
+        }
+    }
+}
+
+fn sql(db: &str, statement: &str) -> Result<()> {
+    if db != "postgres" && !managed(db) {
+        return Err(Failure::InvalidConfig);
+    }
+    run(
+        &format!("{BIN}/psql"),
+        &[
+            "-X",
+            "-w",
+            "-qAt",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            OWNER,
+            "-h",
+            "/Users/Shared/nexbot-local/run/pg",
+            "-p",
+            "55432",
+            "-d",
+            db,
+        ],
+        statement,
+        120,
+    )
+}
+
+// Extend only the installer's existing named peer mappings. Workload roles
+// cannot connect to the new database until its explicit CONNECT grants.
+pub(super) fn hba(original: &str, cut: Uuid) -> Result<String> {
+    let db = name(cut);
+    let mut rules = Vec::new();
+    for role in [
+        "nex_bootstrap",
+        "nex_controller",
+        "nex_return_reader",
+        "nex_backup",
+        "nex_edge",
+        "nex_workspace",
+        "nex_import_edge",
+        "nex_import_workspace",
+        "nex_shadow",
+    ] {
+        let pattern = if role == OWNER {
+            "postgres,nex_core"
+        } else {
+            "nex_core"
+        };
+        let expected = format!("local {pattern} {role} peer map=nex");
+        if !original.lines().any(|line| line == expected) {
+            return Err(Failure::InvalidConfig);
+        }
+        rules.push(format!("local {db} {role} peer map=nex"));
+    }
+    let generated = rules.join("\n") + "\n";
+    if original.starts_with(&generated) {
+        return Ok(original.to_string());
+    }
+    Ok(generated + original)
+}
+
+fn enable_peer(cut: Uuid) -> Result<()> {
+    let file = Path::new(BASE).join("config/pg17/pg_hba.conf");
+    files::private(&file, false)?;
+    let before = fs::read_to_string(&file).map_err(|_| Failure::Permission)?;
+    write_as(&file, &file, hba(&before, cut)?.as_bytes())?;
+    sql(
+        "postgres",
+        "DO $gate$ BEGIN IF EXISTS(SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL)
+        OR NOT pg_reload_conf() THEN RAISE EXCEPTION 'peer configuration'; END IF; END $gate$;",
+    )
+}
+
+// Reuse the installer's pinned grant plan. Only the three explicit database
+// references change. Do not rewrite identifiers embedded in user data.
+pub(super) fn grants(
+    plan: &str,
+    s: &State,
+    accounts: &std::collections::BTreeMap<Uuid, String>,
+) -> Result<String> {
+    let database = name(s.cut_id);
+    let mut out = plan.to_string();
+    for (needle, replacement) in [
+        (
+            "current_database() <> 'nex_core'",
+            format!("current_database() <> '{database}'"),
+        ),
+        (
+            "ON DATABASE nex_core FROM PUBLIC",
+            format!("ON DATABASE {database} FROM PUBLIC"),
+        ),
+        (
+            "ON DATABASE nex_core TO nex_controller",
+            format!("ON DATABASE {database} TO nex_controller"),
+        ),
+    ] {
+        if out.matches(needle).count() != 1 {
+            return Err(Failure::InvalidConfig);
+        }
+        out = out.replacen(needle, &replacement, 1);
+    }
+    if !out.contains(&s.wid.to_string())
+        || !out.contains(&s.edge.to_string())
+        || !out.trim_end().ends_with("COMMIT;")
+        || out.contains('\\')
+    {
+        return Err(Failure::InvalidConfig);
+    }
+    out.truncate(out.rfind("COMMIT;").ok_or(Failure::InvalidConfig)?);
+    for (wid, key) in accounts {
+        if !valid_hash(key) || wid.is_nil() || *wid == s.wid || *wid == s.edge {
+            return Err(Failure::Isolation);
+        }
+        out.push_str(&format!("INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id)
+            SELECT '{wid}','{key}','personal',public_core_id FROM control.workspace WHERE wid='{}';\n",s.wid));
+    }
+    out.push_str(
+        "ALTER ROLE nex_import_edge LOGIN;\nALTER ROLE nex_import_workspace LOGIN;\nCOMMIT;\n",
+    );
+    Ok(out)
+}
+
+pub(super) fn create(root: &Path, site: &Site, s: &State) -> Result<(i64, i64)> {
+    safe_install(root, site)?;
+    let db = name(s.cut_id);
+    if site.postgres.source.database != db || s.database_oid.is_some() || s.cut_id.is_nil() {
+        return Err(Failure::Stale);
+    }
+    let file = root.join("grants.sql");
+    files::private(&file, false)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file
+            .symlink_metadata()
+            .map_err(|_| Failure::Permission)?
+            .uid()
+            != 0
+        {
+            return Err(Failure::Permission);
+        }
+    }
+    let accounts = crate::site::approved_accounts(root, site)?;
+    let plan = grants(
+        &fs::read_to_string(&file).map_err(|_| Failure::Permission)?,
+        s,
+        &accounts,
+    )?;
+    let admin = format!("{BASE}/current/bin/core-admin");
+    let migrations = format!("{BASE}/current/migrations");
+    if !Path::new(&admin).is_file() || !Path::new(&migrations).is_dir() {
+        return Err(Failure::InvalidConfig);
+    }
+    // The owner connection is restricted to the fixed, managed cluster.
+    sql("postgres","DO $check$ BEGIN IF current_setting('server_version_num')::int/10000<>17
+          OR current_setting('data_directory')<>'/Users/Shared/nexbot-local/pg17' OR inet_server_addr() IS NOT NULL
+          THEN RAISE EXCEPTION 'unexpected PG cluster'; END IF; END $check$;")?;
+    // CREATE is deliberately unconditional. If it fails, even after a lost
+    // acknowledgement, no further command can mutate a pre-existing database.
+    sql("postgres", &format!("{};", create_sql(s.cut_id)))?;
+    let result = (|| {
+        enable_peer(s.cut_id)?;
+        sql("postgres", &restrict_sql(s.cut_id))?;
+        let url = format!(
+            "CORE_RUST_MIGRATION_DATABASE_URL=postgresql://{OWNER}@localhost:55432/{db}?host={BASE}/run/pg"
+        );
+        run(
+            "/usr/bin/env",
+            &[&url, &admin, "migrate", &migrations],
+            "",
+            900,
+        )?;
+        sql(&db, &plan)?;
+        postgres::run(async {
+            let pool = site.postgres.source.pool().await?;
+            identity(&pool, s.cut_id).await
+        })
+    })();
+    if result.is_err() {
+        // Only a successful CREATE in this invocation permits quarantining it.
+        sql(
+            "postgres",
+            &format!(
+                "ALTER DATABASE {db} SET default_transaction_read_only=on;
+        ALTER DATABASE {db} ALLOW_CONNECTIONS false;"
+            ),
+        )?;
+    }
+    result
+}
+
+pub(super) fn retire(root: &Path, site: &Site, s: &State) -> Result<()> {
+    safe_install(root, site)?;
+    let db = name(s.cut_id);
+    if s.rollback_id.is_none() || site.postgres.source.database != db {
+        return Err(Failure::Stale);
+    }
+    sql(
+        &db,
+        &archive_sql(
+            s.cut_id,
+            s.database_oid.ok_or(Failure::Stale)?,
+            s.pg_system_id.ok_or(Failure::Stale)?,
+        ),
+    )
+}

@@ -57,18 +57,32 @@ impl Site {
             || !valid_hash(&site.release)
             || !valid_hash(&site.supervisor_sha256)
             || site.wid == site.edge
-            || site.inventory.accounts.len() != 12
+            || (site.postgres.source.database != "nex_core"
+                && !target::managed(&site.postgres.source.database))
         {
             return Err(Failure::InvalidConfig);
         }
         Ok(site)
     }
     pub fn fingerprint(&self) -> Result<String> {
-        serde_json::to_vec(self)
+        // Each rehearsal and production run has a different database name.
+        // Bind the installed configuration here, and the physical database
+        // separately via the journaled cluster id, database OID and cut id.
+        let mut installed = self.clone();
+        if target::managed(&installed.postgres.source.database) {
+            installed.postgres.source.database = "nex_core".into();
+        }
+        serde_json::to_vec(&installed)
             .map(|data| digest(&data))
             .map_err(|_| Failure::InvalidConfig)
     }
     pub fn bind(&self, s: &State) -> Result<()> {
+        if s.database_oid.is_some()
+            && self.postgres.source.database != target::name(s.cut_id)
+            && !(s.next == Step::Backup && !s.pending)
+        {
+            return Err(Failure::Stale);
+        }
         if s.wid != self.wid
             || s.edge != self.edge
             || s.release != self.release
@@ -334,8 +348,18 @@ impl Platform for Local<'_> {
         }
         Ok(hash)
     }
+    fn check_empty(&self, s: &State) -> Result<()> {
+        run(async { target::empty(&self.site.postgres.source.pool().await?, s).await })
+    }
+    fn retire_target(&self, s: &State) -> Result<()> {
+        target::retire(self.root, self.site, s)
+    }
     fn prepare_pg(&mut self, s: &State) -> Result<()> {
-        run(async { postgres::prepare(&self.site.postgres.source.pool().await?, s).await })
+        run(async {
+            let pool = self.site.postgres.source.pool().await?;
+            target::empty(&pool, s).await?;
+            postgres::prepare(&pool, s).await
+        })
     }
     fn analyze(&mut self, s: &State, public: bool, remaining_ms: u64) -> Result<Analysis> {
         run(async {
@@ -349,7 +373,11 @@ impl Platform for Local<'_> {
     }
     fn switch_pg(&mut self, s: &State, change: postgres::Change) -> Result<()> {
         run(async {
-            postgres::transition(&self.site.postgres.source.pool().await?, s, change).await
+            let pool = self.site.postgres.source.pool().await?;
+            if s.database_oid.is_some() {
+                target::verify(&pool, s).await?;
+            }
+            postgres::transition(&pool, s, change).await
         })
     }
 }

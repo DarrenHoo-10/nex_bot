@@ -199,10 +199,9 @@ impl Inventory {
         Ok(self.sources(s, true)?.len() as u64)
     }
     fn sources(&self, s: &State, full: bool) -> Result<BTreeMap<String, &PathBuf>> {
-        if self.accounts.is_empty()
-            || [s.wid, s.edge, Uuid::nil()]
-                .iter()
-                .any(|id| self.accounts.contains_key(id))
+        if [s.wid, s.edge, Uuid::nil()]
+            .iter()
+            .any(|id| self.accounts.contains_key(id))
         {
             return Err(Failure::Isolation);
         }

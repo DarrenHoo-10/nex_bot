@@ -148,6 +148,11 @@ pub fn prepare_directory(
     at: i64,
     key: &Key,
 ) -> Result<Prepared> {
+    // Standalone callers have no proof that an empty inventory reflects a
+    // stopped service. Keep requiring an explicit list on this entry point.
+    if approved.is_empty() {
+        return Err(Error::Invalid);
+    }
     build_directory(out, primary, (legacy, approved), issuer, at, key, true)
 }
 
@@ -178,8 +183,7 @@ fn build_directory(
     let mut ids = BTreeSet::new();
     let inventory: BTreeSet<_> = approved.iter().copied().collect();
     let mut accounts = BTreeSet::new();
-    if approved.is_empty()
-        || approved.len() != legacy.len()
+    if approved.len() != legacy.len()
         || inventory.len() != approved.len()
         || legacy
             .iter()

@@ -175,10 +175,9 @@ impl Evidence {
         if matches!(
             s.next,
             Preflight | StartPublic | StartPrimary | Observe | StartNode
-        ) && (others.is_empty()
-            || [s.wid, s.edge, Uuid::nil()]
-                .iter()
-                .any(|w| others.contains(w))
+        ) && ([s.wid, s.edge, Uuid::nil()]
+            .iter()
+            .any(|w| others.contains(w))
             || &self.other_accounts != others)
         {
             return Err(Failure::Isolation);
@@ -428,7 +427,6 @@ impl DrillReport {
             || !valid_hash(supervisor_sha256)
             || state.config_digest.as_deref() != Some(expected_config_digest)
             || !valid_hash(expected_config_digest)
-            || accounts.is_empty()
             || !state.switched
             || state.rollback_id.is_none()
             || state.pending

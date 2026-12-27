@@ -206,6 +206,31 @@ CREATE TABLE deleted_subjects(issuer TEXT,subject TEXT,deleted_at INTEGER,PRIMAR
             prepare_directory(dir, &snapshots[0], sources, list, "issuer", 100, &key)
         };
         assert!(prepare(&out, &[], &[]).is_err());
+        let only_primary = out.join("only-primary");
+        std::fs::create_dir(&only_primary).unwrap();
+        let alone = super::directory::prepare_stopped_directory(
+            &only_primary,
+            &snapshots[0],
+            &[],
+            &[],
+            "issuer",
+            100,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(alone.counts.sessions, 0);
+        assert!(
+            super::directory::prepare_stopped_directory(
+                &only_primary,
+                &snapshots[0],
+                &snapshots[1..2],
+                &[],
+                "issuer",
+                100,
+                &key
+            )
+            .is_err()
+        );
         assert!(prepare(&out, &snapshots[1..12], &approved).is_err());
         assert!(prepare(&out, &snapshots[1..3], &[approved[0], approved[0]]).is_err());
         assert!(prepare(&out, &snapshots[1..2], &[(ids[1], &keys[2])]).is_err());

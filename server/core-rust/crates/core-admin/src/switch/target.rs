@@ -1,0 +1,186 @@
+//! A handoff always has a dedicated database. Its name is derived from
+//! the complete cut UUID. Only a receipt in the handoff journal authorizes
+//! resuming the same cut. Never adopt an existing database by name.
+use super::*;
+use host::Site;
+use sqlx::{Executor, PgPool};
+use std::fs;
+mod owner;
+#[cfg(test)]
+mod tests;
+
+pub(super) fn name(cut: Uuid) -> String {
+    format!("nexbot_{}", cut.simple())
+}
+pub(super) fn managed(db: &str) -> bool {
+    db.strip_prefix("nexbot_").is_some_and(|s| {
+        s.len() == 32
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+pub(super) async fn identity(pool: &PgPool, cut: Uuid) -> Result<(i64, i64)> {
+    let (db,oid,system):(String,i64,i64)=sqlx::query_as("SELECT current_database()::text,oid::bigint,
+        (SELECT system_identifier FROM pg_control_system()) FROM pg_database WHERE datname=current_database()")
+        .fetch_one(pool).await.map_err(postgres::pg)?;
+    if db != name(cut) || oid <= 0 || system == 0 {
+        return Err(Failure::Stale);
+    }
+    Ok((oid, system))
+}
+
+pub(super) async fn verify(pool: &PgPool, s: &State) -> Result<()> {
+    let (oid, pg) = identity(pool, s.cut_id).await?;
+    if s.database_oid != Some(oid) || s.pg_system_id != Some(pg) {
+        return Err(Failure::Stale);
+    }
+    Ok(())
+}
+
+// A tenant-scoped reader could see a false empty result. Force a read-only
+// snapshot with RLS filtering disabled and check physical rows, not estimates.
+pub(super) async fn empty(pool: &PgPool, s: &State) -> Result<()> {
+    verify(pool, s).await?;
+    let mut tx = pool.begin().await.map_err(postgres::pg)?;
+    tx.execute(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL row_security=off",
+    )
+    .await
+    .map_err(postgres::pg)?;
+    let clean: bool = sqlx::query_scalar(
+        "SELECT current_setting('default_transaction_read_only')='off'
+        AND NOT EXISTS(SELECT FROM control.import_batch)
+        AND NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+            WHERE n.nspname='app' AND c.relkind IN ('m','f'))",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(postgres::pg)?;
+    if !clean {
+        return Err(Failure::NotEmpty);
+    }
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%I.%I',n.nspname,c.relname)
+        FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid
+        WHERE n.nspname='app' AND c.relkind IN ('r','p') AND NOT c.relispartition ORDER BY 1",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(postgres::pg)?;
+    if tables.is_empty() {
+        return Err(Failure::NotEmpty);
+    }
+    for block in tables.chunks(32) {
+        let probes = block
+            .iter()
+            .map(|t| format!("EXISTS(SELECT FROM {t})"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if sqlx::query_scalar::<_, bool>(&format!("SELECT {probes}"))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(postgres::pg)?
+        {
+            return Err(Failure::NotEmpty);
+        }
+    }
+    tx.commit().await.map_err(postgres::pg)
+}
+
+fn write_as(dest: &Path, source: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = dest.parent().ok_or(Failure::Permission)?;
+    files::private(source, false)?;
+    if dest.try_exists().map_err(|_| Failure::Permission)? {
+        files::private(dest, false)?;
+        if fs::read(dest).map_err(|_| Failure::Permission)? == data {
+            return Ok(());
+        }
+        if dest != source {
+            return Err(Failure::Stale);
+        }
+    }
+    let stage = parent.join(Uuid::new_v4().to_string());
+    let _temp = files::Temporary::file(stage.clone());
+    let mut f = files::create(&stage)?;
+    f.write_all(data).map_err(|_| Failure::Disk)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, chown};
+        let meta = source.symlink_metadata().map_err(|_| Failure::Permission)?;
+        chown(&stage, Some(meta.uid()), Some(meta.gid())).map_err(|_| Failure::Permission)?;
+    }
+    files::full_sync(&f).map_err(|_| Failure::Disk)?;
+    drop(f);
+    fs::rename(&stage, dest).map_err(|_| Failure::Disk)?;
+    files::sync_dir(parent)
+}
+
+fn service_files(root: &Path, cut: Uuid) -> Result<()> {
+    let config = root.parent().ok_or(Failure::Permission)?.join("config");
+    for (role, login) in [("workspace", "nex_workspace"), ("edge", "nex_edge")] {
+        let path = config.join(format!("{role}.json"));
+        let mut value: serde_json::Value = files::json(&path)?;
+        if value["postgres"]["role"] != login || value["postgres"]["database"] != "nex_core" {
+            return Err(Failure::InvalidConfig);
+        }
+        value["postgres"]["database"] = serde_json::json!(name(cut));
+        let out = config.join(format!("{role}-{cut}.json"));
+        write_as(
+            &out,
+            &path,
+            &serde_json::to_vec(&value).map_err(|_| Failure::InvalidConfig)?,
+        )?;
+    }
+    Ok(())
+}
+
+// Called with the exclusive journal lock. The journal receipt is durable
+// before publishing any service configuration. A crash resumes publication.
+pub(super) fn prepare(root: &Path, site: &Site, j: &mut Journal, s: &mut State) -> Result<Site> {
+    if s.next != Step::Backup || s.pending || s.rollback_id.is_some() {
+        return Err(Failure::Stale);
+    }
+    let mut effective = site.clone();
+    effective.postgres.source.database = name(s.cut_id);
+    if s.database_oid.is_none() {
+        let (oid, pg) = owner::create(root, &effective, s)?;
+        let mut ready = s.clone();
+        ready.database_oid = Some(oid);
+        ready.pg_system_id = Some(pg);
+        j.append(&ready)?;
+        *s = ready;
+    }
+    postgres::run(async {
+        let pool = effective.postgres.source.pool().await?;
+        verify(&pool, s).await
+    })?;
+    service_files(root, s.cut_id)?;
+    if site.postgres.source.database != effective.postgres.source.database {
+        files::save(&root.join("site.json"), &effective)?;
+    }
+    effective.bind(s)?;
+    Ok(effective)
+}
+
+pub(super) fn retire(root: &Path, site: &Site, s: &State) -> Result<()> {
+    if s.database_oid.is_none() {
+        return Ok(());
+    }
+    owner::retire(root, site, s)
+}
+
+pub(super) fn retained(site: &Site, s: &State) -> Result<bool> {
+    if s.database_oid.is_none() {
+        return Ok(false);
+    }
+    postgres::run(async {
+        let pool = site.postgres.source.pool().await?;
+        verify(&pool, s).await?;
+        sqlx::query_scalar("SELECT current_setting('default_transaction_read_only')='on'")
+            .fetch_one(&pool)
+            .await
+            .map_err(postgres::pg)
+    })
+}
