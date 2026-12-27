@@ -1156,23 +1156,7 @@ impl Cleaner<PgWrite> for DomainCleaner {
                         .map_err(db_error)?;
                     None
                 }
-                CleanupOwner::D27 => {
-                    // Candidate M omits D27 tables. If D27 tables exist, fail closed
-                    // rather than falsely reporting that memory cleanup succeeded.
-                    let installed: bool = sqlx::query_scalar(
-                        "SELECT to_regclass('app.memory_documents') IS NOT NULL
-                             OR to_regclass('app.assistant_memories') IS NOT NULL
-                             OR to_regclass('app.workspace_memories') IS NOT NULL",
-                    )
-                    .fetch_one(tx.connection())
-                    .await
-                    .map_err(db_error)?;
-                    if installed {
-                        return Err(CoreError::MissingService);
-                    }
-                    None
-                }
-                CleanupOwner::D14 | CleanupOwner::D19 | CleanupOwner::D26 => {
+                CleanupOwner::D14 | CleanupOwner::D19 | CleanupOwner::D26 | CleanupOwner::D27 => {
                     return Err(CoreError::Invalid);
                 }
             };
@@ -1352,15 +1336,7 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .fetch_one(tx.connection())
                 .await
                 .map_err(db_error)?,
-                CleanupOwner::D27 => sqlx::query_scalar(
-                    "SELECT to_regclass('app.memory_documents') IS NULL
-                        AND to_regclass('app.assistant_memories') IS NULL
-                        AND to_regclass('app.workspace_memories') IS NULL",
-                )
-                .fetch_one(tx.connection())
-                .await
-                .map_err(db_error)?,
-                CleanupOwner::D14 | CleanupOwner::D19 | CleanupOwner::D26 => {
+                CleanupOwner::D14 | CleanupOwner::D19 | CleanupOwner::D26 | CleanupOwner::D27 => {
                     return Err(CoreError::Invalid);
                 }
             };

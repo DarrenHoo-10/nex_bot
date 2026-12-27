@@ -10,6 +10,7 @@ use core_store::{
         attachments::AttachmentLifecycle,
         bots::{Cleaners, DomainCleaner},
         feishu::FeishuCleanup,
+        library::LibraryCleanup,
     },
     postgres::PgWrite,
 };
@@ -63,11 +64,14 @@ pub(super) fn cleaners(links: Arc<adapters::Links>) -> Result<Cleaners> {
         if owner == bots::CleanupOwner::D19 {
             return FeishuCleanup::registration();
         }
+        if owner == bots::CleanupOwner::D26 {
+            return LibraryCleanup::registration();
+        }
         let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = match owner {
             bots::CleanupOwner::D14 => Arc::new(AttachmentLifecycle::new(links.clone())),
-            // D26 LibraryCleanup (from a0dd7a270) is not present on origin/feat/core-rust-g6c yet.
-            // Fail closed with a named error instead of pretending D26 cleanup completed.
-            bots::CleanupOwner::D26 => Arc::new(MissingCleaner("D26 LibraryCleanup")),
+            // D27 memory cleaner is not merged yet; fail closed with a named error
+            // instead of pretending memory cleanup completed.
+            bots::CleanupOwner::D27 => Arc::new(MissingCleaner("D27 memory")),
             other => Arc::new(DomainCleaner(other)),
         };
         (owner, cleaner)
@@ -346,8 +350,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retire_delete_resumes_across_takeover_and_fails_closed_on_missing_d26_library_cleanup()
+    async fn retire_delete_resumes_across_takeover_runs_d26_and_fails_closed_on_missing_d27_memory()
     {
+        struct TestNoopD27;
+        impl bots::Cleaner<PgWrite> for TestNoopD27 {
+            fn clean<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: bots::Cleanup<'a>,
+            ) -> bots::Pending<'a, bots::Page> {
+                Box::pin(async { Ok(bots::Page { next: None }) })
+            }
+            fn verify<'a>(
+                &'a self,
+                _: &'a mut PgWrite,
+                _: &'a str,
+                _: &'a str,
+            ) -> bots::Pending<'a, bool> {
+                Box::pin(async { Ok(true) })
+            }
+        }
+        fn test_cleaners_without_d27_block(links: Arc<adapters::Links>) -> Cleaners {
+            let mut owners = std::collections::BTreeSet::new();
+            let mut phase = bots::Phase::References;
+            loop {
+                owners.extend(phase.owners().iter().copied());
+                if phase == bots::Phase::Finish {
+                    break;
+                }
+                phase = bots::Phase::parse(phase.next()).unwrap();
+            }
+            Cleaners::new(owners.into_iter().map(|owner| {
+                if owner == bots::CleanupOwner::D19 {
+                    return FeishuCleanup::registration();
+                }
+                if owner == bots::CleanupOwner::D26 {
+                    return LibraryCleanup::registration();
+                }
+                let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = match owner {
+                    bots::CleanupOwner::D14 => Arc::new(AttachmentLifecycle::new(links.clone())),
+                    bots::CleanupOwner::D27 => Arc::new(TestNoopD27),
+                    other => Arc::new(DomainCleaner(other)),
+                };
+                (owner, cleaner)
+            }))
+            .unwrap()
+        }
+
         isolated(|db| async move {
             let store = db.store().await;
             let ctx = owner_ctx(db.wid).await;
@@ -402,8 +451,9 @@ mod tests {
                        (app.current_wid(),'f-conn','飞书','','http','feishu',1,1);
                      INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,brand,app_secret,bot_id,created_at)
                        VALUES(app.current_wid(),'f-conn','fa-1','feishu','sec','b-del',1);
-                     INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,bot_id,status,version,created_at,updated_at)
-                       VALUES(app.current_wid(),'kb-1','personal','local-owner','notes','笔记','描述','bot','b-del','active',1,1,1);"
+                     INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,bot_id,status,version,created_at,updated_at) VALUES
+                       (app.current_wid(),'kb-1','personal','local-owner','notes','笔记','描述','bot','b-del','active',1,1,1),
+                       (app.current_wid(),'kb-shared','personal','local-owner','shared','共享书','描述','workspace','b-del','active',1,1,1);"
                 ),
             )
             .await;
@@ -418,9 +468,29 @@ mod tests {
             assert_eq!(op.status, "cleaning");
             tx.commit().await.unwrap();
 
-            // Run 3 cleanup steps, then simulate crash/takeover by opening a fresh store + fence.
-            let cleaners1 = cleaners(links.clone()).unwrap();
-            for _ in 0..3 {
+            // 1. Production cleaners fail closed with named missing error on D27 memory
+            //    and keep the operation resumable ("cleaning") without pretending completion.
+            let prod_cleaners = cleaners(links.clone()).unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let work = tx.next_cleanup().await.unwrap().expect("in progress");
+            assert_eq!(
+                tx.clean_bot(&prod_cleaners, &work).await.err(),
+                Some(super::super::missing("D27 memory"))
+            );
+            drop(tx);
+            let still_cleaning = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .bot_operation("del-op-1", links.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(still_cleaning.status, "cleaning");
+
+            // 2. With D27 stubbed for test only, exercise resumable cleanup across a lease
+            //    takeover through registered D14 AttachmentLifecycle, D26 LibraryCleanup, and D19 FeishuCleanup.
+            let cleaners1 = test_cleaners_without_d27_block(links.clone());
+            for _ in 0..4 {
                 let mut tx = store.write(&ctx, &fence).await.unwrap();
                 let work = tx.next_cleanup().await.unwrap().expect("in progress");
                 tx.clean_bot(&cleaners1, &work).await.unwrap();
@@ -435,42 +505,56 @@ mod tests {
             let store2 = db.fresh_store().await;
             let fence2 = ctx.claim(&store2, &call()).await.unwrap();
             let links2 = build_links(&db, &store2).await;
-            let cleaners2 = cleaners(links2.clone()).unwrap();
-            let mut missing_err = None;
+            let cleaners2 = test_cleaners_without_d27_block(links2.clone());
             for _ in 0..40 {
                 let mut tx = store2.write(&ctx, &fence2).await.unwrap();
                 let Some(work) = tx.next_cleanup().await.unwrap() else {
                     break;
                 };
-                match tx.clean_bot(&cleaners2, &work).await {
-                    Ok(_) => {
-                        tx.commit().await.unwrap();
-                    }
-                    Err(e) => {
-                        missing_err = Some(e);
-                        break;
-                    }
-                }
+                tx.clean_bot(&cleaners2, &work).await.unwrap();
+                tx.commit().await.unwrap();
             }
-            assert_eq!(missing_err, Some(super::super::missing("D26 LibraryCleanup")));
 
-            // Operation remains resumable ("cleaning") rather than falsely completed;
-            // D14/Tasks/Messages finished cleanly while D26 kb_books stayed untouched.
-            let mid = store2.read(&ctx).await.unwrap().bot_operation("del-op-1", links2.as_ref()).await.unwrap();
-            assert_eq!(mid.status, "cleaning");
-            let (priv_exists, todo_att_bot, retained_rows, todo_bot, kb_status): (
+            let done = store2
+                .read(&ctx)
+                .await
+                .unwrap()
+                .bot_operation("del-op-1", links2.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(done.status, "completed");
+            type CleanupSummary = (
                 bool,
                 Option<String>,
                 i64,
                 Option<String>,
                 String,
-            ) = sqlx::query_as(
+                String,
+                String,
+                Option<String>,
+                bool,
+            );
+            let (
+                priv_exists,
+                todo_att_bot,
+                retained_rows,
+                todo_bot,
+                kb_status,
+                kb_title,
+                shared_status,
+                shared_bot,
+                feishu_exists,
+            ): CleanupSummary = sqlx::query_as(
                 "SELECT
                     EXISTS(SELECT FROM app.chat_attachments WHERE wid=$1 AND id='att-priv'),
                     (SELECT bot_id FROM app.chat_attachments WHERE wid=$1 AND id='att-todo'),
                     (SELECT count(*) FROM app.attachment_retained WHERE wid=$1 AND attachment_id='att-todo'),
                     (SELECT bot_id FROM app.todos WHERE wid=$1 AND id='todo-1'),
-                    (SELECT status FROM app.kb_books WHERE wid=$1 AND id='kb-1')",
+                    (SELECT status FROM app.kb_books WHERE wid=$1 AND id='kb-1'),
+                    (SELECT title FROM app.kb_books WHERE wid=$1 AND id='kb-1'),
+                    (SELECT status FROM app.kb_books WHERE wid=$1 AND id='kb-shared'),
+                    (SELECT bot_id FROM app.kb_books WHERE wid=$1 AND id='kb-shared'),
+                    EXISTS(SELECT FROM app.personal_feishu_apps WHERE wid=$1 AND bot_id='b-del')",
             )
             .bind(db.wid)
             .fetch_one(&db.admin)
@@ -480,27 +564,11 @@ mod tests {
             assert!(todo_att_bot.is_none());
             assert_eq!(retained_rows, 1);
             assert!(todo_bot.is_none());
-            assert_eq!(kb_status, "active");
-
-            // Registered D19 FeishuCleanup cleans personal_feishu_apps cleanly.
-            let (_, feishu) = FeishuCleanup::registration();
-            let mut tx = store2.write(&ctx, &fence2).await.unwrap();
-            tx.lock_workflow().await.unwrap();
-            let page = feishu
-                .clean(
-                    &mut tx,
-                    bots::Cleanup {
-                        operation: "del-op-1",
-                        bot: "b-del",
-                        phase: bots::Phase::Finish,
-                        cursor: "",
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(page.next.is_none());
-            assert!(feishu.verify(&mut tx, "del-op-1", "b-del").await.unwrap());
-            tx.commit().await.unwrap();
+            assert_eq!(kb_status, "deleted");
+            assert_eq!(kb_title, "[已遗忘]");
+            assert_eq!(shared_status, "active");
+            assert!(shared_bot.is_none());
+            assert!(!feishu_exists);
             let _ = std::fs::remove_dir_all(&dir);
         })
         .await;

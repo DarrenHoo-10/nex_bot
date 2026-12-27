@@ -295,10 +295,7 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/bots/lifecycle/execute",
         "/api/bots/lifecycle/recheck",
     ] {
-        map.insert(
-            (Method::POST, path),
-            "D06 lifecycle / D26 LibraryCleanup / D27 memory",
-        );
+        map.insert((Method::POST, path), "D06 lifecycle / D27 memory");
     }
     for path in [
         "/api/cli-agents/worktrees",
