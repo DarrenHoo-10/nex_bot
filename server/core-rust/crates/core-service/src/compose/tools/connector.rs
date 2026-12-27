@@ -134,13 +134,19 @@ async fn finance_audience(tx: &mut PgWrite, task: &str) -> Result<&'static str> 
         Err(_) => return Ok("public"),
     };
     Ok(match caller.source {
+        Source::Finance => {
+            if tx.finance_lineage_public(task).await? {
+                "public"
+            } else {
+                "private"
+            }
+        }
         Source::OwnerChat
         | Source::PrivateTopic
         | Source::ChannelOwner
         | Source::Job
         | Source::Routine
-        | Source::Delegated
-        | Source::Finance => "private",
+        | Source::Delegated => "private",
         Source::PublicTopic
         | Source::ChannelOther
         | Source::Group
@@ -931,6 +937,8 @@ mod tests {
                          VALUES(app.current_wid(),'sess-1','personal','local-owner','native-v1',9999999999999,NULL,1);
                      INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
                          VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+                         VALUES(app.current_wid(),'b1','local-owner',1);
                      INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at)
                          VALUES(app.current_wid(),'c1','b1','local-owner','personal','Main','open',1);
                      INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
@@ -1239,13 +1247,19 @@ mod tests {
                 )
                 .route(
                     "/api/v1/finance/tools/call",
-                    post(move |Json(body): Json<Value>| {
+                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
                         let calls = tc.clone();
                         async move {
                             calls.fetch_add(1, Ordering::SeqCst);
+                            let audience = headers
+                                .get("x-finance-audience")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
                             (
                                 axum::http::StatusCode::OK,
-                                json!({"ok": true, "op": body["operationId"]}).to_string(),
+                                json!({"ok": true, "op": body["operationId"], "audience": audience})
+                                    .to_string(),
                             )
                         }
                     }),
@@ -1326,12 +1340,29 @@ mod tests {
                          VALUES(app.current_wid(),'sess-fin','personal','local-owner','local',9999999999999,NULL,1);
                      INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
                          VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
-                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at)
-                         VALUES(app.current_wid(),'c1','b1','local-owner','personal','Finance','open',1);
-                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
-                         VALUES(app.current_wid(),'t-fin','b1','local-owner','c1','running',1,1,9999999999999,'sess-fin');
-                     INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
-                         VALUES(app.current_wid(),'t-fin','b1','owner','src-t-fin');
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+                         VALUES(app.current_wid(),'b1','local-owner',1);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at) VALUES
+                         (app.current_wid(),'c1','b1','local-owner','personal','Finance','open',1),
+                         (app.current_wid(),'c-pub','b1','local-owner','personal','PublicFinance','open',1),
+                         (app.current_wid(),'c-pub-child','b1','local-owner','personal','PublicFinanceChild','open',1),
+                         (app.current_wid(),'c-pub-job','b1','local-owner','personal','PublicFinanceJob','open',1);
+                     INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+                         VALUES(app.current_wid(),'c-pub','b1','public','{{}}',1);
+                     INSERT INTO app.agent_topic_children(wid,conversation_id,root_conversation_id)
+                         VALUES(app.current_wid(),'c-pub-child','c-pub');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id) VALUES
+                         (app.current_wid(),'t-fin','b1','local-owner','c1','running',1,1,9999999999999,'sess-fin'),
+                         (app.current_wid(),'t-fin-pub','b1','local-owner','c-pub','running',1,1,9999999999999,'sess-fin'),
+                         (app.current_wid(),'t-fin-pub-child','b1','local-owner','c-pub-child','running',1,1,9999999999999,'sess-fin'),
+                         (app.current_wid(),'t-fin-pub-job','b1','local-owner','c-pub-job','running',1,1,9999999999999,'sess-fin');
+                     INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
+                         VALUES(app.current_wid(),'job-pub','b1','c-pub-job','t-fin-pub','Job','{{}}','src-job-pub',1);
+                     INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES
+                         (app.current_wid(),'t-fin','b1','owner','src-t-fin'),
+                         (app.current_wid(),'t-fin-pub','b1','owner','src-t-fin-pub'),
+                         (app.current_wid(),'t-fin-pub-child','b1','owner','src-t-fin-pub-child'),
+                         (app.current_wid(),'t-fin-pub-job','b1','job','src-t-fin-pub-job');
                      INSERT INTO app.personal_connectors(wid,id,name,url,transport,provider,account,kind,enabled,version,credential,tools_json,created_at)
                          VALUES(app.current_wid(),'fin1','Stock','https://stock.example.com','http','mcp',NULL,'stock-finance',1,3,NULL,'[{{\"name\":\"quote\"}}]',1);
                      INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
@@ -1342,10 +1373,10 @@ mod tests {
             )
             .await;
 
-            let run_fin = |call_id: &str| {
+            let run_fin_for = |call_id: &str, task_id: &str| {
                 let op = Operation {
                     call_id: call_id.into(),
-                    task: "t-fin".into(),
+                    task: task_id.into(),
                     action: "connector.call".into(),
                     args: json!({"action":"connector.call","connectorId":"fin1","connectorVersion":3,"tool":"quote"})
                         .as_object()
@@ -1367,10 +1398,13 @@ mod tests {
                     send(call()).await.unwrap()
                 }
             };
+            let run_fin = |call_id: &str| run_fin_for(call_id, "t-fin");
 
-            // 1. Active finance session passes session/membership/binding + upstream verify.
+            // 1. Active finance session passes session/membership/binding + upstream verify
+            //    with private audience in a private chat.
             let Dispatch::Delivered(res) = run_fin("fin-ok-1").await else { panic!("expected delivered") };
             assert_eq!(res.outcome, ToolOutcome::Succeeded);
+            assert_eq!(res.result["structured"]["audience"], "private");
             assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
             assert!(
                 seen_sessions
@@ -1380,11 +1414,27 @@ mod tests {
                     .all(|s| s.as_deref() == Some("sess-fin"))
             );
 
+            // P1-2: Finance session inside a public topic, its child topic, or a job
+            // derived from it MUST always pass X-Finance-Audience: public.
+            for (cid, tid) in [
+                ("fin-pub-1", "t-fin-pub"),
+                ("fin-pub-child-1", "t-fin-pub-child"),
+                ("fin-pub-job-1", "t-fin-pub-job"),
+            ] {
+                let Dispatch::Delivered(res) = run_fin_for(cid, tid).await else {
+                    panic!("expected delivered for {tid}");
+                };
+                assert_eq!(res.outcome, ToolOutcome::Succeeded, "{tid}");
+                assert_eq!(res.result["structured"]["audience"], "public", "{tid}");
+            }
+            let baseline_calls = tools_calls.load(Ordering::SeqCst);
+            assert_eq!(baseline_calls, 4);
+
             // 2. Upstream Stock delegations/verify 401 rejects BEFORE tools/call.
             verify_reject.store(true, Ordering::SeqCst);
             let Dispatch::Delivered(res) = run_fin("fin-verify-401").await else { panic!("expected failed") };
             assert_eq!(res.outcome, ToolOutcome::Failed);
-            assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), baseline_calls);
             verify_reject.store(false, Ordering::SeqCst);
 
             // 3. Revoked user_sessions row rejects BEFORE tools/call.
@@ -1397,7 +1447,7 @@ mod tests {
             .await;
             let Dispatch::Delivered(res) = run_fin("fin-revoked").await else { panic!("expected failed") };
             assert_eq!(res.outcome, ToolOutcome::Failed);
-            assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), baseline_calls);
             db.seed(
                 &store,
                 &job,
@@ -1416,7 +1466,7 @@ mod tests {
             .await;
             let Dispatch::Delivered(res) = run_fin("fin-grant-mismatch").await else { panic!("expected failed") };
             assert_eq!(res.outcome, ToolOutcome::Failed);
-            assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), baseline_calls);
             db.seed(
                 &store,
                 &job,
@@ -1435,7 +1485,7 @@ mod tests {
             .await;
             let Dispatch::Delivered(res) = run_fin("fin-membership-revoked").await else { panic!("expected failed") };
             assert_eq!(res.outcome, ToolOutcome::Failed);
-            assert_eq!(tools_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(tools_calls.load(Ordering::SeqCst), baseline_calls);
 
             server.abort();
         })
