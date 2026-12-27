@@ -318,9 +318,6 @@ async fn fetch(
                 Err(_) | Ok(Err(CoreError::Timeout)) => return Err(error(400, "请求超时")),
                 Ok(Err(_)) => return Err(error(400, "请求失败")),
             };
-            let Some(loc) = res.location.as_deref().filter(|s| !s.is_empty()) else {
-                break (res, head);
-            };
             if !matches!(res.status, 301 | 302 | 303 | 307 | 308) {
                 break (res, head);
             }
@@ -331,6 +328,11 @@ async fn fetch(
             if run.stop.is_cancelled() {
                 return Err(incomplete());
             }
+            // Shutdown can race the response itself, including a 302
+            // whose Location header is absent or empty.
+            let Some(loc) = res.location.as_deref().filter(|s| !s.is_empty()) else {
+                break (res, head);
+            };
             let next = net::redirect(&url, loc, secret, hops, &mut v, res.status)?;
             addresses = tokio::select! {
                 biased;

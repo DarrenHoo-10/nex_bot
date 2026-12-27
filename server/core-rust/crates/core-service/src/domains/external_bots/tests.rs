@@ -566,6 +566,7 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
         cancel_in_dns: bool,
         fail_dns: bool,
         redirect: bool,
+        missing_location: bool,
         revoke: Option<Box<dyn Fn() -> Pending<'static, ()> + Send + Sync>>,
     }
     impl net::Transport for Stopping {
@@ -577,8 +578,8 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                         revoke().await?;
                     }
                 } else if self.redirect && self.calls.load(Ordering::SeqCst) > 0 {
-                    // The first HTTP response has arrived. A shutdown during
-                    // the next DNS lookup must preserve that response.
+                    // The intermediate 302 must never complete the fetch
+                    // when shutdown prevents the next DNS lookup.
                     self.stop.cancel();
                     return std::future::pending().await;
                 }
@@ -606,13 +607,13 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                 assert!(!self.stop.is_cancelled());
                 r.transmission.mark_sent();
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                if !self.redirect {
+                if !self.redirect || self.missing_location {
                     self.stop.cancel();
                 }
                 tokio::task::yield_now().await;
                 Ok(net::Received {
                     status: if self.redirect { 302 } else { 200 },
-                    location: self.redirect.then(|| "/next".into()),
+                    location: (self.redirect && !self.missing_location).then(|| "/next".into()),
                     content_type: "text/plain".into(),
                     text: "done".into(),
                     truncated: false,
@@ -620,12 +621,13 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
             })
         }
     }
-    for (fetch, redirect, revoke) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
-        (true, true, true),
+    for (fetch, redirect, revoke, missing_location) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, true, false, true),
+        (true, false, true, false),
+        (true, true, true, false),
     ] {
         isolated(move |db| async move {
             let db = Arc::new(db);
@@ -650,7 +652,7 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                 let stop = CancellationToken::new();
                 let state=AppState::new(CancellationToken::new(),Config{core_id:"fixture".into(),now:SystemTime::now},store.clone(),Arc::new(Owner(db.wid,actor.clone())))
                     .with_service(VaultKey::from_root(&[9;32],None).unwrap())
-                    .with_service(External{reader:Box::new(Fake::new(true)),port:Box::new(Fake::new(true)),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1,fail_dns,redirect,revoke: if revoke && stage==2 {
+                    .with_service(External{reader:Box::new(Fake::new(true)),port:Box::new(Fake::new(true)),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1,fail_dns,redirect,missing_location,revoke: if revoke && stage==2 {
                         let args=(db.clone(),store.clone(),ctx.clone(),fence.clone());
                         Some(Box::new(move || {
                             let (db,store,ctx,fence)=args.clone();
