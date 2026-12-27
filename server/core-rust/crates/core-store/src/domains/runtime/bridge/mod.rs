@@ -208,5 +208,7 @@ pub trait JobFacts<T>: Send + Sync {
 }
 mod mail;
 mod messages;
+mod organizers;
+pub use organizers::{BoundMail, OrganizerSources};
 mod review;
 pub use messages::{FileServices, MailQueries, MailServices, TodoServices};
