@@ -220,7 +220,7 @@ async fn stopped_device_exec_accepts_the_receipt_before_lease_expiry() {
         assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
         tx.commit().await.unwrap();
         let mut tx = d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted, 1);
         tx.commit().await.unwrap();
         let ok: bool = sqlx::query_scalar(
             "SELECT (SELECT state='sent' AND attempts=1 AND attempt_id=$1 FROM app.outbox)

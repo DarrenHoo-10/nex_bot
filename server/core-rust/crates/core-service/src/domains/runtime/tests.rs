@@ -638,13 +638,13 @@ async fn safe_retry_keeps_key_and_retention_keeps_active_evidence() {
         assert_eq!(d.store.register_result(&d.ctx,&d.fence,&prior).await,Err(CoreError::StaleFence));
         let mut tx=d.tx().await;
         tx.settle_tool_effect(&second,&op,Dispatch::Delivered(ToolResult{call_id:"call".into(),outcome:ToolOutcome::Succeeded,result:json!({"ok":true}),media:vec![]}),&Fake).await.unwrap();
-        assert_eq!(tx.prune_calls(&Fake,now()+40*DAY).await.unwrap(),0);
+        assert_eq!(tx.prune_calls(&Fake,now()+40*DAY).await.unwrap().completed,0);
         tx.commit().await.unwrap();
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.tasks SET ended_at=floor(extract(epoch FROM clock_timestamp())*1000)::bigint,status='succeeded' WHERE id='t';DELETE FROM app.pending_tool;
           UPDATE app.runtime_deliveries SET status='applied',runtime_entry_id='event',applied_at=200").await;
         let mut tx=d.tx().await;
-        assert_eq!(tx.prune_calls(&Fake,now()+8*DAY).await.unwrap(),1);
-        assert_eq!(tx.prune_calls(&Fake,now()+31*DAY).await.unwrap(),1);
+        assert_eq!(tx.prune_calls(&Fake,now()+8*DAY).await.unwrap().completed,1);
+        assert_eq!(tx.prune_calls(&Fake,now()+31*DAY).await.unwrap().completed,1);
         tx.commit().await.unwrap();
         assert!(d.tx().await.assert_run(&run).await.is_err());
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.retired_call_keys").fetch_one(&db.admin).await.unwrap();
@@ -708,7 +708,7 @@ async fn large_recovery_loads_only_the_certified_suffix() {
         assert_eq!(spec.history.events[0].event_id,"e9999");
         let mut tx=d.tx().await;
         let t=Instant::now();
-        assert_eq!(tx.prune_calls(&Fake,now()).await.unwrap(),0);
+        assert_eq!(tx.prune_calls(&Fake,now()).await.unwrap().completed,0);
         eprintln!("D08 empty retention batch {:?}",t.elapsed());
     }).await;
 }
@@ -858,7 +858,7 @@ async fn routine_repeat_and_user_stop_fence_the_active_generation() {
         tx.commit().await.unwrap();
         assert!(d.tx().await.finish_run(&run, &[], &Fake).await.is_err());
         let mut tx = d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted, 1);
         let work = || routines::Work {
             bot: "b",
             name: "定时任务",
@@ -1162,7 +1162,7 @@ async fn workflow_locks_task_transitions_before_inbox_and_releases_at_commit() {
             Err(CoreError::StaleFence)
         ));
         let mut tx = d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(), 1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted, 1);
         assert!(!available().await);
         tx.commit().await.unwrap();
         assert!(available().await);
@@ -1188,7 +1188,7 @@ async fn cancelling_unknown_mutation_detaches_pending_call_without_replay() {
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
         tx.control_task("t",false,&Local).await.unwrap();
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,1);
         tx.commit().await.unwrap();
         let row:(String,String,String,i64,i64)=sqlx::query_as("SELECT t.status,c.status,o.state,
           (SELECT count(*) FROM app.pending_tool),(SELECT count(*) FROM app.audit_records WHERE action='tool.closed_unknown')
@@ -1221,7 +1221,7 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
         sqlx::query("ALTER TABLE app.tasks ADD CONSTRAINT fixture_fail CHECK (id<>'t' OR status<>'cancelled')")
             .execute(&db.admin).await.unwrap();
         let mut tx=d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),2);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,2);
         tx.commit().await.unwrap();
         let rows:Vec<(String,String)>=sqlx::query_as("SELECT id,status FROM app.tasks ORDER BY id")
             .fetch_all(&db.admin).await.unwrap();
@@ -1230,11 +1230,11 @@ async fn one_stop_sql_failure_rolls_back_only_that_item_and_backs_off() {
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(failure.1,1);
         assert!(!failure.0.contains("fixture_fail"));
-        assert_eq!(d.tx().await.drain_stops(&Fake).await.unwrap(),0);
+        assert_eq!(d.tx().await.drain_stops(&Fake).await.unwrap().attempted,0);
         sqlx::query("ALTER TABLE app.tasks DROP CONSTRAINT fixture_fail").execute(&db.admin).await.unwrap();
         db.seed(&d.store,&d.ctx,&d.fence,"UPDATE app.runtime_batch_retry SET next_ms=0").await;
         let mut tx=d.tx().await;
-        assert_eq!(tx.drain_stops(&Fake).await.unwrap(),1);
+        assert_eq!(tx.drain_stops(&Fake).await.unwrap().attempted,1);
         tx.commit().await.unwrap();
         let remaining:i64=sqlx::query_scalar("SELECT count(*) FROM app.runtime_batch_retry").fetch_one(&db.admin).await.unwrap();
         assert_eq!(remaining,0);

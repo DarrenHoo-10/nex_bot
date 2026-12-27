@@ -16,7 +16,7 @@ use core_domain::{
 use core_runner::{Runner, supervisor::Supervisor};
 use core_store::{
     Store, WriteTx,
-    domains::runtime::{Ports, Reply, ToolReceipt, UsageReceipt},
+    domains::runtime::{BatchProgress, Ports, Reply, ToolReceipt, UsageReceipt},
     postgres::PgStore,
 };
 use core_wire::{public::LegacyResponse, runner::v1::*};
@@ -540,6 +540,21 @@ async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
     }
     Ok(Some(Instant::now() + Duration::from_secs(1)))
 }
+/// Full pages continue without relying on a broadcast. A budget spent
+/// waiting for locks or deferring every item must not spin on the writer.
+fn batch_delay(batches: &[BatchProgress], idle: Duration) -> Duration {
+    if !batches.iter().any(|batch| batch.more) {
+        idle
+    } else if batches
+        .iter()
+        .any(|batch| batch.more && batch.completed > 0)
+    {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
 pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: DISPATCH,
@@ -578,13 +593,8 @@ pub const JOBS: &[jobs::Job] = &[
                     tx = driver.store.write(&driver.ctx, &driver.fence).await?;
                 }
                 let stopped = tx.drain_stops(&*driver.engine.ports).await?;
-                let more = expired || stopped == 32 || tx.batch_full();
                 tx.commit().await?;
-                let delay = if more {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs(1)
-                };
+                let delay = batch_delay(&[expired, stopped], Duration::from_secs(1));
                 Ok(Some(Instant::now() + delay))
             })
         },
@@ -598,9 +608,10 @@ pub const JOBS: &[jobs::Job] = &[
             Box::pin(async move {
                 let driver = Driver::new(job).await?;
                 let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
-                tx.prune_calls(&*driver.engine.ports, now()).await?;
+                let batch = tx.prune_calls(&*driver.engine.ports, now()).await?;
                 tx.commit().await?;
-                Ok(Some(Instant::now() + Duration::from_secs(60)))
+                let delay = batch_delay(&[batch], Duration::from_secs(60));
+                Ok(Some(Instant::now() + delay))
             })
         },
     },

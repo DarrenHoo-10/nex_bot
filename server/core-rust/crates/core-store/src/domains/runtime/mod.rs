@@ -41,6 +41,7 @@ macro_rules! val {
 }
 
 mod batch;
+pub use batch::BatchProgress;
 mod effects;
 mod registration;
 pub use registration::{ToolReceipt, UsageReceipt};

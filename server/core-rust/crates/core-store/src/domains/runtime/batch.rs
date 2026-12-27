@@ -1,5 +1,28 @@
 use super::*;
 
+/// Every deferred item has a durable retry time. Only completed work is
+/// progress for immediate rescheduling, even when every item was tried.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchProgress {
+    pub attempted: u64,
+    pub completed: u64,
+    pub more: bool,
+}
+
+impl BatchProgress {
+    pub(super) fn new(more: bool) -> Self {
+        Self {
+            more,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn record(&mut self, completed: bool) {
+        self.attempted += 1;
+        self.completed += u64::from(completed);
+    }
+}
+
 impl PgWrite {
     /// Only a rolled-back item can be deferred. Losing the fence or failing
     /// to restore the transaction must abort the whole batch.
