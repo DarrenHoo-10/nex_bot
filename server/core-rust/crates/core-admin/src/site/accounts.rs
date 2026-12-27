@@ -12,7 +12,7 @@ pub(crate) fn legacy_id(key: &str) -> Uuid {
     uuid::Builder::from_custom_bytes(id).into_uuid()
 }
 
-fn directory(path: &Path, _uid: u32) -> Result<()> {
+pub(super) fn directory(path: &Path, _uid: u32) -> Result<()> {
     files::private(path, true)?;
     #[cfg(unix)]
     {
@@ -26,7 +26,14 @@ fn directory(path: &Path, _uid: u32) -> Result<()> {
 }
 
 fn readable(dir: &Path, _uid: u32) -> Result<()> {
-    directory(dir, _uid)?;
+    if dir
+        .parent()
+        .is_some_and(|p| p.ends_with("account-workspaces"))
+    {
+        files::live_directory(dir)?;
+    } else {
+        directory(dir, _uid)?;
+    }
     for name in ["core.db", "runtime.db"] {
         let file = dir.join(name);
         files::live_database(&file)?;
@@ -192,6 +199,14 @@ pub(super) fn publish(root: &Path, ops: &Operations, s: &State) -> Result<()> {
     directory(&legacy, ops.uid)?;
     let source = legacy.join("config.json");
     let mut config: Value = files::json(&source)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = source.symlink_metadata().map_err(|_| Failure::Permission)?;
+        if meta.uid() != ops.uid || meta.mode() & 0o7777 != 0o600 {
+            return Err(Failure::Permission);
+        }
+    }
     if s.prepared_accounts.is_none()
         || config["primaryWid"] != json!(s.wid)
         || config["primaryKey"] != ops.primary_account

@@ -68,11 +68,55 @@ fn safe_install(root: &Path, site: &Site) -> Result<()> {
     Ok(())
 }
 
-fn run(tool: &str, args: &[&str], input: &str, limit: u64) -> Result<()> {
-    let mut child = Command::new("/usr/bin/sudo")
+fn run(tool: &str, args: &[&str], input: &str, limit: Duration) -> Result<()> {
+    let tag = format!("cut-admin-{}", Uuid::new_v4().simple());
+    let result = run_tagged(tool, args, input, limit, &tag);
+    if matches!(result, Err(Failure::Uncertain)) {
+        // An interrupted local client may leave a server-side migration.
+        // Address only this invocation on the fixed bootstrap socket.
+        let cleanup=format!("SELECT pg_terminate_backend(pid,3000) FROM pg_stat_activity WHERE
+            usename=current_user AND application_name='{tag}' AND pid<>pg_backend_pid();
+            DO $verify$ BEGIN PERFORM pg_stat_clear_snapshot(); IF EXISTS(SELECT FROM pg_stat_activity WHERE usename=current_user AND application_name='{tag}')
+            THEN RAISE EXCEPTION 'owner command still active'; END IF; END $verify$;");
+        run_tagged(
+            &format!("{BIN}/psql"),
+            &[
+                "-X",
+                "-w",
+                "-qAt",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-U",
+                OWNER,
+                "-h",
+                "/Users/Shared/nexbot-local/run/pg",
+                "-p",
+                "55432",
+                "-d",
+                "postgres",
+            ],
+            &cleanup,
+            Duration::from_secs(8),
+            "cut-owner-cancel",
+        )?;
+    }
+    result
+}
+fn run_tagged(tool: &str, args: &[&str], input: &str, limit: Duration, tag: &str) -> Result<()> {
+    let mut cmd = Command::new("/usr/bin/sudo");
+    let shared = child::configure(&mut cmd);
+    let mut child = cmd
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .args(["-n", "-u", "_nex_pg", "--", tool])
+        .args([
+            "-n",
+            "-u",
+            "_nex_pg",
+            "--",
+            "/usr/bin/env",
+            &format!("PGAPPNAME={tag}"),
+            tool,
+        ])
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -82,7 +126,7 @@ fn run(tool: &str, args: &[&str], input: &str, limit: u64) -> Result<()> {
     let mut stdin = child.stdin.take().ok_or(Failure::Process)?;
     let bytes = input.as_bytes().to_vec();
     let writer = std::thread::spawn(move || stdin.write_all(&bytes));
-    let end = Instant::now() + Duration::from_secs(limit);
+    let end = Instant::now() + limit;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -93,8 +137,7 @@ fn run(tool: &str, args: &[&str], input: &str, limit: u64) -> Result<()> {
             }
             Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child::terminate(&mut child, shared);
                 return Err(Failure::Uncertain);
             }
         }
@@ -123,7 +166,7 @@ fn sql(db: &str, statement: &str) -> Result<()> {
             db,
         ],
         statement,
-        120,
+        limits::OWNER,
     )
 }
 
@@ -291,7 +334,7 @@ pub(super) fn create(
         "/usr/bin/env",
         &[&url, &admin, "migrate", &migrations],
         "",
-        900,
+        limits::MIGRATE,
     )?;
     sql(&db, &plan)?;
     postgres::run(async {

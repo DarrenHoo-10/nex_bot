@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 use uuid::Uuid;
 pub mod backup;
+pub(crate) mod child;
 mod engine;
 mod evidence;
 pub(crate) mod files;
 mod journal;
+pub(crate) mod limits;
 pub(crate) mod node_db;
 pub mod postgres;
 pub mod protections;
@@ -53,6 +55,7 @@ pub enum Failure {
     Uncertain,
     Window,
     Permission,
+    Desktop,
     Process,
     Postgres,
     Ledger,
@@ -61,7 +64,16 @@ pub enum Failure {
     GrantUncertain,
 }
 pub(crate) fn now() -> i64 {
-    (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+    // Anchor Unix milliseconds once for persistence across CLI invocations.
+    // The clock used for all later elapsed times in this process is monotonic.
+    static BASE: std::sync::OnceLock<(i64, std::time::Instant)> = std::sync::OnceLock::new();
+    let (unix, at) = BASE.get_or_init(|| {
+        (
+            (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64,
+            std::time::Instant::now(),
+        )
+    });
+    unix.saturating_add(i64::try_from(at.elapsed().as_millis()).unwrap_or(i64::MAX))
 }
 pub(crate) fn digest(data: &[u8]) -> String {
     use ring::digest::{SHA256, digest};

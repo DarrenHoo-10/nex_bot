@@ -51,7 +51,7 @@ impl Session<'_> {
             path: self.site.supervisor.clone(),
             sha256: self.site.supervisor_sha256.clone(),
         };
-        let reply = publisher.raw("admission", Some(&self.req.root), &Value::Null, 1024)?;
+        let reply = publisher.raw("admission", Some(&self.req.root), &self.context(), 1024)?;
         let answer: Answer = serde_json::from_slice(&reply).map_err(|_| Failure::Drill)?;
         if !answer.ok || answer.reason.is_some() || answer.run_id.is_some() {
             eprintln!("{}", json!({"admission":answer}));

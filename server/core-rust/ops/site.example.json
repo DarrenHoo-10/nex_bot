@@ -16,7 +16,7 @@
       "user": "_nex_work"
     }
   },
-  "public_timeout_ms": 60000,
+  "public_timeout_ms": 300000,
   "return_timeout_ms": 2100000,
   "inventory": {
     "main": "/Users/Shared/nexbot-local/source/core.db",

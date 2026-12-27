@@ -9,14 +9,14 @@ core-site 接收操作和步骤两个参数，核对 hooks 目录、脚本、同
 | 入口 | 操作 |
 |---|---|
 | inspect | status。取当前进程、8799 监听者、私有通道、真实 /health 和业务探针。不能从上条命令推断流量。 |
-| node-fence | capture 在撤销许可前记录 pid、进程组及后代。stop_node 整停用户作业，snapshot 复查停机证据。 |
+| node-fence | 先撤许可并禁用五个作业，capture 再记录 PID、进程组与后代。并行 bootout 后确认作业消失、进程退出，snapshot 复查证据。 |
 | evidence | preflight 收集四关，activate_public 和 activate_primary 分别核无旧写者或主区不可用，observe 核路由与副本。 |
 | import | import_public 和 import_primary 使用组 1 导入内核，按区核对批次及输入摘要。 |
 | traffic | start_public 验私有服务、入口、名单中每个旧账号及主区 503。start_primary 验两区可用。 |
 | offline | stop_all、prepare_candidate。现场核对停机，读取补充记录，调用离线整理和独立核验。 |
 | node-return | start_node 以原 GUI 作业正常启动同一版 Node。确认进程身份、写权和主区及其他账号应答。 |
 
-probe 只读。已完成返回 result=applied 和当次 Evidence。确认未启动或允许按同批次幂等续做时返回 result=absent、cut_id、epoch、step。perform 成功返回 true，控制器再次 probe 才可前进。无法判定时拒绝动作，修复后重跑同一命令。status 输出 Health。capture 只写本代的进程树清单。supplement 返回导出时间、切换号、切换代次和加密文件摘要，不输出业务正文。
+probe 只读。已完成返回 result=applied 和当次 Evidence。确认未启动或允许按同批次幂等续做时返回 result=absent、cut_id、epoch、step。perform 成功返回 true，控制器再次 probe 才可前进。无法判定时拒绝动作，修复后重跑同一命令。status 输出 Health。capture 确认禁启后合并本代的进程树清单。supplement 返回导出时间、切换号、切换代次和加密文件摘要，不输出业务正文。
 
 ### 隔离与恢复核对
 
@@ -24,6 +24,21 @@ probe 只读。已完成返回 result=applied 和当次 Evidence。确认未启�
 - 旧区每轮独占 legacy/cuts/<cut_id>/ 下的 config.json、legacy-directory.db、legacy.sock 和 keys。旧轮只读保留。入口使用同一轮套接字，仅有目录穿越和套接字读写权。WAL 验收见[跨用户检查](wal-check.md)。
 - inspect、observe 的 accounts 仅含本次需要健康的工作区。quarantined_accounts 使用同一映射格式，单独验证拒读写和目录保留，注销账号不进这两项。inspect 的 other_accounts_healthy 和 quarantined_accounts_denied 分别与两份名单长度精确核对。导入和整理仍用完整停稳名单。
 - 钩子失败返回 20，标准输出最多 4096 字节，只能有 error 字段，未知结构或超长输出按结果不明处理。账号故障报告工作区 UUID 和目录名前 12 位。
+
+## 停机与限时
+
+系统先写两份 hold 许可，禁用入口、主区、旧区、导出和原 GUI 作业，再采集进程。bootout 的返回码不作为退出证明。逐项复查作业、进程族、专属服务用户、旧端进程路径、8799、私有通道及数据目录句柄。旧区和旧 Node 共用 uid 501，其他桌面 Node 不纳入进程树。公共启动和观察时另查主区双库没有打开者。在线冻结完成后清退当前数据库的运行、入口、影子和导入角色连接，并查到零条。离线时额外等待 16 秒，再次确认停机。
+
+限时由 `switch/limits.rs` 统一给出。采样证据有效期 30 秒，同进程计时使用单调时钟，跨进程允许 5 秒回拨。旧区恢复 60 秒是提醒目标，5 分钟仍未恢复则切回。主区总窗口为 10 分钟，仅交权前判断。交权待确认或已完成时不能用旧窗口压缩重试时间。
+
+| 动作 | 子程序上限 | 外层钩子上限 |
+|---|---|---|
+| 预检 | 导入预检 300 秒，证据发布和准入各 120 秒 | 660 秒 |
+| 停机 | 排空 80 秒 | 在线 90 秒，离线 120 秒 |
+| 公共导入 | 300 秒 | 330 秒 |
+| 主区导入 | 560 秒 | 600 秒 |
+| 整理和核对 | 各 900 秒，解密探针 30 秒 | 2100 秒 |
+| 换入和启动 | 排空 80 秒，探针各 30 秒 | 600 秒 |
 
 ## 安装依赖与文件
 
@@ -52,7 +67,7 @@ cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结�
 | probes inspect | 另传 listener_pid 和 traffic。返回 switch/host.rs 的 Health。按发行版已有本地认证通道并行探测账号和主区，主区 503 对应 primary_writer=hold，验证许可、两端角色、未决数、作业和真实可用账号数。 |
 | probes observe | 核对错路由、双写、资源上限及冻结后的主库未被旧区打开，返回布尔值。 |
 | importer preflight | 校验 PG 外键与可独立激活能力、已登记的工作区目录、全量映射含共享飞书、数据格式与授权，返回布尔值。 |
-| importer public 或 primary | inputs 为有序路径，source_hash 是各文件 SHA-256 原始字节拼接后再算 SHA-256。通过组 1 Plan 按同批次恢复和核验，返回 switch/plan.rs 的 ImportProof。 |
+| importer public 或 primary | inputs 为有序路径，source_hash 是各文件 SHA-256 原始字节拼接后再算 SHA-256。通过组 1 Plan 按同批次恢复和核验，返回 switch/plan.rs 的 ImportProof。主区同时返回 prepared_hash 与 PG 批次核对，公共域禁止携带此字段。 |
 | exporter export-return | 固定到含 export-return 命令的 core-admin。执行时只传配置绝对路径。仅在退出 0 时接收 cut_id、cut_epoch、captured_ms、sha256 和 frozen，核对该结果所指密文的摘要。在线切回要求 frozen 为 true，旧记录缺字段时按 false。 |
 | cleaner sanitize | 提供停稳时的 accounts、candidate、report、logs、supplement（密文路径）、export（scope、directory、key_file、meta）、offline、emergency、exported_ms、legacy_directory。只在私有副本整理，写 report 文件，返回 true。 |
 | cleaner verify | 同样参数，逐条执行固定查询，外键与完整性、不可重现及不可重发、登录、密文、同步重置均通过才返回 true。只读，不可再写触发器。 |
@@ -89,7 +104,7 @@ cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结�
 
 整理与核对各限时 900 秒，解密探针 30 秒。外层为 B 段的整理、核对和复验保留 35 分钟，旧配置低于此值时以此为准。换入并启动限时 10 分钟。超时停止整组，候选作废，重跑 rollback 重新探测并新建目录。
 
-三个动作仅接收 core-admin 认可的固定步骤、错误码和每 5 秒的进度行，追加到控制目录 logs/<动作>-<切换号>.log（0600）。停住和 status 时查看 cleaner_logs。额外标准错误、业务原文和密钥不写入日志。子进程退出 0 时 stdout 只能是 JSON 布尔值，false 表示报告中有必须拦截的问题。非零退出视为程序错误。
+私有日志总量每个文件上限 1 MiB，超出后继续排空管道。三个动作仅接收 core-admin 认可的固定步骤、错误码和每 5 秒的进度行，追加到控制目录 logs/<动作>-<切换号>.log（0600）。停住和 status 时查看 cleaner_logs。额外标准错误、业务原文和密钥不写入日志。子进程退出 0 时 stdout 只能是 JSON 布尔值，false 表示报告中有必须拦截的问题。非零退出视为程序错误。
 
 两次调用共用一份新尝试目录。动作 sanitize 写入 candidate/report.json，再由 verify 只读检查并写 candidate/verify.json。stdin 的 report 是本次须写的绝对路径。每次需返回退出码 0、stdout 的 JSON 布尔值 true 和对应的 0600 报告。其他结果均不得启动。报告是 UTF-8 JSON，唯一结构如下，示意字符串须换为实际 UUID 或 64 位小写 SHA-256。控制器把完整 input 和 required_checks 一起传入，两次报告均须逐项核实 input。禁止在报告中带用户正文、原始标识或本机路径。
 

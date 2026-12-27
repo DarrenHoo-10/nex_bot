@@ -402,6 +402,7 @@ impl Node {
             batch: s.cut_id,
             snapshot: s.primary.clone().unwrap(),
             source_hash: backup::source_hash(&dir, s, public).unwrap(),
+            prepared_hash: (!public).then(|| digest(b"prepared workspace")),
             tables: 3,
             verified_tables: 3,
             sealed: true,
@@ -425,7 +426,7 @@ impl Node {
                 loaded_jobs: 0,
                 listeners: 0,
                 open_files: 0,
-                disabled_jobs: 4,
+                disabled_jobs: 5,
             }),
             installed: s.candidate.clone(),
             audit: Some(Audit {

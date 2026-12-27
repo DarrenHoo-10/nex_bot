@@ -47,14 +47,7 @@ struct Program {
     path: PathBuf,
     sha256: String,
 }
-pub(crate) fn program_timeout(action: &str) -> Duration {
-    Duration::from_secs(match action {
-        "sanitize" | "verify" => 900,
-        "primary" => 560,
-        "admission" => host::ADMISSION_SECONDS,
-        _ => 30,
-    })
-}
+pub(crate) use limits::program as program_timeout;
 impl Program {
     fn verify(&self) -> Result<()> {
         if !self.path.is_absolute()
@@ -90,7 +83,9 @@ impl Program {
             Vec::new()
         };
         let log = diagnostics::open(action, input)?;
-        let mut child = Command::new(&self.path)
+        let mut cmd = Command::new(&self.path);
+        let shared = child::configure(&mut cmd);
+        let mut child = cmd
             .arg(action)
             .args(config)
             .env_clear()
@@ -131,8 +126,7 @@ impl Program {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(15)),
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child::terminate(&mut child, shared);
                     return Err(Failure::Uncertain);
                 }
             }
@@ -140,14 +134,23 @@ impl Program {
         if let Some(logged) = logged {
             logged
                 .recv_timeout(end.saturating_duration_since(Instant::now()))
-                .map_err(|_| Failure::Uncertain)??;
+                .map_err(|_| {
+                    child::terminate(&mut child, shared);
+                    Failure::Uncertain
+                })??;
         }
         if !status.success() {
+            if !shared {
+                child::terminate(&mut child, false);
+            }
             return Err(Failure::Process);
         }
         let (read, out) = rx
             .recv_timeout(end.saturating_duration_since(Instant::now()))
-            .map_err(|_| Failure::Uncertain)?;
+            .map_err(|_| {
+                child::terminate(&mut child, shared);
+                Failure::Uncertain
+            })?;
         if read.map_err(|_| Failure::Process)? as u64 > limit {
             return Err(Failure::Process);
         }
@@ -216,7 +219,8 @@ impl Operations {
         {
             return Err(Failure::InvalidConfig);
         }
-        files::private(&cfg.data, true)?;
+        accounts::directory(&cfg.data, cfg.uid)?;
+        accounts::directory(&cfg.data.join("account-workspaces"), cfg.uid)?;
         cfg.cleaner_js.verify()?;
         Ok(cfg)
     }
@@ -416,6 +420,7 @@ fn entry(args: &[OsString]) -> ExitCode {
             println!("{value}");
             ExitCode::SUCCESS
         }
+        Err(Failure::Desktop) => ExitCode::from(21),
         Err(e) => {
             println!("{}", json!({"error":e}));
             ExitCode::from(20)
@@ -466,7 +471,7 @@ mod tests {
             site.inventory.forget_journal,
             ops.data.join("forget-journal.json")
         );
-        assert_eq!(site.public_timeout_ms, 60_000);
+        assert_eq!(site.public_timeout_ms, limits::PUBLIC_MS);
         let pg = include_str!("../../../../ops/launchd/cn.nexorai.core.pg17.plist");
         assert!(pg.contains(&format!("<string>{}</string>", ops.pg_data.display())));
         let schedule = include_str!("../../../../ops/launchd/cn.nexorai.core.export.plist");

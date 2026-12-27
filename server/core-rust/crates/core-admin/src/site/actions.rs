@@ -85,7 +85,7 @@ impl Session<'_> {
         if report.cut_id != s.cut_id
             || report.epoch != s.epoch()
             || report.release != s.release
-            || !(0..=60_000).contains(&now().saturating_sub(report.observed_ms))
+            || !limits::fresh(report.observed_ms)
         {
             return Err(Failure::Stale);
         }
@@ -315,8 +315,8 @@ impl Session<'_> {
         if !apply {
             return Ok(false);
         }
-        self.stop_gui()?;
-        let deadline = Instant::now() + Duration::from_secs(7);
+        self.unload_jobs()?;
+        let deadline = Instant::now() + limits::DRAIN;
         while !self.stopped()? {
             if Instant::now() >= deadline {
                 return Err(Failure::Uncertain);
@@ -383,7 +383,7 @@ impl Session<'_> {
                 loaded_jobs: 0,
                 listeners: 0,
                 open_files: 0,
-                disabled_jobs: 4,
+                disabled_jobs: 5,
             });
             proof.facts.extend([
                 PermitRevoked,
@@ -430,7 +430,7 @@ impl Session<'_> {
                 proof.facts.extend([LegacyPrimaryUnchanged, NoRedline]);
             }
             StopAll if s.pg_offline => {
-                std::thread::sleep(Duration::from_secs(16));
+                std::thread::sleep(limits::LEASE);
                 if !self.stopped()? {
                     return Err(Failure::SingleWriter);
                 }

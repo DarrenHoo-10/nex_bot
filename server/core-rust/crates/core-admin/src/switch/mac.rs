@@ -9,6 +9,7 @@ const PREFIX: &str = "/Users/Shared/nexbot-local";
 const EDGE: &str = "cn.nexorai.core.edge";
 const WORK: &str = "cn.nexorai.core.workspace";
 const NODE: &str = "cn.nexorai.core.legacy";
+const EXPORT: &str = "cn.nexorai.core.export";
 const DB: &str = "cn.nexorai.core.pg17";
 
 fn ctl(args: &[&str]) -> Result<bool> {
@@ -41,6 +42,10 @@ fn ensure(label: &str) -> Result<()> {
         if !ctl(&["bootstrap", "system", &path])? && !ctl(&["print", &id])? {
             return Err(Failure::Process);
         }
+    }
+    // An idle StartInterval job must not be run again on every reconciliation.
+    if label == EXPORT {
+        return Ok(());
     }
     // A boot-blocked RunAtLoad job may still be registered after a reboot.
     // A kickstart without -k does not terminate an already running service.
@@ -79,12 +84,7 @@ fn wait_unloaded(
 trait LaunchOps {
     fn ensure(&mut self, label: &str) -> Result<()>;
     fn stop(&mut self, label: &str) -> Result<()>;
-    fn stop_all(&mut self) -> Result<()> {
-        let a = self.stop(WORK);
-        let b = self.stop(EDGE);
-        let c = self.stop(NODE);
-        a.and(b).and(c)
-    }
+    fn disable_all(&mut self) -> Result<()>;
     fn write_permit(&mut self, s: &State, mode: &str, name: &str) -> Result<bool>;
 }
 
@@ -98,16 +98,17 @@ impl LaunchOps for MacOps {
     fn stop(&mut self, label: &str) -> Result<()> {
         stop(label, self.deadline)
     }
-    fn stop_all(&mut self) -> Result<()> {
-        let deadline = self.deadline;
-        std::thread::scope(|scope| {
-            let jobs = [WORK, EDGE, NODE].map(|id| scope.spawn(move || stop(id, deadline)));
-            let mut result = Ok(());
-            for job in jobs {
-                result = result.and(job.join().map_err(|_| Failure::Process)?);
-            }
-            result
-        })
+    fn disable_all(&mut self) -> Result<()> {
+        // The GUI job is disabled in the same hook that takes the final PID
+        // snapshot. No bootout is issued before all five disables are observed.
+        let mut ok = true;
+        for label in [WORK, EDGE, NODE, EXPORT] {
+            ok &= ctl(&["disable", &format!("system/{label}")])?;
+        }
+        if !ok {
+            return Err(Failure::Process);
+        }
+        Ok(())
     }
     fn write_permit(&mut self, s: &State, mode: &str, name: &str) -> Result<bool> {
         let path = Path::new(PREFIX).join("permits");
@@ -172,12 +173,13 @@ fn grant(ops: &mut impl LaunchOps, s: &State, mode: &str) -> Result<()> {
 }
 fn reconcile_with(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
     match s.next {
-        Step::Backup
-        | Step::Preflight
-        | Step::Snapshot
-        | Step::ImportPublic
-        | Step::AnalyzePublic
-        | Step::ActivatePublic => ops.ensure(DB),
+        Step::Backup | Step::Preflight => {
+            ops.ensure(DB)?;
+            ops.ensure(EXPORT)
+        }
+        Step::Snapshot | Step::ImportPublic | Step::AnalyzePublic | Step::ActivatePublic => {
+            ops.ensure(DB)
+        }
         Step::ImportPrimary
         | Step::AnalyzePrimary
         | Step::ActivatePrimary
@@ -192,6 +194,7 @@ fn reconcile_with(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
             let main = matches!(s.next, Step::StartPrimary | Step::Observe | Step::Archive);
             grant(ops, s, if main { "workspace" } else { "gateway" })?;
             ops.ensure(EDGE)?;
+            ops.ensure(EXPORT)?;
             if main {
                 ops.ensure(WORK)?;
             }
@@ -202,7 +205,8 @@ fn reconcile_with(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
             ops.write_permit(s, "legacy-only", "node-mode")?;
             ops.ensure(NODE)?;
             grant(ops, s, "gateway")?;
-            ops.ensure(EDGE)
+            ops.ensure(EDGE)?;
+            ops.ensure(EXPORT)
         }
         Step::StartPrimary
         | Step::ImportPrimary
@@ -213,7 +217,7 @@ fn reconcile_with(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
         Step::StopNode | Step::StopAll => {
             let revoke = grant(ops, s, "hold");
             let private = ops.write_permit(s, "hold", "node-mode");
-            revoke.and(private).and(ops.stop_all())
+            revoke.and(private).and(ops.disable_all())
         }
         _ => Ok(()),
     }
@@ -240,6 +244,7 @@ pub(super) mod tests {
     enum Event {
         Ensure(String),
         Stop(String),
+        Disable(String),
         Permit(String, String),
     }
 
@@ -299,6 +304,18 @@ pub(super) mod tests {
                 return Err(Failure::Process);
             }
             Ok(())
+        }
+        fn disable_all(&mut self) -> Result<()> {
+            for id in [WORK, EDGE, NODE, EXPORT] {
+                drill::point();
+                self.events.push(Event::Disable(id.into()));
+                drill::point();
+            }
+            if self.fail_stop.is_some() {
+                Err(Failure::Process)
+            } else {
+                Ok(())
+            }
         }
         fn write_permit(&mut self, s: &State, mode: &str, name: &str) -> Result<bool> {
             let content = format!(
@@ -409,6 +426,7 @@ pub(super) mod tests {
                 Event::Ensure(NODE.into()),
                 Event::Permit("first-cut".into(), "gateway".into()),
                 Event::Ensure(EDGE.into()),
+                Event::Ensure(EXPORT.into()),
             ]
         );
         assert_eq!(
@@ -608,7 +626,19 @@ pub(super) mod tests {
         assert!(launch_allows(&ops.permits, "edge", ops.host_boot).is_some());
         ops.fail_stop = Some(NODE);
         s.begin_return();
+        ops.events.clear();
         assert!(reconcile_with(&mut ops, &s).is_err());
+        assert_eq!(
+            ops.events,
+            vec![
+                Event::Permit("first-cut".into(), "hold".into()),
+                Event::Permit("node-mode".into(), "hold".into()),
+                Event::Disable(WORK.into()),
+                Event::Disable(EDGE.into()),
+                Event::Disable(NODE.into()),
+                Event::Disable(EXPORT.into())
+            ]
+        );
         assert_eq!(launch_allows(&ops.permits, "legacy", ops.host_boot), None);
     }
 }

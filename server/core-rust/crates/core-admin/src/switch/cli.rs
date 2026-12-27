@@ -133,6 +133,9 @@ fn guidance(state: Option<&State>, failure: Option<Failure>) -> serde_json::Valu
     if matches!(failure, Some(Failure::Permission | Failure::InvalidConfig)) {
         help["before_retry"] = json!("先修复权限或配置，再运行下一条命令。");
     }
+    if failure == Some(Failure::Desktop) {
+        help["before_retry"] = json!("请先登录桌面，再运行下一条命令。");
+    }
     if let Some(Failure::AccountDirectory {
         wid,
         key_prefix,

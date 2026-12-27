@@ -28,7 +28,7 @@ pub struct Site {
     pub return_timeout_ms: i64,
 }
 fn return_limit() -> i64 {
-    35 * 60 * 1000
+    limits::PREPARE_MS
 }
 impl Site {
     pub fn load(root: &Path) -> Result<Self> {
@@ -54,7 +54,11 @@ impl Site {
         // over a later cut and must not be copied into its active configuration.
         site.inventory = site.inventory.for_accounts(&Accounts::new())?;
         site.protection.validate()?;
-        if !(1..=60_000).contains(&site.public_timeout_ms)
+        // Older installations recorded the 60-second service target here.
+        if site.public_timeout_ms == limits::SERVICE_GOAL_MS {
+            site.public_timeout_ms = limits::PUBLIC_MS;
+        }
+        if !(1..=limits::PUBLIC_MS).contains(&site.public_timeout_ms)
             || !(1_000..=2_100_000).contains(&site.return_timeout_ms)
             || !valid_hash(&site.operations_sha256)
             || !valid_hash(&site.release)
@@ -162,42 +166,13 @@ enum Observation {
 }
 
 pub(crate) const ADMISSION_SECONDS: u64 = 120;
-
 pub(crate) fn hook_timeout(
     verb: &str,
     s: &State,
-    public_timeout_ms: i64,
-    return_timeout_ms: i64,
+    _public_timeout_ms: i64,
+    _return_timeout_ms: i64,
 ) -> Duration {
-    let limit = match (verb, s.next) {
-        ("perform", Step::ImportPrimary) => 570_000,
-        ("perform", Step::ImportPublic) => 30_000,
-        // Two 900s cleaner processes plus controller-side verification.
-        ("perform", Step::PrepareCandidate) => return_timeout_ms.max(return_limit()),
-        ("perform", Step::StartNode) => 600_000,
-        ("probe" | "perform", Step::Preflight) => 450_000 + ADMISSION_SECONDS as i64 * 1_000,
-        ("supplement", Step::PrepareCandidate) => 60_000,
-        (_, Step::StopAll) if s.pg_offline => 20_000,
-        (_, Step::StartNode | Step::StartPublic | Step::StartPrimary) => 15_000,
-        _ => 10_000,
-    };
-    // Admission checks the window before StartPrimary. A lost acknowledgement
-    // must not reduce the health probe of a live workspace to one millisecond.
-    if verb == "status" || matches!(s.next, Step::StartPrimary | Step::ActivatePrimary) {
-        return Duration::from_millis(limit as u64);
-    }
-    let remain = match s.stopped_ms {
-        Some(start) if s.rollback_id.is_none() && s.work_live_ms.is_none() => {
-            let budget = if s.public_live_ms.is_none() {
-                public_timeout_ms
-            } else {
-                600_000
-            };
-            budget.saturating_sub(now().saturating_sub(start))
-        }
-        _ => limit,
-    };
-    Duration::from_millis(remain.clamp(1, limit) as u64)
+    limits::hook(verb, s.next, s.pg_offline)
 }
 
 fn hook_failure(bytes: &[u8]) -> Failure {
@@ -215,10 +190,7 @@ fn hook_failure(bytes: &[u8]) -> Failure {
 impl Local<'_> {
     pub fn health(&self, s: &State) -> Result<Health> {
         let h: Health = self.call("status", s)?;
-        if h.cut_id != s.cut_id
-            || h.epoch != s.epoch()
-            || !(0..=10_000).contains(&now().saturating_sub(h.observed_ms))
-        {
+        if h.cut_id != s.cut_id || h.epoch != s.epoch() || !limits::fresh(h.observed_ms) {
             return Err(Failure::Stale);
         }
         Ok(h)
@@ -266,12 +238,15 @@ impl Local<'_> {
             .args([verb, step.as_str().ok_or(Failure::InvalidConfig)?])
             .env_clear()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("NEX_SWITCH_HOOK_GROUP", "1")
             .current_dir(self.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| Failure::Process)?;
+        let diagnostics = child.stderr.take().ok_or(Failure::Process)?;
+        std::thread::spawn(move || crate::site::diagnostics::forward(diagnostics));
         let timeout = hook_timeout(
             verb,
             s,
@@ -313,6 +288,7 @@ impl Local<'_> {
                     }
                     return Err(fail("exit"));
                 }
+                Ok(Some(status)) if status.code() == Some(21) => return Err(Failure::Desktop),
                 Ok(Some(_)) => {
                     terminate(&mut child);
                     return Err(fail("exit"));
@@ -336,16 +312,8 @@ impl Local<'_> {
         serde_json::from_slice(&data).map_err(|_| fail("json"))
     }
 }
-fn terminate(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let _ = Command::new("/bin/kill")
-            .env_clear()
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+fn terminate(process: &mut std::process::Child) {
+    child::terminate(process, false)
 }
 impl Platform for Local<'_> {
     fn database_id(&self) -> Result<i64> {
@@ -357,14 +325,15 @@ impl Platform for Local<'_> {
         })
     }
     fn reconcile_jobs(&mut self, s: &State) -> Result<()> {
-        if matches!(s.next, Step::StopAll | Step::StopNode) && !self.call::<bool>("capture", s)? {
-            return Err(Failure::Uncertain);
-        }
         if s.next == Step::StartPublic {
             crate::site::live_accounts(self.root, self.site, s)?;
             crate::site::legacy_config(self.root, self.site, s)?;
         }
-        mac::reconcile(s)
+        mac::reconcile(s)?;
+        if matches!(s.next, Step::StopAll | Step::StopNode) && !self.call::<bool>("capture", s)? {
+            return Err(Failure::Uncertain);
+        }
+        Ok(())
     }
     fn probe(&mut self, s: &State) -> Result<Option<Evidence>> {
         match self.call("probe", s)? {
@@ -449,7 +418,11 @@ impl Platform for Local<'_> {
             if s.database_oid.is_some() {
                 target::verify(&pool, s).await?;
             }
-            postgres::transition(&pool, s, change).await
+            postgres::transition(&pool, s, change).await?;
+            if change == postgres::Change::Freeze {
+                postgres::disconnect_writers(&pool).await?;
+            }
+            Ok(())
         })
     }
 }
@@ -465,21 +438,19 @@ mod tests {
         s.stopped_ms = Some(now() - 600_001);
         s.public_live_ms = Some(s.stopped_ms.unwrap() + 1000);
         s.next = Step::StartPrimary;
-        for verb in ["probe", "perform", "status"] {
-            assert_eq!(
-                hook_timeout(verb, &s, 60_000, 10_000),
-                Duration::from_secs(15)
-            );
+        for step in [
+            Step::ActivatePrimary,
+            Step::StartPrimary,
+            Step::Observe,
+            Step::Archive,
+        ] {
+            s.next = step;
+            for verb in ["probe", "perform", "status"] {
+                assert!(hook_timeout(verb, &s, 300_000, return_limit()) >= Duration::from_secs(60));
+            }
         }
         s.next = Step::ImportPrimary;
-        assert_eq!(
-            hook_timeout("status", &s, 60_000, 10_000),
-            Duration::from_secs(10)
-        );
-        assert_eq!(
-            hook_timeout("perform", &s, 60_000, 10_000),
-            Duration::from_millis(1)
-        );
+        assert!(hook_timeout("perform", &s, 300_000, return_limit()) > limits::program("primary"));
     }
 
     #[test]

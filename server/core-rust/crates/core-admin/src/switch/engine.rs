@@ -77,9 +77,9 @@ impl<T: Platform> Engine<'_, T> {
             return Ok(());
         }
         let ok = |start: Option<i64>, limit: i64| {
-            start.is_none_or(|t| (0..limit).contains(&now().saturating_sub(t)))
+            start.is_none_or(|t| (-limits::SKEW_MS..limit).contains(&now().saturating_sub(t)))
         };
-        if !ok(s.stopped_ms, 600_000)
+        if !ok(s.stopped_ms, limits::PRIMARY_MS)
             || (s.public_live_ms.is_none() && !ok(s.stopped_ms, self.public_timeout_ms))
         {
             return Err(Failure::Window);
@@ -105,7 +105,6 @@ impl<T: Platform> Engine<'_, T> {
             s.next,
             Uuid::new_v4()
         ));
-        action!(files::save(&path, &proof))?;
         let others: BTreeSet<Uuid> = s.expected_accounts().keys().copied().collect();
         proof.verify(s, self.supervisor_sha256, &others)?;
         if s.next == Preflight {
@@ -119,6 +118,10 @@ impl<T: Platform> Engine<'_, T> {
                 report.verify(drill, s, self.supervisor_sha256, &others)?;
             }
         }
+        if !limits::fresh(proof.observed_ms) {
+            return Err(Failure::Stale);
+        }
+        action!(files::save(&path, &proof))?;
         Ok(proof)
     }
 }
@@ -193,15 +196,18 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 let ceiling = if public {
                     self.public_timeout_ms
                 } else {
-                    600_000
+                    limits::PRIMARY_MS
                 };
                 let elapsed = now().saturating_sub(s.stopped_ms.ok_or(Failure::Window)?);
-                if !(0..ceiling).contains(&elapsed) {
+                if !(-limits::SKEW_MS..ceiling).contains(&elapsed) {
                     return Err(Failure::Window);
                 }
                 let start = std::time::Instant::now();
-                let mut analysis =
-                    action!(self.platform.analyze(s, public, (ceiling - elapsed) as u64))?;
+                let mut analysis = action!(self.platform.analyze(
+                    s,
+                    public,
+                    (ceiling - elapsed.max(0)) as u64
+                ))?;
                 analysis.elapsed_ms = start.elapsed().as_millis() as u64;
                 analysis.check(proof)?;
                 self.window(s)?;
@@ -237,13 +243,16 @@ impl<T: Platform> Driver for Engine<'_, T> {
                         Change::Primary
                     },
                 ))
-                .map_err(|e| {
-                    if !public && matches!(e, Failure::Postgres | Failure::Uncertain) {
-                        Failure::GrantUncertain
-                    } else {
-                        e
-                    }
-                })?;
+                .map_err(|e| if !public { Failure::GrantUncertain } else { e })?;
+            }
+            StartPublic => {
+                self.confirm(s)?;
+                if now().saturating_sub(s.stopped_ms.ok_or(Failure::Window)?)
+                    > limits::SERVICE_GOAL_MS
+                {
+                    eprintln!("其他账号恢复已超过 60 秒目标，继续核对主区。");
+                }
+                self.window(s)?;
             }
             // Archiving after a verified takeover may be retried without
             // transferring traffic back across a completed cut.
@@ -256,7 +265,7 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 self.confirm(s)?;
                 s.pg_offline = false;
                 s.frozen_ms = None;
-                if s.pg_touched {
+                if s.pg_touched || s.database_oid.is_some() {
                     match action!(self.platform.switch_pg(s, Change::Freeze)) {
                         Ok(()) => s.frozen_ms = Some(now()),
                         Err(Failure::Postgres) => {

@@ -3,14 +3,31 @@ use super::*;
 pub(super) const EDGE: &str = "system/cn.nexorai.core.edge";
 pub(super) const WORK: &str = "system/cn.nexorai.core.workspace";
 pub(super) const LEGACY: &str = "system/cn.nexorai.core.legacy";
+const EXPORT: &str = "system/cn.nexorai.core.export";
 pub(super) const PG: &str = "system/cn.nexorai.core.pg17";
 
 pub(super) struct Mac;
-pub(super) trait Machine {
+pub(super) trait Machine: Sync {
     fn run(&self, tool: &str, args: &[&str]) -> Result<(i32, String, String)>;
     fn local_health(&self) -> Result<()>;
+    fn service_ids(&self, _users: [&str; 2], _uid: u32) -> Result<BTreeSet<u32>> {
+        Ok(BTreeSet::new())
+    }
 }
 impl Machine for Mac {
+    #[cfg(target_os = "macos")]
+    fn service_ids(&self, users: [&str; 2], uid: u32) -> Result<BTreeSet<u32>> {
+        users
+            .iter()
+            .map(|name| {
+                nix::unistd::User::from_name(name)
+                    .map_err(|_| Failure::Permission)?
+                    .filter(|u| u.uid.as_raw() != 0 && u.uid.as_raw() != uid)
+                    .map(|u| u.uid.as_raw())
+                    .ok_or(Failure::Permission)
+            })
+            .collect()
+    }
     fn local_health(&self) -> Result<()> {
         use std::net::{SocketAddr, TcpStream};
         let addr = SocketAddr::from(([127, 0, 0, 1], 8799));
@@ -70,9 +87,12 @@ pub(super) fn lsof(m: &dyn Machine, args: &[&str]) -> Result<String> {
     }
     Ok(out)
 }
+fn missing_desktop(id: &str, code: i32, error: &str) -> bool {
+    id.starts_with("gui/") && code != 0 && error.contains("Could not find domain for")
+}
 pub(super) fn job(m: &dyn Machine, id: &str) -> Result<Option<u32>> {
     let (code, out, err) = m.run("/bin/launchctl", &["print", id])?;
-    if code == 113 && err.contains("Could not find service") {
+    if code == 113 && err.contains("Could not find service") || missing_desktop(id, code, &err) {
         return Ok(None);
     }
     if code != 0 || !err.trim().is_empty() {
@@ -87,7 +107,13 @@ pub(super) fn job(m: &dyn Machine, id: &str) -> Result<Option<u32>> {
 }
 pub(super) fn disabled(m: &dyn Machine, id: &str) -> Result<bool> {
     let (domain, label) = id.rsplit_once('/').ok_or(Failure::InvalidConfig)?;
-    let body = checked(m, "/bin/launchctl", &["print-disabled", domain])?;
+    let (code, body, err) = m.run("/bin/launchctl", &["print-disabled", domain])?;
+    if missing_desktop(id, code, &err) {
+        return Ok(true);
+    }
+    if code != 0 || !err.trim().is_empty() {
+        return Err(Failure::Uncertain);
+    }
     Ok(body.lines().any(|line| {
         line.trim().split_once(" => ").is_some_and(|(key, value)| {
             key.trim_matches('"') == label && matches!(value, "disabled" | "true")
@@ -95,9 +121,8 @@ pub(super) fn disabled(m: &dyn Machine, id: &str) -> Result<bool> {
     }))
 }
 pub(super) fn export_job(m: &dyn Machine) -> Result<()> {
-    const JOB: &str = "system/cn.nexorai.core.export";
     // StartInterval jobs are idle between runs, so a PID is not required.
-    if job(m, JOB)?.is_none() || disabled(m, JOB)? {
+    if job(m, EXPORT)?.is_none() || disabled(m, EXPORT)? {
         return Err(Failure::InvalidConfig);
     }
     Ok(())
@@ -116,7 +141,7 @@ pub(super) fn listeners(m: &dyn Machine) -> Result<Option<u32>> {
         .and_then(|v| v.parse().ok())
         .filter(|p| *p > 1)
         .ok_or(Failure::Uncertain)?;
-    if lines.next() != Some("n127.0.0.1:8799") || lines.next().is_some() {
+    if lines.next() != Some("n127.0.0.1:8799") || lines.any(|line| line != "n127.0.0.1:8799") {
         return Err(Failure::SingleWriter);
     }
     Ok(Some(pid))
@@ -172,6 +197,112 @@ pub(super) fn processes(m: &dyn Machine) -> Result<Vec<Row>> {
     }
     Ok(rows)
 }
+fn primary_closed(m: &dyn Machine, data: &Path) -> Result<()> {
+    let main = data.join("core.db");
+    let runtime = data.join("runtime.db");
+    for db in [&main, &runtime] {
+        files::live_database(db)?;
+    }
+    if !lsof(
+        m,
+        &[
+            "-nP",
+            "-t",
+            main.to_str().ok_or(Failure::InvalidConfig)?,
+            runtime.to_str().ok_or(Failure::InvalidConfig)?,
+        ],
+    )?
+    .is_empty()
+    {
+        return Err(Failure::SingleWriter);
+    }
+    Ok(())
+}
+
+fn desktop(m: &dyn Machine, domain: &str) -> Result<()> {
+    let (code, _, err) = m.run("/bin/launchctl", &["print", domain])?;
+    if missing_desktop(domain, code, &err) {
+        return Err(Failure::Desktop);
+    }
+    if code != 0 || !err.trim().is_empty() {
+        return Err(Failure::Uncertain);
+    }
+    Ok(())
+}
+
+fn disable_gui(m: &dyn Machine, gui: &str) -> Result<()> {
+    let (code, _, err) = m.run("/bin/launchctl", &["disable", gui])?;
+    if !missing_desktop(gui, code, &err) && (code != 0 || !err.trim().is_empty()) {
+        return Err(Failure::Process);
+    }
+    Ok(())
+}
+
+// launchctl may report EINPROGRESS (36) while a job is draining. Neither
+// success nor failure of bootout proves that its process group is gone.
+fn unload(m: &dyn Machine, ids: &[&str]) -> Result<()> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                scope.spawn(move || {
+                    if job(m, id)?.is_some() {
+                        let _ = m.run("/bin/launchctl", &["bootout", id])?;
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().map_err(|_| Failure::Process)??;
+        }
+        Ok(())
+    })
+}
+
+// User 501 also runs unrelated desktop processes. Match this installation
+// and Node service commands there. Service-only users must have no processes.
+fn service_processes(m: &dyn Machine, uid: u32, users: [&str; 2]) -> Result<BTreeSet<u32>> {
+    let out = checked(m, "/bin/ps", &["-awwxo", "pid=,uid=,user=,command="])?;
+    let mut live = BTreeSet::new();
+    // macOS may truncate the textual user column; resolve the account UIDs
+    // independently and compare the numeric column as well.
+    let ids = m.service_ids(users, uid)?;
+    let mut init = false;
+    for line in out.lines() {
+        let mut fields = line.split_whitespace();
+        let pid = fields
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .ok_or(Failure::Uncertain)?;
+        let owner = fields
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .ok_or(Failure::Uncertain)?;
+        let user = fields.next().ok_or(Failure::Uncertain)?;
+        init |= pid == 1;
+        let command = fields.next().unwrap_or("");
+        let dedicated = users.contains(&user) || ids.contains(&owner);
+        let binary = Path::new(command).file_name().and_then(|n| n.to_str());
+        let rust = matches!(binary, Some("core-edge" | "core-service"))
+            && command.starts_with("/Users/Shared/nexbot-local/");
+        let node = owner == uid
+            && binary == Some("node")
+            && fields.any(|part| {
+                part.contains("/nexbot/releases/")
+                    || part == "service.js"
+                    || part.ends_with("/service.js")
+            });
+        if dedicated || rust || node {
+            live.insert(pid);
+        }
+    }
+    if !init {
+        return Err(Failure::Uncertain);
+    }
+    Ok(live)
+}
+
 impl Family {
     fn include(&mut self, rows: &[Row]) {
         loop {
@@ -207,14 +338,31 @@ impl Session<'_> {
         self.dir
             .join(format!("processes-{}.json", self.req.state.epoch()))
     }
+    fn live_services(&self) -> Result<BTreeSet<u32>> {
+        service_processes(
+            self.machine,
+            self.ops.uid,
+            [
+                &self.site.protection.edge.user,
+                &self.site.protection.workspace.user,
+            ],
+        )
+    }
     pub(super) fn capture(&self) -> Result<()> {
+        let gui = self.gui();
+        disable_gui(self.machine, &gui)?;
+        for id in [gui.as_str(), EDGE, WORK, LEGACY, EXPORT] {
+            if !disabled(self.machine, id)? {
+                return Err(Failure::SingleWriter);
+            }
+        }
         let path = self.family_path();
         let mut family: Family = if path.try_exists().map_err(|_| Failure::Disk)? {
             files::json(&path)?
         } else {
             Family::default()
         };
-        for id in [&self.gui(), EDGE, WORK, LEGACY] {
+        for id in [&self.gui(), EDGE, WORK, LEGACY, EXPORT] {
             if let Some(pid) = job(self.machine, id)?.filter(|p| *p > 1) {
                 family.pids.insert(pid);
             }
@@ -222,17 +370,18 @@ impl Session<'_> {
         if let Some(listener) = listeners(self.machine)? {
             family.pids.insert(listener);
         }
+        family.pids.extend(self.live_services()?);
         family.include(&processes(self.machine)?);
         files::save(&path, &family)
     }
+    pub(super) fn unload_jobs(&self) -> Result<()> {
+        self.current(false)?;
+        unload(self.machine, &[&self.gui(), EDGE, WORK, LEGACY, EXPORT])
+    }
     pub(super) fn stop_gui(&self) -> Result<()> {
         self.current(false)?;
-        let id = self.gui();
-        checked(self.machine, "/bin/launchctl", &["disable", &id])?;
-        if job(self.machine, &id)?.is_some() {
-            checked(self.machine, "/bin/launchctl", &["bootout", &id])?;
-        }
-        Ok(())
+        self.capture()?;
+        self.unload_jobs()
     }
     pub(super) fn gui_absent(&self) -> Result<bool> {
         Ok(job(self.machine, &self.gui())?.unwrap_or(0) == 0 && listeners(self.machine)?.is_none())
@@ -241,6 +390,7 @@ impl Session<'_> {
         self.current(false)?;
         let id = self.gui();
         let (domain, _) = id.rsplit_once('/').ok_or(Failure::InvalidConfig)?;
+        desktop(self.machine, domain)?;
         let plist = self.ops.plist.to_str().ok_or(Failure::Permission)?;
         if !self.ops.plist.symlink_metadata().is_ok_and(|m| m.is_file()) {
             return Err(Failure::Permission);
@@ -259,13 +409,16 @@ impl Session<'_> {
         Ok(())
     }
     pub(super) fn stopped(&self) -> Result<bool> {
-        for id in [&self.gui(), EDGE, WORK, LEGACY] {
+        for id in [&self.gui(), EDGE, WORK, LEGACY, EXPORT] {
             if job(self.machine, id)?.is_some() || !disabled(self.machine, id)? {
                 return Ok(false);
             }
         }
         let family: Family = files::json(&self.family_path())?;
-        if !family.gone(&processes(self.machine)?) || listeners(self.machine)?.is_some() {
+        if !self.live_services()?.is_empty()
+            || !family.gone(&processes(self.machine)?)
+            || listeners(self.machine)?.is_some()
+        {
             return Ok(false);
         }
         for path in [&self.ops.legacy_socket, &self.ops.work_socket] {
@@ -304,6 +457,9 @@ impl Session<'_> {
             && gui.is_none()
             && active(edge)
             && active(legacy)
+            && rows
+                .iter()
+                .any(|r| Some(r.pid) == legacy && r.uid == self.ops.uid)
             && sockets(m, &self.ops.legacy_socket)?
                 .iter()
                 .any(|p| Some(*p) == legacy)
@@ -353,6 +509,9 @@ impl Session<'_> {
         {
             return Err(Failure::SingleWriter);
         }
+        if traffic == Traffic::Gateway && matches!(s.next, Step::StartPublic | Step::Observe) {
+            primary_closed(m, &self.ops.data)?;
+        }
         m.local_health()?;
         let (mut ctx, active, held, retired) = self.probe_context(traffic)?;
         ctx["listener_pid"] = json!(owner);
@@ -361,7 +520,7 @@ impl Session<'_> {
         if result.cut_id != s.cut_id
             || result.epoch != s.epoch()
             || result.traffic != traffic
-            || !(0..=10_000).contains(&now().saturating_sub(result.observed_ms))
+            || !limits::fresh(result.observed_ms)
             || result.other_accounts_healthy as usize != active
             || result.quarantined_accounts_denied as usize != held
             || result.node != health.node
@@ -447,6 +606,97 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn gui_sample_and_logged_out_desktop_have_distinct_start_rules() {
+        let id = "gui/501/cn.nexorai.nexbot-core";
+        let running = Fixture(
+            0,
+            "program = /usr/bin/caffeinate\npid = 70144\nstate = running\nexit timeout = 5\n",
+            "",
+        );
+        assert_eq!(job(&running, id), Ok(Some(70144)));
+        let rows = processes(&Fixture(
+            0,
+            "1 0 1 0 /sbin/launchd\n70144 1 70144 501 /usr/local/bin/node\n",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(
+            (rows[1].pid, rows[1].uid, rows[1].program.as_str()),
+            (70144, 501, "/usr/local/bin/node")
+        );
+        let absent = Fixture(
+            113,
+            "",
+            "Bad request.\nCould not find service \"cn.nexorai.nexbot-core\" in domain for user gui: 501",
+        );
+        assert_eq!(job(&absent, id), Ok(None));
+        let logged_out = Fixture(125, "", "Could not find domain for user gui: 501");
+        assert_eq!(job(&logged_out, id), Ok(None));
+        assert_eq!(disabled(&logged_out, id), Ok(true));
+        assert_eq!(desktop(&logged_out, "gui/501"), Err(Failure::Desktop));
+        assert!(job(&logged_out, EDGE).is_err());
+    }
+
+    #[test]
+    fn private_service_must_not_open_either_primary_database() {
+        let d = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        for name in ["core.db", "runtime.db"] {
+            files::create(&d.path().join(name)).unwrap();
+        }
+        assert_eq!(
+            primary_closed(&Fixture(0, "70144\n", ""), d.path()),
+            Err(Failure::SingleWriter)
+        );
+        assert_eq!(primary_closed(&Fixture(1, "", ""), d.path()), Ok(()));
+        assert!(primary_closed(&Fixture(1, "", "permission denied"), d.path()).is_err());
+    }
+    #[test]
+    fn process_sweep_includes_unrecorded_writers_but_not_unrelated_node() {
+        let sample = Fixture(
+            0,
+            "1 0 root /sbin/launchd\n2 501 gui /usr/local/bin/node editor.js\n3 501 gui /usr/local/bin/node /tmp/service.js start\n4 520 _nex_work helper\n5 521 _nex_edge agent\n6 501 gui /usr/local/bin/node /Users/gui/nexbot/releases/v1/src.js\n",
+            "",
+        );
+        assert_eq!(
+            service_processes(&sample, 501, ["_nex_edge", "_nex_work"]).unwrap(),
+            BTreeSet::from([3, 4, 5, 6])
+        );
+    }
+    #[test]
+    fn asynchronous_bootout_is_not_an_exit_receipt() {
+        struct Delayed(std::sync::atomic::AtomicU32);
+        impl Machine for Delayed {
+            fn local_health(&self) -> Result<()> {
+                unreachable!()
+            }
+            fn run(&self, _: &str, args: &[&str]) -> Result<(i32, String, String)> {
+                use std::sync::atomic::Ordering::SeqCst;
+                match args[0] {
+                    "bootout" => {
+                        self.0.store(2, SeqCst);
+                        Ok((36, String::new(), "in progress".into()))
+                    }
+                    "print"
+                        if self
+                            .0
+                            .fetch_update(SeqCst, SeqCst, |v| v.checked_sub(1))
+                            .is_ok() =>
+                    {
+                        Ok((0, "pid = 70144".into(), String::new()))
+                    }
+                    "print" => Ok((113, String::new(), "Could not find service".into())),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let m = Delayed(std::sync::atomic::AtomicU32::new(1));
+        unload(&m, &[EDGE]).unwrap();
+        assert_eq!(job(&m, EDGE).unwrap(), Some(70144));
+        assert_eq!(job(&m, EDGE).unwrap(), Some(70144));
+        assert_eq!(job(&m, EDGE).unwrap(), None);
     }
 
     #[test]

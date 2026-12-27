@@ -120,7 +120,12 @@ async fn public_precedes_primary_and_both_freeze_atomically() {
                 wid,
                 batch,
                 snapshot: state.primary.clone().unwrap(),
-                source_hash: key.clone(),
+                source_hash: if public {
+                    key.clone()
+                } else {
+                    digest(b"frozen primary")
+                },
+                prepared_hash: (!public).then(|| key.clone()),
                 tables: 1,
                 verified_tables: 1,
                 mismatches: 0,
@@ -130,6 +135,9 @@ async fn public_precedes_primary_and_both_freeze_atomically() {
                 projections: true,
                 chains: true,
             };
+            let mut malformed = report.clone();
+            malformed.prepared_hash = public.then(|| key.clone());
+            assert_eq!(malformed.check(&state, public), Err(Failure::Import));
             if public {
                 state.public_import = Some(report);
                 assert_eq!(
@@ -410,4 +418,35 @@ async fn freeze_after_only_the_public_writer_started_is_atomic() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn frozen_target_evicts_registered_writers_without_disconnect_of_controller() {
+    use sqlx::{Connection, Executor, PgConnection};
+    core_store::postgres::fixture::isolated(|db| async move {
+        // The fixture normally emulates roles with SET SESSION AUTHORIZATION.
+        // pg_stat_activity records the original login, so open actual logins
+        // for these four disposable principals to exercise the production join.
+        let opts=db.admin.connect_options();
+        let name=opts.get_database().unwrap();
+        assert!(name.starts_with("core_test_"));
+        let mut clients=Vec::new();
+        let mut pids=Vec::new();
+        for purpose in ["runtime","edge","shadow","import"] {
+            let login=format!("{name}_{purpose}");
+            let password=Uuid::new_v4().simple().to_string();
+            db.admin.execute(format!("ALTER ROLE {login} LOGIN PASSWORD '{password}'; GRANT CONNECT ON DATABASE {name} TO {login}").as_str()).await.unwrap();
+            let mut client=PgConnection::connect_with(&opts.as_ref().clone().username(&login).password(&password)).await.unwrap();
+            pids.push(sqlx::query_scalar::<_,i32>("SELECT pg_backend_pid()").fetch_one(&mut client).await.unwrap());
+            clients.push(client);
+        }
+        let mut admin=db.admin.acquire().await.unwrap();
+        let admin_pid=sqlx::query_scalar::<_,i32>("SELECT pg_backend_pid()").fetch_one(&mut *admin).await.unwrap();
+        db.admin.execute("UPDATE control.authority SET phase='FROZEN'").await.unwrap();
+        postgres::disconnect_writers(&db.admin).await.unwrap();
+        let alive:Vec<i32>=sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND (pid=ANY($1) OR pid=$2)")
+            .bind(pids).bind(admin_pid).fetch_all(&mut *admin).await.unwrap();
+        assert_eq!(alive,vec![admin_pid]);
+        for mut client in clients {assert!(client.execute("SELECT 1").await.is_err());}
+    }).await;
 }

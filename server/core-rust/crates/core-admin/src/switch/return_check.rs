@@ -48,7 +48,7 @@ impl Candidate {
         for id in self.intents.keys() {
             intents.insert(
                 id.clone(),
-                files::hash(&path.join("deleted-workspaces").join(id))?,
+                files::live_hash(&path.join("deleted-workspaces").join(id))?,
             );
         }
         let actual = Self {
@@ -57,7 +57,7 @@ impl Candidate {
             forget: journal
                 .try_exists()
                 .map_err(|_| Failure::Restore)?
-                .then(|| files::hash(&journal))
+                .then(|| files::live_hash(&journal))
                 .transpose()?,
             intents,
         };

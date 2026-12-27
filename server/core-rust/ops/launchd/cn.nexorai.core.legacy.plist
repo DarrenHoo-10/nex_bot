@@ -3,6 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key><string>cn.nexorai.core.legacy</string>
+  <!-- The installer substitutes the desktop account for uid 501. Never bootstrap this template directly. -->
   <key>UserName</key><string>_nex_node</string>
   <key>ProgramArguments</key>
   <array>

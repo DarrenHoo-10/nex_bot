@@ -139,8 +139,8 @@ impl Supplement {
         if self.cut_id != s.cut_id
             || self.cut_epoch != s.cut_epoch
             || !valid_hash(&self.sha256)
-            || !(0..=900_000).contains(&at_ms.saturating_sub(self.captured_ms))
-            || self.captured_ms < s.started
+            || !(-limits::SKEW_MS..=900_000).contains(&at_ms.saturating_sub(self.captured_ms))
+            || self.captured_ms < s.started.saturating_sub(limits::SKEW_MS)
         {
             return Err(Failure::ProtectionUnavailable);
         }
@@ -348,6 +348,8 @@ pub struct ImportProof {
     pub batch: Uuid,
     pub snapshot: String,
     pub source_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_hash: Option<String>,
     pub tables: u64,
     pub verified_tables: u64,
     pub sealed: bool,
@@ -366,6 +368,11 @@ impl ImportProof {
             && !self.batch.is_nil()
             && valid_hash(&self.snapshot)
             && valid_hash(&self.source_hash)
+            && match (public, self.prepared_hash.as_deref()) {
+                (true, None) => true,
+                (false, Some(hash)) => valid_hash(hash),
+                _ => false,
+            }
             && s.primary.as_ref() == Some(&self.snapshot)
             && self.tables > 0
             && self.tables == self.verified_tables

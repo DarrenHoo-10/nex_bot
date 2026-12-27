@@ -163,6 +163,35 @@ pub async fn seals(pool: &PgPool, s: &State) -> Result<ScopedSeals> {
         workspace: work_rows.into_iter().collect(),
     })
 }
+/// Called after the two freezes commit. Scope by both database and the
+/// registered role OID, never by a process name shared with another cut.
+pub(crate) async fn disconnect_writers(pool: &PgPool) -> Result<()> {
+    const ACTIVE: &str = "SELECT a.pid FROM pg_stat_activity a JOIN control.principal p
+       ON a.usesysid=p.role_oid AND a.usename=p.login
+       WHERE a.datname=current_database() AND a.pid<>pg_backend_pid()
+       AND p.purpose IN ('runtime','edge','import','shadow')";
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pids: Vec<i32> = sqlx::query_scalar(ACTIVE)
+            .fetch_all(pool)
+            .await
+            .map_err(pg)?;
+        if pids.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= end {
+            return Err(Failure::SingleWriter);
+        }
+        sqlx::query(&format!(
+            "SELECT pg_terminate_backend(pid) FROM ({ACTIVE}) AS active WHERE pid=ANY($1)"
+        ))
+        .bind(&pids)
+        .execute(pool)
+        .await
+        .map_err(pg)?;
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+}
 pub(crate) fn pg(error: sqlx::Error) -> Failure {
     match error {
         sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed => {
@@ -252,7 +281,11 @@ async fn sealed(conn: &mut sqlx::PgConnection, s: &State, public: bool) -> Resul
     .bind(proof.batch)
     .bind(s.cut_id)
     .bind(s.cut_epoch as i64)
-    .bind(&proof.source_hash)
+    .bind(if public {
+        &proof.source_hash
+    } else {
+        proof.prepared_hash.as_ref().ok_or(Failure::Import)?
+    })
     .fetch_one(conn)
     .await
     .map_err(pg)?;
@@ -488,13 +521,14 @@ impl Pg {
     }
     fn quiet(cmd: &mut std::process::Command) -> Result<()> {
         use std::process::Stdio;
+        let shared = child::configure(cmd);
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Failure::Process)?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(300);
+        let deadline = std::time::Instant::now() + limits::BACKUP;
         loop {
             match child.try_wait() {
                 Ok(Some(s)) => {
@@ -508,8 +542,7 @@ impl Pg {
                     std::thread::sleep(Duration::from_millis(80))
                 }
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child::terminate(&mut child, shared);
                     return Err(Failure::Backup);
                 }
             }

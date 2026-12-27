@@ -155,7 +155,7 @@ impl Evidence {
             || self.epoch != s.epoch()
             || self.release != s.release
             || self.step != s.next
-            || !(0..=10_000).contains(&now().saturating_sub(self.observed_ms))
+            || !limits::fresh(self.observed_ms)
         {
             return Err(Failure::Stale);
         }
@@ -230,7 +230,7 @@ impl Evidence {
                     && proof.loaded_jobs == 0
                     && proof.listeners == 0
                     && proof.open_files == 0
-                    && proof.disabled_jobs == 4
+                    && proof.disabled_jobs == 5
             })
         {
             return Err(Failure::SingleWriter);
@@ -339,7 +339,7 @@ impl Drill {
             || self.pg_system_id == 0
             || Some(self.pg_system_id) == s.pg_system_id
             || s.config_digest.as_ref() == Some(&self.config_digest)
-            || !(0..=86_400_000).contains(&now().saturating_sub(self.completed_ms))
+            || !(-limits::SKEW_MS..=86_400_000).contains(&now().saturating_sub(self.completed_ms))
             || !valid_hash(&self.report_hash)
             || self.replays != 0
             || self.result != 0
@@ -396,7 +396,10 @@ fn verify_rollback_progression(states: &[State]) -> Result<()> {
         || last
             .rollback_ms
             .zip(last.returned_ms)
-            .is_none_or(|(start, end)| !(0..=60_000).contains(&end.saturating_sub(start)))
+            .is_none_or(|(start, end)| {
+                !(-limits::SKEW_MS..=limits::PREPARE_MS + 720_000)
+                    .contains(&end.saturating_sub(start))
+            })
         || needed.peek().is_some()
     {
         return Err(Failure::Drill);
@@ -438,7 +441,9 @@ impl DrillReport {
             return Err(Failure::Drill);
         }
         let completed_ms = now();
-        if state.started > completed_ms || completed_ms.saturating_sub(state.started) > 86_400_000 {
+        if state.started > completed_ms.saturating_add(limits::SKEW_MS)
+            || completed_ms.saturating_sub(state.started) > 86_400_000
+        {
             return Err(Failure::Drill);
         }
         Ok(Self {
@@ -483,7 +488,7 @@ impl DrillReport {
             || self.result != drill.result
             || self.started_ms > self.completed_ms
             || self.completed_ms != drill.completed_ms
-            || !(0..=86_400_000).contains(&now().saturating_sub(self.completed_ms))
+            || !(-limits::SKEW_MS..=86_400_000).contains(&now().saturating_sub(self.completed_ms))
             || self.completed_ms.saturating_sub(self.started_ms) > 86_400_000
         {
             return Err(Failure::Drill);
@@ -531,7 +536,8 @@ impl Audit {
             if !seen_flows.insert(sample.flow)
                 || sample.passed == 0
                 || sample.failed != 0
-                || !(0..=86_400_000).contains(&now().saturating_sub(sample.observed_ms))
+                || !(-limits::SKEW_MS..=86_400_000)
+                    .contains(&now().saturating_sub(sample.observed_ms))
             {
                 return Err(Failure::Backup);
             }
@@ -573,7 +579,7 @@ impl Audit {
         }
         if &accounts != others
             || Some(&self.config_digest) != s.config_digest.as_ref()
-            || !(0..=3_600_000).contains(&now().saturating_sub(self.isolation_ms))
+            || !(-limits::SKEW_MS..=3_600_000).contains(&now().saturating_sub(self.isolation_ms))
         {
             return Err(Failure::Isolation);
         }

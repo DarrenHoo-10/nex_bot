@@ -25,7 +25,7 @@ time = { workspace = true, features = ["formatting","parsing"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-nix = { version = "=0.32.0", features = ["fs", "user"] }
+nix = { version = "=0.32.0", features = ["fs", "user", "signal", "process"] }
 
 [dev-dependencies]
 core-store = { path = "../core-store", features = ["test-support"] }

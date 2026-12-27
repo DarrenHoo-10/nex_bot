@@ -131,7 +131,7 @@ impl Session<'_> {
         let result = self
             .ops
             .exporter
-            .raw("export-return", Some(&path), &Value::Null, 4096)?;
+            .raw("export-return", Some(&path), &self.context(), 4096)?;
         let item: Supplement =
             serde_json::from_slice(&result).map_err(|_| Failure::ProtectionUnavailable)?;
         self.current(periodic)?;
@@ -227,14 +227,15 @@ mod tests {
             frozen: false,
         };
         let at = state.started;
-        assert!(item.check_generation(&state, at - 1).is_err());
+        item.check_generation(&state, at - 5000).unwrap();
+        assert!(item.check_generation(&state, at - 5001).is_err());
         item.check_generation(&state, at).unwrap();
         item.check_generation(&state, at + 900_000).unwrap();
         assert!(item.check_generation(&state, at + 900_001).is_err());
         item.cut_epoch -= 1;
         assert!(item.check_generation(&state, at).is_err());
         item.cut_epoch = state.cut_epoch;
-        state.started += 1;
+        state.started += 5001;
         assert!(item.check_generation(&state, at).is_err());
     }
 
