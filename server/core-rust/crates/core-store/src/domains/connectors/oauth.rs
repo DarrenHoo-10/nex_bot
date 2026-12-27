@@ -115,7 +115,7 @@ impl PgWrite {
     }
     pub async fn cancel_connector_session(
         &mut self,
-        port: &dyn Runtime<PgWrite>,
+        port: &dyn Runtime<PgWrite, PgRead>,
         session: &str,
     ) -> Result<()> {
         if !matches!(self.context().principal(), Principal::Job(_))
@@ -152,7 +152,7 @@ impl PgWrite {
 impl PgRead {
     pub async fn connector_status(&mut self, svc: &Services<'_>, input: &Value) -> Result<Value> {
         let session = subject(self)?;
-        if !svc.port.check_session(self, &session.0, session.1).await? {
+        if !svc.port.session(self, &session.0, session.1).await? {
             return Err(CoreError::Unauthorized);
         }
         let id = text(&input["id"], 100)?;
@@ -179,6 +179,7 @@ impl PgWrite {
     pub async fn connector_callback(
         &mut self,
         svc: &Services<'_>,
+        verified: &SessionVerification,
         p: &str,
         query: &[(String, String)],
     ) -> Result<Option<String>> {
@@ -193,20 +194,20 @@ impl PgWrite {
             let s = &iter.next()?.1;
             iter.next().is_none().then_some(s)
         };
-        let Some(state) = one("state").filter(|s| s.len() <= 200) else {
+        let Some(digest) = verification::callback_digest(query) else {
             return Ok(None);
         };
-        let digest = sha(state);
         let Some(r)=sqlx::query_scalar::<_,Value>("SELECT to_jsonb(o) FROM app.connector_oauth o WHERE wid=$1 AND state_hash=$2 AND provider=$3 AND expires_at>$4 AND status='pending' AND device IS NULL FOR UPDATE").bind(wid).bind(&digest).bind(p).bind(now).fetch_optional(self.connection()).await.map_err(db_error)? else{return Ok(None)};
         let id = get(&r, "id")?;
         svc.port.route(self, RouteChange::Consumed(&digest)).await?;
         let code = one("code")
             .map(|s| s.trim())
             .filter(|s| !s.is_empty() && s.len() <= 8192);
-        let message = if !svc
-            .port
-            .session(self, get(&r, "session_id")?, num(&r, "session_version")?)
-            .await?
+        let message = if !verified.allows(wid, get(&r, "session_id")?, num(&r, "session_version")?)
+            || !svc
+                .port
+                .session(self, get(&r, "session_id")?, num(&r, "session_version")?)
+                .await?
         {
             Some("登录已失效")
         } else if query.iter().any(|(k, _)| k == "error") {

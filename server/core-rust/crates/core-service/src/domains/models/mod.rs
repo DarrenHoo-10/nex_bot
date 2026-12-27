@@ -236,6 +236,19 @@ struct Request<'a> {
     models: &'a Models,
 }
 impl Request<'_> {
+    async fn recheck(&self) -> Result<()> {
+        self.active(self.models.links.recheck(self.ctx)).await?
+    }
+    async fn before_publish(&self, attempt: &Attempt, withheld: &'static str) -> Result<()> {
+        if let Err(error) = self.recheck().await {
+            if !matches!(error, CoreError::StaleFence) {
+                self.register(&OutboxResult::Sent(attempt, withheld))
+                    .await?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
     async fn active<T>(&self, work: impl Future<Output = T>) -> Result<T> {
         let revoked = self.store.revoked();
         tokio::select! {
@@ -320,6 +333,7 @@ impl Request<'_> {
                         let items = self
                             .active(provider::list(&listing, &account.network))
                             .await??;
+                        self.recheck().await?;
                         self.authorized_read(bot, action).await?;
                         return Ok(json!(items));
                     }
@@ -339,6 +353,7 @@ impl Request<'_> {
                     .active(provider::list(&listing, &account.network))
                     .await?;
                 if let Ok(items) = &res {
+                    self.before_publish(&attempt, "listed-withheld").await?;
                     self.register(&DirectoryResult {
                         attempt: &attempt,
                         links: m.links.as_ref(),
@@ -362,6 +377,7 @@ impl Request<'_> {
                 {
                     drop(tx);
                     self.preflight(&account.network, &v["endpoint"]).await?;
+                    self.recheck().await?;
                     tx = self.write().await?;
                     tx.lock_workflow().await?;
                     if m.authorize(&mut tx, bot, action).await? != account {
@@ -465,8 +481,10 @@ impl Request<'_> {
             ))
             .await?;
         let status = if let Ok(Ok((catalog, status))) = result {
+            self.before_publish(&attempt, "catalog-withheld").await?;
             self.register(&CatalogResult {
                 attempt: &attempt,
+                links: m.links.as_ref(),
                 catalog: &catalog,
                 status,
             })
