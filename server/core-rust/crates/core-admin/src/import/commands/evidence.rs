@@ -22,6 +22,8 @@ struct Verified {
     wid: Uuid,
     version: String,
     source_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepared_hash: Option<String>,
     batch: Uuid,
     targets: u64,
     checked: u64,
@@ -69,15 +71,15 @@ impl<'a> Progress<'a> {
             .join(format!("verified-{}-{batch}.json", self.action.scope()))
     }
 
-    pub fn observe(&mut self, r: &Report) -> bool {
-        if let Err(error) = self.track(r) {
+    pub fn observe(&mut self, r: &Report, prepared: &Prepared) -> bool {
+        if let Err(error) = self.track(r, prepared) {
             self.error = Some(error);
             return false;
         }
         true
     }
 
-    fn track(&mut self, r: &Report) -> Result<()> {
+    fn track(&mut self, r: &Report, prepared: &Prepared) -> Result<()> {
         if r.mappings.len() != self.times.len() {
             return Err(Error::Mapping);
         }
@@ -125,6 +127,7 @@ impl<'a> Progress<'a> {
             wid: self.req.target(self.action),
             version: self.req.mapping(self.action)?,
             source_hash: self.req.source_hash.clone().ok_or(Error::Invalid)?,
+            prepared_hash: (self.action == Action::Primary).then(|| prepared.hash.clone()),
             batch: r.batch,
             // The session callback is delivered only after its independent
             // readback. All nine rebuild targets now count towards the proof.
@@ -137,12 +140,13 @@ impl<'a> Progress<'a> {
         // both inputs and journal to the controller's immutable manifest.
         self.req
             .verify_files(self.action, &self.req.paths(self.action))?;
+        prepared.verify(self.req)?;
         save(&self.path(r.batch), &record)?;
         self.saved = true;
         Ok(())
     }
 
-    pub fn proof(&self, batch: Uuid) -> Result<ImportProof> {
+    pub fn proof(&self, batch: Uuid, digest: &str) -> Result<ImportProof> {
         let verified: Verified = contract::json_file(&self.path(batch), None)?;
         let r = self.req;
         if verified.cut_id != r.cut_id
@@ -151,6 +155,9 @@ impl<'a> Progress<'a> {
             || verified.wid != r.target(self.action)
             || verified.version != r.mapping(self.action)?
             || Some(&verified.source_hash) != r.source_hash.as_ref()
+            || verified.prepared_hash.as_deref()
+                != (self.action == Action::Primary).then_some(digest)
+            || (self.action == Action::Public && verified.source_hash != digest)
             || verified.targets != self.count
             || verified.rebuilt_sessions != self.layout.sessions()
             || verified
@@ -172,6 +179,9 @@ impl<'a> Progress<'a> {
         {
             return Err(Error::Integrity);
         }
+        if self.action == Action::Primary {
+            Prepared::discard_interrupted(&r.batch_root)?;
+        }
         for table in verified.tables {
             eprintln!(
                 "table={} target={} source_rows={} rows={} elapsed_us={}",
@@ -188,6 +198,7 @@ impl<'a> Progress<'a> {
             batch,
             snapshot: r.snapshot.clone().ok_or(Error::Invalid)?,
             source_hash: verified.source_hash,
+            prepared_hash: verified.prepared_hash,
             tables: self.count,
             verified_tables: verified.targets,
             sealed: true,

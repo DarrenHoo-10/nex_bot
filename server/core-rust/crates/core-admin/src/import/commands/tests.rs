@@ -40,7 +40,7 @@ fn registry() -> Registry {
 
 fn request(root: &Path, cut: Uuid, wid: Uuid, edge: Uuid, system: i64) -> Json {
     json!({"version":2,"root":root,"cut_id":cut,"cut_epoch":1,"epoch":1,
-        "release":"a".repeat(64),"batch_root":root.join(cut.to_string()),"wid":wid,"edge":edge,
+        "accounts":{},"release":"a".repeat(64),"batch_root":root.join(cut.to_string()),"wid":wid,"edge":edge,
         "rollback_id":null,"step":"preflight","pg_system_id":system,"primary_started":false,"snapshot":null})
 }
 fn parsed(raw: &Json) -> Request {
@@ -314,6 +314,7 @@ fn ordered_files_and_manifest_must_match_before_plan() {
 
 mod checks;
 mod roles;
+mod staging;
 use roles::controlled;
 
 async fn second_import_login(admin: &PgPool, wid: Uuid, login: &str) -> PgPool {
@@ -443,13 +444,22 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
         let r = parsed(&public);
         let inputs = r.load(Action::Public).unwrap();
         mappings::check_directory(&inputs.paths[1], &inputs).unwrap();
-        let proof = import(g, Action::Public, &r, &inputs, &models.public, |_| true)
-            .await
-            .unwrap();
+        let proof = import(g, Action::Public, &r, &inputs, &models.public, None, |_| {
+            true
+        })
+        .await
+        .unwrap();
         assert!(proof.sealed);
         assert_eq!(proof.wid, edge);
+        assert!(proof.prepared_hash.is_none());
+        assert!(
+            serde_json::to_value(&proof)
+                .unwrap()
+                .get("prepared_hash")
+                .is_none()
+        );
         assert_eq!(proof.tables, proof.verified_tables);
-        let again = import(g, Action::Public, &r, &inputs, &models.public, |_| {
+        let again = import(g, Action::Public, &r, &inputs, &models.public, None, |_| {
             panic!("sealed public batch was rewritten")
         })
         .await
@@ -522,16 +532,37 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
             &r,
             &inputs,
             &models.primary,
+            Some(staging::HOOKS),
             |report| report.chunks == 0,
         )
         .await;
         assert_eq!(stopped, Err(Error::Interrupted));
-        let Batch::Loading(id) = database::check(&g.control, &r, Action::Primary, &inputs.accounts)
-            .await
-            .unwrap()
+        let Batch::Loading(id, prepared) =
+            database::check(&g.control, &r, Action::Primary, &inputs.accounts)
+                .await
+                .unwrap()
         else {
             panic!()
         };
+        assert_ne!(r.source_hash.as_ref(), Some(&prepared));
+        // Different output for the same raw files cannot reuse committed pages.
+        let different = Hooks {
+            memory: |source, dst, _, _| staging::backup(source, dst),
+            ..staging::HOOKS
+        };
+        assert_eq!(
+            import(
+                &w,
+                Action::Primary,
+                &r,
+                &inputs,
+                &models.primary,
+                Some(different),
+                |_| panic!("changed copy reached Plan")
+            )
+            .await,
+            Err(Error::BatchConflict)
+        );
         let mut changed = primary.clone();
         changed["cut_epoch"] = json!(2);
         assert_eq!(
@@ -565,6 +596,7 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
             &r,
             &inputs,
             &models.primary,
+            Some(staging::HOOKS),
             |report| {
                 if report.verified_tables == direct {
                     put(&journal, b"unexpected")
@@ -576,7 +608,7 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
         assert_eq!(changed, Err(Error::Integrity));
         assert_eq!(
             database::check(&w.control, &r, Action::Primary, &inputs.accounts).await,
-            Ok(Batch::Loading(id))
+            Ok(Batch::Loading(id, prepared.clone()))
         );
         assert!(
             !r.batch_root
@@ -584,19 +616,61 @@ async fn two_scopes_resume_the_same_batch_and_replay_the_sealed_proof() {
                 .exists()
         );
         fs::remove_file(&journal).unwrap();
-        let proof = import(&w, Action::Primary, &r, &inputs, &models.primary, |_| true)
-            .await
-            .unwrap();
+        let proof = import(
+            &w,
+            Action::Primary,
+            &r,
+            &inputs,
+            &models.primary,
+            Some(staging::HOOKS),
+            |_| true,
+        )
+        .await
+        .unwrap();
         assert_eq!(proof.batch, id);
-        let again = import(&w, Action::Primary, &r, &inputs, &models.primary, |_| {
-            panic!("sealed primary batch was rewritten")
-        })
+        assert_eq!(Some(&proof.source_hash), r.source_hash.as_ref());
+        assert_eq!(proof.prepared_hash.as_ref(), Some(&prepared));
+        assert_eq!(
+            contract::source_digest(&inputs.paths).unwrap().0,
+            proof.source_hash
+        );
+        assert!(!r.batch_root.join(".primary-stage").exists());
+        let interrupted = r.batch_root.join(".primary-stage");
+        private_dir(&interrupted);
+        put(&interrupted.join("original.db"), b"left after seal");
+        let again = import(
+            &w,
+            Action::Primary,
+            &r,
+            &inputs,
+            &models.primary,
+            None,
+            |_| panic!("sealed primary batch was rewritten"),
+        )
         .await
         .unwrap();
         assert_eq!(proof, again);
+        assert!(!interrupted.exists());
         let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM control.user_preferences WHERE wid=$1),(SELECT count(*) FROM app.user_preferences WHERE wid=$2)")
             .bind(edge).bind(db.wid).fetch_one(&db.admin).await.unwrap();
-        assert_eq!(counts, (1, 530));
+        assert_eq!(counts, (1, 528));
+        let receipt = r.batch_root.join(format!("verified-primary-{id}.json"));
+        let mut record: Json = contract::json_file(&receipt, None).unwrap();
+        record["prepared_hash"] = json!("0".repeat(64));
+        put(&receipt, &serde_json::to_vec(&record).unwrap());
+        assert_eq!(
+            import(
+                &w,
+                Action::Primary,
+                &r,
+                &inputs,
+                &models.primary,
+                None,
+                |_| panic!()
+            )
+            .await,
+            Err(Error::Integrity)
+        );
     }
     async fn run(db: Database, controller: PgPool, _role: String) {
         let (edge, system) = scopes(&db).await;

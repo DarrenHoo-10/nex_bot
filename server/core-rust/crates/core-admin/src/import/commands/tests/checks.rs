@@ -32,7 +32,8 @@ fn verification_rechecks_each_input_and_journal_before_recording_proof() {
         raw["snapshot"] = json!(digest(&encoded));
         put(&file, &encoded);
         let r = parsed(&raw);
-        r.load(Action::Primary).unwrap();
+        let inputs = r.load(Action::Primary).unwrap();
+        let prepared = Prepared::open(&r, Action::Primary, &inputs, Some(staging::HOOKS)).unwrap();
         let models = registry();
         let layout = &models.primary;
         let mut progress = Progress::new(&r, Action::Primary, layout).unwrap();
@@ -63,7 +64,7 @@ fn verification_rechecks_each_input_and_journal_before_recording_proof() {
             ..Report::default()
         };
         put(&path.join(changed), b"replaced");
-        assert!(!progress.observe(&report));
+        assert!(!progress.observe(&report, &prepared));
         assert_eq!(progress.error, Some(Error::Integrity));
         assert!(!progress.saved);
         assert!(
@@ -174,6 +175,27 @@ fn explicit_frozen_roster_supersedes_the_installation_inventory() {
         parsed(&raw).load(Action::Primary).unwrap().accounts.len(),
         1
     );
+    raw.as_object_mut().unwrap().remove("accounts");
+    assert!(contract::decode::<Request>(raw.to_string().as_bytes()).is_err());
+    for invalid in [
+        json!({wid.simple().to_string():"1".repeat(64)}),
+        json!({wid.to_string():"A".repeat(64)}),
+        json!({Uuid::nil().to_string():"1".repeat(64)}),
+        json!({wid.to_string():"1".repeat(64),Uuid::new_v4().to_string():"1".repeat(64)}),
+    ] {
+        raw["accounts"] = invalid;
+        assert!(contract::decode::<Request>(raw.to_string().as_bytes()).is_err());
+    }
+    raw["accounts"] = json!({wid.to_string():"1".repeat(64)});
+    let dup = raw.to_string().replace(
+        &format!(r#""{wid}":"{}""#, "1".repeat(64)),
+        &format!(
+            r#""{wid}":"{}","{wid}":"{}""#,
+            "1".repeat(64),
+            "2".repeat(64)
+        ),
+    );
+    assert!(contract::decode::<Request>(dup.as_bytes()).is_err());
     raw["accounts"] = Json::Null;
     assert!(contract::decode::<Request>(raw.to_string().as_bytes()).is_err());
 }

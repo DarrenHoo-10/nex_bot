@@ -9,10 +9,12 @@ mod database;
 pub use database::verify_control_role;
 mod evidence;
 mod mappings;
+mod preparation;
 use contract::{Action, Inputs, Request};
 use database::{Batch, Destination};
 use evidence::Progress;
 use mappings::{Layout, Registry};
+use preparation::{Hooks, Prepared};
 
 const CHUNK: u32 = 512;
 
@@ -30,6 +32,8 @@ struct ImportProof {
     batch: Uuid,
     snapshot: String,
     source_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepared_hash: Option<String>,
     tables: u64,
     verified_tables: u64,
     sealed: bool,
@@ -46,6 +50,11 @@ pub fn command(args: &[OsString]) -> ExitCode {
         let request: Request = contract::decode(std::io::stdin().lock())?;
         request.validate(action)?;
         let registry = Registry::production()?;
+        // Refuse preflight before the stop window if a release registered
+        // both mappings but omitted their snapshot preparers.
+        if action == Action::Preflight {
+            preparation::require(preparation::RELEASE)?;
+        }
         let inputs = request.load(action)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -86,9 +95,9 @@ async fn execute(
         return Ok(serde_json::Value::Bool(true));
     }
     let layout = registry.scope(action)?;
-    if let Batch::Sealed(batch) = current {
+    if let Batch::Sealed(batch, digest) = current {
         let progress = Progress::new(r, action, layout)?;
-        return serde_json::to_value(progress.proof(batch)?).map_err(|_| Error::Integrity);
+        return serde_json::to_value(progress.proof(batch, &digest)?).map_err(|_| Error::Integrity);
     }
     let dst = Destination::open(&control, &inputs.cluster, r.target(action)).await?;
     dst.permissions(r.target(action), layout).await?;
@@ -96,7 +105,16 @@ async fn execute(
     if action == Action::Public {
         mappings::check_directory(&inputs.paths[1], inputs)?;
     }
-    let proof = import(&dst, action, r, inputs, layout, |_| true).await?;
+    let proof = import(
+        &dst,
+        action,
+        r,
+        inputs,
+        layout,
+        preparation::RELEASE,
+        |_| true,
+    )
+    .await?;
     serde_json::to_value(proof).map_err(|_| Error::Integrity)
 }
 
@@ -152,12 +170,12 @@ async fn import(
     r: &Request,
     inputs: &Inputs,
     layout: &Layout,
+    hooks: Option<Hooks>,
     mut proceed: impl FnMut(&Report) -> bool,
 ) -> Result<ImportProof> {
     let wid = r.target(action);
     let state = database::check(&dst.control, r, action, &inputs.accounts).await?;
     let version = r.mapping(action)?;
-    let files = layout.files(&inputs.paths);
     let plan = Plan {
         wid,
         version: &version,
@@ -166,14 +184,15 @@ async fn import(
         seal: true,
     };
     let mut progress = Progress::new(r, action, layout)?;
-    if !matches!(state, Batch::Sealed(_)) {
-        let (digest, _) = contract::source_digest(&inputs.paths)?;
-        if r.source_hash.as_ref() != Some(&digest) {
-            return Err(Error::Integrity);
+    if !matches!(state, Batch::Sealed(..)) {
+        let prepared = Prepared::open(r, action, inputs, hooks)?;
+        if matches!(&state,Batch::Loading(_,digest) if *digest!=prepared.hash) {
+            return Err(Error::BatchConflict);
         }
+        let files = layout.files(&prepared.paths);
         let report = plan
             .run(&dst.importer, &files, |report| {
-                proceed(report) && progress.observe(report)
+                proceed(report) && progress.observe(report, &prepared)
             })
             .await;
         if let Some(error) = progress.error.take() {
@@ -182,16 +201,17 @@ async fn import(
         let report = report?;
         if !report.sealed
             || !progress.saved
-            || matches!(state,Batch::Loading(id) if id!=report.batch)
+            || matches!(state,Batch::Loading(id,_) if id!=report.batch)
         {
             return Err(Error::Integrity);
         }
     }
-    let Batch::Sealed(batch) = database::check(&dst.control, r, action, &inputs.accounts).await?
+    let Batch::Sealed(batch, digest) =
+        database::check(&dst.control, r, action, &inputs.accounts).await?
     else {
         return Err(Error::Integrity);
     };
-    progress.proof(batch)
+    progress.proof(batch, &digest)
 }
 
 #[cfg(test)]

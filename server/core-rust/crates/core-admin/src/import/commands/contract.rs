@@ -56,17 +56,44 @@ pub(super) struct Request {
     pub snapshot: Option<String>,
     pub source_hash: Option<String>,
     backup_hash: Option<String>,
-    // New controllers supply the stopped roster in the cut record. An
-    // explicit empty object is authoritative, while null is not a roster.
-    #[serde(default, deserialize_with = "frozen_accounts")]
-    accounts: Option<BTreeMap<Uuid, String>>,
+    #[serde(deserialize_with = "frozen_accounts")]
+    accounts: BTreeMap<Uuid, String>,
     inputs: Option<[PathBuf; 2]>,
 }
 
+// Like the offline cleaner, accept only canonical workspaces. Detect
+// duplicate entries while decoding, before the map can silently merge them.
 fn frozen_accounts<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> std::result::Result<Option<BTreeMap<Uuid, String>>, D::Error> {
-    BTreeMap::deserialize(d).map(Some)
+) -> std::result::Result<BTreeMap<Uuid, String>, D::Error> {
+    struct Accounts;
+    impl<'de> serde::de::Visitor<'de> for Accounts {
+        type Value = BTreeMap<Uuid, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("frozen workspace roster")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut input: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut entries = BTreeMap::new();
+            let mut names = BTreeSet::new();
+            while let Some((key, name)) = input.next_entry::<String, String>()? {
+                let invalid = || serde::de::Error::custom("invalid frozen roster");
+                let id = Uuid::parse_str(&key).map_err(|_| invalid())?;
+                if key != id.to_string()
+                    || id.is_nil()
+                    || !valid_hash(&name)
+                    || !names.insert(name.clone())
+                    || entries.insert(id, name).is_some()
+                {
+                    return Err(invalid());
+                }
+            }
+            Ok(entries)
+        }
+    }
+    d.deserialize_map(Accounts)
 }
 
 #[derive(Deserialize)]
@@ -81,17 +108,12 @@ struct Postgres {
     source: Cluster,
 }
 #[derive(Deserialize)]
-struct Inventory {
-    accounts: Option<BTreeMap<Uuid, PathBuf>>,
-}
-#[derive(Deserialize)]
 struct Site {
     wid: Uuid,
     edge: Uuid,
     release: String,
     operations_sha256: String,
     postgres: Postgres,
-    inventory: Option<Inventory>,
 }
 #[derive(Deserialize)]
 struct Operations {
@@ -99,7 +121,6 @@ struct Operations {
     edge_root: PathBuf,
     issuer: String,
     primary_account: String,
-    accounts: Option<BTreeMap<Uuid, String>>,
 }
 #[derive(Deserialize)]
 struct Manifest {
@@ -149,7 +170,7 @@ fn valid_hash(value: &str) -> bool {
             .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
 }
 
-fn private(path: &Path, dir: bool) -> Result<()> {
+pub(super) fn private(path: &Path, dir: bool) -> Result<()> {
     if !path.is_absolute()
         || path
             .components()
@@ -243,11 +264,22 @@ impl Request {
     }
     pub(super) fn mapping(&self, action: Action) -> Result<String> {
         let snapshot = self.snapshot.as_deref().ok_or(Error::Invalid)?;
-        Ok(format!(
+        let base = format!(
             "first-cut-v2:{}:{}:{snapshot}",
             action.scope(),
             self.release
-        ))
+        );
+        if action != Action::Primary {
+            return Ok(base);
+        }
+        // import_batch.snapshot now identifies the bytes handed to Plan.
+        // Bind the raw pair separately, including on a public proof replay.
+        let original = if self.step == Action::Public.step() {
+            source_digest(&self.paths(Action::Primary))?.0
+        } else {
+            self.source_hash.clone().ok_or(Error::Invalid)?
+        };
+        Ok(format!("{base}:prepared-v1:{original}"))
     }
 
     pub(super) fn validate(&self, action: Action) -> Result<()> {
@@ -258,6 +290,8 @@ impl Request {
             || self.rollback_id.is_some()
             || self.primary_started
             || self.wid == self.edge
+            || self.accounts.contains_key(&self.wid)
+            || self.accounts.contains_key(&self.edge)
             || self.wid.is_nil()
             || self.edge.is_nil()
             || self.cut_id.is_nil()
@@ -341,20 +375,32 @@ impl Request {
                     return Err(Error::Integrity);
                 }
             }
-            let journal = "forget-journal.json";
-            let path = self.batch_root.join(action.scope()).join(journal);
-            match (manifest.entries.get(journal), path.symlink_metadata()) {
-                (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => (),
-                (Some(digest), Ok(_)) => {
-                    private(&path, false)?;
-                    if &hex(&source::fingerprint(&path)?) != digest {
-                        return Err(Error::Integrity);
-                    }
-                }
-                _ => return Err(Error::Integrity),
-            }
+            Self::check_journal(&manifest, &self.batch_root.join(action.scope()))?;
         }
         Ok(())
+    }
+
+    pub(super) fn verify_staged_journal(&self, dir: &Path) -> Result<()> {
+        let manifest: Manifest = json_file(
+            &self.batch_root.join("primary/manifest.json"),
+            Some(self.snapshot.as_deref().ok_or(Error::Invalid)?),
+        )?;
+        Self::check_journal(&manifest, dir)
+    }
+    fn check_journal(manifest: &Manifest, dir: &Path) -> Result<()> {
+        let journal = "forget-journal.json";
+        let path = dir.join(journal);
+        match (manifest.entries.get(journal), path.symlink_metadata()) {
+            (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            (Some(digest), Ok(_)) => {
+                private(&path, false)?;
+                if &hex(&source::fingerprint(&path)?) != digest {
+                    return Err(Error::Integrity);
+                }
+                Ok(())
+            }
+            _ => Err(Error::Integrity),
+        }
     }
 
     pub(super) fn load(&self, action: Action) -> Result<Inputs> {
@@ -381,24 +427,8 @@ impl Request {
             &self.root.join("operations.json"),
             Some(&site.operations_sha256),
         )?;
-        let mut accounts = if let Some(frozen) = &self.accounts {
-            frozen.clone()
-        } else {
-            // The original v2 controller sends no roster. It must have both
-            // pinned inventories and they must agree before any import.
-            let old = ops.accounts.ok_or(Error::Invalid)?;
-            let inventory = site
-                .inventory
-                .and_then(|i| i.accounts)
-                .ok_or(Error::Invalid)?;
-            if old.keys().ne(inventory.keys()) {
-                return Err(Error::Invalid);
-            }
-            old
-        };
+        let mut accounts = self.accounts.clone();
         if ops.issuer.is_empty()
-            || accounts.contains_key(&self.edge)
-            || accounts.contains_key(&Uuid::nil())
             || accounts.insert(self.wid, ops.primary_account).is_some()
             || accounts.values().any(|h| !valid_hash(h))
             || accounts.values().collect::<BTreeSet<_>>().len() != accounts.len()

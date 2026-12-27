@@ -188,11 +188,11 @@ impl Destination {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub(super) enum Batch {
     Empty,
-    Loading(Uuid),
-    Sealed(Uuid),
+    Loading(Uuid, String),
+    Sealed(Uuid, String),
 }
 
 /// A scoped role cannot detect another workspace's data. This check must
@@ -378,12 +378,12 @@ pub(super) async fn check(
             public_sealed = state == "sealed";
         }
         if wid == target {
-            if r.source_hash.as_ref() != Some(&digest) {
+            if action == Action::Public && r.source_hash.as_ref() != Some(&digest) {
                 return Err(Error::BatchConflict);
             }
             batch = match state.as_str() {
-                "loading" => Batch::Loading(id),
-                "sealed" => Batch::Sealed(id),
+                "loading" => Batch::Loading(id, digest),
+                "sealed" => Batch::Sealed(id, digest),
                 _ => return Err(Error::BatchConflict),
             }
         }
@@ -411,7 +411,7 @@ pub(super) async fn check(
             initial && older
         } else if action == Action::Primary && wid == r.edge {
             matches_cut && phase == "RUST_ACTIVE"
-        } else if matches!(batch, Batch::Sealed(_)) {
+        } else if matches!(batch, Batch::Sealed(..)) {
             matches_cut
         } else {
             matches_cut && unused && phase == "IMPORTING"
