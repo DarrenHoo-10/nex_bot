@@ -1,6 +1,7 @@
 //! Administrative commands are deliberately unreachable from HTTP handlers.
 pub mod import;
 pub mod mapping;
+pub mod probes;
 pub mod switch;
 
 use std::{ffi::OsString, process::ExitCode};
@@ -13,6 +14,7 @@ pub struct Command {
 pub fn commands() -> impl Iterator<Item = &'static Command> {
     import::COMMANDS
         .iter()
+        .chain(probes::COMMANDS)
         .chain(switch::COMMANDS)
         .chain(mapping::identity::COMMANDS)
         .chain(mapping::devices::COMMANDS)
