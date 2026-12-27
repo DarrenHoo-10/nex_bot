@@ -141,6 +141,7 @@ impl Pair<'_> {
             "/apps/0/id",
             "/apps/0/name",
             "/apps/0/enabled",
+            "/apps/0/connection",
             "/apps/0/version",
             "/apps/0/ownerBound",
         ];
