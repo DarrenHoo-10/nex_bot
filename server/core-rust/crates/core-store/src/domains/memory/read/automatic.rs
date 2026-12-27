@@ -61,7 +61,7 @@ const CONTAINERS: &str = r#"
  SELECT c.wid,c.id FROM eligible c
  WHERE NOT $2 AND c.role='container' AND c.overview_stale=0
  AND (SELECT jsonb_object_agg(parent_id,complete) FROM (
-   SELECT parent_id,bool_and(coalesce((SELECT ids FROM leaf_keys) ? topic_id,false)) complete
+   SELECT parent_id,bool_and(coalesce((SELECT ids FROM complete_keys) ? topic_id,false)) complete
    FROM children GROUP BY parent_id) children_ok) @> jsonb_build_object(c.id,true)
 "#;
 
@@ -104,8 +104,10 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
         SELECT c.wid,c.topic_id,c.parent_id FROM targets r JOIN LATERAL (
           SELECT wid,topic_id,parent_id FROM app.assistant_topics a WHERE a.wid=r.wid AND a.parent_id=r.id OFFSET 0
         ) c ON true
+      ), reviewed AS MATERIALIZED (
+        SELECT wid,id FROM targets UNION SELECT wid,topic_id FROM children
       ), evidence AS MATERIALIZED (
-        SELECT e.wid,e.topic_id,e.memory_id FROM targets r JOIN LATERAL (
+        SELECT e.wid,e.topic_id,e.memory_id FROM reviewed r JOIN LATERAL (
           SELECT wid,topic_id,memory_id FROM app.assistant_topic_evidence a WHERE a.wid=r.wid AND a.topic_id=r.id OFFSET 0
         ) e ON true
       ), needed AS MATERIALIZED (
@@ -134,6 +136,11 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
         SELECT wid,id FROM eligible m WHERE role IS DISTINCT FROM 'container' AND {verified}
       ), leaf_keys AS MATERIALIZED (
         SELECT coalesce(jsonb_object_agg(id,true),'{{}}') ids FROM leaves
+      ), complete_leaves AS MATERIALIZED (
+        SELECT wid,id FROM leaves
+        EXCEPT SELECT e.wid,e.topic_id FROM evidence e WHERE NOT ((SELECT ids FROM leaf_keys) ? e.memory_id)
+      ), complete_keys AS (
+        SELECT coalesce(jsonb_object_agg(id,true),'{{}}') ids FROM complete_leaves
       ), permitted AS MATERIALIZED (
         SELECT wid,id FROM leaves {containers}
       ), visible AS MATERIALIZED (
@@ -221,8 +228,10 @@ pub(in crate::domains::memory) struct CandidateQuery<'a> {
 
 impl PgRead {
     // This two-stage walk is confined to one repeatable-read snapshot.
-    // Authorization runs once per bounded key page. Only permitted keys
-    // reach the byte fetch, whose page size also respects vector width.
+    // The score stream stays private to this repeatable-read transaction.
+    // Validate the best candidates together, then refill from the same
+    // ranking if folding or permissions removed too many. No raw IDs or
+    // counts escape and no vector has to be read twice.
     pub(in crate::domains::memory) async fn automatic_vectors(
         &mut self,
         owner: &str,
@@ -232,55 +241,77 @@ impl PgRead {
         access: Access,
         query: &Vector,
     ) -> Result<Vec<(f64, String)>> {
-        const WINDOW: i64 = 2048;
-        let live = authorized("SELECT wid,id FROM vector_page", access, "$4");
-        let sql = format!(
-            r#"WITH vector_page AS MATERIALIZED (
-             SELECT wid,ref_id AS id FROM app.memory_vectors
-             WHERE wid=app.current_wid() AND kind='memory' AND model=$5 AND dims=$6 AND ref_id>$7
-             ORDER BY ref_id LIMIT $8
-          ), params AS (SELECT $3::text), live AS ({live})
-          SELECT max(id),count(*),ARRAY(SELECT id FROM live) FROM vector_page"#
-        );
         let stride = (524288 / query.values.len().max(1)).clamp(1, 256);
+        // Each bounded row has one ordered key array and a binary payload.
+        // The schema guarantees a fixed length per vector. While the next
+        // batch arrives, one CPU worker scores the previous page. It cannot
+        // access the database, and cancellation leaves at most one page.
+        use sqlx::Row;
+        let width = query
+            .values
+            .len()
+            .checked_mul(4)
+            .filter(|n| *n > 0)
+            .ok_or(CoreError::Invalid)?;
         let mut after = String::new();
-        let mut top = Vec::new();
+        let values = std::sync::Arc::new(query.values.clone());
+        let mut ranked = Vec::new();
+        type Scores = Result<Vec<(f64, String)>>;
+        let mut scoring: Option<tokio::task::JoinHandle<Scores>> = None;
         loop {
-            let (next, count, allowed): (Option<String>, i64, Vec<String>) = sqlx::query_as(&sql)
-                .bind(owner)
-                .bind(public)
-                .bind(bot)
-                .bind(exact)
-                .bind(&query.model)
-                .bind(query.values.len() as i64)
-                .bind(&after)
-                .bind(WINDOW)
-                .fetch_one(self.connection())
-                .await
-                .map_err(db_error)?;
-            for ids in allowed.chunks(stride) {
-                let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-                    "SELECT ref_id,vector FROM app.memory_vectors WHERE wid=app.current_wid()
-                     AND kind='memory' AND ref_id=ANY($1) AND model=$2 AND dims=$3 LIMIT 256",
-                )
-                .bind(ids)
-                .bind(&query.model)
-                .bind(query.values.len() as i64)
-                .fetch_all(self.connection())
-                .await
-                .map_err(db_error)?;
-                top.extend(
-                    rows.into_iter()
-                        .filter_map(|(key, raw)| similarity(&query.values, &raw).map(|v| (v, key))),
-                );
-                top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                top.truncate(60);
+            let page=sqlx::query("SELECT array_agg(ref_id ORDER BY ref_id),string_agg(vector,''::bytea ORDER BY ref_id)
+                FROM (SELECT ref_id,vector FROM app.memory_vectors
+                 WHERE wid=app.current_wid() AND kind='memory' AND model=$1 AND dims=$2 AND ref_id>$3
+                 ORDER BY ref_id LIMIT $4) x HAVING count(*)>0")
+                .bind(&query.model).bind(query.values.len() as i64).bind(&after).bind(stride as i64)
+                .fetch_optional(self.connection()).await.map_err(db_error)?;
+            if let Some(previous) = scoring.take() {
+                ranked.extend(previous.await.map_err(|_| CoreError::Internal)??);
             }
-            if count < WINDOW {
+            let Some(page) = page else { break };
+            let ids: Vec<String> = page.try_get(0).map_err(db_error)?;
+            after.clone_from(ids.last().ok_or(CoreError::Internal)?);
+            let values = values.clone();
+            scoring = Some(tokio::task::spawn_blocking(move || {
+                let scorer = CosineQuery::new(&values);
+                let bytes: &[u8] = page.try_get(1).map_err(db_error)?;
+                if bytes.len() != ids.len() * width {
+                    return Err(CoreError::Internal);
+                }
+                Ok(ids
+                    .into_iter()
+                    .zip(bytes.chunks_exact(width))
+                    .filter_map(|(id, row)| scorer.score(row).map(|score| (score, id)))
+                    .collect())
+            }));
+        }
+        let live = authorized(&keys("$5"), access, "$4");
+        let sql = format!("WITH params AS (SELECT $3::text) SELECT id FROM ({live}) authorized");
+        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut winners = Vec::new();
+        let mut start = 0;
+        let mut size = 128;
+        while start < ranked.len() {
+            let end = (start + size).min(ranked.len());
+            let group = &ranked[start..end];
+            let ids = group.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>();
+            let visible: Vec<String> = vals!(self, &sql, owner, public, bot, exact, &ids);
+            let allowed = visible
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>();
+            winners.extend(
+                group
+                    .iter()
+                    .filter(|(_, id)| allowed.contains(id))
+                    .take(60 - winners.len())
+                    .cloned(),
+            );
+            if winners.len() == 60 {
                 break;
             }
-            after = next.ok_or(CoreError::Internal)?;
+            start = end;
+            size = (size * 2).min(2048);
         }
-        Ok(top)
+        Ok(winners)
     }
 }

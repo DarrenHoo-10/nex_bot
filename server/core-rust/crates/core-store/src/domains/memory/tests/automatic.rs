@@ -105,3 +105,121 @@ async fn ten_thousand_automatic_memories_under_forced_rls() {
         }
     }).await;
 }
+
+#[tokio::test]
+async fn folded_facts_cannot_exhaust_agent_dense_candidates() {
+    isolated(|db| async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,r#"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+          UPDATE app.assistant_topics SET owner='bot',parent_id=NULL,sensitivity='normal' WHERE topic_id='t';
+          INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+            SELECT app.current_wid(),'near'||i,'a','fact','每周','计划',m.refs_json,i,i FROM generate_series(0,65) i CROSS JOIN app.assistant_memories m WHERE m.id='f';
+          INSERT INTO app.assistant_topic_evidence SELECT app.current_wid(),'t','near'||i,0 FROM generate_series(1,65) i;
+          INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
+          VALUES(app.current_wid(),'personal','personal','fixture','workspace','fact','独立','笔记',repeat('1',64),1,1);
+          INSERT INTO app.memory_vectors SELECT wid,'memory',id,'test',2,
+             CASE WHEN id IN ('t','near0') THEN decode('0000803f0000003f','hex') ELSE decode('0000803f00000000','hex') END,
+             encode(sha256(convert_to(title||E'\n'||content,'UTF8')),'hex'),updated_at FROM app.assistant_memories WHERE id='t' OR starts_with(id,'near');
+          INSERT INTO app.memory_vectors SELECT wid,'workspace_memory',id,'test',2,decode('0000803f0000803f','hex'),
+             encode(sha256(convert_to(title||E'\n'||content,'UTF8')),'hex'),updated_at FROM app.workspace_memories;"#).await;
+        let q=Vector{model:"test".into(),values:vec![1.,0.]};
+        let scope=AgentScope{owner:"fixture",project:None,only:false,others:false};
+        let mut tx=store.read(&ctx).await.unwrap();
+        let ids=tx.agent_dense(&scope,&q).await.unwrap();
+        assert_eq!(ids.len(),3,"{ids:?}");
+        let (rows,_)=tx.agent_search(&scope,"语义检索",Some(&q),&ids).await.unwrap();
+        for id in ["t","near0","personal"]{
+            assert!(ids.iter().any(|k|k==id));
+            assert!(rows.iter().flatten().any(|r|r.id==id),"lost {id}");
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn container_requires_complete_child_evidence() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+           UPDATE app.assistant_topics SET role='container',overview_stale=0 WHERE topic_id='parent';").await;
+        let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
+        let ids=vec!["parent".to_owned()];
+        let filter=Filter{ids:&ids,exact:true,..Default::default()};
+        for expected in [1,0]{
+            if expected==0 {db.seed(&store,&ctx,&fence,"UPDATE app.assistant_memories SET status='deleted' WHERE id='f';
+              UPDATE app.assistant_topics SET overview_stale=0 WHERE topic_id='parent'").await;}
+            let rows=store.read(&ctx).await.unwrap().memory_rows(&reader,Pool::Memory,&filter,10).await.unwrap();
+            assert_eq!(rows.len(),expected);
+        }
+    }).await
+}
+
+#[tokio::test]
+async fn fifty_thousand_dense_candidates_are_authorized_before_return() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0)").await;
+        for lo in (1..=50_000).step_by(100) {
+            if lo%500==1{store.renew(&ctx,&fence).await.unwrap();}
+            db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms)
+                 SELECT app.current_wid(),'s'||i,'a','fixture',i+1,'chat','user','message','s'||i,'来源'||i,i FROM generate_series({lo},{hi}) i;
+             INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+               SELECT app.current_wid(),'m'||i,'a',CASE WHEN i<=10000 THEN 'topic' ELSE 'fact' END,'记录','历史',
+                 jsonb_build_array(jsonb_build_object('id','s'||i,'hash',encode(sha256(convert_to('来源'||i,'UTF8')),'hex')))::text,i,i
+               FROM generate_series({lo},{hi}) i;
+             INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary,owner)
+               SELECT app.current_wid(),'m'||i,'a','摘要','user' FROM generate_series({lo},{hi}) i WHERE i<=10000;
+             INSERT INTO app.assistant_topic_evidence(wid,topic_id,memory_id,added_at)
+               SELECT app.current_wid(),'m'||((i-10001)/4+1),'m'||i,i FROM generate_series({lo},{hi}) i WHERE i>10000",hi=lo+99)).await;
+        }
+        let query=seed_vector_count(&store,&ctx,&fence,Pool::Memory,50000).await;
+        sqlx::query("ANALYZE app.memory_vectors,app.assistant_memories,app.assistant_topics,app.assistant_topic_evidence,app.message").execute(&db.admin).await.unwrap();
+        let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
+        for pending in [false,true]{
+            store.renew(&ctx,&fence).await.unwrap();
+            if pending{
+                let mut tx=store.write(&ctx,&fence).await.unwrap();
+                tx.queue_forget(&JournalEntry{id:"blocked".into(),plan:ForgetPlan{messages:vec!["s10001".into()],..Default::default()}}).await.unwrap();
+                tx.commit().await.unwrap();
+            }
+            let mut tx=store.read(&ctx).await.unwrap();
+            let before=scans(&mut tx).await;
+            let start=Instant::now();
+            let found=tx.memory_vector_ids(&reader,Pool::Memory,&Filter{exact:true,..Default::default()},&query).await.unwrap();
+            let elapsed=start.elapsed();
+            let scanned=scans(&mut tx).await-before;
+            eprintln!("D27 50k x 1536 pending={pending} ms={:.2} scanned={scanned}",elapsed.as_secs_f64()*1000.);
+            assert_eq!(found.len(),50);
+            assert_eq!(found[0],"m27");
+            assert_eq!(found.iter().any(|id|id=="m1"),!pending);
+            assert!(scanned>0 && scanned<1_000_000);
+            assert!(elapsed<Duration::from_secs(4),"{elapsed:?}");
+        }
+    }).await;
+}
+
+#[tokio::test]
+async fn usage_never_includes_tomorrow() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        let zone=core_domain::zone::Zone::parse("Asia/Shanghai").unwrap();
+        let tomorrow=zone.next("00:00",now()).unwrap();
+        db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.assistant_usage(wid,id,bot_id,purpose,model,status,reserved_tokens,input_tokens,output_tokens,created_at)
+              SELECT app.current_wid(),k::text,'b','retain','m','done',0,10,5,{tomorrow}+k FROM generate_series(-1,1) k")).await;
+        let view=store.read(&ctx).await.unwrap().memory_statistics("fixture",Some("b"),1,&zone).await.unwrap();
+        assert_eq!(view["totals"]["calls"],1);
+        assert_eq!(view["trend"][0]["calls"],1);
+        assert_eq!(view["calls"][0]["id"],"-1");
+    }).await;
+}

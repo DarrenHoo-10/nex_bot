@@ -154,6 +154,12 @@ async fn journal_receipts_match_the_generation_and_never_emit_twice() {
                     tx.queue_forget(&entry).await,
                     Err(CoreError::Conflict)
                 ));
+                tx.replay_memory_entry(&entry).await.unwrap();
+                assert!(tx.pending_forget().await.unwrap().is_empty());
+                assert!(matches!(
+                    tx.replay_memory_entry(&bad).await,
+                    Err(CoreError::Conflict)
+                ));
             }
             tx.commit().await.unwrap();
         }
@@ -1383,6 +1389,16 @@ async fn seed_dense_vectors(
     fence: &core_domain::access::WriteFence,
     pool: Pool,
 ) -> Vector {
+    seed_vector_count(store, ctx, fence, pool, 10_000).await
+}
+
+async fn seed_vector_count(
+    store: &crate::postgres::PgStore,
+    ctx: &core_domain::access::WorkspaceContext,
+    fence: &core_domain::access::WriteFence,
+    pool: Pool,
+    count: u32,
+) -> Vector {
     let (table, prefix) = match pool {
         Pool::Note => ("workspace_memories", ""),
         Pool::Memory => ("assistant_memories", "m"),
@@ -1395,7 +1411,7 @@ async fn seed_dense_vectors(
           FROM unnest($1::text[],$2::bytea[]) v(id,bytes)
           JOIN app.{table} n ON n.wid=app.current_wid() AND n.id=v.id"#
     );
-    for start in (1u32..=10_000).step_by(250) {
+    for start in (1u32..=count).step_by(250) {
         if (start - 1) % 500 == 0 {
             store.renew(ctx, fence).await.unwrap();
         }
@@ -1433,7 +1449,7 @@ async fn seed_dense_vectors(
     .fetch_one(read.connection())
     .await
     .unwrap();
-    assert_eq!((n, bytes), (10_000, 61_440_000));
+    assert_eq!((n, bytes), (i64::from(count), i64::from(count) * 6144));
     eprintln!("D27 dense {pool:?} rows={n} dims={DENSE_DIMS} bytes={bytes}");
     Vector {
         model: "test".into(),

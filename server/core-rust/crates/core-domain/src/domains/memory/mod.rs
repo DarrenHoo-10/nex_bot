@@ -228,20 +228,36 @@ pub fn unit(mut values: Vec<f32>) -> Option<Vec<f32>> {
     }
     Some(values)
 }
+/// A dense page uses the same query for each row. Keep the original
+/// f64 accumulation order, but calculate its squared norm only once.
+pub struct CosineQuery<'a> {
+    values: &'a [f32],
+    norm: f64,
+}
+impl<'a> CosineQuery<'a> {
+    pub fn new(values: &'a [f32]) -> Self {
+        let norm = values.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        Self { values, norm }
+    }
+    pub fn score(&self, stored: &[u8]) -> Option<f64> {
+        let (bytes, tail) = stored.as_chunks::<4>();
+        if !tail.is_empty() || bytes.len() != self.values.len() {
+            return None;
+        }
+        let (mut dot, mut v) = (0., 0.);
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = f64::from(f32::from_le_bytes(bytes[i]));
+            dot += f64::from(self.values[i]) * b;
+            v += b * b;
+            i += 1;
+        }
+        let score = dot / (self.norm * v).sqrt();
+        score.is_finite().then_some(score)
+    }
+}
 pub fn similarity(query: &[f32], stored: &[u8]) -> Option<f64> {
-    if query.len().checked_mul(4)? != stored.len() {
-        return None;
-    }
-    let (mut dot, mut q, mut v) = (0., 0., 0.);
-    for (&a, bytes) in query.iter().zip(stored.as_chunks::<4>().0) {
-        let a = f64::from(a);
-        let b = f64::from(f32::from_le_bytes(*bytes));
-        dot += a * b;
-        q += a * a;
-        v += b * b;
-    }
-    let score = dot / (q * v).sqrt();
-    score.is_finite().then_some(score)
+    CosineQuery::new(query).score(stored)
 }
 
 #[cfg(test)]

@@ -613,7 +613,7 @@ impl PgRead {
         if !s.only {
             let external: bool = val!(self, "SELECT to_regclass('app.external_bots') IS NOT NULL");
             for (score, id) in self
-                .automatic_vectors(s.owner, "", false, true, Access::Agent { external }, query)
+                .automatic_vectors(s.owner, "", false, false, Access::Agent { external }, query)
                 .await?
             {
                 let winner = top.entry(id).or_insert(score);

@@ -84,7 +84,15 @@ pub(super) async fn recover(
     let Ok(mut guard) = state.publisher.clone().try_lock_owned() else {
         return Ok(());
     };
-    let staged = store.read(ctx).await?.memory_intents().await?;
+    let mut staged = store.read(ctx).await?.memory_intents().await?;
+    if !staged.is_empty() {
+        // Wait for an in-flight Unpublished commit before reconstructing
+        // the journal. Keep the publisher lock, never a SQL lock, over I/O.
+        let mut tx = store.write(ctx, fence).await?;
+        tx.lock_workflow().await?;
+        staged = tx.memory_intents().await?;
+        tx.commit().await?;
+    }
     let initial = !state.loaded.load(Ordering::Acquire);
     if !initial && staged.is_empty() {
         return Ok(());
@@ -131,7 +139,7 @@ pub(super) async fn recover(
             let mut tx = store.write(ctx, fence).await?;
             tx.lock_workflow().await?;
             for entry in chunk {
-                tx.queue_forget(entry).await?;
+                tx.replay_memory_entry(entry).await?;
             }
             tx.commit().await?;
         }

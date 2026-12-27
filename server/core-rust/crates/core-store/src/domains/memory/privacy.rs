@@ -449,6 +449,23 @@ impl PgWrite {
         }
         Ok(false)
     }
+    /// A cancelled withdrawal can leave an old journal entry on disk.
+    /// Ignore only an exact negative receipt. Mismatches remain conflicts.
+    pub async fn replay_memory_entry(&mut self, entry: &JournalEntry) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_internal()?;
+        let digest = RequestHash::of(canonical(&json!([false, entry.plan])).as_bytes());
+        if val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.inbound_receipt WHERE source='memory.journal' AND event_key=$1 AND request_hash=$2)",
+            &entry.id,
+            digest.bytes().as_slice()
+        ) {
+            return Ok(());
+        }
+        self.queue_forget(entry).await
+    }
+
     pub async fn pending_forget(&mut self) -> Result<Vec<String>> {
         Ok(self
             .pending_forget_pages()
@@ -540,7 +557,7 @@ impl PgWrite {
     }
 }
 
-impl PgRead {
+impl<M: Send> PgTx<M> {
     /// Prepared plans survive caller cancellation, including cancellation
     /// between the atomic rename and directory sync. Never return raw data.
     pub async fn memory_intents(&mut self) -> Result<Journal> {

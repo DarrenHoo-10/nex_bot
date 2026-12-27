@@ -23,6 +23,22 @@ fn local_day(zone: &Zone, at: i64) -> Result<(String, i64)> {
     Ok((date.to_string(), hi))
 }
 
+// Midnight can be a gap, a fold or an entirely skipped civil day.
+fn next_boundary(at: i64, zone: &Zone) -> Result<i64> {
+    let today = zone.local_date(at)?;
+    let mut low = at;
+    let mut high = at + 48 * 3_600_000;
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if zone.local_date(mid)? == today {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Ok(high)
+}
+
 fn boundaries(mut at: i64, days: i64, zone: &Zone) -> Result<(Vec<String>, Vec<i64>)> {
     let mut starts = Vec::new();
     let mut labels = Vec::new();
@@ -50,24 +66,27 @@ impl PgRead {
         self.check_owner(owner)?;
         if let Some(bot) = bot {
             self.memory_bot(owner, bot).await?;
-            let (labels, starts) = boundaries(now(), days, zone)?;
+            let at = now();
+            let (labels, starts) = boundaries(at, days, zone)?;
+            let upper = next_boundary(at, zone)?;
             let mut totals: Value = val!(
                 self,
                 r#"WITH usage AS (
-                SELECT u.* FROM app.assistant_usage u WHERE bot_id=$1 AND created_at>=($2::bigint[])[1]
+                SELECT u.* FROM app.assistant_usage u WHERE bot_id=$1 AND created_at>=($2::bigint[])[1] AND created_at<$4
                 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=u.task_id)
                 AND NOT EXISTS(SELECT FROM app.memory_blocked p WHERE (p.kind='tasks' AND p.id=u.task_id) OR (p.kind='bots' AND p.id=u.bot_id))
             ) SELECT jsonb_build_object('totals',jsonb_build_object('input_tokens',sum(input_tokens),'output_tokens',sum(output_tokens),'cache_read',sum(cache_read),'cache_write',sum(cache_write),'calls',count(*),'unknown_calls',count(*) FILTER(WHERE input_tokens IS NULL OR output_tokens IS NULL)),
              'groups',coalesce((SELECT jsonb_agg(g ORDER BY g.purpose) FROM (SELECT purpose,count(*) calls,sum(input_tokens) input_tokens,sum(output_tokens) output_tokens FROM usage GROUP BY purpose) g),'[]'),
              'trend',coalesce((SELECT jsonb_agg(g ORDER BY g.day) FROM (SELECT ($3::text[])[width_bucket(created_at,$2::bigint[])] AS day,sum(input_tokens+output_tokens) tokens,count(*) calls FROM usage GROUP BY day) g),'[]'),
              'calls',coalesce((SELECT jsonb_agg(to_jsonb(c)-'wid'-'owner_boot' ORDER BY c.created_at DESC,c.id) FROM (SELECT * FROM usage ORDER BY created_at DESC,id LIMIT 100)c),'[]'),
-             'memoryTokens',(SELECT sum(m.memory_tokens) FROM app.model_invocations m JOIN app.task_runs r ON m.run_id=r.id WHERE r.bot_id=$1 AND m.created_at>=($2::bigint[])[1]
+             'memoryTokens',(SELECT sum(m.memory_tokens) FROM app.model_invocations m JOIN app.task_runs r ON m.run_id=r.id WHERE r.bot_id=$1 AND m.created_at>=($2::bigint[])[1] AND m.created_at<$4
                AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=r.task_id)
                AND NOT EXISTS(SELECT FROM app.memory_blocked p WHERE (p.kind='tasks' AND p.id=r.task_id) OR (p.kind='bots' AND p.id=$1))),
              'working',EXISTS(SELECT FROM app.memory_work WHERE bot_id=$1),'cost',NULL) FROM usage"#,
                 bot,
                 &starts,
-                &labels
+                &labels,
+                upper
             );
             totals["work"]=opt!(self,"SELECT jsonb_build_object('id',id,'kind',kind,'uncertain',uncertain,'createdAt',created_at) FROM app.memory_work WHERE bot_id=$1",bot).unwrap_or(Value::Null);
             return Ok(totals);
@@ -105,6 +124,7 @@ fn usage_starts_at_first_real_instant_of_day() {
         let noon = zone.at(day.parse().unwrap(), "12:00").unwrap();
         let (labels, times) = boundaries(noon, 2, &zone).unwrap();
         assert_eq!(labels[1], day);
+        assert_eq!(next_boundary(times[1] - 1, &zone).unwrap(), times[1]);
         assert_eq!(zone.wall(times[1]).unwrap().hour(), first);
         assert_eq!(
             zone.local_date(times[1] - 1).unwrap().to_string(),

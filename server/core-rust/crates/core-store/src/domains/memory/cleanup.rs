@@ -373,7 +373,7 @@ impl<M: Send> PgTx<M> {
             let page:Vec<(String,i64)>=sqlx::query_as("SELECT m.id,m.legacy_seq FROM app.assistant_memories m
                 JOIN LATERAL (SELECT 1 FROM app.assistant_topics t WHERE t.wid=m.wid AND t.topic_id=m.id
                     AND t.role='leaf' AND t.special IS NULL AND (t.owner='user' OR t.bot_id=$1) LIMIT 1) leaf ON true
-                WHERE m.wid=app.current_wid() AND m.status='active' AND m.legacy_seq>$2
+                WHERE m.wid=app.current_wid() AND m.status='active' AND m.kind='topic' AND m.legacy_seq>$2
                   AND m.legacy_seq<=(SELECT snapshot_rowid FROM app.assistant_memory_migrations
                       WHERE wid=app.current_wid() AND bot_id=$1 AND name='dedupe-v1' AND state='running')
                 AND (cardinality($3::text[])=0 OR m.id=ANY($3))
