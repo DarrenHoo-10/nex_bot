@@ -741,4 +741,312 @@ mod tests {
         })
         .await;
     }
+
+    struct DeviceTestTools(super::super::tools::Registry);
+    impl core_store::domains::runtime::bridge::ToolBindings for DeviceTestTools {
+        fn rule(&self, name: &str) -> Option<core_store::domains::runtime::bridge::ToolRule> {
+            if name == "device.exec" {
+                Some(core_store::domains::runtime::bridge::ToolRule {
+                    scope: core_store::domains::runtime::bridge::ToolScope::Task,
+                    gate: core_store::domains::runtime::bridge::ToolGate::Standard,
+                })
+            } else {
+                self.0.rule(name)
+            }
+        }
+        fn local<'a>(
+            &'a self,
+            w: &'a Workspace,
+            tx: &'a mut core_store::postgres::PgWrite,
+            c: core_store::domains::runtime::bridge::ToolContext<'a>,
+        ) -> core_domain::domains::conversations::Pending<
+            'a,
+            Option<core_wire::runner::v1::ToolResult>,
+        > {
+            self.0.local(w, tx, c)
+        }
+        fn outbound<'a>(
+            &'a self,
+            w: &'a Workspace,
+            tx: &'a mut core_store::postgres::PgWrite,
+            op: &'a core_domain::domains::runtime::Operation,
+        ) -> core_domain::domains::conversations::Pending<
+            'a,
+            Option<core_domain::domains::runtime::Outbound>,
+        > {
+            self.0.outbound(w, tx, op)
+        }
+        fn dispatch<'a>(
+            &'a self,
+            op: &'a core_domain::domains::runtime::Operation,
+            call: &'a core_domain::ports::Call,
+        ) -> core_domain::domains::conversations::Pending<'a, core_domain::domains::runtime::Dispatch>
+        {
+            self.0.dispatch(op, call)
+        }
+    }
+
+    #[tokio::test]
+    async fn feishu_device_approval_reads_local_version_and_rejects_grant_drift() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let (ctx, _) = workspace(db.wid, 1);
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let args = json!({"action": "device.exec", "deviceId": "dev-1", "command": "ls"});
+            let args_json = args.to_string();
+            let mk_call = |call_id: &str| {
+                let env = core_domain::legacy_digest::canonical(&json!({
+                    "version": 1,
+                    "callId": call_id,
+                    "botId": "b",
+                    "taskId": "task-1",
+                    "capability": "device.exec",
+                    "targetId": "dev-1",
+                    "arguments": args,
+                }));
+                let digest_hex = core_domain::legacy_digest::hash(&env);
+                (env, digest_hex)
+            };
+            let (env_v3, hash_v3) = mk_call("call-v3");
+            let (env_leg, hash_leg) = mk_call("call-leg");
+            let (env_drift, hash_drift) = mk_call("call-drift");
+            let snap_v3 = json!({
+                "policyVersion": 1,
+                "modeVersion": 0,
+                "resourceVersion": 3,
+                "localVersion": 3,
+                "requireApproval": true,
+                "vaultVersions": {},
+                "secretOriginMismatch": false,
+                "rememberDisabled": false,
+            })
+            .to_string();
+            let snap_leg = json!({
+                "policyVersion": 1,
+                "modeVersion": 0,
+                "resourceVersion": 3,
+                "localPolicyVersion": 3,
+                "requireApproval": true,
+                "vaultVersions": {},
+                "secretOriginMismatch": false,
+                "rememberDisabled": false,
+            })
+            .to_string();
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.memberships(wid,workspace_id,user_id,status)
+                       VALUES(app.current_wid(),'personal','local-owner','active');
+                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
+                       VALUES(app.current_wid(),'desktop-owner','personal','local-owner','local',9007199254740991,1);
+                     INSERT INTO app.bots(wid,id,owner_user_id,status)
+                       VALUES(app.current_wid(),'b','local-owner','active');
+                     INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,approval_mode,version)
+                       VALUES(app.current_wid(),'b','personal','local-owner','{{\"inheritDefaults\":true}}','ask',1);
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
+                       VALUES(app.current_wid(),'dev-1','personal','local-owner','测试机','mac','1','bound','[]',1,1);
+                     INSERT INTO app.device_local_grants(wid,device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at)
+                       VALUES(app.current_wid(),'dev-1','shared','personal','local-owner',3,'{{}}','active',1);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+                       VALUES(app.current_wid(),'conv','b','local-owner','open');
+                     INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,
+                       storage_key,sdk_version,format_version,status,created_at)
+                       VALUES(app.current_wid(),'rs','personal','local-owner','conv','b','rs','1','1','active',1);
+                     INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,authorized_session_id,status,created_at,deadline_at)
+                       VALUES(app.current_wid(),'task-1','personal','b','local-owner','conv','desktop-owner','awaiting_approval',1,9007199254740991);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,
+                       runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,
+                       model_id,status,started_at)
+                       VALUES(app.current_wid(),'run-1','task-1','personal','local-owner','conv','b',
+                         'rs',1,'w','c',1,'m','active',1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,
+                       bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,
+                       target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,authorization_snapshot_json,created_at)
+                       VALUES
+                         (app.current_wid(),'call-v3','task-1','run-1','personal','local-owner','conv','b','rs','e1','p1',
+                          'device.exec','1','device','dev-1','{args_json}','{env_v3}','{hash_v3}','awaiting_approval','{snap_v3}',2),
+                         (app.current_wid(),'call-leg','task-1','run-1','personal','local-owner','conv','b','rs','e2','p2',
+                          'device.exec','1','device','dev-1','{args_json}','{env_leg}','{hash_leg}','awaiting_approval','{snap_leg}',3),
+                         (app.current_wid(),'call-drift','task-1','run-1','personal','local-owner','conv','b','rs','e3','p3',
+                          'device.exec','1','device','dev-1','{args_json}','{env_drift}','{hash_drift}','awaiting_approval','{snap_v3}',4);
+                     INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
+                       VALUES
+                         (app.current_wid(),'apr-v3','call-v3','personal','local-owner','{hash_v3}',1,'pending',2,9007199254740991),
+                         (app.current_wid(),'apr-leg','call-leg','personal','local-owner','{hash_leg}',1,'pending',3,9007199254740991),
+                         (app.current_wid(),'apr-drift','call-drift','personal','local-owner','{hash_drift}',1,'pending',4,9007199254740991);
+                     INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,created_at)
+                       VALUES(app.current_wid(),'conn-f','feishu','','http','feishu',1);
+                     INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,brand,owner_open_id,app_secret,bot_id,created_at)
+                       VALUES(app.current_wid(),'conn-f','app-1','feishu','alice','enc','b',1);
+                     INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id,enabled)
+                       VALUES(app.current_wid(),'app-1','chat-p2p','p2p','alice',1);
+                     INSERT INTO app.personal_feishu_messages(wid,message_id,app_id,chat_id,chat_type,sender_open_id,created_at,state,task_id,conversation_id)
+                       VALUES(app.current_wid(),'msg-1','app-1','chat-p2p','p2p','alice',1,'routed','task-1','conv');"
+                ),
+            )
+            .await;
+
+            let vault = Arc::new(VaultKey::from_root(&[6; 32], None).unwrap());
+            let auth = Arc::new(crate::domains::identity::WorkspaceAuth {
+                store: store.clone(),
+                wid: db.wid,
+                epoch: 1,
+                incoming: core_domain::domains::identity::Key::new(
+                    &core_domain::domains::identity::random::<32>().unwrap(),
+                )
+                .unwrap(),
+                outgoing: core_domain::domains::identity::Key::new(
+                    &core_domain::domains::identity::random::<32>().unwrap(),
+                )
+                .unwrap(),
+                endpoint: crate::domains::identity::EdgeEndpoint::Loopback(
+                    "127.0.0.1:1".parse().unwrap(),
+                ),
+            });
+            let links = Arc::new(
+                super::super::adapters::Links::new(
+                    auth,
+                    "http://127.0.0.1:1".into(),
+                    Arc::new(WorkspaceCipher::from_root(&[6; 32], None).unwrap()),
+                    store.clone(),
+                )
+                .unwrap(),
+            );
+            let ws = Workspace {
+                bots: links,
+                tools: Arc::new(DeviceTestTools(super::super::tools::Registry::new().unwrap())),
+                origin: "http://127.0.0.1:1".into(),
+                devices: Default::default(),
+                public_core: "core".into(),
+                workspace_core: "personal".into(),
+                cipher: Arc::new(WorkspaceCipher::from_root(&[6; 32], None).unwrap()),
+                vault: vault.clone(),
+                zone: "Asia/Shanghai".into(),
+            };
+
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            assert_eq!(tx.scan_feishu_approvals(&ws, &vault).await.unwrap(), 3);
+            let mut card_ids = std::collections::HashMap::new();
+            for i in 1..=3 {
+                let part = tx.claim_feishu_part().await.unwrap().unwrap();
+                let mid = format!("om_dev_{i}");
+                card_ids.insert(part.part.source_key.clone(), mid.clone());
+                tx.settle_feishu(
+                    &part,
+                    &Outcome {
+                        state: "sent".into(),
+                        message_id: Some(mid),
+                        evidence: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+
+            let make_click = |card_mid: &str, msg_id: &str, apr_id: &str, hash_val: &str| {
+                let scope = Scope {
+                    app_id: "app-1".into(),
+                    tenant_key: "t".into(),
+                    chat_id: "chat-p2p".into(),
+                    actor_open_id: "alice".into(),
+                    group: false,
+                    binding_version: 0,
+                    identity_version: 0,
+                };
+                let mut d = Delivery {
+                    source_key: source(&scope, "card", msg_id),
+                    destination: RouteTarget {
+                        wid: db.wid,
+                        target: Target::Workspace,
+                    },
+                    scope,
+                    message_id: msg_id.into(),
+                    kind: "card".into(),
+                    event: json!({
+                        "context": {"open_message_id": card_mid},
+                        "operator": {"open_id": "alice"},
+                        "action": {"value": {"kind": "approval", "id": apr_id, "hash": hash_val, "decision": "allow"}}
+                    }),
+                    digest: String::new(),
+                };
+                d.digest = digest(&d);
+                d
+            };
+
+            // 1. Modern snapshot (`localVersion`) matches device_local_grants.policy_version -> approved.
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let r1 = tx
+                .accept_feishu(
+                    None,
+                    &make_click(&card_ids["approval:apr-v3"], "dev-click-1", "apr-v3", &hash_v3),
+                    &ws,
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(r1.response, Some(json!({"toast": {"type": "success", "content": "已同意"}})));
+
+            // 2. Legacy snapshot (`localPolicyVersion`) also matches policy_version -> approved.
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let r2 = tx
+                .accept_feishu(
+                    None,
+                    &make_click(&card_ids["approval:apr-leg"], "dev-click-2", "apr-leg", &hash_leg),
+                    &ws,
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(r2.response, Some(json!({"toast": {"type": "success", "content": "已同意"}})));
+
+            // 3. Grant version drift (3 -> 4) rejects approval and keeps it pending.
+            sqlx::query(
+                "UPDATE app.device_local_grants SET policy_version=4 WHERE wid=$1 AND device_id='dev-1'",
+            )
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let r3 = tx
+                .accept_feishu(
+                    None,
+                    &make_click(
+                        &card_ids["approval:apr-drift"],
+                        "dev-click-3",
+                        "apr-drift",
+                        &hash_drift,
+                    ),
+                    &ws,
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert_eq!(
+                r3.response.as_ref().and_then(|v| v["toast"]["type"].as_str()),
+                Some("error")
+            );
+            let statuses: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id, status FROM app.approvals WHERE wid=$1 ORDER BY id",
+            )
+            .bind(db.wid)
+            .fetch_all(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(
+                statuses,
+                vec![
+                    ("apr-drift".into(), "pending".into()),
+                    ("apr-leg".into(), "approved".into()),
+                    ("apr-v3".into(), "approved".into()),
+                ]
+            );
+        })
+        .await;
+    }
 }

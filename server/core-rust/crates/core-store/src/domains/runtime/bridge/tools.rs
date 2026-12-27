@@ -455,7 +455,9 @@ impl Workspace {
     ) -> Pending<'a, Policy> {
         Box::pin(async move {
             let (s, f) = self.inspect_tool(tx, op).await?;
-            let local_snapshot = f["localVersion"].as_i64();
+            let local_snapshot = f["localVersion"]
+                .as_i64()
+                .or_else(|| f["localPolicyVersion"].as_i64());
             let local_active = if local_snapshot.is_some() {
                 local_grant(tx, &op.target).await?
             } else {
