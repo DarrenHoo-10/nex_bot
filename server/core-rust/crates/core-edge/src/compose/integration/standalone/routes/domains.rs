@@ -183,6 +183,52 @@ impl Pair<'_> {
             &["/error"],
         )
         .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/connector-monitors/list",
+            json!({}),
+            200,
+            &["/monitors"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/connectors/oauth/status?id=missing",
+            Value::Null,
+            400,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/connectors/oauth/cancel",
+            json!({"id":"missing"}),
+            400,
+            &["/error"],
+        )
+        .await;
+        let toggle = json!({"id":"local-mcp","version":1,"enabled":false});
+        self.fields(
+            user,
+            "POST",
+            "/api/connectors/toggle",
+            toggle.clone(),
+            200,
+            &["/ok"],
+        )
+        .await;
+        self.fields(
+            user,
+            "POST",
+            "/api/connectors/toggle",
+            toggle,
+            400,
+            &["/error"],
+        )
+        .await;
         self.speech(user).await;
         self.devices(user, db, wid).await;
         for path in ["/api/node", "/api/node/reconcile"] {

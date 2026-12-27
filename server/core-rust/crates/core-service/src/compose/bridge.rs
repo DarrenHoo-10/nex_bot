@@ -197,7 +197,7 @@ pub(super) fn install(state: http::AppState, job: WorkspaceContext) -> Result<ht
 
 // D02 implements the session check and callback withdrawal used by logout.
 // No D17 tool delivery or finance probe is installed by this binding.
-struct ConnectorDependencies;
+pub(super) struct ConnectorDependencies;
 impl ConnectorEvents for ConnectorDependencies {
     fn deliver<'a>(&'a self, _: &'a mut PgWrite, _: Delivery<'a>) -> Pending<'a, Option<String>> {
         Box::pin(async { Err(missing("D17 delivery")) })

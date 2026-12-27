@@ -7,6 +7,7 @@ mod routing;
 pub use legacy::{LEGACY, workspace_paths, workspace_routes};
 mod bridge;
 mod cli;
+mod connector_views;
 mod devices;
 pub mod push;
 #[cfg(all(test, feature = "compose-fixtures"))]
@@ -202,7 +203,7 @@ fn unavailable() -> http::UnavailableRoutes {
         (routines::ROUTES, "D11 routines / D08 runtime"),
         (jobs::ROUTES, "D12 jobs / D08 runtime"),
         (groups::ROUTES, "D13 groups / D08 runtime"),
-        (connectors::ROUTES, "D17 connectors"),
+        (connectors::ROUTES, "D17 connectors / D08 audit / provider"),
         (finance::ROUTES, "D21 finance / Stock"),
         (domains::wecom::ROUTES, "D20 wecom / D07 D08"),
         (external_bots::ROUTES, "D22 external_bots"),
@@ -230,6 +231,7 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
         "/api/todos",
+        "/api/connectors/oauth/status",
         "/api/jobs/detail",
         "/api/jobs/history",
         "/api/routines/occurrence",
@@ -245,6 +247,18 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/secret-requests/{id}/dismiss",
     ] {
         map.insert((Method::POST, path), "D16 vault / D08 wakeups");
+    }
+    // These D17 commands finish locally under the D02 session projection.
+    // No OAuth start, monitor job, test, revocation or provider I/O is registered.
+    for path in [
+        "/api/connector-monitors/list",
+        "/api/connectors/oauth/cancel",
+        "/api/connectors/grant",
+        "/api/connectors/toggle",
+    ] {
+        for method in [Method::POST, Method::PUT, Method::PATCH, Method::DELETE] {
+            map.remove(&(method, path));
+        }
     }
     map.remove(&(Method::POST, "/api/todos/daily-panel"));
     map.remove(&(Method::POST, "/api/wecom/toggle"));
@@ -435,6 +449,7 @@ async fn compose(
     )
     .with_service(cipher)
     .with_service(domains::teams::TeamLogins(Box::new(adapters::TeamOwner)));
+    let state = state.with_service(connector_views::local(origin.clone()));
     let links = Arc::new(adapters::Links::new(auth, origin, state.service()?, store)?);
     let mut sync = links.sync(workspace_core);
     let gateway = devices::gateway(owner, links.clone(), collector);

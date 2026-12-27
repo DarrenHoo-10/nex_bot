@@ -864,6 +864,7 @@ async fn scenario(db: Database, end: End) {
         ("/api/secret-requests/fixture/submit", "D16"),
         ("/api/secret-requests/fixture/dismiss", "D16"),
         ("/api/jobs/input", "D12"),
+        ("/api/connectors/test", "D17"),
         ("/api/routines/run", "D11"),
         ("/api/groups/list", "D13"),
         ("/api/connections/save", "D15"),
