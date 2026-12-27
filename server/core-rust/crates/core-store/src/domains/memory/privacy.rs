@@ -244,26 +244,34 @@ impl PgWrite {
         key: &str,
         deleted: bool,
     ) -> Result<()> {
+        self.invalidate_authorized_documents(owner, &[key.to_owned()], deleted)
+            .await
+    }
+    pub(super) async fn invalidate_authorized_documents(
+        &mut self,
+        owner: &str,
+        ids: &[String],
+        deleted: bool,
+    ) -> Result<()> {
         self.lock_workflow().await?;
-        let ids = [key.to_owned()];
-        self.drop_refs(&ids, &[]).await?;
+        self.drop_refs(ids, &[]).await?;
         exec!(
             self,
-            "DELETE FROM app.memory_vectors WHERE kind='document' AND ref_id=$1",
-            key
+            "DELETE FROM app.memory_vectors WHERE kind='document' AND ref_id=ANY($1)",
+            ids
         );
         if deleted {
             exec!(
                 self,
-                "DELETE FROM app.assistant_topic_members WHERE kind='document' AND ref_id=$1",
-                key
+                "DELETE FROM app.assistant_topic_members WHERE kind='document' AND ref_id=ANY($1)",
+                ids
             );
             exec!(
                 self,
-                "DELETE FROM app.assistant_topic_member_scan WHERE kind='document' AND ref_id=$1",
-                key
+                "DELETE FROM app.assistant_topic_member_scan WHERE kind='document' AND ref_id=ANY($1)",
+                ids
             );
-            let notes = self.chains(owner, &ids, &[]).await?;
+            let notes = self.chains(owner, ids, &[]).await?;
             self.retract(&notes, false).await?;
         }
         Ok(())

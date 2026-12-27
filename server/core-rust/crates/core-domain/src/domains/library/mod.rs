@@ -84,6 +84,16 @@ pub enum Change<'a> {
     },
 }
 pub trait MemoryWrite<T>: Sources<T> {
+    /// Compare the complete live (id, version) set under the parent lock
+    /// before removing any pages. Caller supplies headers in byte order.
+    fn delete_book_pages<'a>(
+        &'a self,
+        tx: &'a mut T,
+        book: &'a str,
+        members: &'a [(&'a str, i64)],
+        actor: &'a str,
+        now: i64,
+    ) -> Reply<'a, ()>;
     /// D27 owns the document, content, history, recall, embeddings and audit.
     /// Match the old version, withdraw every old projection and update atomically.
     fn change<'a>(

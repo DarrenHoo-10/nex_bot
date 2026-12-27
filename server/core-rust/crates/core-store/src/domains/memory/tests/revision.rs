@@ -137,3 +137,112 @@ async fn repeated_topic_ids_are_a_validation_error_and_aliases_obey_the_limit() 
     })
     .await;
 }
+
+#[tokio::test]
+async fn compact_catalog_preserves_composer_without_exposing_text() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        let bridge = LibraryBridge {
+            wid: db.wid,
+            gate: Arc::new(Gate(false)),
+        };
+        let mut tx = store.read(&ctx).await.unwrap();
+        let catalog = bridge.catalog(&mut tx).await.unwrap();
+        let full = bridge.owned_snapshot(&mut tx).await.unwrap();
+        assert_eq!(catalog.source.compose_bot.as_deref(), Some("b"));
+        assert_eq!(catalog.source.compose_bot, full.source.compose_bot);
+        assert!(
+            catalog
+                .source
+                .documents
+                .iter()
+                .all(|d| d.page.content.is_empty())
+        );
+        assert!(catalog.source.materials.is_empty());
+        drop(tx);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.queue_forget(
+            &JournalEntry {
+                id: id(),
+                plan: ForgetPlan {
+                    bots: vec!["b".into()],
+                    ..Default::default()
+                },
+            },
+            None,
+            Some(&FixtureCleanup),
+        )
+        .await
+        .unwrap();
+        assert!(
+            bridge
+                .catalog(&mut tx)
+                .await
+                .unwrap()
+                .source
+                .compose_bot
+                .is_none()
+        );
+        drop(tx);
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.workspace_memory_settings SET enabled=0",
+        )
+        .await;
+        let mut read = store.read(&ctx).await.unwrap();
+        assert!(
+            bridge
+                .catalog(&mut read)
+                .await
+                .unwrap()
+                .source
+                .compose_bot
+                .is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn whole_book_delete_rechecks_and_invalidates_the_complete_locked_set() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,WITH_BOOK).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,book_id)
+              SELECT app.current_wid(),id,'personal','fixture','workspace','题目',id,repeat('a',64),'{}','active',1,1,book FROM (VALUES('second','book'),('unrelated','other')) t(id,book);
+          INSERT INTO app.memory_content SELECT wid,id,'正文' FROM app.memory_documents WHERE id<>'doc';
+          INSERT INTO app.memory_vectors SELECT wid,'document',id,'v',1,decode('0000803f','hex'),content_hash,1 FROM app.memory_documents WHERE id<>'doc';
+          INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,source_ref,created_at,updated_at)
+             VALUES(app.current_wid(),'note','personal','fixture','workspace','fact','笔记','正文',repeat('a',64),'doc:second:1',1,2)").await;
+        let bridge=LibraryBridge{wid:db.wid,gate:Arc::new(Gate(false))};
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        for bad in [vec![("doc",2)],vec![("doc",1),("second",1)],vec![("doc",2),("doc",2)],vec![("doc",2),("unrelated",1)]] {
+            assert!(matches!(bridge.delete_book_pages(&mut tx,"book",&bad,"owner",20).await, Err(CoreError::Legacy{status:409,..})));
+        }
+        let members=[("doc",2),("second",1)];
+        tx.queue_forget(&JournalEntry{id:id(),plan:ForgetPlan{documents:vec!["second".into()],..Default::default()}},None,Some(&FixtureCleanup)).await.unwrap();
+        assert!(bridge.delete_book_pages(&mut tx,"book",&members,"owner",20).await.is_err());
+        drop(tx);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        bridge.delete_book_pages(&mut tx,"book",&members,"owner",20).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        let counts:(i64,i64,i64,i64)=sqlx::query_as("SELECT
+            (SELECT count(*) FROM app.memory_documents WHERE status='deleted' AND (id,version) IN (('doc',3),('second',2))),
+            (SELECT count(*) FROM app.memory_vectors WHERE ref_id<>'unrelated'),
+            (SELECT count(*) FROM app.workspace_memories WHERE id='note' AND status='deleted'),
+            (SELECT count(*) FROM app.memory_changes WHERE action='kb.page.delete')")
+            .fetch_one(read.connection()).await.unwrap();
+        assert_eq!(counts,(2,0,1,2));
+        let ids:Vec<String>=sqlx::query_scalar("SELECT id FROM app.memory_documents WHERE status='active'").fetch_all(read.connection()).await.unwrap();
+        assert_eq!(ids,["unrelated"]);
+    }).await;
+}

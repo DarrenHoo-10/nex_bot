@@ -155,6 +155,30 @@ impl<T> Sources<T> for Memory {
     }
 }
 impl MemoryWrite<PgWrite> for Memory {
+    fn delete_book_pages<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        book: &'a str,
+        members: &'a [(&'a str, i64)],
+        _: &'a str,
+        _: i64,
+    ) -> Reply<'a, ()> {
+        Box::pin(async move {
+            let mut docs = self.0.lock().unwrap();
+            let mut live = docs
+                .iter()
+                .filter(|(b, _)| b == book)
+                .map(|(_, p)| (p.id.as_str(), p.version))
+                .collect::<Vec<_>>();
+            live.sort_unstable();
+            if live != members {
+                return Err(CoreError::Conflict);
+            }
+            docs.retain(|(b, _)| b != book);
+            Ok(())
+        })
+    }
+
     fn change<'a>(
         &'a self,
         _: &'a mut PgWrite,

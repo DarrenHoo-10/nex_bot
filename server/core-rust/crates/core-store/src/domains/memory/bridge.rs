@@ -170,6 +170,14 @@ impl LibraryBridge {
         if !device {
             result.notes = self.notes(tx, &owner, headers).await?;
             result.folder_targets = tx.folder_targets().await?;
+            if result.enabled {
+                result.compose_bot=opt!(tx,"SELECT b.id FROM app.bots b
+                    JOIN app.assistant_memory_settings s ON s.wid=b.wid AND s.bot_id=b.id
+                    WHERE b.wid=app.current_wid() AND b.owner_user_id=$1
+                    AND b.workspace_id='personal' AND b.status='active' AND s.enabled=1
+                    AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=b.id)
+                    ORDER BY b.created_at,b.id LIMIT 1",&owner);
+            }
         }
         if device || headers {
             return Ok(LibrarySnapshot {
@@ -187,12 +195,6 @@ impl LibraryBridge {
             "SELECT jsonb_build_object('id',id,'name',name) FROM app.bots WHERE owner_user_id=$1 AND workspace_id='personal' AND status='active' ORDER BY created_at,id",
             &owner
         );
-        result.compose_bot=opt!(tx,"SELECT b.id FROM app.bots b JOIN app.assistant_memory_settings s ON s.bot_id=b.id
-     WHERE b.owner_user_id=$1 AND b.workspace_id='personal' AND b.status='active' AND s.enabled=1
-     AND b.id NOT IN(SELECT id FROM app.memory_blocked WHERE kind='bots') ORDER BY b.created_at,b.id LIMIT 1",&owner);
-        if !result.enabled {
-            result.compose_bot = None;
-        }
         result.legacy_cursor = sqlx::query_as(
             "SELECT covered_until,covered_turn FROM app.cli_memory_state WHERE id=1",
         )
@@ -316,6 +318,45 @@ impl<M: Send> PgTx<M> {
 }
 
 impl MemoryWrite<PgWrite> for LibraryBridge {
+    fn delete_book_pages<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        book: &'a str,
+        members: &'a [(&'a str, i64)],
+        actor: &'a str,
+        at: i64,
+    ) -> Reply<'a, ()> {
+        Box::pin(async move {
+            let owner = self.authorize(tx.context())?;
+            let locked = self.lock_delete_target(tx, book, true).await?;
+            if !locked
+                .iter()
+                .map(|(id, v)| (id.as_str(), *v))
+                .eq(members.iter().copied())
+            {
+                return Err(stale());
+            }
+            if locked.is_empty() {
+                return Ok(());
+            }
+            let (ids, versions): (Vec<_>, Vec<_>) = locked.into_iter().unzip();
+            // Neither a missing body on a caller's header nor its text
+            // authorizes deletion. Ownership and versions come from the lock.
+            let changed=exec!(tx,"WITH removed AS (
+              UPDATE app.memory_documents d SET status='deleted',version=d.version+1,updated_at=$4
+              FROM unnest($1::text[],$2::bigint[]) pair(id,version)
+              WHERE d.wid=app.current_wid() AND d.id=pair.id AND d.version=pair.version
+                AND d.book_id=$3 AND d.owner_user_id=$5 AND d.status='active'
+              RETURNING d.wid,d.id,d.version)
+              INSERT INTO app.memory_changes SELECT wid,gen_random_uuid(),'kb.page.delete',$6,id,version-1,$4 FROM removed",
+              &ids,&versions,book,at,&owner,actor);
+            if changed != ids.len() as u64 {
+                return Err(stale());
+            }
+            tx.invalidate_authorized_documents(&owner, &ids, true).await
+        })
+    }
+
     fn change<'a>(
         &'a self,
         tx: &'a mut PgWrite,
