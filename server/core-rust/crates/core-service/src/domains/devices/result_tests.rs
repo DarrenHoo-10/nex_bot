@@ -12,12 +12,6 @@ use core_store::{
 // finish outside the write transaction. Leave room for disk variance.
 const LARGE_RECEIPT_WRITE_LIMIT: Duration = Duration::from_secs(1);
 
-// CALL_PARENTS and tool_parent create the FK parents before dispatch.
-// Only a test exercising actual settlement starts the matching tool.
-const TOOL: &str = "UPDATE app.tool_calls t SET status='executing'
-    FROM app.device_dispatch p WHERE t.wid=p.wid AND t.id=p.id
-    AND t.tool_name=p.tool AND t.argument_hash=p.argument_hash";
-
 // This ordinary text looks like a missing old vault reference.
 pub(super) const LITERAL: &str = r#"{"text":"sec_abcdefghijkl.field"}"#;
 
@@ -93,18 +87,19 @@ async fn large_device_receipt_stays_well_inside_the_write_limit() {
         );
         assert_eq!(status, ReceiptStatus::Settled);
         let expected = hash(&format!(r#""{}[已隐藏]""#, "A".repeat(size)));
-        let kept: bool = sqlx::query_scalar(
-            "SELECT status='succeeded' AND result_json='null' AND NOT result_in_tool
-             AND result_hash=$1 AND wire_hash=$2 AND received_at IS NOT NULL
-             AND EXISTS(SELECT FROM app.tool_calls WHERE id='large' AND result_json IS NULL)
-             FROM app.device_calls WHERE id='large'",
+        let stored_once: bool = sqlx::query_scalar(
+            "SELECT d.status='succeeded' AND d.result_json='null' AND d.result_in_tool
+             AND d.result_hash=$1 AND d.wire_hash=$2 AND d.received_at IS NOT NULL
+             AND t.status='succeeded' AND t.result_hash=d.result_hash AND t.result_json IS NOT NULL
+             AND strpos(t.result_json,'[已隐藏]')>0
+             FROM app.device_calls d JOIN app.tool_calls t USING(wid,id) WHERE d.id='large'",
         )
         .bind(&expected)
         .bind(&wire)
         .fetch_one(&db.admin)
         .await
         .unwrap();
-        assert!(kept);
+        assert!(stored_once);
         assert_ne!(expected, wire);
         assert!(elapsed < LARGE_RECEIPT_WRITE_LIMIT, "{elapsed:?}");
     }
@@ -119,7 +114,6 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "rotated").await;
-        db.seed(&store, &ctx, &f, TOOL).await;
         let data = json!({"text":"private-value"});
         let proof = ReceiptProof {
             id: "rotated",
@@ -209,7 +203,6 @@ async fn tool_owns_one_large_body_and_duplicate_ack_reuses_the_digest() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "tool").await;
-        db.seed(&store, &ctx, &f, TOOL).await;
         let secret = "A".repeat(1023) + "B";
         add_mask(&store, &ctx, &f, &secret).await;
         let size = 35 * 1024 * 1024;
@@ -302,7 +295,6 @@ async fn large_tool_result(db: Database, binary: bool) {
     let f = ctx.claim(&store, &call()).await.unwrap();
     db.seed(&store, &ctx, &f, SEED).await;
     let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"c".repeat(64), "large-tool").await;
-    db.seed(&store, &ctx, &f, TOOL).await;
     add_mask(&store, &ctx, &f, "fixture-absent-mask").await;
     let (frame, size) = with_lease(&store, tokio::task::spawn_blocking(move || {
         use std::fmt::Write;
@@ -401,7 +393,6 @@ async fn stopped_task_receipt_settles_once_without_reopening_the_task() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "stopped").await;
-        db.seed(&store, &ctx, &f, TOOL).await;
         let app = device_app(&store, &ctx, &link.device);
         Gateway::cancel_task(&app, &ctx, &f, "task").await.unwrap();
         db.seed(
@@ -522,7 +513,6 @@ async fn privacy(db: Database, state: Privacy) {
     let f = ctx.claim(&store, &call()).await.unwrap();
     db.seed(&store, &ctx, &f, SEED).await;
     let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"d".repeat(64), "private").await;
-    db.seed(&store, &ctx, &f, TOOL).await;
     let marker = "fixture-private-receipt";
     let raw = json!({"text":marker});
     let wire = hash(&raw.to_string());
@@ -658,7 +648,6 @@ async fn a_literal_reference_in_uninjected_arguments_does_not_suppress_the_resul
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "literal").await;
-        db.seed(&store, &ctx, &f, TOOL).await;
         let raw = json!({"text":"ordinary result"});
         let proof = ReceiptProof {
             id: "literal",
@@ -817,7 +806,6 @@ async fn injected_result(db: Database, edit: bool, restart: bool, legacy: bool) 
         _frames,
         ..
     } = dispatch(&db, &item, &store, &ctx, &f, "injected").await;
-    db.seed(&store, &ctx, &f, TOOL).await;
     if legacy {
         db.seed(
             &store,

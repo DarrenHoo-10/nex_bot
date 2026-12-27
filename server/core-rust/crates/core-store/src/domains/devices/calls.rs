@@ -691,23 +691,21 @@ impl PgWrite {
             json: &result.encoded,
             digest: &result.digest,
         };
-        let shared = runtime.settle(self, proof, masked).await? == Settled::InTool;
+        let Settled::InTool = runtime.settle(self, proof, masked).await?;
         if has_review {
             sqlx::query("UPDATE app.device_receipt_reviews SET decision='matched_receipt',resolved_at=$4,wire_hash=$3,evidence_hash=$3
           WHERE wid=$1 AND call_id=$2 AND resolved_at IS NULL")
           .bind(f.wid()).bind(proof.id).bind(proof.wire_hash).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         }
         self.notify_on_commit("device.steps");
-        // This ledger retains only proof. If no tool owns the body, discard
-        // it rather than creating a copy outside the tool's privacy lifecycle.
+        // The tool owns the only body. Publish the proof in the same write.
         sqlx::query(
-            "UPDATE app.device_calls SET status=$3,result_in_tool=$4,
-            result_hash=$5,wire_hash=$6,received_at=$7,version=version+1 WHERE wid=$1 AND id=$2",
+            "UPDATE app.device_calls SET status=$3,result_in_tool=true,
+            result_hash=$4,wire_hash=$5,received_at=$6,version=version+1 WHERE wid=$1 AND id=$2",
         )
         .bind(f.wid())
         .bind(proof.id)
         .bind(if proof.failed { "failed" } else { "succeeded" })
-        .bind(shared)
         .bind(&result.digest)
         .bind(proof.wire_hash)
         .bind(now_ms())

@@ -345,7 +345,7 @@ fn tool_parent_with_args(device: &str, id: &str, tool: &str, args: &str) -> Stri
         runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,
         target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
         VALUES(app.current_wid(),'{id}','task','run','w','u','c','b','session','entry','{id}',
-           '{tool}','1','device','{device}','{args}','{args}','{digest}','ready',1)
+           '{tool}','1','device','{device}','{args}','{args}','{digest}','executing',1)
         ON CONFLICT DO NOTHING")
 }
 

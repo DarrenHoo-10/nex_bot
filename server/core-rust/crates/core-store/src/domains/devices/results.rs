@@ -185,16 +185,6 @@ impl PgWrite {
         masked: MaskedResult<'_>,
     ) -> Result<Settled> {
         let w = self.context().wid();
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.tool_calls WHERE wid=$1 AND id=$2 AND status <> 'ready')")
-                .bind(w)
-                .bind(proof.id)
-                .fetch_one(self.connection())
-                .await
-                .map_err(db_error)?;
-        if !exists {
-            return Ok(Settled::Kept);
-        }
         let stored = sqlx::query(
             "UPDATE app.tool_calls SET status=$5,result_hash=$6,result_json=$7,version=version+1
              WHERE wid=$1 AND id=$2 AND target_kind='device' AND target_id=$3 AND argument_hash=$4
