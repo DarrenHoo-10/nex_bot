@@ -305,6 +305,9 @@ impl Gateway {
         if let Ok(token) = auth::selected(req.headers())
             && token.starts_with("stock_")
         {
+            if token.len() > 200 {
+                return Err(CoreError::Unauthorized.into());
+            }
             let selected = zeroize::Zeroizing::new(token.to_owned());
             return self.finance_proxy(&state, selected, req, id).await;
         }

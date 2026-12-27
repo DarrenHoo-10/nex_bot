@@ -515,6 +515,9 @@ pub(super) async fn handle(
     };
     let remote = !peer.private && !peer.loopback && !origin.starts_with("https:");
     let logout = matches!(path, "/api/auth/logout" | "/api/client/logout");
+    if logout && auth::selected(req.headers()).is_ok_and(|token| token.starts_with("stock_")) {
+        return Err(error(403, core_domain::domains::finance::FORBIDDEN).into());
+    }
     let mut bootstrap = None;
     if peer.loopback
         && matches!(
