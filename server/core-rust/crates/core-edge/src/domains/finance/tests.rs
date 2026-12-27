@@ -324,13 +324,10 @@ async fn edge_redeems_once_and_routes_only_the_finance_bot() {
             }));
             axum::serve(listener,fake).await.unwrap();
         });
-        let key=|n|Key::new(&[n;32]).unwrap();
-        let backend=|n|Backend::new(Endpoint::Loopback(addr),key(n),1).unwrap();
-        let network=Network::new(primary,1,Default::default(),backend(1),backend(2),key(3),&[]).unwrap();
-        let bindings=Bindings{events:Arc::new(Dependencies),devices:Arc::new(Dependencies),legacy:Arc::new(Dependencies),protection:ProtectionLog::open(&dir,db.cut,db.wid).unwrap(),index_key:key(4)};
-        let gateway=Arc::new(Gateway::new(store,ctx,network,ProviderClient::new(None).unwrap(),Vault::new(&[7;32],None).unwrap(),("core","https://example.org"),bindings).unwrap());
+        let gateway=channel_gateway(store,ctx,primary,db.cut,addr,&dir);
         let stock=Stock::new(&format!("http://{addr}"),"x".repeat(32),"i".into(),"core".into(),None).unwrap();
-        let (state,_)=gateway.clone().install(CancellationToken::new());
+        let (state,internal_state)=gateway.clone().install(CancellationToken::new());
+        check_signed_edge_service(internal_state,primary).await;
         let state=state.with_service(FinanceEdge{primary,stock,transfer:Arc::new(Target(primary))});
         let router=http::router(&[ROUTES],state.clone());
         let req=||Request::post("/api/finance/exchange").header("content-type","application/json").header("authorization",format!("Bearer {}","x".repeat(32)));
@@ -437,4 +434,111 @@ async fn stock_version_conflict_is_distinct_from_receiver_still_running() {
         assert_eq!(err == version_conflict(), reason == VERSION_CONFLICT);
     }
     server.abort();
+}
+
+async fn check_signed_edge_service(state: AppState, wid: Uuid) {
+    use core_domain::domains::identity::envelope;
+    use core_wire::{
+        domains::identity::{ENVELOPE, SIGNATURE},
+        internal::{RouteTarget, Target},
+    };
+    let router = crate::internal_router(state);
+    let body = json!({"issuer":"iss","subject":"u","session":null}).to_string();
+    let proof = || {
+        let mut env = envelope(
+            RouteTarget {
+                wid,
+                target: Target::Workspace,
+            },
+            1,
+            Uuid::new_v4(),
+            None,
+            format!("POST {}", wire::ACTIVE),
+            wire::ACTIVE,
+        )
+        .unwrap();
+        let (salt, path) = env.nonce.split_once('.').unwrap();
+        env.nonce = format!("{salt}~stock~{}.{path}", wire::digest(body.as_bytes()));
+        Key::new(&[3; 32]).unwrap().sign(&env).unwrap().encode()
+    };
+    let request = |path: &str, (raw, sig): &(String, String), bytes: String| {
+        router.clone().oneshot(
+            Request::post(path)
+                .header(ENVELOPE, raw)
+                .header(SIGNATURE, sig)
+                .header("content-type", "application/json")
+                .body(Body::from(bytes))
+                .unwrap(),
+        )
+    };
+    let signed = proof();
+    assert!(
+        !request(wire::REVOKE, &signed, body.clone())
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        request(wire::ACTIVE, &signed, body.clone())
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert!(
+        !request(wire::ACTIVE, &signed, body.clone())
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    assert_eq!(
+        request(wire::ACTIVE, &proof(), body.clone() + " ")
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+}
+
+pub(crate) fn channel_gateway(
+    store: core_store::postgres::PgStore,
+    ctx: core_domain::access::WorkspaceContext,
+    primary: Uuid,
+    cut: Uuid,
+    addr: std::net::SocketAddr,
+    dir: &std::path::Path,
+) -> Arc<Gateway> {
+    let key = |n| Key::new(&[n; 32]).unwrap();
+    let backend = |n| Backend::new(Endpoint::Loopback(addr), key(n), 1).unwrap();
+    let network = Network::new(
+        primary,
+        1,
+        Default::default(),
+        backend(1),
+        backend(2),
+        key(3),
+        &[],
+    )
+    .unwrap();
+    let bindings = Bindings {
+        events: Arc::new(Dependencies),
+        devices: Arc::new(Dependencies),
+        legacy: Arc::new(Dependencies),
+        protection: ProtectionLog::open(dir, cut, ctx.wid()).unwrap(),
+        index_key: key(4),
+    };
+    Arc::new(
+        Gateway::new(
+            store,
+            ctx,
+            network,
+            ProviderClient::new(None).unwrap(),
+            Vault::new(&[7; 32], None).unwrap(),
+            ("core", "https://example.org"),
+            bindings,
+        )
+        .unwrap(),
+    )
 }

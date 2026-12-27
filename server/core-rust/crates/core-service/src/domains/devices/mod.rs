@@ -220,6 +220,11 @@ impl Gateway {
     pub fn telemetry(&self, device: &str) -> Option<Value> {
         self.connection(device)?.live.lock().ok()?.telemetry.clone()
     }
+    #[cfg(feature = "local-compose")]
+    pub(crate) fn live_connection(&self, id: &str, socket: Uuid) -> bool {
+        self.connection(id)
+            .is_some_and(|c| c.link.socket == socket && c.ready())
+    }
     pub fn online(&self, id: &str) -> bool {
         self.connection(id).is_some_and(|c| c.ready())
     }

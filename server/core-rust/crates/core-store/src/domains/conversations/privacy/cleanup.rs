@@ -104,7 +104,7 @@ impl PgWrite {
         Ok(!more)
     }
 
-    async fn scrub_events(
+    pub(super) async fn scrub_events(
         &mut self,
         conv: &str,
         ids: &[String],

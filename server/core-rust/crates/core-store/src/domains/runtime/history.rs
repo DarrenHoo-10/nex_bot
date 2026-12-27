@@ -1,6 +1,6 @@
 use super::*;
 
-impl PgRead {
+impl<M: Send> crate::postgres::PgTx<M> {
     pub(in crate::domains) async fn session_structure(
         &mut self,
         conversation: &str,
@@ -35,6 +35,36 @@ impl PgRead {
             .collect()
     }
 
+    pub(in crate::domains) async fn hydrate_session(
+        &mut self,
+        history: &mut Snapshot,
+        hydrate: &[i64],
+    ) -> Result<()> {
+        if !hydrate.is_empty() {
+            let rows: Vec<(i64, String, Value, Option<String>)> = rows!(
+                self,
+                "SELECT seq,kind,payload,source_ref FROM app.session_event WHERE conversation_id=$1 AND seq=ANY($2) ORDER BY seq",
+                &history.checkpoint.conversation_id,
+                hydrate
+            );
+            if rows.len() != hydrate.len() {
+                return Err(CoreError::StaleFence);
+            }
+            let mut iter = history.events.iter_mut();
+            for (seq, kind, payload, source_ref) in rows {
+                let entry = iter
+                    .find(|r| r.seq == seq as u64)
+                    .ok_or(CoreError::Invalid)?;
+                entry.event = serde_json::from_value(json!({"kind":kind,"payload":payload}))
+                    .map_err(|_| CoreError::Invalid)?;
+                entry.source_ref = source_ref;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PgRead {
     pub async fn live_inputs(&mut self, run: &Run, after: u64) -> Result<Vec<Input>> {
         let Some(task) = &run.task else {
             return Ok(vec![]);
@@ -160,26 +190,7 @@ impl PgRead {
             .map(|r| r.seq as i64)
             .collect();
         drop(view);
-        if !hydrate.is_empty() {
-            let rows: Vec<(i64, String, Value, Option<String>)> = rows!(
-                self,
-                "SELECT seq,kind,payload,source_ref FROM app.session_event WHERE conversation_id=$1 AND seq=ANY($2) ORDER BY seq",
-                &run.conversation,
-                &hydrate
-            );
-            if rows.len() != hydrate.len() {
-                return Err(CoreError::StaleFence);
-            }
-            let mut iter = history.events.iter_mut();
-            for (seq, kind, payload, source_ref) in rows {
-                let entry = iter
-                    .find(|r| r.seq == seq as u64)
-                    .ok_or(CoreError::Invalid)?;
-                entry.event = serde_json::from_value(json!({"kind":kind,"payload":payload}))
-                    .map_err(|_| CoreError::Invalid)?;
-                entry.source_ref = source_ref;
-            }
-        }
+        self.hydrate_session(&mut history, &hydrate).await?;
         Ok(RunSpec {
             context: self.context().clone(),
             history,

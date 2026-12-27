@@ -322,12 +322,17 @@ pub fn event_cost(event: &crate::session::v1::Event) -> crate::Result<i64> {
     Ok(cost)
 }
 pub fn working_budget(plan: &StartRun) -> i64 {
-    let window = i64::from(plan.context_window);
-    let reserve = i64::from(plan.max_output_tokens).min(21000).min(window / 4);
+    budget_for_limits(
+        i64::from(plan.context_window),
+        i64::from(plan.max_output_tokens),
+        i64::from(plan.context_budget.unwrap_or(256000)),
+    )
+}
+
+pub fn budget_for_limits(window: i64, max_output: i64, budget: i64) -> i64 {
+    let reserve = max_output.min(21000).min(window / 4);
     let cap = (window - reserve - (window / 20).min(2048) - 2048)
         .max(1)
         .min(window * 4 / 5);
-    i64::from(plan.context_budget.unwrap_or(256000))
-        .max(8000)
-        .min(cap)
+    budget.max(8000).min(cap)
 }

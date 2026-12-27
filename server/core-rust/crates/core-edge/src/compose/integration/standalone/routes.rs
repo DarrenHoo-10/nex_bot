@@ -217,6 +217,7 @@ impl Programs {
         let owner = (compare::FIXTURE_TOKEN, token.as_str());
         for path in [
             "/api/todos",
+            "/api/feishu/accounts",
             "/api/agents/skills",
             "/api/cli-agents/auto-approval/history",
         ] {
@@ -232,7 +233,6 @@ impl Programs {
             ("POST", "/api/cli-agents/teams/run1/workers/worker1/retry"),
             ("GET", "/api/memory/items"),
             ("GET", "/api/memory/library/book"),
-            ("GET", "/api/feishu/accounts"),
             ("GET", "/api/jobs/detail"),
             ("GET", "/api/routines/occurrence"),
         ] {
@@ -252,12 +252,9 @@ impl Programs {
         // a matching resource grant. D22 itself is not installed on W yet.
         let ext = (peer.external.as_str(), "fixture-ext");
         let mut count = 0;
-        for line in workspace::LEGACY
-            .lines()
-            .filter(|line| line.starts_with("/api/ext/v1/"))
-        {
-            let (path, methods) = line.split_once(' ').unwrap();
-            if !methods.split(',').any(|m| m == "GET") || path == "/api/ext/v1/signal" {
+        for (method, path) in workspace::workspace_routes() {
+            if method != "GET" || !path.starts_with("/api/ext/v1/") || path == "/api/ext/v1/signal"
+            {
                 continue;
             }
             let mut concrete = path.to_owned();

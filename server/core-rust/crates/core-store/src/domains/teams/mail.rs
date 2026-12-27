@@ -67,7 +67,7 @@ impl PgWrite {
                 row["delivery_request_id"].as_str()
             ) != true
         {
-            self.team_stage(c.cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":row["outbox_id"],"sessionKey":c.key,"requestId":row["delivery_request_id"]}),c.now).await?
+            self.team_stage(c.cipher,json!({"op":"withdraw","id":format!("withdraw:{mid}"),"outboxId":row["outbox_id"],"sessionKey":c.key,"requestId":row["delivery_request_id"].as_str().map(str::to_owned).unwrap_or_else(||format!("team-mail:{mid}"))}),c.now).await?
         }
         Ok(())
     }
@@ -418,16 +418,32 @@ impl PgWrite {
         if !w["review_replaced_by"].is_null() {
             return Ok(fail("审查工人已被替换"));
         }
-        if matches!(s(&w, "status"), "stopped" | "failed") {
+        if w["status"] == "stopped" {
             return Ok(fail(format!(
                 "工人 {name} 已停止，请用 `nex start` 重新派活"
+            )));
+        }
+        let failed = w["status"] == "failed";
+        if failed && !revive::alive(c.facts, s(&w, "session_key"), false) {
+            return Ok(fail(format!(
+                "工人 {name} 失败且其会话已不在设备上，请用 `nex start` 重新派活"
+            )));
+        }
+        if failed && !self.team_revivable(&w).await? {
+            return Ok(fail(format!(
+                "工人 {name} 失败且无法恢复，请用 `nex start` 重新派活"
             )));
         }
         if w["session_key"].is_null() {
             return Ok(fail(format!("工人 {name} 尚未启动完成，无法发送消息")));
         }
         let task = self.team_task(worker).await?;
-        let follow = task["assignment_status"] == "reported";
+        let follow = task["assignment_status"] == "reported"
+            || !reply
+                && failed
+                && !task.is_null()
+                && (task["assignment_id"].is_null()
+                    || matches!(s(&task, "assignment_status"), "failed" | "stopped"));
         let q = parse(&question, "payload_json");
         if reply
             && !q["assignmentId"].is_null()
@@ -467,11 +483,25 @@ impl PgWrite {
                 "{name} 的待投递协作消息队列已满（{count}/10 条），请等待对方处理后再发，或按需用 `--steer` 直接引导 / `nex stop {name}` 停止后重派"
             )));
         }
+        if failed && !steer && !self.team_revive(&w, c.now, follow).await? {
+            return Ok(fail(format!(
+                "工人 {name} 失败且无法恢复，请用 `nex start` 重新派活"
+            )));
+        }
+        if reply {
+            exec!(
+                self,
+                "UPDATE app.cli_team_mail SET status='read',read_at=coalesce(read_at,$2)
+                WHERE wid=app.current_wid() AND id=$1",
+                &mail,
+                c.now
+            );
+        }
         if follow && !steer {
             self.team_follow_up(c.cipher, &task, worker, &text, c.now)
                 .await?;
         }
-        let mid=self.team_mail(c.cipher,run,json!({"sender":"lead","recipient":to,"type":if reply{"answer"}else{"message"},"replyTo":question["id"],"subject":format!("{} · {}",if reply{"答复"}else if follow{"跟进要求"}else{"补充说明"},s(&task,"title")),"body":text,"mode":mode,"receipt":steer.then(||c.receipt()),"follow":follow,"previous":task["assignment_id"],"taskId":task["id"],"idle":c.facts.sessions.get(s(&w,"session_key")).is_some_and(|v|v["state"]=="idle"),"payload":compact(json!({"deliveryMode":mode,"callRequestId":c.request,"workerName":name,"role":w["role"],"taskTitle":task["title"],"steerActivityAt":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["lastActivityAt"])),"previousEnd":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["turnDeviceEndedAt"]))}))}),c.now).await?;
+        let mid=self.team_mail(c.cipher,run,json!({"sender":"lead","recipient":to,"type":if reply{"answer"}else{"message"},"replyTo":question["id"],"subject":format!("{} · {}",if reply{"答复"}else if follow{"跟进要求"}else{"补充说明"},s(&task,"title")),"body":text,"mode":mode,"reviveAt":(steer && failed).then(||w["updated_at"].clone()),"receipt":steer.then(||c.receipt()),"follow":follow,"previous":task["assignment_id"],"taskId":task["id"],"idle":c.facts.sessions.get(s(&w,"session_key")).is_some_and(|v|v["state"]=="idle"),"payload":compact(json!({"deliveryMode":mode,"callRequestId":c.request,"workerName":name,"role":w["role"],"taskTitle":task["title"],"steerActivityAt":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["lastActivityAt"])),"previousEnd":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["turnDeviceEndedAt"]))}))}),c.now).await?;
         if reply {
             return Ok(success(
                 format!("已向 {name} 发送答复。请结束本轮等待对方继续工作并汇报。"),
@@ -497,6 +527,9 @@ impl PgWrite {
         text: &str,
         now: i64,
     ) -> Result<String> {
+        self.team_can_assign(s(task, "run_id")).await?;
+        let member = self.team_member(w).await?;
+        self.team_can_use_key(s(&member, "session_key")).await?;
         let assignment = id();
         exec!(
             self,

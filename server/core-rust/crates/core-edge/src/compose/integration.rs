@@ -198,6 +198,7 @@ async fn scenario(db: Database, end: End) {
     sqlx::query("INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id) VALUES($1,'old','old','core')").bind(old).execute(&db.admin).await.unwrap();
     let dir = Folder::new();
     let cfg = Settings {
+        shared_feishu: None,
         wid: db.wid,
         cut_id: db.cut,
         cut_epoch: 1,
@@ -603,8 +604,16 @@ async fn scenario(db: Database, end: End) {
         .send()
         .await
         .unwrap();
-    assert_eq!(upload.status(), 503);
-    assert!(upload.text().await.unwrap().contains("D25"));
+    assert_eq!(upload.status(), 200);
+    let uploaded = upload.json::<Value>().await.unwrap();
+    let file = uploaded["id"].as_str().unwrap();
+    let download = get(&format!("/api/attachments/{file}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.status(), 200);
+    assert_eq!(download.bytes().await.unwrap().as_ref(), b"a");
     let list = get("/api/todos").bearer_auth(token).send().await.unwrap();
     assert_eq!(list.status(), 200);
     assert_eq!(list.json::<Value>().await.unwrap(), json!({"items":[]}));
@@ -629,7 +638,6 @@ async fn scenario(db: Database, end: End) {
         ("/api/memory/items", "D27"),
         ("/api/memory/library/book", "D26"),
         ("/api/bots/collaborations", "D23"),
-        ("/api/feishu/accounts", "D19"),
         ("/api/finance/channel", "D21"),
         ("/api/jobs/detail", "D12"),
         ("/api/routines/occurrence", "D11"),
@@ -638,6 +646,13 @@ async fn scenario(db: Database, end: End) {
         assert_eq!(missing.status(), 503, "{path}");
         assert!(missing.text().await.unwrap().contains(domain), "{path}");
     }
+    let accounts = get("/api/feishu/accounts")
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accounts.status(), 200);
+    assert_eq!(accounts.json::<Value>().await.unwrap(), json!([]));
     let supervision = get("/api/cli-agents/supervision")
         .bearer_auth(token)
         .send()

@@ -198,6 +198,7 @@ fn unavailable() -> http::UnavailableRoutes {
     for (routes, why) in [
         (conversations::ROUTES, "D07 conversations / D08 runtime"),
         (runtime::ROUTES, "D08 runtime"),
+        (library::ROUTES, "D26 library / D27 memory"),
         (approvals::ROUTES, "D09 approvals / D08 runtime"),
         (todos::ROUTES, "D10 todos / D08 audit"),
         (routines::ROUTES, "D11 routines / D08 runtime"),
@@ -429,8 +430,12 @@ async fn compose(
         state.service()?,
         store,
     )?);
+    let mut files = links.files(files_key);
+    files.objects = domains::attachments::oss::Oss::from_environment(&workspace_core)?;
     let mut sync = links.sync(workspace_core);
-    let gateway = devices::gateway(owner, links.clone(), collector);
+    let hub = cli::hub(&state, job.clone())?;
+    let mut gateway = devices::gateway(owner, links.clone(), collector);
+    gateway.ports.cli = Some(Arc::new(hub.clone()));
     sync.push = apple.map(|apple| {
         apple.install(
             links.auth.clone(),
@@ -453,11 +458,11 @@ async fn compose(
         .with_service(links.models())
         .with_service(protection.clone())
         .with_service(links.bots(protection)?)
-        .with_service(links.files(files_key))
+        .with_service(files)
         .with_service(domains::identity::Avatars(links))
         .with_unavailable(unavailable);
-    let state = bridge::install(state, job.clone(), auth)?;
-    let state = cli::install(state, job.clone())?;
+    let state = bridge::install(state, job.clone(), auth.clone())?;
+    let state = cli::install(state, hub, auth)?;
     // D23/D24/D25 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.
     let routes: Vec<_> = domains::REGISTRY
@@ -551,6 +556,7 @@ pub async fn start() -> io::Result<()> {
     )
     .await
     .map_err(|_| invalid())?;
+    let _ = stock().map_err(|_| io::Error::other("invalid D21 Stock configuration"))?;
     let app = compose(
         store.clone(),
         Settings {
@@ -586,4 +592,36 @@ pub async fn start() -> io::Result<()> {
     .await
     .map_err(|_| io::Error::other("workspace admission failed"))?;
     app.bind(addr).await
+}
+
+/// Same opt-in as the existing Stock client. An incomplete binding must fail
+/// before acquiring a writer or running an exchange.
+pub fn stock() -> Result<Option<core_domain::domains::finance::Stock>> {
+    use core_domain::domains::finance::Stock;
+    let key = |name: &str| std::env::var_os(format!("NEX_CORE_STOCK_{name}"));
+    let names = ["URL", "TOKEN", "INSTANCE", "CORE_ID", "FEISHU_APP_ID"];
+    if names.iter().all(|s| key(s).is_none()) {
+        return Ok(None);
+    }
+    let read = |name: &str| {
+        key(name)
+            .and_then(|s| s.into_string().ok())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                eprintln!("D21 Stock requires NEX_CORE_STOCK_{name}");
+                CoreError::MissingService
+            })
+    };
+    let managed = key("FEISHU_APP_ID")
+        .map(|_| read("FEISHU_APP_ID"))
+        .transpose()?;
+    Stock::new(
+        &read("URL")?,
+        read("TOKEN")?,
+        read("INSTANCE")?,
+        read("CORE_ID")?,
+        managed,
+    )
+    .map(Some)
+    .inspect_err(|_| eprintln!("D21 invalid Stock connection settings"))
 }

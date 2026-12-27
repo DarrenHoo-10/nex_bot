@@ -16,10 +16,12 @@ use core_domain::{
 };
 mod assistant;
 mod effects;
+mod identity;
 mod results;
 pub use effects::{ChannelOutcome, PendingEffect};
 pub use results::*;
 mod history;
+mod projection;
 pub use history::*;
 
 /// Inject into D04's device ports for the trusted phone pairing check.

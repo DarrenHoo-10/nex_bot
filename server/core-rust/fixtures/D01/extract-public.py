@@ -335,7 +335,8 @@ def verify_composition():
     install = read(f"{assembly}/mod.rs")
     dispatcher = read("http/mod.rs")
     for source_text, needles in [
-        (legacy, ["fn missing_routes()", "(!existing.contains(path))", "compatibility(path, methods)"]),
+        (legacy, ["fn missing_routes()", "if !existing.contains(path)", "compatibility(path, &methods)",
+                  "fixtures/D01/legacy-public.tsv", 'primary == "W"']),
         (install, ["legacy::missing_routes()", "disable_route(&mut unavailable, route.path(), domain)",
                    ".with_unavailable(unavailable)", "&placeholders"]),
         (dispatcher, ["state.unavailable(&parts.method, route.path)", "status: 503",
@@ -343,8 +344,14 @@ def verify_composition():
     ]:
         if not all(needle in source_text for needle in needles):
             raise ValueError("composition fallback changed; review the named 503 dispatch path")
-    table = dict(line.split() for line in read("fixtures/compose/legacy-routes.txt").splitlines()
-                 if line.startswith("/"))
+    verbs = defaultdict(set)
+    for line in read("fixtures/D01/legacy-public.tsv").splitlines():
+        if line.startswith("#"):
+            continue
+        method, path, owner, _ = line.split("\t")
+        if owner in {"G", "W"}:
+            verbs[path].add("GET" if method in {"WS", "HEAD"} else method)
+    table = {path: ",".join(sorted(methods)) for path, methods in verbs.items()}
     owner_rules = legacy.split("fn owner(", 1)[1].split("_ => return None", 1)[0]
     rules = re.findall(r'([^,]+?)\s*=>\s*\{?\s*"(D\d+) [^"]+"', owner_rules)
     problems = set()

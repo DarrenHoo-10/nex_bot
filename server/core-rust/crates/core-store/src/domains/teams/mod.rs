@@ -268,6 +268,7 @@ impl PgWrite {
                 return Ok(stored(&cache, &req));
             }
         }
+        self.team_revive_self(call, facts).await?;
         let (worker, run) = match self.team_actor(call, facts).await? {
             Ok(v) => v,
             Err(v) => return Ok(v),
@@ -331,6 +332,15 @@ impl PgWrite {
         };
         if result["ok"] == true && c.worker.is_null() && cmd == "start" && c.run.is_null() {
             self.team_script(&c.key, cmd, &mut result, now).await?;
+        }
+        if result["ok"] == true
+            && matches!(cmd, "report" | "ask" | "escalate")
+            && !c.worker.is_null()
+        {
+            // This action belongs to the open turn, one past the durable end.
+            exec!(self,"UPDATE app.cli_team_dispatches SET last_action_turn=greatest(last_action_turn,
+                coalesce((SELECT turn FROM app.cli_turn_end WHERE wid=app.current_wid() AND session_key=$2),0)+1),nudge_due=NULL
+              WHERE wid=app.current_wid() AND worker_id=$1 AND status='running'",s(&c.worker,"id"),&c.key);
         }
         self.team_pending_hint(&c, &mut result).await?;
         if matches!(cmd, "task" | "inbox") && result["ok"] == true {
@@ -398,6 +408,9 @@ impl<M> PgTx<M> {
             || task.is_some() && worker["live"] != true
         {
             return Ok(Err(fail("无法确定当前工人任务，请确认 taskId")));
+        }
+        if worker["live"] == true && !self.team_run(key).await?.is_null() {
+            return Err(CoreError::Conflict);
         }
         if !worker["review_replaced_by"].is_null() {
             return Ok(Err(fail("本次审查已改派，请勿继续执行")));
@@ -514,6 +527,7 @@ impl PgRead {
 }
 
 mod approvals;
+mod authorize;
 mod batch;
 mod bot_approvals;
 mod bots;
@@ -540,13 +554,17 @@ fn legacy_cases() -> V {
 mod effects;
 mod help;
 mod life;
+mod lifecycle;
 mod mail;
 mod panel;
 mod receipts;
 mod recover;
 mod report;
 mod review;
+mod revive;
 mod settings;
 #[cfg(all(test, feature = "test-support"))]
 mod tests;
+mod turn;
+mod turn_results;
 mod views;

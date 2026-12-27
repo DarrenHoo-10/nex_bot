@@ -1,10 +1,12 @@
 //! Dedicated G exchange. D02 invokes authorize_proxy before dispatching stock_ credentials.
+mod internal;
 mod proxy;
 use crate::{
     domains::identity::Gateway,
     http::{ApiError, AppState, LegacyJson, Required, Route, Timeout, jobs, legacy},
 };
 use axum::{extract::State, http::HeaderMap, response::Response, routing::post};
+use core_domain::domains::finance::internal as wire;
 use core_domain::{
     CoreError, Result,
     access::Session,
@@ -38,7 +40,12 @@ pub struct FinanceEdge {
     pub stock: Stock,
     pub transfer: Arc<dyn Transfer>,
 }
-pub const INTERNAL_ROUTES: &[Route] = &[];
+pub const INTERNAL_ROUTES: &[Route] = &[
+    Route::new(wire::ACTIVE, Timeout::Normal, || post(internal::command)).authenticate_only(),
+    Route::new(wire::REVOKE, Timeout::Normal, || post(internal::command)).authenticate_only(),
+    Route::new(wire::OWNERSHIP, Timeout::Normal, || post(internal::command)).authenticate_only(),
+    Route::new(wire::TRANSFER, Timeout::Long, || post(internal::command)).authenticate_only(),
+];
 pub const ROUTES: &[Route] =
     &[Route::new("/api/finance/exchange", Timeout::Long, || post(exchange)).public()];
 async fn exchange(

@@ -13,6 +13,10 @@ use core_wire::{
 };
 #[path = "bot_tests.rs"]
 mod bot_tests;
+#[path = "revive_tests.rs"]
+mod revive_tests;
+#[path = "session_tests.rs"]
+mod session_tests;
 struct Owner(Uuid, Principal);
 impl GrantVerifier for Owner {
     async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {

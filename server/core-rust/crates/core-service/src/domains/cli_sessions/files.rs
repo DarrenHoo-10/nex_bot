@@ -255,7 +255,7 @@ fn classify(path: &str) -> (&'static str, &'static str) {
         _ => ("text", "application/octet-stream"),
     }
 }
-fn bytes(v: &Value) -> Result<Vec<u8>> {
+pub(super) fn bytes(v: &Value) -> Result<Vec<u8>> {
     STANDARD
         .decode(v["data"].as_str().ok_or(CoreError::Invalid)?)
         .map_err(|_| CoreError::Invalid)

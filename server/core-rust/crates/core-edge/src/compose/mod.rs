@@ -1,5 +1,6 @@
 //! Public G and return-only G use different verifiers and one PG lease.
 mod bridge;
+mod channels;
 mod speech;
 use crate::{
     domains::{
@@ -45,6 +46,7 @@ pub struct Settings {
     #[cfg(unix)]
     pub node_socket: Option<PathBuf>,
     pub issuer: SocketAddr,
+    shared_feishu: Option<channels::Handoff>,
     pub origin: String,
     pub ui: Option<PathBuf>,
     pub protection: PathBuf,
@@ -93,7 +95,16 @@ impl Application {
             http::serve_tcp(public, crate::router(self.public.clone()), shutdown.clone()),
             http::serve(internal, crate::internal_router(self.internal), shutdown),
         );
-        http::supervise_with(&self.public, &[identity::JOBS], server).await
+        http::supervise_with(
+            &self.public,
+            &[
+                identity::JOBS,
+                crate::domains::finance::JOBS,
+                crate::domains::shared_feishu::JOBS,
+            ],
+            server,
+        )
+        .await
     }
 }
 
@@ -187,6 +198,21 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             events,
         },
     )?);
+    let address = match &workspace {
+        Endpoint::Loopback(addr) => addr.to_string(),
+        #[cfg(unix)]
+        Endpoint::Unix(path) => path.to_str().ok_or(CoreError::Invalid)?.to_owned(),
+    };
+    let feishu_link = core_domain::domains::shared_feishu::Link::new(
+        core_wire::internal::RouteTarget {
+            wid: c.primary,
+            target: core_wire::internal::Target::Workspace,
+        },
+        c.workspace_epoch,
+        keys[0].clone(),
+        keys[1].clone(),
+        &address,
+    )?;
     let speech = speech::gate(
         &c.origin,
         workspace,
@@ -195,7 +221,13 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         c.workspace_epoch,
         gateway.clone(),
     )?;
-    let (public, internal) = gateway.install(shutdown);
+    let (public, internal) = channels::install(
+        gateway,
+        shutdown,
+        feishu_link,
+        core_domain::legacy_crypto::WorkspaceCipher::from_root(&*root, None)?,
+        c.shared_feishu,
+    )?;
     let assets = Assets::new(
         c.ui.as_deref(),
         &c.origin,
@@ -205,10 +237,6 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     )?;
     use axum::http::Method;
     let disabled = HashMap::from([
-        (
-            (Method::GET, "/api/feishu/accounts"),
-            "D19 Feishu directory",
-        ),
         ((Method::GET, "/api/client/downloads"), "D01 release mirror"),
         ((Method::GET, "/api/client/update"), "D01 release mirror"),
         (
@@ -216,7 +244,7 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
             "D01 release mirror",
         ),
     ]);
-    eprintln!("G unavailable: D01 downloads / D03 APNs / D04 client list / D18 D20 D21");
+    eprintln!("G unavailable: D01 downloads / D03 APNs / D04 client list");
     Ok(Application {
         public: public
             .with_service(protection)
@@ -321,18 +349,18 @@ mod tests {
                 .join("/");
             assert_eq!(*matcher.at(&example).unwrap().value, path);
         }
-        let mut all: HashSet<_> = paths.into_iter().collect();
-        all.extend(
-            crate::domains::REGISTRY
-                .iter()
-                .flat_map(|r| r.iter().map(http::Route::path)),
-        );
         let omitted: Vec<_> = core_service::compose::LEGACY
             .lines()
-            .filter(|l| l.starts_with('/'))
-            .filter_map(|l| l.split_once(' '))
-            .map(|(path, _)| path)
-            .filter(|path| !all.contains(path))
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| {
+                let [verb, path, owner, _] =
+                    line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+                let method = match verb {
+                    "WS" | "HEAD" => "GET",
+                    m => m,
+                };
+                (owner == "W" && !routes.contains(&(method, path))).then_some((verb, path))
+            })
             .collect();
         assert!(omitted.is_empty(), "unregistered legacy paths: {omitted:?}");
     }

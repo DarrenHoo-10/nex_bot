@@ -121,10 +121,12 @@ impl Hub {
         let mut devices = vec![];
         let mut sessions = json!({});
         for (device, link) in self.links()?.iter() {
-            devices.push(json!({"id":device,"online":true,"syncing":!link.ready,"generation":link.socket,"engines":link.cap.engines}));
+            devices.push(json!({"id":device,"online":true,"syncing":!link.ready,"generation":link.socket,"engines":link.cap.engines,"accountApi":link.cap.has("accounts")}));
             for (key, s) in &link.sessions {
                 let mut v = s.clone();
+                v["turn"] = json!(link.turns.get(key).copied().unwrap_or(0));
                 v["generation"] = json!(link.socket);
+                v["sessionGeneration"] = json!(link.generations.get(key));
                 v["online"] = json!(true);
                 v["synced"] = json!(link.ready);
                 v["managed"] = json!(nex::managed(s));
@@ -228,6 +230,17 @@ impl Hub {
                 tx.commit().await?;
                 let _ = self.publish_queue(k).await;
             }
+            "settle-steer" => {
+                let k = key.ok_or(CoreError::Invalid)?;
+                if !tx.cli_settle_steer(a, c).await? {
+                    return Err(CoreError::Conflict);
+                }
+                tx.cli_bind_team_effect(a, None, Some(string(a, "outboxId")?), true)
+                    .await?;
+                recheck()?;
+                tx.commit().await?;
+                let _ = self.publish_queue(k).await;
+            }
             "publish-requests" => {
                 let k = key.ok_or(CoreError::Invalid)?;
                 let request = string(a, "requestId")?;
@@ -289,20 +302,28 @@ impl Hub {
                             .get(k)
                             .filter(|s| s["hidden"] != true && s["archived"] != true)
                             .ok_or(CoreError::NotFound)?;
-                        if live["sessions"][k]["generation"] != json!(l.socket)
-                            || s["turn"] != live["sessions"][k]["turn"]
+                        if live["sessions"][k]["sessionGeneration"] != json!(l.generations.get(k))
+                            || live["sessions"][k]["generation"] != json!(l.socket)
+                            || s["accountId"] != live["sessions"][k]["accountId"]
+                            || live["sessions"][k]["turn"] != l.turns.get(k).copied().unwrap_or(0)
                         {
                             return Err(err(CliErrorCode::Busy));
                         }
                         s
                     } else {
+                        if !live["devices"].as_array().is_some_and(|ds| {
+                            ds.iter()
+                                .any(|d| d["id"] == device && d["generation"] == json!(l.socket))
+                        }) {
+                            return Err(err(CliErrorCode::Busy));
+                        }
                         &Value::Null
                     };
                     (
                         l.socket,
                         s["sendVia"].as_str().map(str::to_owned),
                         l.cap.clone(),
-                        s["turn"].clone(),
+                        key.and_then(|k| l.turns.get(k)).copied().unwrap_or(0),
                     )
                 };
                 tx.cli_connected(device, target).await?;
@@ -394,7 +415,14 @@ impl Hub {
                 if !self.links()?.get(device).is_some_and(|l| {
                     l.socket == target
                         && l.ready
-                        && key.is_none_or(|k| l.sessions.get(k).is_some_and(|s| s["turn"] == turn))
+                        && key.is_none_or(|k| {
+                            l.sessions.get(k).is_some_and(|s| {
+                                l.turns.get(k).copied().unwrap_or(0) == turn
+                                    && s["accountId"] == live["sessions"][k]["accountId"]
+                                    && live["sessions"][k]["sessionGeneration"]
+                                        == json!(l.generations.get(k))
+                            })
+                        })
                 }) {
                     return Err(err(CliErrorCode::Busy));
                 }

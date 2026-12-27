@@ -22,6 +22,7 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 mod auth;
+mod channels;
 
 /// Compare the original wire bytes before an authenticated private handler
 /// reads or modifies the global registry.

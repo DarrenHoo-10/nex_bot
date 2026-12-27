@@ -347,11 +347,15 @@ impl http::RequestAuth for PublicAuth {
 // The two existing D02 endpoints use the verified peer scope directly.
 fn edge_service(path: &str) -> Result<Option<&'static str>> {
     use crate::domains::{sync_push, wecom};
+    use core_domain::domains::finance::internal as channel;
     match path {
         CHECK | DIRECTORY => Ok(None),
         sync_push::BIND | sync_push::CHECK => Ok(Some("push")),
         wecom::REGISTRY => Ok(Some("wecom")),
         COLLECTOR_OWNER => Ok(Some("collector")),
+        channel::ACTIVE | channel::REVOKE | channel::OWNERSHIP | channel::TRANSFER => {
+            Ok(Some("stock"))
+        }
         _ => Err(CoreError::Busy),
     }
 }
@@ -474,13 +478,18 @@ impl GrantVerifier for InternalAuth {
                 // Consuming a nonce must never implicitly activate a cold
                 // edge for a read-only push check or registry lookup.
                 drop(g.read().await?);
-                let peer = format!("{role}:{}", dest.wid);
+                let domain = if role == "stock" { "finance" } else { role };
+                let peer = format!("{domain}:{}", dest.wid);
                 if role == "push" {
                     caps.insert(peer.clone());
                 }
                 Principal::Callback(peer)
             } else if path == DIRECTORY {
                 Principal::Job("identity.directory".into())
+            } else if path == CHECK && tag.is_some_and(|t| t.starts_with("finance-callback~")) {
+                let (id, version, _) = core_domain::domains::finance::internal::callback(salt)?;
+                g.read().await?.finance_callback(id, version).await?;
+                Principal::Callback(format!("finance:{id}"))
             } else if tag.is_some_and(|t| t.starts_with("changes~")) {
                 let body = body_digest(tag, "changes")?;
                 Principal::Callback(format!("identity.changes:{body}"))

@@ -7,12 +7,37 @@ use super::{
 use axum::routing::{MethodRouter, get, post};
 use std::collections::HashSet;
 
-pub const LEGACY: &str = include_str!("../../../../fixtures/compose/legacy-routes.txt");
+pub const LEGACY: &str = include_str!("../../../../fixtures/D01/legacy-public.tsv");
+
+/// Only primary-workspace routes are signed by G. D01 records upgrades as
+/// WS and downloads as HEAD. Both use the same GET matcher on the server.
+fn manifest() -> impl Iterator<Item = (&'static str, &'static str)> {
+    LEGACY
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut fields = l.split('\t');
+            let method = fields.next()?;
+            let path = fields.next()?;
+            let primary = fields.next()?;
+            (primary == "W").then_some((
+                match method {
+                    "HEAD" | "WS" => "GET",
+                    m => m,
+                },
+                path,
+            ))
+        })
+}
 
 fn owner(path: &str) -> Option<&'static str> {
     Some(match path {
         "/api/resume" | "/api/cancel" => "D08 runtime",
-        "/feishu/s/{token}" => "D18 shared_feishu",
+        "/api/feishu/accounts"
+        | "/api/feishu/accounts/bind"
+        | "/api/feishu/accounts/claim"
+        | "/api/feishu/accounts/unbind" => "D18 shared_feishu",
+        "/feishu/s/{token}" => "D19 feishu",
         p if p.starts_with("/api/feishu/") => "D19 feishu",
         p if p == "/api/wecom" || p.starts_with("/api/wecom/") => "D20 wecom",
         p if p == "/api/agents/finance" || p.starts_with("/api/finance/") => "D21 finance",
@@ -55,27 +80,27 @@ pub(super) fn missing_routes() -> Vec<(Route, &'static str)> {
         .iter()
         .flat_map(|routes| routes.iter().map(Route::path))
         .collect();
-    LEGACY
-        .lines()
-        .filter(|line| line.starts_with('/'))
-        .filter_map(|line| {
-            let (path, methods) = line.split_once(' ')?;
+    let mut pending = std::collections::BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+    for (method, path) in manifest() {
+        if !existing.contains(path) {
+            pending.entry(path).or_default().insert(method);
+        }
+    }
+    pending
+        .into_iter()
+        .filter_map(|(path, verbs)| {
             let domain = owner(path)?;
-            (!existing.contains(path)).then(|| (compatibility(path, methods), domain))
+            let methods = verbs.into_iter().collect::<Vec<_>>().join(",");
+            Some((compatibility(path, &methods), domain))
         })
         .collect()
 }
 
-/// Sign each public method against its own matcher. Use the intersection
-/// with W's registry: a legacy route owned only by G must not be forwarded.
+/// Each method uses its own signed template, including static siblings.
 pub fn workspace_routes() -> Vec<(&'static str, &'static str)> {
     let paths = workspace_paths();
-    let mut routes: Vec<_> = LEGACY
-        .lines()
-        .filter(|line| line.starts_with('/'))
-        .filter_map(|line| line.split_once(' '))
-        .filter(|(path, _)| paths.binary_search(path).is_ok())
-        .flat_map(|(path, methods)| methods.split(',').map(move |method| (method, path)))
+    let mut routes: Vec<_> = manifest()
+        .filter(|(_, path)| paths.binary_search(path).is_ok())
         .collect();
     // These operator routes were introduced after the SQLite snapshot.
     for path in ["/api/bots/lifecycle/recheck", "/api/models/operations"] {
@@ -84,6 +109,11 @@ pub fn workspace_routes() -> Vec<(&'static str, &'static str)> {
         }
     }
     routes.push(("POST", "/api/cli-agents/harnesses/close"));
+    // Additional operators belong to Rust only. They are absent from Node's manifest.
+    routes.extend([
+        ("GET", "/api/memory/library/unknown"),
+        ("POST", "/api/memory/library/close-unknown"),
+    ]);
     routes.sort_unstable();
     routes.dedup();
     routes

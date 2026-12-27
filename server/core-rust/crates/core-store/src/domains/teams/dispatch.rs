@@ -208,6 +208,7 @@ impl PgWrite {
         title: &str,
         now: i64,
     ) -> Result<(String, String)> {
+        self.team_can_assign(run).await?;
         let engine = s(spec, "engine");
         let worker = id();
         let name:String=sqlx::query_scalar("SELECT $2::text||'-'||n FROM generate_series(1,100000) n WHERE NOT EXISTS(SELECT FROM app.cli_team_workers w WHERE w.wid=app.current_wid() AND w.run_id=$1 AND w.name=$2||'-'||n) LIMIT 1").bind(run).bind(engine).fetch_one(self.connection()).await.map_err(db_error)?;
@@ -409,6 +410,11 @@ impl PgWrite {
                 "工人 {mode} 尚未启动完成，无法立即共用其目录；请加上 `--after {mode}` 或等待其启动完成"
             )));
         }
+        self.team_can_use_key(&c.key).await?;
+        if one!(self,"SELECT to_jsonb(true) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
+            WHERE w.wid=app.current_wid() AND w.session_key=$1 AND r.status IN ('active','paused') LIMIT 1",&c.key)==true {
+            return Err(CoreError::Conflict);
+        }
         let run = if c.run.is_null() {
             let r = format!("team_{}", id());
             exec!(
@@ -534,6 +540,7 @@ impl PgWrite {
             "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1",
             s(&record, "run_id")
         );
+        self.team_can_assign(s(&record, "run_id")).await?;
         let mut spec = parse(&record, "launch_json");
         let mode = s(&spec, "inTarget").to_owned();
         if mode == "worktree" && spec["worktree"].is_null() {

@@ -90,8 +90,11 @@ impl AppState {
             .copied()
     }
 
+    pub fn optional_service<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.services.get::<Arc<T>>().cloned()
+    }
     pub fn service<T: Send + Sync + 'static>(&self) -> Result<Arc<T>> {
-        self.services.get::<Arc<T>>().cloned().ok_or_else(|| {
+        self.optional_service::<T>().ok_or_else(|| {
             eprintln!(
                 "ERROR: missing application service {}",
                 std::any::type_name::<T>()

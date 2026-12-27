@@ -76,12 +76,8 @@ async fn run_legacy(standalone: bool) {
     );
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/compose/legacy-fixture.mjs");
-    let revision = workspace::LEGACY
-        .lines()
-        .next()
-        .unwrap()
-        .strip_prefix("# ")
-        .unwrap();
+    // Protocol replay is pinned independently from the public route inventory.
+    let revision = "07652835c15ac09e11d71a28e20c0e3b7bb128ba";
     let mut command = Command::new("node");
     command
         .env_clear()

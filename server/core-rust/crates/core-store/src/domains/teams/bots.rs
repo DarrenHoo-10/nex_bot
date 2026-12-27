@@ -146,6 +146,7 @@ impl PgWrite {
         if !panel::valid_key(session) {
             return Err(CoreError::Invalid);
         }
+        self.team_can_use_key(session).await?;
         let call = one!(
             self,
             "SELECT jsonb_build_object('task',c.task_id,'bot',c.bot_id,'group',g.group_id) FROM app.tool_calls c JOIN app.tasks t ON (c.wid,c.task_id,c.bot_id,c.conversation_id)=(t.wid,t.id,t.bot_id,t.conversation_id) LEFT JOIN app.group_task_origins g ON (c.wid,c.task_id)=(g.wid,g.task_id) AND g.execution=1 WHERE c.wid=app.current_wid() AND c.id=$1 AND c.owner_user_id='local-owner' AND c.tool_name='cli.start' AND c.target_kind='device' AND c.target_id=$2 AND c.status IN ('executing','succeeded')",
@@ -426,6 +427,7 @@ impl PgWrite {
         if call["state"] != "executing" || call["taskStatus"] != "running" {
             return Err(CoreError::Forbidden);
         }
+        self.team_can_use_key(session).await?;
         if let ToolPermission::ConsentRequired(reason) = self
             .check_group_tool(port.groups(), task, action, a)
             .await?
@@ -697,7 +699,7 @@ impl PgWrite {
         let now = self.team_time().await?;
         let mut d = one!(
             self,
-            "UPDATE app.bot_cli_dispatches d SET status='reviewing',send_uncertain=false,result_turn=$2,result_reason=coalesce($4,'end'),result_text=$5,result_at=$6,updated_at=$6,result_error=$7,checks_json=$8,git_changes_json=coalesce($9,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0 WHERE wid=app.current_wid() AND session_key=$1 AND sent_at=$3 AND status='running' AND after_turn<$2 AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
+            "UPDATE app.bot_cli_dispatches d SET status='reviewing',send_uncertain=false,pending_result_due=NULL,pending_result_turn=NULL,pending_result_sent=NULL,pending_result_end=NULL,result_turn=$2,result_reason=coalesce($4,'end'),result_text=$5,result_at=$6,updated_at=$6,result_error=$7,checks_json=$8,git_changes_json=coalesce($9,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0 WHERE wid=app.current_wid() AND session_key=$1 AND sent_at=$3 AND status='running' AND after_turn<$2 AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
             session,
             turn,
             sent,

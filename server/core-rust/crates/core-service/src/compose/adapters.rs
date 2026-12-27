@@ -251,11 +251,11 @@ impl files::References<PgRead, PgWrite> for Links {
     fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a files::Record) -> Pending<'a, bool> {
         Box::pin(async { Err(missing("D14 references / D10 D25 D27")) })
     }
-    fn cli_bytes<'a>(&'a self, _: &'a mut PgWrite) -> Pending<'a, i64> {
-        Box::pin(async { Err(missing("D14 attachments / D25 quota")) })
+    fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
+        Box::pin(tx.cli_bytes())
     }
-    fn cli_object<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
-        Box::pin(async { Err(missing("D14 objects / D25 quota")) })
+    fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
+        Box::pin(tx.cli_object(key))
     }
     fn tool<'a>(&'a self, _: &'a mut PgRead, _: &'a str) -> Pending<'a, Option<files::Tool>> {
         Box::pin(async { Err(missing("D14 tools / D08 runtime")) })

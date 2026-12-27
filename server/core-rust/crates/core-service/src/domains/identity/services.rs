@@ -15,6 +15,7 @@ pub(super) enum Endpoint<'a> {
     Current,
     Registry,
     CollectorOwner,
+    Stock(&'static str),
 }
 
 impl WorkspaceAuth {
@@ -29,6 +30,10 @@ impl WorkspaceAuth {
             Endpoint::Directory(session) => ("directory", DIRECTORY, session),
             Endpoint::Bind => ("push", "/internal/push/bind", None),
             Endpoint::Current => ("push", "/internal/push/check", None),
+            Endpoint::Stock(path) if channel::edge_path(path) && path != REGISTRY => {
+                ("stock", path, None)
+            }
+            Endpoint::Stock(_) => return Err(CoreError::Forbidden),
             Endpoint::Registry => ("wecom", REGISTRY, None),
             Endpoint::CollectorOwner => ("collector", COLLECTOR_OWNER, None),
         };
