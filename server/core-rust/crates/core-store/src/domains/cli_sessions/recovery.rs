@@ -123,7 +123,7 @@ impl PgWrite {
     }
     pub(super) async fn cli_pause_issue(&mut self, wb: &str, reason: &str) -> Result<()> {
         sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1,pause_reason=$2,updated_at=$3 WHERE wid=app.current_wid() AND workbench_id=$1 AND coalesce(pause_reason,'') NOT IN ('stopped','switching','uncertain_retained') AND pause_reason IS DISTINCT FROM $2
-        AND ($2 <> 'uncertain' OR EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='pending'))")
+        AND ($2 <> 'uncertain' OR (paused=0 AND EXISTS(SELECT FROM app.cli_agent_outbox WHERE wid=app.current_wid() AND workbench_id=$1 AND status='pending')))")
         .bind(wb).bind(reason).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }

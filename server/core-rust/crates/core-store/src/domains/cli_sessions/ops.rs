@@ -485,22 +485,53 @@ impl PgWrite {
     /// Only the producer which observed rejection before D04 admission may
     /// release this reservation. Timeouts after admission never call this.
     pub async fn cli_unsent(&mut self, id: &str, socket: Uuid, c: &WorkspaceCipher) -> Result<()> {
+        self.cli_release_unsent(id, socket, c, false)
+            .await
+            .map(|_| ())
+    }
+
+    /// The live producer witnessed a refusal before the original socket
+    /// accepted the frame. Reconnect itself can never issue this proof.
+    pub async fn cli_rejected_before_write(
+        &mut self,
+        id: &str,
+        socket: Uuid,
+        c: &WorkspaceCipher,
+    ) -> Result<bool> {
+        self.cli_release_unsent(id, socket, c, true).await
+    }
+
+    async fn cli_release_unsent(
+        &mut self,
+        id: &str,
+        socket: Uuid,
+        c: &WorkspaceCipher,
+        producer: bool,
+    ) -> Result<bool> {
         self.lock_workflow().await?;
         let row: Option<(String, String, Option<String>)> = sqlx::query_as(
             "UPDATE app.cli_agent_ops o
-            SET status='failed',error_code='not_sent',finished_at=$3
+            SET status='failed',error_code='not_sent',finished_at=$3,missing_socket=NULL
             FROM app.cli_op_receipts r WHERE o.wid=app.current_wid() AND o.id=$1
-            AND (o.status='sent' OR (o.status='unknown' AND o.error_code IS NULL)) AND r.wid=o.wid AND r.op_id=o.id
-            AND r.socket=$2 AND r.reply IS NULL RETURNING o.op,o.args_json,o.session_key",
+            AND (o.status='sent' OR (o.status='unknown' AND (o.error_code IS NULL OR
+              ($4 AND o.error_code='missing_local_record' AND o.missing_socket<>r.socket))))
+            AND r.wid=o.wid AND r.op_id=o.id AND r.socket=$2 AND r.reply IS NULL
+            AND NOT EXISTS (SELECT FROM app.cli_agent_outbox q WHERE q.wid=o.wid AND q.op_id=o.id
+                AND q.status NOT IN ('claimed','uncertain'))
+            AND (o.op<>'answer' OR NOT $4 OR EXISTS(SELECT FROM app.cli_agent_requests a
+                WHERE a.wid=o.wid AND a.id=o.args_json::jsonb->>'id' AND a.session_key=o.session_key
+                  AND a.status='pending' AND a.decision_json IS NOT NULL))
+            RETURNING o.op,o.args_json,o.session_key",
         )
         .bind(id)
         .bind(socket)
         .bind(now_ms())
+        .bind(producer)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
         let Some((op, meta, key)) = row else {
-            return Ok(());
+            return Ok(false);
         };
         if op == "answer" {
             self.cli_release_answer(
@@ -575,9 +606,19 @@ impl PgWrite {
                 WHERE wid=app.current_wid() AND op_id=$1")
                 .bind(id).bind(if targeted {"withdrawn"} else {"pending"}).bind(now_ms()).bind(targeted.then_some("not_sent")).execute(self.connection()).await.map_err(db_error)?;
             self.cli_withdraw_pending(field(&row, "id")?, wb, c).await?;
-            self.cli_clear_pause(wb, false).await?;
+            if producer {
+                // Only the uncertainty created by a lost claim belongs to
+                // this proof. Preserve user, failure, switch and retained pauses.
+                sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$2
+                    WHERE wid=app.current_wid() AND workbench_id=$1 AND pause_reason='uncertain'
+                    AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id
+                        AND (o.status='uncertain' OR (o.status='failed' AND o.seq<>0)))")
+                    .bind(wb).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+            } else {
+                self.cli_clear_pause(wb, false).await?;
+            }
         }
-        Ok(())
+        Ok(true)
     }
 }
 #[cfg(test)]

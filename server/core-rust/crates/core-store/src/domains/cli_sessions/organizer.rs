@@ -1,7 +1,6 @@
-//! Material for the library organizer. Both callers lend us their transaction.
-//! In particular the external assistant's preflight never opens a writer.
+//! Read only bounded, current CLI evidence. Decrypt between caller transactions.
 use super::*;
-use crate::{domains::library::dependency_stamp, postgres::PgRead};
+use crate::{ReadTx, domains::library::dependency_stamp, postgres::PgRead};
 use core_domain::domains::{
     approvals::sensitive,
     library::{
@@ -10,44 +9,50 @@ use core_domain::domains::{
         work::{Batch, Cursor},
     },
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
+mod pass;
+pub use pass::TurnPass;
 
 /// D26's Organizer delegates both turn methods to this workspace-scoped source.
 pub struct OrganizerTurns {
     cipher: Arc<WorkspaceCipher>,
 }
 
-type TurnRow = (String, String, i64, String, Vec<String>, String);
+// Fetch at most five pages of candidate turns. The independent workspace
+// window is ordered by the same cursor as the folder, so an unrelated
+// session prefix cannot hide a later folder forever.
+const PAGES: usize = 5;
+const SESSION_WINDOW: usize = 512 * PAGES;
+const HALF_ITEMS: i64 = 16;
+const HALF_BYTES: i32 = 256 * 1024;
+const BATCH_BYTES: i64 = 4 * 1024 * 1024;
+type Position = (i64, String);
+type Candidate = (i64, String, Option<String>, Option<String>, Option<String>);
+type TurnRow = (
+    String,
+    String,
+    i64,
+    Uuid,
+    String,
+    Option<String>,
+    Vec<String>,
+);
 
-// A ledger survives a transcript reset. Never reconstruct a missing prompt
-// from its digest, raw cache, a staging generation or a call to the device.
-const TURNS: &str = r#"
- WITH page AS MATERIALIZED (
-   SELECT t.wid,t.session_key,t.turn_id,t.ended_at,t.digest_json,coalesce(a.target,x.project) AS project
-   FROM app.cli_agent_turns t
-   JOIN app.cli_agent_sessions s ON s.wid=t.wid AND s.key=t.session_key
-   JOIN unnest($1::text[],$7::text[]) x(session,project) ON x.session=t.session_key
-   LEFT JOIN app.matter_aliases a ON a.wid=t.wid AND a.project_key=x.project AND x.project<>''
-   WHERE t.wid=app.current_wid()
-     AND s.hidden=0 AND t.ended_at IS NOT NULL
-     AND (t.ended_at,t.turn_id COLLATE "C")>($2,$3)
-     AND ($4::bigint=0 OR (t.ended_at,t.turn_id COLLATE "C")<=($4,$5))
-     AND NOT EXISTS(SELECT FROM app.group_cli_sessions g WHERE g.wid=t.wid AND g.session_key=t.session_key)
-     AND NOT EXISTS(SELECT FROM app.cli_team_workers w WHERE w.wid=t.wid AND w.session_key=t.session_key)
-     AND NOT EXISTS(SELECT FROM app.cli_agent_ops o WHERE o.wid=t.wid AND o.session_key=t.session_key
-       AND o.op='start' AND o.status='succeeded' AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'group:%'
-         OR EXISTS(SELECT FROM app.cli_team_dispatches d WHERE d.wid=o.wid AND d.start_op_id=o.id)))
-     AND NOT EXISTS(SELECT FROM app.cli_agent_workbench b WHERE b.wid=t.wid AND b.deleted_at IS NOT NULL
-       AND (b.session_key=t.session_key OR EXISTS(SELECT FROM app.cli_agent_workbench_segments x
-          WHERE x.wid=b.wid AND x.workbench_id=b.id AND x.session_key=t.session_key)))
-     AND EXISTS(SELECT FROM app.cli_current_conversation c WHERE c.wid=t.wid AND c.session_key=t.session_key
-       AND c.turn_id IN (t.turn_id,t.turn_id||':started'))
-   ORDER BY t.ended_at,t.turn_id COLLATE "C",t.session_key LIMIT $6
- )
- SELECT p.session_key,p.turn_id,p.ended_at,p.digest_json,ARRAY(
-   SELECT c.body FROM app.cli_current_conversation c WHERE c.wid=p.wid AND c.session_key=p.session_key
-     AND c.turn_id IN (p.turn_id,p.turn_id||':started') ORDER BY c.seq,c.ts,c.legacy_seq),p.project
- FROM page p ORDER BY p.ended_at,p.turn_id COLLATE "C",p.session_key"#;
+#[derive(PartialEq)]
+struct Window {
+    wid: Uuid,
+    limit: usize,
+    rows: Vec<TurnRow>,
+    scanned: Option<Position>,
+}
+
+fn changed() -> CoreError {
+    CoreError::Legacy {
+        status: 409,
+        code: Some("cli_turns_changed"),
+        message: "会话材料已变化，请重新读取".into(),
+    }
+}
 
 impl OrganizerTurns {
     pub fn new(cipher: impl Into<Arc<WorkspaceCipher>>) -> Self {
@@ -56,23 +61,50 @@ impl OrganizerTurns {
         }
     }
 
+    pub(crate) fn dependencies(keys: &[String]) -> Vec<String> {
+        keys.iter()
+            .filter(|k| k.starts_with("cli_") || k.starts_with("turn:"))
+            .cloned()
+            .collect()
+    }
+
+    /// Prepare an owned D25 read for a later borrowed reader or writer.
+    /// The latter rechecks the complete, bounded ciphertext window. The
+    /// snapshot is released before any item or digest is decrypted.
+    pub async fn prepare(&self, mut tx: PgRead, cursor: &Cursor) -> Result<TurnPass> {
+        let pass = TurnPass::default();
+        pass.scope(self.read_turns(&mut tx, cursor)).await?;
+        drop(tx);
+        pass.finish().await?;
+        Ok(pass)
+    }
+
+    /// Call within TurnPass::scope. A cold writer yields to the job loop,
+    /// which commits before calling TurnPass::finish and rechecking.
     pub fn turns<'a>(
         &'a self,
         tx: &'a mut PgWrite,
         cursor: &'a Cursor,
     ) -> Reply<'a, Option<Batch>> {
-        Box::pin(self.batch(tx, cursor))
+        Box::pin(self.batch(tx, cursor, false))
     }
 
+    /// For read-only preflight use TurnPass::read around the snapshot
+    /// factory, or prepare an owned read and scope the revalidation.
     pub fn read_turns<'a>(
         &'a self,
         tx: &'a mut PgRead,
         cursor: &'a Cursor,
     ) -> Reply<'a, Option<Batch>> {
-        Box::pin(self.batch(tx, cursor))
+        Box::pin(self.batch(tx, cursor, true))
     }
 
-    async fn batch<M: Send>(&self, tx: &mut PgTx<M>, cursor: &Cursor) -> Result<Option<Batch>> {
+    async fn batch<M: Send>(
+        &self,
+        tx: &mut PgTx<M>,
+        cursor: &Cursor,
+        read: bool,
+    ) -> Result<Option<Batch>> {
         let Cursor {
             key,
             covered,
@@ -80,121 +112,175 @@ impl OrganizerTurns {
             limit,
             ..
         } = cursor;
-        if *limit == 0 || key.is_empty() || unsafe_text(key) {
+        let limit = (*limit).min(12);
+        if limit == 0 || key.is_empty() || unsafe_text(key) {
             return Ok(None);
         }
-        // Replaying a bound request must not substitute a later transcript,
-        // even when the device reused the same turn IDs and the same text.
-        if let Some(binding) = cursor
-            .flight
-            .as_ref()
-            .and_then(|flight| flight.binding.as_ref())
-            && (tx.library_job_revision().await?.1 != binding.privacy
-                || dependency_stamp(
-                    &binding.keys,
-                    &tx.library_dependency_versions(&binding.keys).await?,
-                ) != binding.versions)
-        {
-            return Ok(None);
-        }
-        // Folder keys can contain normalized worktree names and digests. Use
-        // D26's resolver, paging only sessions with turns left in this window.
-        let mut keys = Vec::new();
-        let mut projects = Vec::new();
-        let mut after = String::new();
-        loop {
-            let sessions: Vec<(String, String, Option<String>)> = sqlx::query_as(
-                "SELECT s.key,s.cwd,coalesce(s.repo_root,(
-                   SELECT r.repo_root FROM app.cli_agent_sessions r
-                   WHERE r.wid=s.wid AND r.device_id=s.device_id AND r.repo_root IS NOT NULL AND r.hidden=0
-                     AND hashtextextended(r.cwd,0)=hashtextextended(s.cwd,0) AND r.cwd=s.cwd
-                   ORDER BY r.last_activity_at DESC,r.key LIMIT 1))
-                 FROM app.cli_agent_sessions s
-                 WHERE s.wid=app.current_wid() AND s.key>$1 AND s.hidden=0
-                   AND EXISTS(SELECT FROM app.cli_agent_turns t WHERE t.wid=s.wid
-                     AND t.session_key=s.key AND t.ended_at>=$2 AND ($3::bigint=0 OR t.ended_at<=$3))
-                 ORDER BY s.key LIMIT 256",
-            )
-            .bind(&after)
-            .bind(covered.0)
-            .bind(retry.0)
-            .fetch_all(tx.connection())
-            .await
-            .map_err(db_error)?;
-            let more = sessions.len() == 256;
-            if let Some((last, _, _)) = sessions.last() {
-                after.clone_from(last);
-            }
-            for (session, cwd, root) in sessions {
-                let (name, loose) = folder(&cwd);
-                if name.as_deref() != Some(key.as_str()) || unsafe_text(&session) {
-                    continue;
-                }
-                let (target, loose) = root.as_deref().map(folder).unwrap_or((name, loose));
-                let project = if loose {
-                    String::new()
-                } else {
-                    target.unwrap_or_default()
-                };
-                if !unsafe_text(&project) {
-                    keys.push(session);
-                    projects.push(project);
+        // A combined D26 stamp cannot identify which dependency changed.
+        // Old flights without a separate CLI proof must be re-fetched, not
+        // consumed or silently rebound to a different conversation generation.
+        if let Some(binding) = cursor.flight.as_ref().and_then(|f| f.binding.as_ref()) {
+            let keys = Self::dependencies(&binding.keys);
+            if !keys.is_empty() {
+                let current =
+                    dependency_stamp(&keys, &tx.library_dependency_versions(&keys).await?);
+                if binding.turn_versions.as_ref() != Some(&current) {
+                    return Err(changed());
                 }
             }
-            if !more {
-                break;
-            }
         }
-        if projects.is_empty() {
-            return Ok(None);
-        }
-        let rows: Vec<TurnRow> = sqlx::query_as(TURNS)
-            .bind(keys)
+        let candidates: Vec<Candidate> = sqlx::query_as(include_str!("organizer/window.sql"))
             .bind(covered.0)
             .bind(&covered.1)
             .bind(retry.0)
             .bind(&retry.1)
-            .bind((*limit).min(12) as i64)
-            .bind(projects)
+            .bind((SESSION_WINDOW + 1) as i64)
             .fetch_all(tx.connection())
             .await
             .map_err(db_error)?;
-        let mut batch: Option<Batch> = None;
-        let mut last: Option<(i64, String)> = None;
-        for (session, id, at, digest, bodies, project) in rows {
+        let more = candidates.len() > SESSION_WINDOW;
+        let mut sessions = Vec::new();
+        let mut projects = Vec::new();
+        let mut turns = Vec::new();
+        let mut folders = HashMap::new();
+        let mut scanned = None;
+        for (at, id, session, cwd, root) in candidates.into_iter().take(SESSION_WINDOW) {
             if id.trim().is_empty()
                 || id.trim() != id
                 || id.encode_utf16().count() > 256
                 || unsafe_text(&id)
-                || unsafe_text(&project)
-                || last
-                    .as_ref()
-                    .is_some_and(|(time, turn)| *time == at && turn == &id)
             {
                 continue;
             }
-            if batch
-                .as_ref()
-                .is_some_and(|selected| selected.project != project)
-            {
+            scanned = Some((at, id.clone()));
+            let (Some(session), Some(cwd)) = (session, cwd) else {
+                continue;
+            };
+            let project = folders
+                .entry((cwd, root))
+                .or_insert_with_key(|(cwd, root)| {
+                    let (name, loose) = folder(cwd);
+                    if name.as_ref() != Some(key) {
+                        return None;
+                    }
+                    let (target, loose) = root.as_deref().map(folder).unwrap_or((name, loose));
+                    let project = if loose {
+                        String::new()
+                    } else {
+                        target.unwrap_or_default()
+                    };
+                    (!unsafe_text(&project)).then_some(project)
+                });
+            let Some(project) = project else { continue };
+            if unsafe_text(&session) {
+                continue;
+            }
+            sessions.push(session);
+            projects.push(project.clone());
+            turns.push(id);
+            if turns.len() == limit * PAGES {
                 break;
             }
-            if let Some((prompt, reply)) = self.exchange(&digest, bodies)? {
-                let batch = batch.get_or_insert_with(|| Batch {
-                    project,
-                    turns: Vec::new(),
-                });
-                batch.turns.push(
-                    json!({"ref":format!("cli:{session}:{id}"),"turnId":id,"at":at,
-                    "speaker":"user","digestOnly":false,"prompt":prompt,"reply":reply}),
-                );
-                last = Some((at, id));
+        }
+        let rows: Vec<TurnRow> = if sessions.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(include_str!("organizer/payload.sql"))
+                .bind(&sessions)
+                .bind(&turns)
+                .bind(&projects)
+                .bind(HALF_ITEMS)
+                .bind(HALF_BYTES)
+                .bind(BATCH_BYTES)
+                .fetch_all(tx.connection())
+                .await
+                .map_err(db_error)?
+        };
+        if rows.len() < sessions.len() {
+            scanned = rows.last().map(|r| (r.2, r.1.clone()));
+        } else if !more && turns.len() < limit * PAGES {
+            // A split retry can end on a single filtered or removed turn.
+            // Once this inclusive interval is exhausted, release its bound.
+            scanned = if retry.0 != 0 && retry > covered {
+                Some(retry.clone())
+            } else {
+                rows.last().map(|r| (r.2, r.1.clone()))
+            };
+        }
+        if rows.is_empty() && scanned.is_none() {
+            return if cursor.flight.is_some() {
+                Err(changed())
+            } else {
+                Ok(None)
+            };
+        }
+        let frame = Window {
+            wid: tx.context().wid(),
+            limit,
+            rows,
+            scanned,
+        };
+        let result = TurnPass::select(&self.cipher, frame, read)?;
+        if let Some(f) = &cursor.flight {
+            if let Some(b) = &result {
+                if b.turns.is_empty()
+                    || (!f.source_hash.is_empty()
+                        && core_domain::legacy_digest::hash(
+                            &json!([cursor.bot, b.project, b.turns]).to_string(),
+                        ) != f.source_hash)
+                {
+                    return Err(changed());
+                }
+            } else if !read {
+                return Err(changed());
             }
         }
-        Ok(batch)
+        Ok(result)
     }
 
-    fn exchange(&self, digest: &str, bodies: Vec<String>) -> Result<Option<(String, String)>> {
+    fn decode(&self, window: &Window) -> Result<Option<Batch>> {
+        let mut batch: Option<Batch> = None;
+        let mut last: Option<(i64, &str)> = None;
+        for page in window.rows.chunks(window.limit) {
+            for (session, id, at, _, project, digest, bodies) in page {
+                let Some(digest) = digest else { continue };
+                if unsafe_text(project) || last == Some((*at, id.as_str())) {
+                    continue;
+                }
+                if batch.as_ref().is_some_and(|b| b.project != *project) {
+                    break;
+                }
+                if let Some((prompt, reply)) = self.exchange(digest, bodies.iter())? {
+                    let b = batch.get_or_insert_with(|| Batch {
+                        project: project.clone(),
+                        turns: Vec::new(),
+                        scanned: None,
+                    });
+                    b.turns.push(
+                        json!({"ref":format!("cli:{session}:{id}"),"turnId":id,"at":at,
+                         "speaker":"user","digestOnly":false,"prompt":prompt,"reply":reply}),
+                    );
+                    last = Some((*at, id.as_str()));
+                }
+            }
+            if batch.is_some() {
+                break;
+            }
+        }
+        Ok(batch.or_else(|| {
+            window.scanned.as_ref().map(|end| Batch {
+                project: String::new(),
+                turns: Vec::new(),
+                scanned: Some(end.clone()),
+            })
+        }))
+    }
+
+    fn exchange(
+        &self,
+        digest: &str,
+        bodies: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Option<(String, String)>> {
         let digest: Value = self.cipher.decrypt_json(digest)?;
         if forgotten(&digest) || digest["prompt"].as_str().is_some_and(unsafe_text) {
             return Ok(None);
@@ -203,7 +289,7 @@ impl OrganizerTurns {
         let mut reply = String::new();
         let mut final_seen = false;
         for body in bodies {
-            let item: Value = self.cipher.decrypt_json(&body)?;
+            let item: Value = self.cipher.decrypt_json(body.as_ref())?;
             if forgotten(&item) {
                 return Ok(None);
             }

@@ -155,6 +155,14 @@ struct Inner {
     receipts: watch::Sender<u64>,
     ext: Arc<dyn Extensions>,
 }
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct LiveLink {
+    pub socket: Uuid,
+    pub ready: bool,
+    pub installed: bool,
+    pub cap: CliAgentsCapability,
+}
 #[derive(Clone)]
 struct Link {
     socket: Uuid,
@@ -242,6 +250,86 @@ impl Hub {
             .gateway
             .set(Arc::downgrade(g))
             .map_err(|_| CoreError::Conflict)
+    }
+    /// The broker authorizes one key before and after this read. Do not
+    /// forward caller-supplied views, segment selectors or alternate keys.
+    #[cfg(feature = "local-compose")]
+    pub(crate) async fn bot_items(
+        &self,
+        key: &str,
+        before: Option<&str>,
+        call: &Call,
+    ) -> Result<Value> {
+        let mut query = json!({"key":key});
+        if let Some(before) = before {
+            query["before"] = json!(before);
+        }
+        self.native_items(&self.0.job, query, call).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn live_link(&self, device: &str) -> Result<Option<LiveLink>> {
+        Ok(self.links()?.get(device).map(|l| LiveLink {
+            socket: l.socket,
+            ready: l.ready,
+            installed: l.installed,
+            cap: l.cap.clone(),
+        }))
+    }
+    #[allow(dead_code)]
+    pub(crate) fn subscribe_receipts(&self) -> watch::Receiver<u64> {
+        self.0.receipts.subscribe()
+    }
+    #[allow(dead_code)]
+    pub(crate) fn notify_receipts(&self) {
+        self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
+    }
+    #[allow(dead_code)]
+    pub(crate) fn link_current(&self, device: &str, socket: Uuid) -> bool {
+        self.current(device, socket)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn validate_launch(
+        ctx: &WorkspaceContext,
+        cap: &CliAgentsCapability,
+        op: &str,
+        args: &Value,
+    ) -> Result<()> {
+        launch::validate(ctx, cap, op, args)
+    }
+    #[allow(dead_code)]
+    pub(crate) fn native_answer_args(card: &Value, b: &Value) -> Result<Value> {
+        answer::native_answer(card, b).map(|(args, _)| args)
+    }
+    #[cfg(all(test, feature = "local-compose"))]
+    pub(crate) fn install_test_link(
+        &self,
+        device: &str,
+        socket: Uuid,
+        ready: bool,
+        cap: CliAgentsCapability,
+        sessions: HashMap<String, Value>,
+        turns: HashMap<String, i64>,
+    ) {
+        let (tx, _rx) = mpsc::channel(16);
+        let generations = sessions
+            .keys()
+            .map(|k| (k.clone(), Uuid::new_v4()))
+            .collect();
+        self.links().unwrap().insert(
+            device.to_owned(),
+            Link {
+                socket,
+                round: Some(Uuid::new_v4()),
+                installed: true,
+                ready,
+                cap,
+                tx,
+                sessions,
+                generations,
+                turns,
+            },
+        );
     }
     fn gateway(&self) -> Result<Arc<Gateway>> {
         self.0

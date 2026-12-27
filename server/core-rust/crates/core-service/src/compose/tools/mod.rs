@@ -16,9 +16,48 @@ use core_store::{
 };
 use core_wire::runner::v1::{ToolOutcome, ToolResult};
 use serde_json::{Value, json};
+use std::sync::OnceLock;
+
+/// A completed send means the original socket flushed the frame.
+/// UnknownEffect must not trigger fallback or a second send.
+pub trait ConfirmedCliSender: Send + Sync {
+    fn cli_send_confirmed<'a>(
+        &'a self,
+        id: &'a str,
+        socket: Uuid,
+        frame: axum::extract::ws::Message,
+    ) -> Pending<'a, ()>;
+}
+
+impl ConfirmedCliSender for std::sync::Weak<domains::devices::Gateway> {
+    fn cli_send_confirmed<'a>(
+        &'a self,
+        id: &'a str,
+        socket: Uuid,
+        frame: axum::extract::ws::Message,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let gateway = self.upgrade().ok_or(CoreError::StaleFence)?;
+            gateway.cli_send_confirmed(id, socket, frame).await
+        })
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(super) struct CliServices {
+    pub store: PgStore,
+    pub job: WorkspaceContext,
+    pub workspace: Arc<Workspace>,
+    pub cipher: Arc<WorkspaceCipher>,
+    pub hub: domains::cli_sessions::Hub,
+    pub bots: Arc<domains::teams::BotTeams>,
+    pub cli_sender: Arc<dyn ConfirmedCliSender>,
+    pub files: Arc<domains::attachments::Files>,
+    pub(super) finance: Option<std::sync::Weak<domains::finance::Finance>>,
+}
 
 type Local = for<'a> fn(&'a Workspace, &'a mut PgWrite, ToolContext<'a>) -> Pending<'a, Value>;
-type Remote = for<'a> fn(&'a Operation, &'a Call) -> Pending<'a, Dispatch>;
 type Stateful = for<'a> fn(
     &'a Services,
     &'a Workspace,
@@ -40,10 +79,18 @@ pub struct Services {
     pub(super) vault: Arc<VaultKey>,
 }
 
+type LocalWith = for<'a> fn(
+    &'a CliServices,
+    &'a Workspace,
+    &'a mut PgWrite,
+    ToolContext<'a>,
+) -> Pending<'a, Value>;
+type Remote = for<'a> fn(&'a CliServices, &'a Operation, &'a Call) -> Pending<'a, Dispatch>;
 #[derive(Clone, Copy)]
-pub enum Handler {
+pub(super) enum Handler {
     Catalog,
     Local(Local),
+    LocalWith(LocalWith),
     Remote(Remote),
     Prepared(for<'a> fn(&'a Workspace, &'a mut PgWrite, &'a Operation) -> Pending<'a, Outbound>),
     Stateful(Stateful),
@@ -89,6 +136,23 @@ fn failed(call_id: String, error: CoreError) -> Dispatch {
         media: vec![],
     })
 }
+const fn local_with(name: &'static str, scope: ToolScope, gate: ToolGate, f: LocalWith) -> Entry {
+    Entry {
+        name,
+        scope,
+        gate,
+        handler: Handler::LocalWith(f),
+    }
+}
+#[allow(dead_code)]
+const fn remote(name: &'static str, scope: ToolScope, gate: ToolGate, f: Remote) -> Entry {
+    Entry {
+        name,
+        scope,
+        gate,
+        handler: Handler::Remote(f),
+    }
+}
 const fn pending(name: &'static str, owner: &'static str) -> Entry {
     Entry {
         name,
@@ -109,7 +173,8 @@ domains!(
 );
 pub(super) struct Registry {
     entries: HashMap<&'static str, Entry>,
-    services: std::sync::OnceLock<Services>,
+    services: OnceLock<Services>,
+    cli: OnceLock<CliServices>,
 }
 impl Registry {
     pub(super) fn new() -> Result<Self> {
@@ -141,6 +206,7 @@ impl Registry {
         Ok(Self {
             entries,
             services: Default::default(),
+            cli: Default::default(),
         })
     }
     pub(super) fn bind(&self, state: &http::AppState) -> Result<()> {
@@ -163,11 +229,32 @@ impl Registry {
                 .map(|f| Arc::downgrade(&f)),
             vault: state.service()?,
         };
+        self.cli
+            .set(CliServices {
+                store: services.store.clone(),
+                job: services.job.clone(),
+                workspace: state.service::<Arc<Workspace>>()?.as_ref().clone(),
+                cipher: state.service()?,
+                hub: state
+                    .service::<domains::cli_sessions::Hub>()?
+                    .as_ref()
+                    .clone(),
+                bots: state.service()?,
+                files: services.files.clone(),
+                finance: services.finance.clone(),
+                cli_sender: Arc::new(Arc::downgrade(
+                    &state.service::<domains::devices::Gateway>()?,
+                )),
+            })
+            .map_err(|_| CoreError::Conflict)?;
         self.services.set(services).map_err(|_| CoreError::Conflict)
     }
     #[cfg(test)]
     pub(super) fn bind_services(&self, services: Services) -> Result<()> {
         self.services.set(services).map_err(|_| CoreError::Conflict)
+    }
+    fn cli_services(&self) -> Result<&CliServices> {
+        self.cli.get().ok_or(CoreError::MissingService)
     }
 }
 impl ToolBindings for Registry {
@@ -195,6 +282,7 @@ impl ToolBindings for Registry {
                 .ok_or(CoreError::Forbidden)?;
             let result = match entry.handler {
                 Handler::Local(run) => run(w, tx, c).await?,
+                Handler::LocalWith(run) => run(self.cli_services()?, w, tx, c).await?,
                 Handler::Unavailable(owner) => return Err(missing(owner)),
                 Handler::Catalog => return Err(CoreError::Conflict),
                 Handler::Remote(_) | Handler::Prepared(_) | Handler::Stateful(_) => {
@@ -230,7 +318,7 @@ impl ToolBindings for Registry {
         Box::pin(async move {
             call.check()?;
             match self.entries.get(op.action.as_str()).map(|e| e.handler) {
-                Some(Handler::Remote(run)) => run(op, call).await,
+                Some(Handler::Remote(run)) => run(self.cli_services()?, op, call).await,
                 _ => Err(CoreError::Forbidden),
             }
         })
@@ -246,7 +334,7 @@ pub(crate) async fn fixture_workspace(
     // A real device transport is unnecessary. Stop at the durable send boundary.
     let device = tools.entries.get_mut("device.exec").unwrap();
     device.gate = ToolGate::Standard;
-    device.handler = Handler::Remote(|_, _| Box::pin(async { unreachable!() }));
+    device.handler = Handler::Remote(|_, _, _| Box::pin(async { unreachable!() }));
     let key = || Key::new(&random::<32>().unwrap()).unwrap();
     let auth = Arc::new(WorkspaceAuth {
         store: store.clone(),

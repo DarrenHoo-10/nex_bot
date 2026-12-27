@@ -205,6 +205,9 @@ pub struct InputBinding {
     pub privacy: i64,
     pub keys: Vec<String>,
     pub versions: String,
+    /// CLI evidence alone, independent of the organizer's other inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_versions: Option<String>,
     pub digest: String,
 }
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -399,12 +402,27 @@ pub fn lanes(
     }
     (lanes.into_values().collect(), serial)
 }
+#[derive(Clone)]
 pub struct Batch {
     pub project: String,
     pub turns: Vec<Value>,
+    /// Present only for a page of filtered turns. Never forward it to a model.
+    pub scanned: Option<(i64, String)>,
 }
 impl Batch {
     pub fn end(&self, c: &Cursor) -> Result<(i64, String)> {
+        if let Some(end) = &self.scanned {
+            if !self.turns.is_empty()
+                || c.limit == 0
+                || *end <= c.covered
+                || c.retry.0 != 0 && *end > c.retry
+                || end.1.is_empty()
+                || end.1.encode_utf16().count() > 256
+            {
+                return Err(CoreError::Invalid);
+            }
+            return Ok(end.clone());
+        }
         if self.turns.is_empty() || self.turns.len() > c.limit {
             return Err(CoreError::Invalid);
         }

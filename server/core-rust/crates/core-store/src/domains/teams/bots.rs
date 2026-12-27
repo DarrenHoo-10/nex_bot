@@ -44,6 +44,55 @@ macro_rules! history {
 pub(super) const HISTORY: &str = history!("");
 pub(super) const HISTORY_BOT: &str = history!("AND d.bot_id=$3");
 pub(super) const HISTORY_GROUP: &str = history!("AND d.group_id=$3");
+pub(super) fn dispatch_view_item(d: &V) -> V {
+    let closed = matches!(s(d, "status"), "accepted" | "cancelled");
+    let pending = d["status"] == "needs_user" && !d["answer_ref"].is_null();
+    let mut v = json!({"id":d["id"],"botId":d["bot_id"],"sessionKey":d["session_key"],"title":d["title"],"status":if pending{"running"}else{s(d,"status")},"reworkCount":d["rework_count"],"createdAt":d["created_at"],"updatedAt":d["updated_at"]});
+    if d["status"] == "needs_user" && !pending && !d["question"].is_null() {
+        v["question"] = d["question"].clone();
+        v["questionId"] = question(d).into();
+        if d["options_json"].is_string() {
+            v["options"] = parse(d, "options_json")
+        }
+    }
+    if d["answer_text"].is_string() {
+        v["answer"] = json!({"text":d["answer_text"],"at":d["answer_at"],"pending":pending})
+    }
+    if !d["group_id"].is_null() {
+        v["group"] = json!({"id":d["group_id"],"messageId":d["group_message_id"]})
+    }
+    let links = parse(d, "team_runs_json");
+    let ids: Vec<_> = links
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|link| link["id"].as_str())
+        .collect();
+    if let Some(last) = ids.last() {
+        v["teamRunId"] = (*last).into();
+        v["teamRunIds"] = json!(ids)
+    }
+    v["_dispatch"] = d.clone();
+    let mut shots = parse(d, "shots_json");
+    if let Some(items) = shots.as_array_mut() {
+        for item in items {
+            if let Some(o) = item.as_object_mut()
+                && let Some(at) = o.remove("at")
+                && at.as_i64() < d["sent_at"].as_i64()
+            {
+                o.insert("outdated".into(), true.into());
+            }
+        }
+        v["shots"] = shots
+    }
+    v["endedAt"] = if closed {
+        d["updated_at"].clone()
+    } else {
+        V::Null
+    };
+    v
+}
+
 impl PgRead {
     pub(super) async fn team_dispatch_views(
         &mut self,
@@ -65,6 +114,10 @@ impl PgRead {
         }
         let mut result = vec![];
         for d in list {
+            if !board {
+                result.push(dispatch_view_item(&d));
+                continue;
+            }
             let closed = matches!(s(&d, "status"), "accepted" | "cancelled");
             let pending = d["status"] == "needs_user" && !d["answer_ref"].is_null();
             let mut v = json!({"id":d["id"],"botId":d["bot_id"],"sessionKey":d["session_key"],"title":d["title"],"status":if pending{"running"}else{s(&d,"status")},"reworkCount":d["rework_count"],"createdAt":d["created_at"],"updatedAt":d["updated_at"]});
@@ -92,41 +145,20 @@ impl PgRead {
                 v["teamRunId"] = (*last).into();
                 v["teamRunIds"] = json!(ids)
             }
-            if board {
-                v["botName"] = d["bot_name"].clone();
-                v["doneWhen"] = parse(&d, "done_when_json");
-                v["checks"] = parse(&d, "checks_json");
-                if d["team_runs_json"].is_null() {
-                    let legacy = one!(
-                        self,
-                        "SELECT to_jsonb(r.id) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 AND (status IN ('active','paused') OR coalesce(finished_at,updated_at)>=$2) AND (NOT $3 OR created_at<=$4) AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches b WHERE b.wid=r.wid AND b.session_key=r.lead_key AND b.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
-                        s(&d, "session_key"),
-                        d["created_at"].as_i64(),
-                        closed,
-                        d["updated_at"].as_i64()
-                    );
-                    if !legacy.is_null() {
-                        v["teamRunId"] = legacy
-                    }
-                }
-            } else {
-                v["_dispatch"] = d.clone();
-                let mut shots = parse(&d, "shots_json");
-                if let Some(items) = shots.as_array_mut() {
-                    for item in items {
-                        if let Some(o) = item.as_object_mut()
-                            && let Some(at) = o.remove("at")
-                            && at.as_i64() < d["sent_at"].as_i64()
-                        {
-                            o.insert("outdated".into(), true.into());
-                        }
-                    }
-                    v["shots"] = shots
-                }
-                v["endedAt"] = if closed {
-                    d["updated_at"].clone()
-                } else {
-                    V::Null
+            v["botName"] = d["bot_name"].clone();
+            v["doneWhen"] = parse(&d, "done_when_json");
+            v["checks"] = parse(&d, "checks_json");
+            if d["team_runs_json"].is_null() {
+                let legacy = one!(
+                    self,
+                    "SELECT to_jsonb(r.id) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 AND (status IN ('active','paused') OR coalesce(finished_at,updated_at)>=$2) AND (NOT $3 OR created_at<=$4) AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches b WHERE b.wid=r.wid AND b.session_key=r.lead_key AND b.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
+                    s(&d, "session_key"),
+                    d["created_at"].as_i64(),
+                    closed,
+                    d["updated_at"].as_i64()
+                );
+                if !legacy.is_null() {
+                    v["teamRunId"] = legacy
                 }
             }
             result.push(v)
@@ -149,7 +181,7 @@ impl PgWrite {
         self.team_can_use_key(session).await?;
         let call = one!(
             self,
-            "SELECT jsonb_build_object('task',c.task_id,'bot',c.bot_id,'group',g.group_id) FROM app.tool_calls c JOIN app.tasks t ON (c.wid,c.task_id,c.bot_id,c.conversation_id)=(t.wid,t.id,t.bot_id,t.conversation_id) LEFT JOIN app.group_task_origins g ON (c.wid,c.task_id)=(g.wid,g.task_id) AND g.execution=1 WHERE c.wid=app.current_wid() AND c.id=$1 AND c.owner_user_id='local-owner' AND c.tool_name='cli.start' AND c.target_kind='device' AND c.target_id=$2 AND c.status IN ('executing','succeeded')",
+            "SELECT jsonb_build_object('task',c.task_id,'bot',c.bot_id,'group',g.group_id) FROM app.tool_calls c JOIN app.tasks t ON (c.wid,c.task_id,c.bot_id,c.conversation_id)=(t.wid,t.id,t.bot_id,t.conversation_id) LEFT JOIN app.group_task_origins g ON (c.wid,c.task_id)=(g.wid,g.task_id) AND g.execution=1 WHERE c.wid=app.current_wid() AND c.id=$1 AND c.owner_user_id='local-owner' AND c.tool_name='cli.start' AND c.target_kind='device' AND c.target_id IN ($2,'cli.start') AND c.status IN ('executing','succeeded')",
             request,
             device
         );
@@ -379,6 +411,19 @@ impl PgWrite {
         scope: &BotScope<'_>,
         a: &V,
     ) -> Result<V> {
+        self.team_bot_tool_body(cipher, port, scope, a, None).await
+    }
+
+    /// Compare the original arguments to the tool ledger. Only the privately
+    /// prepared prompt is staged in the encrypted effect.
+    pub async fn team_bot_tool_body(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        port: &dyn BotInputs<PgWrite>,
+        scope: &BotScope<'_>,
+        a: &V,
+        prepared: Option<(&str, usize)>,
+    ) -> Result<V> {
         self.lock_workflow().await?;
         let now = self.team_time().await?;
         trusted(self.context())?;
@@ -422,7 +467,13 @@ impl PgWrite {
         let caller = format!("bot:{bot}:{conversation}");
         let cached = self.team_cache(&caller, "bot-tool", request).await?;
         if !cached.is_null() {
-            return Ok(stored(&cached, request));
+            return Ok(
+                if cached["status"] == "in_progress" && action != "cli.approve" {
+                    parse(&cached, "result_json")
+                } else {
+                    stored(&cached, request)
+                },
+            );
         }
         if call["state"] != "executing" || call["taskStatus"] != "running" {
             return Err(CoreError::Forbidden);
@@ -445,7 +496,7 @@ impl PgWrite {
             session
         );
         let title = field(a, &["title"], 40);
-        let text = s(a, "text").trim();
+        let text = prepared.map_or_else(|| s(a, "text"), |v| v.0).trim();
         if !title.is_empty() && (a.get("dispatchId").is_some() || !verdict.is_empty()) {
             return Err(invalid("新派活不能指定 dispatchId"));
         }
@@ -651,7 +702,15 @@ impl PgWrite {
                     task
                 );
             }
-            self.team_stage(cipher,json!({"id":format!("bot:{}",hash(&json!([bot,conversation,request]).to_string())),"op":"bot-send","sessionKey":session,"text":sender(s(&call,"name"),&prompt),"actor":format!("bot:{bot}"),"toolCallId":request,"dispatchId":dispatch,"sentAt":now}),now).await?;
+            if let Some((_, count)) = prepared
+                && count > 0
+            {
+                if call["group"].is_string() {
+                    return Err(CoreError::Forbidden);
+                }
+                output["attachedImages"] = json!(count);
+            }
+            self.team_stage(cipher,json!({"id":format!("bot:{}",hash(&json!([bot,conversation,request]).to_string())),"op":"bot-send","sessionKey":session,"text":sender(s(&call,"name"),&prompt),"actor":format!("bot:{bot}"),"toolCallId":request,"dispatchId":dispatch,"sentAt":now,"receipt":{"caller":caller,"command":"bot-tool","request":request},"completion":output}),now).await?;
             output["queued"] = true.into()
         }
         exec!(
@@ -672,18 +731,38 @@ impl PgWrite {
             },
             now
         );
-        let result = success("", output);
+        let pending = output["queued"] == true;
+        let result = if pending {
+            json!({"ok":false,"uncertain":true,"data":output})
+        } else {
+            success("", output)
+        };
         exec!(
             self,
-            "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,result_json,created_at,updated_at) VALUES(app.current_wid(),$1,'bot-tool',$2,'done',$3,$4,$4)",
+            "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,result_json,created_at,updated_at) VALUES(app.current_wid(),$1,'bot-tool',$2,$5,$3,$4,$4)",
             caller,
             request,
             result.to_string(),
-            now
+            now,
+            if pending { "in_progress" } else { "done" }
         );
         self.team_changed(now).await?;
         Ok(result)
     }
+}
+impl<M: Send> PgTx<M> {
+    /// Re-read the durable result after a claim (including stale cancellation).
+    pub async fn team_bot_outcome(&mut self, scope: &BotScope<'_>) -> Result<V> {
+        trusted(self.context())?;
+        let caller = format!("bot:{}:{}", scope.bot, scope.conversation);
+        let row = self.team_cache(&caller, "bot-tool", scope.request).await?;
+        if row.is_null() {
+            return Err(CoreError::Conflict);
+        }
+        Ok(stored(&row, scope.request))
+    }
+}
+impl PgWrite {
     /// D25 calls this on a completed turn, including replay after sync.
     pub async fn team_bot_result(
         &mut self,

@@ -25,6 +25,23 @@ impl Work {
             cipher,
             job: self,
             result,
+            unsent: None,
+        }
+    }
+
+    /// A rejected socket admission must release the D25 reservation and the
+    /// corresponding D23 claim together, even if the caller's deadline elapsed.
+    pub fn bot_registration<'a>(
+        &'a self,
+        cipher: &'a WorkspaceCipher,
+        result: &'a V,
+        unsent: Option<(&'a str, Uuid)>,
+    ) -> impl Registration<Output = ()> + 'a {
+        TeamResult {
+            cipher,
+            job: self,
+            result,
+            unsent,
         }
     }
 }
@@ -33,6 +50,7 @@ struct TeamResult<'a> {
     cipher: &'a WorkspaceCipher,
     job: &'a Work,
     result: &'a V,
+    unsent: Option<(&'a str, Uuid)>,
 }
 
 impl sealed::Sealed for TeamResult<'_> {}
@@ -40,7 +58,8 @@ impl Registration for TeamResult<'_> {
     type Output = ();
 
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.team_settle(self.cipher, self.job, self.result).await
+        tx.team_settle_delivery(self.cipher, self.job, self.result, self.unsent)
+            .await
     }
 }
 // Read-only reconciliation must identify the original operation. Missing
@@ -335,6 +354,69 @@ impl PgWrite {
         Ok(work)
     }
 
+    /// Claim only the exact bot-tool effect staged for `request`, so the
+    /// synchronous D08 tool runner delivers it without racing background jobs.
+    pub async fn team_claim_bot_tool(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        bot: &str,
+        conversation: &str,
+        request: &str,
+        op: &str,
+        paused: bool,
+    ) -> Result<Option<Work>> {
+        core_domain::domains::routines::trusted(self.context())?;
+        let effect_id = match op {
+            "bot-send" => format!(
+                "bot:{}",
+                core_domain::legacy_digest::hash(&json!([bot, conversation, request]).to_string())
+            ),
+            "approve" => format!("bot-approve:{request}"),
+            _ => return Err(CoreError::Invalid),
+        };
+        let key = EffectKey::new(TOPIC, &effect_id, op, 0)?;
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
+        let selected: Option<(String, Uuid, String)> = sqlx::query_as(
+            "WITH picked AS (
+             SELECT o.wid,o.effect_key FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+             WHERE e.wid=app.current_wid() AND e.effect_key=$1 AND e.operation=$2
+               AND NOT e.lookup_only AND o.kind=$3 AND o.state='ready'
+             FOR UPDATE OF o SKIP LOCKED)
+             UPDATE app.outbox o SET state='claimed',claim_epoch=$4,attempt_id=gen_random_uuid(),
+              claim_until=clock_timestamp()+interval '15 seconds' FROM picked p
+              WHERE (o.wid,o.effect_key)=(p.wid,p.effect_key)
+              RETURNING o.effect_key,o.attempt_id,o.payload_ref",
+        )
+        .bind(key.as_str())
+        .bind(op)
+        .bind(TOPIC)
+        .bind(epoch)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((raw, attempt_id, payload_ref)) = selected else {
+            return Ok(None);
+        };
+        let key = EffectKey::from_stored(&raw)?;
+        let attempt = Attempt {
+            key: key.clone(),
+            attempt_id,
+            kind: TOPIC.into(),
+            payload_ref,
+        };
+        let work = self
+            .team_open_claim(cipher, paused, now, key, Some(attempt), None)
+            .await?;
+        if let Some(w) = &work
+            && w.operation["toolCallId"] != request
+        {
+            return Err(CoreError::Conflict);
+        }
+        Ok(work)
+    }
+
     async fn team_open_claim(
         &mut self,
         cipher: &WorkspaceCipher,
@@ -386,6 +468,10 @@ impl PgWrite {
                         op["sentAt"].as_i64(),
                         now
                     );
+                }
+                if op["op"] == "bot-send" && op["receipt"].is_object() {
+                    self.team_finish_call(&op["receipt"], &fail("派活已结束，未发送"), now)
+                        .await?;
                 }
                 if bot_approval {
                     self.team_bot_handoff(
@@ -522,6 +608,17 @@ impl PgWrite {
         job: impl std::borrow::Borrow<Work>,
         reply: &V,
     ) -> Result<()> {
+        self.team_settle_delivery(cipher, job.borrow(), reply, None)
+            .await
+    }
+
+    async fn team_settle_delivery(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        job: &Work,
+        reply: &V,
+        unsent: Option<(&str, Uuid)>,
+    ) -> Result<()> {
         // Normalize object order before entering the workspace lock. Keep
         // array order and integer precision in the receipt comparison.
         let hash = {
@@ -530,7 +627,6 @@ impl PgWrite {
             RequestHash::of(ordered.to_string().as_bytes())
         };
         self.lock_workflow().await?;
-        let job = job.borrow();
         let token = job
             .attempt
             .as_ref()
@@ -573,6 +669,23 @@ impl PgWrite {
         };
         if current != Some(token) || state != expected {
             return Err(CoreError::StaleFence);
+        }
+        if let Some((id, socket)) = unsent {
+            // An identical retry has already returned above. On the first
+            // attempt require an actual release of this exact D25 delivery.
+            if reply["notExecuted"] != true
+                || job.lookup()
+                || !matches!(s(&job.operation, "op"), "bot-send" | "approve")
+                || self
+                    .cli_late_team_effect(id)
+                    .await?
+                    .is_none_or(|(kind, source)| {
+                        job.operation["op"] != kind || job.operation["id"] != source
+                    })
+                || !self.cli_rejected_before_write(id, socket, cipher).await?
+            {
+                return Err(CoreError::UnknownEffect);
+            }
         }
         self.team_apply_result(cipher, job, reply).await?;
         exec!(self,"INSERT INTO app.cli_team_result_receipts(wid,effect_key,attempt_id,observation_id,result_hash)
@@ -759,7 +872,11 @@ impl PgWrite {
                         now
                     );
                 }
-                reply.clone()
+                if ok && !uncertain && op["completion"].is_object() {
+                    success("", op["completion"].clone())
+                } else {
+                    reply.clone()
+                }
             }
             "wake-start" if ok && !uncertain => {
                 if one!(

@@ -133,7 +133,7 @@ impl Hub {
         verify(&f.signing, id, ticket, now_ms())?;
         Ok(grant)
     }
-    pub(super) async fn upload_image(
+    pub(crate) async fn upload_image(
         &self,
         ctx: &WorkspaceContext,
         key: &str,
@@ -423,7 +423,7 @@ impl Hub {
                 .await
         }
     }
-    pub(super) async fn deliver_media(
+    pub(crate) async fn deliver_media(
         &self,
         tx: &mut PgWrite,
         d: &str,
@@ -473,7 +473,7 @@ impl Hub {
     }
 }
 impl Hub {
-    pub(super) async fn register_images(&self, args: &Value) -> Result<()> {
+    pub(crate) async fn register_images(&self, args: &Value) -> Result<()> {
         let Some(text) = args["text"].as_str().filter(|s| s.contains("?ticket=")) else {
             return Ok(());
         };

@@ -52,11 +52,7 @@ impl PgWrite {
         }
         let changed = match op {
             "is-group-session" => {
-                return Ok(one!(
-                    self,
-                    "SELECT to_jsonb(true) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND session_key=$1 AND group_id IS NOT NULL LIMIT 1",
-                    key
-                ) == true);
+                return Ok(!self.team_private_exclusions(Some(key)).await?.is_empty());
             }
             "validate-followup" => {
                 return Ok(one!(

@@ -46,12 +46,16 @@ impl PgWrite {
         keys.sort_unstable();
         keys.dedup();
         let privacy = self.library_job_revision().await?.1;
-        let versions = dependency_stamp(&keys, &self.library_dependency_versions(&keys).await?);
+        let live = self.library_dependency_versions(&keys).await?;
+        let versions = dependency_stamp(&keys, &live);
+        let cli = crate::domains::cli_sessions::OrganizerTurns::dependencies(&keys);
+        let turn_versions = (!cli.is_empty()).then(|| dependency_stamp(&cli, &live));
         f.binding = Some(InputBinding {
             author: author.into(),
             privacy,
             keys,
             versions,
+            turn_versions,
             digest,
         });
         Ok(())
