@@ -159,6 +159,9 @@ impl sync::Access for Links {
         })
     }
 }
+#[path = "sync_state.rs"]
+mod sync_state;
+
 impl sync::Projection<PgRead> for Links {
     fn origin_for(&self, host: &str) -> Option<String> {
         (host == self.host).then(|| self.origin.clone())
@@ -182,27 +185,17 @@ impl sync::Projection<PgRead> for Links {
     fn read<'a>(
         &'a self,
         tx: &'a mut PgRead,
-        _: &'a sync::Selection,
-        _: &'a sync::Client,
+        selection: &'a sync::Selection,
+        client: &'a sync::Client,
         section: sync::Section,
     ) -> Pending<'a, Value> {
-        use sync::Section::*;
-        Box::pin(async move {
-            Ok(match section {
-                Approvals => json!({"approvals":tx.pending_approvals().await?}),
-                Work => {
-                    json!({"routines":tx.routines().await?,"occurrences":tx.recent_occurrences().await?})
-                }
-                Roster => return Err(missing("D03 state / D06 D07 D22 roster")),
-                Models => return Err(missing("D03 state / D15 model status")),
-                Overview => return Err(missing("D03 state / D19 D20 D25 overview")),
-                Owner => return Err(missing("D03 state / D02 owner")),
-                Conversations | History => return Err(missing("D03 state / D07 history")),
-                Tasks | Journal => return Err(missing("D03 state / D08 tasks")),
-                Chat => return Err(missing("D03 state / D27 memory")),
-                Settings => return Err(missing("D03 state / D17 connectors")),
-            })
-        })
+        Box::pin(sync_state::read(
+            tx,
+            selection,
+            client,
+            section,
+            &self.cipher,
+        ))
     }
 }
 impl domains::identity::CustomAvatars for Links {
