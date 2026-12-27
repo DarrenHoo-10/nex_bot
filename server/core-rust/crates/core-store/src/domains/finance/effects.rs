@@ -36,6 +36,26 @@ impl PendingEffect {
     }
 }
 impl<M: Send> PgTx<M> {
+    /// Check persisted ownership evidence even when this boot has no Stock
+    /// configuration. A closed attempt is still evidence of a managed app.
+    pub(crate) async fn admit_private_channel(&mut self, app: &str, leased: bool) -> Result<()> {
+        let object = format!("channel:{app}");
+        if self.finance_pending(&object).await?.is_some() {
+            return Err(CoreError::UnknownEffect);
+        }
+        if !leased {
+            let managed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.finance_receipts WHERE wid=$1 AND effect_object=$2)
+                     OR EXISTS(SELECT FROM app.finance_closed WHERE wid=$1 AND operation LIKE 'channel:%'
+                          AND regexp_replace(operation, ':[0-9]+:[^:]+$', '')=$2)"
+            ).bind(self.context().wid()).bind(object).fetch_one(self.connection()).await.map_err(db_error)?;
+            if managed {
+                return Err(CoreError::Forbidden);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn finance_pending(&mut self, object: &str) -> Result<Option<PendingEffect>> {
         let row = sqlx::query_as::<
             _,

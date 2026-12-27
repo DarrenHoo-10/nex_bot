@@ -668,7 +668,8 @@ async fn serve_private(
     let dial = async {
         let mut tx = write(r).await?;
         let creds = tx.private_credentials(app, &cfg.cipher).await?;
-        tx.claim_private_socket(app, attempt).await?;
+        tx.claim_private_socket(app, attempt, lease.is_some())
+            .await?;
         tx.commit().await?;
         let info = creds
             .authenticate()
