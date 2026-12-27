@@ -7,6 +7,7 @@ mod legacy;
 #[cfg(test)]
 mod routing;
 mod runtime;
+mod summary;
 mod teams;
 pub use legacy::{LEGACY, workspace_paths, workspace_routes};
 mod bridge;

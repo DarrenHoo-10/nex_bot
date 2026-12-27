@@ -50,7 +50,7 @@ fn item(e: &SessionEvent) -> Result<Value> {
 }
 
 impl<M: Send> PgTx<M> {
-    async fn stock_owner(&mut self, conv: &str) -> Result<(String, Option<String>)> {
+    pub async fn stock_owner(&mut self, conv: &str) -> Result<(String, Option<String>)> {
         sqlx::query_as("SELECT b.id,b.model_connection_id FROM app.stock_history_aliases a
             JOIN app.conversations c ON (c.wid,c.id,c.bot_id)=(a.wid,a.conversation_id,a.bot_id)
             JOIN app.agent_topics t ON (t.wid,t.conversation_id,t.bot_id)=(a.wid,a.conversation_id,a.bot_id)

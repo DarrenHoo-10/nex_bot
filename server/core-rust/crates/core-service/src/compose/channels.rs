@@ -88,17 +88,18 @@ impl Channels for Ports {
         Box::pin(async { Err(missing("D19 feishuInteraction")) })
     }
 }
-struct Summary;
+struct Summary(summary::Summary);
 impl SummaryModel for Summary {
     fn complete<'a>(
         &'a self,
-        _: Uuid,
-        _: &'a str,
-        _: &'a str,
-        _: Value,
-        _: i64,
+        wid: Uuid,
+        conversation: &'a str,
+        instruction: &'a str,
+        source: Value,
+        max_output: i64,
     ) -> Reply<'a, String> {
-        Box::pin(async { Err(missing("D15 SummaryModel")) })
+        self.0
+            .complete(wid, conversation, instruction, source, max_output)
     }
 }
 
@@ -159,13 +160,19 @@ pub(super) fn install(
     })?;
     let state = if let Some(stock) = stock {
         let chat = state.service::<domains::conversations::Links>()?.0.clone();
+        let summary = Summary(summary::Summary::new(
+            state.store()?.clone(),
+            state.service::<http::jobs::Authorization>()?.0.clone(),
+            state.service()?,
+            core_domain::domains::models::network::Network::Public { exceptions: vec![] },
+        ));
         state.with_finance(WorkspaceFinance {
             wid,
             edge: auth,
             stock,
             key: keys.finance,
             chat,
-            model: Arc::new(Summary),
+            model: Arc::new(summary),
         })?
     } else {
         state

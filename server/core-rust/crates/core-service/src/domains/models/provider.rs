@@ -39,7 +39,7 @@ fn vetted(policy: &Network, purpose: Purpose, host: &str, addresses: &[SocketAdd
 }
 /// Validate every DNS answer, then bind the original hostname to the
 /// vetted addresses for the lifetime of this request (including pagination).
-pub(super) async fn client(policy: &Network, url: &Url, purpose: Purpose) -> Result<Client> {
+pub(crate) async fn client(policy: &Network, url: &Url, purpose: Purpose) -> Result<Client> {
     let mut builder = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -69,7 +69,7 @@ fn secret(value: &str) -> Result<HeaderValue> {
     h.set_sensitive(true);
     Ok(h)
 }
-pub(super) async fn read(
+pub(crate) async fn read(
     mut response: Remote,
     limit: usize,
     oversize: &'static str,

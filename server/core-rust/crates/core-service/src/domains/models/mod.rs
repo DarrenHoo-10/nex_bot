@@ -1,7 +1,7 @@
 //! D15. The composition root supplies the verified workspace key and
 //! transaction-local authorization, runtime protection and audit adapters.
 mod image;
-mod provider;
+pub(crate) mod provider;
 use crate::http::{ApiError, AppState, LegacyJson, Required, Route, Timeout, jobs, legacy};
 use axum::{
     extract::State,
