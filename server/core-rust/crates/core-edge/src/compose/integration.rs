@@ -722,8 +722,30 @@ async fn scenario(db: Database, end: End) {
             assert!(response.text().await.unwrap().contains("D25"));
         }
     }
+    for path in ["/api/node", "/api/node/reconcile"] {
+        let response = post(path)
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"],
+            "此账号没有配置后端设备能力的权限"
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM app.outbox WHERE wid=$1 AND kind='device.node'"
+        )
+        .bind(primary)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap(),
+        0
+    );
     for (path, domain) in [
-        ("/api/node", "D04"),
         ("/api/cancel", "D08"),
         ("/api/cli-agents/attach", "D25"),
         ("/api/cli-agents/images", "D25"),

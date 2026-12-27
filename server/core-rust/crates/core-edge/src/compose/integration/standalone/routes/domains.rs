@@ -59,6 +59,10 @@ impl Pair<'_> {
     ) {
         self.speech(user).await;
         self.devices(user, db, wid).await;
+        for path in ["/api/node", "/api/node/reconcile"] {
+            self.fields(user, "POST", path, json!({}), 403, &["/error"])
+                .await;
+        }
         let view = &[
             "/apps/0/id",
             "/apps/0/name",

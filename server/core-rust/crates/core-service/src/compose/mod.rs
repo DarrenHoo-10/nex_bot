@@ -308,14 +308,14 @@ fn unavailable() -> http::UnavailableRoutes {
             map.insert((Method::POST, path), "D03 APNs / D07 D08 D25 notifications");
         }
     }
+    // In account-workspace mode D04 rejects local node configuration
+    // before opening an outbox transaction (hostDevice=false).
     for path in [
-        "/api/node",
-        "/api/node/reconcile",
         "/api/devices/claim",
         "/api/devices/nexbot/status",
         "/api/devices/nexbot/upgrade",
     ] {
-        map.insert((Method::POST, path), "D04 node / release directory");
+        map.insert((Method::POST, path), "D04 device claim / release directory");
     }
     for path in ["/api/devices/hold-status", "/api/computer/stream"] {
         map.insert((Method::GET, path), "D04 devices / D08 runtime");
