@@ -20,7 +20,7 @@ export function fixture(run) {
   const vault = join(root, 'key');
   const key = Buffer.alloc(32, 17);
   writeFileSync(vault, key, {mode:0o600});
-  const ctx = {candidate, vault, report:join(candidate,'report.json'), batch_root:root, issuer:'https://fixture.invalid',
+  const ctx = {candidate, vault, accounts:{}, report:join(candidate,'report.json'), batch_root:root, issuer:'https://fixture.invalid',
     cut_id:'d064307b-a786-4c7e-89b9-c87cc5244721', cut_epoch:3, epoch:4, rollback_id:randomUUID(),pg_system_id:'9223372036854775797',
     edge:'e', wid:'w', primary_started:true, offline:false, emergency:false, legacy_directory:join(root,'legacy-directory.db')};
   const registry = new DatabaseSync(ctx.legacy_directory);

@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, openSync, readSync, readdirSync, fsyncSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, readFileSync, readdirSync, fsyncSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { privateFile, privatePath, atomic } from './files.mjs';
+import { digest } from './rows.mjs';
 
 const required = ['deletions','revocations','forgotten','tasks','tools','outbox','dispatch','delegations',
   'wakeups','routines','jobs','foreign_keys','integrity','login','decryption','sync','privacy'];
@@ -37,6 +38,22 @@ function measure(dir) {
   return files;
 }
 
+// The controller supplies the cut's stopped inventory on both calls. Pin
+// the exact pairs, not a count, without persisting account identifiers.
+function accountDigest(ctx) {
+  const {accounts}=ctx;
+  if (!accounts || typeof accounts!=='object' || Array.isArray(accounts)) throw Error('missing accounts');
+  const keys=new Set();
+  const pairs=Object.keys(accounts).sort().map(wid=>{
+    const key=accounts[wid];
+    if (!uuid.test(wid) || wid==='00000000-0000-0000-0000-000000000000' || wid===ctx.wid || wid===ctx.edge ||
+        typeof key!=='string' || !hash.test(key) || keys.has(key)) throw Error('invalid account');
+    keys.add(key);
+    return [wid,key];
+  });
+  return digest([ctx.cut_id,ctx.cut_epoch,ctx.input.attempt,ctx.issuer,pairs]);
+}
+
 export function validateRequest(ctx, kind, snapshot) {
   const input=ctx.input;
   if (!input || !uuid.test(input.cut_id) || !uuid.test(input.rollback_id) || !uuid.test(input.attempt) ||
@@ -59,9 +76,15 @@ export function validateRequest(ctx, kind, snapshot) {
   privatePath(ctx.candidate,true);
   if (ctx.candidate!==join(ctx.batch_root,input.attempt) ||
       ctx.report!==join(ctx.candidate,kind==='sanitize'?'report.json':'verify.json')) throw Error('not a candidate');
+  if (kind==='verify') {
+    const marker=join(ctx.candidate,'.sanitizing');
+    privateFile(marker);
+    if (readFileSync(marker,'utf8')!==accountDigest(ctx)) throw Error('changed accounts');
+  }
 }
 
 export function beginAttempt(ctx) {
+  const accounts=accountDigest(ctx);
   const source=join(ctx.batch_root,'primary');
   privatePath(source,true);
   // Create once before any database write. An interrupted process leaves
@@ -69,7 +92,7 @@ export function beginAttempt(ctx) {
   const names=readdirSync(ctx.candidate);
   if (names.some(k=>!['core.db','runtime.db','forget-journal.json'].includes(k))) throw Error('used candidate');
   const fd=openSync(join(ctx.candidate,'.sanitizing'),'wx',0o600);
-  try {fsyncSync(fd);} finally {closeSync(fd);}
+  try {writeFileSync(fd,accounts);fsyncSync(fd);} finally {closeSync(fd);}
   if (process.platform!=='win32') {
     const parent=openSync(ctx.candidate,'r');
     try {fsyncSync(parent);} finally {closeSync(parent);}

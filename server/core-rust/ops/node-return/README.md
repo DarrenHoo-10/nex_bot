@@ -7,7 +7,9 @@
 同一个 `core-admin` 注册 `sanitize`、`verify`、`decrypt-probe`。operations.json 的 cleaner 指向这个可执行文件，配置其摘要。动作从 argv 传入，控制器的版本 2 JSON 从 stdin 输入。退出 0 且 stdout 为 JSON 布尔值 true 才算成功。发现阻断项返回 false、退出 0，程序出错返回 false、退出非零。标准错误仅输出固定阶段名、错误码和每五秒的耗时计数。
 
 - 发行准备时用同版本源码及依赖单独运行 `node server/core-rust/ops/node-return/build.mjs <私有空目录>`，产物为 `return-cleaner.mjs`，命令输出其 SHA-256。将其装在受保护的绝对路径。Node 24 二进制和脚本用真实路径，Unix 上由 root 持有且不允许组和其他用户改写。正式安装的脚本模式 0700。不要放入旧 Core 启动包或自动加载目录。
-- 从受 `operations_sha256` 保护的 `operations.json` 读取 node、vault、issuer、accounts、cleaner_js。后者与其他程序项格式一致，含 `path`（脚本绝对路径）和 `sha256`（小写摘要）。账号表从 wid 映射到原账号目录摘要。执行前重新核对脚本文件权限和摘要，禁止从 stdin 指定替代脚本。
+- 从受 `operations_sha256` 保护的 `operations.json` 读取 node、vault、issuer、cleaner_js。后者与其他程序项格式一致，含 `path`（脚本绝对路径）和 `sha256`（小写摘要）。执行前重新核对脚本文件权限和摘要，禁止从 stdin 指定替代脚本。
+- 旧 Node 停稳后，控制器从目录生成本次名单并将其和摘要写入切换记录。`sanitize`、`verify` 的控制器请求顶层都要传该记录中的 `accounts`，键是工作区 UUID，值是账号目录名（64 位小写十六进制摘要）。允许空对象 `{}`，缺失即停。程序忽略安装配置和演练时的名单。整理前将本次名单和尝试编号的摘要写进 `.sanitizing`，核对时独立复算。条目顺序可以变化，账号和目录的对应关系须一致。
+- 切换期间新注册的账号从旧区目录库和已选导出的身份记录补入。确认注销的写入注销标记，未确认的保留隔离。控制器按停稳名单逐个核对仍应在场的账号，并接纳后续合法注册。主库解密探针只校验主库密文，不推断账号名单。
 - Rust 端核对选定代次、密文路径、两区日志的原始字节摘要和控制器的输入。调用 `import::return_export::load`、`protection::scan`，仅通过子进程匿名管道传递解封结果。密文索引见 [导出约定](../../crates/core-admin/src/import/return_export/README.md)。offline 记录 PG 当时能否联络。emergency 仅由控制器在人工确认后设置，可用于在线和离线场景。应急不接受补充文件，常规切回必须有同一轮的可用导出。
 - `sanitize` 只接受 `<batch_root>/<attempt>/` 下与冻结的 primary 目录逐字节一致的两库和可选遗忘文件。任何数据库写入前独占创建启动标记并刷盘。失败后整份作废，重试时由控制器换用新的尝试编号，从原快照重建副本。
 - `verify` 从原快照和选定证据独立计算同步基数，用只读连接重查候选的授权、删除、标记、队列、完整性、外键、密文和同步窗口。核对阶段不读取整理报告或明细。核对后禁止再写候选数据库。

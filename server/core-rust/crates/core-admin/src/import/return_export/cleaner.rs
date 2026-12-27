@@ -168,7 +168,9 @@ fn installed(path: &Path) -> Result<()> {
 fn configure(ctx: &mut Value) -> Result<()> {
     let root = PathBuf::from(ctx["root"].as_str().ok_or(Error::Invalid)?);
     let ops: Value = files::json(&root.join("operations.json")).map_err(|_| Error::Invalid)?;
-    for field in ["node", "vault", "issuer", "accounts"] {
+    // The controller takes accounts from the stopped cut, never the
+    // installation or preflight inventory. Only read static settings here.
+    for field in ["node", "vault", "issuer"] {
         if ops[field].is_null() || (!ctx[field].is_null() && ctx[field] != ops[field]) {
             return Err(Error::Invalid);
         }
@@ -197,7 +199,8 @@ fn validate(ctx: &mut Value, input: &Input) -> Result<()> {
         serde_json::from_value(proof["attempt"].clone()).map_err(|_| Error::Invalid)?;
     let root = Path::new(ctx["batch_root"].as_str().ok_or(Error::Invalid)?);
     let candidate = Path::new(ctx["candidate"].as_str().ok_or(Error::Invalid)?);
-    if ctx["required_checks"] != serde_json::json!(CHECKS)
+    if !ctx["accounts"].is_object()
+        || ctx["required_checks"] != serde_json::json!(CHECKS)
         || attempt.is_nil()
         || candidate != root.join(attempt.to_string())
         || proof["pg_system_id"].as_str() != Some(&system)
@@ -391,7 +394,7 @@ mod tests {
         let temp = files::Temporary::dir(&std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let root = temp.path();
         let ops = root.join("operations.json");
-        let mut config = json!({"node":"node","vault":"key","issuer":"fixture","accounts":{}});
+        let mut config = json!({"node":"node","vault":"key","issuer":"fixture"});
         files::save(&ops, &config).unwrap();
         let mut ctx = json!({"root":root,"cleaner_js":"untrusted","cleaner_sha256":"untrusted"});
         assert!(configure(&mut ctx).is_err());
@@ -400,6 +403,16 @@ mod tests {
         configure(&mut ctx).unwrap();
         assert_eq!(ctx["cleaner_js"], "return-cleaner.mjs");
         assert_eq!(ctx["cleaner_sha256"], "pinned");
+        assert!(ctx.get("accounts").is_none());
+        // An old installation file cannot repopulate a removed account
+        // or override a registration between rehearsal and the stop.
+        config["accounts"] = json!({"old":"stale"});
+        files::save(&ops, &config).unwrap();
+        for stopped in [json!({}), json!({"new":"current"})] {
+            ctx["accounts"] = stopped.clone();
+            configure(&mut ctx).unwrap();
+            assert_eq!(ctx["accounts"], stopped);
+        }
     }
 
     #[test]

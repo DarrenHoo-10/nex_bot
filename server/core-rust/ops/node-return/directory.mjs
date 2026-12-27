@@ -30,8 +30,9 @@ function subjects(s, ctx, snapshot) {
     byKey.set(key,row);
     byWid.set(wid,row);
   }
-  // Preinstalled accounts come from the controller-pinned operations file.
-  for (const [wid,key] of Object.entries(ctx.accounts ?? {})) add(wid,undefined,key);
+  // Start at the stopped cut. A later registration can add an identity,
+  // but cannot silently replace an account from that cut.
+  for (const [wid,key] of Object.entries(ctx.accounts)) add(wid,undefined,key);
   for (const row of snapshot.evidence.identity ?? []) {
     if (row.issuer===ctx.issuer && row.target_wid!==ctx.wid) add(row.target_wid,row.subject,digest([ctx.issuer,row.subject]));
   }

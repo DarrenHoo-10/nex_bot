@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { fixture, seedQueues } from './seed.mjs';
 import { openCopy, probe } from '../../ops/node-return/files.mjs';
 import { sanitize } from '../../ops/node-return/sanitize.mjs';
 import { verify } from '../../ops/node-return/verify.mjs';
+import { digest } from '../../ops/node-return/rows.mjs';
 
 const sha = path=>createHash('sha256').update(readFileSync(path)).digest('hex');
 const read = path=>JSON.parse(readFileSync(path,'utf8'));
@@ -76,7 +78,7 @@ test('online emergency without seals keeps content hidden pending confirmation',
 test('both reports hash the closed journal and every intent using file bytes',()=>fixture(({ctx,snapshot,close})=>{
   const subject='retired';
   const key=createHash('sha256').update(JSON.stringify([ctx.issuer,subject])).digest('hex');
-  ctx.accounts={closed:key};
+  ctx.accounts={[randomUUID()]:key};
   snapshot.state.deleted_subjects=[{issuer:ctx.issuer,subject,deleted_at:42}];
   snapshot.state.memory_forget_rules=[{id:'rule',selector_hash:'test',plan_json:JSON.stringify({
     documents:[],messages:[],tasks:[],bots:[],selectorHash:'test',revision:'r'
@@ -95,13 +97,57 @@ test('both reports hash the closed journal and every intent using file bytes',()
   }
 }));
 
-test('the removed legacy_config cannot override the pinned account map',()=>fixture(({ctx,close,snapshot})=>{
+test('the removed legacy_config cannot override the stopped account map',()=>fixture(({ctx,close,snapshot})=>{
   ctx.legacy_config=join(ctx.batch_root,'unused-legacy-config.json');
   ctx.accounts={};
   close();
   const req={ctx,snapshot,records:[]};
   assert.ok(sanitize(req));
   assert.ok(verify({...req,ctx:{...ctx,report:join(ctx.candidate,'verify.json')}}));
+}));
+
+for (const size of [0,1,13,17]) {
+  test('stopped accounts and a later enrollment, size='+size,()=>fixture(({ctx,close,snapshot})=>{
+    const stopped=Array.from({length:size},(_,i)=>[randomUUID(),digest([ctx.issuer,'stopped-'+i])]);
+    ctx.accounts=Object.fromEntries(stopped);
+    const later=randomUUID(), key=digest([ctx.issuer,'later']);
+    const db=new DatabaseSync(ctx.legacy_directory);
+    try {
+      db.prepare('INSERT INTO enrollment VALUES(?,?,?,?)').run(later,key,'later',Buffer.alloc(32,1));
+      const hold=db.prepare('INSERT INTO quarantine VALUES(?,?,1,NULL)');
+      for (const wid of [...Object.keys(ctx.accounts),later]) hold.run(randomUUID(),wid);
+    } finally {db.close();}
+    if (size) snapshot.state.deleted_subjects=[{issuer:ctx.issuer,subject:'stopped-0',deleted_at:11}];
+    close();
+    const req={ctx,snapshot,records:[]};
+    assert.ok(sanitize(req));
+    const markers=read(ctx.report).files.intents;
+    assert.deepEqual(Object.keys(markers).sort(),[...Object.values(ctx.accounts),key].map(k=>k+'.json').sort());
+    const state=k=>read(join(ctx.candidate,'deleted-workspaces',k+'.json')).state;
+    assert.equal(state(key),'unknown');
+    stopped.forEach(([,k],i)=>assert.equal(state(k),i===0?'confirmed':'unknown'));
+    const report=join(ctx.candidate,'verify.json');
+    const accounts=Object.fromEntries(stopped.reverse());
+    assert.ok(verify({...req,ctx:{...ctx,report,accounts}}));
+  }));
+}
+
+test('missing roster and same-size substitutions cannot pass as the stopped cut',()=>fixture(({ctx,close,snapshot})=>{
+  close();
+  const req={ctx,snapshot,records:[]};
+  const key=digest([ctx.issuer,'one']);
+  for (const accounts of [undefined,null,[],{[randomUUID()]:key,[randomUUID()]:key}]) {
+    assert.throws(()=>sanitize({...req,ctx:{...ctx,accounts}}),/account/);
+    assert.ok(!existsSync(join(ctx.candidate,'.sanitizing')));
+  }
+  const wid=randomUUID();
+  ctx.accounts={[wid]:key};
+  assert.ok(sanitize(req));
+  const report=join(ctx.candidate,'verify.json');
+  for (const accounts of [{},{[randomUUID()]:key},{[wid]:digest([ctx.issuer,'two'])}]) {
+    assert.throws(()=>verify({...req,ctx:{...ctx,report,accounts}}),/account/);
+    assert.ok(!existsSync(report));
+  }
 }));
 
 test('the retired grants table cannot block or change the connector projection',()=>fixture(({s,ctx,close,snapshot})=>{

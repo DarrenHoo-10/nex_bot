@@ -112,7 +112,7 @@ async fn handback_controller_to_legacy_node() {
             &root.join("operations.json"),
             &json!({
                 "cleaner_js":{"path":script,"sha256":files::hash(&script).unwrap()},
-                "node":node,"vault":vault,"issuer":"https://fixture.invalid","accounts":{}
+                "node":node,"vault":vault,"issuer":"https://fixture.invalid"
             }),
         )
         .unwrap();
@@ -143,6 +143,11 @@ async fn handback_controller_to_legacy_node() {
             },
         };
         state.primary = Some(inventory.snapshot(root, &state, "primary").unwrap());
+        let accounts: BTreeMap<_, _> = inventory
+            .accounts
+            .keys()
+            .map(|id| (*id, crate::switch::digest(id.as_bytes())))
+            .collect();
         let dirs = ProtectionDirs {
             edge: ProtectionDir {
                 dir: root.join("edge"),
@@ -175,7 +180,7 @@ async fn handback_controller_to_legacy_node() {
                     "report":candidate.join("report.json"),"cut_id":s.cut_id,"cut_epoch":s.cut_epoch,
                     "edge":s.edge,"wid":s.wid,"epoch":s.epoch(),"rollback_id":s.rollback_id,
                     "pg_system_id":s.pg_system_id,"offline":s.pg_offline,"emergency":s.emergency,
-                    "legacy_directory":root.join("legacy-directory.db"),
+                    "legacy_directory":root.join("legacy-directory.db"),"accounts":accounts,
                     "logs":[dirs.path(s.cut_id,None),dirs.path(s.cut_id,Some(s.wid))],
                     "required_checks":return_check::CHECKS,"input":input});
                 if let Some(item) = &s.supplement {

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fixture,seedQueues,seedPrivacy } from './seed.mjs';
 import { sanitize } from '../../ops/node-return/sanitize.mjs';
 import { verify as runVerification } from '../../ops/node-return/verify.mjs';
@@ -89,9 +89,10 @@ test('later changes to credentials, access grants and directory quarantine canno
   for (const table of ['devices','device_credentials','device_local_grants','device_grants','external_bots','personal_connectors','user_sessions']) {
     snapshot.state[table]=s.all('SELECT * FROM '+table);
   }
-  ctx.accounts={held:'a'.repeat(64)};
+  const held=randomUUID();
+  ctx.accounts={[held]:'a'.repeat(64)};
   const legacy=new DatabaseSync(ctx.legacy_directory);
-  legacy.exec("INSERT INTO quarantine VALUES('hold','held',1,NULL)");
+  legacy.prepare("INSERT INTO quarantine VALUES('hold',?,1,NULL)").run(held);
   legacy.close();
   f.close();
   const request={ctx,snapshot,records:[]};
