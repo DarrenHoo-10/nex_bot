@@ -1069,3 +1069,62 @@ async fn embedding_batches_resume_only_missing_lines_and_back_off_across_failure
     })
     .await
 }
+
+// Public D01 method/path pairs from legacy-public.tsv c2fd00f8f.
+// Exercise the domain owner check for each pair using an authenticated
+// non-owner. A missing route, unsupported method or uninstalled dependency
+// cannot pass as an authorization decision.
+#[tokio::test]
+async fn legacy_library_routes_reach_the_owner_check() {
+    async fn scenario(db: Database) {
+        let (state, _, _, _) = setup(&db).await;
+        let router = crate::router(state);
+        for (method, route) in [
+            ("GET", ""),
+            ("GET", "/"),
+            ("GET", "/book"),
+            ("GET", "/collected"),
+            ("POST", "/create-book"),
+            ("POST", "/create-page"),
+            ("POST", "/delete"),
+            ("POST", "/delete-memory"),
+            ("GET", "/memories"),
+            ("GET", "/memory"),
+            ("POST", "/memory-add"),
+            ("POST", "/memory-delete"),
+            ("POST", "/memory-done"),
+            ("POST", "/memory-fix"),
+            ("POST", "/memory-move"),
+            ("POST", "/memory-save"),
+            ("POST", "/options"),
+            ("POST", "/project-delete"),
+            ("POST", "/project-merge"),
+            ("POST", "/project-unmerge"),
+            ("POST", "/project-update"),
+            ("POST", "/reading-state"),
+            ("GET", "/reminders"),
+            ("POST", "/reminders"),
+            ("POST", "/search"),
+            ("GET", "/shares"),
+            ("POST", "/shares"),
+            ("GET", "/shelf"),
+            ("POST", "/sources"),
+            ("GET", "/toc"),
+            ("POST", "/update-book"),
+            ("POST", "/update-page"),
+        ] {
+            let body = if method == "GET" {
+                Value::Null
+            } else {
+                json!({})
+            };
+            let (status, result) = send(&router, "member", route, body).await;
+            assert_eq!(status, 403, "{method} {route}: {result}");
+            assert!(
+                result.to_string().contains("此账号没有查看知识库的权限"),
+                "{method} {route}: {result}"
+            );
+        }
+    }
+    isolated(scenario).await;
+}
