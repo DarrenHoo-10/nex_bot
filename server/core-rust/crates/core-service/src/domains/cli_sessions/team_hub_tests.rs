@@ -6,7 +6,7 @@ use core_domain::{
     access::EffectKey,
     domains::{
         groups,
-        teams::{BotInputs, InputRef, action, shots},
+        teams::{BotInputs, InputRef, Sessions as TeamSessions, action, shots},
     },
 };
 
@@ -87,6 +87,65 @@ async fn sync(h: &Hub, socket: Uuid) {
         .unwrap();
 }
 async fn setup(db: &Database, seed: &str) -> (Hub, Uuid) {
+    let (h, socket) = connected(db, seed).await;
+    nex_tests::recover_queue(&h, Default::default())
+        .await
+        .unwrap();
+    (h, socket)
+}
+
+#[tokio::test]
+async fn team_device_waits_for_a_complete_queue_recovery() {
+    isolated(|db| async move {
+        let (h, socket) = connected(&db, RUN).await;
+        let device = nex_tests::context(db.wid, Principal::Device("d".into())).await;
+        let job = &h.0.job;
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        let sessions: &dyn TeamSessions = &h;
+        let op = json!({"op":"start","deviceId":"d","id":"prior-start"});
+        let closed = async || {
+            for ctx in [&device, job] {
+                assert!(matches!(sessions.snapshot(ctx), Err(CoreError::Busy)));
+                assert_eq!(sessions.reconcile(ctx, &op).await, Err(CoreError::Busy));
+            }
+            assert_eq!(
+                sessions.perform_device(&device, &f, socket, &op).await,
+                Err(CoreError::Busy)
+            );
+            assert_eq!(sessions.perform(job, &f, &op).await, Err(CoreError::Busy));
+        };
+        closed().await;
+        // Fail the last overview write, after the recovery pages have committed.
+        sqlx::query(
+            "ALTER TABLE app.cli_overview ADD CONSTRAINT fail_overview CHECK (false) NOT VALID",
+        )
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        assert!(
+            nex_tests::recover_queue(&h, Default::default())
+                .await
+                .is_err()
+        );
+        closed().await;
+        sqlx::query("ALTER TABLE app.cli_overview DROP CONSTRAINT fail_overview")
+            .execute(&db.admin)
+            .await
+            .unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        nex_tests::recover_queue(&h, stop).await.unwrap();
+        closed().await;
+        nex_tests::recover_queue(&h, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(sessions.snapshot(&device).unwrap().generation, Some(socket));
+        assert!(sessions.snapshot(job).unwrap().synced);
+    })
+    .await;
+}
+
+async fn connected(db: &Database, seed: &str) -> (Hub, Uuid) {
     let job = nex_tests::context(db.wid, Principal::Job("cli.queue".into())).await;
     let h = Hub::with_teams(
         db.store().await,
@@ -191,7 +250,7 @@ async fn sent(db: &Database, name: &str, by_device: bool) {
     h.0.test_frames.set(frames).unwrap();
     let invoke = async {
         if by_device {
-            h.perform_device(&ctx, &f, socket, &a).await
+            TeamSessions::perform_device(&h, &ctx, &f, socket, &a).await
         } else {
             h.perform_team(job, &f, &a).await
         }

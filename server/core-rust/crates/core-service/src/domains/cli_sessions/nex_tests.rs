@@ -23,6 +23,35 @@ use core_wire::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 mod write;
 
+pub(super) async fn recover_queue(
+    h: &Hub,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    use crate::http::{AppState, Config};
+    let state = AppState::new(
+        Default::default(),
+        Config {
+            core_id: "queue-test".into(),
+            now: std::time::SystemTime::now,
+        },
+        h.0.store.clone(),
+        Arc::new(Adapter::default()),
+    )
+    .with_service(h.clone());
+    let queue = QUEUE_JOBS.iter().find(|j| j.name == "cli.queue").unwrap();
+    let context = h.0.job.clone();
+    let fence = context.claim(&h.0.store, &call()).await?;
+    (queue.run)(jobs::Run {
+        state,
+        context,
+        fence,
+        stop,
+        phase: jobs::Phase::Recover,
+    })
+    .await?;
+    Ok(())
+}
+
 const KEY: &str = "d:pi:n";
 
 struct Identity(Uuid, Principal);
@@ -441,6 +470,7 @@ async fn trusted_team_entry_requires_matching_device_and_both_generations() {
     async fn run(db: Database) {
         let (hub, _, device, socket) = prepare(&db).await;
         let wrong = context(db.wid, Principal::Device("other".into())).await;
+        recover_queue(&hub, Default::default()).await.unwrap();
         let own = hub.team_caller(&device, socket, KEY).unwrap();
         assert_eq!(
             hub.team_caller(&wrong, socket, KEY),

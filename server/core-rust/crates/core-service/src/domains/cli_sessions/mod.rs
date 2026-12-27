@@ -1120,7 +1120,6 @@ pub const JOBS: &[jobs::Job] = &[
                         let Some(after) = next else { break };
                         cursor = after;
                     }
-                    let _ = h.0.queue_recovered.set(());
                 }
                 h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 let (devices, archived) = h.overview_devices()?;
@@ -1148,6 +1147,15 @@ pub const JOBS: &[jobs::Job] = &[
                     }
                 }
                 h.retry_queue_notices(Instant::now(), &run.stop).await;
+                // A reconnected device can drive D23 inline. Publish readiness only
+                // after the entire Recover pass, including its final write, succeeded.
+                if restart
+                    && !run.stop.is_cancelled()
+                    && !run.state.shutdown.is_cancelled()
+                    && !h.0.store.revoked().is_cancelled()
+                {
+                    let _ = h.0.queue_recovered.set(());
+                }
                 Ok(None)
             })
         },

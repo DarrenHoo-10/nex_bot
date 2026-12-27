@@ -8,11 +8,7 @@ use core_domain::{
 
 impl TeamSessions for Hub {
     fn snapshot(&self, ctx: &WorkspaceContext) -> Result<Snapshot> {
-        // Jobs start concurrently. Never reconcile a team delivery against
-        // a previous boot's claimed entry while D25 is still recovering it.
-        if matches!(ctx.principal(), Principal::Job(_)) && self.0.queue_recovered.get().is_none() {
-            return Err(CoreError::Busy);
-        }
+        self.require_team_recovery(ctx)?;
         let mut live = self.team_snapshot(ctx)?;
         let devices: Vec<Value> =
             serde_json::from_value(live["devices"].take()).map_err(|_| CoreError::Internal)?;
@@ -37,6 +33,7 @@ impl TeamSessions for Hub {
     }
     fn publish(&self, ctx: &WorkspaceContext, updates: &Value) -> Result<()> {
         self.check(ctx)?;
+        self.require_team_recovery(ctx)?;
         if !matches!(ctx.principal(), Principal::Job(_)) {
             return Err(CoreError::Forbidden);
         }
@@ -62,6 +59,7 @@ impl TeamSessions for Hub {
     }
     fn git<'a>(&'a self, ctx: &'a WorkspaceContext, r: &'a Value) -> Reply<'a> {
         Box::pin(async move {
+            self.require_team_recovery(ctx)?;
             let key = string(r, "key")?;
             let (device, reference) = split(key)?;
             let view = self.team_snapshot(ctx)?;

@@ -101,6 +101,17 @@ impl Hub {
             .map_or(("wake", source), |id| ("wake-start", id));
         hooks.team_receipt_ready(tx, kind, id).await
     }
+    // Only D23 entry points wait. Link setup, queue recovery and incoming
+    // receipt archival must keep working while a previous boot is reconciled.
+    pub(super) fn require_team_recovery(&self, ctx: &WorkspaceContext) -> Result<()> {
+        if matches!(ctx.principal(), Principal::Job(_) | Principal::Device(_))
+            && self.0.queue_recovered.get().is_none()
+        {
+            return Err(CoreError::Busy);
+        }
+        Ok(())
+    }
+
     fn team_context(&self, ctx: &WorkspaceContext) -> Result<()> {
         if ctx.wid() != self.0.job.wid() || ctx.cut_epoch() != self.0.job.cut_epoch() {
             return Err(CoreError::Forbidden);
@@ -109,7 +120,7 @@ impl Hub {
             return Err(CoreError::Busy);
         }
         if matches!(ctx.principal(), Principal::Device(_)) {
-            Ok(())
+            self.require_team_recovery(ctx)
         } else {
             self.check(ctx)
         }
@@ -176,6 +187,7 @@ impl Hub {
         action: &Value,
     ) -> Result<Value> {
         self.check(ctx)?;
+        self.require_team_recovery(ctx)?;
         self.team_action(ctx, fence, None, action).await
     }
     async fn team_action(
@@ -459,6 +471,7 @@ impl Hub {
     }
 
     pub async fn reconcile_team(&self, ctx: &WorkspaceContext, a: &Value) -> Result<Value> {
+        self.require_team_recovery(ctx)?;
         self.check(ctx)?;
         let mut read = self.0.store.read(ctx).await?;
         let mut result = read.cli_team_evidence(a, &self.0.cipher).await?;

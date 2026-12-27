@@ -1079,6 +1079,10 @@ async fn team_hold_uses_core_deadline_and_late_reply_only_wakes_matching_intent(
             .await
             .unwrap();
         assert_eq!(hooks.0.lock().unwrap().len(), 2);
+        assert_eq!(h.reconcile_team(job, &action).await, Err(CoreError::Busy));
+        nex_tests::recover_queue(&h, Default::default())
+            .await
+            .unwrap();
         assert_eq!(
             h.reconcile_team(job, &action).await.unwrap()["status"],
             "unknown"
