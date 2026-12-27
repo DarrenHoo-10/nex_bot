@@ -1258,6 +1258,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
 
 #[derive(Default)]
 struct LocalImages {
+    gate: Option<Arc<Barrier>>,
     count: std::sync::atomic::AtomicUsize,
     fail: std::sync::atomic::AtomicBool,
 }
@@ -1273,6 +1274,9 @@ impl crate::domains::cli_sessions::Resources for LocalImages {
         self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let fail = self.fail.load(std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
+            if let Some(gate) = &self.gate {
+                gate.stop().await;
+            }
             if fail {
                 Err(CoreError::UnknownEffect)
             } else {
@@ -1438,5 +1442,39 @@ async fn private_media_binding_failure_and_replay_do_not_resend() {
         assert_eq!(r.result["error"],"附件不存在或不可访问");
         assert_eq!(h.sender.frames().len(),1);
         assert_eq!(images.count.load(SeqCst),2);
+        h.seed("DELETE FROM app.transcript WHERE id='pic-msg'").await;
+        assert!(h.store.read(&h.job).await.unwrap().bot_cli_file("pic","bot-a","task-a").await.unwrap().is_none());
+    }).await;
+}
+
+#[tokio::test]
+async fn withdrawing_during_ticket_registration_blocks_the_original_frame() {
+    isolated(|db| async move {
+        let h=Harness::new(db).await;
+        h.seed_bot("bot-a","Alpha","conv-a").await;
+        let key="dev-1:pi:lead";
+        let gate=Arc::new(Barrier::default());
+        let resources=Arc::new(LocalImages{gate:Some(gate.clone()),..Default::default()});
+        h.hub.bind_files(crate::domains::cli_sessions::Files::new(resources,&[7;32]).unwrap()).unwrap();
+        h.seed_sessions(json!([{"engine":"pi","nativeId":"lead","cwd":"/demo","configDir":"","title":"Lead","state":"idle","lastActivityAt":500}]),HashMap::new()).await;
+        let send=h.seed_task_and_call("bot-a","conv-a","task-a","owner-sess","mid","cli.send",
+           &json!({"action":"cli.send","key":key,"text":"go","attachmentIds":["pic"],"title":"test"}),Some("owner")).await;
+        let ct=h.registry.services().unwrap().files.key.encrypt("iVBORw0KGgo=").unwrap();
+        h.seed(&format!("INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at)
+           VALUES(app.current_wid(),'pic','bot-a','owner-sess','demo.png','image/png',8,1);
+           INSERT INTO app.attachment_bytes(wid,id,ciphertext) VALUES(app.current_wid(),'pic','{ct}');
+           INSERT INTO app.transcript(wid,id,conversation_id,task_id,role,content,source_key,created_at)
+           VALUES(app.current_wid(),'picture','conv-a','task-a','assistant','![demo](/api/attachments/pic)','image:picture',1)")).await;
+        let ctx=call();
+        let (result,())=tokio::join!(h.registry.dispatch(&send,&ctx),async{
+            gate.wait().await;
+            h.seed("INSERT INTO app.chat_transcript_erase(wid,transcript_id,message_id) VALUES(app.current_wid(),'picture','withdrawn')").await;
+            gate.resume.notify_one();
+        });
+        assert!(matches!(result.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        assert!(h.sender.frames().is_empty());
+        h.seed("DO $$ BEGIN IF EXISTS(SELECT FROM app.bot_cli_dispatches WHERE status='running')
+           OR NOT EXISTS(SELECT FROM app.cli_agent_outbox WHERE status='withdrawn' AND error_code='not_sent')
+           THEN RAISE EXCEPTION 'withdrawal did not release both claims'; END IF; END $$").await;
     }).await;
 }
