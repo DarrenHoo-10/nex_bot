@@ -103,7 +103,7 @@ async fn library_queue_worker_http_read_and_concurrent_duplicate_answers() {
         let state=AppState::new(CancellationToken::new(), Config {core_id:"fixture".into(),now:SystemTime::now},
             store.clone(),Arc::new(Owner(db.wid,Principal::ExternalBot("b".into()))))
             .with_service(VaultKey::from_root(&[9;32],None).unwrap())
-            .with_service(External{port:Box::new(Fake{connected:true}),reader:Box::new(Fake{connected:true}),transport:Box::new(Fake{connected:true}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
+            .with_service(External{reader:Box::new(Fake{connected:true}),port:Box::new(Fake{connected:true}),transport:Box::new(Fake{connected:true}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
         let workers=Workers(Box::new(Fake{connected:true})).with_external(state.service::<External>().unwrap(),|lane|(lane=="matters").then(||"b".into()));
         let w=&*workers.0;
         assert!(w.organized("matters") && !w.organized("library:other"));
@@ -163,8 +163,8 @@ async fn unbound_organizer_selects_model_before_any_request_is_reserved() {
         )
         .await;
         let ext = Arc::new(External {
-            port: Box::new(Fake { connected: false }),
             reader: Box::new(Fake { connected: false }),
+            port: Box::new(Fake { connected: false }),
             transport: Box::new(Fake { connected: false }),
             origin: String::new(),
             groups: None,

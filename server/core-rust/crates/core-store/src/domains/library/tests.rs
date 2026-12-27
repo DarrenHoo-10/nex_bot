@@ -404,6 +404,11 @@ async fn ten_thousand_page_catalog_reads_only_requested_bodies() {
             let pages=rows.into_iter().map(|(n,body)|doc(n,body).page).collect::<Vec<_>>();
             tx.library_cache_pages(&b,&pages).await.unwrap();
             tx.commit().await.unwrap();
+            // The fixture has no runtime renewal job. Keep its original
+            // lease alive during setup, outside the timed catalog reads.
+            if (from - 1) / 500 % 5 == 4 {
+                store.renew(&ctx, &fence).await.unwrap();
+            }
         }
         sqlx::raw_sql("ANALYZE app.library_page_catalog;ANALYZE app.catalog_fixture").execute(&db.admin).await.unwrap();
         let mut tx=store.read(&ctx).await.unwrap();
@@ -741,12 +746,15 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
             .await
             .unwrap()
             .unwrap();
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert!(tx.library_begin_embedding(&ticket, 1).await.unwrap());
-        tx.commit().await.unwrap();
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert!(!tx.library_begin_embedding(&ticket, 2).await.unwrap());
-        tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .library_current(&ticket, 1)
+                .await
+                .unwrap()
+        );
         let lines = [work::Line {
             chunk: -1,
             line: 0,
@@ -795,9 +803,15 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
             .unwrap()
             .unwrap();
         assert_eq!(next.step, 1);
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert!(tx.library_begin_embedding(&next, 5).await.unwrap());
-        tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .library_current(&next, 5)
+                .await
+                .unwrap()
+        );
         store.register_result(&ctx, &fence, &first).await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         tx.library_lock().await.unwrap();
@@ -819,9 +833,15 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
             .unwrap();
         assert_ne!(current.token, ticket.token);
         assert_eq!(current.step, 0);
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert!(tx.library_begin_embedding(&current, 7).await.unwrap());
-        tx.commit().await.unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .library_current(&current, 7)
+                .await
+                .unwrap()
+        );
         let last = EmbeddingResult::new(&current, &lines, &other, 8, true).unwrap();
         store.register_result(&ctx, &fence, &last).await.unwrap();
         store.register_result(&ctx, &fence, &last).await.unwrap();

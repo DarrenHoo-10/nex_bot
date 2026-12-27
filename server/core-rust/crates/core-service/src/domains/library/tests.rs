@@ -119,6 +119,7 @@ struct IndexFixture {
     materials: Vec<Value>,
     notes: Vec<Value>,
     embedded: Vec<String>,
+    embed_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     match_text: Option<String>,
     reads: usize,
     change_on_embed: Option<fn(&mut Vec<Value>)>,
@@ -520,7 +521,12 @@ impl Retrieval for Memory {
         }
         if self.4.load(Ordering::SeqCst) {
             let match_text = self.6.lock().unwrap().match_text.clone();
+            let gate = self.6.lock().unwrap().embed_gate.take();
             return Box::pin(async move {
+                if let Some((started, resume)) = gate {
+                    started.notify_one();
+                    resume.notified().await;
+                }
                 Ok(Some(
                     texts
                         .iter()

@@ -723,3 +723,96 @@ async fn ten_submissions_do_not_reconstruct_the_materials() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn organizer_reads_share_a_snapshot_and_d06_removal_releases_the_queue() {
+    isolated(|db| async move {
+        let key = VaultKey::from_root(&[6; 32], None).unwrap();
+        let t = Desk::setup(&db, &key).await;
+        t.enqueue(&["live"]).await;
+        let chat = t.tick(true).await.unwrap();
+        t.enqueue(&["later"]).await;
+        let owner = context(db.wid, Principal::User("local-owner".into())).await;
+        let mut writer = t.writer(&owner).await;
+        writer.lock_workflow().await.unwrap();
+        // Reading the inbox and the signal needs no write fence or workflow lock.
+        let mut read = t.store.read(&t.bot).await.unwrap();
+        let request = req(Op::Inbox, json!({}));
+        let inbox = json_response(
+            read.external_query(&EXTENDED, Some(&t.token), &request)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(inbox["chats"][0]["chatId"], chat);
+        let signal = read
+            .external_signal_read(&EXTENDED, &t.signal)
+            .await
+            .unwrap();
+        assert!(signal["token"].as_str().unwrap().ends_with(&chat[5..]));
+        drop(read);
+        assert!(writer.remove_external(t.svc.port, "b").await.unwrap());
+        drop(writer);
+        assert_eq!(t.status("live").await, Pending);
+        assert_eq!(t.status("later").await, Pending);
+        let mut writer = t.writer(&owner).await;
+        assert!(writer.remove_external(t.svc.port, "b").await.unwrap());
+        assert!(!writer.remove_external(t.svc.port, "b").await.unwrap());
+        writer.commit().await.unwrap();
+        assert_eq!(t.status("live").await, TaskUndelivered);
+        assert_eq!(t.status("later").await, TaskUndelivered);
+        let mut read = t.store.read(&t.bot).await.unwrap();
+        assert!(
+            read.external_query(&EXTENDED, Some(&t.token), &request)
+                .await
+                .is_err()
+        );
+        assert!(
+            read.external_signal_read(&EXTENDED, &t.signal)
+                .await
+                .is_err()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stopped_task_wake_releases_only_its_own_unsent_attempt() {
+    isolated(|db| async move {
+        let key = VaultKey::from_root(&[6; 32], None).unwrap();
+        let t = Desk::setup(&db, &key).await;
+        t.change("UPDATE app.external_bots SET wake_status='active',wake_url='https://wake.example/chat',wake_secret_enc='fixture'").await;
+        t.enqueue(&["live"]).await;
+        let chat = t.tick(true).await.unwrap();
+        let worker = context(db.wid, Principal::Job(WAKE.into())).await;
+        let fence = worker.claim(&t.store, &call()).await.unwrap();
+        let claim = async || {
+            let mut tx = t.writer(&worker).await;
+            tx.lock_workflow().await.unwrap();
+            let a = tx.claim_due(WAKE, 1).await.unwrap().remove(0);
+            let job = tx.external_dispatch(&t.svc, &a).await.unwrap().unwrap();
+            assert!(job.raw.contains(&chat));
+            assert!(tx.sending_external(&t.svc, &a, &job).await.unwrap());
+            tx.commit().await.unwrap();
+            (a, job)
+        };
+        let (old, _) = claim().await;
+        let mut tx = t.writer(&worker).await;
+        tx.release_unsent_external(&old, true).await.unwrap();
+        tx.commit().await.unwrap();
+        let (a, job) = claim().await;
+        assert_ne!(old.attempt_id, a.attempt_id);
+        for (attempt, sending) in [(&old, true), (&a, false)] {
+            let mut tx = t.writer(&worker).await;
+            assert_eq!(tx.release_unsent_external(attempt, sending).await, Err(CoreError::StaleFence));
+        }
+        let result = ExternalResult::Wake(&a, &job, None);
+        for _ in 0..2 {
+            t.store.register_result(&worker, &fence, &result).await.unwrap();
+        }
+        assert!(t.store.register_result(&worker, &fence, &ExternalResult::Wake(&a, &job, Some(204))).await.is_err());
+        let mut tx = t.writer(&worker).await;
+        assert_eq!(tx.release_unsent_external(&a, true).await, Err(CoreError::StaleFence));
+        assert_eq!(tx.unknown_attempt(&a.key).await.unwrap(), Some(a.attempt_id));
+        assert!(tx.claim_due(WAKE, 1).await.unwrap().is_empty());
+    }).await;
+}

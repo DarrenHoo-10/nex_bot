@@ -59,8 +59,8 @@ pub struct Started {
     pub message_id: String,
 }
 
-/// D07 returns only visible, non-topic DM rows. D22 reads the organizer
-/// queue from the same snapshot, including PgRead.
+/// D07 returns only visible, non-topic DM rows. D22 adds organizer tasks
+/// from the same workspace snapshot, including PgRead.
 pub trait MailReader<T>: Send + Sync {
     fn unread<'a>(&'a self, tx: &'a mut T, bot: &'a str, after: i64) -> Pending<'a, Unread>;
 }

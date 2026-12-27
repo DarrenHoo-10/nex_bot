@@ -279,7 +279,7 @@ async fn mixed_edits_keep_appends_and_withdraw_both_ends_of_changed_sources() {
               SELECT app.current_wid(),k,'ref',0,0 FROM unnest(ARRAY['document:append','document:replace',
               'document:same','note:n1','note:n2','memory:one','memory:two','memory:other']) k;
             INSERT INTO app.library_inputs SELECT wid,chapter_id,chapter_id FROM app.library_drafts;
-            UPDATE app.library_work SET step=4,failures=2,due_at=99,embedding=jsonb_build_object('key',ref);
+            UPDATE app.library_work SET step=4,failures=2,due_at=99;
         ").await;
         db.seed(&store,&ctx,&fence,"
             UPDATE app.memory_content SET content=CASE document_id WHEN 'append' THEN 'original extended'
@@ -296,11 +296,11 @@ async fn mixed_edits_keep_appends_and_withdraw_both_ends_of_changed_sources() {
             .fetch_all(&db.admin).await.unwrap();
         assert_eq!(protected,["append","same"]);
         let rotated:Vec<String>=sqlx::query_scalar("SELECT ref FROM app.library_work
-            WHERE embedding IS NULL AND step=0 AND failures=0 AND due_at=0 ORDER BY ref")
+            WHERE step=0 AND failures=0 AND due_at=0 ORDER BY ref")
             .fetch_all(&db.admin).await.unwrap();
         assert_eq!(rotated,["append","n2","replace"]);
         let unchanged:Vec<String>=sqlx::query_scalar("SELECT ref FROM app.library_work
-            WHERE embedding->>'key'=ref AND step=4 ORDER BY ref").fetch_all(&db.admin).await.unwrap();
+            WHERE step=4 AND failures=2 AND due_at=99 ORDER BY ref").fetch_all(&db.admin).await.unwrap();
         assert_eq!(unchanged,["n1","same"]);
     }).await;
 }

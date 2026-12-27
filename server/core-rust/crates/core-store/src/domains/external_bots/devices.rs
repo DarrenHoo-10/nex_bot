@@ -92,6 +92,8 @@ impl PgWrite {
         {
             return Ok(false);
         }
+        // All deletion paths (including D06) release the organizer in the
+        // same transaction as credential revocation.
         self.organizer_release(bot).await?;
         port.directory(self, Directory::Revoke(bot)).await?;
         sqlx::query("UPDATE app.external_bot_pairing_codes SET status='expired',expires_at=0 WHERE wid=$1 AND rebind_bot_id=$2 AND status='pending'").bind(wid).bind(bot).execute(self.connection()).await.map_err(db_error)?;

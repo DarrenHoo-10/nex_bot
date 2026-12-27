@@ -42,6 +42,7 @@ impl Provider {
     fn new(db: &Database) -> Self {
         Self {
             adapter: Adapter {
+                strict: false,
                 memory: Some(MemoryOrganizer { wid: db.wid }),
             },
             models: Mutex::default(),

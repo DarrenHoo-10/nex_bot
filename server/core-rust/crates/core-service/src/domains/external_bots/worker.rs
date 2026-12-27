@@ -43,10 +43,15 @@ pub const JOBS: &[jobs::Job] = &[
                 if !due.is_empty() {
                     let port = run.state.service::<External>()?;
                     let key = run.state.service::<VaultKey>()?;
-                    if run.stop.is_cancelled() {
+                    if !tx
+                        .relay_group_batch_until(&port.services(&key), &due, || {
+                            run.stop.is_cancelled()
+                        })
+                        .await?
+                    {
+                        // Roll back the claim and all local relays together.
                         return Ok(None);
                     }
-                    tx.relay_group_batch(&port.services(&key), &due).await?;
                 }
                 tx.commit().await?;
                 Ok(Some(
@@ -62,6 +67,9 @@ pub const JOBS: &[jobs::Job] = &[
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         run: |run| {
             Box::pin(async move {
+                if run.stop.is_cancelled() {
+                    return Ok(None);
+                }
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 tx.lock_workflow().await?;
                 tx.recover_effects().await?;
@@ -81,6 +89,9 @@ pub const JOBS: &[jobs::Job] = &[
                     .await;
                 for result in results {
                     result?
+                }
+                if run.stop.is_cancelled() {
+                    return Ok(None);
                 }
                 Ok(Some(
                     Instant::now() + Duration::from_millis(if full { 1 } else { 5000 }),
@@ -124,6 +135,7 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     let key = run.state.service::<VaultKey>()?;
     let svc = port.services(&key);
     let mut tx = store.write(&run.context, &run.fence).await?;
+    tx.lock_workflow().await?;
     if run.stop.is_cancelled() {
         tx.release_unsent_external(&a, false).await?;
         tx.commit().await?;
@@ -139,28 +151,25 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
         return fetch(run, &a, &job, &port, &svc).await;
     }
     // Decode and resolve before recording a possible network effect.
-    let prepare = async {
+    let prepared = async {
         let url = net::address(&job.url, true)?;
         let secret = key.decrypt(&job.key)?;
-        let addresses = timeout(
-            Duration::from_secs(10),
-            net::destinations(&*port.transport, &url),
-        )
-        .await
-        .map_err(|_| CoreError::Timeout)??;
+        let addresses = tokio::select! {
+            biased;
+            _ = run.stop.cancelled() => return Err(CoreError::Busy),
+            result = timeout(Duration::from_secs(10), net::destinations(&*port.transport, &url)) =>
+                result.map_err(|_| CoreError::Timeout)??,
+        };
         let seconds = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_err(|_| CoreError::Internal)?
             .as_secs() as i64;
         let signature = net::signature(secret.as_bytes(), seconds, job.raw.as_bytes());
         Ok::<_, CoreError>((url, addresses, signature))
-    };
-    let prepared = tokio::select! {
-        biased;
-        _ = run.stop.cancelled() => return release_unsent(run,&a,false).await,
-        result = prepare => result,
-    };
+    }
+    .await;
     let mut tx = store.write(&run.context, &run.fence).await?;
+    tx.lock_workflow().await?;
     if run.stop.is_cancelled() {
         tx.release_unsent_external(&a, false).await?;
         return tx.commit().await.map(|_| ());
@@ -173,9 +182,14 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
         return tx.commit().await.map(|_| ());
     };
     tx.commit().await?;
-    store.validate(&run.context, &run.fence).await?;
+    if let Err(e) = store.validate(&run.context, &run.fence).await {
+        if matches!(e, CoreError::Busy | CoreError::Timeout) {
+            release_unsent(run, &a, true).await?;
+        }
+        return Err(e);
+    }
     if run.stop.is_cancelled() {
-        return return_unsent(run, &a).await;
+        return release_unsent(run, &a, true).await;
     }
     let post = net::Transmission::default();
     let status = timeout(
@@ -201,13 +215,26 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
         .await
 }
 
-// The sending transition committed, but no transport has been called.
-// Only a proven unsent attempt is eligible for a later dispatch.
-async fn return_unsent(run: &jobs::Run, a: &Attempt) -> Result<()> {
-    let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-    tx.defer_unsent_external(a).await?;
-    tx.commit().await?;
-    Ok(())
+/// Revalidate identity and referenced secret versions after every DNS wait.
+/// Never open a write transaction while waiting for a redirect.
+async fn fetch_ready(
+    run: &jobs::Run,
+    job: &core_store::domains::external_bots::Dispatch,
+) -> Result<bool> {
+    if run.stop.is_cancelled() {
+        return Ok(false);
+    }
+    let store = run.state.store()?;
+    store.validate(&run.context, &run.fence).await?;
+    if !store
+        .read(&run.context)
+        .await?
+        .external_fetch_live(job)
+        .await?
+    {
+        return Err(CoreError::Forbidden);
+    }
+    Ok(!run.stop.is_cancelled())
 }
 
 async fn fetch(
@@ -218,77 +245,62 @@ async fn fetch(
     svc: &Services<'_>,
 ) -> Result<()> {
     let store = run.state.store()?;
-    let mut started = false;
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut sending = false;
+    let mut opened = false;
     let result: Result<Option<Value>> = async {
         let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.lock_workflow().await?;
+        if run.stop.is_cancelled() {
+            tx.release_unsent_external(a, false).await?;
+            return tx.commit().await.map(|_| None);
+        }
         let (mut v, masks) = tx.external_fetch_material(svc, job).await?;
         tx.commit().await?;
         let mut url = net::address(&job.url, false)?;
         let secret = v["versions"].as_object().is_some_and(|m| !m.is_empty());
         let max = v["maxChars"].as_u64().unwrap_or(30000) as usize;
         let mut hops = 0;
-        loop {
-            if run.stop.is_cancelled() {
-                return if started {
-                    Err(CoreError::UnknownEffect)
-                } else {
-                    release_unsent(run,a,false).await?;
-                    Ok(None)
-                };
-            }
-            let addresses = tokio::select! {
-                biased;
-                _=run.stop.cancelled()=> {
-                    if started {return Err(CoreError::UnknownEffect);}
-                    release_unsent(run,a,false).await?;
-                    return Ok(None);
-                }
-                result=tokio::time::timeout_at(deadline, net::destinations(&*port.transport, &url))=>result.map_err(|_| error(400, "域名解析超时"))??,
-            };
+        // Resolve before committing "sending". IP literals bypass DNS but
+        // still pass the same destination policy as a resolved address.
+        let first = tokio::select! {
+            biased;
+            _ = run.stop.cancelled() => None,
+            result = tokio::time::timeout_at(deadline, net::destinations(&*port.transport, &url)) => Some(result),
+        };
+        let Some(first) = first.filter(|_| !run.stop.is_cancelled()) else {
+            release_unsent(run, a, false).await?;
+            return Ok(None);
+        };
+        let mut addresses = first.map_err(|_| error(400, "域名解析超时"))??;
+        let mut tx = store.write(&run.context, &run.fence).await?;
+        tx.lock_workflow().await?;
+        if !tx.external_fetch_live(job).await? {
+            return Err(CoreError::Forbidden);
+        }
+        if run.stop.is_cancelled() {
+            tx.release_unsent_external(a, false).await?;
+            return tx.commit().await.map(|_| None);
+        }
+        if !tx.sending_external(svc, a, job).await? {
+            return tx.commit().await.map(|_| None);
+        }
+        tx.commit().await?;
+        sending = true;
+        if !fetch_ready(run, job).await? {
+            release_unsent(run, a, true).await?;
+            return Ok(None);
+        }
+        let (res, head) = loop {
             let method = v["method"].as_str().ok_or(CoreError::Invalid)?;
+            let head = method == "HEAD";
             let body = if matches!(method, "GET" | "HEAD") {
                 None
             } else {
                 v["body"].as_str()
             };
-            if !started {
-                let mut tx = store.write(&run.context, &run.fence).await?;
-                tx.lock_workflow().await?;
-                if !tx.external_fetch_live(job).await? {
-                    return Err(CoreError::Forbidden);
-                }
-                if run.stop.is_cancelled() {
-                    tx.release_unsent_external(a,false).await?;
-                    tx.commit().await?;
-                    return Ok(None);
-                }
-                if !tx.sending_external(svc, a, job).await? {
-                    tx.commit().await?;
-                    return Ok(None);
-                }
-                tx.commit().await?;
-                started = true;
-            } else {
-                store.validate(&run.context, &run.fence).await?;
-                if !store
-                    .read(&run.context)
-                    .await?
-                    .external_fetch_live(job)
-                    .await?
-                {
-                    return Err(CoreError::Forbidden);
-                }
-            }
             if Instant::now() >= deadline {
                 return Err(error(400, "请求超时"));
-            }
-            if run.stop.is_cancelled() {
-                if hops > 0 {
-                    return Err(CoreError::UnknownEffect);
-                }
-                return_unsent(run, a).await?;
-                return Ok(None);
             }
             let transmission = net::Transmission::default();
             let request = net::Fetch {
@@ -299,36 +311,51 @@ async fn fetch(
                 headers: &v["headers"],
                 body,
             };
+            opened = true;
             let res = match tokio::time::timeout_at(deadline, port.transport.fetch(request)).await {
                 Ok(Ok(r)) => r,
                 _ if transmission.sent() => return Err(CoreError::UnknownEffect),
                 Err(_) | Ok(Err(CoreError::Timeout)) => return Err(error(400, "请求超时")),
                 Ok(Err(_)) => return Err(error(400, "请求失败")),
             };
-            if matches!(res.status, 301 | 302 | 303 | 307 | 308)
-                && let Some(loc) = res.location.as_deref().filter(|s| !s.is_empty())
-            {
-                url = net::redirect(&url, loc, secret, hops, &mut v, res.status)?;
-                hops += 1;
-                continue;
+            let Some(loc) = res.location.as_deref().filter(|s| !s.is_empty()) else {
+                break (res, head);
+            };
+            if run.stop.is_cancelled() || !matches!(res.status, 301 | 302 | 303 | 307 | 308) {
+                break (res, head);
             }
-            return Ok(Some(net::response(
-                url.as_str(),
-                method == "HEAD",
-                res,
-                &masks,
-                max,
-            )));
-        }
+            // Keep the last response and its URL until the next hop has
+            // passed DNS, authorization and the final stop check.
+            let next = net::redirect(&url, loc, secret, hops, &mut v, res.status)?;
+            let resolved = tokio::select! {
+                biased;
+                _ = run.stop.cancelled() => break (res, head),
+                result = tokio::time::timeout_at(deadline, net::destinations(&*port.transport, &next)) => result,
+            };
+            if run.stop.is_cancelled() {
+                break (res, head);
+            }
+            addresses = resolved.map_err(|_| error(400, "域名解析超时"))??;
+            if !fetch_ready(run, job).await? {
+                break (res, head);
+            }
+            url = next;
+            hops += 1;
+        };
+        Ok(Some(net::response(url.as_str(), head, res, &masks, max)))
     }
     .await;
     let record = match &result {
         Ok(None) => return Ok(()),
         Ok(Some(v)) => ExternalResult::Fetch(a, svc.key, Some(v)),
         Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
-        Err(CoreError::Busy) if !started => return Err(CoreError::Busy),
-        Err(CoreError::Timeout) if !started => return Err(CoreError::Timeout),
-        Err(e) if !started => {
+        // A busy validation read before the first HTTP call is proven
+        // unsent, even if the sending transition has already committed.
+        Err(e @ (CoreError::Busy | CoreError::Timeout)) if !opened => {
+            release_unsent(run, a, sending).await?;
+            return Err(e.clone());
+        }
+        Err(e) if !sending => {
             let mut tx = store.write(&run.context, &run.fence).await?;
             tx.reject_external_fetch(a, false, e).await?;
             return tx.commit().await.map(|_| ());

@@ -194,11 +194,25 @@ impl PgWrite {
         svc: &Services<'_>,
         attempts: &[Attempt],
     ) -> Result<()> {
+        self.relay_group_batch_until(svc, attempts, || false)
+            .await
+            .map(|_| ())
+    }
+    /// A stopped batch is entirely local. The caller must roll back its claims.
+    pub async fn relay_group_batch_until(
+        &mut self,
+        svc: &Services<'_>,
+        attempts: &[Attempt],
+        stopping: impl Fn() -> bool,
+    ) -> Result<bool> {
         let mut cache = None;
         for a in attempts {
+            if stopping() {
+                return Ok(false);
+            }
             self.relay_one_group(svc, a, &mut cache).await?;
         }
-        Ok(())
+        Ok(true)
     }
     async fn relay_one_group(
         &mut self,
@@ -309,23 +323,6 @@ impl PgWrite {
         .await?;
         Ok(None)
     }
-    /// The sending commit completed during shutdown, before opening the transport.
-    pub async fn defer_unsent_external(&mut self, a: &Attempt) -> Result<()> {
-        trusted(self.context())?;
-        if a.kind != WAKE {
-            return Err(CoreError::Forbidden);
-        }
-        self.lock_workflow().await?;
-        self.finish(a, Outcome::RetryNotExecuted).await?;
-        if matches!(
-            self.effect_state(&a.key).await?,
-            Some(crate::events::EffectState::Failed)
-        ) {
-            self.clear_unsent_hold(&a.payload_ref).await?;
-            self.store_wake_result(&a.payload_ref,&json!({"ok":false,"detail":FAILED,"error":{"status":503,"message":"服务繁忙，请稍后重试"}})).await?;
-        }
-        Ok(())
-    }
     async fn clear_unsent_hold(&mut self, id: &str) -> Result<bool> {
         let cancelled:Option<bool>=sqlx::query_scalar("UPDATE app.external_holds SET state=state||jsonb_build_object('pending',NULL,'issued',NULL,'unknown',false,'renewing',false)
             WHERE wid=$1 AND state->>'receipt'=$2 RETURNING coalesce(state->>'release'='true',false)")
@@ -403,6 +400,7 @@ impl PgWrite {
         if a.kind != WAKE || sha(a.key.as_str()) != a.payload_ref {
             return Err(CoreError::Forbidden);
         }
+        self.lock_workflow().await?;
         let count = sqlx::query(
             "UPDATE app.outbox SET state='ready',attempt_id=NULL,claim_epoch=NULL,claim_until=NULL
              WHERE wid=$1 AND kind=$2 AND effect_key=$3 AND attempt_id=$4 AND claim_epoch=$5 AND state=$6"

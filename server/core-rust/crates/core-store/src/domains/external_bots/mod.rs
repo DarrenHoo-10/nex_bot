@@ -154,9 +154,7 @@ impl<M: Send> PgTx<M> {
  FROM app.external_bots e JOIN app.bots b ON b.wid=e.wid AND b.id=e.bot_id WHERE e.wid=$1 AND b.status<>'deleted' ORDER BY e.created_at,e.bot_id")
  .bind(self.context().wid()).fetch_all(self.connection()).await.map_err(db_error)
     }
-}
 
-impl<M: Send> crate::postgres::PgTx<M> {
     pub async fn external_reachable(&mut self, bot: &str) -> Result<bool> {
         trusted(self.context())?;
         let row:Option<(Value,i64)> = sqlx::query_as("SELECT jsonb_build_object(

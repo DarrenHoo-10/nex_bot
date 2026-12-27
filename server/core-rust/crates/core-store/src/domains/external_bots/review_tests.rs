@@ -26,13 +26,13 @@ async fn acl_is_checked_before_cli_paging_and_memory_updates() {
         tx.lock_workflow().await.expect("writer holds lock");
         let mut read = store.read(&ctx).await.expect("snapshot");
         let page = read
-            .external_query(&ADAPTER, Some(&auth), &req(Op::Sessions, json!({})))
+            .external_query(&EXTENDED, Some(&auth), &req(Op::Sessions, json!({})))
             .await
             .expect("read without writer");
         assert_eq!(json_response(page)["total"], 44);
         assert!(
             read.external_query(
-                &ADAPTER,
+                &EXTENDED,
                 Some(&auth),
                 &request(Op::Session, "team-worker", json!({}))
             )
@@ -40,7 +40,7 @@ async fn acl_is_checked_before_cli_paging_and_memory_updates() {
             .is_err()
         );
         assert!(
-            read.external_query(&ADAPTER, Some(&auth), &req(Op::Rotate, json!({})))
+            read.external_query(&EXTENDED, Some(&auth), &req(Op::Rotate, json!({})))
                 .await
                 .is_err()
         );
@@ -154,7 +154,7 @@ async fn imported_member_without_cursor_can_read_and_delete_is_idempotent() {
         assert_eq!(ro.external_joined("g", "b").await.expect("pre v128"), 0);
         assert!(ro.external_joined("g", "outsider").await.is_err());
         assert_eq!(
-            ro.external_signal_read(&ADAPTER, &signal)
+            ro.external_signal_read(&EXTENDED, &signal)
                 .await
                 .expect("unread")["wake"],
             true
@@ -222,7 +222,7 @@ async fn typed_dm_binds_files_only_for_sender_and_scopes_the_device_and_removal_
             true
         );
         assert!(tx.external_forget_device("device").await.is_err());
-        assert!(tx.remove_external(&ADAPTER, "b").await.is_err());
+        assert!(tx.remove_external(&EXTENDED, "b").await.is_err());
         tx.commit().await.expect("delivered");
         db.seed(&store,&ctx,&f,"UPDATE app.external_bots SET linked_device_id='device',wake_status='active',wake_url='https://test.example' WHERE wid=app.current_wid();
           INSERT INTO app.external_holds VALUES(app.current_wid(),'device','b','{}')").await;
@@ -256,8 +256,8 @@ async fn typed_dm_binds_files_only_for_sender_and_scopes_the_device_and_removal_
             .await
             .expect("cleared")
         );
-        assert!(tx.remove_external(&ADAPTER, "b").await.expect("remove"));
-        assert!(!tx.remove_external(&ADAPTER, "b").await.expect("again"));
+        assert!(tx.remove_external(&EXTENDED, "b").await.expect("remove"));
+        assert!(!tx.remove_external(&EXTENDED, "b").await.expect("again"));
         tx.commit().await.expect("done");
         let mut tx = store.write(&ctx, &f).await.expect("tx");
         assert!(
@@ -282,7 +282,7 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
         let f = ctx.claim(&store, &call()).await.expect("claim");
         let mut tx = store.write(&device, &f).await.expect("status");
         let Err(e) = tx
-            .external_hold_status(&ADAPTER, "device", &json!({"seq":1.5}))
+            .external_hold_status(&EXTENDED, "device", &json!({"seq":1.5}))
             .await
         else {
             panic!("invalid seq")
@@ -486,7 +486,7 @@ async fn device_sequence_cannot_authorize_an_unissued_or_foreign_hold() {
             };
             for seq in [0, 1, now, now + 59000] {
                 let r = tx
-                    .external_hold_status(&ADAPTER, "device", &json!({"lease":wrong,"seq":seq}))
+                    .external_hold_status(&EXTENDED, "device", &json!({"lease":wrong,"seq":seq}))
                     .await
                     .expect("status");
                 assert_eq!(r["superseded"], true);
@@ -573,7 +573,7 @@ async fn late_hold_receipts_settle_issued_leases_after_pending_expires() {
         let mut tx = store.write(&device, &f).await.expect("report");
         let lease = json!({"lease":state["issued"]["leaseId"]});
         let reply = tx
-            .external_hold_status(&ADAPTER, "device", &lease)
+            .external_hold_status(&EXTENDED, "device", &lease)
             .await
             .expect("status");
         assert_eq!(reply["release"], true);
