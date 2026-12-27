@@ -34,6 +34,10 @@ fn catalog() -> Result<&'static Catalog> {
     CATALOG.as_ref().ok_or(CoreError::Internal)
 }
 
+pub fn actions() -> Result<impl Iterator<Item = &'static str>> {
+    Ok(catalog()?.tools.iter().map(|tool| tool.action.as_str()))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Origin {
     Owner,

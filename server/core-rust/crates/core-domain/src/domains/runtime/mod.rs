@@ -149,6 +149,7 @@ pub struct Authorization {
     pub grants: Grants,
 }
 pub enum Gate {
+    Unavailable(&'static str),
     Execute,
     Approval,
     Reject,
@@ -158,6 +159,9 @@ pub enum Dispatch {
     NotExecuted,
     Unknown,
 }
+/// Memory-only work. The driver invokes it only after committing the outbox.
+/// Neither a connection nor a borrowed transaction can escape in the closure.
+pub type Outbound = Box<dyn FnOnce(Call) -> Pending<'static, Dispatch> + Send>;
 pub struct Operation {
     pub call_id: String,
     pub task: String,
@@ -218,6 +222,14 @@ pub trait Dependencies<W>: TaskModels<W> + ToolResultMask<W> + ToolRecheck<W> {
         intent: &'a Intent,
     ) -> Pending<'a, Authorization>;
     fn approval<'a>(&'a self, tx: &'a mut W, op: &'a Operation) -> Pending<'a, ()>;
+    /// A local tool and its receipt are committed atomically. None means
+    /// dispatch after commit. Never perform I/O from this hook.
+    fn local<'a>(&'a self, _tx: &'a mut W, _op: &'a Operation) -> Pending<'a, Option<ToolResult>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn outbound<'a>(&'a self, _tx: &'a mut W, _op: &'a Operation) -> Pending<'a, Option<Outbound>> {
+        Box::pin(async { Ok(None) })
+    }
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch>;
     fn media<'a>(
         &'a self,

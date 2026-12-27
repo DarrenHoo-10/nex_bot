@@ -367,3 +367,13 @@ impl<M: Send> PgTx<M> {
         Ok(json!({"routines":self.routines().await?}))
     }
 }
+
+impl PgWrite {
+    pub(crate) async fn archive_routines(&mut self, bot: &str, now: i64) -> Result<()> {
+        let ids:Vec<String>=sqlx::query_scalar("UPDATE app.agent_routines SET enabled=0,version=version+1 WHERE wid=$1 AND bot_id=$2 RETURNING id").bind(self.context().wid()).bind(bot).fetch_all(self.connection()).await.map_err(db_error)?;
+        for id in ids {
+            self.close_pending(&id, "助手已归档", now, true).await?
+        }
+        Ok(())
+    }
+}

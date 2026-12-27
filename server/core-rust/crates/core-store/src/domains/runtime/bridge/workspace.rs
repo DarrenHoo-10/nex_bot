@@ -13,6 +13,8 @@ use core_wire::domains::conversations::{Selection, Sent};
 
 #[derive(Clone)]
 pub struct Workspace {
+    pub bots: Arc<dyn core_domain::domains::bots::Links<PgWrite>>,
+    pub tools: Arc<dyn ToolBindings>,
     pub origin: String,
     pub devices: Arc<std::sync::OnceLock<Arc<dyn super::LiveDevices>>>,
     pub public_core: String,
@@ -130,7 +132,7 @@ impl Hooks<PgRead, PgWrite> for Workspace {
                 Change::StopBot(bot)=>sqlx::query_scalar("SELECT id FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND ended_at IS NULL").bind(bot).fetch_all(tx.connection()).await.map_err(db_error)?,
                 Change::StopTopic(conv)=>sqlx::query_scalar("SELECT id FROM app.tasks WHERE wid=app.current_wid() AND conversation_id=$1 AND ended_at IS NULL").bind(conv).fetch_all(tx.connection()).await.map_err(db_error)?,
                 Change::RevokeMessages{..}=>return Err(dependency("D27 memory review")),
-                Change::AskAnswered{..}=>return Err(dependency("D08 ask answer")),
+                Change::AskAnswered{id,action,message}=>return tx.audit_run("ask.answer","tool_call",id,json!({"action":action,"messageId":message})).await,
             };
             let approvals=rows!(tx,"SELECT c.id FROM app.tool_calls c JOIN app.approvals a ON (a.wid,a.tool_call_id)=(c.wid,c.id)
                  WHERE c.wid=app.current_wid() AND c.task_id=ANY($1) AND a.status IN ('pending','approved')",&tasks);

@@ -164,3 +164,20 @@ impl PgWrite {
         scan.finish(self, full).await
     }
 }
+
+impl PgWrite {
+    pub(crate) async fn stop_archived_jobs(&mut self, bot: &str, now: i64) -> Result<()> {
+        let statement = selection(
+            "AND j.bot_id=$2",
+            "UPDATE app.agent_jobs SET stopped_at=$3 WHERE wid=$1 AND bot_id=$2 AND stopped_at IS NULL AND id IN (SELECT id FROM jobs WHERE NOT history)",
+        );
+        sqlx::query(&statement)
+            .bind(self.context().wid())
+            .bind(bot)
+            .bind(now)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+}

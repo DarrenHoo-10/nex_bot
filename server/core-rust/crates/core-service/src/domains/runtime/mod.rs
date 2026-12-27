@@ -505,14 +505,21 @@ async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
         work.spawn(async move {
             let mut tx = lane.store.write(&lane.ctx, &lane.fence).await?;
             let ready = tx.begin_effect(&attempt, &*lane.engine.ports).await?;
+            let Some(op) = ready else {
+                return tx.commit().await.map(|_| ());
+            };
+            let outbound = lane.engine.ports.outbound(&mut tx, &op).await?;
             tx.commit().await?;
-            let Some(op) = ready else { return Ok(()) };
             let call = Call {
                 cancel: lane.stop.child_token(),
                 deadline: Instant::now() + TOOL_TIMEOUT,
             };
             let ports = &*lane.engine.ports;
-            let result = timeout(TOOL_TIMEOUT, ports.dispatch(&op, &call))
+            let pending = match outbound {
+                Some(send) => send(call.clone()),
+                None => ports.dispatch(&op, &call),
+            };
+            let result = timeout(TOOL_TIMEOUT, pending)
                 .await
                 .ok()
                 .and_then(Result::ok)
