@@ -3,13 +3,24 @@
 //! cycles must never grant owner-only job controls.
 use super::*;
 
+// Unknown cannot establish either owner privileges for a caller or
+// permission for an external caller to control a target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    Local,
+    External,
+    Unknown,
+}
+
 pub(super) async fn external_origin<M: Send>(
     tx: &mut PgTx<M>,
     conversation: &str,
     task: Option<&str>,
-) -> Result<bool> {
-    let Some(task) = task else { return Ok(true) };
-    let records: Vec<(String, Vec<String>, bool)> = rows!(tx, "
+) -> Result<Origin> {
+    let Some(task) = task else {
+        return Ok(Origin::Unknown);
+    };
+    let records: Vec<(String, Vec<String>, Option<bool>)> = rows!(tx, "
         WITH RECURSIVE chain(id) AS (
             SELECT $1::text
             UNION
@@ -21,30 +32,36 @@ pub(super) async fn external_origin<M: Send>(
             WHERE p.id IS NOT NULL
         )
         SELECT q.id,array_remove(ARRAY[a.parent_task_id,a.root_task_id,j.origin_task_id],NULL),
-            t.id IS NULL OR (q.id=$1 AND t.conversation_id IS DISTINCT FROM $2)
-            OR t.authorized_session_id IS NOT DISTINCT FROM 'external-bot'
+            CASE WHEN t.id IS NULL OR (q.id=$1 AND t.conversation_id IS DISTINCT FROM $2)
+                OR (j.id IS NOT NULL AND j.origin_task_id IS NULL) THEN NULL
+            WHEN t.authorized_session_id IS NOT DISTINCT FROM 'external-bot'
             OR EXISTS(SELECT FROM app.conversation_inputs i WHERE (i.wid,i.task_id)=(t.wid,t.id)
                 AND i.client_message_id LIKE 'ext-bot:%')
             OR EXISTS(SELECT FROM app.message m WHERE (m.wid,m.task_id)=(t.wid,t.id)
-                AND m.role='user' AND m.sender_bot_id IS NOT NULL)
-            OR (a.child_task_id IS NULL AND j.origin_task_id IS NULL
-                AND NOT EXISTS(SELECT FROM app.agent_task_links l WHERE (l.wid,l.task_id,l.bot_id)=(t.wid,t.id,t.bot_id)
-                    AND (l.origin IN ('owner','routine') OR (l.origin='job' AND j.id IS NOT NULL)))
-                AND NOT EXISTS(SELECT FROM app.conversation_inputs i WHERE (i.wid,i.task_id,i.conversation_id)=(t.wid,t.id,t.conversation_id)
-                    AND i.input_kind='start' AND i.status='accepted' AND i.client_message_id<>''))
+                AND m.role='user' AND m.sender_bot_id IS NOT NULL) THEN true
+            WHEN a.child_task_id IS NOT NULL OR j.origin_task_id IS NOT NULL
+                OR EXISTS(SELECT FROM app.agent_task_links l WHERE (l.wid,l.task_id,l.bot_id)=(t.wid,t.id,t.bot_id)
+                    AND l.origin IN ('owner','routine'))
+                OR EXISTS(SELECT FROM app.conversation_inputs i WHERE (i.wid,i.task_id,i.conversation_id)=(t.wid,t.id,t.conversation_id)
+                    AND i.input_kind='start' AND i.client_message_id<>''
+                    AND (i.status='accepted' OR (i.status='discarded' AND i.discarded_reason='privacy')))
+                THEN false END
         FROM chain q
         LEFT JOIN app.tasks t ON t.wid=app.current_wid() AND t.id=q.id
         LEFT JOIN app.a2a_messages a ON (a.wid,a.child_task_id)=(t.wid,t.id)
         LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id)=(t.wid,t.conversation_id)", task, conversation);
-    if records.is_empty() || records.iter().any(|(_, _, external)| *external) {
-        return Ok(true);
-    }
-    // UNION bounds the SQL walk even with cycles. Prove local ancestry
-    // bottom-up so a cycle without external markers also fails closed.
+    let mut origin = Origin::Local;
+    // UNION bounds the SQL walk even with cycles. Validate ancestry
+    // bottom-up so even a cycle with an external marker fails closed.
     let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut remaining = HashMap::new();
     let mut ready = Vec::new();
-    for (id, parents, _) in &records {
+    for (id, parents, external) in &records {
+        match external {
+            None => return Ok(Origin::Unknown),
+            Some(true) => origin = Origin::External,
+            Some(false) => {}
+        }
         if parents.is_empty() {
             ready.push(id.as_str())
         }
@@ -55,7 +72,7 @@ pub(super) async fn external_origin<M: Send>(
     }
     while let Some(id) = ready.pop() {
         if id == task {
-            return Ok(false);
+            return Ok(origin);
         }
         for child in children.remove(id).unwrap_or_default() {
             let count = remaining.get_mut(child).ok_or(CoreError::Internal)?;
@@ -65,5 +82,5 @@ pub(super) async fn external_origin<M: Send>(
             }
         }
     }
-    Ok(true)
+    Ok(Origin::Unknown)
 }

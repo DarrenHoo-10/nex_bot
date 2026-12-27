@@ -155,7 +155,8 @@ impl PgWrite {
                     "WITH moves AS (SELECT item->>'id' AS id,item->>'answerRef' AS answer
                         FROM jsonb_array_elements($4::jsonb) item),
                     accepted AS (SELECT d.id FROM app.bot_cli_dispatches d JOIN moves m ON m.id=d.id AND m.answer=d.answer_ref
-                        WHERE d.wid=app.current_wid() AND d.group_id=$1 AND d.status='needs_user')
+                        WHERE d.wid=app.current_wid() AND d.group_id=$1 AND d.status='needs_user'
+                          AND d.group_message_id IS NOT NULL)
                     UPDATE app.bot_cli_dispatches SET bot_id=$2,conversation_id=NULL,session_id=NULL,shots_off=1,shots_json=NULL,
                         answer_ref=CASE WHEN id IN (SELECT id FROM accepted) THEN answer_ref END,
                         answer_text=CASE WHEN id IN (SELECT id FROM accepted) THEN answer_text END,
