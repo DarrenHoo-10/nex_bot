@@ -84,6 +84,7 @@ impl Registration for DirectoryResult<'_> {
 
 pub struct CatalogResult<'a> {
     pub attempt: &'a Attempt,
+    pub links: &'a Ports,
     pub catalog: &'a Catalog,
     pub status: &'static str,
 }
@@ -98,6 +99,7 @@ impl Registration for CatalogResult<'_> {
                 Err(CoreError::Conflict)
             };
         }
+        Action::Refresh.check(self.links.authorize(tx, None).await?.owner)?;
         tx.save_model_catalog(self.catalog).await?;
         tx.finish(self.attempt, Outcome::Sent(self.status)).await
     }
@@ -117,12 +119,16 @@ impl ImageResult<'_> {
     // The provider completed. A stale run can never consume these bytes.
     // Commit the audit and terminal receipt together, including on the
     // final reconciliation after a busy save or a lost COMMIT response.
-    async fn settled(&self, tx: &mut PgWrite) -> Result<Option<String>> {
+    async fn settled(&self, tx: &mut PgWrite, revoked: bool) -> Result<Option<String>> {
         tx.lock_workflow().await?;
         if let Some(receipt) = previous(tx, self.attempt, "models.image:").await? {
             return Ok(Some(receipt));
         }
-        let Some(reason) = tx.image_discard_reason(self.target).await? else {
+        let Some(reason) = tx
+            .image_discard_reason(self.target)
+            .await?
+            .or(revoked.then_some("session_revoked"))
+        else {
             return Ok(None);
         };
         self.links
@@ -149,7 +155,7 @@ impl ImageResult<'_> {
 
     /// A live run whose bytes could not be persisted still needs reconciliation.
     pub async fn mark_unsaved(&self, tx: &mut PgWrite) -> Result<Option<String>> {
-        if let Some(receipt) = self.settled(tx).await? {
+        if let Some(receipt) = self.settled(tx, false).await? {
             return Ok(Some(receipt));
         }
         tx.finish(self.attempt, Outcome::Unknown).await?;
@@ -157,11 +163,23 @@ impl ImageResult<'_> {
     }
 }
 
+/// G rejected the session while the paid request was in flight. Preserve
+/// the terminal receipt and audit without publishing any image bytes.
+pub struct RevokedImage<'a>(pub &'a ImageResult<'a>);
+impl sealed::Sealed for RevokedImage<'_> {}
+impl Registration for RevokedImage<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        self.0.settled(tx, true).await?.ok_or(CoreError::Conflict)?;
+        Ok(())
+    }
+}
+
 impl sealed::Sealed for ImageResult<'_> {}
 impl Registration for ImageResult<'_> {
     type Output = String;
     async fn record(&self, tx: &mut PgWrite) -> Result<String> {
-        if let Some(receipt) = self.settled(tx).await? {
+        if let Some(receipt) = self.settled(tx, false).await? {
             return Ok(receipt);
         }
         // A provider display-name change cannot invalidate a paid result.

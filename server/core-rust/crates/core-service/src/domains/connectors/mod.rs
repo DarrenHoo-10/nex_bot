@@ -22,8 +22,8 @@ use core_domain::{
 };
 use core_store::{
     Store, WriteTx,
-    domains::connectors::{ConnectorPort, HookAnswer, Services},
-    postgres::Attempt,
+    domains::connectors::{HookAnswer, Services, SessionVerification},
+    postgres::{Attempt, PgRead, PgWrite},
 };
 use core_wire::public::LegacyResponse;
 use serde_json::{Value, json};
@@ -33,7 +33,7 @@ mod worker;
 pub use worker::JOBS;
 pub struct Connectors {
     pub config: Config,
-    pub port: Box<dyn ConnectorPort>,
+    pub port: Box<dyn Runtime<PgWrite, PgRead>>,
     pub transport: Box<dyn Transport>,
 }
 impl Connectors {
@@ -248,9 +248,18 @@ async fn callback(
         let port = state.service::<Connectors>()?;
         let key = state.service::<VaultKey>()?;
         let query = callback_query(raw.as_deref().unwrap_or(""));
+        let mut verified = state
+            .store()?
+            .read(&ctx)
+            .await?
+            .connector_callback_session(p, &query)
+            .await?;
+        // Retain the one-time code while G restarts. There is no active W
+        // transaction here and no third-party request in the retry loop.
+        recheck(&mut verified, &ctx, &*port.port).await?;
         let mut tx = state.store()?.write(&ctx, &f).await?;
         let ticket = tx
-            .connector_callback(&port.services(&key), p, &query)
+            .connector_callback(&port.services(&key), &verified, p, &query)
             .await?;
         tx.commit().await?;
         if let Some(id) = ticket {
@@ -277,6 +286,26 @@ async fn callback(
         html(p, good),
     )
         .into_response()
+}
+async fn recheck(
+    verified: &mut SessionVerification,
+    ctx: &WorkspaceContext,
+    port: &dyn Runtime<PgWrite, PgRead>,
+) -> Result<()> {
+    timeout(Duration::from_secs(13), async {
+        let mut delay = Duration::from_millis(200);
+        loop {
+            match verified.recheck(ctx, port).await {
+                Err(CoreError::Busy | CoreError::Timeout) => {
+                    sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(2));
+                }
+                other => return other,
+            }
+        }
+    })
+    .await
+    .map_err(|_| CoreError::Busy)?
 }
 fn reject(reason: &str) -> Response {
     let status = match reason {

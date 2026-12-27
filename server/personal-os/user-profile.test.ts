@@ -17,6 +17,7 @@ import {
   emailLocalPart,
   looksLikeEmail,
   parseNicknameInput,
+  sanitizeSuggestedNickname,
   type UserProfile,
 } from "../../shared/user-profile.ts";
 
@@ -155,6 +156,17 @@ describe("user-profile shared helpers", () => {
     expect(() => parseNicknameInput("bad\nname")).toThrow("控制字符");
     expect(() => parseNicknameInput("x".repeat(NICKNAME_MAX_LENGTH + 1))).toThrow(`不能超过 ${NICKNAME_MAX_LENGTH}`);
   });
+  it("sanitizes onboarding suggested nicknames by filtering emails/placeholders and clamping length", () => {
+    expect(sanitizeSuggestedNickname("  Alex  ")).toBe("Alex");
+    expect(sanitizeSuggestedNickname("Alex\nWang")).toBe("Alex Wang");
+    expect(sanitizeSuggestedNickname("alice@example.com")).toBe("");
+    expect(sanitizeSuggestedNickname("owner")).toBe("");
+    expect(sanitizeSuggestedNickname("Owner")).toBe("");
+    expect(sanitizeSuggestedNickname(DEFAULT_NICKNAME_FALLBACK)).toBe("");
+    expect(sanitizeSuggestedNickname("")).toBe("");
+    expect(sanitizeSuggestedNickname("   ")).toBe("");
+    expect(Array.from(sanitizeSuggestedNickname("名".repeat(45))).length).toBe(NICKNAME_MAX_LENGTH);
+  });
 });
 
 describe("migration 117 and store rate limit", () => {
@@ -232,6 +244,7 @@ describe("migration 117 and store rate limit", () => {
       isCustom: false,
       version: expect.any(Number),
       quota: { used: 0, limit: NICKNAME_MONTHLY_LIMIT, remaining: NICKNAME_MONTHLY_LIMIT, resetAt: null, window: "month" },
+      needsNickname: false,
     });
     migrated.close();
 
@@ -284,6 +297,52 @@ describe("migration 117 and store rate limit", () => {
     // Right after the oldest change expires (t0 + 30 days + 1ms), one slot is available again.
     const p4 = store.updateUserNickname({ nickname: "昵称四" }, store.owner, t0 + NICKNAME_WINDOW_MS + 1);
     expect(p4).toMatchObject({ nickname: "昵称四", isCustom: true, quota: { used: 3, remaining: 0, resetAt: t0 + 10_000 + NICKNAME_WINDOW_MS } });
+  });
+
+  it("handles nickname onboarding via user_preferences without consuming monthly quota", () => {
+    const dir = tempDir("nex-nickname-onboard-");
+    const store = new CoreStore(dir, randomBytes(32), "tok-1");
+    cleanups.push(() => store.close());
+
+    const t0 = 1_760_000_000_000;
+    expect(store.nicknameOnboardingState()).toEqual({ pending: false });
+    expect(store.userProfile(store.owner, t0).needsNickname).toBe(false);
+
+    // Email/placeholder suggestions are stripped, while valid names are preserved and clamped.
+    store.markNicknameOnboardingPending("alice@example.com");
+    expect(store.nicknameOnboardingState()).toEqual({ pending: true });
+    expect(store.userProfile(store.owner, t0)).toMatchObject({ needsNickname: true });
+    expect(store.userProfile(store.owner, t0)).not.toHaveProperty("suggestedNickname");
+
+    store.syncUpstreamUserIdentity({ displayName: "Alex", email: "alex@example.com" });
+    store.markNicknameOnboardingPending("Alex");
+    expect(store.nicknameOnboardingState()).toEqual({ pending: true, suggestedNickname: "Alex" });
+    expect(store.userProfile(store.owner, t0)).toMatchObject({
+      nickname: "Alex",
+      isCustom: false,
+      needsNickname: true,
+      suggestedNickname: "Alex",
+    });
+
+    // Confirming the exact same name as current.nickname persists users.nickname, clears onboarding, and uses 0 quota.
+    const confirmed = store.updateUserNickname({ nickname: "Alex" }, store.owner, t0);
+    expect(confirmed).toMatchObject({
+      nickname: "Alex",
+      isCustom: true,
+      needsNickname: false,
+      quota: { used: 0, limit: 3, remaining: 3, resetAt: null, window: "month" },
+    });
+    expect(confirmed).not.toHaveProperty("suggestedNickname");
+    expect(store.nicknameOnboardingState()).toEqual({ pending: false });
+    expect(Number(store.get("SELECT COUNT(*) n FROM user_nickname_changes WHERE user_id=?", store.owner)?.n)).toBe(0);
+
+    // Calling markNicknameOnboardingPending again after custom nickname is set is a no-op.
+    store.markNicknameOnboardingPending("ShouldNotOverride");
+    expect(store.nicknameOnboardingState()).toEqual({ pending: false });
+
+    // Subsequent normal nickname updates still have the full 3/month quota.
+    const next = store.updateUserNickname({ nickname: "Alex2" }, store.owner, t0 + 1000);
+    expect(next).toMatchObject({ nickname: "Alex2", isCustom: true, needsNickname: false, quota: { used: 1, remaining: 2 } });
   });
 });
 
