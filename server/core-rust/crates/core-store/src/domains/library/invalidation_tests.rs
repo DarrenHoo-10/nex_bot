@@ -435,18 +435,23 @@ async fn deleted_matter_keeps_only_a_name_reservation_until_content_erasure() {
         let fence=ctx.claim(&store,&call()).await.unwrap();
         sqlx::raw_sql(SOURCES).execute(&db.admin).await.unwrap();
         db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
-            INSERT INTO app.memory_documents SELECT app.current_wid(),k,'active','workspace',NULL,'book','title','L1','summary',1,'digest' FROM unnest(ARRAY['a','b']) k;
-            INSERT INTO app.memory_content SELECT wid,id,'body' FROM app.memory_documents;
+            INSERT INTO app.memory_documents SELECT app.current_wid(),k,'active','workspace',NULL,'book',
+                CASE k WHEN 'b' THEN '[已遗忘]' ELSE 'title' END,'L1','summary',1,'digest' FROM unnest(ARRAY['a','b','c']) k;
+            INSERT INTO app.memory_content SELECT wid,id,CASE id WHEN 'a' THEN '   ' ELSE 'body' END FROM app.memory_documents WHERE id<>'c';
             INSERT INTO app.matter_pages SELECT wid,id,CASE id WHEN 'a' THEN '' ELSE 'repo' END,'[1]','private',true,1,'[2]','[3]',1,'{ \"edits\":1}',1 FROM app.memory_documents").await;
         sqlx::raw_sql(ATTACH).execute(&db.admin).await.unwrap();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         tx.library_lock().await.unwrap();
         sqlx::query("UPDATE app.memory_documents SET status='deleted'").execute(tx.connection()).await.unwrap();
-        tx.library_forget_pages(&["a","b"]).await.unwrap();
+        tx.library_forget_pages(&["a","b","c"]).await.unwrap();
+        let summaries:i64=sqlx::query_scalar("SELECT count(*) FROM app.memory_documents WHERE summary<>''")
+            .fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(summaries,0);
         let kept:Vec<(String,String)>=sqlx::query_as("SELECT document_id,project_key FROM app.matter_pages
             WHERE aliases_json='[]' AND open='' AND NOT ongoing AND concluded_at=0 AND turns_json='[]' AND absorbed_json='[]'
             AND auto_version=0 AND edits_json='{}' AND updated_at=0 ORDER BY document_id").fetch_all(tx.connection()).await.unwrap();
-        assert_eq!(kept,[("a".into(),String::new()),("b".into(),"repo".into())]);
+        assert_eq!(kept,[("a".into(),String::new()),("b".into(),"repo".into()),("c".into(),"repo".into())]);
+        sqlx::query("DELETE FROM app.memory_documents WHERE id='c'").execute(tx.connection()).await.unwrap();
         sqlx::query("UPDATE app.memory_content SET content='' WHERE document_id='a'").execute(tx.connection()).await.unwrap();
         sqlx::query("DELETE FROM app.memory_content WHERE document_id='b'").execute(tx.connection()).await.unwrap();
         tx.commit().await.unwrap();

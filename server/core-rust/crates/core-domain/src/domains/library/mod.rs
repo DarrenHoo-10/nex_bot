@@ -137,8 +137,10 @@ impl Change<'_> {
     }
 }
 pub trait MemoryWrite<T>: Sources<T> {
-    /// Scan ALL authorized D27 documents, including those without a catalog
-    /// entry or a first chunk. Return the first limit IDs in byte order
+    /// Scan all authorized active D27 documents with a nonempty body,
+    /// including those without a catalog entry or a first chunk. Deleted
+    /// documents and missing or cleared bodies never appear in this stream.
+    /// Return the first limit IDs in byte order
     /// after the exclusive cursor, fewer only at EOF. Use the source index.
     /// Incomplete reads must fail, as absence authorizes projection cleanup.
     fn document_ids_after<'a>(

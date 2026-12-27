@@ -341,7 +341,7 @@ impl MemoryWrite<PgWrite> for Memory {
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(_, p)| p.id.as_str() > after)
+                .filter(|(_, p)| p.id.as_str() > after && !p.content.is_empty())
                 .map(|(_, p)| p.id.clone())
                 .collect::<Vec<_>>();
             ids.sort();
@@ -1557,9 +1557,20 @@ async fn deleted_matter_titles_and_slugs_block_automatic_creation_only() {
         let statuses=tx.library_apply_matters(&m,&mut inv,&batch,&HashMap::new(),&pages.iter().collect::<Vec<_>>(),200).await.unwrap();
         assert_eq!(statuses,[PageOutcome::Rejected,PageOutcome::Rejected,PageOutcome::Rejected,PageOutcome::Rejected,PageOutcome::Applied]);
         assert_eq!(m.0.lock().unwrap().len(),2);
-        tx.library_memory(&inv,&m,"memory-add",&json!({"project":"repo","text":"有效事项2"}),300).await.unwrap();
+        // The owner may reuse either title, and an explicit new entry
+        // with a reserved slug is allocated a free slug in the same book.
+        for text in ["有效事项2","有效事项4","page-1"] {
+            let current=tx.library_projects(&m).await.unwrap();
+            tx.library_memory(&current,&m,"memory-add",&json!({"project":"repo","text":text}),300).await.unwrap();
+        }
         tx.commit().await.unwrap();
-        assert!(m.0.lock().unwrap().iter().any(|(_,p)|p.title=="有效事项2"));
+        let docs=m.0.lock().unwrap();
+        for title in ["有效事项2","有效事项4","page-1"] {
+            let page=&docs.iter().find(|(_,p)|p.title==title).unwrap().1;
+            assert_ne!(page.id,"retired");
+            assert_ne!(page.id,"loose");
+            assert_ne!(page.slug,"page-1");
+        }
     }).await
 }
 

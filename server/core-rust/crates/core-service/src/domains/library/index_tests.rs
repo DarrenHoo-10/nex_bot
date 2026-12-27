@@ -294,3 +294,43 @@ async fn scan_preserves_matching_models_and_recomputes_old_parked_batches() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn cutover_scan_removes_deleted_and_cleared_sources_without_reembedding_them() {
+    async fn scenario(db: Database) {
+        let (state, m, ctx, fence) = start(&db).await;
+        seed_runtime_projections(&db, &state, &m, &ctx, &fence).await;
+        // The D27 live cursor omits the deleted document, one with a
+        // cleared body and one whose content row is gone. The old imported
+        // projections still have entries for all three.
+        {
+            let mut docs = m.0.lock().unwrap();
+            docs.retain(|(_, p)| p.id != "a" && p.id != "d");
+            docs.iter_mut()
+                .find(|(_, p)| p.id == "c")
+                .unwrap()
+                .1
+                .content
+                .clear();
+        }
+        for _ in 0..2 {
+            run(&state, &ctx, &fence, Phase::Recover).await;
+        }
+        run(&state, &ctx, &fence, Phase::Tick).await;
+        let old: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (
+            SELECT document_id FROM app.library_page_catalog
+            UNION ALL SELECT document_id FROM app.document_chunks
+            UNION ALL SELECT document_id FROM app.document_chunk_vectors
+            UNION ALL SELECT document_id FROM app.matter_vectors
+            UNION ALL SELECT ref FROM app.library_work
+            ) remaining WHERE document_id IN ('a','c','d')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(old, 0);
+        assert_eq!(m.6.lock().unwrap().embedded, ["正文b", "正文e"]);
+    }
+    isolated(scenario).await;
+}
