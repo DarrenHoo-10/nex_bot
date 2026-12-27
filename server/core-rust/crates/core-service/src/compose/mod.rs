@@ -508,6 +508,7 @@ async fn compose(
     // to unfiltered reads from the legacy tables.
     let state = domains::library::Services::install(state, None);
     let state = cli::install(state, hub, auth)?;
+    state.service::<Arc<tools::Registry>>()?.bind(&state)?;
     // D23/D24/D25 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.
     let routes: Vec<_> = domains::REGISTRY

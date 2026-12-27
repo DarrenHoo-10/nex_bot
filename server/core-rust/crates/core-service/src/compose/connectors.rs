@@ -21,14 +21,14 @@ use serde_json::{Value, json};
 
 #[derive(Clone)]
 pub(super) struct Dependencies {
-    state: http::AppState,
+    finance: Option<Arc<domains::finance::Finance>>,
     workspace: Arc<Workspace>,
 }
 
 pub(super) fn dependencies(state: &http::AppState) -> Result<Dependencies> {
     let workspace = state.service::<Arc<Workspace>>()?.as_ref().clone();
     Ok(Dependencies {
-        state: state.clone(),
+        finance: state.optional_service::<domains::finance::Finance>(),
         workspace,
     })
 }
@@ -326,8 +326,8 @@ impl ConnectorEvents for Dependencies {
             // Validate binding and permissions in this transaction without network I/O;
             // the HTTP handler delegates the actual Stock request to D21 after COMMIT.
             let service = self
-                .state
-                .optional_service::<domains::finance::Finance>()
+                .finance
+                .as_ref()
                 .ok_or_else(|| missing("D21 finance / Stock"))?;
             let session = connector_owner(tx.context())?.id.clone();
             if tx.is_finance_session(&session).await? {
@@ -461,29 +461,9 @@ mod tests {
             vault: Arc::new(vault),
             zone: "Asia/Shanghai".into(),
         });
-        struct NoAuth;
-        impl http::RequestAuth for NoAuth {
-            fn authorize<'a>(
-                &'a self,
-                _: RouteId,
-                _: &'a axum::http::request::Parts,
-                _: &'a Call,
-            ) -> futures_util::future::BoxFuture<'a, Result<WorkspaceContext>> {
-                Box::pin(async { Err(CoreError::Unauthorized) })
-            }
-        }
-        let state = http::AppState::new(
-            CancellationToken::new(),
-            http::Config {
-                core_id: "core".into(),
-                now: std::time::SystemTime::now,
-            },
-            store,
-            Arc::new(NoAuth),
-        )
-        .with_service(ws.clone());
+        let _ = store;
         Dependencies {
-            state,
+            finance: None,
             workspace: ws,
         }
     }
