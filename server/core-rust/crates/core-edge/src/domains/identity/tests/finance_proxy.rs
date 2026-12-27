@@ -83,9 +83,6 @@ impl Transfer for Delegation {
     fn accept<'a>(&'a self, _: Uuid, _: &'a str, _: &'a Value) -> Reply<'a, String> {
         panic!("proxy must not redeem a new grant")
     }
-    fn legacy<'a>(&'a self, _: Uuid, _: &'a str, _: &'a Value) -> Reply<'a, Value> {
-        panic!("Stock credentials must not be sent to N")
-    }
     fn verify<'a>(
         &'a self,
         wid: Uuid,
