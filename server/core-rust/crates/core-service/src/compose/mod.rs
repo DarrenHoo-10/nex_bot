@@ -230,6 +230,8 @@ fn unavailable() -> http::UnavailableRoutes {
         "/api/agents/tasks",
         "/api/cli-agents/auto-approval/history",
         "/api/todos",
+        "/api/jobs/detail",
+        "/api/jobs/history",
         "/api/routines/occurrence",
         "/api/cli-agents/auto-approval",
         "/dcp/v1/connect",
@@ -465,6 +467,7 @@ async fn compose(
         .with_service(domains::routines::Occurrences(Box::new(
             tasks::PendingRuntime,
         )))
+        .with_service(domains::jobs::JobViews(Box::new(tasks::PendingRuntime)))
         .with_service(links.models())
         .with_service(domains::approvals::SettingsModel(Box::new(
             (*links).clone(),

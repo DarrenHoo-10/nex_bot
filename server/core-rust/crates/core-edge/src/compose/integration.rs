@@ -753,7 +753,7 @@ async fn scenario(db: Database, end: End) {
         ("/api/bots/collaborations", "D23"),
         ("/api/feishu/accounts", "D19"),
         ("/api/finance/channel", "D21"),
-        ("/api/jobs/detail", "D12"),
+        ("/api/jobs/visual", "D12"),
     ] {
         let missing = get(path).bearer_auth(token).send().await.unwrap();
         assert_eq!(missing.status(), 503, "{path}");
@@ -767,6 +767,15 @@ async fn scenario(db: Database, end: End) {
     );
     assert_eq!(
         get("/api/routines/occurrence")
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        get("/api/jobs/detail")
             .bearer_auth(token)
             .send()
             .await

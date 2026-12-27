@@ -156,6 +156,33 @@ impl Pair<'_> {
             ],
         )
         .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/jobs/history?botId=fixture",
+            Value::Null,
+            200,
+            &["/jobs", "/nextOffset"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/jobs/detail?id=missing",
+            Value::Null,
+            400,
+            &["/error"],
+        )
+        .await;
+        self.fields(
+            user,
+            "GET",
+            "/api/jobs/history",
+            Value::Null,
+            400,
+            &["/error"],
+        )
+        .await;
         self.speech(user).await;
         self.devices(user, db, wid).await;
         for path in ["/api/node", "/api/node/reconcile"] {
