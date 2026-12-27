@@ -210,10 +210,11 @@ impl PgWrite {
                 vec![b.pages.remove(i)]
             };
             if whole {
-                let members = removed
+                let mut members = removed
                     .iter()
                     .map(|p| (p.id.as_str(), p.version))
                     .collect::<Vec<_>>();
+                members.sort_unstable();
                 memory
                     .delete_book_pages(self, &b.id, &members, actor, at)
                     .await?;

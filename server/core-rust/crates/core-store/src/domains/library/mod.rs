@@ -89,6 +89,32 @@ impl<M: Send> PgTx<M> {
             return Err(CoreError::Invalid);
         }
         let mut inv = self.load_inventory(input, None).await?;
+        if sqlx::query_scalar::<_, bool>("SELECT to_regclass('app.memory_documents') IS NOT NULL")
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?
+        {
+            // D27's header-only catalog omits retired_pages. Only the
+            // surviving D26 marker authorizes a name reservation.
+            let retired: Vec<(String,Option<String>,String,Option<String>)> = sqlx::query_as(
+                "SELECT m.project_key,to_jsonb(d)->>'book_id',d.title,to_jsonb(d)->>'page_slug'
+                 FROM app.matter_pages m JOIN app.memory_documents d ON (m.wid,m.document_id)=(d.wid,d.id)
+                 WHERE m.wid=$1 AND d.status='deleted'",
+            )
+            .bind(self.context().wid())
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            for (project, book, title, slug) in retired {
+                for value in std::iter::once(title).chain(slug).filter(|s| !s.is_empty()) {
+                    if project.is_empty() {
+                        inv.retired_loose.insert(value);
+                    } else if let Some(book) = &book {
+                        inv.source.retired_pages.insert((book.clone(), value));
+                    }
+                }
+            }
+        }
         inv.unloaded_projects = inv
             .books
             .iter()

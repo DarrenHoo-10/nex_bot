@@ -141,21 +141,10 @@ impl PgWrite {
         }
         self.lock_workflow().await?;
         let w = self.context().wid();
-        // D27 can call this after the source triggers. Do not destroy
-        // the metadata that those triggers just preserved for undo.
-        let permanent: Vec<String> = sqlx::query_scalar(
-            "SELECT unnest($2::text[]) EXCEPT SELECT unnest(app.library_retained_documents($1,$2))",
-        )
-        .bind(w)
-        .bind(ids)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?;
-        if !permanent.is_empty() {
-            for sql in [
-                "DELETE FROM app.library_reading r USING unnest($2::text[]) k
+        for sql in [
+            "DELETE FROM app.library_reading r USING unnest($2::text[]) k
              WHERE r.wid=$1 AND r.source_ref='document:'||k",
-                r#"DELETE FROM app.library_reading r WHERE r.wid=$1 AND r.chapter_id IN (
+            r#"DELETE FROM app.library_reading r WHERE r.wid=$1 AND r.chapter_id IN (
                 SELECT c->>'id' FROM app.library_page_catalog p JOIN unnest($2::text[]) k ON p.document_id=k,
                     LATERAL jsonb_array_elements(p.meta->'chapters') c WHERE p.wid=$1
                 UNION ALL SELECT 'document:'||k FROM unnest($2::text[]) k
@@ -163,17 +152,7 @@ impl PgWrite {
                   '["wiki-page",'||to_json(p.book_id)::text||','||to_json(p.document_id)::text||']','UTF8')),'hex'),32)
                   FROM app.library_page_catalog p JOIN unnest($2::text[]) k ON p.document_id=k WHERE p.wid=$1
              )"#,
-                "DELETE FROM app.matter_pages WHERE wid=$1 AND document_id=ANY($2)",
-            ] {
-                sqlx::query(sql)
-                    .bind(w)
-                    .bind(&permanent)
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
-            }
-        }
-        for sql in [
+            "SELECT app.library_retire_matters($1,$2,true)",
             "DELETE FROM app.kb_links WHERE wid=$1 AND (from_document_id=ANY($2) OR to_document_id=ANY($2))",
             "DELETE FROM app.library_work WHERE wid=$1 AND kind IN ('document','backfill') AND ref=ANY($2)",
         ] {

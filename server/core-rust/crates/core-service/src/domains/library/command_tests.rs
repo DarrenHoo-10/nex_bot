@@ -505,6 +505,44 @@ async fn approved_book_requires_locked_page_set_and_kind() {
             assert!(!denied.ok);
         }
 
+        // The read catalog can still be identical while the rows D27
+        // actually locked have changed. Never call delete on a mismatch.
+        let mut live =
+            m.0.lock()
+                .unwrap()
+                .iter()
+                .map(|(_, p)| (p.id.clone(), p.version))
+                .collect::<Vec<_>>();
+        live.sort_unstable();
+        let mut extra = live.clone();
+        extra.push(("zz-extra".into(), 1));
+        extra.sort_unstable();
+        let mut edited = live.clone();
+        edited[0].1 += 1;
+        for locked in [extra, live[1..].to_vec(), edited] {
+            m.6.lock().unwrap().locked_members = Some(locked);
+            assert_eq!(
+                Commands
+                    .execute(&state, &ctx, &fence, req)
+                    .await
+                    .unwrap()
+                    .error
+                    .as_deref(),
+                Some("审批期间知识库页面清单已变化，已中止删除，请重新发起确认")
+            );
+            assert_eq!(m.0.lock().unwrap().len(), 2);
+            assert_eq!(counts(&db).await, (2, 2, 2));
+        }
+        m.6.lock().unwrap().locked_members = None;
+        m.0.lock().unwrap()[0].1.version += 1;
+        assert!(
+            !Commands
+                .execute(&state, &ctx, &fence, req)
+                .await
+                .unwrap()
+                .ok
+        );
+        m.0.lock().unwrap()[0].1.version -= 1;
         // Keep the same book version, page count and slugs, but exchange
         // one ID while the delete is queued on the workspace lock.
         let mut writer = state.store().unwrap().write(&ctx, &fence).await.unwrap();

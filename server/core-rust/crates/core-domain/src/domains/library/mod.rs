@@ -151,14 +151,15 @@ pub trait MemoryWrite<T>: Sources<T> {
         limit: usize,
     ) -> Reply<'a, Vec<String>>;
     /// Serialize D27 membership changes and lock the active documents before
-    /// taking the deletion snapshot. For a book, include pending/hidden pages
-    /// and hold the parent lock through commit. For a single page, lock by ID.
+    /// taking the deletion snapshot. Reject any hidden or pending member.
+    /// Hold the parent lock through commit for a book. Return all live (id,
+    /// version) pairs in bytewise ID order, or one pair for a single page.
     fn lock_delete_target<'a>(
         &'a self,
         tx: &'a mut T,
         id: &'a str,
         whole_book: bool,
-    ) -> Reply<'a, ()>;
+    ) -> Reply<'a, Vec<(String, i64)>>;
 
     /// Whole-book removal. Lock the parent and check the exact set of
     /// active (id,version) pairs, ownership and pending privacy reviews

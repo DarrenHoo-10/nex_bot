@@ -30,6 +30,31 @@ BEGIN
   RETURN NULL;
 END $$;
 
+-- A deleted matter still reserves its name for automatic writers. The
+-- title and slug stay in D27. Never copy them into this marker. Removal of
+-- the body or the source row destroys even the marker and never creates one.
+CREATE FUNCTION app.library_retire_matters(w uuid, ids text[], reserve_names boolean)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE reserved text[];
+BEGIN
+  IF w IS DISTINCT FROM app.current_wid() THEN RAISE EXCEPTION 'workspace' USING ERRCODE='42501'; END IF;
+  IF reserve_names AND to_regclass('app.memory_documents') IS NOT NULL THEN
+    SELECT array_agg(d.id) INTO reserved FROM app.memory_documents d
+      WHERE d.wid=w AND d.id=ANY(ids) AND d.status='deleted';
+    IF reserved IS NOT NULL THEN
+      UPDATE app.matter_pages p SET aliases_json='[]',open='',ongoing=false,
+        concluded_at=0,turns_json='[]',absorbed_json='[]',auto_version=0,edits_json='{}',updated_at=0
+        FROM unnest(reserved) k WHERE p.wid=w AND p.document_id=k
+        AND (aliases_json,open,ongoing,concluded_at,turns_json,absorbed_json,auto_version,edits_json,updated_at)
+          IS DISTINCT FROM ('[]','',false,0,'[]','[]',0,'{}',0);
+      ids:=ARRAY(SELECT unnest(ids) EXCEPT SELECT unnest(reserved));
+    END IF;
+  END IF;
+  IF cardinality(ids)>0 THEN
+    DELETE FROM app.matter_pages p USING unnest(ids) k WHERE p.wid=w AND p.document_id=k;
+  END IF;
+END $$;
+
 CREATE OR REPLACE FUNCTION app.library_invalidate_batch() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   w uuid := app.current_wid();
@@ -77,7 +102,9 @@ BEGIN
   IF ids IS NULL THEN RETURN NULL; END IF;
 
   IF TG_TABLE_NAME='memory_content' THEN
-    SELECT array_agg(d.id) FILTER (WHERE TG_OP<>'DELETE' AND d.status='active'),
+    SELECT array_agg(d.id) FILTER (WHERE TG_OP<>'DELETE' AND d.status='active'
+           AND EXISTS (SELECT FROM app.memory_content c WHERE c.wid=w
+             AND c.document_id=d.id AND octet_length(c.content)>0)),
            array_agg(d.id ORDER BY d.id),array_agg(to_jsonb(d)->>'book_id' ORDER BY d.id)
       INTO live,book_ids,books
       FROM app.memory_documents d WHERE d.wid=w AND d.id=ANY(ids);
@@ -152,7 +179,7 @@ BEGIN
           FROM unnest(book_ids,previous_books,books) x(k,old_book,new_book)
           WHERE coalesce(old_book,new_book) IS NOT NULL AND k=ANY(retired)
       );
-      DELETE FROM app.matter_pages p USING unnest(retired) k WHERE p.wid=w AND p.document_id=k;
+      PERFORM app.library_retire_matters(w,retired,TG_TABLE_NAME='memory_documents' AND TG_OP='UPDATE');
       DELETE FROM app.kb_links WHERE wid=w
         AND (from_document_id=ANY(retired) OR to_document_id=ANY(retired));
     END IF;

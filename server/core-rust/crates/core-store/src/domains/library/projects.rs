@@ -74,6 +74,18 @@ impl PgWrite {
     ) -> Result<(String, Book)> {
         let (actor, at) = edit;
         let mut b = self.project_book(inv, key, key, mem, at).await?;
+        if actor != "owner"
+            && ["slug", "title"].iter().any(|field| {
+                let value = string(&data[*field]);
+                inv.retired_loose.contains(value)
+                    || inv
+                        .source
+                        .retired_pages
+                        .contains(&(b.id.clone(), value.to_owned()))
+            })
+        {
+            return Err(stale());
+        }
         let op = if let Some(old) = old {
             data["page"] = json!(old.id);
             data["expectedVersion"] = json!(old.version);
@@ -82,17 +94,6 @@ impl PgWrite {
         } else {
             if actor == "owner" {
                 data["slug"] = json!(free_slug(inv, &b, string(&data["slug"])))
-            }
-            if inv
-                .source
-                .retired_pages
-                .contains(&(b.id.clone(), string(&data["slug"]).to_owned()))
-                || inv
-                    .source
-                    .retired_pages
-                    .contains(&(b.id.clone(), string(&data["title"]).to_owned()))
-            {
-                return Err(stale());
             }
             "create-page"
         };

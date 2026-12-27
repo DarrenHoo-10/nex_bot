@@ -21,6 +21,9 @@ pub struct Inventory {
     /// Body-free project headers selected by the read-side organizer plan.
     /// Only books actually used in a write are materialized.
     pub unloaded_projects: HashSet<String>,
+    /// A loose matter has no project boundary. Never include these names
+    /// in the rendered shelf or in material supplied to an organizer.
+    pub retired_loose: HashSet<String>,
     pub merged: HashMap<String, Vec<Value>>,
     pub source: Snapshot,
     pub books: Vec<Book>,

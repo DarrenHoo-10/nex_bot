@@ -126,6 +126,7 @@ struct IndexFixture {
     page_locks: Option<Uuid>,
     blocked_moves: std::collections::HashSet<String>,
     reject_merge: bool,
+    locked_members: Option<Vec<(String, i64)>>,
 }
 
 #[derive(Default, Clone)]
@@ -352,9 +353,28 @@ impl MemoryWrite<PgWrite> for Memory {
             Ok(ids)
         })
     }
-    fn lock_delete_target<'a>(&'a self, tx: &'a mut PgWrite, _: &'a str, _: bool) -> Reply<'a, ()> {
-        // Fixture membership changes use the same workspace workflow lock.
-        Box::pin(async move { tx.lock_workflow().await })
+    fn lock_delete_target<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        whole: bool,
+    ) -> Reply<'a, Vec<(String, i64)>> {
+        Box::pin(async move {
+            tx.lock_workflow().await?;
+            if let Some(locked) = self.6.lock().unwrap().locked_members.clone() {
+                return Ok(locked);
+            }
+            let mut members = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(book, p)| if whole { book == id } else { p.id == id })
+                .map(|(_, p)| (p.id.clone(), p.version))
+                .collect::<Vec<_>>();
+            members.sort_unstable();
+            Ok(members)
+        })
     }
     fn delete_book_pages<'a>(
         &'a self,
@@ -1463,5 +1483,41 @@ mod index_tests;
 #[path = "batch_tests.rs"]
 mod batch_tests;
 
-#[path = "retention_tests.rs"]
-mod retention_tests;
+#[tokio::test]
+async fn deleted_matter_titles_and_slugs_block_automatic_creation_only() {
+    use core_store::domains::library::PageOutcome;
+    isolated(|db|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE app.memory_documents(wid uuid,id text,title text,page_slug text,book_id text,status text,summary text,PRIMARY KEY(wid,id));
+            CREATE TABLE app.memory_content(wid uuid,document_id text,content text,PRIMARY KEY(wid,document_id));
+            SELECT control.protect(t),control.guard(t) FROM unnest(ARRAY['app.memory_documents','app.memory_content']::regclass[]) t;
+            SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+            VALUES(app.current_wid(),'repo','w','local-owner','repo','事项 · repo','','workspace','active',1,1,1,'repo')").await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.memory_documents VALUES
+            (app.current_wid(),'index','目录','index','repo','active',''),
+            (app.current_wid(),'loose','有效事项4','page-3','elsewhere','active',''),(app.current_wid(),'retired','有效事项2','page-1','repo','active','');
+            INSERT INTO app.memory_content SELECT wid,id,'正文' FROM app.memory_documents;
+            INSERT INTO app.matter_pages VALUES(app.current_wid(),'loose','','[]','private',false,1,'[]','[]',1,'{}',1),(app.current_wid(),'retired','repo','[]','private',false,1,'[]','[]',1,'{}',1)").await;
+        sqlx::query("SELECT control.attach_library_sources()").execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,"UPDATE app.memory_documents SET status='deleted' WHERE id<>'index'").await;
+        let m=Memory::default();
+        m.0.lock().unwrap().push(("repo".into(),Page{id:"index".into(),slug:"index".into(),version:1,title:"目录".into(),content:"目录".into(),..Default::default()}));
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        let mut inv=tx.library_projects(&m).await.unwrap();
+        assert!(inv.source.retired_pages.contains(&("repo".into(),"有效事项2".into())));
+        assert!(inv.retired_loose.contains("page-3") && inv.retired_loose.contains("有效事项4"));
+        let batch=work::Batch{project:"repo".into(),turns:vec![json!({"at":123,"turnId":"t","ref":"cli:d:e:s:t","speaker":"user","prompt":"采用试验数据"})]};
+        let pages=(1..=5).map(synthetic_page).collect::<Vec<_>>();
+        let statuses=tx.library_apply_matters(&m,&mut inv,&batch,&HashMap::new(),&pages.iter().collect::<Vec<_>>(),200).await.unwrap();
+        assert_eq!(statuses,[PageOutcome::Rejected,PageOutcome::Rejected,PageOutcome::Rejected,PageOutcome::Rejected,PageOutcome::Applied]);
+        assert_eq!(m.0.lock().unwrap().len(),2);
+        tx.library_memory(&inv,&m,"memory-add",&json!({"project":"repo","text":"有效事项2"}),300).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(m.0.lock().unwrap().iter().any(|(_,p)|p.title=="有效事项2"));
+    }).await
+}

@@ -22,11 +22,19 @@ fn done(text: String, data: Value) -> CommandReply {
         error: None,
     }
 }
-fn book_snapshot(book: &Book) -> String {
-    let mut ids = book.pages.iter().map(|p| &p.id).collect::<Vec<_>>();
-    ids.sort_unstable();
-    // Keep the opaque confirmation bounded even for a ten-thousand-page book.
-    json!({"kind":"book","pageIdsHash":hash(&json!(ids).to_string())}).to_string()
+fn members(book: &Book) -> Vec<(String, i64)> {
+    let mut members = book
+        .pages
+        .iter()
+        .map(|p| (p.id.clone(), p.version))
+        .collect::<Vec<_>>();
+    members.sort_unstable();
+    members
+}
+fn book_snapshot(pages: &[(String, i64)]) -> String {
+    // The approval stays bounded even for ten thousand pages. Bind each
+    // version to its ID so a content-only edit also invalidates approval.
+    json!({"kind":"book","pageIdsHash":hash(&json!(pages).to_string())}).to_string()
 }
 fn snapshot(b: &Book, key: &str) -> Result<Preview> {
     if b.scope != "workspace" {
@@ -51,7 +59,7 @@ fn snapshot(b: &Book, key: &str) -> Result<Preview> {
         };
         Ok(Preview {
             id: b.id.clone(),
-            snapshot: Some(book_snapshot(b)),
+            snapshot: Some(book_snapshot(&members(b))),
             version: b.version,
             summary: format!("删除知识库「{}」", b.title),
             detail: format!(
@@ -392,23 +400,24 @@ pub(super) async fn mutate(
         if whole {
             tx.library_lock_delete_book(approval.id).await?;
         }
-        svc.memory
+        let locked = svc
+            .memory
             .lock_delete_target(tx, approval.id, whole)
             .await?;
-        Some(approval)
+        Some((approval, locked))
     } else {
         None
     };
     // A whole-book delete only needs authorized row identities and
     // versions. Never read every page body while holding the parent lock.
-    let source = if deletion.is_some_and(|a| a.snapshot.is_some()) {
+    let source = if deletion.as_ref().is_some_and(|(a, _)| a.snapshot.is_some()) {
         svc.memory.catalog(tx).await?
     } else {
         svc.memory.snapshot(tx).await?
     };
     let current = tx.library_inventory(source, &svc.cipher).await?;
     let mut deleted = None;
-    if let Some(approval) = deletion {
+    if let Some((approval, locked)) = deletion {
         // Resolve the original arguments against the locked snapshot. Never
         // allow a rebound slug or a change of target kind to authorize a delete.
         let changed = || {
@@ -453,13 +462,16 @@ pub(super) async fn mutate(
                 "该知识库存在待删除复核中的页面，已中止整书删除，请在复核完成后重试",
             ));
         }
-        if let Some(snapshot) = approval.snapshot
-            && snapshot != book_snapshot(b)
+        if let Some(snapshot) = approval.snapshot {
+            if snapshot != book_snapshot(&locked) || locked != members(b) {
+                return Err(error(
+                    409,
+                    "审批期间知识库页面清单已变化，已中止删除，请重新发起确认",
+                ));
+            }
+        } else if locked.len() != 1 || locked[0].0 != approval.id || locked[0].1 != approval.version
         {
-            return Err(error(
-                409,
-                "审批期间知识库页面清单已变化，已中止删除，请重新发起确认",
-            ));
+            return Err(changed());
         }
         body["book"] = json!(b.id);
         body["targetKind"] = json!(if b.legacy { "legacy_doc" } else { "book" });
