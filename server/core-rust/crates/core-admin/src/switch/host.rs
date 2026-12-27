@@ -234,6 +234,8 @@ impl Local<'_> {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        let attempt = if verb == "status" { None } else { s.attempt };
+        let log = crate::site::diagnostics::attempt_log(self.root, attempt)?;
         let mut child = command
             .args([verb, step.as_str().ok_or(Failure::InvalidConfig)?])
             .env_clear()
@@ -246,7 +248,7 @@ impl Local<'_> {
             .spawn()
             .map_err(|_| Failure::Process)?;
         let diagnostics = child.stderr.take().ok_or(Failure::Process)?;
-        std::thread::spawn(move || crate::site::diagnostics::forward(diagnostics));
+        let mut trace = crate::site::diagnostics::HookLog::start(diagnostics, log);
         let timeout = hook_timeout(
             verb,
             s,
@@ -309,7 +311,9 @@ impl Local<'_> {
         if n.map_err(|_| fail("pipe"))? > 16 * 1024 * 1024 {
             return Err(fail("oversize"));
         }
-        serde_json::from_slice(&data).map_err(|_| fail("json"))
+        let result = serde_json::from_slice(&data).map_err(|_| fail("json"))?;
+        trace.complete(&data);
+        Ok(result)
     }
 }
 fn terminate(process: &mut std::process::Child) {

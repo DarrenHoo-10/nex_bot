@@ -1608,6 +1608,7 @@ fn online_bad_log_reports_must_match_and_must_respect_both_pg_floors() {
     fs::write(x.log.path(s.cut_id, None), [1, 2]).unwrap();
     until(StartNode, &x, &mut n, &mut j, &mut s);
     assert_eq!(s.log_issues["edge"].issue, "corrupt");
+    assert_eq!(Journal::read(&x.root).unwrap().log_issues, s.log_issues);
     assert!(return_check::warnings(&s.log_issues)[0].contains("起点未知"));
     let copy = s.candidate_dir(&x.root.join(s.cut_id.to_string())).unwrap();
     let inputs = return_check::inputs(&s, &x.log, None).unwrap();

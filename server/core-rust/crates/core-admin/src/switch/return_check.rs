@@ -242,10 +242,22 @@ pub(crate) fn warnings(issues: &Issues) -> Vec<String> {
             let time = if issue.untrusted_from_ms == 0 {
                 "起点未知".to_owned()
             } else {
-                format!("从 {} 毫秒起不可信", issue.untrusted_from_ms)
+                match time::OffsetDateTime::from_unix_timestamp_nanos(
+                    i128::from(issue.untrusted_from_ms) * 1_000_000,
+                ) {
+                    Ok(at) => format!(
+                        "从 {} {:02}:{:02}:{:02}.{:03} UTC 起的记录不可信",
+                        at.date(),
+                        at.hour(),
+                        at.minute(),
+                        at.second(),
+                        at.millisecond()
+                    ),
+                    Err(_) => "起点时间无效".to_owned(),
+                }
             };
             format!(
-                "{area}保护日志{reason}，保留 {} 条，{time}。请核对期间的退出与删除。",
+                "{area}保护日志{reason}，已保留 {} 条，{time}，请核对期间的退出登录和删除操作。",
                 issue.retained
             )
         })
@@ -338,4 +350,18 @@ pub(crate) fn verified(
         return Err(Failure::Ledger);
     }
     Ok((candidate, original, expected.ok_or(Failure::Ledger)?))
+}
+
+#[test]
+fn warning_includes_scope_count_and_unambiguous_time() {
+    let issue = LogIssue {
+        issue: "incomplete".into(),
+        retained: 7,
+        untrusted_from_ms: 1_700_000_000_123,
+    };
+    let notes = warnings(&Issues::from([("workspace".to_string(), issue)]));
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("主区保护日志不完整，已保留 7 条"));
+    assert!(notes[0].contains("2023-11-14 22:13:20.123 UTC"));
+    assert!(warnings(&Issues::new()).is_empty());
 }

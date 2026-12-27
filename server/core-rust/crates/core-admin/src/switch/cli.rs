@@ -320,6 +320,7 @@ fn status(host: &Local<'_>, s: &State) -> Option<Health> {
         "disk":capacity,"daily":latest,"backup_ms":s.backup_ms,"emergency":s.emergency,
         "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.needs_preservation(),"database_attempted":s.database_attempted,"target_database":(s.database_attempted || s.database_oid.is_some()).then(||target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),"log_issues":s.log_issues,"warnings":return_check::warnings(&s.log_issues),
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
+        "attempt_log":crate::site::diagnostics::current_log(host.root,s.attempt),
         "primary_window_ms":s.stopped_ms.map(|t|s.work_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t)),
         "public_window_ms":s.stopped_ms.map(|t|s.public_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t))})
     );
@@ -661,6 +662,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         "{}",
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"traffic":health.map(|h|h.traffic),
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
+        "attempt_log":crate::site::diagnostics::current_log(&root,s.attempt),
         "recorded_route":s.traffic(),"error":result.err().or(health_error),"next_step":s.next,
         "pg_preservation_pending":s.needs_preservation(),"database_attempted":s.database_attempted,"target_database":(s.database_attempted || s.database_oid.is_some()).then(||target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),"log_issues":s.log_issues,"warnings":return_check::warnings(&s.log_issues),
         "guidance":recovery_help(&root,&s,result.err().or(health_error)),"cleaner_logs":crate::site::diagnostics::paths(&root,s.cut_id),"exit":code})
