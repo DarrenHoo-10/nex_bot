@@ -1,5 +1,7 @@
 //! Project every requested section on the caller's snapshot. No second store read.
 use super::*;
+#[path = "sync_state/overview.rs"]
+mod overview;
 #[path = "sync_state/preview.rs"]
 mod preview;
 #[path = "sync_state/roster.rs"]
@@ -13,6 +15,7 @@ pub(super) struct Live {
     gateway: Weak<Gateway>,
     workspace: String,
     vault: Arc<VaultKey>,
+    connectors: Option<Arc<domains::connectors::Connectors>>,
 }
 
 pub(in crate::compose) fn install(
@@ -26,6 +29,7 @@ pub(in crate::compose) fn install(
         workspace: workspace.to_owned(),
         gateway: Arc::downgrade(&state.service::<Gateway>()?),
         vault: state.service()?,
+        connectors: state.optional_service(),
     };
     links.live.set(live).map_err(|_| CoreError::Internal)?;
     Ok(state)
@@ -49,7 +53,7 @@ async fn read(
     selection: &sync::Selection,
     client: &sync::Client,
     section: sync::Section,
-    _cipher: &WorkspaceCipher,
+    cipher: &WorkspaceCipher,
     live: &Live,
 ) -> Result<Value> {
     use sync::Section::*;
@@ -70,11 +74,11 @@ async fn read(
         Journal => json!({"journal":tx.state_journal().await?}),
         Roster => roster::roster(tx, selection.view == sync::View::Workspace, live).await?,
         Models => tx.state_models().await?.0,
-        Overview => return Err(missing("D03 state / D19 D20 D25 overview")),
+        Overview => overview::overview(tx, cipher, live).await?,
         Owner => return Err(missing("D03 state / D02 owner")),
         Tasks => json!({"tasks":tx.state_tasks().await?}),
         Chat => chat(tx, selection).await?,
-        Settings => return Err(missing("D03 state / D17 connectors")),
+        Settings => overview::settings(tx, live).await?,
     })
 }
 

@@ -132,6 +132,18 @@ impl PgRead {
         if !svc.port.session(self, &session.0, session.1).await? {
             return Err(CoreError::Unauthorized);
         }
+        self.monitor_views().await
+    }
+
+    pub async fn state_connector_monitors(&mut self) -> Result<Value> {
+        let (id, version) = subject(self)?;
+        if !self.check_projection(&id, version, false).await? {
+            return Err(CoreError::Unauthorized);
+        }
+        self.monitor_views().await
+    }
+
+    async fn monitor_views(&mut self) -> Result<Value> {
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(m) FROM
             (SELECT id,connector_id,bot_id,name,repos_json,ci_mode,muted_repos_json,ignore_branches_json,delivery,enabled,interval_seconds,
             secret_enc IS NOT NULL AS has_secret,last_run_at,last_error,version,created_at,legacy_seq

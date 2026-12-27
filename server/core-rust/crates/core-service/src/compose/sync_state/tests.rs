@@ -29,6 +29,7 @@ async fn project(tx: &mut PgRead, section: sync::Section, query: Query) -> Value
         &Live {
             gateway: Weak::new(),
             workspace: "personal".into(),
+            connectors: None,
             vault: Arc::new(VaultKey::from_root(&[17; 32], None).unwrap()),
         },
     )
@@ -165,4 +166,37 @@ async fn roster_and_models_use_the_same_active_bots() {
         assert_eq!(models["modelStatus"],json!({"b":{"ready":false,"reason":"no_provider"}}));
         assert!(models.get("config").is_none());
     }).await;
+}
+
+const LOGIN:&str="INSERT INTO app.memberships(wid,workspace_id,user_id,status) VALUES(app.current_wid(),'personal','local-owner','active');
+ INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
+ VALUES(app.current_wid(),'owner','personal','local-owner','native-v1',9000000000000,1);";
+#[tokio::test]
+async fn overview_and_settings_expose_public_fields_only() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = context(db.wid, Principal::User("local-owner".into())).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &SEED.replace("'fixture'", "'local-owner'"),
+        )
+        .await;
+        db.seed(&store, &ctx, &fence, LOGIN).await;
+        let mut tx = store.read(&ctx).await.unwrap();
+        let head = project(&mut tx, Overview, Query::default()).await;
+        assert_eq!(head["workspaceAdmin"], true);
+        assert_eq!(head["node"]["hosted"], true);
+        assert_eq!(
+            head["cliAgents"],
+            json!({"running":0,"waiting":0,"needsYou":0,"paused":false})
+        );
+        let settings = project(&mut tx, Settings, Query::default()).await;
+        assert_eq!(settings["devices"], json!([]));
+        assert_eq!(settings["connectorMonitors"], json!([]));
+        assert_eq!(settings["connectorCatalog"][1]["id"], "github");
+    })
+    .await;
 }

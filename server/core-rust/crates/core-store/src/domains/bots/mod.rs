@@ -3,6 +3,7 @@
 #[cfg(feature = "test-support")]
 pub mod fixture;
 mod lifecycle;
+mod directory;
 #[cfg(feature = "test-support")]
 pub const CLEANUP_REMAINS: &str = lifecycle::CLEANUP_REMAINS;
 pub use lifecycle::{Cleaners, PreviewHistory, Work};
