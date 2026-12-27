@@ -297,10 +297,25 @@ pub enum Admission {
     Busy,
     Failed,
 }
-/// All operations are local to the same PgWrite. Publish external notifications only via outbox.
-pub trait Runtime<T>: Send + Sync {
+pub trait Reader<T>: Send + Sync {
     fn bot<'a>(&'a self, tx: &'a mut T, bot: &'a str) -> Pending<'a, Bot>;
     fn joined<'a>(&'a self, tx: &'a mut T, group: &'a str, bot: &'a str) -> Pending<'a, i64>;
+}
+/// D23 supplies still-open needs_user rows under the workflow lock. The "transfer"
+/// callback applies the returned answer references and withdraws old screenshots.
+pub struct PendingAnswer {
+    pub id: String,
+    pub bot: String,
+    pub message: String,
+    pub answer: String,
+}
+/// All operations are local to the same PgWrite. Publish external notifications only via outbox.
+pub trait Runtime<T>: Reader<T> {
+    fn pending_answers<'a>(
+        &'a self,
+        tx: &'a mut T,
+        group: &'a str,
+    ) -> Pending<'a, Vec<PendingAnswer>>;
     fn membership<'a>(
         &'a self,
         tx: &'a mut T,

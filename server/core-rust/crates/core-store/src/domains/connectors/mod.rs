@@ -1,7 +1,7 @@
 use crate::{
     ReadTx, WriteTx,
     events::{Effect, EffectKey},
-    postgres::{Attempt, Outcome, PgWrite, db_error},
+    postgres::{Attempt, Outcome, PgRead, PgTx, PgWrite, db_error},
 };
 use core_domain::{
     CoreError, Result,
@@ -22,9 +22,47 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 mod mail;
 mod monitors;
+pub use monitors::HookAnswer;
 mod oauth;
 mod work;
-type Port = dyn Runtime<PgWrite>;
+pub use work::ConnectorResult;
+/// The sender and API use both kinds of transaction. Only writes may
+/// lock the identity projection; read checks share the caller's snapshot.
+pub trait ConnectorPort: Runtime<PgWrite> + SessionCheck<PgRead> {}
+impl<T: Runtime<PgWrite> + SessionCheck<PgRead>> ConnectorPort for T {}
+type Port = dyn ConnectorPort;
+impl SessionCheck<PgRead> for Services<'_> {
+    fn check_session<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        id: &'a str,
+        version: i64,
+    ) -> core_domain::domains::todos::Pending<'a, bool> {
+        self.port.check_session(tx, id, version)
+    }
+}
+impl SessionCheck<PgWrite> for Services<'_> {
+    fn check_session<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        id: &'a str,
+        version: i64,
+    ) -> core_domain::domains::todos::Pending<'a, bool> {
+        self.port.session(tx, id, version)
+    }
+}
+impl<T: crate::domains::identity::ConnectorEvents> SessionCheck<PgRead>
+    for crate::domains::identity::ConnectorLinks<T>
+{
+    fn check_session<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        id: &'a str,
+        version: i64,
+    ) -> core_domain::domains::todos::Pending<'a, bool> {
+        Box::pin(tx.check_projection(id, version, false))
+    }
+}
 pub struct Services<'a> {
     pub port: &'a Port,
     pub key: &'a VaultKey,
@@ -33,14 +71,14 @@ pub struct Services<'a> {
 fn id() -> String {
     Uuid::new_v4().to_string()
 }
-fn subject(tx: &PgWrite) -> Result<(String, i64)> {
+fn subject<M: Send>(tx: &PgTx<M>) -> Result<(String, i64)> {
     let s = owner(tx.context())?;
     Ok((
         s.id.clone(),
         i64::try_from(s.version).map_err(|_| CoreError::Unauthorized)?,
     ))
 }
-fn job(tx: &PgWrite) -> Result<()> {
+fn job<M: Send>(tx: &PgTx<M>) -> Result<()> {
     if !matches!(tx.context().principal(), Principal::Job(_)) {
         return Err(CoreError::Forbidden);
     }
@@ -48,6 +86,13 @@ fn job(tx: &PgWrite) -> Result<()> {
 }
 fn stamp(r: &Value) -> String {
     sha(r["credential"].as_str().unwrap_or(""))
+}
+fn refreshable(provider: &str, credentials: &Value) -> bool {
+    provider == "gmail"
+        || provider == "github"
+            && credentials["refreshToken"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
 }
 fn secret(svc: &Services<'_>, row: &Value, now: i64) -> Result<Value> {
     let p = get(row, "provider")?;
@@ -67,24 +112,65 @@ fn secret(svc: &Services<'_>, row: &Value, now: i64) -> Result<Value> {
 impl PgWrite {
     async fn connector_lock(&mut self) -> Result<i64> {
         self.lock_workflow().await?;
+        self.connector_now().await
+    }
+}
+impl<M: Send> PgTx<M> {
+    async fn connector_now(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
             .map_err(db_error)
     }
+}
+impl PgWrite {
     async fn connector(&mut self, id: &str) -> Result<Value> {
         sqlx::query_scalar("SELECT to_jsonb(c) FROM app.personal_connectors c WHERE wid=$1 AND id=$2 AND kind NOT IN ('feishu','wecom') FOR UPDATE")
  .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid("连接器不存在"))
     }
 }
 impl<M: Send> crate::postgres::PgTx<M> {
+    /// Verify the target before doing DNS I/O outside the transaction.
+    pub async fn connector_needs_dns(&mut self, data: &Value) -> Result<bool> {
+        owner(self.context())?;
+        let previous = if data["id"].is_null() || data["id"] == "" {
+            None
+        } else {
+            Some(
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT provider,kind FROM app.personal_connectors
+                WHERE wid=$1 AND id=$2 AND kind NOT IN ('wecom','feishu')",
+                )
+                .bind(self.context().wid())
+                .bind(text(&data["id"], 100)?)
+                .fetch_optional(self.connection())
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| invalid("连接器不存在"))?,
+            )
+        };
+        if let Some((provider, kind)) = previous {
+            return Ok(kind != "stock-finance"
+                && provider == "mcp"
+                && data["provider"] != "github");
+        }
+        Ok(data["provider"] != "github")
+    }
     pub async fn connectors(&mut self) -> Result<Vec<Value>> {
         owner(self.context())?;
-        let rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'kind','mcp','provider',provider,'account',account,'name',name,'url',url,'transport',transport,
+        let mut rows:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'kind','mcp','provider',provider,'account',account,'name',name,'url',url,'transport',transport,
  'enabled',enabled=1,'version',version,'hasToken',credential IS NOT NULL,'tools',tools_json::jsonb,'checkedAt',checked_at,
- 'error',CASE WHEN nullif(error,'') IS NOT NULL THEN '连接失败，请稍后重试' END,'grants','[]'::jsonb)
+ 'error',nullif(error,''),'grants','[]'::jsonb)
  FROM app.personal_connectors WHERE wid=$1 AND kind NOT IN ('wecom','feishu') ORDER BY created_at,id")
  .bind(self.context().wid()).fetch_all(self.connection()).await.map_err(db_error)?;
+        for item in &mut rows {
+            if let Some(error) = item["error"].as_str() {
+                item["error"] = json!(core_domain::error::public_failure_text(
+                    error,
+                    "连接失败，请稍后重试"
+                ));
+            }
+        }
         Ok(rows)
     }
 }
@@ -103,15 +189,9 @@ impl PgWrite {
         }
         match action {
             "oauth/start" => return self.connector_begin(svc, v, session, now).await,
-            "oauth/cancel" | "oauth/status" => {
+            "oauth/cancel" => {
                 return self
-                    .connector_status(
-                        svc,
-                        text(&v["id"], 100)?,
-                        session,
-                        action.ends_with("cancel"),
-                        now,
-                    )
+                    .connector_cancel(svc, text(&v["id"], 100)?, session, now)
                     .await
                     .map(Answer::Done);
             }
@@ -136,21 +216,28 @@ impl PgWrite {
                 sqlx::query("UPDATE app.personal_connectors SET enabled=$3,version=version+1 WHERE wid=$1 AND id=$2").bind(wid).bind(id).bind(i64::from(on)).execute(self.connection()).await.map_err(db_error)?;
             }
             "delete" => {
-                let pending = if p != "mcp" && row["credential"].is_string() {
-                    let data = json!({"credential":secret(svc,&row,now)?,"account":row["account"]});
-                    Some(
-                        self.queue_connector(
-                            svc,
-                            work::Intent::connector("revoke", &row, &data)?,
-                            now,
-                        )
-                        .await?,
-                    )
-                } else {
-                    None
-                };
+                self.close_unknown_work(svc, id, None).await?;
+                let mut reply = None;
+                if p != "mcp" && row["credential"].is_string() {
+                    // Damaged or legacy credentials cannot prevent local disconnection.
+                    reply = Some(match secret(svc, &row, now) {
+                        Ok(credential) => {
+                            let data = json!({"credential":credential,"account":row["account"]});
+                            Answer::Pending(
+                                self.queue_connector(
+                                    svc,
+                                    work::Intent::connector("revoke", &row, &data)?,
+                                    now,
+                                )
+                                .await?,
+                            )
+                        }
+                        Err(_) => Answer::Done(warning(p)),
+                    });
+                }
                 let monitors:Vec<String>=sqlx::query_scalar("SELECT id FROM app.personal_connector_monitors WHERE wid=$1 AND connector_id=$2").bind(wid).bind(id).fetch_all(self.connection()).await.map_err(db_error)?;
                 for m in monitors {
+                    self.close_unknown_work(svc, &m, Some("scan")).await?;
                     svc.port
                         .route(self, RouteChange::Monitor(&m, false))
                         .await?
@@ -161,8 +248,8 @@ impl PgWrite {
                     .execute(self.connection())
                     .await
                     .map_err(db_error)?;
-                if let Some(pending) = pending {
-                    return Ok(Answer::Pending(pending));
+                if let Some(answer) = reply {
+                    return Ok(answer);
                 }
             }
             "test" | "test-refreshed" => {
@@ -175,7 +262,7 @@ impl PgWrite {
                 }
                 let c = secret(svc, &row, now)?;
                 if action == "test"
-                    && p == "gmail"
+                    && refreshable(p, &c)
                     && c["expiresAt"].as_i64().is_none_or(|t| t <= now + 60000)
                 {
                     return self

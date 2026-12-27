@@ -1075,14 +1075,10 @@ async fn preflight_never_records_an_apns_failure() {
     isolated(run).await
 }
 
-async fn open_sse(
+async fn sse_app(
     db: &core_store::postgres::fixture::Database,
     access: Option<Arc<dyn Access>>,
-) -> (
-    core_store::postgres::PgStore,
-    Arc<Sync>,
-    axum::body::BodyDataStream,
-) {
+) -> (core_store::postgres::PgStore, Arc<Sync>, AppState) {
     let (ctx, _) = workspace(db.wid, 1);
     let store = db.store().await;
     let fence = ctx.claim(&store, &call()).await.unwrap();
@@ -1108,6 +1104,10 @@ async fn open_sse(
     )
     .with_service(service);
     let sync = app.service::<Sync>().unwrap();
+    (store, sync, app)
+}
+
+async fn sse_frames(app: AppState) -> axum::body::BodyDataStream {
     let response = http::router(&[ROUTES], app)
         .oneshot(
             Request::get("/api/events?bot=b&incremental=1")
@@ -1117,7 +1117,19 @@ async fn open_sse(
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
-    let mut frames = response.into_body().into_data_stream();
+    response.into_body().into_data_stream()
+}
+
+async fn open_sse(
+    db: &core_store::postgres::fixture::Database,
+    access: Option<Arc<dyn Access>>,
+) -> (
+    core_store::postgres::PgStore,
+    Arc<Sync>,
+    axum::body::BodyDataStream,
+) {
+    let (store, sync, app) = sse_app(db, access).await;
+    let mut frames = sse_frames(app).await;
     assert!(frames.next().await.unwrap().unwrap().starts_with(b"id: "));
     (store, sync, frames)
 }
@@ -1160,6 +1172,7 @@ async fn sse_heartbeat_precedes_stale_delta_even_before_timer_driver_runs() {
 struct AccessProbe {
     checks: AtomicUsize,
     retry: tokio::sync::Notify,
+    pause: Option<(usize, Arc<tokio::sync::Barrier>)>,
     responses: Vec<core_domain::Result<()>>,
 }
 impl Access for AccessProbe {
@@ -1180,9 +1193,69 @@ impl Access for AccessProbe {
             {
                 result.clone()?;
             }
+            if let Some((at, barrier)) = &self.pause
+                && n == *at
+            {
+                // The old version passed. Hold its reply until rotation and redelivery.
+                barrier.wait().await;
+                barrier.wait().await;
+            }
             Ok(client())
         })
     }
+}
+
+async fn rotate_during_verification(db: core_store::postgres::fixture::Database, refresh: bool) {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut responses = vec![Ok(()); usize::from(refresh)];
+    responses.push(Err(CoreError::Unauthorized));
+    let access = Arc::new(AccessProbe {
+        pause: Some((usize::from(refresh), barrier.clone())),
+        responses,
+        ..Default::default()
+    });
+    let (_store, sync, app) = sse_app(&db, Some(access.clone())).await;
+    let read = async {
+        let mut frames = sse_frames(app).await;
+        let mut change = frames.next().await.unwrap().unwrap();
+        if refresh {
+            sync.streams.notify_change(db.wid);
+            change = frames.next().await.unwrap().unwrap();
+        }
+        let revoked = frames.next().await.unwrap().unwrap();
+        assert_eq!(&revoked[..], b"event: revoked\ndata: {}\n\n");
+        assert!(frames.next().await.is_none());
+        let data = std::str::from_utf8(&change)
+            .unwrap()
+            .split_once("data: ")
+            .unwrap()
+            .1;
+        let snapshot: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(snapshot["revision"], usize::from(refresh));
+        assert_eq!(
+            access.checks.load(Ordering::SeqCst),
+            2 + usize::from(refresh)
+        );
+    };
+    let rotate = async {
+        barrier.wait().await;
+        sync.streams.notify_change(db.wid);
+        sync.streams.notify_change(db.wid);
+        barrier.wait().await;
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(read, rotate) })
+        .await
+        .expect("rotation did not wake the session before the heartbeat");
+}
+
+#[tokio::test]
+async fn sse_rotation_during_open_rechecks_before_heartbeat() {
+    isolated(|db| rotate_during_verification(db, false)).await;
+}
+
+#[tokio::test]
+async fn sse_rotation_during_refresh_rechecks_before_heartbeat() {
+    isolated(|db| rotate_during_verification(db, true)).await;
 }
 
 #[tokio::test]
@@ -1223,8 +1296,6 @@ async fn sse_temporary_pg_lock_rechecks_before_refresh() {
 async fn sse_retries_same_packet_but_never_sends_after_denial() {
     async fn run(db: core_store::postgres::fixture::Database) {
         let access = Arc::new(AccessProbe {
-            checks: AtomicUsize::new(0),
-            retry: Default::default(),
             responses: vec![
                 Err(CoreError::Busy),
                 Err(CoreError::Timeout),
@@ -1232,6 +1303,7 @@ async fn sse_retries_same_packet_but_never_sends_after_denial() {
                 Err(CoreError::Internal),
                 Err(CoreError::Forbidden),
             ],
+            ..Default::default()
         });
         let (_, sync, mut frames) = open_sse(&db, Some(access.clone())).await;
         let delta = |offset| {
