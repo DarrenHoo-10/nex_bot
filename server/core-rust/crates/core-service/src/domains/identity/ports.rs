@@ -69,8 +69,9 @@ impl core_domain::domains::models::SessionCheck for WorkspaceAuth {
     fn recheck_job<'a>(
         &'a self,
         ctx: &'a WorkspaceContext,
-        session: Option<(&'a str, i64)>,
+        auth: &'a core_domain::domains::models::ImageAuth,
     ) -> Pending<'a, ()> {
+        use core_domain::domains::models::ImageAuth;
         Box::pin(async move {
             if !matches!(ctx.principal(), Principal::Job(name) if name == "workspace") {
                 return core_domain::domains::models::SessionCheck::recheck(self, ctx).await;
@@ -78,16 +79,34 @@ impl core_domain::domains::models::SessionCheck for WorkspaceAuth {
             if ctx.wid() != self.wid || ctx.cut_epoch() != self.epoch {
                 return Err(CoreError::Forbidden);
             }
-            if let Some((id, version)) = session {
+            let (sessions, channel_fallback) = match auth {
+                ImageAuth::User => {
+                    return core_domain::domains::models::SessionCheck::recheck(self, ctx).await;
+                }
+                ImageAuth::Channel => return Ok(()),
+                ImageAuth::Sessions(list) => (list.as_slice(), false),
+                ImageAuth::SessionsOrChannel(list) => (list.as_slice(), true),
+            };
+            let mut transient = None;
+            for (id, version) in sessions {
                 let call = Call {
                     deadline: Instant::now() + Duration::from_millis(TTL as u64),
                     cancel: tokio_util::sync::CancellationToken::new(),
                 };
-                if !self.active_session(ctx, id, version, &call).await? {
-                    return Err(CoreError::Unauthorized);
+                match self.active_session(ctx, id, *version, &call).await {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        if transient.is_none() {
+                            transient = Some(e);
+                        }
+                    }
                 }
             }
-            Ok(())
+            if channel_fallback {
+                return Ok(());
+            }
+            Err(transient.unwrap_or(CoreError::Unauthorized))
         })
     }
 }

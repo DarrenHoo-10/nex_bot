@@ -68,16 +68,32 @@ pub fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+/// Remote verification requirement for an `image.generate` call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageAuth {
+    /// Direct owner user request; `recheck_job` delegates to standard `recheck(ctx)`.
+    User,
+    /// Workspace job acting under one or more candidate `native-v1` owner
+    /// `(session_id, version)` sessions; `recheck_job` verifies with G that at
+    /// least one candidate is live and fails closed (`Unauthorized`) if none are.
+    Sessions(Vec<(String, i64)>),
+    /// Same as [`Self::Sessions`], with a verified managed channel fallback
+    /// (matching legacy `identity.ts:985-986`).
+    SessionsOrChannel(Vec<(String, i64)>),
+    /// Explicitly authorized by a bound/managed channel (WeCom or Feishu) whose
+    /// live binding was verified in W.
+    Channel,
+}
 /// Only this operation may contact G. The caller must first release the database snapshot.
 pub trait SessionCheck: Send + Sync {
     fn recheck<'a>(&'a self, ctx: &'a crate::access::WorkspaceContext) -> Pending<'a, ()>;
-    /// Confirms a workspace job caller's task-bound session (`Some((id, version))`)
-    /// or workspace/epoch binding for verified non-session tasks (`None`).
+    /// Confirms a workspace job caller's task-bound `native-v1` session(s) on G,
+    /// or a verified bound/managed channel authorization.
     /// Non-job callers always fall back to standard user `recheck`.
     fn recheck_job<'a>(
         &'a self,
         ctx: &'a crate::access::WorkspaceContext,
-        _session: Option<(&'a str, i64)>,
+        _auth: &'a ImageAuth,
     ) -> Pending<'a, ()> {
         self.recheck(ctx)
     }
@@ -89,22 +105,22 @@ pub trait Links<W, R>: Send + Sync {
     fn recheck_image<'a>(
         &'a self,
         ctx: &'a crate::access::WorkspaceContext,
-        _session: Option<(&'a str, i64)>,
+        _auth: &'a ImageAuth,
     ) -> Pending<'a, ()> {
         self.recheck(ctx)
     }
     /// Repeat the same session and scope checks in a read-only snapshot, without row locks.
     fn authorize_read<'a>(&'a self, tx: &'a mut R, bot: Option<&'a str>) -> Pending<'a, Account>;
     fn authorize<'a>(&'a self, tx: &'a mut W, bot: Option<&'a str>) -> Pending<'a, Account>;
-    /// Authorizes an `image.generate` read for `operation`, optionally returning a
-    /// task-bound `(session_id, version)` for G recheck when called by a workspace job.
+    /// Authorizes an `image.generate` read for `operation`, returning the remote
+    /// verification requirement for G recheck when called by a workspace job.
     fn authorize_image_read<'a>(
         &'a self,
         tx: &'a mut R,
         _operation: &'a str,
-    ) -> Pending<'a, (Account, Option<(String, i64)>)> {
+    ) -> Pending<'a, (Account, ImageAuth)> {
         let fut = self.authorize_read(tx, None);
-        Box::pin(async move { Ok((fut.await?, None)) })
+        Box::pin(async move { Ok((fut.await?, ImageAuth::User)) })
     }
     /// Authorizes an `image.generate` write/save for `operation` and `bot`.
     fn authorize_image<'a>(
@@ -112,9 +128,9 @@ pub trait Links<W, R>: Send + Sync {
         tx: &'a mut W,
         _operation: &'a str,
         bot: &'a str,
-    ) -> Pending<'a, (Account, Option<(String, i64)>)> {
+    ) -> Pending<'a, (Account, ImageAuth)> {
         let fut = self.authorize(tx, Some(bot));
-        Box::pin(async move { Ok((fut.await?, None)) })
+        Box::pin(async move { Ok((fut.await?, ImageAuth::User)) })
     }
     fn running<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, bool>;
     /// D06: None as old assigns active, unbound, non-external bots.

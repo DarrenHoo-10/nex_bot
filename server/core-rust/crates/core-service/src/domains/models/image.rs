@@ -60,7 +60,7 @@ impl Models {
             models: self,
         };
         let mut tx = store.read(ctx).await?;
-        let (account, session) = self.links.authorize_image_read(&mut tx, operation).await?;
+        let (account, auth) = self.links.authorize_image_read(&mut tx, operation).await?;
         let book = tx.selection_book(None).await?;
         let (c, id, model) = select(&book, args.get("modelId"))?;
         let before = stamp(c);
@@ -96,17 +96,16 @@ impl Models {
             .build()
             .map_err(|_| fail("无法连接生图服务"))?;
         drop(secret);
-        let check_session = session.as_ref().map(|(id, v)| (id.as_str(), *v));
-        request.recheck_image(check_session).await?;
+        request.recheck_image(&auth).await?;
         let mut tx = request.write().await?;
         tx.lock_workflow().await?;
         let task = self.links.image_task(&mut tx, operation).await?;
         let target = tx.image_target(task).await?;
-        let (write_account, write_session) = self
+        let (write_account, write_auth) = self
             .links
             .authorize_image(&mut tx, operation, &target.bot)
             .await?;
-        if write_account != account || write_session != session {
+        if write_account != account || write_auth != auth {
             return Err(CoreError::Conflict);
         }
         let current = tx.selection_book(None).await?;
@@ -154,7 +153,7 @@ impl Models {
             mime: image.mime,
             bytes: &image.bytes,
         };
-        if let Err(error) = request.recheck_image(check_session).await {
+        if let Err(error) = request.recheck_image(&auth).await {
             match error {
                 CoreError::Unauthorized | CoreError::Forbidden => {
                     request

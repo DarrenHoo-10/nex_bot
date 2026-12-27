@@ -123,7 +123,7 @@ mod tests {
         },
     };
     use core_wire::internal::{RouteTarget, Target};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     struct FixedGrant {
         wid: Uuid,
@@ -217,17 +217,29 @@ mod tests {
 
     struct StubSessionCheck {
         wid: Uuid,
-        revoked: AtomicBool,
+        revoked: std::sync::Mutex<std::collections::HashSet<String>>,
+    }
+    impl StubSessionCheck {
+        fn new(wid: Uuid) -> Self {
+            Self {
+                wid,
+                revoked: Default::default(),
+            }
+        }
+        fn revoke(&self, id: &str) {
+            self.revoked.lock().unwrap().insert(id.to_owned());
+        }
     }
     impl SessionCheck for StubSessionCheck {
         fn recheck<'a>(&'a self, ctx: &'a WorkspaceContext) -> Pending<'a, ()> {
             Box::pin(async move {
-                if !matches!(ctx.principal(), Principal::User(u) if u == "local-owner")
-                    || ctx.session().is_none()
-                {
+                if !matches!(ctx.principal(), Principal::User(u) if u == "local-owner") {
                     return Err(CoreError::Forbidden);
                 }
-                if self.revoked.load(Ordering::SeqCst) {
+                let Some(sess) = ctx.session() else {
+                    return Err(CoreError::Forbidden);
+                };
+                if self.revoked.lock().unwrap().contains(&sess.id) {
                     return Err(CoreError::Unauthorized);
                 }
                 Ok(())
@@ -236,8 +248,9 @@ mod tests {
         fn recheck_job<'a>(
             &'a self,
             ctx: &'a WorkspaceContext,
-            session: Option<(&'a str, i64)>,
+            auth: &'a core_domain::domains::models::ImageAuth,
         ) -> Pending<'a, ()> {
+            use core_domain::domains::models::ImageAuth;
             Box::pin(async move {
                 if !matches!(ctx.principal(), Principal::Job(n) if n == "workspace") {
                     return self.recheck(ctx).await;
@@ -245,10 +258,18 @@ mod tests {
                 if ctx.wid() != self.wid {
                     return Err(CoreError::Forbidden);
                 }
-                if session.is_some() && self.revoked.load(Ordering::SeqCst) {
-                    return Err(CoreError::Unauthorized);
+                let (sessions, fallback) = match auth {
+                    ImageAuth::User => return self.recheck(ctx).await,
+                    ImageAuth::Channel => return Ok(()),
+                    ImageAuth::Sessions(list) => (list.as_slice(), false),
+                    ImageAuth::SessionsOrChannel(list) => (list.as_slice(), true),
+                };
+                let revoked = self.revoked.lock().unwrap();
+                if sessions.iter().any(|(id, _)| !revoked.contains(id)) || fallback {
+                    Ok(())
+                } else {
+                    Err(CoreError::Unauthorized)
                 }
-                Ok(())
             })
         }
     }
@@ -461,10 +482,7 @@ mod tests {
                 auth: refs.clone(),
                 references: refs,
             });
-            let auth = Arc::new(StubSessionCheck {
-                wid: db.wid,
-                revoked: AtomicBool::new(false),
-            });
+            let auth = Arc::new(StubSessionCheck::new(db.wid));
             let links = ModelLinks {
                 auth,
                 events: super::super::models::events(files.clone()),
@@ -608,6 +626,279 @@ mod tests {
                 .err()
                 .unwrap();
             assert_eq!(err, CoreError::Forbidden);
+
+            server.abort();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn non_native_tasks_require_live_owner_native_session_and_forgotten_tasks_discard_cleanly() {
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let job = ctx_for(db.wid, Principal::Job("workspace".into()), None).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let root = [22u8; 32];
+            let cipher = WorkspaceCipher::from_root(&root, None).unwrap();
+            let vault = Arc::new(VaultKey::from_root(&root, None).unwrap());
+            let api_key = cipher.encrypt("fixture-image-key-2").unwrap();
+
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_srv = hits.clone();
+            let (started_tx, mut started_rx) = tokio::sync::mpsc::channel(4);
+            let release = Arc::new(tokio::sync::Notify::new());
+            let rel_clone = release.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().route(
+                "/images/generations",
+                post(move || {
+                    let hits_srv = hits_srv.clone();
+                    let started_tx = started_tx.clone();
+                    let rel = rel_clone.clone();
+                    async move {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = started_tx.send(()).await;
+                        rel.notified().await;
+                        Json(json!({"data": [{"b64_json": "iVBORw0KGgo="}]}))
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let far_future = i64::MAX / 2;
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                     INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.memberships VALUES(app.current_wid(),'personal','local-owner','active');
+                     INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,version,expires_at,revoked_at) VALUES
+                         (app.current_wid(),'desktop-owner','personal','local-owner','local',1,{far_future},NULL);
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+                         VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+                         VALUES(app.current_wid(),'b1','local-owner',1);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at) VALUES
+                         (app.current_wid(),'c-loc','b1','local-owner','personal','Loc','open',1),
+                         (app.current_wid(),'c-rt','b1','local-owner','personal','Rt','open',1),
+                         (app.current_wid(),'c-ext','b1','local-owner','personal','Ext','open',1),
+                         (app.current_wid(),'c-fgt','b1','local-owner','personal','Fgt','open',1);
+                     INSERT INTO app.runtime_sessions(wid,id,conversation_id,bot_id,owner_user_id,workspace_id,storage_key,sdk_version,format_version,status,created_at) VALUES
+                         (app.current_wid(),'rs-loc','c-loc','b1','local-owner','personal','k1','1','1','active',1),
+                         (app.current_wid(),'rs-rt','c-rt','b1','local-owner','personal','k2','1','1','active',1),
+                         (app.current_wid(),'rs-ext','c-ext','b1','local-owner','personal','k3','1','1','active',1),
+                         (app.current_wid(),'rs-fgt','c-fgt','b1','local-owner','personal','k4','1','1','active',1);
+                     INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id) VALUES
+                         (app.current_wid(),'t-loc','personal','b1','local-owner','c-loc','running',1,1,{far_future},'desktop-owner'),
+                         (app.current_wid(),'t-rt','personal','b1','local-owner','c-rt','running',1,1,{far_future},'routine'),
+                         (app.current_wid(),'t-ext','personal','b1','local-owner','c-ext','running',1,1,{far_future},'external-bot'),
+                         (app.current_wid(),'t-fgt','personal','b1','local-owner','c-fgt','running',1,1,{far_future},'routine');
+                     INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES
+                         (app.current_wid(),'t-rt','b1','routine','rt-1'),
+                         (app.current_wid(),'t-fgt','b1','routine','rt-fgt');
+                     INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
+                         VALUES(app.current_wid(),'in-ext','personal','local-owner','b1','c-ext','t-ext','external-bot','ext-bot:1',1,'start','{{}}',repeat('e',64),'accepted',1);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at) VALUES
+                         (app.current_wid(),'r-loc','t-loc','personal','local-owner','c-loc','b1','rs-loc',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-rt','t-rt','personal','local-owner','c-rt','b1','rs-rt',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-ext','t-ext','personal','local-owner','c-ext','b1','rs-ext',1,'w1','c1',1,'gpt-test','active',1,NULL),
+                         (app.current_wid(),'r-fgt','t-fgt','personal','local-owner','c-fgt','b1','rs-fgt',1,'w1','c1',1,'gpt-test','active',1,NULL);
+                     INSERT INTO app.secrets(wid,id,ciphertext) VALUES(app.current_wid(),'model:c1','{api_key}');
+                     INSERT INTO app.model_connections(wid,id,workspace_id,owner_user_id,display_name,provider_id,endpoint,credential_ref,default_model,status,created_at,enabled,is_default,version)
+                         VALUES(app.current_wid(),'c1','personal','local-owner','OpenAI','openai','{endpoint}','model:c1','gpt-test','active',1,true,true,1);
+                     INSERT INTO app.image_model_selections(wid,provider,endpoint,models_json,version)
+                         VALUES(app.current_wid(),'openai','{endpoint}','[\"gpt-image-1\"]',1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at,delivery_run) VALUES
+                         (app.current_wid(),'call-loc','t-loc','r-loc','personal','local-owner','c-loc','b1','rs-loc','e1','p1','image.generate','1','connector','b1','{{}}','{{}}',repeat('a',64),'executing',1,'r-loc'),
+                         (app.current_wid(),'call-rt','t-rt','r-rt','personal','local-owner','c-rt','b1','rs-rt','e2','p2','image.generate','1','connector','b1','{{}}','{{}}',repeat('b',64),'executing',1,'r-rt'),
+                         (app.current_wid(),'call-ext','t-ext','r-ext','personal','local-owner','c-ext','b1','rs-ext','e3','p3','image.generate','1','connector','b1','{{}}','{{}}',repeat('c',64),'executing',1,'r-ext'),
+                         (app.current_wid(),'call-fgt','t-fgt','r-fgt','personal','local-owner','c-fgt','b1','rs-fgt','e4','p4','image.generate','1','connector','b1','{{}}','{{}}',repeat('d',64),'executing',1,'r-fgt');"
+                ),
+            )
+            .await;
+
+            let refs = Arc::new(StubRefs);
+            let files = Arc::new(domains::attachments::Files {
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                objects: None,
+                root: None,
+                auth: refs.clone(),
+                references: refs,
+            });
+            let auth = Arc::new(StubSessionCheck::new(db.wid));
+            let links = ModelLinks {
+                auth: auth.clone(),
+                events: super::super::models::events(files.clone()),
+                network: Network::Local,
+            };
+            let models = Arc::new(domains::models::Models::new(
+                Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
+                Arc::new(links),
+                true,
+            ));
+            let reg = Registry::new().unwrap();
+            reg.bind_services(Services {
+                store: store.clone(),
+                shutdown: CancellationToken::new(),
+                job: job.clone(),
+                files,
+                pdf: None,
+                models: Arc::downgrade(&models),
+                connectors: std::sync::Weak::new(),
+                feishu: None,
+                finance: None,
+                vault,
+            })
+            .unwrap();
+            let ws = dummy_workspace(&root, cipher);
+            let make_op = |call_id: &str, task: &str| Operation {
+                call_id: call_id.into(),
+                task: task.into(),
+                action: "image.generate".into(),
+                args: json!({"action": "image.generate", "prompt": "a tree"})
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                hash: "a".repeat(64),
+                target: "b1".into(),
+                version: 1,
+            };
+
+            // 1. With NO native-v1 owner session (only local desktop-owner), all three
+            //    non-native tasks (local, routine, external-bot) are rejected before provider I/O.
+            for (cid, tid) in [
+                ("call-loc", "t-loc"),
+                ("call-rt", "t-rt"),
+                ("call-ext", "t-ext"),
+            ] {
+                let mut tx = store.write(&job, &fence).await.unwrap();
+                let send = reg
+                    .outbound(&ws, &mut tx, &make_op(cid, tid))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                tx.commit().await.unwrap();
+                let Dispatch::Delivered(res) = send(call()).await.unwrap() else {
+                    panic!("expected rejected delivery for {cid}");
+                };
+                assert_eq!(res.outcome, ToolOutcome::Failed, "{cid}");
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+            // 2. Add a live native-v1 owner session, start local desktop-owner image generation,
+            //    then revoke that native-v1 session on G mid-flight -> RevokedImage discards it.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,version,expires_at,revoked_at)
+                     VALUES(app.current_wid(),'native-1','personal','local-owner','native-v1',1,{far_future},NULL)"
+                ),
+            )
+            .await;
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-loc", "t-loc"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let inflight = send(call());
+            let revoke_mid = async {
+                tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                auth.revoke("native-1");
+                release.notify_one();
+            };
+            let (res, _) = tokio::join!(inflight, revoke_mid);
+            let Dispatch::Delivered(res) = res.unwrap() else {
+                panic!("expected failed revoked delivery");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            let reason: String = sqlx::query_scalar(
+                "SELECT details_json::jsonb->>'reason' FROM app.audit_records WHERE wid=$1 AND action='model.image.discarded' AND entity_id='call-loc'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(reason, "session_revoked");
+
+            // 3. With a second live native-v1 session alongside revoked native-1, routine succeeds.
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                &format!(
+                    "INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,version,expires_at,revoked_at)
+                     VALUES(app.current_wid(),'native-2','personal','local-owner','native-v1',1,{far_future},NULL)"
+                ),
+            )
+            .await;
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-rt", "t-rt"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let inflight = send(call());
+            let allow_rt = async {
+                tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                release.notify_one();
+            };
+            let (res, _) = tokio::join!(inflight, allow_rt);
+            let Dispatch::Delivered(res) = res.unwrap() else {
+                panic!("expected succeeded routine delivery");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Succeeded);
+
+            // 4. Forgotten task mid-flight cleanly discards paid image with reason='forgotten' (not Unknown).
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let send = reg
+                .outbound(&ws, &mut tx, &make_op("call-fgt", "t-fgt"))
+                .await
+                .unwrap()
+                .unwrap();
+            tx.commit().await.unwrap();
+            let inflight = send(call());
+            let forget_mid = async {
+                tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                db.seed(
+                    &store,
+                    &job,
+                    &fence,
+                    "INSERT INTO app.memory_forgotten_tasks(wid,task_id)
+                     VALUES(app.current_wid(),'t-fgt')",
+                )
+                .await;
+                release.notify_one();
+            };
+            let (res, _) = tokio::join!(inflight, forget_mid);
+            let Dispatch::Delivered(res) = res.unwrap() else {
+                panic!("expected forgotten discard delivery");
+            };
+            assert_eq!(res.outcome, ToolOutcome::Failed);
+            let fgt_reason: String = sqlx::query_scalar(
+                "SELECT details_json::jsonb->>'reason' FROM app.audit_records WHERE wid=$1 AND action='model.image.discarded' AND entity_id='call-fgt'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(fgt_reason, "forgotten");
 
             server.abort();
         })
