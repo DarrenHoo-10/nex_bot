@@ -3,6 +3,16 @@
 use super::*;
 use std::sync::Arc;
 
+// Only D27 purposes with a legacy background equivalent can leave the
+// workspace. Topic work (including correction) and deduplication use
+// consolidate, reclassification uses migrate. D26 owns the library jobs.
+pub(super) fn external_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "retain" | "topic" | "topic-correction" | "migrate" | "classes-v1" | "dedupe-v1"
+    )
+}
+
 /// The model implementation never sees a work item addressed to an organizer.
 pub struct Organized {
     pub model: Arc<Ports>,
@@ -26,6 +36,9 @@ impl MemoryPorts<PgRead, PgWrite> for Organized {
             let Some(target) = job.organizer.as_deref() else {
                 return self.model.submit(tx, job).await;
             };
+            if !external_kind(&job.kind) {
+                return Err(CoreError::Forbidden);
+            }
             tx.lock_workflow().await?;
             tx.check_internal()?;
             let owner = match tx.context().principal() {
@@ -194,6 +207,11 @@ impl MemorySource {
             OWNER
         );
         let Some(row) = row else { return Ok(None) };
+        // Also reject persisted jobs created by older schedulers. Do this
+        // before rebuilding a deletion review or touching its source rows.
+        if !external_kind(string(&row, "kind")) {
+            return Ok(None);
+        }
         if !self
             .access
             .allowed(tx, required(&row, "bot_id", 100)?)
@@ -286,14 +304,15 @@ impl MemorySource {
 /// Only the authorized rows enter the material. Never send configuration,
 /// model connection identifiers, receipt metadata or a previous answer.
 pub fn material(job: &Work) -> Result<(String, String)> {
+    if !external_kind(&job.kind) {
+        return Err(CoreError::Forbidden);
+    }
     validate_outbound(&job.input)?;
     let instruction = match job.kind.as_str() {
         "retain" => {
             r#"提取有长期价值的事实和经验，忽略授权、临时要求和凭据。返回 {"items":[{"title":"标题","content":"内容","sources":["原消息id"],"about":"user|assistant|world","speaker":"user|assistant|tool"}]}。没有可记内容时返回空列表。"#
         }
-        "episode" => {
-            r#"概括这段会话的事实和未完成事项。返回 {"title":"标题","summary":"摘要","openItems":"待办","detail":{}}。"#
-        }
+
         "topic" | "topic-correction" => {
             r#"将有依据的事实整理成一到三个主题。每条依据只用一次，正文不超过 400 Token。返回 {"topics":[{"title":"标题","body":"正文","summary":"简述","facts":["非目标依据id"]}]}。更新已有主题时补上 target 为真的主题 id。"#
         }
@@ -306,9 +325,7 @@ pub fn material(job: &Work) -> Result<(String, String)> {
         "dedupe-v1" => {
             r#"判断两个主题是否同一件事。不同返回 {"same":false}。相同则合并到第一项，返回 {"same":true,"topics":[{"id":"第一项id","title":"标题","body":"正文","summary":"简述"}]}。"#
         }
-        "message-deletion" => {
-            r#"复核撤回后的条目。仍成立返回 {"action":"keep"}，应移除返回 {"action":"retire"}。仅记忆可依据剩余证据修订，返回 {"action":"revise","title":"标题","content":"正文","sources":["证据id"]}。"#
-        }
+
         _ => return Err(CoreError::Internal),
     };
     Ok((instruction.to_owned(), canonical(&job.input)))

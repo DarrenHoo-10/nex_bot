@@ -356,3 +356,71 @@ async fn terminal_failure_does_not_authorize_newer_material() {
     })
     .await
 }
+
+#[tokio::test]
+async fn deletion_and_episode_never_reach_the_external_queue_or_material() {
+    isolated(|db|async move{
+        let (store,owner)=setup(&db).await;
+        let actor=context(db.wid,Principal::ExternalBot("b".into())).await;
+        let ports=Organized{model:Arc::new(Inbox),queue:Arc::new(Desk(AtomicU8::new(0)))};
+        let source=MemorySource{access:Arc::new(Gate::default())};
+        for kind in ["message-deletion","episode"] {
+            let mut tx=writer(&store,&owner).await;
+            tx.lock_workflow().await.unwrap();
+            if kind=="message-deletion" {
+                tx.memory_revoke_messages("a",&["msg".into()]).await.unwrap();
+            }else{
+                for sql in "DELETE FROM app.memory_work; DELETE FROM app.message_deletion_jobs;
+                    DELETE FROM app.assistant_topic_evidence; DELETE FROM app.assistant_topics; DELETE FROM app.assistant_memories;
+                    UPDATE app.assistant_memory_settings SET cursor_seq=1 WHERE bot_id='a';
+                    INSERT INTO app.conversation_topic_marks(wid,conversation_id,input_seq,created_at) VALUES(app.current_wid(),'chat',1,1)".split(';'){
+                    sqlx::query(sql).execute(tx.connection()).await.unwrap();
+                }
+            }
+            assert!(tx.memory_schedule(OWNER,"a",&ports).await.unwrap());
+            let (key,actual,target):(String,String,Option<String>)=sqlx::query_as(
+                "SELECT id,kind,organizer FROM app.memory_work WHERE bot_id='a'")
+                .fetch_one(tx.connection()).await.unwrap();
+            assert_eq!(actual,kind);
+            assert!(target.is_none());
+            // A previous binary may have already addressed this row to Muse.
+            sqlx::query("UPDATE app.memory_work SET organizer='b' WHERE id=$1")
+                .bind(&key).execute(tx.connection()).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut tx=writer(&store,&actor).await;
+            assert!(source.material(&mut tx,"b",&key,7).await.unwrap().is_none());
+            assert!(matches!(source.apply(&mut tx,"b",&key,7,&json!({"action":"retire"})).await.unwrap(),Verdict::Dropped));
+            tx.commit().await.unwrap();
+        }
+    }).await;
+}
+
+#[test]
+fn only_mapped_background_kinds_have_external_instructions() {
+    for kind in [
+        "retain",
+        "topic",
+        "topic-correction",
+        "migrate",
+        "classes-v1",
+        "dedupe-v1",
+        "message-deletion",
+        "episode",
+        "other",
+    ] {
+        let job = Work {
+            id: "attempt".into(),
+            bot: "a".into(),
+            kind: kind.into(),
+            organizer: Some("b".into()),
+            settings: json!({}),
+            input: json!([]),
+        };
+        let result = organizer::material(&job);
+        if matches!(kind, "message-deletion" | "episode" | "other") {
+            assert_eq!(result, Err(CoreError::Forbidden));
+        } else {
+            assert!(result.is_ok(), "{kind}");
+        }
+    }
+}

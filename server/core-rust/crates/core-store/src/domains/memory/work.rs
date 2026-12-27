@@ -160,7 +160,10 @@ impl PgWrite {
             id: id(),
             bot: bot.into(),
             kind: kind.into(),
-            organizer: settings["organizerBotId"].as_str().map(str::to_owned),
+            organizer: settings["organizerBotId"]
+                .as_str()
+                .filter(|_| organizer::external_kind(kind))
+                .map(str::to_owned),
             settings,
             input,
         };
