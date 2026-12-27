@@ -25,14 +25,7 @@ pub(super) async fn group_card(
         port: bridge,
         key: &bridge.adjacent.vault,
     };
-    tx.create_group_card(
-        &svc,
-        field(v, "groupId")?,
-        field(v, "rootId")?,
-        field(v, "botId")?,
-        v["title"].as_str().unwrap_or(""),
-    )
-    .await
+    tx.group_dispatch_card(&svc, v).await
 }
 
 pub(super) async fn group_answer(
@@ -207,13 +200,52 @@ mod tests {
                        (app.current_wid(),'g-ext','d',2,0);
                      INSERT INTO app.group_roots(wid,id,used,stopped,session_id,fallback_used) VALUES
                        (app.current_wid(),'r-local',0,0,'owner-sess',0),
-                       (app.current_wid(),'r-ext',0,0,'owner-sess',0);"
+                       (app.current_wid(),'r-ext',0,0,'owner-sess',0);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
+                       (app.current_wid(),'conv-local','b','local-owner','open','本地群'),
+                       (app.current_wid(),'conv-ext','b','local-owner','open','外部群');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at) VALUES
+                       (app.current_wid(),'t1','b','local-owner','conv-local','running',1,9007199254740991),
+                       (app.current_wid(),'t2','b','local-owner','conv-ext','running',1,9007199254740991);
+                     INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,route,note,created_at,return_pending) VALUES
+                       (app.current_wid(),'m-local','g-local','r-local',NULL,'我','开始做','[\"b\"]','mention','',1,0),
+                       (app.current_wid(),'m-ext','g-ext','r-ext',NULL,'我','开始做','[\"b\"]','mention','',1,0);
+                     INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,attempt) VALUES
+                       (app.current_wid(),'gd-local','g-local','r-local','m-local','b','mention','running','','t1',1),
+                       (app.current_wid(),'gd-ext','g-ext','r-ext','m-ext','b','mention','running','','t2',1);"
                 ),
             )
             .await;
 
             let cipher = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
+            let auth = Arc::new(crate::domains::identity::WorkspaceAuth {
+                store: store.clone(),
+                wid: db.wid,
+                epoch: 1,
+                incoming: core_domain::domains::identity::Key::new(
+                    &core_domain::domains::identity::random::<32>().unwrap(),
+                )
+                .unwrap(),
+                outgoing: core_domain::domains::identity::Key::new(
+                    &core_domain::domains::identity::random::<32>().unwrap(),
+                )
+                .unwrap(),
+                endpoint: crate::domains::identity::EdgeEndpoint::Loopback(
+                    "127.0.0.1:1".parse().unwrap(),
+                ),
+            });
+            let links = Arc::new(
+                super::super::adapters::Links::new(
+                    auth,
+                    "http://127.0.0.1:1".into(),
+                    Arc::new(WorkspaceCipher::from_root(&[7; 32], None).unwrap()),
+                    store.clone(),
+                )
+                .unwrap(),
+            );
             let ws = Workspace {
+                bots: links,
+                tools: Arc::new(super::super::tools::Registry::new().unwrap()),
                 origin: "http://127.0.0.1:1".into(),
                 devices: Default::default(),
                 public_core: "core".into(),
@@ -240,12 +272,21 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // Non-lead bot cannot post a dispatch card.
+            // Non-lead bot or missing live delivery cannot post a dispatch card.
             assert!(
                 inputs
                     .group_card(
                         &mut tx,
-                        &json!({"id":"d3","groupId":"g-local","rootId":"r-local","botId":"c","taskId":"t3","title":"nope"}),
+                        &json!({"id":"d3","groupId":"g-local","rootId":"r-local","botId":"c","taskId":"t1","title":"nope"}),
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                inputs
+                    .group_card(
+                        &mut tx,
+                        &json!({"id":"d4","groupId":"g-local","rootId":"r-local","botId":"b","taskId":"missing-task","title":"nope"}),
                     )
                     .await
                     .is_err()

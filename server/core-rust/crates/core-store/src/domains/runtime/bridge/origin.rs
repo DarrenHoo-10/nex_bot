@@ -21,6 +21,14 @@ pub(super) async fn external_origin<M: Send>(
     let Some(task) = task else {
         return Ok(Origin::Unknown);
     };
+    Ok(lineage(tx, conversation, task).await?.0)
+}
+
+pub(super) async fn lineage<M: Send>(
+    tx: &mut PgTx<M>,
+    conversation: &str,
+    task: &str,
+) -> Result<(Origin, Vec<String>)> {
     let records: Vec<(String, Vec<String>, Option<bool>)> = rows!(tx, "
         WITH RECURSIVE chain(id) AS (
             SELECT $1::text
@@ -51,6 +59,7 @@ pub(super) async fn external_origin<M: Send>(
         LEFT JOIN app.tasks t ON t.wid=app.current_wid() AND t.id=q.id
         LEFT JOIN app.a2a_messages a ON (a.wid,a.child_task_id)=(t.wid,t.id)
         LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id)=(t.wid,t.conversation_id)", task, conversation);
+    let ids = records.iter().map(|(id, _, _)| id.clone()).collect();
     let mut origin = Origin::Local;
     // UNION bounds the SQL walk even with cycles. Validate ancestry
     // bottom-up so even a cycle with an external marker fails closed.
@@ -59,7 +68,7 @@ pub(super) async fn external_origin<M: Send>(
     let mut ready = Vec::new();
     for (id, parents, external) in &records {
         match external {
-            None => return Ok(Origin::Unknown),
+            None => return Ok((Origin::Unknown, ids)),
             Some(true) => origin = Origin::External,
             Some(false) => {}
         }
@@ -73,7 +82,7 @@ pub(super) async fn external_origin<M: Send>(
     }
     while let Some(id) = ready.pop() {
         if id == task {
-            return Ok(origin);
+            return Ok((origin, ids));
         }
         for child in children.remove(id).unwrap_or_default() {
             let count = remaining.get_mut(child).ok_or(CoreError::Internal)?;
@@ -83,5 +92,5 @@ pub(super) async fn external_origin<M: Send>(
             }
         }
     }
-    Ok(Origin::Unknown)
+    Ok((Origin::Unknown, ids))
 }

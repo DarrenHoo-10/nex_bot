@@ -22,14 +22,19 @@ fn retryable_read(op: &Operation) -> bool {
     READ_ONLY.contains(&op.action.as_str())
         || matches!(
             op.action.as_str(),
-            "web.fetch"
-                | "agent.directory"
+            "agent.directory"
                 | "todo.list"
                 | "routine.list"
                 | "attachment.read"
                 | "secret.list"
                 | "job.list"
         )
+        || (op.action == "web.fetch"
+            && op.args.get("method").is_none_or(|v| {
+                v.as_str().is_some_and(|m| {
+                    m.eq_ignore_ascii_case("GET") || m.eq_ignore_ascii_case("HEAD")
+                })
+            }))
         || (op.action == "connector.call"
             && op.args.get("tool").is_some_and(|v| v == "feishu_read"))
 }
@@ -168,6 +173,7 @@ impl PgWrite {
         let envelope = json!({"version":1,"callId":key,"botId":run.bot,"taskId":task,"capability":intent.action,"targetId":auth.target_id,"arguments":args});
         let digest = hash(&canonical(&envelope));
         let mut status = match auth.gate {
+            Gate::Unavailable(_) => "failed",
             Gate::Approval => "awaiting_approval",
             Gate::Execute => "ready",
             Gate::Reject => "rejected",
@@ -176,7 +182,12 @@ impl PgWrite {
             status = "rejected"
         }
         let invalid = catalog::missing(&intent.action, &intent.arguments)?;
-        let local = if status == "rejected" {
+        let local = if let Gate::Unavailable(owner) = auth.gate {
+            status = "failed";
+            Some(
+                json!({"error":format!("{} 暂未接入（{owner}）",intent.action),"code":"tool_unavailable","owner":owner,"action":intent.action}),
+            )
+        } else if status == "rejected" {
             Some(json!({"error":"该助手无权调用此工具"}))
         } else if invalid.is_some() {
             status = "failed";
@@ -339,6 +350,9 @@ impl PgWrite {
             }
             Err(e) => return Err(e),
         }
+        if op.action == "agent.delegate" && self.defer_child(attempt, false).await? {
+            return Ok(None);
+        }
         self.sending_for(attempt, TOOL_TIMEOUT).await?;
         exec!(
             self,
@@ -352,7 +366,62 @@ impl PgWrite {
             json!({"attempt":attempt.attempt_id}),
         )
         .await?;
-        Ok(Some(op))
+        // A rollback must undo both the domain mutation and its receipt.
+        // Only the external lane may leave this transaction in "sending".
+        self.begin_item().await?;
+        let local = ports.local(self, &op).await;
+        let result = match self.end_item(local).await? {
+            Ok(None) => return Ok(Some(op)),
+            Ok(Some(result)) => result,
+            Err(
+                e @ (CoreError::Busy
+                | CoreError::Timeout
+                | CoreError::StaleFence
+                | CoreError::Internal),
+            ) => return Err(e),
+            Err(e) => {
+                let public = e.public();
+                ToolResult {
+                    call_id: id.clone(),
+                    outcome: ToolOutcome::Failed,
+                    media: vec![],
+                    result: json!({"error":public.message,"code":public.code}),
+                }
+            }
+        };
+        if op.action == "agent.delegate"
+            && result.outcome == ToolOutcome::Succeeded
+            && self.defer_child(attempt, true).await?
+        {
+            return Ok(None);
+        }
+        self.record_tool(attempt, &op, &Dispatch::Delivered(result), ports)
+            .await?;
+        Ok(None)
+    }
+    // A local delegation is durable but is not a result yet. Poll the same
+    // link without keeping a worker transaction open or starting another child.
+    async fn defer_child(&mut self, attempt: &Attempt, started: bool) -> Result<bool> {
+        if !val!(self,"SELECT EXISTS(SELECT FROM app.a2a_messages a JOIN app.tasks t ON (a.wid,a.child_task_id)=(t.wid,t.id)
+           WHERE a.wid=app.current_wid() AND a.call_id=$1 AND a.status IN ('queued','running') AND t.ended_at IS NULL)",&attempt.payload_ref){return Ok(false)}
+        if exec!(
+            self,
+            "UPDATE app.outbox SET state='ready',attempt_id=NULL,claim_epoch=NULL,claim_until=NULL,due_at=clock_timestamp()+interval '1 second' WHERE effect_key=$1 AND attempt_id=$2 AND state=$3",
+            attempt.key.as_str(),
+            attempt.attempt_id,
+            if started { "sending" } else { "claimed" }
+        ) != 1
+        {
+            return Err(CoreError::StaleFence);
+        }
+        if started {
+            exec!(
+                self,
+                "UPDATE app.tool_calls SET status='ready',delivery_run=NULL WHERE wid=app.current_wid() AND id=$1 AND status='executing'",
+                &attempt.payload_ref
+            );
+        }
+        Ok(true)
     }
     /// D04 owns the outer receipt transaction when a device reports back.
     /// Never open a nested PgStore transaction from that path.

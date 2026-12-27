@@ -16,6 +16,7 @@ use std::path::PathBuf;
 
 fn grants() -> Grants {
     Grants {
+        source: core_domain::domains::runtime::source::Source::OwnerChat,
         origin: Origin::Owner,
         allowed: vec![
             "tool.search".into(),
@@ -726,6 +727,7 @@ fn complete_prompts_match_legacy_runtime() {
     ] {
         let mut p = prompt();
         p.grants = Grants {
+            source: core_domain::domains::runtime::source::Source::for_role(origin),
             origin,
             allowed: serde_json::from_value(data["grants"].clone()).unwrap(),
             avatar: true,
@@ -1501,3 +1503,38 @@ mod batch;
 mod group_restart;
 
 mod erasure;
+
+#[tokio::test]
+async fn job_and_group_permissions_follow_the_locked_source_not_the_owner_link_alone() {
+    use contracts::jobs::Reader as _;
+    use core_domain::domains::runtime::source::Source;
+    isolated(|db| async move {
+        let d=driver(&db).await;
+        let service=bridge();
+        d.claim(false).await;
+        for (sql,expected) in [
+            ("INSERT INTO app.group_roots VALUES(app.current_wid(),'root',1,0,'s',0);
+              INSERT INTO app.group_task_origins VALUES(app.current_wid(),'t','root','group',0)",Source::OwnerChat),
+            ("INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+             VALUES(app.current_wid(),'c','b','private','{}',1)",Source::PrivateTopic),
+            ("DELETE FROM app.agent_topics;
+              INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id) VALUES(app.current_wid(),'parent','b','fixture','open','personal');
+              INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+              VALUES(app.current_wid(),'parent','b','public','{}',1);
+              INSERT INTO app.agent_topic_children VALUES(app.current_wid(),'c','parent')",Source::PublicTopic),
+            ("DELETE FROM app.agent_topic_children;
+              INSERT INTO app.personal_wecom_task_origins(wid,task_id,bot_id,receiver_generation,chat_type)
+                VALUES(app.current_wid(),'t','b',1,'group')",Source::ChannelOther),
+            ("DELETE FROM app.personal_wecom_task_origins; DELETE FROM app.agent_task_links",Source::Unknown),
+        ]{
+            db.seed(&d.store,&d.ctx,&d.fence,sql).await;
+            let mut read=d.store.read(&d.ctx).await.unwrap();
+            let ctx=service.context(&mut read,"t").await.unwrap();
+            assert_eq!(ctx.source,expected);
+            assert_eq!(ctx.private,expected.owner());
+            assert_eq!(ctx.source.allows("job.archive"),ctx.private);
+            assert_eq!(ctx.source.allows("group.history"),ctx.private);
+            assert_eq!(ctx.source.allows("ask.connect"),expected==Source::OwnerChat);
+        }
+    }).await;
+}

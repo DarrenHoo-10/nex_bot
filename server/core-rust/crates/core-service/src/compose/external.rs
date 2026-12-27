@@ -27,7 +27,7 @@ use tokio_rustls::{
     rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
 
-struct Network(TlsConnector);
+pub(super) struct Network(TlsConnector);
 
 struct Writer<'a, T>(T, &'a Transmission);
 impl<T: AsyncRead + Unpin> AsyncRead for Writer<'_, T> {
@@ -112,7 +112,7 @@ async fn exchange<T: AsyncRead + AsyncWrite + Unpin>(
 }
 
 impl Network {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         // Use the same provider enabled in the pinned D17/D19 TLS stack.
         #[allow(deprecated)]

@@ -77,6 +77,20 @@ impl PgWrite {
             None
         };
         if !origin.execution {
+            // Recovered group conversations without a live delivery cannot
+            // fall through to the checks for a personal conversation.
+            let group: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.tasks t JOIN app.group_conversations g
+                ON (t.wid,t.conversation_id)=(g.wid,g.conversation_id) WHERE t.wid=$1 AND t.id=$2)",
+            )
+            .bind(wid)
+            .bind(task)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if group {
+                return Err(CoreError::Forbidden);
+            }
             if cli
                 && !key.is_empty()
                 && (session_group.is_some()

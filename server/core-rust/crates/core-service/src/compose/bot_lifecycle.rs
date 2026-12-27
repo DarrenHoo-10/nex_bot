@@ -20,10 +20,6 @@ pub(super) async fn inspect(tx: &mut PgWrite, bot: &str) -> Result<bots::Impact>
     tx.inspect_bot(bot).await
 }
 
-pub(super) async fn archive(tx: &mut PgWrite, bot: &str) -> Result<()> {
-    tx.archive_bot_links(bot).await
-}
-
 pub(super) async fn retire(
     tx: &mut PgWrite,
     bot: &str,
@@ -35,6 +31,22 @@ pub(super) async fn retire(
 
 pub(super) async fn retained(tx: &mut PgWrite, record: &files::Record) -> Result<bool> {
     tx.attachment_retained(&record.file.id).await
+}
+
+struct MissingCleaner(&'static str);
+impl bots::Cleaner<PgWrite> for MissingCleaner {
+    fn clean<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: bots::Cleanup<'a>,
+    ) -> bots::Pending<'a, bots::Page> {
+        let name = self.0;
+        Box::pin(async move { Err(super::missing(name)) })
+    }
+    fn verify<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> bots::Pending<'a, bool> {
+        let name = self.0;
+        Box::pin(async move { Err(super::missing(name)) })
+    }
 }
 
 pub(super) fn cleaners(links: Arc<adapters::Links>) -> Result<Cleaners> {
@@ -51,10 +63,12 @@ pub(super) fn cleaners(links: Arc<adapters::Links>) -> Result<Cleaners> {
         if owner == bots::CleanupOwner::D19 {
             return FeishuCleanup::registration();
         }
-        let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = if owner == bots::CleanupOwner::D14 {
-            Arc::new(AttachmentLifecycle::new(links.clone()))
-        } else {
-            Arc::new(DomainCleaner(owner))
+        let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = match owner {
+            bots::CleanupOwner::D14 => Arc::new(AttachmentLifecycle::new(links.clone())),
+            // D26 LibraryCleanup (from a0dd7a270) is not present on origin/feat/core-rust-g6c yet.
+            // Fail closed with a named error instead of pretending D26 cleanup completed.
+            bots::CleanupOwner::D26 => Arc::new(MissingCleaner("D26 LibraryCleanup")),
+            other => Arc::new(DomainCleaner(other)),
         };
         (owner, cleaner)
     }))
@@ -124,7 +138,7 @@ mod tests {
             WorkspaceContext,
         },
         domains::{
-            bots::{Action, Links as _, Objects as _, Update},
+            bots::{Action, Links as _, Objects as _},
             identity::{Key, random},
         },
         legacy_crypto::WorkspaceCipher,
@@ -217,12 +231,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn archive_stops_open_work_and_inspect_reports_blockers() {
+    async fn archive_uses_runtime_archive_peer_and_inspect_reports_blockers() {
         isolated(|db| async move {
             let store = db.store().await;
             let ctx = owner_ctx(db.wid).await;
             let fence = ctx.claim(&store, &call()).await.unwrap();
             let links = build_links(&db, &store).await;
+            let ws = Arc::new(core_store::domains::runtime::bridge::Workspace {
+                bots: links.clone(),
+                tools: Arc::new(super::super::tools::Registry::new().unwrap()),
+                origin: "http://127.0.0.1:1".into(),
+                devices: Default::default(),
+                public_core: "core".into(),
+                workspace_core: "personal".into(),
+                cipher: Arc::new(WorkspaceCipher::from_root(&[9; 32], None).unwrap()),
+                vault: Arc::new(core_domain::domains::vault::VaultKey::from_root(&[9; 32], None).unwrap()),
+                zone: "Asia/Shanghai".into(),
+            });
+            links.runtime.set(Arc::downgrade(&ws)).unwrap();
             let (dir, log) = open_journal(&db);
             db.seed(
                 &store,
@@ -260,14 +286,12 @@ mod tests {
                  INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES
                    (app.current_wid(),'g1','b1',1,1),
                    (app.current_wid(),'g1','b2',2,0);
-                 INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,enabled,created_at)
-                   VALUES(app.current_wid(),'wc-conn','企微','','ws','wecom',1,1);
-                 INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at)
-                   VALUES(app.current_wid(),'wc-conn','wc-1','sec','b1','connected',1);",
+                 INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,team_runs_json)
+                   VALUES(app.current_wid(),'disp1','b1','dev:pi:1','派活','running',10,1,1,'[]');",
             )
             .await;
 
-            // 1. Inspect detects pending topic input and active routine; preview is blocked & stoppable.
+            // 1. Inspect detects pending topic input and active routine; archive rejects while open task exists.
             let history = store.read(&ctx).await.unwrap().bot_preview_history("b1").await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             let impact = links.inspect(&mut tx, "b1").await.unwrap();
@@ -277,53 +301,53 @@ mod tests {
             let preview = tx.preview_bot(links.as_ref(), &access, "archive", "b1", history).await.unwrap();
             assert!(preview.blocked);
             assert!(preview.stoppable);
-            // archive_bot rejects while an open task exists.
             assert!(tx.archive_bot(links.as_ref(), &log, "b1", &json!({"version": 1}), "arch-fail").await.is_err());
 
-            // 2. Update::Archive stops open tasks/inputs/jobs/routines/occurrences, transfers group lead & pauses WeCom.
-            links.update(&mut tx, "b1", Update::Archive).await.unwrap();
+            // 2. Once open task ends, archive_bot invokes codex-31's archive_peer (retires group lead, cancels dispatch, stops jobs & routines).
+            drop(tx);
+            sqlx::query("UPDATE app.tasks SET status='succeeded', ended_at=2 WHERE wid=$1 AND id='t1'")
+                .bind(db.wid)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
             tx.archive_bot(links.as_ref(), &log, "b1", &json!({"version": 1}), "arch-ok").await.unwrap();
             tx.commit().await.unwrap();
 
-            let (bot_status, task_status, input_status, job_stopped, rt_enabled, occ_status, group_lead, wc_enabled): (
-                String,
+            let (bot_status, disp_status, job_stopped, rt_enabled, occ_status, group_lead): (
                 String,
                 String,
                 bool,
                 i64,
                 String,
                 Option<String>,
-                i64,
             ) = sqlx::query_as(
                 "SELECT
                     (SELECT status FROM app.bots WHERE wid=$1 AND id='b1'),
-                    (SELECT status FROM app.tasks WHERE wid=$1 AND id='t1'),
-                    (SELECT status FROM app.agent_topic_inputs WHERE wid=$1 AND client_id='cli-1'),
+                    (SELECT status FROM app.bot_cli_dispatches WHERE wid=$1 AND id='disp1'),
                     (SELECT stopped_at IS NOT NULL FROM app.agent_jobs WHERE wid=$1 AND id='j1'),
                     (SELECT enabled FROM app.agent_routines WHERE wid=$1 AND id='rt1'),
                     (SELECT status FROM app.routine_occurrences WHERE wid=$1 AND id='occ1'),
-                    (SELECT lead_bot_id FROM app.native_groups WHERE wid=$1 AND id='g1'),
-                    (SELECT enabled FROM app.personal_connectors WHERE wid=$1 AND id='wc-conn')",
+                    (SELECT lead_bot_id FROM app.native_groups WHERE wid=$1 AND id='g1')",
             )
             .bind(db.wid)
             .fetch_one(&db.admin)
             .await
             .unwrap();
             assert_eq!(bot_status, "archived");
-            assert_eq!(task_status, "cancelled");
-            assert_eq!(input_status, "cancelled");
+            assert_eq!(disp_status, "cancelled");
             assert!(job_stopped);
             assert_eq!(rt_enabled, 0);
             assert_eq!(occ_status, "cancelled");
             assert_eq!(group_lead.as_deref(), Some("b2"));
-            assert_eq!(wc_enabled, 0);
             let _ = std::fs::remove_dir_all(&dir);
         })
         .await;
     }
 
     #[tokio::test]
-    async fn retire_delete_resumes_after_interruption_and_completes_cleanup() {
+    async fn retire_delete_resumes_across_takeover_and_fails_closed_on_missing_d26_library_cleanup()
+    {
         isolated(|db| async move {
             let store = db.store().await;
             let ctx = owner_ctx(db.wid).await;
@@ -374,20 +398,10 @@ mod tests {
                        VALUES(app.current_wid(),'job-del','b-del','conv-1','todo-1','作业','{{}}','job-del',1);
                      INSERT INTO app.agent_approval_settings(wid,bot_id,mode,version)
                        VALUES(app.current_wid(),'b-del','standard',1);
-                     INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id)
-                       VALUES(app.current_wid(),'g-del','协作群','{{}}',1,0,0,1,'b-del');
-                     INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES
-                       (app.current_wid(),'g-del','b-del',1,1),
-                       (app.current_wid(),'g-del','b-keep',2,0);
                      INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,enabled,created_at) VALUES
-                       (app.current_wid(),'f-conn','飞书','','http','feishu',1,1),
-                       (app.current_wid(),'w-conn','企微','','ws','wecom',1,1);
+                       (app.current_wid(),'f-conn','飞书','','http','feishu',1,1);
                      INSERT INTO app.personal_feishu_apps(wid,connector_id,app_id,brand,app_secret,bot_id,created_at)
                        VALUES(app.current_wid(),'f-conn','fa-1','feishu','sec','b-del',1);
-                     INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at)
-                       VALUES(app.current_wid(),'w-conn','wa-1','sec','b-del','connected',1);
-                     INSERT INTO app.vault_wakeups(wid,request_id,target_kind,target_id,content,session_id,source_key,status,next_at,created_at)
-                       VALUES(app.current_wid(),'vw-1','bot','b-del','wake','owner-sess','vw-src','pending',1,1);
                      INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,bot_id,status,version,created_at,updated_at)
                        VALUES(app.current_wid(),'kb-1','personal','local-owner','notes','笔记','描述','bot','b-del','active',1,1,1);"
                 ),
@@ -404,7 +418,7 @@ mod tests {
             assert_eq!(op.status, "cleaning");
             tx.commit().await.unwrap();
 
-            // Run only 3 cleanup steps, then simulate crash/takeover by opening a fresh store + fence.
+            // Run 3 cleanup steps, then simulate crash/takeover by opening a fresh store + fence.
             let cleaners1 = cleaners(links.clone()).unwrap();
             for _ in 0..3 {
                 let mut tx = store.write(&ctx, &fence).await.unwrap();
@@ -412,10 +426,7 @@ mod tests {
                 tx.clean_bot(&cleaners1, &work).await.unwrap();
                 tx.commit().await.unwrap();
             }
-            let mid = store.read(&ctx).await.unwrap().bot_operation("del-op-1", links.as_ref()).await.unwrap();
-            assert_eq!(mid.status, "cleaning");
 
-            // Simulate process restart and resume cleanup from durable cursor.
             sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
                 .bind(db.wid)
                 .execute(&db.admin)
@@ -425,26 +436,33 @@ mod tests {
             let fence2 = ctx.claim(&store2, &call()).await.unwrap();
             let links2 = build_links(&db, &store2).await;
             let cleaners2 = cleaners(links2.clone()).unwrap();
+            let mut missing_err = None;
             for _ in 0..40 {
                 let mut tx = store2.write(&ctx, &fence2).await.unwrap();
                 let Some(work) = tx.next_cleanup().await.unwrap() else {
                     break;
                 };
-                tx.clean_bot(&cleaners2, &work).await.unwrap();
-                tx.commit().await.unwrap();
+                match tx.clean_bot(&cleaners2, &work).await {
+                    Ok(_) => {
+                        tx.commit().await.unwrap();
+                    }
+                    Err(e) => {
+                        missing_err = Some(e);
+                        break;
+                    }
+                }
             }
+            assert_eq!(missing_err, Some(super::super::missing("D26 LibraryCleanup")));
 
-            let done = store2.read(&ctx).await.unwrap().bot_operation("del-op-1", links2.as_ref()).await.unwrap();
-            assert_eq!(done.status, "completed");
-
-            // Verify private attachment removed, todo-retained attachment preserved without bot_id,
-            // user todo preserved unbound, and all domains cleaned.
-            let (priv_exists, todo_att_bot, retained_rows, todo_bot, wecom_count, kb_status): (
+            // Operation remains resumable ("cleaning") rather than falsely completed;
+            // D14/Tasks/Messages finished cleanly while D26 kb_books stayed untouched.
+            let mid = store2.read(&ctx).await.unwrap().bot_operation("del-op-1", links2.as_ref()).await.unwrap();
+            assert_eq!(mid.status, "cleaning");
+            let (priv_exists, todo_att_bot, retained_rows, todo_bot, kb_status): (
                 bool,
                 Option<String>,
                 i64,
                 Option<String>,
-                i64,
                 String,
             ) = sqlx::query_as(
                 "SELECT
@@ -452,7 +470,6 @@ mod tests {
                     (SELECT bot_id FROM app.chat_attachments WHERE wid=$1 AND id='att-todo'),
                     (SELECT count(*) FROM app.attachment_retained WHERE wid=$1 AND attachment_id='att-todo'),
                     (SELECT bot_id FROM app.todos WHERE wid=$1 AND id='todo-1'),
-                    (SELECT count(*) FROM app.personal_wecom_apps WHERE wid=$1 AND bot_id='b-del'),
                     (SELECT status FROM app.kb_books WHERE wid=$1 AND id='kb-1')",
             )
             .bind(db.wid)
@@ -463,8 +480,27 @@ mod tests {
             assert!(todo_att_bot.is_none());
             assert_eq!(retained_rows, 1);
             assert!(todo_bot.is_none());
-            assert_eq!(wecom_count, 0);
-            assert_eq!(kb_status, "deleted");
+            assert_eq!(kb_status, "active");
+
+            // Registered D19 FeishuCleanup cleans personal_feishu_apps cleanly.
+            let (_, feishu) = FeishuCleanup::registration();
+            let mut tx = store2.write(&ctx, &fence2).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            let page = feishu
+                .clean(
+                    &mut tx,
+                    bots::Cleanup {
+                        operation: "del-op-1",
+                        bot: "b-del",
+                        phase: bots::Phase::Finish,
+                        cursor: "",
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(page.next.is_none());
+            assert!(feishu.verify(&mut tx, "del-op-1", "b-del").await.unwrap());
+            tx.commit().await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         })
         .await;

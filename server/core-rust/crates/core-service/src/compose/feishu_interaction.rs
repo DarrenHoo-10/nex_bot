@@ -511,7 +511,28 @@ mod tests {
             let store = db.store().await;
             let (ctx, _) = workspace(db.wid, 1);
             let fence = ctx.claim(&store, &call()).await.unwrap();
-            let digest_hex = "a".repeat(64);
+            let ok_args = json!({"action": "skill.delete", "skillId": "skill-1"});
+            let ok_env = core_domain::legacy_digest::canonical(&json!({
+                "version": 1,
+                "callId": "call-ok",
+                "botId": "b",
+                "taskId": "task-1",
+                "capability": "skill.delete",
+                "targetId": "skill-1",
+                "arguments": ok_args,
+            }));
+            let digest_hex = core_domain::legacy_digest::hash(&ok_env);
+            let ok_args_json = ok_args.to_string();
+            let ok_snapshot = json!({
+                "policyVersion": 1,
+                "modeVersion": 0,
+                "resourceVersion": 0,
+                "requireApproval": true,
+                "vaultVersions": {},
+                "secretOriginMismatch": false,
+                "rememberDisabled": false,
+            })
+            .to_string();
             let secret_digest = "b".repeat(64);
             db.seed(
                 &store,
@@ -527,14 +548,14 @@ mod tests {
                      INSERT INTO app.bots(wid,id,owner_user_id,status)
                        VALUES(app.current_wid(),'b','local-owner','active');
                      INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,approval_mode,version)
-                       VALUES(app.current_wid(),'b','personal','local-owner','{{}}','ask',1);
+                       VALUES(app.current_wid(),'b','personal','local-owner','{{\"inheritDefaults\":true}}','ask',1);
                      INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
                        VALUES(app.current_wid(),'conv','b','local-owner','open');
                      INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,
                        storage_key,sdk_version,format_version,status,created_at)
                        VALUES(app.current_wid(),'rs','personal','local-owner','conv','b','rs','1','1','active',1);
-                     INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
-                       VALUES(app.current_wid(),'task-1','personal','b','local-owner','conv','awaiting_approval',1,9007199254740991);
+                     INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,authorized_session_id,status,created_at,deadline_at)
+                       VALUES(app.current_wid(),'task-1','personal','b','local-owner','conv','desktop-owner','awaiting_approval',1,9007199254740991);
                      INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,
                        runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,
                        model_id,status,started_at)
@@ -545,7 +566,7 @@ mod tests {
                        target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,authorization_snapshot_json,created_at)
                        VALUES
                          (app.current_wid(),'call-ok','task-1','run-1','personal','local-owner','conv','b','rs','e1','p1',
-                          'connector.call','1','connector','conn-1','{{\"action\":\"connector.call\",\"connectorId\":\"conn-1\",\"tool\":\"list\"}}','{{}}','{digest_hex}','awaiting_approval','{{}}',2),
+                          'skill.delete','1','connector','skill-1','{ok_args_json}','{ok_env}','{digest_hex}','awaiting_approval','{ok_snapshot}',2),
                          (app.current_wid(),'call-secret','task-1','run-1','personal','local-owner','conv','b','rs','e2','p2',
                           'secret.read','1','connector','conn-1','{{\"action\":\"secret.read\"}}','{{}}','{secret_digest}','awaiting_approval','{{}}',3);
                      INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
@@ -565,7 +586,34 @@ mod tests {
             .await;
 
             let vault = Arc::new(VaultKey::from_root(&[5; 32], None).unwrap());
+            let auth = Arc::new(crate::domains::identity::WorkspaceAuth {
+                store: store.clone(),
+                wid: db.wid,
+                epoch: 1,
+                incoming: core_domain::domains::identity::Key::new(
+                    &core_domain::domains::identity::random::<32>().unwrap(),
+                )
+                .unwrap(),
+                outgoing: core_domain::domains::identity::Key::new(
+                    &core_domain::domains::identity::random::<32>().unwrap(),
+                )
+                .unwrap(),
+                endpoint: crate::domains::identity::EdgeEndpoint::Loopback(
+                    "127.0.0.1:1".parse().unwrap(),
+                ),
+            });
+            let links = Arc::new(
+                super::super::adapters::Links::new(
+                    auth,
+                    "http://127.0.0.1:1".into(),
+                    Arc::new(WorkspaceCipher::from_root(&[5; 32], None).unwrap()),
+                    store.clone(),
+                )
+                .unwrap(),
+            );
             let ws = Workspace {
+                bots: links,
+                tools: Arc::new(super::super::tools::Registry::new().unwrap()),
                 origin: "http://127.0.0.1:1".into(),
                 devices: Default::default(),
                 public_core: "core".into(),

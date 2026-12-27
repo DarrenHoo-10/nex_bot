@@ -18,12 +18,11 @@ use core_domain::{
 };
 use core_store::{
     Store,
-    postgres::{PgRead, PgStore, db_error},
+    postgres::{PgRead, PgStore},
 };
 use core_wire::domains::sync_push::{Channel, PushRef};
 use regress::Regex;
 use serde_json::{Value, json};
-use sqlx::Row;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
@@ -83,22 +82,10 @@ impl Authoritative {
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
-        let wid = tx.context().wid();
-        let dev: Option<(bool, bool, Vec<String>, Vec<String>)> = sqlx::query_as(
-            "SELECT cli_enabled, reply_all_bots, reply_bot_ids, muted_bot_ids
-             FROM app.apns_devices
-             WHERE wid=$1 AND binding=$2 AND token_hash=$3 AND session_id=$4
-               AND alerts_enabled AND retry_after<=$5",
-        )
-        .bind(wid)
-        .bind(event.version)
-        .bind(&event.digest)
-        .bind(session)
-        .bind(at)
-        .fetch_optional(tx.connection())
-        .await
-        .map_err(db_error)?;
-        let Some((cli_enabled, reply_all, reply_bots, muted_bots)) = dev else {
+        let Some(dev) = tx
+            .push_alert_device(event.version, &event.digest, session, at)
+            .await?
+        else {
             return Ok(None);
         };
 
@@ -113,9 +100,9 @@ impl Authoritative {
                     tx,
                     masks,
                     message_id,
-                    reply_all,
-                    &reply_bots,
-                    &muted_bots,
+                    dev.reply_all,
+                    &dev.reply_bots,
+                    &dev.muted_bots,
                     session,
                     &event.event,
                     sounds,
@@ -123,7 +110,7 @@ impl Authoritative {
                 )
                 .await;
         }
-        if !cli_enabled {
+        if !dev.cli_enabled {
             return Ok(None);
         }
         if let Some(card_id) = event.event.strip_prefix("card:") {
@@ -146,30 +133,12 @@ impl Authoritative {
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
-        let wid = tx.context().wid();
-        let row: Option<(String, String, String)> = sqlx::query_as(
-            "SELECT b.id, b.name, t.tool_name
-             FROM app.approvals a
-             JOIN app.tool_calls t ON (t.wid,t.id)=(a.wid,a.tool_call_id)
-             JOIN app.tasks tk ON (tk.wid,tk.id)=(t.wid,t.task_id)
-             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
-             WHERE a.wid=$1 AND a.id=$2 AND a.status='pending' AND a.expires_at>$3
-               AND tk.ended_at IS NULL AND b.status='active'
-               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=t.conversation_id)
-               AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE g.wid=t.wid AND g.task_id=t.task_id AND g.execution=1)",
-        )
-        .bind(wid)
-        .bind(approval_id)
-        .bind(at)
-        .fetch_optional(tx.connection())
-        .await
-        .map_err(db_error)?;
-        let Some((bot_id, bot_name, tool_name)) = row else {
+        let Some(row) = tx.push_approval_alert(approval_id, at).await? else {
             return Ok(None);
         };
-        let title = format_bot_title(masks, &bot_name, None);
-        let body = format_approval_line(&tool_name, "", false);
-        let look = bot_look(tx, &bot_id).await?;
+        let title = format_bot_title(masks, &row.bot_name, None);
+        let body = format_approval_line(&row.tool_name, "", false);
+        let look = bot_look(tx, &row.bot_id).await?;
         Ok(Some(sounds.payload(
             Alert {
                 title: &title,
@@ -177,7 +146,7 @@ impl Authoritative {
                 body: &body,
                 look: look.as_deref(),
                 target: Target::Bot {
-                    id: &bot_id,
+                    id: &row.bot_id,
                     approval: true,
                     urgent: false,
                     reminder: false,
@@ -204,42 +173,10 @@ impl Authoritative {
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
-        let wid = tx.context().wid();
-        let row = sqlx::query(
-            "SELECT m.id, m.bot_id, b.name, m.content, m.kind, m.source_key,
-                    r.state AS job_state, r.summary AS job_summary, r.question AS job_question,
-                    j.title AS job_title, o.name AS routine_name, t.status AS task_status
-             FROM app.chat_visible m
-             JOIN app.bots b ON b.wid=$1 AND b.id=m.bot_id
-             JOIN app.inbox i ON i.wid=$1 AND i.bot_id=m.bot_id
-             LEFT JOIN app.agent_topics p ON p.wid=$1 AND p.conversation_id=m.conversation_id
-             LEFT JOIN app.agent_job_reports r ON r.wid=$1 AND m.source_key LIKE 'job-report:%'
-               AND r.id=substr(m.source_key, length('job-report:') + 1)
-             LEFT JOIN app.agent_jobs j ON j.wid=$1 AND j.id=r.job_id
-             LEFT JOIN app.routine_occurrences o ON o.wid=$1 AND o.task_id=m.task_id
-             LEFT JOIN app.tasks t ON t.wid=$1 AND t.id=m.task_id
-             WHERE m.id=$2 AND b.status='active'
-               AND m.seq > coalesce(p.read_seq, i.read_seq)
-               AND m.content <> '[已遗忘]' AND trim(m.content) <> ''
-               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=m.task_id)
-               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=m.conversation_id)
-               AND (
-                 (m.source_key LIKE 'knowledge-reminder:%' AND m.role='system' AND m.task_id IS NULL AND m.conversation_id IS NULL) OR
-                 (m.source_key LIKE 'answer:%' AND m.role='assistant') OR
-                 ((m.source_key LIKE 'job-report:%' OR (m.source_key LIKE 'routine-report:%' AND coalesce(t.status,'')<>'cancelled'))
-                  AND (m.role='assistant' OR (m.role='system' AND m.kind='error')))
-               )
-             ORDER BY m.seq DESC LIMIT 1",
-        )
-        .bind(wid)
-        .bind(message_id)
-        .fetch_optional(tx.connection())
-        .await
-        .map_err(db_error)?;
-        let Some(row) = row else {
+        let Some(row) = tx.push_reply_alert(message_id).await? else {
             return Ok(None);
         };
-        let bot_id: String = row.try_get("bot_id").map_err(db_error)?;
+        let bot_id = row.bot_id;
         let subscribed = if reply_all {
             !muted_bots.iter().any(|id| id == &bot_id)
         } else {
@@ -248,16 +185,16 @@ impl Authoritative {
         if !subscribed {
             return Ok(None);
         }
-        let bot_name: String = row.try_get("name").map_err(db_error)?;
-        let content: String = row.try_get("content").map_err(db_error)?;
-        let kind: String = row.try_get("kind").map_err(db_error)?;
-        let source_key: String = row.try_get("source_key").map_err(db_error)?;
-        let job_state: Option<String> = row.try_get("job_state").map_err(db_error)?;
-        let job_summary: Option<String> = row.try_get("job_summary").map_err(db_error)?;
-        let job_question: Option<String> = row.try_get("job_question").map_err(db_error)?;
-        let job_title: Option<String> = row.try_get("job_title").map_err(db_error)?;
-        let routine_name: Option<String> = row.try_get("routine_name").map_err(db_error)?;
-        let task_status: Option<String> = row.try_get("task_status").map_err(db_error)?;
+        let bot_name = row.bot_name;
+        let content = row.content;
+        let kind = row.kind;
+        let source_key = row.source_key;
+        let job_state = row.job_state;
+        let job_summary = row.job_summary;
+        let job_question = row.job_question;
+        let job_title = row.job_title;
+        let routine_name = row.routine_name;
+        let task_status = row.task_status;
 
         let reminder = source_key.starts_with("knowledge-reminder:");
         if reminder && !self.allow_reminder(tx, &bot_id, &source_key, at).await? {
@@ -365,7 +302,10 @@ impl Authoritative {
         if opts["enabled"] != true || opts["botId"] != bot_id || last <= 0 {
             return Ok(false);
         }
-        let clock = reminders.zone.wall(at)?;
+        let tz = opts["timeZone"].as_str().unwrap_or("Asia/Shanghai");
+        let zone = core_domain::zone::Zone::parse(tz)
+            .or_else(|_| core_domain::zone::Zone::parse("Asia/Shanghai"))?;
+        let clock = zone.wall(at)?;
         let day = clock.date().to_string();
         if opts["hour"] != clock.hour()
             || reminders.state["lastDay"] != day
@@ -392,46 +332,20 @@ impl Authoritative {
         sounds: &Sounds,
         at: i64,
     ) -> Result<Option<Payload>> {
-        let wid = tx.context().wid();
-        let row = sqlx::query(
-            "SELECT r.session_key, r.kind, r.tool, r.summary_json, r.options_json,
-                    s.title, s.device_id, d.name AS device_name
-             FROM app.cli_agent_requests r
-             JOIN app.cli_agent_sessions s ON (s.wid,s.key)=(r.wid,r.session_key)
-             LEFT JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status<>'revoked'
-             WHERE r.wid=$1 AND r.id=$2 AND r.status='pending' AND NOT r.team_held
-               AND r.expires_at>$3 AND s.hidden=0 AND s.state<>'stopped'
-               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
-                 WHERE w.wid=s.wid AND w.session_key=s.key AND (w.archived=1 OR w.deleted_at IS NOT NULL))",
-        )
-        .bind(wid)
-        .bind(card_id)
-        .bind(at)
-        .fetch_optional(tx.connection())
-        .await
-        .map_err(db_error)?;
-        let Some(row) = row else {
+        let Some(row) = tx.push_cli_card(card_id, at).await? else {
             return Ok(None);
         };
-        let key: String = row.try_get("session_key").map_err(db_error)?;
-        let kind: String = row.try_get("kind").map_err(db_error)?;
-        let tool: String = row.try_get("tool").map_err(db_error)?;
-        let summary_enc: String = row.try_get("summary_json").map_err(db_error)?;
-        let options_enc: Option<String> = row.try_get("options_json").map_err(db_error)?;
-        let session_title: Option<String> = row.try_get("title").map_err(db_error)?;
-        let device_id: String = row.try_get("device_id").map_err(db_error)?;
-        let device_name: Option<String> = row.try_get("device_name").map_err(db_error)?;
-
-        let summary_val: Value = self.cipher.decrypt_json(&summary_enc)?;
-        let extra: Value = match options_enc.as_deref() {
+        let summary_val: Value = self.cipher.decrypt_json(&row.summary_enc)?;
+        let extra: Value = match row.options_enc.as_deref() {
             Some(raw) => self.cipher.decrypt_json(raw)?,
             None => Value::Null,
         };
-        let body = request_preview(masks, &kind, &tool, &summary_val, &extra);
-        let title = mobile_session_title(masks, session_title.as_deref().unwrap_or(""));
-        let subtitle = device_name
+        let body = request_preview(masks, &row.kind, &row.tool, &summary_val, &extra);
+        let title = mobile_session_title(masks, row.session_title.as_deref().unwrap_or(""));
+        let subtitle = row
+            .device_name
             .as_deref()
-            .and_then(|n| mobile_device_subtitle(masks, n, Some(&device_id)));
+            .and_then(|n| mobile_device_subtitle(masks, n, Some(&row.device_id)));
         Ok(Some(sounds.payload(
             Alert {
                 title: &title,
@@ -439,7 +353,7 @@ impl Authoritative {
                 body: &body,
                 look: None,
                 target: Target::Cli {
-                    session: &key,
+                    session: &row.session_key,
                     completed: false,
                 },
             },
@@ -461,84 +375,24 @@ impl Authoritative {
         let Some((key, phase, decision_id, since)) = parse_cli_event(event_id) else {
             return Ok(None);
         };
-        let wid = tx.context().wid();
-        let row = sqlx::query(
-            "SELECT s.title, s.device_id, s.state, d.name AS device_name,
-                    a.phase AS att_phase, a.seen_at, a.turn_ended_at, a.turn_reason, a.turn_error,
-                    p.preview
-             FROM app.cli_agent_sessions s
-             LEFT JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status<>'revoked'
-             LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key)=(s.wid,s.key)
-             LEFT JOIN app.cli_mobile_pending p ON (p.wid,p.session_key)=(s.wid,s.key)
-             WHERE s.wid=$1 AND s.key=$2 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
-               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
-                 WHERE w.wid=s.wid AND w.session_key=s.key
-                   AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
-               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
-               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
-                 AND (bd.status IN ('running','reviewing','needs_user')
-                      OR (bd.created_at<=$3 AND bd.updated_at>=$3)))",
-        )
-        .bind(wid)
-        .bind(&key)
-        .bind(since)
-        .fetch_optional(tx.connection())
-        .await
-        .map_err(db_error)?;
-        let Some(row) = row else {
+        let Some(row) = tx.push_cli_attention(&key, since).await? else {
             return Ok(None);
         };
-        let session_title: Option<String> = row.try_get("title").map_err(db_error)?;
-        let device_id: String = row.try_get("device_id").map_err(db_error)?;
-        let state: String = row.try_get("state").map_err(db_error)?;
-        let device_name: Option<String> = row.try_get("device_name").map_err(db_error)?;
-        let seen_at: i64 = row
-            .try_get::<Option<i64>, _>("seen_at")
-            .map_err(db_error)?
-            .unwrap_or(0);
-        let turn_ended_at: i64 = row
-            .try_get::<Option<i64>, _>("turn_ended_at")
-            .map_err(db_error)?
-            .unwrap_or(0);
-        let turn_reason: Option<String> = row.try_get("turn_reason").map_err(db_error)?;
-        let turn_error: Option<String> = row.try_get("turn_error").map_err(db_error)?;
-        let preview_enc: Option<String> = row.try_get("preview").map_err(db_error)?;
 
         let active = match phase.as_str() {
             "done" | "asked" => {
-                turn_ended_at >= since
-                    && seen_at < since
-                    && turn_reason.as_deref() != Some("interrupted")
+                row.turn_ended_at >= since
+                    && row.seen_at < since
+                    && row.turn_reason.as_deref() != Some("interrupted")
             }
             "error" => {
-                turn_ended_at >= since && seen_at < since && turn_reason.as_deref() == Some("error")
+                row.turn_ended_at >= since
+                    && row.seen_at < since
+                    && row.turn_reason.as_deref() == Some("error")
             }
-            "decide" => sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(
-                    SELECT FROM app.cli_team_reviews g
-                    JOIN app.cli_team_runs r ON (r.wid,r.id)=(g.wid,g.run_id)
-                    WHERE g.wid=$1 AND r.lead_key=$2 AND r.status IN ('active','paused')
-                      AND g.phase='needs_decision' AND ($3::text IS NULL OR g.decision_id=$3)
-                )",
-            )
-            .bind(wid)
-            .bind(&key)
-            .bind(decision_id.as_deref())
-            .fetch_one(tx.connection())
-            .await
-            .map_err(db_error)?,
+            "decide" => tx.push_cli_has_decide(&key, decision_id.as_deref()).await?,
             "needs_you" => {
-                state == "waiting"
-                    || sqlx::query_scalar::<_, bool>(
-                        "SELECT EXISTS(SELECT FROM app.cli_agent_requests
-                          WHERE wid=$1 AND session_key=$2 AND status='pending' AND NOT team_held AND expires_at>$3)",
-                    )
-                    .bind(wid)
-                    .bind(&key)
-                    .bind(at)
-                    .fetch_one(tx.connection())
-                    .await
-                    .map_err(db_error)?
+                row.state == "waiting" || tx.push_cli_has_pending_request(&key, at).await?
             }
             _ => false,
         };
@@ -546,14 +400,16 @@ impl Authoritative {
             return Ok(None);
         }
 
-        let decrypted_preview = preview_enc
+        let decrypted_preview = row
+            .preview_enc
             .as_deref()
             .and_then(|enc| self.cipher.decrypt(enc).ok())
             .map(|s| notification_text(masks, s.as_str(), phase == "asked", phase == "done"))
             .unwrap_or_default();
         let body = match phase.as_str() {
             "error" => {
-                let err_clean = turn_error
+                let err_clean = row
+                    .turn_error
                     .as_deref()
                     .map(|e| notification_text(masks, e, false, false))
                     .unwrap_or_default();
@@ -576,10 +432,11 @@ impl Authoritative {
             }
             _ => "需要你确认一下".to_owned(),
         };
-        let title = mobile_session_title(masks, session_title.as_deref().unwrap_or(""));
-        let subtitle = device_name
+        let title = mobile_session_title(masks, row.session_title.as_deref().unwrap_or(""));
+        let subtitle = row
+            .device_name
             .as_deref()
-            .and_then(|n| mobile_device_subtitle(masks, n, Some(&device_id)));
+            .and_then(|n| mobile_device_subtitle(masks, n, Some(&row.device_id)));
         Ok(Some(sounds.payload(
             Alert {
                 title: &title,
@@ -605,7 +462,6 @@ impl Authoritative {
         session: &str,
         at: i64,
     ) -> Result<Option<Payload>> {
-        let wid = tx.context().wid();
         let end = event.event.starts_with("live:end:");
         let seq = if event.event.starts_with("live:") {
             Some(
@@ -618,34 +474,23 @@ impl Authoritative {
         } else {
             None
         };
-        let dev: Option<(bool, bool, String)> = sqlx::query_as(
-            "SELECT activity_bot_enabled, activity_cli_enabled, appearance
-             FROM app.apns_devices
-             WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND session_id=$4
-               AND activity_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
-               AND ($5::bigint IS NULL OR activity_seq=$5)",
-        )
-        .bind(wid)
-        .bind(event.version)
-        .bind(&event.digest)
-        .bind(session)
-        .bind(seq)
-        .fetch_optional(tx.connection())
-        .await
-        .map_err(db_error)?;
-        let Some((bot_enabled, cli_enabled, appearance)) = dev else {
+        let Some(dev) = tx
+            .push_activity_device(event.version, &event.digest, session, seq)
+            .await?
+        else {
             return Ok(None);
         };
 
         let mut candidates: Vec<ActivityItem> = Vec::new();
-        if bot_enabled {
+        if dev.bot_enabled {
             self.collect_bot_activity(tx, masks, at, &mut candidates)
                 .await?;
         }
-        if cli_enabled {
+        if dev.cli_enabled {
             self.collect_cli_activity(tx, masks, at, &mut candidates)
                 .await?;
         }
+        let appearance = dev.appearance;
         candidates.sort_by(|a, b| {
             a.rank
                 .cmp(&b.rank)
@@ -714,167 +559,75 @@ impl Authoritative {
         at: i64,
         out: &mut Vec<ActivityItem>,
     ) -> Result<()> {
-        let wid = tx.context().wid();
         let mut represented_jobs: HashSet<String> = HashSet::new();
 
         // 1. Pending Bot approvals.
-        let approvals = sqlx::query(
-            "SELECT a.id, a.created_at, t.bot_id, t.tool_name, b.name AS bot_name,
-                    j.id AS job_id, j.title AS job_title, o.name AS routine_name
-             FROM app.approvals a
-             JOIN app.tool_calls t ON (t.wid,t.id)=(a.wid,a.tool_call_id)
-             JOIN app.tasks tk ON (tk.wid,tk.id)=(t.wid,t.task_id)
-             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
-             LEFT JOIN app.agent_jobs j ON j.wid=t.wid AND j.conversation_id=t.conversation_id AND j.stopped_at IS NULL
-             LEFT JOIN app.routine_occurrences o ON o.wid=t.wid AND o.task_id=t.task_id
-             WHERE a.wid=$1 AND a.status='pending' AND a.expires_at>$2 AND tk.ended_at IS NULL
-               AND b.status='active'
-               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=t.conversation_id)
-               AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE g.wid=t.wid AND g.task_id=t.task_id AND g.execution=1)
-             ORDER BY a.created_at DESC, a.legacy_seq DESC",
-        )
-        .bind(wid)
-        .bind(at)
-        .fetch_all(tx.connection())
-        .await
-        .map_err(db_error)?;
-        for row in approvals {
-            let id: String = row.try_get("id").map_err(db_error)?;
-            let created_at: i64 = row.try_get("created_at").map_err(db_error)?;
-            let bot_id: String = row.try_get("bot_id").map_err(db_error)?;
-            let tool_name: String = row.try_get("tool_name").map_err(db_error)?;
-            let bot_name: String = row.try_get("bot_name").map_err(db_error)?;
-            let job_id: Option<String> = row.try_get("job_id").map_err(db_error)?;
-            let job_title: Option<String> = row.try_get("job_title").map_err(db_error)?;
-            let routine_name: Option<String> = row.try_get("routine_name").map_err(db_error)?;
-            if let Some(jid) = job_id {
+        for row in tx.push_activity_approvals(at).await? {
+            if let Some(jid) = row.job_id {
                 represented_jobs.insert(jid);
             }
             out.push(ActivityItem {
-                key: format!("bot:{bot_id}:approval:{id}"),
+                key: format!("bot:{}:approval:{}", row.bot_id, row.id),
                 phase: "needs_you",
                 rank: 10,
                 title: format_bot_title(
                     masks,
-                    &bot_name,
-                    job_title.as_deref().or(routine_name.as_deref()),
+                    &row.bot_name,
+                    row.job_title.as_deref().or(row.routine_name.as_deref()),
                 ),
-                preview: format_approval_line(&tool_name, "", false),
-                since: created_at,
+                preview: format_approval_line(&row.tool_name, "", false),
+                since: row.created_at,
                 source: "bot",
-                bot_id: Some(bot_id),
+                bot_id: Some(row.bot_id),
             });
         }
 
         // 2. Active background jobs.
-        let active_jobs = sqlx::query(
-            "SELECT j.id AS job_id, j.bot_id, j.title AS job_title, b.name AS bot_name,
-                    t.status AS task_status, t.created_at AS started_at,
-                    greatest(j.created_at, coalesce(j.progress_at, 0), coalesce(t.created_at, 0)) AS activity_at
-             FROM app.agent_jobs j
-             JOIN app.bots b ON (b.wid,b.id)=(j.wid,j.bot_id)
-             JOIN LATERAL (
-               SELECT q.id, q.status, q.created_at, q.ended_at
-               FROM app.tasks q WHERE q.wid=j.wid AND q.conversation_id=j.conversation_id
-               ORDER BY q.created_at DESC, q.id DESC LIMIT 1
-             ) t ON true
-             WHERE j.wid=$1 AND b.status='active' AND j.stopped_at IS NULL
-               AND t.ended_at IS NULL AND t.status<>'cancelled'
-               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=j.conversation_id)
-               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=j.wid AND f.task_id=t.id)
-             ORDER BY t.created_at DESC, j.legacy_seq DESC",
-        )
-        .bind(wid)
-        .fetch_all(tx.connection())
-        .await
-        .map_err(db_error)?;
-        for row in active_jobs {
-            let job_id: String = row.try_get("job_id").map_err(db_error)?;
-            if represented_jobs.contains(&job_id) {
+        for row in tx.push_activity_jobs().await? {
+            if represented_jobs.contains(&row.job_id) {
                 continue;
             }
-            let task_status: String = row.try_get("task_status").map_err(db_error)?;
-            represented_jobs.insert(job_id.clone());
-            if task_status == "awaiting_approval" {
+            represented_jobs.insert(row.job_id.clone());
+            if row.task_status == "awaiting_approval" {
                 continue;
             }
-            let bot_id: String = row.try_get("bot_id").map_err(db_error)?;
-            let job_title: String = row.try_get("job_title").map_err(db_error)?;
-            let bot_name: String = row.try_get("bot_name").map_err(db_error)?;
-            let started_at: i64 = row.try_get("started_at").map_err(db_error)?;
-            let activity_at: i64 = row.try_get("activity_at").map_err(db_error)?;
-            let stalled = matches!(task_status.as_str(), "needs_reconciliation" | "paused");
+            let stalled = matches!(row.task_status.as_str(), "needs_reconciliation" | "paused");
             out.push(ActivityItem {
-                key: format!("bot:{bot_id}:job:{job_id}"),
+                key: format!("bot:{}:job:{}", row.bot_id, row.job_id),
                 phase: if stalled { "error" } else { "working" },
                 rank: if stalled { 0 } else { 30 },
-                title: format_bot_title(masks, &bot_name, Some(&job_title)),
-                preview: if task_status == "paused" {
+                title: format_bot_title(masks, &row.bot_name, Some(&row.job_title)),
+                preview: if row.task_status == "paused" {
                     "任务已暂停，等待恢复".to_owned()
                 } else if stalled {
                     "任务需要核对后继续".to_owned()
                 } else {
                     String::new()
                 },
-                since: if stalled { activity_at } else { started_at },
+                since: if stalled {
+                    row.activity_at
+                } else {
+                    row.started_at
+                },
                 source: "bot",
-                bot_id: Some(bot_id),
+                bot_id: Some(row.bot_id),
             });
         }
 
         // 3. Unread recent latest job-report per active job.
         let alert_since = at.saturating_sub(ALERT_REPORT_MAX_AGE_MS);
         let done_since = at.saturating_sub(DONE_REPORT_MAX_AGE_MS);
-        let job_reports = sqlx::query(
-            "SELECT j.id AS job_id, j.bot_id, j.title AS job_title, b.name AS bot_name,
-                    r.state AS report_state, r.summary, r.question,
-                    m.id AS message_id, m.created_at AS reported_at
-             FROM app.agent_jobs j
-             JOIN app.bots b ON (b.wid,b.id)=(j.wid,j.bot_id)
-             JOIN LATERAL (
-               SELECT q.id, q.task_id, q.state, q.summary, q.question, q.message_id
-               FROM app.agent_job_reports q WHERE q.wid=j.wid AND q.job_id=j.id
-               ORDER BY q.created_at DESC, q.legacy_seq DESC LIMIT 1
-             ) r ON true
-             JOIN app.chat_visible m ON m.id=r.message_id
-             JOIN app.inbox i ON i.wid=j.wid AND i.bot_id=m.bot_id
-             LEFT JOIN app.agent_topics p ON p.wid=j.wid AND p.conversation_id=m.conversation_id
-             LEFT JOIN app.job_archive_state a ON a.wid=j.wid AND a.job_id=j.id AND a.task_id=r.task_id
-             WHERE j.wid=$1 AND b.status='active' AND j.stopped_at IS NULL
-               AND a.archived_at IS NULL
-               AND m.content<>'[已遗忘]' AND m.seq > coalesce(p.read_seq, i.read_seq)
-               AND m.created_at >= $2
-               AND (r.state IN ('ready','question','blocked','failed') OR (r.state='dropped' AND j.todo_id IS NOT NULL))
-               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=j.conversation_id)
-               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=m.conversation_id)
-               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=j.wid AND f.task_id=r.task_id)
-             ORDER BY m.created_at DESC, m.rowid DESC",
-        )
-        .bind(wid)
-        .bind(alert_since)
-        .fetch_all(tx.connection())
-        .await
-        .map_err(db_error)?;
-        for row in job_reports {
-            let job_id: String = row.try_get("job_id").map_err(db_error)?;
-            if represented_jobs.contains(&job_id) {
+        for row in tx.push_activity_job_reports(alert_since).await? {
+            if represented_jobs.contains(&row.job_id) {
                 continue;
             }
-            let state: String = row.try_get("report_state").map_err(db_error)?;
-            let reported_at: i64 = row.try_get("reported_at").map_err(db_error)?;
-            if matches!(state.as_str(), "ready" | "dropped") && reported_at < done_since {
+            if matches!(row.state.as_str(), "ready" | "dropped") && row.reported_at < done_since {
                 continue;
             }
-            represented_jobs.insert(job_id);
-            let bot_id: String = row.try_get("bot_id").map_err(db_error)?;
-            let job_title: String = row.try_get("job_title").map_err(db_error)?;
-            let bot_name: String = row.try_get("bot_name").map_err(db_error)?;
-            let summary: String = row.try_get("summary").map_err(db_error)?;
-            let question: Option<String> = row.try_get("question").map_err(db_error)?;
-            let message_id: String = row.try_get("message_id").map_err(db_error)?;
-            let (phase, rank, preview) = match state.as_str() {
+            represented_jobs.insert(row.job_id);
+            let (phase, rank, preview) = match row.state.as_str() {
                 "failed" | "blocked" => {
-                    let fb = if state == "blocked" {
+                    let fb = if row.state == "blocked" {
                         "任务暂时受阻"
                     } else {
                         "运行出错"
@@ -882,14 +635,18 @@ impl Authoritative {
                     (
                         "error",
                         0,
-                        format_error_line(&notification_text(masks, &summary, false, false), fb),
+                        format_error_line(
+                            &notification_text(masks, &row.summary, false, false),
+                            fb,
+                        ),
                     )
                 }
                 "question" => {
-                    let raw = question
+                    let raw = row
+                        .question
                         .as_deref()
                         .filter(|s| !s.is_empty())
-                        .unwrap_or(&summary);
+                        .unwrap_or(&row.summary);
                     let p = notification_text(masks, raw, true, false);
                     (
                         "asked",
@@ -902,7 +659,7 @@ impl Authoritative {
                     )
                 }
                 _ => {
-                    let p = notification_text(masks, &summary, false, true);
+                    let p = notification_text(masks, &row.summary, false, true);
                     (
                         "done",
                         20,
@@ -915,61 +672,25 @@ impl Authoritative {
                 }
             };
             out.push(ActivityItem {
-                key: format!("bot:{bot_id}:report:{message_id}"),
+                key: format!("bot:{}:report:{}", row.bot_id, row.message_id),
                 phase,
                 rank,
-                title: format_bot_title(masks, &bot_name, Some(&job_title)),
+                title: format_bot_title(masks, &row.bot_name, Some(&row.job_title)),
                 preview,
-                since: reported_at,
+                since: row.reported_at,
                 source: "bot",
-                bot_id: Some(bot_id),
+                bot_id: Some(row.bot_id),
             });
         }
 
         // 4. Unread recent latest routine-report per routine.
-        let routine_reports = sqlx::query(
-            "WITH ranked AS (
-               SELECT m.id AS message_id, b.name AS bot_name, o.name AS routine_name, t.status AS task_status,
-                      ROW_NUMBER() OVER (PARTITION BY o.routine_id, CASE WHEN o.routine_id IS NULL THEN m.id END
-                                         ORDER BY m.created_at DESC, m.rowid DESC) AS position
-               FROM app.chat_visible m
-               JOIN app.bots b ON b.wid=$1 AND b.id=m.bot_id
-               JOIN app.inbox i ON i.wid=$1 AND i.bot_id=m.bot_id
-               LEFT JOIN app.agent_topics p ON p.wid=$1 AND p.conversation_id=m.conversation_id
-               LEFT JOIN app.tasks t ON t.wid=$1 AND t.id=m.task_id
-               LEFT JOIN app.routine_occurrences o ON o.wid=$1 AND o.task_id=m.task_id
-               WHERE b.status='active' AND m.source_key LIKE 'routine-report:%'
-                 AND (m.role='assistant' OR (m.role='system' AND m.kind='error'))
-                 AND coalesce(t.status,'')<>'cancelled'
-                 AND m.content<>'[已遗忘]' AND m.seq > coalesce(p.read_seq, i.read_seq)
-                 AND m.created_at >= CASE WHEN m.kind='error' OR t.status='failed' THEN $2 ELSE $3 END
-                 AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=m.conversation_id)
-                 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=m.task_id)
-             )
-             SELECT r.message_id, r.bot_name, r.routine_name, r.task_status,
-                    m.bot_id, m.kind, m.content, m.created_at
-             FROM ranked r
-             JOIN app.chat_visible m ON m.id=r.message_id
-             WHERE r.position=1",
-        )
-        .bind(wid)
-        .bind(alert_since)
-        .bind(done_since)
-        .fetch_all(tx.connection())
-        .await
-        .map_err(db_error)?;
-        for row in routine_reports {
-            let message_id: String = row.try_get("message_id").map_err(db_error)?;
-            let bot_name: String = row.try_get("bot_name").map_err(db_error)?;
-            let routine_name: Option<String> = row.try_get("routine_name").map_err(db_error)?;
-            let task_status: Option<String> = row.try_get("task_status").map_err(db_error)?;
-            let bot_id: String = row.try_get("bot_id").map_err(db_error)?;
-            let kind: String = row.try_get("kind").map_err(db_error)?;
-            let content: String = row.try_get("content").map_err(db_error)?;
-            let reported_at: i64 = row.try_get("created_at").map_err(db_error)?;
-            let is_err = kind == "error" || task_status.as_deref() == Some("failed");
-            let heading = routine_heading(&content);
-            let stripped = strip_report_heading(&content);
+        for row in tx
+            .push_activity_routine_reports(alert_since, done_since)
+            .await?
+        {
+            let is_err = row.kind == "error" || row.task_status.as_deref() == Some("failed");
+            let heading = routine_heading(&row.content);
+            let stripped = strip_report_heading(&row.content);
             let preview = if is_err {
                 format_error_line(
                     &notification_text(masks, stripped, false, false),
@@ -984,14 +705,18 @@ impl Authoritative {
                 }
             };
             out.push(ActivityItem {
-                key: format!("bot:{bot_id}:report:{message_id}"),
+                key: format!("bot:{}:report:{}", row.bot_id, row.message_id),
                 phase: if is_err { "error" } else { "done" },
                 rank: if is_err { 0 } else { 20 },
-                title: format_bot_title(masks, &bot_name, routine_name.as_deref().or(heading)),
+                title: format_bot_title(
+                    masks,
+                    &row.bot_name,
+                    row.routine_name.as_deref().or(heading),
+                ),
                 preview,
-                since: reported_at,
+                since: row.reported_at,
                 source: "bot",
-                bot_id: Some(bot_id),
+                bot_id: Some(row.bot_id),
             });
         }
         Ok(())
@@ -1004,95 +729,57 @@ impl Authoritative {
         at: i64,
         out: &mut Vec<ActivityItem>,
     ) -> Result<()> {
-        let wid = tx.context().wid();
-        let rows = sqlx::query(
-            "SELECT s.key, s.title, s.state, s.last_activity_at,
-                    a.phase AS att_phase, a.phase_since, a.seen_at, a.turn_ended_at, a.turn_reason, a.turn_error,
-                    EXISTS(SELECT FROM app.cli_agent_requests q
-                      WHERE q.wid=s.wid AND q.session_key=s.key AND q.status='pending' AND NOT q.team_held AND q.expires_at>$2) AS has_req,
-                    EXISTS(SELECT FROM app.cli_team_reviews g JOIN app.cli_team_runs tr ON (tr.wid,tr.id)=(g.wid,g.run_id)
-                      WHERE g.wid=s.wid AND tr.lead_key=s.key AND tr.status IN ('active','paused') AND g.phase='needs_decision') AS has_decide
-             FROM app.cli_agent_sessions s
-             LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key)=(s.wid,s.key)
-             WHERE s.wid=$1 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
-               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
-                 WHERE w.wid=s.wid AND w.session_key=s.key
-                   AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
-               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
-               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
-                 AND bd.status IN ('running','reviewing','needs_user'))
-             ORDER BY s.last_activity_at DESC, s.key
-             LIMIT 200",
-        )
-        .bind(wid)
-        .bind(at)
-        .fetch_all(tx.connection())
-        .await
-        .map_err(db_error)?;
-        for row in rows {
-            let key: String = row.try_get("key").map_err(db_error)?;
-            let title_raw: Option<String> = row.try_get("title").map_err(db_error)?;
-            let state: String = row.try_get("state").map_err(db_error)?;
-            let last_activity: i64 = row.try_get("last_activity_at").map_err(db_error)?;
-            let att_phase: Option<String> = row.try_get("att_phase").map_err(db_error)?;
-            let phase_since: Option<i64> = row.try_get("phase_since").map_err(db_error)?;
-            let seen_at: i64 = row
-                .try_get::<Option<i64>, _>("seen_at")
-                .map_err(db_error)?
-                .unwrap_or(0);
-            let turn_ended_at: i64 = row
-                .try_get::<Option<i64>, _>("turn_ended_at")
-                .map_err(db_error)?
-                .unwrap_or(0);
-            let turn_reason: Option<String> = row.try_get("turn_reason").map_err(db_error)?;
-            let turn_error: Option<String> = row.try_get("turn_error").map_err(db_error)?;
-            let has_req: bool = row.try_get("has_req").map_err(db_error)?;
-            let has_decide: bool = row.try_get("has_decide").map_err(db_error)?;
-
-            let title = mobile_session_title(masks, title_raw.as_deref().unwrap_or(""));
-            let picked = if has_req {
+        for row in tx.push_activity_cli(at).await? {
+            let title = mobile_session_title(masks, row.title.as_deref().unwrap_or(""));
+            let picked = if row.has_req {
                 Some((
                     "needs_you",
                     10,
-                    phase_since.unwrap_or(last_activity),
+                    row.phase_since.unwrap_or(row.last_activity),
                     "需要你确认一下".to_owned(),
                 ))
-            } else if has_decide {
+            } else if row.has_decide {
                 Some((
                     "decide",
                     11,
-                    phase_since.unwrap_or(last_activity),
+                    row.phase_since.unwrap_or(row.last_activity),
                     "需要你拍板决定".to_owned(),
                 ))
-            } else if state == "waiting" {
-                Some(("needs_you", 10, last_activity, "需要你确认一下".to_owned()))
-            } else if state == "running" {
-                Some(("working", 30, last_activity, String::new()))
-            } else if matches!(att_phase.as_deref(), Some("error" | "done"))
-                && turn_ended_at > seen_at
-                && turn_ended_at.saturating_add(CLI_GRACE_MS) <= at
-                && turn_reason.as_deref() != Some("interrupted")
+            } else if row.state == "waiting" {
+                Some((
+                    "needs_you",
+                    10,
+                    row.last_activity,
+                    "需要你确认一下".to_owned(),
+                ))
+            } else if row.state == "running" {
+                Some(("working", 30, row.last_activity, String::new()))
+            } else if matches!(row.att_phase.as_deref(), Some("error" | "done"))
+                && row.turn_ended_at > row.seen_at
+                && row.turn_ended_at.saturating_add(CLI_GRACE_MS) <= at
+                && row.turn_reason.as_deref() != Some("interrupted")
             {
-                if att_phase.as_deref() == Some("error") {
-                    let clean_err = turn_error
+                if row.att_phase.as_deref() == Some("error") {
+                    let clean_err = row
+                        .turn_error
                         .as_deref()
                         .map(|e| notification_text(masks, e, false, false))
                         .unwrap_or_default();
                     Some((
                         "error",
                         0,
-                        turn_ended_at,
+                        row.turn_ended_at,
                         format_error_line(&clean_err, "运行出错"),
                     ))
                 } else {
-                    Some(("done", 20, turn_ended_at, "查看最新回复".to_owned()))
+                    Some(("done", 20, row.turn_ended_at, "查看最新回复".to_owned()))
                 }
             } else {
                 None
             };
             if let Some((phase, rank, since, preview)) = picked {
                 out.push(ActivityItem {
-                    key,
+                    key: row.key,
                     phase,
                     rank,
                     title,
@@ -1119,15 +806,7 @@ struct ActivityItem {
 }
 
 async fn bot_look(tx: &mut PgRead, bot_id: &str) -> Result<Option<String>> {
-    let wid = tx.context().wid();
-    let saved: Option<String> = sqlx::query_scalar(
-        "SELECT appearance_json FROM app.bot_appearance WHERE wid=$1 AND bot_id=$2",
-    )
-    .bind(wid)
-    .bind(bot_id)
-    .fetch_optional(tx.connection())
-    .await
-    .map_err(db_error)?;
+    let (saved, first_id) = tx.push_bot_appearance(bot_id).await?;
     if let Some(raw) = saved
         && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
         && let Ok(valid) = bots::appearance(&parsed)
@@ -1138,12 +817,6 @@ async fn bot_look(tx: &mut PgRead, bot_id: &str) -> Result<Option<String>> {
             _ => None,
         });
     }
-    let first_id: Option<String> =
-        sqlx::query_scalar("SELECT id FROM app.bots WHERE wid=$1 ORDER BY created_at, id LIMIT 1")
-            .bind(wid)
-            .fetch_optional(tx.connection())
-            .await
-            .map_err(db_error)?;
     Ok(Some(
         default_plush(bot_id, first_id.as_deref().unwrap_or("")).to_owned(),
     ))
@@ -1680,7 +1353,14 @@ mod tests {
     #[test]
     fn preview_redacts_secrets_strips_code_and_formats_approvals() {
         let mut masks = Masks::default();
-        masks.include("topsecret-9988");
+        let form = core_domain::domains::vault::form(&json!({
+            "fields": [{"key": "token", "label": "令牌", "type": "password", "required": true}]
+        }))
+        .unwrap();
+        let values =
+            core_domain::domains::vault::merge(&form, &json!({"token": "topsecret-9988"}), None)
+                .unwrap();
+        masks.include(&values);
         assert_eq!(
             notification_text(&masks, "token is topsecret-9988", false, false),
             ""

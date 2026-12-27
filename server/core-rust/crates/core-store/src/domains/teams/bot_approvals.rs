@@ -269,3 +269,48 @@ impl PgWrite {
         Ok(result)
     }
 }
+
+impl PgWrite {
+    /// D06 archives the bot only after its pending work and hidden approvals
+    /// have been closed or returned to the owner in this transaction.
+    pub(crate) async fn archive_team_bot(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        bot: &str,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        let now = self.team_time().await?;
+        let open = rows!(
+            self,
+            "SELECT to_jsonb(id) FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND bot_id=$1 AND status IN ('running','reviewing','needs_user') ORDER BY id FOR UPDATE",
+            bot
+        );
+        for row in open {
+            let dispatch = row.as_str().ok_or(CoreError::Internal)?;
+            self.team_close_scope(closure::Scope::Dispatch(dispatch), now)
+                .await?;
+            exec!(
+                self,
+                "UPDATE app.bot_cli_dispatches SET status='cancelled',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                dispatch,
+                now
+            );
+        }
+        let held = rows!(
+            self,
+            "SELECT jsonb_build_object('key',session_key,'id',request_id) FROM app.bot_cli_approvals WHERE wid=app.current_wid() AND bot_id=$1 AND state IN ('held','deciding') ORDER BY due_at,request_id FOR UPDATE",
+            bot
+        );
+        for row in held {
+            self.team_bot_handoff(
+                cipher,
+                s(&row, "key"),
+                s(&row, "id"),
+                "助手已归档，待审批请求已转交用户",
+                now,
+            )
+            .await?;
+        }
+        self.team_changed(now).await
+    }
+}

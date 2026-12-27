@@ -49,26 +49,32 @@ impl Workspace {
         bot: &str,
         task: Option<&str>,
     ) -> Result<catalog::Prompt> {
-        let (profile,origin,public,iso):(Value,Option<String>,bool,String)=get!(tx,"SELECT jsonb_build_object('id',b.id,'name',b.name,'instructions',b.instructions),
-            (SELECT origin FROM app.agent_task_links WHERE task_id=$3),
-            EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=c.id AND audience='public') OR EXISTS(SELECT FROM app.chat_external WHERE conversation_id=c.id),
+        let (profile,iso):(Value,String)=get!(tx,"SELECT jsonb_build_object('id',b.id,'name',b.name,'instructions',b.instructions),
             to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
             FROM app.conversations c JOIN app.bots b ON (b.wid,b.id)=(c.wid,c.bot_id)
             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.status='open' AND b.id=$2 AND b.owner_user_id='local-owner' AND b.status='active'",
-            conversation,bot,task).ok_or(CoreError::Forbidden)?;
-        let external = external_origin(tx, conversation, task).await? != origin::Origin::Local;
-        let role = match origin.as_deref() {
-            Some("routine") => catalog::Origin::Routine,
-            Some("job") => catalog::Origin::Job,
-            _ if external => catalog::Origin::Delegated,
-            _ => catalog::Origin::Owner,
+            conversation,bot).ok_or(CoreError::Forbidden)?;
+        use core_domain::domains::runtime::source::Source;
+        let (role, source) = if let Some(task) = task {
+            let caller = tx.tool_caller(task).await?;
+            (caller.role, caller.source)
+        } else {
+            (catalog::Origin::Delegated, Source::Unknown)
         };
-        let grants = catalog::Grants {
-            origin: role,
-            allowed: vec!["tool.search".into()],
-            phone: false,
-            avatar: false,
-        };
+        let public = matches!(
+            source,
+            Source::PublicTopic | Source::ChannelOther | Source::Group
+        );
+        let external = matches!(
+            source,
+            Source::ExternalBot
+                | Source::ChannelOwner
+                | Source::ChannelOther
+                | Source::Unknown
+                | Source::Finance
+        );
+        let mut grants = self.tool_grants(tx, bot, task, role, source).await?;
+        grants.avatar &= source.owner();
         let note:String=val!(tx,"SELECT coalesce(string_agg(n.text,E'\\n' ORDER BY n.seq),'') FROM app.conversation_note_items n WHERE n.conversation_id=$1 AND n.bot_id=$2 AND n.deleted_at IS NULL
               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=n.task_id)",conversation,bot);
         let masks = tx.vault_masks(&self.vault).await?;
@@ -120,16 +126,7 @@ impl ToolResultMask<PgWrite> for Workspace {
 }
 impl<M: Send> ToolRecheck<PgTx<M>> for Workspace {
     fn recheck<'a>(&'a self, tx: &'a mut PgTx<M>, op: &'a Operation) -> Pending<'a, ()> {
-        Box::pin(async move {
-            if op.action != "tool.search" {
-                return Err(dependency("D08 tool policy"));
-            }
-            let live:bool=val!(tx,"SELECT EXISTS(SELECT FROM app.tool_calls c JOIN app.tasks t ON (c.wid,c.task_id)=(t.wid,t.id)
-                JOIN app.run_lease l ON (l.wid,l.task_id,l.generation)=(t.wid,t.id,t.run_generation)
-                JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id) WHERE c.id=$1 AND t.id=$2 AND c.delivery_run=l.run_id AND t.status='running'
-                AND t.ended_at IS NULL AND b.status='active' AND l.deadline_ms>$3)",&op.call_id,&op.task,now());
-            live.then_some(()).ok_or(CoreError::StaleFence)
-        })
+        Box::pin(async move { self.verify_tool(tx, op).await.map(|_| ()) })
     }
 }
 
@@ -259,48 +256,32 @@ impl Dependencies<PgWrite> for Workspace {
         run: &'a Run,
         intent: &'a Intent,
     ) -> Pending<'a, Authorization> {
+        Box::pin(async move { self.authorize_tool(tx, run, intent).await })
+    }
+    fn approval<'a>(&'a self, tx: &'a mut PgWrite, op: &'a Operation) -> Pending<'a, ()> {
         Box::pin(async move {
-            let prompt = self
-                .prompt(tx, &run.conversation, &run.bot, run.task.as_deref())
+            let facts = self.policy(tx, op, false).await?;
+            tx.propose_approval(&op.call_id, &op.hash, facts.bot_version)
                 .await?;
-            let gate = if intent.action == "tool.search" {
-                Gate::Execute
-            } else {
-                Gate::Reject
-            };
-            Ok(Authorization {
-                target_kind: "core".into(),
-                target_id: run.bot.clone(),
-                policy_version: hash(&prompt.parts()?.0),
-                facts: json!({"external":prompt.external}),
-                gate,
-                grants: prompt.grants,
-            })
+            Ok(())
         })
     }
-    fn approval<'a>(&'a self, _: &'a mut PgWrite, _: &'a Operation) -> Pending<'a, ()> {
-        Box::pin(async { Err(dependency("D09 approval policy")) })
+    fn local<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+    ) -> Pending<'a, Option<ToolResult>> {
+        Box::pin(async move { self.local_tool(tx, op).await })
+    }
+    fn outbound<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        op: &'a Operation,
+    ) -> Pending<'a, Option<Outbound>> {
+        self.tools.outbound(self, tx, op)
     }
     fn dispatch<'a>(&'a self, op: &'a Operation, call: &'a Call) -> Pending<'a, Dispatch> {
-        Box::pin(async move {
-            call.check()?;
-            if op.action != "tool.search" {
-                return Ok(Dispatch::NotExecuted);
-            }
-            let grants = catalog::Grants {
-                origin: catalog::Origin::Delegated,
-                allowed: vec![op.action.clone()],
-                phone: false,
-                avatar: false,
-            };
-            let result = grants.search(&op.args)?;
-            Ok(Dispatch::Delivered(ToolResult {
-                call_id: op.call_id.clone(),
-                result,
-                outcome: ToolOutcome::Succeeded,
-                media: vec![],
-            }))
-        })
+        self.tools.dispatch(op, call)
     }
     fn media<'a>(
         &'a self,
@@ -356,16 +337,6 @@ impl Dependencies<PgWrite> for Workspace {
         })
     }
     fn retention<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str) -> Pending<'a, Retention> {
-        Box::pin(async move {
-            let open: bool = val!(
-                tx,
-                "SELECT EXISTS(SELECT FROM app.tool_calls c JOIN app.tasks t ON(t.wid,t.id)=(c.wid,c.task_id) WHERE c.id=$1 AND t.ended_at IS NULL)",
-                id
-            );
-            if open {
-                return Ok(Retention::InUse);
-            }
-            Err(dependency("D08 receipt retention"))
-        })
+        Box::pin(async move { tx.tool_retention(id).await })
     }
 }

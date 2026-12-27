@@ -119,8 +119,26 @@ impl Devices for Bridge {
             })
         })
     }
-    fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
-        Box::pin(async { Err(identity::error(503, "D04 devices / D22 wake 服务不可用")) })
+    fn list<'a>(
+        &'a self,
+        clients: &'a [Client],
+        current: &'a str,
+        call: &'a Call,
+    ) -> Pending<'a, Value> {
+        Box::pin(async move {
+            let sessions=clients.iter().map(|c|json!({"id":c.session_id,"name":c.name,"instance":c.client_instance_hash,"seen":c.last_seen_at,"created":c.created_at})).collect::<Vec<_>>();
+            let cards = self
+                .send(
+                    json!({"type":"clients","sessions":sessions,"current":current}),
+                    call,
+                )
+                .await?;
+            if cards.is_array() {
+                Ok(cards)
+            } else {
+                Err(CoreError::Busy)
+            }
+        })
     }
 }
 // Public control events may belong to another account. Keep them queued

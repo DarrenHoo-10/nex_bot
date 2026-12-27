@@ -397,35 +397,6 @@ impl PgWrite {
         Ok(())
     }
 
-    /// D06 `Update::Archive`: stop open work, retire group lead, cancel active
-    /// bot dispatches and pause WeCom receivers before `bots.status` becomes `archived`.
-    pub async fn archive_bot_links(&mut self, bot: &str) -> Result<()> {
-        let at = now();
-        let wid = self.context().wid();
-        self.stop_bot_work(bot, "助手已归档", at).await?;
-        sqlx::query(
-            "UPDATE app.bot_cli_dispatches SET status='cancelled', updated_at=$3
-             WHERE wid=$1 AND bot_id=$2 AND status IN ('running','reviewing','needs_user')",
-        )
-        .bind(wid)
-        .bind(bot)
-        .bind(at)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
-        sqlx::query(
-            "UPDATE app.bot_cli_approvals SET state='visible', updated_at=$3
-             WHERE wid=$1 AND bot_id=$2 AND state IN ('held','deciding')",
-        )
-        .bind(wid)
-        .bind(bot)
-        .bind(at)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
-        self.pause_bot_wecom(bot).await
-    }
-
     /// D06 `Update::Retire`: stop active work, revoke external credentials,
     /// transfer settings on `reset_memory` (or unbind todos / pause channels on `delete`),
     /// and expire pending vault requests/wakeups before `bots.status` becomes `deleted`.
@@ -1028,22 +999,6 @@ impl Cleaner<PgWrite> for DomainCleaner {
                         .map_err(db_error)?;
                     None
                 }
-                CleanupOwner::D26 => {
-                    sqlx::query(
-                        "UPDATE app.kb_books
-                         SET status='deleted', title='[已遗忘]', description='',
-                             slug='redacted-'||left(id,12), index_document_id=NULL,
-                             version=version+1, updated_at=$3
-                         WHERE wid=$1 AND scope='bot' AND bot_id=$2 AND status<>'deleted'",
-                    )
-                    .bind(wid)
-                    .bind(bot)
-                    .bind(at)
-                    .execute(tx.connection())
-                    .await
-                    .map_err(db_error)?;
-                    None
-                }
                 CleanupOwner::D27 => {
                     // Candidate M omits D27 tables. If D27 tables exist, fail closed
                     // rather than falsely reporting that memory cleanup succeeded.
@@ -1060,7 +1015,9 @@ impl Cleaner<PgWrite> for DomainCleaner {
                     }
                     None
                 }
-                CleanupOwner::D14 | CleanupOwner::D19 => return Err(CoreError::Invalid),
+                CleanupOwner::D14 | CleanupOwner::D19 | CleanupOwner::D26 => {
+                    return Err(CoreError::Invalid);
+                }
             };
             Ok(Page { next })
         })
@@ -1215,14 +1172,6 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .fetch_one(tx.connection())
                 .await
                 .map_err(db_error)?,
-                CleanupOwner::D26 => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT FROM app.kb_books WHERE wid=$1 AND scope='bot' AND bot_id=$2 AND status<>'deleted')",
-                )
-                .bind(wid)
-                .bind(bot)
-                .fetch_one(tx.connection())
-                .await
-                .map_err(db_error)?,
                 CleanupOwner::D27 => sqlx::query_scalar(
                     "SELECT to_regclass('app.memory_documents') IS NULL
                         AND to_regclass('app.assistant_memories') IS NULL
@@ -1231,7 +1180,9 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .fetch_one(tx.connection())
                 .await
                 .map_err(db_error)?,
-                CleanupOwner::D14 | CleanupOwner::D19 => return Err(CoreError::Invalid),
+                CleanupOwner::D14 | CleanupOwner::D19 | CleanupOwner::D26 => {
+                    return Err(CoreError::Invalid);
+                }
             };
             Ok(ok)
         })

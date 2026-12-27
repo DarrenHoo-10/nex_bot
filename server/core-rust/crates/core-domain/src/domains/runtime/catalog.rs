@@ -34,6 +34,10 @@ fn catalog() -> Result<&'static Catalog> {
     CATALOG.as_ref().ok_or(CoreError::Internal)
 }
 
+pub fn actions() -> Result<impl Iterator<Item = &'static str>> {
+    Ok(catalog()?.tools.iter().map(|tool| tool.action.as_str()))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Origin {
     Owner,
@@ -44,6 +48,7 @@ pub enum Origin {
 }
 
 pub struct Grants {
+    pub source: super::source::Source,
     pub origin: Origin,
     pub allowed: Vec<String>,
     pub phone: bool,
@@ -81,7 +86,7 @@ impl Grants {
                 set.remove(name);
             }
         }
-        if self.origin == Origin::Group {
+        if self.origin == Origin::Group && !query {
             set.retain(|name| {
                 !["cli.", "job.", "memory."]
                     .iter()
@@ -94,6 +99,9 @@ impl Grants {
         }
         if query && !self.avatar {
             set.remove("user.avatar");
+        }
+        if query || self.source != super::source::Source::for_role(self.origin) {
+            set.retain(|action| self.source.permits(self.origin, action));
         }
         Ok(set)
     }
@@ -304,7 +312,9 @@ impl Prompt {
         let mut caps = self.grants.allowed.clone();
         let mut append = |items: &[&str]| {
             for &item in items {
-                if !caps.iter().any(|s| s == item) {
+                if self.grants.source.permits(self.grants.origin, item)
+                    && !caps.iter().any(|s| s == item)
+                {
                     caps.push(item.to_owned())
                 }
             }
@@ -390,6 +400,7 @@ mod tests {
             ("delegated", Origin::Delegated),
         ] {
             let grants = Grants {
+                source: super::super::source::Source::for_role(origin),
                 allowed: serde_json::from_value(fixture["grants"].clone()).unwrap(),
                 origin,
                 avatar: true,

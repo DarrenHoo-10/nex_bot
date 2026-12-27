@@ -193,7 +193,34 @@ mod tests {
         )
         .await;
 
+        let auth = Arc::new(crate::domains::identity::WorkspaceAuth {
+            store: store.clone(),
+            wid: db.wid,
+            epoch: 1,
+            incoming: core_domain::domains::identity::Key::new(
+                &core_domain::domains::identity::random::<32>().unwrap(),
+            )
+            .unwrap(),
+            outgoing: core_domain::domains::identity::Key::new(
+                &core_domain::domains::identity::random::<32>().unwrap(),
+            )
+            .unwrap(),
+            endpoint: crate::domains::identity::EdgeEndpoint::Loopback(
+                "127.0.0.1:1".parse().unwrap(),
+            ),
+        });
+        let links = Arc::new(
+            super::adapters::Links::new(
+                auth,
+                "http://127.0.0.1:1".into(),
+                Arc::new(WorkspaceCipher::from_root(&root, None).unwrap()),
+                store.clone(),
+            )
+            .unwrap(),
+        );
         let ws = Arc::new(Workspace {
+            bots: links,
+            tools: Arc::new(super::tools::Registry::new().unwrap()),
             origin: "http://127.0.0.1:1".into(),
             devices: Default::default(),
             public_core: "core".into(),

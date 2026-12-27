@@ -215,68 +215,6 @@ impl PgWrite {
         self.notify_on_commit(DRAIN);
         Ok(())
     }
-    /// D23 calls this inside `team_bot_tool` under the workflow lock to publish the public
-    /// dispatch card in the group timeline without setting `source_task` (which belongs to
-    /// the bot's settled reply).
-    pub async fn create_group_card(
-        &mut self,
-        svc: &Services<'_>,
-        group: &str,
-        root: &str,
-        bot: &str,
-        title: &str,
-    ) -> Result<String> {
-        trusted(self.context())?;
-        let now = self.group_lock().await?;
-        let wid = self.context().wid();
-        let r = self.room(svc.port, group).await?;
-        if r.archived() {
-            return Err(error(409, "群已归档"));
-        }
-        let member = r
-            .member(bot)
-            .filter(|m| !m.bot.external && r.lead.as_deref() == Some(bot))
-            .ok_or_else(|| error(403, "请交给本群负责助手操作"))?;
-        let active_root: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM app.group_roots WHERE wid=$1 AND id=$2 AND stopped=0)",
-        )
-        .bind(wid)
-        .bind(root)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)?;
-        if !active_root {
-            return Err(invalid("接力已停止"));
-        }
-        let redacted = self.vault_redact(svc.key, title).await?;
-        let content = dispatch_card_content(title, &redacted, !r.outsiders().is_empty(), |s| {
-            svc.port.public_prose(s)
-        });
-        let id = Uuid::new_v4().to_string();
-        sqlx::query(
-            "INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,quote_id,route,note,source_task,created_at,return_pending)
-             VALUES($1,$2,$3,$4,$5,$6,$7,'[]',NULL,'quiet','',NULL,$8,0)",
-        )
-        .bind(wid)
-        .bind(&id)
-        .bind(group)
-        .bind(root)
-        .bind(bot)
-        .bind(&member.bot.name)
-        .bind(&content)
-        .bind(now)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
-        sqlx::query("UPDATE app.native_groups SET updated_at=$3 WHERE wid=$1 AND id=$2")
-            .bind(wid)
-            .bind(group)
-            .bind(now)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(id)
-    }
     /// D23 calls this inside `team_bot_command("decide")` when answering a group dispatch.
     /// Verifies the group, lead bot and quoted dispatch card are still live before delegating
     /// to D13's owner `send` command.
@@ -340,5 +278,47 @@ impl PgWrite {
             )
             .await?;
         Ok(get(&sent, "id")?.to_owned())
+    }
+}
+
+impl PgWrite {
+    /// A card belongs to the lead's live delivery. Quiet progress must not
+    /// trigger another delivery or consume the lead's eventual reply.
+    pub async fn group_dispatch_card(&mut self, svc: &Services<'_>, v: &Value) -> Result<String> {
+        let now = self.group_lock().await?;
+        let group = get(v, "groupId")?;
+        let task = get(v, "taskId")?;
+        let bot = get(v, "botId")?;
+        let root = get(v, "rootId")?;
+        let room = self.room(svc.port, group).await?;
+        let member = room.member(bot).ok_or(CoreError::Forbidden)?;
+        if room.archived() || member.bot.external || room.lead.as_deref() != Some(bot) {
+            return Err(CoreError::Forbidden);
+        }
+        let wid = self.context().wid();
+        let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.group_deliveries d JOIN app.group_roots r ON (r.wid,r.id)=(d.wid,d.root_id)
+         JOIN app.group_messages m ON (m.wid,m.id,m.group_id,m.root_id)=(d.wid,d.message_id,d.group_id,d.root_id)
+         JOIN app.tasks t ON (t.wid,t.id,t.bot_id)=(d.wid,d.task_id,d.bot_id)
+         WHERE d.wid=$1 AND d.group_id=$2 AND d.root_id=$3 AND d.bot_id=$4 AND d.task_id=$5 AND d.status='running' AND t.ended_at IS NULL AND m.deleted_at IS NULL AND r.stopped=0)")
+           .bind(wid).bind(group).bind(root).bind(bot).bind(task).fetch_one(self.connection()).await.map_err(db_error)?;
+        if !live {
+            return Err(CoreError::Forbidden);
+        }
+        let raw = get(v, "title")?;
+        let redacted = self.vault_redact(svc.key, raw).await?;
+        let content = dispatch_card_content(raw, &redacted, !room.outsiders().is_empty(), |s| {
+            svc.port.public_prose(s)
+        });
+        let id = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,route,note,created_at,return_pending)
+            VALUES($1,$2,$3,$4,$5,$6,$7,'[]','quiet','',$8,0)").bind(wid).bind(&id).bind(group).bind(root).bind(bot).bind(&member.bot.name).bind(&content).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query("UPDATE app.native_groups SET updated_at=$3 WHERE wid=$1 AND id=$2")
+            .bind(wid)
+            .bind(group)
+            .bind(now)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+        Ok(id)
     }
 }

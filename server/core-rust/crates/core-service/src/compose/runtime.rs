@@ -22,6 +22,7 @@ pub(super) fn install(
     public_core: String,
     workspace_core: String,
     origin: String,
+    bots: Arc<super::adapters::Links>,
 ) -> Result<http::AppState> {
     let node = if cfg!(windows) { "node.exe" } else { "node" };
     let default_node = std::env::var_os("PATH").and_then(|path| {
@@ -38,6 +39,8 @@ pub(super) fn install(
     let zone = std::env::var("TZ").unwrap_or_else(|_| "Asia/Shanghai".into());
     core_domain::zone::Zone::parse(&zone)?;
     let ports = Arc::new(Workspace {
+        bots,
+        tools: Arc::new(super::tools::Registry::new()?),
         origin,
         devices: Default::default(),
         public_core,
@@ -57,6 +60,7 @@ pub(super) fn install(
     };
     let state = state
         .with_service(domains::conversations::Links(ports.clone()))
+        .with_service(domains::approvals::Execution(Box::new(ports.bridge())))
         .with_service(domains::runtime::Engine::new(supervisor, ports.clone()))
         .with_service(domains::jobs::Services {
             runtime: Box::new(ports.bridge()),

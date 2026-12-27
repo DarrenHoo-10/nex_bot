@@ -9,6 +9,7 @@ mod routing;
 mod runtime;
 mod summary;
 mod teams;
+pub mod tools;
 pub use legacy::{LEGACY, workspace_paths, workspace_routes};
 mod bot_lifecycle;
 mod bridge;
@@ -70,7 +71,7 @@ pub struct Application {
     pub state: http::AppState,
     pub router: axum::Router,
 }
-const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 18] {
+const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 19] {
     [
         if apple {
             domains::sync_push::JOBS
@@ -84,6 +85,7 @@ const fn jobs(apple: bool, finance: bool) -> [&'static [http::jobs::Job]; 18] {
         domains::models::JOBS,
         domains::conversations::JOBS,
         domains::runtime::JOBS,
+        domains::approvals::JOBS.split_at(1).0,
         domains::jobs::JOBS,
         domains::routines::JOBS,
         domains::external_bots::JOBS,
@@ -229,7 +231,6 @@ fn unavailable() -> http::UnavailableRoutes {
     use domains::*;
     let mut map = HashMap::new();
     for (routes, why) in [
-        (approvals::ROUTES, "D09 approvals / D08 runtime"),
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
         (finance::ROUTES, "D21 finance / Stock"),
@@ -244,6 +245,11 @@ fn unavailable() -> http::UnavailableRoutes {
             disable_route(&mut map, r.path(), why);
         }
     }
+    disable_route(
+        &mut map,
+        "/api/cli-agents/auto-approval",
+        "D09 automatic review / D15",
+    );
     // Reads backed by a live Hub are available before the confirmed
     // command writer. Keep device mutations closed until that writer lands.
     for route in cli_environment::ROUTES {
@@ -283,14 +289,16 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         disable_route(&mut map, path, "D15 models / D08 audit / D25 summaries");
     }
-    disable_route(&mut map, "/api/bots/archive", "D06 lifecycle / D08 D14");
     // Lifecycle work requires a complete cleanup and object ownership graph.
     for path in [
         "/api/bots/lifecycle/preview",
         "/api/bots/lifecycle/execute",
         "/api/bots/lifecycle/recheck",
     ] {
-        map.insert((Method::POST, path), "D06 lifecycle / D08 D14");
+        map.insert(
+            (Method::POST, path),
+            "D06 lifecycle / D26 LibraryCleanup / D27 memory",
+        );
     }
     for path in [
         "/api/cli-agents/worktrees",
@@ -326,14 +334,10 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.remove(&(Method::POST, path));
     }
-    // A Bot answer still needs the D13 group dispatch card.
     for path in ["/api/bots/dispatches/accept", "/api/bots/dispatches/cancel"] {
         map.remove(&(Method::POST, path));
     }
-    map.insert(
-        (Method::POST, "/api/bots/collaborations/decide"),
-        "D23 teams / D08 D13",
-    );
+    map.remove(&(Method::POST, "/api/bots/collaborations/decide"));
     // With no APNs configuration D03 returns the legacy disabled
     // response. Never advertise active delivery without the global directory
     // and the notification sources needed to recheck each payload.
@@ -473,9 +477,14 @@ async fn compose(
         public_core,
         workspace_core.clone(),
         origin.clone(),
+        links.clone(),
     )?;
     let mut sync = links.sync(workspace_core);
     let ports = state.service::<Arc<core_store::domains::runtime::bridge::Workspace>>()?;
+    links
+        .runtime
+        .set(Arc::downgrade(&ports))
+        .map_err(|_| CoreError::Conflict)?;
     let state = state.with_service(domains::teams::BotTeams(Box::new(teams::Inputs(
         ports.bridge(),
     ))));
@@ -636,6 +645,7 @@ pub async fn start() -> io::Result<()> {
             files_key: WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
             apple: push::from_environment(
                 store,
+                WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
                 WorkspaceCipher::from_root(&*root, None).map_err(|_| invalid())?,
                 VaultKey::from_root(&*root, None).map_err(|_| invalid())?,
             ),

@@ -1,13 +1,14 @@
 //! Public G and return-only G use different verifiers and one PG lease.
 mod bridge;
 mod channels;
+mod deletion;
 mod speech;
 use crate::{
     domains::{
         identity::{
             self, Backend, Bindings, Endpoint, Gateway, Network, ProtectionLog, ProviderClient,
         },
-        public_assets::{Assets, Downloads},
+        public_assets::{Assets, Downloads, Mirror},
     },
     http,
 };
@@ -16,14 +17,7 @@ use core_domain::{CoreError, Result, domains::identity::Vault, ports::Call};
 use core_service::compose::{admission, workspace_routes};
 use core_store::postgres::{Permit, PgStore};
 use serde::Deserialize;
-use std::{
-    collections::{HashMap, HashSet},
-    io,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashSet, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -182,6 +176,8 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
     };
     let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
     let events = Arc::new(network.changes(Arc::new(bridge::Control)));
+    let verifier = deletion::open(&c.protection, c.cut_id)
+        .inspect_err(|_| eprintln!("D02 cannot open protected deletion receipts"))?;
     let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
     let gateway = Arc::new(Gateway::new(
         store,
@@ -228,29 +224,36 @@ async fn compose(store: PgStore, c: Settings, shutdown: CancellationToken) -> Re
         core_domain::legacy_crypto::WorkspaceCipher::from_root(&*root, None)?,
         c.shared_feishu,
     )?;
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let release = [
+        var("OSS_ENDPOINT"),
+        var("OSS_BUCKET"),
+        var("OSS_ACCESS_KEY_ID"),
+        var("OSS_ACCESS_KEY_SECRET"),
+    ];
+    let mirror = if release.iter().all(|s| !s.is_empty()) {
+        Some(Mirror::new(
+            &release[0],
+            &release[1],
+            &release[2],
+            release[3].as_bytes(),
+        )?)
+    } else {
+        None
+    };
     let assets = Assets::new(
         c.ui.as_deref(),
         &c.origin,
-        false,
+        var("NEX_ATTACHMENT_STORAGE") == "oss",
         true,
-        Downloads::new(None)?,
+        Downloads::new(mirror)?,
     )?;
-    use axum::http::Method;
-    let disabled = HashMap::from([
-        ((Method::GET, "/api/client/downloads"), "D01 release mirror"),
-        ((Method::GET, "/api/client/update"), "D01 release mirror"),
-        (
-            (Method::GET, "/api/client/installer/{platform}/{file}"),
-            "D01 release mirror",
-        ),
-    ]);
-    eprintln!("G unavailable: D01 downloads / D03 APNs / D04 client list");
     Ok(Application {
         public: public
+            .with_service(verifier)
             .with_service(protection)
             .with_service(assets)
-            .with_service(speech)
-            .with_unavailable(disabled),
+            .with_service(speech),
         internal,
     })
 }

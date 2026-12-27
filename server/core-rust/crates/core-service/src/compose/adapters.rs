@@ -20,6 +20,8 @@ pub(super) struct Links {
     cipher: Arc<WorkspaceCipher>,
     store: PgStore,
     workspace_core: Arc<std::sync::OnceLock<String>>,
+    pub runtime:
+        Arc<std::sync::OnceLock<std::sync::Weak<core_store::domains::runtime::bridge::Workspace>>>,
 }
 pub(super) fn owner(ctx: &WorkspaceContext) -> Result<&str> {
     if !matches!(ctx.principal(),Principal::User(id) if id=="local-owner") {
@@ -51,6 +53,7 @@ impl Links {
             cipher,
             store,
             workspace_core: Arc::new(std::sync::OnceLock::new()),
+            runtime: Default::default(),
         })
     }
     pub fn sync(self: &Arc<Self>, workspace_core_id: String) -> domains::sync_push::Sync {
@@ -387,8 +390,13 @@ impl bots::Links<PgWrite> for Links {
                 }
                 bots::Update::ProfileChanged => ("bot.profile", json!({})),
                 bots::Update::Archive => {
-                    super::bot_lifecycle::archive(tx, bot).await?;
-                    ("bot.archive", json!({}))
+                    self.runtime
+                        .get()
+                        .and_then(std::sync::Weak::upgrade)
+                        .ok_or(CoreError::MissingService)?
+                        .archive_peer(tx, bot)
+                        .await?;
+                    return Ok(());
                 }
                 bots::Update::Retire {
                     operation,

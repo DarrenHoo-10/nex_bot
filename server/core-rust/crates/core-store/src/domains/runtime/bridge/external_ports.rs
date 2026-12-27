@@ -183,7 +183,15 @@ impl<M: Send> MailQueries<PgTx<M>> for Workspace {
                         if entries.is_empty() {
                             return Err(ext::error(404, "NexAgent 会话不存在"));
                         }
-                        return Err(dependency("D25 read_turns"));
+                        // D22 rechecks group and worker exclusions after the read.
+                        // This is a session page, not a cross-session library batch.
+                        let before = v["before"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let page = tx.cli_page(r.object, before, false, &self.cipher).await?;
+                        let safe = tx.vault_masks(&self.vault).await?.mask_deep(&page).0;
+                        return Ok(Response::Json(session_page(&safe)?));
                     }
                     let total = entries.first().map_or(0, |r| r.1);
                     for (s, _) in &mut entries {
@@ -285,4 +293,77 @@ impl MailServices for Workspace {
     ) -> Option<&dyn ext::organizer::Sources<PgWrite>> {
         None
     }
+}
+
+// Match the model-facing CLI page. Filter before serialization, retain the
+// newest items within the shared budget, and never include private reasoning.
+fn session_page(page: &Value) -> Result<Value> {
+    use core_domain::domains::conversations::prefix;
+    let entries = page["items"].as_array().ok_or(CoreError::Internal)?;
+    let mut items = Vec::new();
+    let mut remaining = 24_000;
+    let mut dropped = false;
+    for row in entries.iter().rev() {
+        let Some(kind) = row["kind"].as_str() else {
+            continue;
+        };
+        if kind == "thinking" {
+            continue;
+        }
+        let mut item = json!({"id":row["id"],"kind":kind});
+        let mut text = |key: &str, max: usize| {
+            let s = row[key].as_str().unwrap_or_default();
+            let shown = prefix(s, max);
+            if shown.len() < s.len() {
+                item["truncated"] = json!(true)
+            }
+            item[key] = json!(shown);
+        };
+        match kind {
+            "turn" => item["phase"] = row["phase"].clone(),
+            "tool" => {
+                text("input", 400);
+                if row["output"].as_str().is_some_and(|s| !s.is_empty()) {
+                    text("output", 400)
+                }
+                item["name"] = row["name"].clone();
+                item["status"] = row["status"].clone();
+            }
+            "user" | "assistant" | "notice" => {
+                text("text", 2000);
+                if kind == "notice" {
+                    item["level"] = row["level"].clone()
+                }
+            }
+            _ => continue,
+        }
+        let size = item.to_string().encode_utf16().count();
+        if size > remaining {
+            dropped = true;
+            break;
+        }
+        remaining -= size;
+        items.push(item);
+    }
+    items.reverse();
+    let more = dropped || page["more"] == true;
+    let mut result = json!({"more":more});
+    if more && let Some(first) = items.first().or_else(|| entries.first()) {
+        result["before"] = first["id"].clone()
+    }
+    if dropped {
+        result["truncated"] = json!(true)
+    }
+    result["items"] = Value::Array(items);
+    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn external_page_drops_reasoning_and_private_fields_before_returning_a_cursor() {
+    let page = json!({"items":[{"kind":"thinking","id":"t","text":"hidden"},{"kind":"tool","id":"k","input":"x".repeat(420),"raw":"hidden"}],"more":true});
+    let result = session_page(&page).unwrap();
+    assert_eq!(result["before"], "k");
+    assert_eq!(result["items"][0]["truncated"], true);
+    assert!(!result.to_string().contains("hidden"));
 }
