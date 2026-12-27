@@ -477,29 +477,30 @@ impl PgWrite {
         } else {
             Outcome::Sent(&a.payload_ref)
         };
-        if !self.valid_work(svc, Some(verified), &r, now, true).await? {
-            if auth(op) {
-                self.oauth_error(target, STALE).await?;
-            }
-            // GitHub may have rotated the token even though nobody can use
-            // this reply. The update still matches the exact credential.
-            if matches!(completion, Completion::Unknown) && p == "github" && op == "refresh" {
-                self.warn_github_refresh(target, version, get(&r, "stamp")?)
-                    .await?;
-            }
-            return self.end_work(a, &json!({"error":CHANGED}), outcome).await;
-        }
+        let current = self.valid_work(svc, Some(verified), &r, now, true).await?;
         let result = match completion {
+            // An expired session invalidates a reply, but it cannot undo an
+            // external effect. Keep this receipt consistent with the outbox.
             Completion::Unknown => {
                 if p == "github" && op == "refresh" {
                     self.warn_github_refresh(target, version, get(&r, "stamp")?)
                         .await?;
                 }
                 if auth(op) {
-                    self.oauth_error(target, "连接结果未确认，请重新连接")
-                        .await?;
+                    let message = if current {
+                        "连接结果未确认，请重新连接"
+                    } else {
+                        STALE
+                    };
+                    self.oauth_error(target, message).await?;
                 }
                 json!({"unknown":true})
+            }
+            _ if !current => {
+                if auth(op) {
+                    self.oauth_error(target, STALE).await?;
+                }
+                return self.end_work(a, &json!({"error":CHANGED}), outcome).await;
             }
             Completion::Value(v) if op == "identify" => {
                 sqlx::query("UPDATE app.personal_connector_monitors SET state_json=(state_json::jsonb || jsonb_build_object('accountLogin',$3::text,'accountStamp',$4::text))::text

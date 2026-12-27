@@ -121,15 +121,29 @@ impl Checked<'_> {
         Ok(())
     }
 }
+impl provider::McpCheck for Checked<'_> {
+    fn before_send(&self) -> Pending<'_, ()> {
+        Box::pin(async move {
+            self.validate().await?;
+            self.sent.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
 impl Transport for Checked<'_> {
     fn request<'a>(&'a self, req: provider::Request) -> Pending<'a, provider::Reply> {
         Box::pin(async move {
             self.validate().await?;
             let limit = req.limit;
+            let read_only = req.method == "GET";
             self.sent.store(true, Ordering::SeqCst);
             let reply = self.port.transport.request(req).await?;
             if reply.body.to_string().len() > limit {
-                return Err(CoreError::TooLarge);
+                return Err(if read_only {
+                    CoreError::TooLarge
+                } else {
+                    CoreError::UnknownEffect
+                });
             }
             Ok(reply)
         })
@@ -148,12 +162,15 @@ impl Transport for Checked<'_> {
         pinned: Vec<std::net::IpAddr>,
     ) -> Pending<'a, Value> {
         Box::pin(async move {
-            self.validate().await?;
-            self.sent.store(true, Ordering::SeqCst);
-            self.port
+            let value = self
+                .port
                 .transport
-                .mcp(url, transport, credentials, pinned)
-                .await
+                .mcp(url, transport, credentials.with_check(self), pinned)
+                .await?;
+            if !self.sent.load(Ordering::SeqCst) {
+                return Err(CoreError::Internal);
+            }
+            Ok(value)
         })
     }
 }
@@ -207,9 +224,8 @@ async fn dispatch(run: &jobs::Run, a: Attempt) -> Result<()> {
         "test" if task.provider == "mcp" => Duration::from_secs(15),
         _ => REQUEST,
     };
-    // The supervisor drops this future at DRAIN_TIMEOUT. Lease renewal also
-    // stops at shutdown. Allow an in-flight reply one third of the window,
-    // leaving the registration budget (5s) and one renewal interval (5s).
+    // Keep one third of the drain window for the pending reply. Session
+    // verification and registration still need up to 2s and 5s respectively.
     let draining = async {
         run.stop.cancelled().await;
         if guarded.sent.load(Ordering::SeqCst) {

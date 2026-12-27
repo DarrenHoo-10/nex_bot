@@ -105,7 +105,10 @@ impl Runtime<PgWrite, PgRead> for Mock {
         id: &'a str,
         v: i64,
     ) -> Pending<'a, bool> {
-        Box::pin(async move { Ok(id == "owner" && v == 1) })
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            Ok(id == "owner" && v == 1)
+        })
     }
     fn route<'a>(&'a self, _: &'a mut PgWrite, change: RouteChange<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -604,17 +607,21 @@ async fn hook_poll_delivery_once_after_takeover() {
         let identify = tx.claim_due(WORK, 1).await.expect("due").remove(0);
         tx.commit().await.expect("claim");
         let checked = verify_work(&store, &worker, &svc, &identify).await;
-        // Nobody asks GitHub for a monitor that was switched off meanwhile.
+        // An enabled connector is insufficient if the original monitor
+        // disappeared or stopped accepting webhooks after the claim.
         let off = "UPDATE app.personal_connector_monitors SET enabled=0";
-        let mut tx = store.write(&worker, &f).await.expect("start");
-        tx.lock_workflow().await.expect("workflow");
-        sqlx::query(off)
-            .execute(tx.connection())
-            .await
-            .expect("off");
-        let started = tx.start_connector(&svc, &checked, &identify).await;
-        assert!(started.expect("start").is_none());
-        drop(tx);
+        let removed = "DELETE FROM app.personal_connector_monitors";
+        for change in [off, removed] {
+            let mut tx = store.write(&worker, &f).await.expect("start");
+            tx.lock_workflow().await.expect("workflow");
+            sqlx::query(change)
+                .execute(tx.connection())
+                .await
+                .expect("monitor");
+            let started = tx.start_connector(&svc, &checked, &identify).await;
+            assert!(started.expect("start").is_none());
+            // Roll back the change and the attempt together.
+        }
         let mut tx = store.write(&worker, &f).await.expect("start");
         let task = tx
             .start_connector(&svc, &checked, &identify)
@@ -622,24 +629,53 @@ async fn hook_poll_delivery_once_after_takeover() {
             .expect("start")
             .expect("task");
         tx.commit().await.expect("sending");
-        let result = provider::execute(&mock, svc.config, &task).await;
-        let mut tx = store.write(&worker, &f).await.expect("finish");
-        tx.lock_workflow().await.expect("workflow");
-        sqlx::query(off)
-            .execute(tx.connection())
-            .await
-            .expect("off");
-        tx.settle_connector(&svc, &checked, &identify, result.clone())
-            .await
-            .expect("settle");
-        let saved: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT FROM app.personal_connector_monitors WHERE state_json::jsonb ? 'accountLogin')",
+        // The read immediately before sending must see a committed change.
+        db.seed(&store, &ctx, &f, off).await;
+        let live = async || {
+            store
+                .read(&worker)
+                .await
+                .expect("snapshot")
+                .connector_live(&svc, &checked, &identify)
+                .await
+                .expect("preflight")
+        };
+        assert!(!live().await);
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.personal_connector_monitors SET enabled=1",
         )
-        .fetch_one(tx.connection())
-        .await
-        .expect("state");
-        assert!(!saved);
-        drop(tx);
+        .await;
+        assert!(live().await);
+        let result = provider::execute(&mock, svc.config, &task).await;
+        for change in [off, removed] {
+            let mut tx = store.write(&worker, &f).await.expect("finish");
+            tx.lock_workflow().await.expect("workflow");
+            sqlx::query(change)
+                .execute(tx.connection())
+                .await
+                .expect("monitor");
+            tx.settle_connector(&svc, &checked, &identify, result.clone())
+                .await
+                .expect("settle");
+            let saved: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.personal_connector_monitors WHERE state_json::jsonb ? 'accountLogin')",
+            )
+            .fetch_one(tx.connection())
+            .await
+            .expect("state");
+            assert!(!saved);
+            let answer: Value =
+                sqlx::query_scalar("SELECT result FROM app.connector_work WHERE wid=$1 AND id=$2")
+                    .bind(db.wid)
+                    .bind(&ticket)
+                    .fetch_one(tx.connection())
+                    .await
+                    .expect("result");
+            assert_eq!(answer, json!({"error":CHANGED}));
+        }
         let mut tx = store.write(&worker, &f).await.expect("finish");
         tx.settle_connector(&svc, &checked, &identify, result)
             .await
@@ -1099,7 +1135,7 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
         let id = get(&item, "id").expect("id");
         let stamp_before = stamp(&tx.connector(id).await.expect("before"));
         tx.commit().await.expect("commit");
-        for restart in [false, true] {
+        for mode in ["session_changed", "expired", "direct", "restart"] {
             let mut tx = store.write(&ctx, &f).await.expect("queue");
             let Answer::Refresh(ticket) = tx
                 .connector_command(&svc, "test", &item)
@@ -1120,8 +1156,12 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
             );
             tx.commit().await.expect("sent");
             let mut tx = store.write(&worker, &f).await.expect("settle");
-            if restart {
-                tx.lock_workflow().await.expect("lock");
+            // A sending attempt can never go through the preflight deferral.
+            assert!(matches!(
+                tx.defer_unsent_connector(&a).await,
+                Err(CoreError::StaleFence)
+            ));
+            if mode == "restart" {
                 tx.finish(&a, Outcome::Unknown).await.expect("lost");
                 tx.commit().await.expect("lost");
                 store
@@ -1131,10 +1171,41 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
                 tx = store.write(&worker, &f).await.expect("inspect");
                 tx.lock_workflow().await.expect("workflow");
             } else {
+                if matches!(mode, "session_changed" | "expired") {
+                    let changed = sqlx::query(
+                        "UPDATE app.connector_work SET
+                            session_version=CASE WHEN $3 THEN 2 ELSE session_version END,
+                            created_at=CASE WHEN $3 THEN created_at ELSE created_at-121000 END
+                         WHERE wid=$1 AND id=$2 AND session_id='owner' AND session_version=1",
+                    )
+                    .bind(db.wid)
+                    .bind(&ticket)
+                    .bind(mode == "session_changed")
+                    .execute(tx.connection())
+                    .await
+                    .expect("invalidate");
+                    assert_eq!(changed.rows_affected(), 1);
+                }
                 tx.settle_connector(&svc, &checked, &a, Completion::Unknown)
                     .await
                     .expect("unknown");
             }
+            let receipt: (String, Value, bool) = sqlx::query_as(
+                "SELECT o.state::text, w.result, w.material IS NULL FROM app.outbox o
+                 JOIN app.connector_work w ON w.wid=o.wid AND w.id=o.payload_ref
+                 WHERE o.wid=$1 AND w.id=$2 AND o.kind=$3",
+            )
+            .bind(db.wid)
+            .bind(&ticket)
+            .bind(WORK)
+            .fetch_one(tx.connection())
+            .await
+            .expect("receipt");
+            assert_eq!(
+                receipt,
+                ("unknown".into(), json!({"unknown":true}), true),
+                "{mode}"
+            );
             let current = tx.connector(id).await.expect("retained");
             assert_eq!(current["error"], GH_REFRESH_UNKNOWN);
             assert_eq!(stamp(&current), stamp_before);
@@ -1645,6 +1716,9 @@ async fn locked_unknown_work_does_not_starve_later_scans() {
                 AND (SELECT count(*) FROM app.connector_oauth WHERE wid=$1 AND status='cancelled')=3")
                 .bind(db.wid).bind(format!("m{index}")).bind(format!("auth{index}")).bind(format!("poll{index}")).fetch_one(&db.admin).await.expect("progress");
             assert!(progress, "later steps stalled on tick {index}");
+            let first: i64 = sqlx::query_scalar("SELECT position::bigint FROM app.workflow_page WHERE wid=$1 AND lane='connectors.rotation'")
+                .bind(db.wid).fetch_one(&db.admin).await.expect("rotation");
+            assert_eq!(first, index as i64);
         }
         block.rollback().await.expect("release");
         let (batch, _) = store
@@ -1661,13 +1735,124 @@ async fn locked_unknown_work_does_not_starve_later_scans() {
         assert_eq!(state, json!({"unknown":true}));
         let pending: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM app.connector_oauth WHERE wid=$1 AND status='cancelled')
-            OR EXISTS(SELECT FROM app.workflow_page WHERE wid=$1 AND lane LIKE '%connectors.%')",
+            OR EXISTS(SELECT FROM app.workflow_page WHERE wid=$1 AND lane LIKE '%connectors.%' AND lane <> 'connectors.rotation')",
         )
         .bind(db.wid)
         .fetch_one(&db.admin)
         .await
         .expect("caught up");
         assert!(!pending);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn maintenance_lanes_rotate_across_restarts_and_wrap() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::Job(TICK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        let mock = Mock(AtomicUsize::new(0));
+        let svc = Services {
+            port: &mock,
+            config: &config(),
+            key: &VaultKey::from_root(&[2; 32], None).expect("key"),
+        };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let head = "SELECT cursor_value FROM app.sync_head WHERE wid=$1";
+        let before: i64 = sqlx::query_scalar(head)
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("before");
+        let mut store = store;
+        let mut f = f;
+        for expected in (0..8i64).cycle().take(17) {
+            if expected == 4 {
+                sqlx::query("UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second' WHERE wid=$1")
+                    .bind(db.wid).execute(&db.admin).await.expect("expire old writer");
+                store = db.fresh_store().await;
+                f = ctx.claim(&store, &call()).await.expect("takeover");
+            }
+            let (batch, _) = store
+                .connector_tick(&ctx, &f, &svc, &stop)
+                .await
+                .expect("tick");
+            assert_eq!(batch, WorkflowBatch::Complete);
+            let start:i64=sqlx::query_scalar("SELECT position::bigint FROM app.workflow_page WHERE wid=$1 AND lane='connectors.rotation'")
+              .bind(db.wid).fetch_one(&db.admin).await.expect("start");
+            assert_eq!(start, expected);
+        }
+        let cursor: i64 = sqlx::query_scalar(head)
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("sync head");
+        assert_eq!(cursor, before);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn failing_expiry_cannot_rollback_rotation_or_starve_any_cleanup() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid, Principal::Job(TICK.into())).await;
+        let store = db.store().await;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, "
+            INSERT INTO app.personal_connectors(wid,id,provider,name,url,transport,created_at)
+              VALUES(app.current_wid(),'g','github','GitHub','https://api.github.com','http',1);
+            INSERT INTO app.personal_connector_monitors(wid,id,connector_id,bot_id,name,enabled,created_at)
+              VALUES(app.current_wid(),'m','g','b','fixture',0,1);
+            INSERT INTO app.personal_connector_deliveries(wid,monitor_id,fingerprint,kind,summary,delivered_at)
+              VALUES(app.current_wid(),'m','old','mention','fixture',1);
+            INSERT INTO app.connector_matches(wid,monitor_id,identity,fingerprint,via_hook,seen_at)
+              VALUES(app.current_wid(),'m','old','old',false,1);
+            INSERT INTO app.connector_work(wid,id,operation,provider,target,request_hash,created_at,result)
+              VALUES(app.current_wid(),'old','test','github','g','fixture',1,'{}');").await;
+        let svc = Services {
+            port: &Mock(AtomicUsize::new(0)),
+            config: &config(),
+            key: &VaultKey::from_root(&[2; 32], None).expect("key"),
+        };
+        // Block the page query itself, outside the per-item savepoints.
+        let mut block = db.admin.begin().await.expect("hold");
+        sqlx::query("LOCK TABLE app.connector_oauth IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *block)
+            .await
+            .expect("lock expiry");
+        for expected in 0..8i64 {
+            let result = store
+                .connector_tick(&ctx, &f, &svc, &Default::default())
+                .await;
+            assert!(
+                matches!(result, Err(CoreError::Busy | CoreError::Timeout)),
+                "{result:?}"
+            );
+            let (position, deliveries, matches, work): (i64, bool, bool, bool) = sqlx::query_as(
+                "SELECT position::bigint,
+                    EXISTS(SELECT FROM app.personal_connector_deliveries WHERE wid=$1),
+                    EXISTS(SELECT FROM app.connector_matches WHERE wid=$1),
+                    EXISTS(SELECT FROM app.connector_work WHERE wid=$1 AND id='old')
+                 FROM app.workflow_page WHERE wid=$1 AND lane='connectors.rotation'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("committed rotation");
+            assert_eq!(position, expected);
+            assert_eq!(
+                (deliveries, matches, work),
+                (expected < 5, expected < 6, expected < 7)
+            );
+        }
+        block.rollback().await.expect("release");
+        store
+            .connector_tick(&ctx, &f, &svc, &Default::default())
+            .await
+            .expect("resume");
     }
     isolated(scenario).await;
 }
