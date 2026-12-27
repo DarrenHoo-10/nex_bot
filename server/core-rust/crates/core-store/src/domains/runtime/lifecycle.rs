@@ -323,16 +323,19 @@ impl PgWrite {
             task
         );
         if direct {
-            self.publish_chat(Publication {
-                bot: &run.bot,
-                role,
-                kind: if kind == "answer" { "message" } else { "error" },
-                content,
-                source: &source,
-                task: Some(task),
-                conversation: Some(&run.conversation),
-                sender: None,
-            })
+            self.publish_chat_at(
+                Publication {
+                    bot: &run.bot,
+                    role,
+                    kind: if kind == "answer" { "message" } else { "error" },
+                    content,
+                    source: &source,
+                    task: Some(task),
+                    conversation: Some(&run.conversation),
+                    sender: None,
+                },
+                run.generation,
+            )
             .await?;
         }
         Ok(())

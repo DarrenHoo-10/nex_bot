@@ -88,26 +88,36 @@ impl PgWrite {
         ports: &Ports,
     ) -> Result<Option<(Run, StartRun)>> {
         self.lock_workflow().await?;
-        type DueRow = (String, String, String, String, Value, Option<String>, i64);
+        type DueRow = (
+            String,
+            String,
+            String,
+            String,
+            Value,
+            Option<String>,
+            i64,
+            i64,
+        );
         let candidate: Option<DueRow> = if maintenance {
-            get!(self,"SELECT c.id,c.bot_id,r.id,last.id,coalesce(d.selection,'{}'),m.reason,m.estimate FROM app.runtime_maintenance_due m
+            get!(self,"SELECT c.id,c.bot_id,r.id,last.id,coalesce(d.selection,'{}'),m.reason,m.estimate,last.run_generation FROM app.runtime_maintenance_due m
              JOIN app.conversations c ON m.conversation_id=c.id JOIN app.runtime_sessions r ON r.conversation_id=c.id AND r.status='active'
-             JOIN LATERAL (SELECT id FROM app.tasks WHERE conversation_id=c.id ORDER BY created_at DESC,legacy_seq DESC LIMIT 1) last ON true
+             JOIN LATERAL (SELECT id,run_generation FROM app.tasks WHERE conversation_id=c.id ORDER BY created_at DESC,legacy_seq DESC LIMIT 1) last ON true
              JOIN app.agent_task_links a ON a.task_id=last.id AND a.origin='owner'
              LEFT JOIN app.chat_dispatch d ON d.task_id=last.id
-             WHERE m.due_ms<=$1 AND c.status='open' AND NOT EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
+             WHERE m.due_ms<=$1 AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks WHERE task_id=last.id) AND c.status='open' AND NOT EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
              AND NOT EXISTS(SELECT FROM app.agent_topic_inputs WHERE conversation_id=c.id AND status='pending')
              AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=c.id)
              AND NOT EXISTS(SELECT FROM app.agent_topic_children WHERE conversation_id=c.id)
              ORDER BY m.due_ms LIMIT 1",now())
         } else {
-            get!(self,"SELECT t.conversation_id,t.bot_id,r.id,t.id,d.selection,NULL::text,0::bigint FROM app.tasks t
+            get!(self,"SELECT t.conversation_id,t.bot_id,r.id,t.id,d.selection,NULL::text,0::bigint,t.run_generation FROM app.tasks t
              JOIN app.chat_dispatch d ON d.task_id=t.id JOIN app.runtime_sessions r ON r.conversation_id=t.conversation_id AND r.status='active'
              WHERE t.status='queued' AND t.ended_at IS NULL AND d.due_ms<=$1 AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=t.conversation_id)
-             AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=t.id)
+             AND NOT EXISTS(SELECT FROM app.chat_blocked_tasks WHERE task_id=t.id)
              ORDER BY d.due_ms,t.created_at,t.legacy_seq LIMIT 1",now())
         };
-        let Some((conversation, bot, runtime, model_task, selection, reason, estimate)) = candidate
+        let Some((conversation, bot, runtime, model_task, selection, reason, estimate, generation)) =
+            candidate
         else {
             return Ok(None);
         };
@@ -181,10 +191,11 @@ impl PgWrite {
                 if let Some(task) = &work.task {
                     if exec!(
                         self,
-                        "UPDATE app.tasks SET status='failed',ended_at=$2,result_summary=$3,version=version+1 WHERE id=$1 AND status='queued' AND ended_at IS NULL",
+                        "UPDATE app.tasks SET status='failed',ended_at=$2,result_summary=$3,version=version+1 WHERE id=$1 AND status='queued' AND ended_at IS NULL AND run_generation=$4",
                         task,
                         now(),
-                        message
+                        message,
+                        generation
                     ) == 1
                     {
                         exec!(self,"UPDATE app.runtime_input_deliveries SET status='discarded' WHERE status IN ('pending','applied') AND input_id IN
@@ -195,16 +206,19 @@ impl PgWrite {
                             task
                         );
                         if direct {
-                            self.publish_chat(Publication {
-                                bot: &work.bot,
-                                role: "system",
-                                kind: "error",
-                                content: message,
-                                source: &format!("error:{task}"),
-                                task: Some(task),
-                                conversation: Some(&work.conversation),
-                                sender: None,
-                            })
+                            self.publish_chat_at(
+                                Publication {
+                                    bot: &work.bot,
+                                    role: "system",
+                                    kind: "error",
+                                    content: message,
+                                    source: &format!("error:{task}"),
+                                    task: Some(task),
+                                    conversation: Some(&work.conversation),
+                                    sender: None,
+                                },
+                                generation,
+                            )
                             .await?;
                         }
                         exec!(

@@ -196,6 +196,7 @@ async fn large_history_limits_pages_and_preserves_sqlite_like() {
                 assert!(bounded_message_page(root));
             }
         }
+        forget::check_pending_plans(&db,&store,&c,&f).await;
         macro_rules! measured {($name:literal,$r:ident.$method:ident($($arg:expr),*))=>{{let mut $r=store.read(&c).await.unwrap();let t=Instant::now();let v=$r.$method($($arg),*).await.unwrap();eprintln!("D07 10001 {} {:?}",$name,t.elapsed());v}}}
         let page=measured!("window",r.chat_messages(History{bot:"b".into(),conversation_id:Some(conv.clone()),before:Some(MAX_SEQ.to_string()),at:Some(now().to_string()),view:Some("window".into()),..Default::default()},&Local));
         assert_eq!(page["messages"][0]["seq"],9962);
@@ -527,4 +528,5 @@ fn collect_indexes<'a>(node: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
+mod forget;
 mod history_plans;
