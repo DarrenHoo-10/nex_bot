@@ -81,10 +81,7 @@ impl Site {
     }
     pub fn bind(&self, s: &State) -> Result<()> {
         s.check_roster()?;
-        if s.database_oid.is_some()
-            && self.postgres.source.database != target::name(s.cut_id)
-            && !(s.next == Step::Backup && !s.pending)
-        {
+        if s.database_oid.is_some() && self.postgres.source.database != target::name(s.cut_id) {
             return Err(Failure::Stale);
         }
         if s.wid != self.wid

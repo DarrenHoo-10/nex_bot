@@ -74,6 +74,8 @@ pub struct State {
     pub pg_system_id: Option<i64>,
     #[serde(default)]
     pub database_oid: Option<i64>,
+    #[serde(default)]
+    pub database_attempted: bool,
     /// Prepared list until the stop proof, then the authoritative list.
     #[serde(default)]
     pub accounts: Accounts,
@@ -172,6 +174,7 @@ impl State {
             config_digest: None,
             pg_system_id: None,
             database_oid: None,
+            database_attempted: false,
             accounts: Accounts::new(),
             accounts_sha256: None,
             prepared_accounts: None,
@@ -213,10 +216,14 @@ impl State {
     pub(crate) fn periodic_export_allowed(&self) -> bool {
         self.switched && self.rollback_id.is_none() && !self.pg_offline && self.frozen_ms.is_none()
     }
+    pub fn allocation_uncertain(&self) -> bool {
+        self.database_attempted && self.database_oid.is_none()
+    }
     pub fn needs_preservation(&self) -> bool {
-        (self.switched || self.database_oid.is_some())
-            && self.rollback_id.is_some()
-            && !self.preserved
+        self.allocation_uncertain() && !self.preserved
+            || (self.switched || self.database_oid.is_some())
+                && self.rollback_id.is_some()
+                && !self.preserved
     }
     pub fn epoch(&self) -> u64 {
         self.cut_epoch + u64::from(self.rollback_id.is_some())

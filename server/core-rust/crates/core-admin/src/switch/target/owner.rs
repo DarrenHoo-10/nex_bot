@@ -21,8 +21,9 @@ pub(super) fn create_sql(cut: Uuid) -> String {
 pub(super) fn restrict_sql(cut: Uuid) -> String {
     let db = name(cut);
     format!(
-        "REVOKE ALL ON DATABASE {db} FROM PUBLIC;
-             ALTER DATABASE {db} ALLOW_CONNECTIONS true;"
+        "BEGIN; REVOKE ALL ON DATABASE {db} FROM PUBLIC;
+             ALTER DATABASE {db} SET nexbot.cut_id='{cut}';
+             ALTER DATABASE {db} ALLOW_CONNECTIONS true; COMMIT;"
     )
 }
 
@@ -221,7 +222,12 @@ pub(super) fn grants(
     Ok(out)
 }
 
-pub(super) fn create(root: &Path, site: &Site, s: &State) -> Result<(i64, i64)> {
+pub(super) fn create(
+    root: &Path,
+    site: &Site,
+    s: &State,
+    before_create: impl FnOnce(i64) -> Result<()>,
+) -> Result<(i64, i64)> {
     safe_install(root, site)?;
     let db = name(s.cut_id);
     if site.postgres.source.database != db || s.database_oid.is_some() || s.cut_id.is_nil() {
@@ -251,42 +257,131 @@ pub(super) fn create(root: &Path, site: &Site, s: &State) -> Result<(i64, i64)> 
     if !Path::new(&admin).is_file() || !Path::new(&migrations).is_dir() {
         return Err(Failure::InvalidConfig);
     }
-    // The owner connection is restricted to the fixed, managed cluster.
-    sql("postgres","DO $check$ BEGIN IF current_setting('server_version_num')::int/10000<>17
+    let mut template = site.postgres.source.clone();
+    template.database = "nex_core".into();
+    let system: i64 = postgres::run(async {
+        sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+            .fetch_one(&template.pool().await?)
+            .await
+            .map_err(postgres::pg)
+    })?;
+    // Configuration errors, cluster outages and name collisions must not
+    // invalidate the cut. The durable intent is the final step before CREATE.
+    let preflight=format!("DO $check$ BEGIN IF current_setting('server_version_num')::int/10000<>17
           OR current_setting('data_directory')<>'/Users/Shared/nexbot-local/pg17' OR inet_server_addr() IS NOT NULL
-          THEN RAISE EXCEPTION 'unexpected PG cluster'; END IF; END $check$;")?;
-    // CREATE is deliberately unconditional. If it fails, even after a lost
-    // acknowledgement, no further command can mutate a pre-existing database.
-    sql("postgres", &format!("{};", create_sql(s.cut_id)))?;
-    let result = (|| {
-        enable_peer(s.cut_id)?;
-        sql("postgres", &restrict_sql(s.cut_id))?;
-        let url = format!(
-            "CORE_RUST_MIGRATION_DATABASE_URL=postgresql://{OWNER}@localhost:55432/{db}?host={BASE}/run/pg"
-        );
-        run(
-            "/usr/bin/env",
-            &[&url, &admin, "migrate", &migrations],
-            "",
-            900,
-        )?;
-        sql(&db, &plan)?;
-        postgres::run(async {
-            let pool = site.postgres.source.pool().await?;
-            identity(&pool, s.cut_id).await
-        })
-    })();
-    if result.is_err() {
-        // Only a successful CREATE in this invocation permits quarantining it.
-        sql(
-            "postgres",
-            &format!(
-                "ALTER DATABASE {db} SET default_transaction_read_only=on;
-        ALTER DATABASE {db} ALLOW_CONNECTIONS false;"
-            ),
-        )?;
+          OR (SELECT system_identifier FROM pg_control_system())<>{system}
+          OR EXISTS(SELECT FROM pg_database WHERE datname='{db}')
+          OR NOT (SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname=current_user)
+          THEN RAISE EXCEPTION 'cluster or allocation mismatch'; END IF; END $check$;");
+    sql("postgres", &preflight)?;
+    before_create(system)?;
+    sql(
+        "postgres",
+        &format!(
+            "SELECT pg_advisory_lock(hashtextextended('{db}',0));\n{preflight}\n{};",
+            create_sql(s.cut_id)
+        ),
+    )?;
+    enable_peer(s.cut_id)?;
+    sql("postgres", &restrict_sql(s.cut_id))?;
+    let url = format!(
+        "CORE_RUST_MIGRATION_DATABASE_URL=postgresql://{OWNER}@localhost:55432/{db}?host={BASE}/run/pg"
+    );
+    run(
+        "/usr/bin/env",
+        &[&url, &admin, "migrate", &migrations],
+        "",
+        900,
+    )?;
+    sql(&db, &plan)?;
+    postgres::run(async {
+        let pool = site.postgres.source.pool().await?;
+        identity(&pool, s.cut_id).await
+    })
+}
+
+pub(super) fn isolate_sql(cut: Uuid, system: i64) -> String {
+    let db = name(cut);
+    format!("BEGIN;
+        DO $guard$ BEGIN
+            IF (SELECT system_identifier FROM pg_control_system())<>{system}
+                OR NOT EXISTS(SELECT FROM pg_database WHERE datname='{db}' AND datdba=current_user::regrole)
+            THEN RAISE EXCEPTION 'wrong database owner or cluster'; END IF;
+        END $guard$;
+        REVOKE ALL ON DATABASE {db} FROM PUBLIC;
+        DO $revoke$ DECLARE member name;
+        BEGIN
+          FOR member IN SELECT rolname FROM pg_roles WHERE rolname IN
+            ('nex_controller','nex_backup','nex_return_reader','nex_edge','nex_workspace',
+             'nex_import_edge','nex_import_workspace','nex_shadow')
+          LOOP
+            EXECUTE format('REVOKE ALL ON DATABASE {db} FROM %I',member);
+          END LOOP;
+        END $revoke$;
+        ALTER DATABASE {db} SET default_transaction_read_only=on;
+        ALTER DATABASE {db} ALLOW_CONNECTIONS false;
+        COMMIT;
+        SELECT pg_terminate_backend(pid,5000) FROM pg_stat_activity WHERE datname='{db}' AND pid<>pg_backend_pid();
+        DO $verify$ BEGIN PERFORM pg_stat_clear_snapshot();
+          IF EXISTS(SELECT FROM pg_stat_activity WHERE datname='{db}')
+          OR NOT EXISTS(SELECT FROM pg_database d JOIN pg_db_role_setting r ON r.setdatabase=d.oid
+             WHERE d.datname='{db}' AND NOT datallowconn AND r.setrole=0
+               AND 'default_transaction_read_only=on'=ANY(r.setconfig))
+          THEN RAISE EXCEPTION 'target not isolated'; END IF; END $verify$;")
+}
+
+pub(super) fn revoke_partial_sql(cut: Uuid, system: i64) -> String {
+    let db = name(cut);
+    format!("BEGIN READ WRITE;
+        DO $guard$ BEGIN
+          IF current_database()<>'{db}' OR (SELECT system_identifier FROM pg_control_system())<>{system}
+             OR current_setting('nexbot.cut_id',true) IS DISTINCT FROM '{cut}'
+          THEN RAISE EXCEPTION 'missing allocation marker'; END IF;
+          IF to_regnamespace('control') IS NOT NULL AND EXISTS(SELECT FROM pg_roles WHERE rolname='nex_controller') THEN
+            IF to_regclass('control.authority') IS NOT NULL THEN
+              REVOKE UPDATE(phase,cut_id,cut_epoch,owner_boot) ON control.authority FROM nex_controller;
+            END IF;
+            IF to_regclass('control.lease') IS NOT NULL THEN
+              REVOKE DELETE ON control.lease FROM nex_controller;
+            END IF;
+            IF to_regprocedure('control.freeze(uuid,uuid,bigint)') IS NOT NULL THEN
+              REVOKE EXECUTE ON FUNCTION control.freeze(uuid,uuid,bigint) FROM nex_controller;
+            END IF;
+          END IF;
+        END $guard$;
+        COMMIT;")
+}
+
+/// A crash may precede CREATE, leave a closed template, or interrupt a
+/// migration. Never reopen a closed target. No command adopts it for import.
+pub(super) fn quarantine(root: &Path, site: &Site, s: &State) -> Result<()> {
+    safe_install(root, site)?;
+    if !s.allocation_uncertain() || s.switched || s.pg_touched || s.rollback_id.is_none() {
+        return Err(Failure::Stale);
     }
-    result
+    let db = name(s.cut_id);
+    let system = s.pg_system_id.ok_or(Failure::Stale)?;
+    let revoke = revoke_partial_sql(s.cut_id, system);
+    let isolate = isolate_sql(s.cut_id, system);
+    sql(
+        "postgres",
+        &format!(
+            r"SELECT pg_advisory_lock(hashtextextended('{db}',0));
+DO $guard$ BEGIN IF (SELECT system_identifier FROM pg_control_system())<>{system}
+  THEN RAISE EXCEPTION 'wrong cluster'; END IF; END $guard$;
+SELECT EXISTS(SELECT FROM pg_database WHERE datname='{db}') AS found,
+       EXISTS(SELECT FROM pg_database WHERE datname='{db}' AND datallowconn) AS available \gset
+\if :found
+\if :available
+\connect {db}
+{revoke}
+\connect postgres
+\endif
+{isolate}
+\endif
+"
+        ),
+    )
 }
 
 pub(super) fn retire(root: &Path, site: &Site, s: &State) -> Result<()> {

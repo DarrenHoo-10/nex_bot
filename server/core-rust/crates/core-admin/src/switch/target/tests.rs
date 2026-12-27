@@ -258,3 +258,101 @@ fn active_database_is_pinned_without_changing_the_drill_fingerprint() {
     site.postgres.source.port += 1;
     assert_eq!(site.bind(&s), Err(Failure::Stale));
 }
+
+#[test]
+fn status_binds_in_memory_and_every_locked_command_repairs_the_site() {
+    let root = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+    let config = root.path().join("site.json");
+    let mut site: Site =
+        serde_json::from_str(include_str!("../../../../../ops/site.example.json")).unwrap();
+    site.release = digest(b"release");
+    let mut s = State::new(
+        site.wid,
+        site.edge,
+        site.release.clone(),
+        site.initial_epoch,
+    )
+    .unwrap();
+    s.config_digest = Some(site.fingerprint().unwrap());
+    s.set_prepared(Accounts::new()).unwrap();
+    s.database_attempted = true;
+    s.database_oid = Some(91);
+    for old in ["nex_core".to_owned(), name(Uuid::new_v4())] {
+        site.postgres.source.database = old;
+        for step in [Step::Backup, Step::StopAll, Step::Preserve, Step::Complete] {
+            s.next = step;
+            files::save(&config, &site).unwrap();
+            let original = files::hash(&config).unwrap();
+            assert_eq!(
+                effective(&site, &s).unwrap().postgres.source.database,
+                name(s.cut_id)
+            );
+            assert_eq!(original, files::hash(&config).unwrap());
+            let synced = synchronize(root.path(), &site, &s).unwrap();
+            let disk: Site = files::json(&config).unwrap();
+            disk.bind(&s).unwrap();
+            let mut next = State::new(s.wid, s.edge, s.release.clone(), s.cut_epoch + 1).unwrap();
+            next.config_digest = s.config_digest.clone();
+            assert_eq!(
+                effective(&synced, &next).unwrap().postgres.source.database,
+                "nex_core"
+            );
+            synchronize(root.path(), &synced, &next).unwrap();
+            let disk: Site = files::json(&config).unwrap();
+            assert_eq!(disk.postgres.source.database, "nex_core");
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_create_is_isolated_without_opening_a_closed_target() {
+    use sqlx::Connection;
+    core_store::postgres::fixture::isolated(|db| async move {
+        let system: i64 = sqlx::query_scalar("SELECT system_identifier FROM pg_control_system()")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        for opened in [false, true] {
+            let cut = Uuid::new_v4();
+            let dbname = name(cut);
+            let base = db.admin.clone();
+            let options = base.connect_options().as_ref().clone().database(&dbname);
+            base.execute(owner::create_sql(cut).as_str()).await.unwrap();
+            let cleanup = base.clone();
+            let test = tokio::spawn(async move {
+                let mut client = if opened {
+                    base.execute(owner::restrict_sql(cut).as_str())
+                        .await
+                        .unwrap();
+                    let mut c = sqlx::PgConnection::connect_with(&options).await.unwrap();
+                    c.execute(owner::revoke_partial_sql(cut, system).as_str())
+                        .await
+                        .unwrap();
+                    Some(c)
+                } else {
+                    None
+                };
+                for _ in 0..2 {
+                    base.execute(owner::isolate_sql(cut, system).as_str())
+                        .await
+                        .unwrap();
+                    assert!(sqlx::PgConnection::connect_with(&options).await.is_err());
+                }
+                if let Some(c) = &mut client {
+                    assert!(
+                        c.execute("CREATE TABLE must_not_write(n int)")
+                            .await
+                            .is_err()
+                    );
+                }
+            })
+            .await;
+            cleanup
+                .execute(format!("DROP DATABASE {dbname} WITH (FORCE)").as_str())
+                .await
+                .unwrap();
+            test.unwrap();
+        }
+    })
+    .await;
+}

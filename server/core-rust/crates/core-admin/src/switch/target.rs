@@ -136,6 +136,49 @@ fn service_files(root: &Path, cut: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// The journal owns the binding. Read-only commands never publish repairs.
+pub(super) fn effective(installed: &Site, s: &State) -> Result<Site> {
+    let mut site = installed.clone();
+    site.postgres.source.database = if s.database_oid.is_some() {
+        name(s.cut_id)
+    } else {
+        "nex_core".to_owned()
+    };
+    site.bind(s)?;
+    Ok(site)
+}
+pub(super) fn synchronize(root: &Path, installed: &Site, s: &State) -> Result<Site> {
+    let site = effective(installed, s)?;
+    if site.postgres.source.database != installed.postgres.source.database {
+        files::save(&root.join("site.json"), &site)?;
+    }
+    Ok(site)
+}
+
+pub(super) fn record_allocation(
+    j: &mut Journal,
+    s: &mut State,
+    ready: &State,
+    system: i64,
+) -> Result<()> {
+    if system == 0
+        || s.database_attempted
+        || s.database_oid.is_some()
+        || s.cut_id != ready.cut_id
+        || s.next != Step::Backup
+        || s.pending
+        || s.rollback_id.is_some()
+    {
+        return Err(Failure::Stale);
+    }
+    let mut allocation = ready.clone();
+    allocation.database_attempted = true;
+    allocation.pg_system_id = Some(system);
+    j.append(&allocation)?;
+    *s = allocation;
+    Ok(())
+}
+
 // Called with the exclusive journal lock. The journal receipt is durable
 // before publishing any service configuration. A crash resumes publication.
 pub(super) fn prepare(root: &Path, site: &Site, j: &mut Journal, s: &mut State) -> Result<Site> {
@@ -147,7 +190,16 @@ pub(super) fn prepare(root: &Path, site: &Site, j: &mut Journal, s: &mut State) 
     if s.database_oid.is_none() {
         let mut ready = s.clone();
         ready.set_prepared(crate::site::scan_accounts(root, site)?)?;
-        let (oid, pg) = owner::create(root, &effective, &ready)?;
+        if s.database_attempted {
+            return Err(Failure::Stale);
+        }
+        let (oid, pg) = owner::create(root, &effective, &ready, |system| {
+            record_allocation(j, s, &ready, system)
+        })?;
+        if s.pg_system_id != Some(pg) {
+            return Err(Failure::Stale);
+        }
+        ready.database_attempted = true;
         ready.database_oid = Some(oid);
         ready.pg_system_id = Some(pg);
         j.append(&ready)?;
@@ -157,15 +209,15 @@ pub(super) fn prepare(root: &Path, site: &Site, j: &mut Journal, s: &mut State) 
         let pool = effective.postgres.source.pool().await?;
         verify(&pool, s).await
     })?;
+    let effective = synchronize(root, site, s)?;
     service_files(root, s.cut_id)?;
-    if site.postgres.source.database != effective.postgres.source.database {
-        files::save(&root.join("site.json"), &effective)?;
-    }
-    effective.bind(s)?;
     Ok(effective)
 }
 
 pub(super) fn retire(root: &Path, site: &Site, s: &State) -> Result<()> {
+    if s.allocation_uncertain() {
+        return owner::quarantine(root, site, s);
+    }
     if s.database_oid.is_none() {
         return Ok(());
     }

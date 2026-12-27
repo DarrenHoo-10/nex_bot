@@ -44,6 +44,10 @@ fn guidance(state: Option<&State>, failure: Option<Failure>) -> serde_json::Valu
             "status",
             "无法读取交接记录，主区和所有旧账号的可用性待核实。先检查配置、权限和交接记录。",
         ),
+        Some(s) if s.allocation_uncertain() && !s.preserved => (
+            "preserve",
+            "旧 Node 未停。建库结果待核对，恢复数据库后封存本轮目标，不能复用。",
+        ),
         Some(_) if blocked => (
             "status",
             "主区和所有旧账号的实际状态待核实。检查命令、交接锁和当前批次，再查看状态。",
@@ -229,14 +233,22 @@ fn status(host: &Local<'_>, s: &State) -> Option<Health> {
     let capacity=backup::space(host.root).ok().map(|(total,free)|json!({
         "total_bytes":total,"free_bytes":free,"admit":host.site.inventory.budget.check(total,free).is_ok()
     }));
-    let health = host.health(s);
-    let health_error = health.as_ref().err().copied();
-    let processes = health.ok();
-    let (db, pg_error) = match postgres::run(async {
-        postgres::status(&host.site.postgres.source.pool().await?, s).await
-    }) {
-        Ok(view) => (Some(view), None),
-        Err(err) => (None, Some(err)),
+    // Never probe the previous cut or the template. If disk publication is
+    // behind the journal, only use the in-memory binding for the PG read.
+    let (processes, health_error, db, pg_error) = if s.database_oid.is_some() {
+        let health = host.health(s);
+        let (db, pg_error) = match postgres::run(async {
+            let pool = host.site.postgres.source.pool().await?;
+            target::verify(&pool, s).await?;
+            postgres::status(&pool, s).await
+        }) {
+            Ok(view) => (Some(view), None),
+            Err(err) => (None, Some(err)),
+        };
+        let why = health.as_ref().err().copied();
+        (health.ok(), why, db, pg_error)
+    } else {
+        (None, None, None, None)
     };
     let traffic = processes.as_ref().map_or(Traffic::Unknown, |h| h.traffic);
     println!(
@@ -244,7 +256,7 @@ fn status(host: &Local<'_>, s: &State) -> Option<Health> {
         json!({"guidance":guidance(Some(s),health_error.or(pg_error)),"cleaner_logs":crate::site::diagnostics::paths(host.root,s.cut_id),"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
         "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"health_error":health_error,"pg":db,"pg_error":pg_error,
         "disk":capacity,"daily":latest,"backup_ms":s.backup_ms,"emergency":s.emergency,
-        "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.needs_preservation(),"target_database":s.database_oid.map(|_| target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),
+        "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.needs_preservation(),"database_attempted":s.database_attempted,"target_database":(s.database_attempted || s.database_oid.is_some()).then(||target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
         "primary_window_ms":s.stopped_ms.map(|t|s.work_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t)),
         "public_window_ms":s.stopped_ms.map(|t|s.public_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t))})
@@ -284,7 +296,11 @@ fn abandon(j: &mut Journal, s: &mut State) -> Result<()> {
     }
     let mut rejected = s.clone();
     rejected.begin_return();
-    rejected.next = Step::Preserve;
+    rejected.next = if s.allocation_uncertain() {
+        Step::Complete
+    } else {
+        Step::Preserve
+    };
     rejected.phase = Phase::NodeActive;
     rejected.returned_ms = Some(now());
     j.append(&rejected)?;
@@ -310,10 +326,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     }
     let root = PathBuf::from(path);
     let site = Site::load(&root)?;
-    let mut host = Local {
-        root: &root,
-        site: &site,
-    };
+
     let new = |epoch| -> Result<State> {
         let mut s = State::new(site.wid, site.edge, site.release.clone(), epoch)?;
         s.config_digest = Some(site.fingerprint()?);
@@ -330,7 +343,11 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     }
     if matches!(action, Status | ExportDrill) {
         let s = Journal::read(&root)?;
-        site.bind(&s)?;
+        let site = target::effective(&site, &s)?;
+        let host = Local {
+            root: &root,
+            site: &site,
+        };
         if action == ExportDrill {
             let out = PathBuf::from(&extra[0]);
             if !out.is_absolute() {
@@ -365,8 +382,12 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     }
     if action == Cut {
         let s = Journal::read(&root)?;
-        site.bind(&s)?;
         if s.next == Step::Complete && s.rollback_id.is_none() {
+            let site = target::effective(&site, &s)?;
+            let host = Local {
+                root: &root,
+                site: &site,
+            };
             return Ok(
                 if status(&host, &s)
                     .is_some_and(|h| accepted(&h, false, s.expected_accounts().len()))
@@ -379,7 +400,26 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         }
     }
     let (mut journal, mut s) = Journal::resume(&root)?;
-    site.bind(&s)?;
+    let site = target::synchronize(&root, &site, &s)?;
+    let mut host = Local {
+        root: &root,
+        site: &site,
+    };
+    if s.allocation_uncertain() {
+        if s.rollback_id.is_none() {
+            abandon(&mut journal, &mut s)?;
+        }
+        if action == Rollback {
+            println!(
+                "{}",
+                json!({"cut_id":s.cut_id,"pg_preservation_pending":s.needs_preservation(),"guidance":guidance(Some(&s),None)})
+            );
+            return Ok(if s.preserved { 0 } else { 20 });
+        }
+        if !matches!(action, Next | Preserve) {
+            return Err(Failure::Stale);
+        }
+    }
     let prepared;
     if matches!(action, Cut | Backup)
         && s.next == Step::Backup
@@ -390,14 +430,10 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         prepared = match target::prepare(&root, &site, &mut journal, &mut s) {
             Ok(bound) => bound,
             Err(reason) => {
-                // A CREATE collision, failed migration, or interrupted allocation
-                // cannot be repaired by adopting a database on the next run.
-                if s.database_oid.is_none() && !matches!(reason, Failure::Locked | Failure::Journal)
-                {
+                // Before CREATE, leave this cut available for retry. After
+                // intent, only preserve can resolve a missing receipt.
+                if s.allocation_uncertain() && reason != Failure::Journal {
                     abandon(&mut journal, &mut s)?;
-                    s.preserved = true;
-                    s.next = Step::Complete;
-                    journal.append(&s)?;
                 }
                 return Err(reason);
             }
@@ -414,12 +450,14 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
                 || s.phase != Phase::NodeActive
                 || s.exit() != 0
                 || s.needs_preservation()
-                || !accepted(&host.health(&s)?, true, s.expected_accounts().len())
+                || !s.allocation_uncertain()
+                    && !accepted(&host.health(&s)?, true, s.expected_accounts().len())
             {
                 return Err(Failure::Stale);
             }
             s = new(s.epoch().checked_add(1).ok_or(Failure::Stale)?)?;
             journal.append(&s)?;
+            target::synchronize(&root, &site, &s)?;
             println!(
                 "{}",
                 json!({"cut_id":s.cut_id,"epoch":s.epoch(),"next":s.next,"guidance":guidance(Some(&s),None)})
@@ -472,16 +510,19 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         }
         Preserve => {
             if s.rollback_id.is_none()
-                || (!s.switched && s.database_oid.is_none())
+                || (!s.switched && s.database_oid.is_none() && !s.database_attempted)
                 || s.pending
                 || s.next != Step::Complete
-                || !accepted(&host.health(&s)?, true, s.expected_accounts().len())
+                || !s.allocation_uncertain()
+                    && !accepted(&host.health(&s)?, true, s.expected_accounts().len())
             {
                 return Err(Failure::Stale);
             }
             if !s.preserved {
-                let (total, free) = host.capacity()?;
-                site.inventory.budget.check(total, free)?;
+                if s.switched {
+                    let (total, free) = host.capacity()?;
+                    site.inventory.budget.check(total, free)?;
+                }
                 if s.pg_touched && s.pg_offline && !target::retained(host.site, &s)? {
                     host.switch_pg(&s, postgres::Change::Freeze)?;
                 }
@@ -559,7 +600,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"traffic":health.map(|h|h.traffic),
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
         "recorded_route":s.traffic(),"error":result.err().or(health_error),"next_step":s.next,
-        "pg_preservation_pending":s.needs_preservation(),"target_database":s.database_oid.map(|_| target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),
+        "pg_preservation_pending":s.needs_preservation(),"database_attempted":s.database_attempted,"target_database":(s.database_attempted || s.database_oid.is_some()).then(||target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),
         "guidance":guidance(Some(&s),result.err().or(health_error)),"cleaner_logs":crate::site::diagnostics::paths(&root,s.cut_id),"exit":code})
     );
     Ok(code)
@@ -661,5 +702,40 @@ mod tests {
                 .unwrap()
                 .contains(" next ")
         );
+    }
+
+    #[test]
+    fn missing_allocation_receipt_requires_preservation_before_next() {
+        let tmp = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+        let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 1).unwrap();
+        let mut j = Journal::init(tmp.path(), &s).unwrap();
+        let mut ready = s.clone();
+        ready.set_prepared(Accounts::new()).unwrap();
+        assert_eq!(
+            target::record_allocation(&mut j, &mut s, &ready, 0),
+            Err(Failure::Stale)
+        );
+        assert!(!Journal::read(tmp.path()).unwrap().database_attempted);
+        target::record_allocation(&mut j, &mut s, &ready, 123).unwrap();
+        drop(j);
+        let (mut j, mut s) = Journal::resume(tmp.path()).unwrap();
+        assert!(s.allocation_uncertain() && s.needs_preservation());
+        assert!(
+            guidance(Some(&s), None)["next_command"]
+                .as_str()
+                .unwrap()
+                .contains(" preserve ")
+        );
+        assert_eq!(
+            target::record_allocation(&mut j, &mut s, &ready, 123),
+            Err(Failure::Stale)
+        );
+        abandon(&mut j, &mut s).unwrap();
+        assert_eq!(s.next, Step::Complete);
+        assert!(s.needs_preservation() && !s.preserved && s.rollback_id.is_some());
+        let mut confirmed = s.clone();
+        confirmed.preserved = true;
+        j.append(&confirmed).unwrap();
+        assert!(!Journal::read(tmp.path()).unwrap().needs_preservation());
     }
 }
