@@ -1,15 +1,23 @@
 use super::*;
 use core_domain::domains::{todos, vault::Masks};
 
-pub(super) async fn fields(tx: &mut PgRead, live: &Live) -> Result<Value> {
+pub(super) async fn fields(
+    tx: &mut PgRead,
+    selection: &sync::Selection,
+    live: &Live,
+) -> Result<Value> {
     let today = todos::today(std::time::SystemTime::now())?;
     let avatar = avatar(tx.state_avatar().await?, &live.workspace);
-    let masks = tx.vault_masks(&live.vault).await?;
+    let masks = selection
+        .rows
+        .masks
+        .get_or_try_init(|| tx.vault_masks(&live.vault))
+        .await?;
     let mut items = tx
         .state_activity(sync::now_ms())
         .await?
         .into_iter()
-        .map(|r| activity(&r, &masks))
+        .map(|r| activity(&r, masks))
         .collect::<Vec<_>>();
     items.sort_by(|a, b| {
         a["rank"]

@@ -11,7 +11,6 @@ impl PgRead {
         if public.get("config").is_none() {
             public["config"] = Value::Null;
         }
-        public["usage"] = json!(self.model_totals().await?);
         let bots = sqlx::query_as::<_, (String, Option<String>, bool)>(
             "SELECT b.id,b.model_connection_id,e.bot_id IS NOT NULL FROM app.bots b
              LEFT JOIN app.external_bots e ON e.bot_id=b.id

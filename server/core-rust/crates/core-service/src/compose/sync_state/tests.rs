@@ -224,8 +224,12 @@ async fn full_projection_at_twice_the_workspace_volume() {
         let mut tx=store.read(&ctx).await.unwrap();
         let selection=sync::Selection::new(&Query::default()).unwrap();
         let mut result=serde_json::Map::new();
+        let live=fixture_live("personal");
+        let cipher=WorkspaceCipher::from_workspace_key(&[17;32]).unwrap();
+        let client=sync::Client{owner:true,user_id:"local-owner".into(),workspace_id:"personal".into(),device_id:None};
         for section in selection.sections(true){
-            result.extend(project(&mut tx,section,Query::default()).await.as_object().unwrap().clone());
+            let fields=read(&mut tx,&selection,&client,section,&cipher,&live).await.unwrap();
+            section.merge(&mut result,fields).unwrap();
         }
         let cursor=tx.sync_head("core","personal",sync::now_ms()).await.unwrap().snapshot.cursor;
         eprintln!("D03 2180 messages, 2034 tasks, full projection {:?}, cursor {cursor}",start.elapsed());
@@ -240,6 +244,7 @@ pub(super) fn fixture_live(workspace: &str) -> Live {
     use core_domain::domains::connectors;
     Live {
         devices: overview::Devices::Fixture,
+        usage: Mutex::default(),
         workspace: workspace.to_owned(),
         catalog: Some(connectors::catalog(&connectors::Config {
             origin: "http://127.0.0.1".into(),
@@ -269,4 +274,56 @@ async fn connector_rule_matches_the_named_tool_in_the_current_catalog() {
         assert_eq!(rules[0]["active"],true);
         assert_eq!(rules[1]["active"],false);
     }).await;
+}
+
+#[tokio::test]
+async fn projections_are_request_scoped_and_only_workspace_reuses_recent_usage() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = context(db.wid, Principal::User("local-owner".into())).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &SEED.replace("'fixture'", "'local-owner'"),
+        )
+        .await;
+        let mut tx = store.read(&ctx).await.unwrap();
+        let live = fixture_live("personal");
+        let client = sync::Client {
+            owner: true,
+            user_id: "local-owner".into(),
+            workspace_id: "personal".into(),
+            device_id: None,
+        };
+        let cipher = WorkspaceCipher::from_workspace_key(&[17; 32]).unwrap();
+        let selection = sync::Selection::new(&Query::default()).unwrap();
+        for section in [Roster, Tasks, Chat, Models, Owner] {
+            read(&mut tx, &selection, &client, section, &cipher, &live)
+                .await
+                .unwrap();
+        }
+        assert!(
+            selection.rows.models.initialized()
+                && selection.rows.tasks.initialized()
+                && selection.rows.masks.initialized()
+        );
+        let next = sync::Selection::new(&Query::default()).unwrap();
+        assert!(
+            !next.rows.models.initialized()
+                && !next.rows.tasks.initialized()
+                && !next.rows.masks.initialized()
+        );
+        *live.usage.lock().unwrap() = Some((Instant::now(), json!(["recent"])));
+        assert_eq!(
+            live.model_usage(&mut tx, true).await.unwrap(),
+            json!(["recent"])
+        );
+        assert_eq!(live.model_usage(&mut tx, false).await.unwrap(), json!([]));
+        *live.usage.lock().unwrap() =
+            Some((Instant::now() - Duration::from_secs(11), json!(["expired"])));
+        assert_eq!(live.model_usage(&mut tx, true).await.unwrap(), json!([]));
+    })
+    .await;
 }

@@ -2,7 +2,11 @@ use super::*;
 use core_domain::{domains::vault::Masks, error::task_failure};
 use std::collections::HashMap;
 
-pub(super) async fn roster(tx: &mut PgRead, compact: bool, live: &Live) -> Result<Value> {
+pub(super) async fn roster(
+    tx: &mut PgRead,
+    selection: &sync::Selection,
+    live: &Live,
+) -> Result<Value> {
     let ext = tx
         .external_list()
         .await?
@@ -16,10 +20,20 @@ pub(super) async fn roster(tx: &mut PgRead, compact: bool, live: &Live) -> Resul
         .collect::<Result<HashMap<_, _>>>()?;
     let external = ext.keys().cloned().collect::<Vec<_>>();
     let profiles = tx.bot_profiles(&external).await?;
-    let mut inbox = tx.state_inboxes(compact).await?;
-    let (_, mut models) = tx.state_models().await?;
+    let mut inbox = tx
+        .state_inboxes(selection.view == sync::View::Workspace)
+        .await?;
+    let (_, models) = selection
+        .rows
+        .models
+        .get_or_try_init(|| tx.state_models())
+        .await?;
     let stock = tx.finance_bot().await?;
-    let masks = tx.vault_masks(&live.vault).await?;
+    let masks = selection
+        .rows
+        .masks
+        .get_or_try_init(|| tx.vault_masks(&live.vault))
+        .await?;
     let mut bots = Vec::with_capacity(profiles.len());
     for mut bot in profiles {
         let id = bot["id"].as_str().ok_or(CoreError::Internal)?.to_owned();
@@ -38,7 +52,7 @@ pub(super) async fn roster(tx: &mut PgRead, compact: bool, live: &Live) -> Resul
         if stock.as_ref() == Some(&id) {
             row.insert("chat_mode".into(), json!("topics"));
         }
-        if let Some(Value::Object(settings)) = models.remove(&id) {
+        if let Some(Value::Object(settings)) = models.get(&id).cloned() {
             row.extend(settings)
         }
         if let Some(e) = ext.get(&id) {
@@ -59,7 +73,7 @@ pub(super) async fn roster(tx: &mut PgRead, compact: bool, live: &Live) -> Resul
                 bot["last_message"].as_str().unwrap_or_default()
             ))
         }
-        preview(&mut bot, alert.unwrap_or_default(), &masks);
+        preview(&mut bot, alert.unwrap_or_default(), masks);
         bots.push(bot);
     }
     Ok(json!({"bots":bots}))

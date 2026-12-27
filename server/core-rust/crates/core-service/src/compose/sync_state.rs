@@ -13,13 +13,17 @@ mod roster;
 use preview::{clean, report_text, report_title};
 
 use crate::domains::devices::Gateway;
-use std::sync::Weak;
+use std::{
+    sync::{Mutex, Weak},
+    time::{Duration, Instant},
+};
 
 pub(super) struct Live {
     devices: overview::Devices,
     workspace: String,
     vault: Arc<VaultKey>,
     catalog: Option<Value>,
+    usage: Mutex<Option<(Instant, Value)>>,
 }
 
 pub(in crate::compose) fn install(
@@ -31,6 +35,7 @@ pub(in crate::compose) fn install(
 ) -> Result<http::AppState> {
     let state = state.with_service(gateway);
     let live = Live {
+        usage: Mutex::default(),
         workspace: workspace.to_owned(),
         devices: overview::Devices::Installed(
             Arc::downgrade(&state.service::<Gateway>()?),
@@ -82,11 +87,23 @@ async fn read(
             json!({"historySeq":tx.state_history_seq(&selection.bot,&selection.conversation).await?})
         }
         Journal => json!({"journal":tx.state_journal().await?}),
-        Roster => roster::roster(tx, selection.view == sync::View::Workspace, live).await?,
-        Models => tx.state_models().await?.0,
+        Roster => roster::roster(tx, selection, live).await?,
+        Models => {
+            let mut state = selection
+                .rows
+                .models
+                .get_or_try_init(|| tx.state_models())
+                .await?
+                .0
+                .clone();
+            state["usage"] = live
+                .model_usage(tx, selection.view == sync::View::Workspace)
+                .await?;
+            state
+        }
         Overview => overview::overview(tx, cipher, live).await?,
-        Owner => owner::fields(tx, live).await?,
-        Tasks => json!({"tasks":tx.state_tasks().await?}),
+        Owner => owner::fields(tx, selection, live).await?,
+        Tasks => json!({"tasks":selection.rows.tasks.get_or_try_init(||tx.state_tasks()).await?}),
         Chat => chat(tx, selection).await?,
         Settings => overview::settings(tx, live).await?,
     })
@@ -108,7 +125,8 @@ async fn chat(tx: &mut PgRead, selection: &sync::Selection) -> Result<Value> {
     out["delegations"] = json!(tx.state_delegations().await?);
     // Reuse the same bounded task projection and the workspace rule applied
     // to Tasks. Never include plans from an unselected assistant.
-    let mut cards = json!({"tasks":tx.state_tasks().await?});
+    let mut cards =
+        json!({"tasks":selection.rows.tasks.get_or_try_init(||tx.state_tasks()).await?});
     selection.filter(&mut cards);
     let mut tasks = cards["tasks"].take();
     let tasks = tasks.as_array_mut().ok_or(CoreError::Internal)?;
@@ -124,4 +142,24 @@ async fn chat(tx: &mut PgRead, selection: &sync::Selection) -> Result<Value> {
         tasks, calls
     )?);
     Ok(out)
+}
+
+// Like CoreStore.usage, only the compact workspace view may reuse totals.
+// The cache belongs to one composition (one workspace), not a global key.
+impl Live {
+    async fn model_usage(&self, tx: &mut PgRead, compact: bool) -> Result<Value> {
+        if compact
+            && let Some((at, rows)) = self.usage.lock().map_err(|_| CoreError::Internal)?.as_ref()
+            && at.elapsed() < Duration::from_secs(10)
+        {
+            return Ok(rows.clone());
+        }
+        let start = Instant::now();
+        let totals = Value::Array(tx.model_totals().await?);
+        let mut cache = self.usage.lock().map_err(|_| CoreError::Internal)?;
+        if cache.as_ref().is_none_or(|(t, _)| *t < start) {
+            *cache = Some((start, totals.clone()));
+        }
+        Ok(totals)
+    }
 }

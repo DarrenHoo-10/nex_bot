@@ -43,7 +43,16 @@ pub enum View {
     Workspace,
     Full,
 }
+// Selection lives for exactly one repeatable-read snapshot. Reuse these
+// projections across sections, never across requests or workspaces.
+#[derive(Default)]
+pub struct StateRows {
+    pub models: tokio::sync::OnceCell<(Value, std::collections::HashMap<String, Value>)>,
+    pub tasks: tokio::sync::OnceCell<Vec<Value>>,
+    pub masks: tokio::sync::OnceCell<crate::domains::vault::Masks>,
+}
 pub struct Selection {
+    pub rows: StateRows,
     pub view: View,
     pub bot: String,
     pub conversation: String,
@@ -71,6 +80,7 @@ impl Selection {
         let chat = all || matches!(q.page.as_str(), "chat" | "work" | "chat-settings");
         let tasks = chat || q.page == "tasks";
         Ok(Self {
+            rows: StateRows::default(),
             view,
             bot: optional(&q.bot, 100)?,
             conversation: optional(&q.conversation_id, 100)?,
