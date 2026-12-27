@@ -645,7 +645,7 @@ async fn sleep_before_device_report_settles_unknown_wake_without_promoting_lease
             let mut tx = store.write(&device, &f).await.expect("device");
             let reply = tx
                 .external_hold_status(
-                    &Adapter,
+                    &EXTENDED,
                     "device",
                     &json!({"lease":before["issued"]["leaseId"]}),
                 )

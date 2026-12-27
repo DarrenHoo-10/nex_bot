@@ -433,16 +433,6 @@ impl core_store::domains::runtime::bridge::Jobs for FreshBridge {
 }
 #[allow(unused_variables)]
 impl core_store::domains::runtime::bridge::GroupState for FreshBridge {
-    fn pending_answers<'a>(
-        &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-    ) -> Pending<'a, Vec<core_domain::domains::groups::PendingAnswer>> {
-        Box::pin(async { Ok(vec![]) })
-    }
-    fn joined<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, i64> {
-        Box::pin(async { Ok(0) })
-    }
     fn membership<'a>(
         &'a self,
         _: &'a mut PgWrite,
