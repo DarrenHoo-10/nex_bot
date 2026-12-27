@@ -23,7 +23,9 @@ use hyper_util::rt::TokioIo;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
+mod channels;
 mod directory;
+use core_domain::domains::finance::internal as channel;
 pub use directory::{ChangeReceiver, RemoteDirectory};
 mod avatar;
 mod ports;
@@ -135,6 +137,18 @@ impl GrantVerifier for Check<'_> {
             return Err(CoreError::Busy);
         }
         let mut capabilities = std::collections::BTreeSet::new();
+        if matches!(self.1, channel::ACCEPT | channel::VERIFY) {
+            let (id, version, body) = channel::callback(salt)?;
+            if (self.1 == channel::ACCEPT) != (version == 0)
+                || session.is_some()
+                || owner != Principal::Callback(format!("finance:{id}"))
+            {
+                return Err(CoreError::Forbidden);
+            }
+            capabilities.insert(body.to_owned());
+        } else if salt.contains("~finance~") {
+            return Err(CoreError::Forbidden);
+        }
         if let Some(session) = session.as_ref() {
             let f = facts.ok_or(CoreError::Busy)?;
             if f.session != session.id
@@ -257,10 +271,29 @@ async fn check<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         .await
         .map_err(|_| CoreError::Busy)?;
     let receive = async move {
+        let service = channel::edge_path(request.uri().path());
         let response = client
             .send_request(request)
             .await
             .map_err(|_| CoreError::Busy)?;
+        if service {
+            let status = response.status().as_u16();
+            let bytes = to_bytes(Body::new(response.into_body()), 128 * 1024)
+                .await
+                .map_err(|_| CoreError::Busy)?;
+            let data: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| CoreError::Busy)?;
+            return match status {
+                200 => Ok(data),
+                409 if data["code"] == core_domain::domains::finance::VERSION_CONFLICT => {
+                    Err(core_domain::domains::finance::version_conflict())
+                }
+                401 => Err(CoreError::Unauthorized),
+                403 => Err(CoreError::Forbidden),
+                409 => Err(CoreError::Conflict),
+                _ => Err(CoreError::Busy),
+            };
+        }
         if !response.status().is_success() {
             return Err(if response.status().as_u16() == 401 {
                 CoreError::Unauthorized

@@ -13,7 +13,6 @@ pub enum ExchangeOutcome<'a> {
         grant: &'a Value,
         primary: Uuid,
     },
-    Legacy,
     Unsent,
     Failed,
     Unknown,
@@ -31,7 +30,6 @@ impl Registration for ExchangeResult<'_> {
             } => {
                 return tx.finance_issue(self.session, digest, grant, primary).await;
             }
-            ExchangeOutcome::Legacy => "sent",
             ExchangeOutcome::Unsent => "unsent",
             ExchangeOutcome::Failed => "failed",
             ExchangeOutcome::Unknown => "unknown",

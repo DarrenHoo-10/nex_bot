@@ -111,7 +111,8 @@ impl<M: Send> PgTx<M> {
         )
     }
     pub async fn finance_summary(&mut self, conv: &str) -> Result<Value> {
-        Ok(one!(self,"SELECT to_jsonb(c)-'wid' FROM app.stock_history_compactions c WHERE wid=$1 AND conversation_id=$2",conv).unwrap_or_default())
+        Ok(one!(self,"SELECT to_jsonb(c)-'wid' FROM app.stock_history_compactions c WHERE wid=$1 AND conversation_id=$2
+            AND entry_id=(SELECT summary_id FROM app.session_checkpoint WHERE wid=$1 AND conversation_id=$2 ORDER BY through DESC LIMIT 1)",conv).unwrap_or_default())
     }
     pub async fn finance_count(&mut self, conv: &str) -> Result<i64> {
         one!(self,"SELECT to_jsonb(count(*)) FROM app.chat_visible WHERE app.current_wid()=$1 AND conversation_id=$2 AND content<>'[已遗忘]'",conv).and_then(|n|n.as_i64()).ok_or(CoreError::Internal)
@@ -247,6 +248,7 @@ impl PgWrite {
         } else {
             self.finance_resolve(h, legacy).await?
         };
+        self.stock_prepare(&conv).await?;
         let sent = self
             .send_chat(
                 Submission {

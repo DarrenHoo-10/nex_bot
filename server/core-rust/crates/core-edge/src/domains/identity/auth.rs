@@ -1,5 +1,6 @@
 use super::*;
 use axum::http::{HeaderMap, request::Parts};
+use core_domain::domains::finance::internal as channel;
 use core_domain::{
     access::{Grant, GrantVerifier, Principal, Session, Verification, WorkspaceContext},
     ports::{Authorize, CredentialKind, CredentialRef, Directory},
@@ -322,7 +323,7 @@ impl http::RequestAuth for InternalAuth {
     ) -> BoxFuture<'a, Result<WorkspaceContext>> {
         Box::pin(async move {
             let h = &p.headers;
-            if !matches!(route.0, CHECK | DIRECTORY)
+            if (!matches!(route.0, CHECK | DIRECTORY) && !channel::edge_path(route.0))
                 || p.uri.path_and_query().is_none_or(|v| v.as_str() != route.0)
                 || h.contains_key("authorization")
                 || h.contains_key("cookie")
@@ -352,16 +353,27 @@ impl GrantVerifier for InternalAuth {
         let g = &self.0;
         let e = v.envelope;
         let dest = g.network.main();
-        let directory = e.route == format!("POST {DIRECTORY}");
-        g.network.return_key.verify(
-            v.signed,
-            e,
-            dest,
-            g.network.epoch,
-            if directory { DIRECTORY } else { CHECK },
-        )?;
+        let path = e.route.strip_prefix("POST ").ok_or(CoreError::Forbidden)?;
+        let directory = path == DIRECTORY;
+        let service = channel::edge_path(path);
+        if !matches!(path, CHECK | DIRECTORY) && !service {
+            return Err(CoreError::Forbidden);
+        }
+        g.network
+            .return_key
+            .verify(v.signed, e, dest, g.network.epoch, path)?;
         let salt = e.nonce.split_once('.').ok_or(CoreError::Busy)?.0;
         let mut caps = BTreeSet::new();
+        if service {
+            if e.session_id.is_some() {
+                return Err(CoreError::Forbidden);
+            }
+            let (_, body) = salt.split_once("~service~").ok_or(CoreError::Forbidden)?;
+            if body.len() != 64 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(CoreError::Forbidden);
+            }
+            caps.insert(body.to_owned());
+        }
         if directory {
             let (_, body) = salt.split_once("~directory~").ok_or(CoreError::Busy)?;
             if body.len() != 64 {
@@ -370,8 +382,19 @@ impl GrantVerifier for InternalAuth {
             caps.insert(body.to_owned());
         }
         if e.session_id.is_none() {
-            let principal = if directory {
+            let principal = if service {
+                let domain = if path == channel::WECOM {
+                    "wecom"
+                } else {
+                    "finance"
+                };
+                Principal::Callback(format!("{domain}:{}", dest.wid))
+            } else if directory {
                 Principal::Job("identity.directory".into())
+            } else if salt.contains("~finance~") {
+                let (id, version, _) = channel::callback(salt)?;
+                g.read().await?.finance_callback(id, version).await?;
+                Principal::Callback(format!("finance:{id}"))
             } else if let Some((_, body)) = salt.split_once("~changes~") {
                 Principal::Callback(format!("identity.changes:{body}"))
             } else {

@@ -1,4 +1,6 @@
 //! Workspace construction before the router or job runner is cloned.
+pub(crate) use channels::ReceiverGate;
+mod channels;
 use crate::{
     WorkspaceState,
     domains::{
@@ -8,6 +10,7 @@ use crate::{
         models::Models,
     },
 };
+pub use channels::{EdgeRequest, SignedEdge, SummaryModel, WorkspaceFinance, WorkspaceWecom};
 use core_domain::domains::library::{Retrieval, reminders};
 use core_domain::{
     access::WorkspaceId,

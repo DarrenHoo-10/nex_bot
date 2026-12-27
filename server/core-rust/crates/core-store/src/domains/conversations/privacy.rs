@@ -250,6 +250,41 @@ impl PgWrite {
         Ok(json!({"ok":true,"jobId":job}))
     }
 
+    /// The upstream source was edited, so no existing derived entry can
+    /// vouch for its current contents. Reuse D07 fences and redactions.
+    pub(in crate::domains) async fn reset_stock_history(&mut self, conv: &str) -> Result<()> {
+        let epoch: i64 = val!(
+            self,
+            "UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1
+            WHERE wid=app.current_wid() RETURNING privacy_epoch"
+        );
+        let ids:Vec<String>=val!(self,"SELECT ARRAY(SELECT event_id FROM app.session_event
+            WHERE conversation_id=$1 AND kind NOT IN ('session_start','branch','redaction') ORDER BY seq)",conv);
+        self.fence_sessions(&[conv.to_owned()], &[], epoch).await?;
+        if !ids.is_empty() {
+            self.publish_withdrawal(conv, &ids, true, epoch).await?;
+            for chunk in ids.chunks(PAGE) {
+                self.scrub_events(conv, chunk, epoch, true).await?;
+            }
+        }
+        exec!(
+            self,
+            "DELETE FROM app.conversation_note_item_history WHERE conversation_id=$1",
+            conv
+        );
+        exec!(
+            self,
+            "DELETE FROM app.conversation_note_items WHERE conversation_id=$1",
+            conv
+        );
+        exec!(
+            self,
+            "DELETE FROM app.stock_history_compactions WHERE conversation_id=$1",
+            conv
+        );
+        Ok(())
+    }
+
     async fn fence_sessions(
         &mut self,
         conversations: &[String],

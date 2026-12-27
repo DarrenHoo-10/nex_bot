@@ -249,6 +249,7 @@ async fn accept(
     Required(fence): Required<WriteFence>,
     input: LegacyJson<Value>,
 ) -> ResponseResult {
+    internal::check_body(&ctx, &input.raw)?;
     let session = signed(&ctx)?;
     let w = Work::new(&state, &ctx, &fence)?;
     let grant = &input.value;
@@ -315,6 +316,7 @@ async fn verify(
     Required(ctx): Required<WorkspaceContext>,
     input: LegacyJson<Value>,
 ) -> ResponseResult {
+    internal::check_body(&ctx, &input.raw)?;
     let session = signed(&ctx)?;
     let api = state.service::<Finance>()?;
     let row = api

@@ -6,6 +6,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
+pub mod internal;
 mod upstream;
 pub use upstream::*;
 pub const FORBIDDEN: &str = "此委托只可访问本人的金融助手";

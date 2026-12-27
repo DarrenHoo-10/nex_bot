@@ -36,16 +36,13 @@ async fn registry(
         .strip_prefix("wecom:")
         .and_then(|v| uuid::Uuid::parse_str(v).ok())
         .ok_or(CoreError::Forbidden)?;
+    core_domain::domains::finance::internal::check_body(&ctx, &input.raw)?;
+    let gateway = state.service::<std::sync::Arc<crate::domains::identity::Gateway>>()?;
     let v = &input.value;
     let op = text(&v["action"], 12)?;
     if op == "verified" {
         let after = core_domain::domains::wecom::optional(&v["after"], 128)?;
-        let rows = state
-            .store()?
-            .read(&ctx)
-            .await?
-            .wecom_verified(target, after)
-            .await?;
+        let rows = gateway.read().await?.wecom_verified(target, after).await?;
         return Ok(legacy(LegacyResponse {
             status: 200,
             body: json!({"items":rows}),
@@ -53,15 +50,14 @@ async fn registry(
     }
     let bot = text(&v["botId"], 128)?;
     let connector = text(&v["connectorId"], 100)?;
-    let db = state.store()?;
     if matches!(op, "held" | "dial" | "available") {
-        db.read(&ctx)
+        gateway
+            .read()
             .await?
             .wecom_check_registry(target, op, bot, connector)
             .await?;
     } else if matches!(op, "claim" | "verify" | "cancel" | "release") {
-        let fence = ctx.claim(db, &call).await?;
-        let mut tx = db.write(&ctx, &fence).await?;
+        let mut tx = gateway.write(&call).await?;
         tx.wecom_registry(target, op, bot, connector).await?;
         tx.commit().await?;
     } else {

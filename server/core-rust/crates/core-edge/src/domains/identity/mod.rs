@@ -22,6 +22,7 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 mod auth;
+mod channels;
 mod resolution;
 pub use resolution::{DeletionChecks, DeletionReceipt, DeletionVerifier};
 mod directory;

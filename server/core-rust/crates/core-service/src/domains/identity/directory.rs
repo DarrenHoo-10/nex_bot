@@ -38,6 +38,19 @@ impl WorkspaceAuth {
     ) -> Result<Value> {
         call.check()?;
         let data = serde_json::to_vec(op).map_err(|_| CoreError::Invalid)?;
+        self.signed_command(session, DIRECTORY, "directory", data, call)
+            .await
+    }
+
+    pub(super) async fn signed_command(
+        &self,
+        session: Option<&Session>,
+        route: &'static str,
+        scope: &'static str,
+        data: Vec<u8>,
+        call: &Call,
+    ) -> Result<Value> {
+        call.check()?;
         let mut env = envelope(
             RouteTarget {
                 target: Target::Workspace,
@@ -46,13 +59,13 @@ impl WorkspaceAuth {
             self.epoch,
             Uuid::new_v4(),
             session,
-            format!("POST {DIRECTORY}"),
-            DIRECTORY,
+            format!("POST {route}"),
+            route,
         )?;
         let (salt, path) = env.nonce.split_once('.').ok_or(CoreError::Busy)?;
-        env.nonce = format!("{salt}~directory~{}.{path}", hex(&sha(&data)));
+        env.nonce = format!("{salt}~{scope}~{}.{path}", hex(&sha(&data)));
         let (raw, sig) = self.outgoing.sign(&env)?.encode();
-        let req = Request::post(DIRECTORY)
+        let req = Request::post(route)
             .header("host", "localhost")
             .header("content-type", "application/json")
             .header(ENVELOPE, raw)

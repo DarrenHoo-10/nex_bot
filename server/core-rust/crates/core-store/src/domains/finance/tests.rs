@@ -648,3 +648,64 @@ async fn deleting_from_agents_cannot_resurrect_a_topic_or_stall_the_next_page() 
     }
     isolated(scenario).await
 }
+
+#[tokio::test]
+async fn stock_context_compaction_rechecks_branch_keeps_four_turns_and_invalidates() {
+    isolated(|db|async move{
+        let store=db.store().await;
+        let ctx=context(db.wid).await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+         INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+         INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'b','local-owner','active');
+         INSERT INTO app.agent_roles VALUES(app.current_wid(),'personal','local-owner','finance_assistant','b');
+         INSERT INTO app.secrets(wid,id,ciphertext) VALUES(app.current_wid(),'fixture-ref','test-only');
+         INSERT INTO app.model_connections(wid,id,workspace_id,owner_user_id,display_name,provider_id,endpoint,credential_ref,default_model,status,created_at,is_default)
+             VALUES(app.current_wid(),'model-fixture','personal','local-owner','fixture','openai','https://example.test','fixture-ref','default-model','active',1,true);").await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        let conv=tx.open_conversation("b","Stock").await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.stock_history_aliases VALUES(app.current_wid(),'scope','old','b','{conv}',NULL);
+         INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at) VALUES(app.current_wid(),'{conv}','b','private','{{}}',1);
+         INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id)
+            SELECT app.current_wid(),'m'||i,'b','local-owner',i,CASE WHEN i%2=1 THEN 'user' ELSE 'assistant' END,'message',
+            'stock-history:scope:'||i,repeat('history-'||i,20),i,'{conv}' FROM generate_series(1,12)i;
+         UPDATE app.inbox SET next_seq=13 WHERE bot_id='b'")).await;
+        let p=store.read(&ctx).await.unwrap().stock_projection(&conv).await.unwrap();
+        assert_eq!(p["messageCount"],12);
+        assert!(p["window"].is_number());
+        let first=s(&p["entries"][4]["id"]);
+        let digest=hash(&canonical(&p));
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        assert!(tx.stock_compact(&conv,"stale","digest",first).await.is_err());
+        assert!(tx.stock_compact(&conv,&digest,"digest",s(&p["entries"][6]["id"])).await.is_err());
+        assert!(tx.stock_compact(&conv,&digest,&"large".repeat(1000),first).await.is_err());
+        let entry=tx.stock_compact(&conv,&digest,"summary",first).await.unwrap();
+        tx.finance_compacted(&conv,&entry,"summary",4,&digest).await.unwrap();
+        tx.commit().await.unwrap();
+        let p=store.read(&ctx).await.unwrap().stock_projection(&conv).await.unwrap();
+        assert_eq!(p["messageCount"],9);
+        assert_eq!(p["entries"][0]["id"],entry);
+        assert_eq!(p["entries"][1]["id"],first);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.stock_invalidate(&conv,&Local).await.unwrap();
+        sqlx::query("UPDATE app.message SET content='new body' WHERE id='m1'").execute(tx.connection()).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut read=store.read(&ctx).await.unwrap();
+        assert!(read.finance_summary(&conv).await.unwrap().is_null());
+        let p=read.stock_projection(&conv).await.unwrap();
+        assert_eq!(p["messageCount"],12);
+        assert_eq!(p["entries"][0]["text"],"new body");
+        assert!(!p.to_string().contains("summary"));
+        drop(read);
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.stock_prepare(&conv).await.unwrap();
+        tx.stock_prepare(&conv).await.unwrap();
+        tx.commit().await.unwrap();
+        let prepared=store.read(&ctx).await.unwrap().stock_projection(&conv).await.unwrap();
+        assert_eq!(p["entries"],prepared["entries"]);
+        assert_eq!(prepared["through"].as_i64().unwrap()-p["through"].as_i64().unwrap(),12);
+        db.seed(&store,&ctx,&fence,"UPDATE app.agent_topics SET audience='public'").await;
+        assert!(store.read(&ctx).await.unwrap().stock_projection(&conv).await.is_err());
+    }).await
+}

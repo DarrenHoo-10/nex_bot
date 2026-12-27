@@ -563,8 +563,21 @@ async fn serve_private(
     attempt: uuid::Uuid,
 ) -> Result<()> {
     let permit = cfg.permit(app)?;
+    let lease = match r
+        .state
+        .optional_service::<crate::composition::ReceiverGate>()
+    {
+        Some(gate) => gate.acquire(r, app).await?,
+        None => None,
+    };
     let stopped = async {
-        tokio::select! { _=permit.cancelled()=>(), _=cancel.cancelled()=>() }
+        let revoked = async {
+            match &lease {
+                Some(lease) => lease.stop.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! { _=permit.cancelled()=>(), _=cancel.cancelled()=>(), _=revoked=>() }
     };
     tokio::pin!(stopped);
     let dial = async {
