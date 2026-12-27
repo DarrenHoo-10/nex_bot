@@ -171,7 +171,7 @@ fn offloaded_and_wrapped_images_keep_separate_metadata_rules() {
     let keys = Secrets::from_root(&[2; 32], None).expect("keys");
     let report = inspect(&options(&copy), Some(&keys));
     assert_eq!(count(&report, "invalid_ciphertext"), 1);
-    assert_eq!(count(&report, "unmapped_table"), 1);
+    assert_eq!(count(&report, "unmapped_table"), 0);
 }
 
 const LEDGER: &str = "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY); INSERT INTO schema_migrations VALUES(143);";

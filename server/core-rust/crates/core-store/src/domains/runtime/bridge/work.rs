@@ -151,6 +151,29 @@ impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
     }
 }
 impl<A: JobFacts<PgTx<M>>, M: Send> jobs::Reader<PgTx<M>> for Bridge<A> {
+    fn context<'a>(&'a self, tx: &'a mut PgTx<M>, task: &'a str) -> Pending<'a, jobs::ToolContext> {
+        Box::pin(async move {
+            let (conv, bot, session) = collaboration::origin(tx, task).await?;
+            let (private,topic,job,external):(bool,Option<String>,bool,bool)=get!(tx,"SELECT EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='owner')
+ AND NOT EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=$2 AND audience='public'),coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$2),
+ (SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$2)),EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='job'),
+ EXISTS(SELECT FROM app.external_bots WHERE bot_id=$3)",task,conv,bot).ok_or(CoreError::NotFound)?;
+            Ok(jobs::ToolContext {
+                from_external_bot: session == "external-bot",
+                private,
+                topic,
+                job,
+                session,
+                external,
+            })
+        })
+    }
+    fn worker_tasks<'a>(&'a self, tx: &'a mut PgTx<M>) -> Pending<'a, Vec<String>> {
+        Box::pin(async move {
+            let rows: Vec<(String,)> = rows!(tx, "SELECT task_id FROM app.run_lease");
+            Ok(rows.into_iter().map(|(id,)| id).collect())
+        })
+    }
     fn facts<'a>(
         &'a self,
         tx: &'a mut PgTx<M>,
@@ -163,13 +186,15 @@ impl<A: JobFacts<PgTx<M>>, M: Send> jobs::Reader<PgTx<M>> for Bridge<A> {
                 .adjacent
                 .job_state(tx, conversation, task, waiting)
                 .await?;
-            let (pending,worker,used_tool,topic,visual):(bool,bool,bool,Option<String>,Option<String>)=get!(tx,"SELECT
+            let (from_external_bot,pending,worker,used_tool,topic,visual):(bool,bool,bool,bool,Option<String>,Option<String>)=get!(tx,"SELECT
+EXISTS(SELECT FROM app.tasks WHERE id=$2 AND authorized_session_id='external-bot'),
 EXISTS(SELECT FROM app.runtime_input_deliveries WHERE conversation_id=$1 AND status IN ('pending','applied')),
 EXISTS(SELECT FROM app.run_lease WHERE conversation_id=$1 AND task_id=$2),
 EXISTS(SELECT FROM app.tool_calls WHERE conversation_id=$1 AND task_id=$2),
 coalesce((SELECT conversation_id FROM app.agent_topics WHERE conversation_id=$1),(SELECT root_conversation_id FROM app.agent_topic_children WHERE conversation_id=$1)),
 (SELECT id FROM app.transcript m WHERE conversation_id=$1 AND task_id=$2 AND source_key LIKE 'visual:%' AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=m.task_id) ORDER BY created_at DESC,legacy_seq DESC LIMIT 1)",conversation,task).ok_or(CoreError::NotFound)?;
             Ok(jobs::Facts {
+                from_external_bot,
                 pending,
                 worker,
                 used_tool,

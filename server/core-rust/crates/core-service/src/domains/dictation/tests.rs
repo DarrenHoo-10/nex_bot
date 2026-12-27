@@ -96,6 +96,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio_tungstenite::tungstenite::Message as Wire;
 use tokio_util::sync::CancellationToken;
 struct Mock {
+    revoke_first: std::sync::Mutex<Option<Permits>>,
     wid: Uuid,
     cancel: CancellationToken,
     received: AtomicUsize,
@@ -156,6 +157,9 @@ impl Access for Mock {
         Box::pin(async move {
             if ctx.wid() != self.wid {
                 return Err(CoreError::Forbidden);
+            }
+            if let Some(permits) = self.revoke_first.lock().unwrap().take() {
+                permits.revoke(self.wid, "test");
             }
             Ok(Login {
                 expires_at: now_ms() + 60000,
@@ -252,6 +256,56 @@ async fn closed(ws: &mut Client, stage: &str) {
     assert!(matches!(frame(ws, stage).await, Wire::Close(_)), "{stage}");
 }
 #[tokio::test]
+async fn recorded_cancel_cannot_become_a_second_transcript() {
+    use core_store::{postgres::fixture::call, test_support::workspace};
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let key = EffectKey::new("dictation", "fixture", "stt", 0).unwrap();
+        tx.enqueue(Effect {
+            wid: db.wid,
+            kind: "dictation.fixture".into(),
+            key,
+            payload_ref: "session".into(),
+            due_ms: 1,
+        })
+        .await
+        .unwrap();
+        let attempt = tx
+            .claim_due("dictation.fixture", 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        tx.sending(&attempt).await.unwrap();
+        tx.commit().await.unwrap();
+        for _ in 0..2 {
+            store
+                .register_result(&ctx, &f, &DictationResult::Cancelled(&attempt))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .register_result(&ctx, &f, &DictationResult::Final(&attempt))
+                .await,
+            Err(CoreError::InputMismatch)
+        );
+        let rows:(i64,i64)=sqlx::query_as("SELECT count(*),count(*) FILTER(WHERE state='cancelled') FROM app.outbox JOIN control.effect_decision USING(wid,effect_key,attempt_id)").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(rows, (1, 1));
+    }
+    isolated(run).await;
+}
+#[tokio::test]
 async fn isolated_stream_does_not_replay_after_disconnect() {
     isolated(|db| run_streams(db, false)).await
 }
@@ -280,7 +334,9 @@ async fn run_streams(db: Database, busy: bool) {
     )
     .await;
     let (started, mut starts) = mpsc::unbounded_channel();
+    let permits = Permits::default();
     let mock = Arc::new(Mock {
+        revoke_first: std::sync::Mutex::new(Some(permits.clone())),
         started,
         wid: db.wid,
         cancel: CancellationToken::new(),
@@ -288,7 +344,7 @@ async fn run_streams(db: Database, busy: bool) {
     });
     let stop = CancellationToken::new();
     let service = Dictation {
-        permits: Permits::default(),
+        permits,
         account_workspaces: true,
         access: mock.clone(),
         provider: Some(mock.clone()),
@@ -311,6 +367,12 @@ async fn run_streams(db: Database, busy: bool) {
         stop.clone(),
     ));
     let connect = || tokio_tungstenite::connect_async(&url);
+    let (mut revoked, _) = connect().await.unwrap();
+    assert_eq!(
+        receive(&mut revoked, "revoked before activation").await,
+        json!({"type":"error","code":"unauthorized"})
+    );
+    closed(&mut revoked, "revoked before activation close").await;
     let (mut first, _) = connect().await.unwrap();
     let (mut second, _) = connect().await.unwrap();
     assert!(
@@ -402,7 +464,14 @@ async fn run_streams(db: Database, busy: bool) {
     .fetch_one(&db.admin)
     .await
     .unwrap();
-    assert_eq!(counts, (4, 1, 3));
+    // Explicit cancel is audited and terminal. The first disconnect can
+    // commit before or after its replacement starts, but can never replay.
+    assert_eq!((counts.0, counts.1), (4, 1));
+    assert!((1..=2).contains(&counts.2));
+    let closed:i64=sqlx::query_scalar("SELECT count(*) FROM app.outbox o JOIN control.effect_decision d USING(wid,effect_key,attempt_id)
+          WHERE o.kind LIKE 'dictation.%' AND o.state='cancelled' AND d.actor='dictation-closed' AND d.decision='cancelled'")
+        .fetch_one(&db.admin).await.unwrap();
+    assert_eq!(closed + counts.2, 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -431,4 +500,74 @@ async fn burst_preserves_finish_and_stalled_consumer_times_out() {
     let (events, _stalled) = mpsc::channel(1);
     emit(&events, Event::Ready).await.unwrap();
     assert_eq!(emit(&events, Event::Ready).await, Err(CoreError::Timeout));
+}
+
+#[tokio::test]
+async fn recovery_continues_full_pages_without_another_utterance() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = core_store::test_support::workspace(db.wid, 1);
+        let f = ctx
+            .claim(&store, &core_store::postgres::fixture::call())
+            .await
+            .unwrap();
+        db.seed(&store, &ctx, &f, &format!("INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+            INSERT INTO app.outbox(wid,effect_key,kind,payload_ref,state,due_at,claim_until,claim_epoch,attempt_id)
+            SELECT app.current_wid(),'stream'||n,CASE WHEN n=131 THEN 'device.call' ELSE 'dictation.test' END,
+                'session',CASE WHEN n%2=0 THEN 'claimed' ELSE 'sending' END,now(),
+                CASE WHEN n=130 THEN now()+interval '1 minute' ELSE now()-interval '1 second' END,{},gen_random_uuid()
+                FROM generate_series(1,131) n", f.epoch())).await;
+        let auth = Arc::new(Mock {
+            revoke_first: Default::default(),
+            started: mpsc::unbounded_channel().0,
+            wid: db.wid,
+            cancel: CancellationToken::new(),
+            received: AtomicUsize::new(0),
+        });
+        let state = AppState::new(
+            Default::default(),
+            http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store,
+            auth,
+        );
+        let job = JOBS.iter().find(|j| j.name == "dictation.recover").unwrap();
+        for (index, remaining) in [65_i64, 1, 0].into_iter().enumerate() {
+            let due = (job.run)(jobs::Run {
+                state: state.clone(),
+                context: ctx.clone(),
+                fence: f.clone(),
+                stop: Default::default(),
+                phase: if index == 0 {
+                    jobs::Phase::Recover
+                } else {
+                    jobs::Phase::Tick
+                },
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(due <= Instant::now(), remaining > 0);
+            let actual: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.outbox WHERE kind='dictation.test'
+                AND claim_until<=clock_timestamp()",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(actual, remaining);
+        }
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER(WHERE state='unknown'),
+            count(*) FILTER(WHERE state='cancelled'),count(*) FILTER(WHERE claim_until IS NOT NULL)
+            FROM app.outbox",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(counts, (65, 64, 2));
+    }
+    isolated(run).await;
 }

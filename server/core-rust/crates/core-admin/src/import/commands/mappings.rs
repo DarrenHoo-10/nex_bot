@@ -75,9 +75,9 @@ pub(super) const REQUIRED_DOMAINS: &[(&str, &str)] = &[
 const REQUIRED_TARGETS: &[(&str, &str)] = &[
     ("D02", "control.users"),
     ("D02", "control.user_sessions"),
+    ("D02", "control.identity_secrets"),
     ("D02", "app.users"),
     ("D08", "app.runtime_sessions"),
-    ("D16", "control.secrets"),
     ("D16", "app.secrets"),
     ("D18", "control.shared_feishu_apps"),
     ("D18", "control.feishu_account_bindings"),

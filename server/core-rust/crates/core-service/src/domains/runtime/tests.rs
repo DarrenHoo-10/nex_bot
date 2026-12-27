@@ -935,12 +935,35 @@ impl bridge::MailServices for Fake {
     ) -> Pending<'a, Option<external::Device>> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
+    fn group_workers<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        roots: &'a [String],
+    ) -> Pending<'a, Vec<String>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn organization_task<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
+    fn attachment_name<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+        session: &'a str,
+        id: &'a str,
+    ) -> Pending<'a, Option<String>> {
+        Box::pin(async { Err(CoreError::MissingService) })
+    }
     fn files<'a>(
         &'a self,
         tx: &'a mut PgWrite,
         bot: &'a str,
         ids: &'a [String],
-    ) -> Pending<'a, HashMap<String, Value>> {
+    ) -> Pending<'a, HashMap<String, Vec<external::DmFile>>> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
     fn bind<'a>(
@@ -989,7 +1012,7 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
         internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
         public::RouteId,
     };
-    use external::{Mail, Runtime as _};
+    use external::{Mail as _, MailReader as _};
     struct Fixture(WorkspaceId);
     impl GrantVerifier for Fixture {
         async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
@@ -1015,15 +1038,14 @@ async fn external_actor_only_reads_own_mail_and_cannot_steer_an_owner_turn() {
         tx.lock_workflow().await.unwrap();
         let service=bridge();
         assert!(tx.lock_inbox("b").await.is_err());
-        assert!(matches!(service.mail(&mut tx,"b",Mail::Unread{after:0}).await,Err(CoreError::Forbidden)));
-        let unread=service.mail(&mut tx,"outside",Mail::Unread{after:0}).await.unwrap();
-        assert_eq!(unread["count"],0);
-        let start=||Mail::Start{client:"peer:source",content:"外部消息"};
-        let first=service.mail(&mut tx,"b",start()).await.unwrap();
-        let next=service.mail(&mut tx,"b",start()).await.unwrap();
-        assert_eq!(first["taskId"],next["taskId"]);
-        assert_ne!(first["taskId"],"t");
-        assert_ne!(first["conversationId"],"c");
+        assert!(matches!(service.unread(&mut tx,"b",0).await,Err(CoreError::Forbidden)));
+        let unread=service.unread(&mut tx,"outside",0).await.unwrap();
+        assert_eq!(unread.count,0);
+        let first=service.start_mail(&mut tx,"b","peer:source","外部消息").await.unwrap();
+        let next=service.start_mail(&mut tx,"b","peer:source","外部消息").await.unwrap();
+        assert_eq!(first.task_id,next.task_id);
+        assert_ne!(first.task_id,"t");
+        assert_ne!(first.conversation_id,"c");
         tx.commit().await.unwrap();
         let links:i64=sqlx::query_scalar("SELECT count(*) FROM app.agent_task_links WHERE origin='owner'").fetch_one(&db.admin).await.unwrap();
         assert_eq!(links,1);

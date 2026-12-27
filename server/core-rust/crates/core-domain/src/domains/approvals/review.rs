@@ -352,6 +352,8 @@ impl Verdict {
 /// resolve must check the selected connection, model visibility, endpoint, limits and credentials.
 /// current returns None for closed or paused requests and locks the relevant local facts.
 /// CLI replies are enqueued in the same transaction. Never call a device in apply_cli.
+/// All callbacks are transaction-local database operations. apply_cli records
+/// the decision only. Device sends and task launches belong after commit.
 pub trait Reviewer<T>: Send + Sync {
     fn resolve<'a>(&'a self, tx: &'a mut T, selection: &'a Value) -> Pending<'a, Option<Model>>;
     fn current<'a>(

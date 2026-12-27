@@ -229,7 +229,7 @@ async fn legacy_unknown_device_is_neither_replayed_nor_a_lock_on_new_work() {
         let attempt = tx.device_claim(&key).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.begin_device_call(&link, &attempt, &op, &Default::default())
+        tx.begin_device_call(&link, &attempt, &op)
             .await
             .expect("new work admitted");
         // Simulate a new Rust call interrupted before its receipt. Its write
@@ -254,8 +254,7 @@ async fn legacy_unknown_device_is_neither_replayed_nor_a_lock_on_new_work() {
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         let next = operation("next", "b".repeat(64));
         assert!(matches!(
-            tx.begin_device_call(&link, &attempt, &next, &Default::default())
-                .await,
+            tx.begin_device_call(&link, &attempt, &next).await,
             Err(core_domain::CoreError::Legacy { .. })
         ));
     }
@@ -284,6 +283,16 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         empty_outbox(&db).await;
         let runtime = DeviceRuntime::Receipt(AtomicUsize::new(0));
         let result = serde_json::json!({"ok":true});
+        let vault_key = VaultKey::from_root(&[71; 32], None).unwrap();
+        let prepared = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .device_masks(&vault_key)
+            .await
+            .unwrap()
+            .prepare(&result)
+            .unwrap();
         let wire = core_domain::legacy_digest::hash(&result.to_string());
         let digest = "a".repeat(64);
         let proof = device::ReceiptProof {
@@ -299,7 +308,7 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         };
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(matches!(
-            tx.accept_device_result(&link, &bad, result.clone(), &runtime)
+            tx.accept_device_result(&link, &bad, &prepared, &runtime)
                 .await,
             Err(core_domain::CoreError::Forbidden)
         ));
@@ -310,7 +319,7 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         ] {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             assert_eq!(
-                tx.accept_device_result(&link, &proof, result.clone(), &runtime)
+                tx.accept_device_result(&link, &proof, &prepared, &runtime)
                     .await
                     .unwrap(),
                 expected
@@ -324,7 +333,7 @@ async fn late_legacy_receipt_must_match_and_settles_only_once() {
         };
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert!(matches!(
-            tx.accept_device_result(&link, &changed, result, &runtime)
+            tx.accept_device_result(&link, &changed, &prepared, &runtime)
                 .await,
             Err(core_domain::CoreError::Conflict)
         ));
@@ -509,34 +518,17 @@ async fn cross_device_unknown_check_uses_native_unknown_partial_index() {
             )
             .await
             .unwrap();
-        let mut tx = db.runtime.begin().await.unwrap();
-        sqlx::query("SELECT set_config('app.wid',$1,true)")
-            .bind(db.wid.to_string())
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-        let plan: serde_json::Value = sqlx::query_scalar(
-            "EXPLAIN (ANALYZE, FORMAT JSON)
-             SELECT EXISTS(SELECT FROM app.device_calls c LEFT JOIN app.device_dispatch d USING(wid,id)
-             WHERE c.wid=$1 AND c.device_id<>$2 AND c.status='unknown' AND NOT c.legacy_unknown
-               AND (d.id IS NULL OR (d.conversation_id=$3 AND NOT d.read_only)))",
-        )
-        .bind(db.wid)
-        .bind("other")
-        .bind("conv")
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-        let text = plan.to_string();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let (_, plan) = tx.explain_device_guards("dev").await.unwrap();
         assert!(
-            text.contains("device_calls_native_unknown"),
-            "expected partial index device_calls_native_unknown, got: {text}"
+            plan.contains("device_calls_native_unknown"),
+            "expected partial index device_calls_native_unknown, got: {plan}"
         );
         assert!(
-            !text.contains("Seq Scan"),
-            "unexpected Seq Scan in plan: {text}"
+            !plan.contains("Seq Scan"),
+            "unexpected Seq Scan in plan: {plan}"
         );
-        tx.rollback().await.unwrap();
+        drop(tx);
     }
     isolated(scenario).await;
 }
@@ -658,11 +650,21 @@ impl device::Runtime<PgWrite> for DeviceRuntime {
     }
 }
 
-impl group::Runtime<PgWrite> for NoWork {
+impl group::Reader<PgWrite> for NoWork {
     fn bot<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, group::Bot> {
         unreachable!()
     }
     fn joined<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, i64> {
+        unreachable!()
+    }
+}
+
+impl group::Runtime<PgWrite> for NoWork {
+    fn pending_answers<'a>(
+        &'a self,
+        _: &'a mut PgWrite,
+        _: &'a str,
+    ) -> Pending<'a, Vec<group::PendingAnswer>> {
         unreachable!()
     }
     fn membership<'a>(

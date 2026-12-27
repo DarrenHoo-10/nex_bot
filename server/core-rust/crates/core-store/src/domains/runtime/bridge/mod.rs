@@ -68,6 +68,11 @@ pub trait Jobs: Admission {
 /// D13/D14 own group dispatch state, roster, attachment processing and
 /// deletion. D08 owns cancellation and generation fencing for their tasks.
 pub trait GroupState: Admission {
+    fn pending_answers<'a>(
+        &'a self,
+        tx: &'a mut PgWrite,
+        group: &'a str,
+    ) -> Pending<'a, Vec<groups::PendingAnswer>>;
     fn joined<'a>(&'a self, tx: &'a mut PgWrite, group: &'a str, bot: &'a str) -> Pending<'a, i64>;
     fn membership<'a>(
         &'a self,

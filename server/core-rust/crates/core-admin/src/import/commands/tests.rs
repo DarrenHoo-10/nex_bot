@@ -101,6 +101,46 @@ fn first_cut_requires_the_complete_domain_inventory_and_names_each_gap() {
 }
 
 #[test]
+fn first_cut_requires_identity_and_workspace_secrets_in_their_own_scopes() {
+    let gaps = mappings::missing_domains(catalog::DOMAINS);
+    assert!(
+        !gaps
+            .iter()
+            .any(|g| g.starts_with("D02/") || g.starts_with("D16/")),
+        "{gaps:?}"
+    );
+    let maps = catalog::DOMAINS
+        .iter()
+        .flat_map(|(_, tables)| tables.iter().copied())
+        .collect::<Vec<_>>();
+    let registry = Registry::build(&maps).unwrap();
+    let targets = |layout: &Layout| {
+        layout
+            .core
+            .iter()
+            .filter(|m| m.source == "secrets")
+            .map(|m| m.target)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(targets(&registry.public), ["control.identity_secrets"]);
+    assert_eq!(targets(&registry.primary), ["app.secrets"]);
+    for (code, target) in [("D02", "control.identity_secrets"), ("D16", "app.secrets")] {
+        let reduced: Vec<_> = catalog::DOMAINS
+            .iter()
+            .filter(|(name, _)| *name == code)
+            .flat_map(|(_, tables)| tables.iter().copied())
+            .filter(|m| m.target != target)
+            .collect();
+        let gaps = mappings::missing_domains(&[(code, &reduced)]);
+        assert!(
+            gaps.iter()
+                .any(|g| g.starts_with(code) && g.contains(target)),
+            "{gaps:?}"
+        );
+    }
+}
+
+#[test]
 fn import_is_registered_once_alongside_the_existing_preflight_command() {
     for name in ["import", "preflight"] {
         assert_eq!(

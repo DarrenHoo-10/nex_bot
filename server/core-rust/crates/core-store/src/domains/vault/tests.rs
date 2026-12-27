@@ -199,6 +199,25 @@ async fn fill_once_reopen_revoke_and_expire() {
             "expired"
         );
         tx.commit().await.expect("done");
+        let mut tx = restarted.write(&ctx, &f).await.expect("history");
+        sqlx::query("UPDATE app.vault_items SET deleted_at=1 WHERE wid=$1 AND id=$2")
+            .bind(db.wid)
+            .bind(id)
+            .execute(tx.connection())
+            .await
+            .expect("removed");
+        sqlx::query("INSERT INTO app.vault_requests(wid,id,kind,status,requester,item_id,created_at,expires_at)
+            SELECT $1,'page'||n,'reveal','expired','user',$2,1,2 FROM generate_series(1,150)n")
+            .bind(db.wid).bind(id).execute(tx.connection()).await.expect("many");
+        tx.commit().await.expect("seed");
+        let mut tx = restarted.write(&ctx, &f).await.expect("page");
+        assert!(tx.vault_purge().await.expect("more"));
+        assert!(tx.vault_item(id, false).await.is_ok());
+        tx.commit().await.expect("page");
+        let mut tx = restarted.write(&ctx, &f).await.expect("last");
+        assert!(!tx.vault_purge().await.expect("last page"));
+        assert!(tx.vault_item(id, false).await.is_err());
+        tx.commit().await.expect("done");
     }
     isolated(scenario).await;
 }

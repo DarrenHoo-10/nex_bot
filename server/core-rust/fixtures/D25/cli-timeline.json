@@ -1,0 +1,708 @@
+{
+  "ranges": [
+    {
+      "from": "0",
+      "to": "0",
+      "expected": null
+    },
+    {
+      "from": "8",
+      "to": "9",
+      "expected": {
+        "from": 8,
+        "to": 9
+      }
+    },
+    {
+      "from": "1",
+      "to": "608400001",
+      "expected": {
+        "from": 1,
+        "to": 608400001
+      }
+    },
+    {
+      "from": "1",
+      "to": "608400002",
+      "expected": null
+    },
+    {
+      "from": "01",
+      "to": "50",
+      "expected": {
+        "from": 1,
+        "to": 50
+      }
+    },
+    {
+      "from": "-1",
+      "to": "2",
+      "expected": null
+    },
+    {
+      "from": "1",
+      "to": "2.5",
+      "expected": null
+    },
+    {
+      "from": "1",
+      "to": "1234567890123456",
+      "expected": null
+    }
+  ],
+  "result": [
+    {
+      "session": {
+        "key": "d:codex:s",
+        "nativeId": "s",
+        "title": "test",
+        "online": true,
+        "state": "running",
+        "lastActivityAt": 1792944001000,
+        "waitingFor": "question"
+      },
+      "from": 1792944000000,
+      "to": 1792951200000,
+      "now": 1792958400000,
+      "model": "local",
+      "rows": [
+        {
+          "turn_id": "1",
+          "started_at": 1792944000000,
+          "ended_at": 1792944005000,
+          "outcome": "end",
+          "digest_json": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "id": "1",
+          "body": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "kind": "turn"
+        },
+        {
+          "turn_id": "2",
+          "started_at": 1792944007000,
+          "ended_at": null,
+          "outcome": "open",
+          "digest_json": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "id": "2",
+          "body": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "kind": "turn"
+        },
+        {
+          "id": "span-1",
+          "started_at": 1792943999000,
+          "ended_at": null,
+          "state": "running",
+          "kind": "running",
+          "outcome": "open",
+          "request": null
+        },
+        {
+          "id": "span-2",
+          "started_at": 1792944002000,
+          "ended_at": 1792944003000,
+          "state": "waiting",
+          "kind": "waiting",
+          "outcome": "end",
+          "request": "{\"summary\":\"please review\"}"
+        }
+      ],
+      "hasLedger": true,
+      "summary": {
+        "summary": {
+          "title": "today",
+          "generatedAt": 1792944000000
+        }
+      },
+      "expected": {
+        "level": "hours",
+        "summaryModel": "local",
+        "now": 1792958400000,
+        "sessions": [
+          {
+            "key": "d:codex:s",
+            "title": "test",
+            "state": "running",
+            "summary": {
+              "title": "today",
+              "generatedAt": 1792944000000
+            },
+            "online": true,
+            "waitingFor": "question",
+            "hasLedger": true,
+            "turns": [
+              {
+                "id": "1",
+                "s": 1792944000000,
+                "e": 1792944002000,
+                "kind": "run",
+                "outcome": "end",
+                "plan": {
+                  "done": [
+                    "first"
+                  ],
+                  "doing": "today",
+                  "completed": 1,
+                  "total": 3
+                },
+                "prompt": "ask",
+                "reply": "answer",
+                "events": [
+                  {
+                    "ts": 1792944000010,
+                    "kind": "commit",
+                    "label": "test"
+                  }
+                ]
+              },
+              {
+                "id": "span-2",
+                "s": 1792944002000,
+                "e": 1792944003000,
+                "kind": "wait",
+                "outcome": "end",
+                "prompt": "please review"
+              },
+              {
+                "id": "1@1792944003000",
+                "s": 1792944003000,
+                "e": 1792944005000,
+                "kind": "run",
+                "outcome": "end",
+                "plan": {
+                  "done": [
+                    "first"
+                  ],
+                  "doing": "today",
+                  "completed": 1,
+                  "total": 3
+                },
+                "prompt": "ask",
+                "reply": "answer",
+                "events": [
+                  {
+                    "ts": 1792944000010,
+                    "kind": "commit",
+                    "label": "test"
+                  }
+                ]
+              },
+              {
+                "id": "span-1@1792944005000",
+                "s": 1792944005000,
+                "e": 1792944007000,
+                "kind": "run",
+                "outcome": "end"
+              },
+              {
+                "id": "2",
+                "s": 1792944007000,
+                "e": 1792951200000,
+                "kind": "run",
+                "outcome": "open",
+                "plan": {
+                  "done": [
+                    "first"
+                  ],
+                  "doing": "today",
+                  "completed": 1,
+                  "total": 3
+                },
+                "prompt": "ask",
+                "reply": "answer",
+                "events": [
+                  {
+                    "ts": 1792944007010,
+                    "kind": "commit",
+                    "label": "test"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session": {
+        "key": "d:codex:s",
+        "nativeId": "s",
+        "title": "",
+        "online": false,
+        "state": "idle",
+        "lastActivityAt": 1792944001000
+      },
+      "from": 1792944000000,
+      "to": 1793037600000,
+      "now": 1792958400000,
+      "model": null,
+      "rows": [
+        {
+          "turn_id": "a",
+          "started_at": 1792943999950,
+          "ended_at": null,
+          "outcome": "open",
+          "digest_json": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "id": "a",
+          "body": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "kind": "turn"
+        },
+        {
+          "turn_id": "b",
+          "started_at": 1792944000100,
+          "ended_at": 1792944000200,
+          "outcome": "interrupted",
+          "digest_json": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "id": "b",
+          "body": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "kind": "turn"
+        },
+        {
+          "turn_id": "z",
+          "started_at": 1792944000100,
+          "ended_at": 1792944000200,
+          "outcome": "error",
+          "digest_json": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "id": "z",
+          "body": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "kind": "turn"
+        },
+        {
+          "id": "span-3",
+          "started_at": 1792944000080,
+          "ended_at": 1792944000300,
+          "state": "waiting",
+          "kind": "waiting",
+          "outcome": "end",
+          "request": "{\"summary\":\"please review\"}"
+        }
+      ],
+      "hasLedger": true,
+      "summary": {
+        "summary": {
+          "title": "today",
+          "generatedAt": 1792944000000
+        }
+      },
+      "expected": {
+        "level": "hours",
+        "summaryModel": null,
+        "now": 1792958400000,
+        "sessions": [
+          {
+            "key": "d:codex:s",
+            "title": "s",
+            "state": "idle",
+            "online": false,
+            "hasLedger": true,
+            "turns": [
+              {
+                "id": "a",
+                "s": 1792944000000,
+                "e": 1792944000080,
+                "kind": "run",
+                "outcome": "end",
+                "plan": {
+                  "done": [
+                    "first"
+                  ],
+                  "doing": "today",
+                  "completed": 1,
+                  "total": 3
+                },
+                "prompt": "ask",
+                "reply": "answer",
+                "events": [
+                  {
+                    "ts": 1792943999960,
+                    "kind": "commit",
+                    "label": "test"
+                  }
+                ]
+              },
+              {
+                "id": "span-3",
+                "s": 1792944000080,
+                "e": 1792944000300,
+                "kind": "wait",
+                "outcome": "end",
+                "prompt": "please review"
+              },
+              {
+                "id": "a@1792944000300",
+                "s": 1792944000300,
+                "e": 1792944001000,
+                "kind": "run",
+                "outcome": "end",
+                "plan": {
+                  "done": [
+                    "first"
+                  ],
+                  "doing": "today",
+                  "completed": 1,
+                  "total": 3
+                },
+                "prompt": "ask",
+                "reply": "answer",
+                "events": [
+                  {
+                    "ts": 1792943999960,
+                    "kind": "commit",
+                    "label": "test"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session": {
+        "key": "d:codex:s",
+        "nativeId": "s",
+        "title": "",
+        "online": false,
+        "state": "idle",
+        "lastActivityAt": 1792944001000
+      },
+      "from": 1792944000000,
+      "to": 1792954800000,
+      "now": 1792958400000,
+      "model": null,
+      "rows": [
+        {
+          "id": "span-1",
+          "started_at": 1792943999950,
+          "ended_at": null,
+          "state": "waiting",
+          "kind": "waiting",
+          "outcome": "open",
+          "request": "{\"summary\":\"please review\"}"
+        }
+      ],
+      "hasLedger": true,
+      "summary": {
+        "summary": {
+          "title": "today",
+          "generatedAt": 1792944000000
+        }
+      },
+      "expected": {
+        "level": "hours",
+        "summaryModel": null,
+        "now": 1792958400000,
+        "sessions": [
+          {
+            "key": "d:codex:s",
+            "title": "s",
+            "state": "idle",
+            "online": false,
+            "hasLedger": true,
+            "turns": [
+              {
+                "id": "span-1",
+                "s": 1792944000000,
+                "e": 1792954800000,
+                "kind": "wait",
+                "outcome": "open",
+                "prompt": "please review"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session": {
+        "key": "d:codex:s",
+        "nativeId": "s",
+        "title": "",
+        "online": true,
+        "state": "running",
+        "lastActivityAt": 1792944001000
+      },
+      "from": 1792944000000,
+      "to": 1792954800000,
+      "now": 1792958400000,
+      "model": null,
+      "rows": [
+        {
+          "id": "span-2",
+          "started_at": 1792943999950,
+          "ended_at": null,
+          "state": "waiting",
+          "kind": "waiting",
+          "outcome": "open",
+          "request": "{\"summary\":\"please review\"}"
+        }
+      ],
+      "hasLedger": false,
+      "summary": {
+        "summary": {
+          "title": "today",
+          "generatedAt": 1792944000000
+        }
+      },
+      "expected": {
+        "level": "hours",
+        "summaryModel": null,
+        "now": 1792958400000,
+        "sessions": [
+          {
+            "key": "d:codex:s",
+            "title": "s",
+            "state": "running",
+            "online": true,
+            "hasLedger": false,
+            "turns": [
+              {
+                "id": "span-2",
+                "s": 1792944000000,
+                "e": 1792954800000,
+                "kind": "wait",
+                "outcome": "open"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session": {
+        "key": "d:codex:s",
+        "nativeId": "s",
+        "title": "test",
+        "online": true,
+        "state": "running",
+        "lastActivityAt": 1792944001000,
+        "waitingFor": "question"
+      },
+      "from": 1792936800000,
+      "to": 1793034000000,
+      "now": 1792958400000,
+      "model": "local",
+      "rows": [
+        {
+          "turn_id": "c",
+          "started_at": 1792943998800,
+          "ended_at": 1792944010000,
+          "outcome": "error",
+          "digest_json": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "id": "c",
+          "body": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "kind": "turn"
+        },
+        {
+          "id": "span-1",
+          "started_at": 1792943996800,
+          "ended_at": 1792944021000,
+          "state": "running",
+          "kind": "running",
+          "outcome": "end",
+          "request": null
+        },
+        {
+          "id": "span-2",
+          "started_at": 1792943998000,
+          "ended_at": 1792944000800,
+          "state": "waiting",
+          "kind": "waiting",
+          "outcome": "end",
+          "request": "{\"summary\":\"please review\"}"
+        }
+      ],
+      "hasLedger": true,
+      "summary": {
+        "summary": {
+          "title": "today",
+          "generatedAt": 1792944000000
+        }
+      },
+      "expected": {
+        "level": "days",
+        "summaryModel": "local",
+        "now": 1792958400000,
+        "days": [
+          "2026-10-25",
+          "2026-10-26",
+          "2026-10-27"
+        ],
+        "sessions": [
+          {
+            "key": "d:codex:s",
+            "title": "test",
+            "state": "running",
+            "summary": {
+              "title": "today",
+              "generatedAt": 1792944000000
+            },
+            "days": [
+              {
+                "date": "2026-10-25",
+                "turns": 3,
+                "activeMs": 3200
+              },
+              {
+                "date": "2026-10-26",
+                "turns": 3,
+                "activeMs": 21000
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session": {
+        "key": "d:codex:s",
+        "nativeId": "s",
+        "title": "",
+        "online": false,
+        "state": "idle",
+        "lastActivityAt": 1792944001000
+      },
+      "from": 1792944000000,
+      "to": 1792947600000,
+      "now": 1792958400000,
+      "model": null,
+      "rows": [
+        {
+          "id": "span-12",
+          "started_at": 1792944000001,
+          "ended_at": 1792944000020,
+          "state": "running",
+          "kind": "running",
+          "outcome": "end",
+          "request": null
+        },
+        {
+          "id": "span-3",
+          "started_at": 1792944000001,
+          "ended_at": 1792944000020,
+          "state": "running",
+          "kind": "running",
+          "outcome": "end",
+          "request": null
+        },
+        {
+          "id": "span-8",
+          "started_at": 1792944000020,
+          "ended_at": 1792944000026,
+          "state": "waiting",
+          "kind": "waiting",
+          "outcome": "end",
+          "request": "{\"summary\":\"please review\"}"
+        }
+      ],
+      "hasLedger": false,
+      "summary": {
+        "summary": {
+          "title": "today",
+          "generatedAt": 1792944000000
+        }
+      },
+      "expected": {
+        "level": "hours",
+        "summaryModel": null,
+        "now": 1792958400000,
+        "sessions": [
+          {
+            "key": "d:codex:s",
+            "title": "s",
+            "state": "idle",
+            "online": false,
+            "hasLedger": false,
+            "turns": [
+              {
+                "id": "span-3",
+                "s": 1792944000001,
+                "e": 1792944000020,
+                "kind": "run",
+                "outcome": "end"
+              },
+              {
+                "id": "span-8",
+                "s": 1792944000020,
+                "e": 1792944000026,
+                "kind": "wait",
+                "outcome": "end"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session": {
+        "key": "d:codex:s",
+        "nativeId": "s",
+        "title": "",
+        "online": false,
+        "state": "idle",
+        "lastActivityAt": 1792944001000
+      },
+      "from": 1792944000000,
+      "to": 1792947600000,
+      "now": 1792958400000,
+      "model": null,
+      "rows": [
+        {
+          "turn_id": "open",
+          "started_at": 1792944007000,
+          "ended_at": null,
+          "outcome": "open",
+          "digest_json": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "id": "open",
+          "body": "{\"startedAt\":55,\"plan\":{\"done\":[\"first\"],\"doing\":\"today\",\"completed\":1,\"total\":3},\"prompt\":\"ask\",\"reply\":\"answer\",\"events\":[{\"ts\":65,\"kind\":\"commit\",\"label\":\"test\"}]}",
+          "kind": "turn"
+        }
+      ],
+      "hasLedger": true,
+      "summary": {
+        "summary": {
+          "title": "today",
+          "generatedAt": 1792944000000
+        }
+      },
+      "expected": {
+        "level": "hours",
+        "summaryModel": null,
+        "now": 1792958400000,
+        "sessions": [
+          {
+            "key": "d:codex:s",
+            "title": "s",
+            "state": "idle",
+            "online": false,
+            "hasLedger": true,
+            "turns": [
+              {
+                "id": "open",
+                "s": 1792944007000,
+                "e": 1792944007001,
+                "kind": "run",
+                "outcome": "end",
+                "plan": {
+                  "done": [
+                    "first"
+                  ],
+                  "doing": "today",
+                  "completed": 1,
+                  "total": 3
+                },
+                "prompt": "ask",
+                "reply": "answer",
+                "events": [
+                  {
+                    "ts": 1792944007010,
+                    "kind": "commit",
+                    "label": "test"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

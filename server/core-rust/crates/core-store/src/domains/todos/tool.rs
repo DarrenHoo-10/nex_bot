@@ -1,4 +1,5 @@
 use super::*;
+use core_domain::domains::routines::trusted;
 
 impl PgWrite {
     /// Called by the authorized tool broker with the immutable tool call. Receipt writes
@@ -11,15 +12,9 @@ impl PgWrite {
         today: &str,
     ) -> Result<Value> {
         if call.name == "todo.list" {
-            let mut items = self.todo_views(today, None).await?;
-            for item in &mut items {
-                let id = item["id"].as_str().ok_or(CoreError::Internal)?;
-                if let Some((context, _)) = port.channel(self, id).await? {
-                    item["sourceChannel"] = context
-                }
-            }
-            return Ok(json!({"items":items}));
+            return self.todo_list_tool(port, today).await;
         }
+        trusted(self.context())?;
         if !matches!(call.name, "todo.save" | "todo.delete") {
             return Err(invalid("未知的待办能力"));
         }
@@ -177,5 +172,19 @@ impl PgWrite {
             item=self.act_for(port,&json!({"id":item["id"],"version":item["version"],"action":if status=="done"{"complete"}else{"reopen"}}),today,"desktop-owner").await?
         }
         Ok(item)
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn todo_list_tool(&mut self, port: &dyn Hooks<Self>, today: &str) -> Result<Value> {
+        trusted(self.context())?;
+        let mut items = self.todo_views(today, None).await?;
+        for item in &mut items {
+            let id = item["id"].as_str().ok_or(CoreError::Internal)?;
+            if let Some((context, _)) = port.channel(self, id).await? {
+                item["sourceChannel"] = context
+            }
+        }
+        Ok(json!({"items":items}))
     }
 }
