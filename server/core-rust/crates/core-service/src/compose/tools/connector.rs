@@ -950,8 +950,8 @@ mod tests {
                          VALUES(app.current_wid(),'b1','local-owner',1);
                      INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at)
                          VALUES(app.current_wid(),'c1','b1','local-owner','personal','Main','open',1);
-                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
-                         VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',1,1,9999999999999,'sess-1');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id,workspace_id)
+                         VALUES(app.current_wid(),'t1','b1','local-owner','c1','running',1,1,9999999999999,'sess-1','personal');
                      INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
                          VALUES(app.current_wid(),'t1','b1','owner','src-t1');
                      INSERT INTO app.personal_connectors(wid,id,name,url,transport,provider,account,kind,enabled,version,credential,tools_json,created_at)
@@ -1367,11 +1367,11 @@ mod tests {
                          VALUES(app.current_wid(),'c-pub','b1','public','{{}}',1);
                      INSERT INTO app.agent_topic_children(wid,conversation_id,root_conversation_id)
                          VALUES(app.current_wid(),'c-pub-child','c-pub');
-                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id) VALUES
-                         (app.current_wid(),'t-fin','b1','local-owner','c1','running',1,1,9999999999999,'sess-fin'),
-                         (app.current_wid(),'t-fin-pub','b1','local-owner','c-pub','running',1,1,9999999999999,'sess-fin'),
-                         (app.current_wid(),'t-fin-pub-child','b1','local-owner','c-pub-child','running',1,1,9999999999999,'sess-fin'),
-                         (app.current_wid(),'t-fin-pub-job','b1','local-owner','c-pub-job','running',1,1,9999999999999,'sess-fin');
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id,workspace_id) VALUES
+                         (app.current_wid(),'t-fin','b1','local-owner','c1','running',1,1,9999999999999,'sess-fin','personal'),
+                         (app.current_wid(),'t-fin-pub','b1','local-owner','c-pub','running',1,1,9999999999999,'sess-fin','personal'),
+                         (app.current_wid(),'t-fin-pub-child','b1','local-owner','c-pub-child','running',1,1,9999999999999,'sess-fin','personal'),
+                         (app.current_wid(),'t-fin-pub-job','b1','local-owner','c-pub-job','running',1,1,9999999999999,'sess-fin','personal');
                      INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
                          VALUES(app.current_wid(),'job-pub','b1','c-pub-job','t-fin-pub','Job','{{}}','src-job-pub',1);
                      INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES

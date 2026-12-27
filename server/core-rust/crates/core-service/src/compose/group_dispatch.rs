@@ -210,9 +210,9 @@ mod tests {
                      INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,route,note,created_at,return_pending) VALUES
                        (app.current_wid(),'m-local','g-local','r-local',NULL,'我','开始做','[\"b\"]','mention','',1,0),
                        (app.current_wid(),'m-ext','g-ext','r-ext',NULL,'我','开始做','[\"b\"]','mention','',1,0);
-                     INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,attempt) VALUES
-                       (app.current_wid(),'gd-local','g-local','r-local','m-local','b','mention','running','','t1',1),
-                       (app.current_wid(),'gd-ext','g-ext','r-ext','m-ext','b','mention','running','','t2',1);"
+                     INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,detail,task_id,external_unread,attempt) VALUES
+                       (app.current_wid(),'gd-local','g-local','r-local','m-local','b','mention','running','','t1',0,1),
+                       (app.current_wid(),'gd-ext','g-ext','r-ext','m-ext','b','mention','running','','t2',0,1);"
                 ),
             )
             .await;

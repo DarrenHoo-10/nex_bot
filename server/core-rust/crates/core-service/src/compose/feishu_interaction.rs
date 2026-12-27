@@ -521,6 +521,8 @@ mod tests {
             let digest_hex = core_domain::legacy_digest::hash(&ok_env);
             let ok_args_json = ok_args.to_string();
             let ok_snapshot = json!({
+                "channel": "feishu",
+                "public": false,
                 "policyVersion": 1,
                 "modeVersion": 0,
                 "resourceVersion": 0,
@@ -553,6 +555,8 @@ mod tests {
                        VALUES(app.current_wid(),'rs','personal','local-owner','conv','b','rs','1','1','active',1);
                      INSERT INTO app.tasks(wid,id,workspace_id,bot_id,owner_user_id,conversation_id,authorized_session_id,status,created_at,deadline_at)
                        VALUES(app.current_wid(),'task-1','personal','b','local-owner','conv','desktop-owner','awaiting_approval',1,9007199254740991);
+                     INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+                       VALUES(app.current_wid(),'task-1','b','owner','owner-task:task-1');
                      INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,
                        runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,
                        model_id,status,started_at)
@@ -622,6 +626,9 @@ mod tests {
             };
 
             let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let caller = tx.tool_caller("task-1").await.unwrap();
+            assert_eq!(caller.channel, Some("feishu"));
+            assert!(!caller.public);
             assert_eq!(tx.scan_feishu_approvals(&ws, &vault).await.unwrap(), 2);
             // Mark the non-secret approval card as sent.
             let ok_part = tx.claim_feishu_part().await.unwrap().unwrap();

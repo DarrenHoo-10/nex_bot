@@ -228,9 +228,14 @@ mod tests {
 
     fn open_journal(db: &Database) -> (std::path::PathBuf, ProtectionLog) {
         let dir = std::env::temp_dir().join(format!("d06-compose-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("protection.log");
-        let log = ProtectionLog::pending(&path, db.cut, db.wid, false).unwrap();
+        let builder = &mut std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).unwrap();
+        let log = ProtectionLog::open_workspace(&dir, db.cut, db.wid).unwrap();
         (dir, log)
     }
 
@@ -1272,8 +1277,10 @@ mod tests {
                 &fence,
                 "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
                  INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.memberships(wid,workspace_id,user_id,status)
+                   VALUES(app.current_wid(),'personal','local-owner','active');
                  INSERT INTO app.user_sessions(wid,id,workspace_id,user_id,protocol,expires_at,version)
-                   VALUES(app.current_wid(),'owner-sess','personal','local-owner','local',9007199254740991,1);
+                   VALUES(app.current_wid(),'owner-sess','personal','local-owner','native-v1',9007199254740991,1);
                  INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
                    (app.current_wid(),'b-dev','personal','local-owner','active','设备助手',1),
                    (app.current_wid(),'b-stop','personal','local-owner','active','停任务助手',1),
@@ -1415,6 +1422,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
             let access = links
                 .authorize(&mut tx, Action::Preview, Some("b-dev"))
                 .await
@@ -1445,6 +1453,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
             let access = links
                 .authorize(&mut tx, Action::Preview, Some("b-dev"))
                 .await
