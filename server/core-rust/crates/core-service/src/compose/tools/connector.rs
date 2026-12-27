@@ -359,7 +359,7 @@ fn prepare_call<'a>(
                                     parameters: &params,
                                     audience,
                                 },
-                                &call.cancel,
+                                &call,
                             )
                             .await
                         {
@@ -1224,11 +1224,22 @@ mod tests {
             let upstream = verify_reject.clone();
             let generation = Arc::new(std::sync::atomic::AtomicU64::new(7));
             let rotate = generation.clone();
+            let generation_control=generation.clone();
+            let gate=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mode=gate.clone();
+            let entered=Arc::new(tokio::sync::Notify::new());
+            let release=Arc::new(tokio::sync::Notify::new());
+            let notice=entered.clone();
+            let resume=release.clone();
             let stock_app = Router::new()
                         .route(core_domain::domains::finance::internal::ACTIVE,post(move |headers:HeaderMap, Json(v):Json<Value>|{
                             let seen=seen.clone();
                             let allow=allow.clone();
                             let version=generation.load(Ordering::SeqCst);
+                            let generation=generation.clone();
+                            let mode=mode.swap(0,Ordering::SeqCst);
+                            let notice=notice.clone();
+                            let resume=resume.clone();
                             async move{
                                 assert!(headers.contains_key(core_wire::domains::identity::ENVELOPE));
                                 assert!(headers.contains_key(core_wire::domains::identity::SIGNATURE));
@@ -1237,6 +1248,12 @@ mod tests {
                                 assert_eq!(v["delegated"],true);
                                 assert_eq!(v["session"],"sess-fin");
                                 seen.lock().unwrap().push(v["session"].as_str().map(str::to_owned));
+                                match mode{
+                                    1=>return (axum::http::StatusCode::OK,Json(json!({"ok":true}))),
+                                    2=>{generation.fetch_add(1,Ordering::SeqCst);},
+                                    3=>{notice.notify_one();resume.notified().await;},
+                                    _=>(),
+                                }
                                 if !allow.load(Ordering::SeqCst) {
                                     return (axum::http::StatusCode::UNAUTHORIZED,Json(json!({"ok":false})))
                                 }
@@ -1419,6 +1436,63 @@ mod tests {
                 .unwrap(),
                 0
             );
+            // Direct consumer of the shared D21 proof, without creating a
+            // native W session. Only the connector's own dispatch is stubbed.
+            {
+                let prove=async |id:&str,c:&core_domain::ports::Call|{
+                    finance.verify_task_delegation(&store,&job,&fence,"t-fin",id,c).await
+                };
+                let invalid_current=cipher.encrypt("expired-session-only").unwrap();
+                db.seed(&store,&job,&fence,&format!("UPDATE app.stock_finance_bindings SET lease='{invalid_current}'")).await;
+                assert!(prove("sess-fin",&call()).await.is_err());
+                db.seed(&store,&job,&fence,&format!("UPDATE app.stock_finance_bindings SET lease='{fin_lease}'")).await;
+                let proof=prove("sess-fin",&call()).await.unwrap();
+                let original=store.read(&job).await.unwrap().finance_session("sess-fin").await.unwrap();
+                let stamp=core_domain::legacy_digest::hash(&original.to_string());
+                assert!(proof.matches("sess-fin","inst-1",&stamp,3));
+                assert!(!proof.matches("sess-fin","inst-1",&stamp,4));
+                assert!(!proof.matches("sess-fin","other",&stamp,3));
+                assert!(!proof.matches("other","inst-1",&stamp,3));
+                assert!(!proof.matches("sess-fin","inst-1","wrong",3));
+                assert!(proof==prove("sess-fin",&call()).await.unwrap());
+                assert!(prove("wrong",&call()).await.is_err());
+                let mut tx=store.write(&job,&fence).await.unwrap();
+                proof.recheck(&mut tx).await.unwrap();
+                tx.commit().await.unwrap();
+                gate.store(1,Ordering::SeqCst);
+                assert!(matches!(prove("sess-fin",&call()).await,Err(CoreError::Unauthorized)));
+                gate.store(2,Ordering::SeqCst);
+                assert!(matches!(prove("sess-fin",&call()).await,Err(CoreError::Unauthorized)));
+                assert_ne!(generation_control.load(Ordering::SeqCst),7);
+                assert!(proof!=prove("sess-fin",&call()).await.unwrap());
+                let mut expired=call();
+                expired.deadline=tokio::time::Instant::now();
+                assert!(matches!(prove("sess-fin",&expired).await,Err(CoreError::Timeout)));
+                for cancel in [true,false]{
+                    let c=call();
+                    gate.store(3,Ordering::SeqCst);
+                    let intervene=async {
+                        tokio::time::timeout(std::time::Duration::from_secs(3),entered.notified()).await.unwrap();
+                        if cancel{c.cancel.cancel();}else{
+                            let mut tx=store.write(&job,&fence).await.unwrap();
+                            tokio::time::timeout(std::time::Duration::from_secs(1),tx.lock_workflow()).await.unwrap().unwrap();
+                            tx.commit().await.unwrap();
+                            db.seed(&store,&job,&fence,"UPDATE app.tasks SET run_generation=run_generation+1 WHERE id='t-fin'").await;
+                        }
+                        release.notify_one();
+                    };
+                    let (result,())=tokio::join!(prove("sess-fin",&c),intervene);
+                    if cancel{
+                        assert!(matches!(result,Err(CoreError::Busy)));
+                    }else{
+                        assert!(matches!(result,Err(CoreError::Conflict)));
+                        let mut tx=store.write(&job,&fence).await.unwrap();
+                        assert_eq!(proof.recheck(&mut tx).await,Err(CoreError::Conflict));
+                    }
+                }
+                db.seed(&store,&job,&fence,"UPDATE app.tasks SET run_generation=1 WHERE id='t-fin'").await;
+                assert_eq!(tools_calls.load(Ordering::SeqCst),0);
+            }
             let run_fin_for = |call_id: &str, task_id: &str| {
                 let op = Operation {
                     call_id: call_id.into(),
@@ -1524,6 +1598,10 @@ mod tests {
             .await;
 
             for (invalidate, restore) in [
+                (
+                    "UPDATE app.stock_finance_sessions SET history_active=false",
+                    "UPDATE app.stock_finance_sessions SET history_active=true",
+                ),
                 (
                     "UPDATE app.stock_finance_bindings SET expires_at=1",
                     "UPDATE app.stock_finance_bindings SET expires_at=9999999999999",

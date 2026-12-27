@@ -31,6 +31,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 mod compact;
+mod delegation;
+pub use delegation::VerifiedDelegation;
 mod flights;
 pub use flights::Flights;
 mod recovery;
@@ -933,7 +935,7 @@ fn scrub_lease(value: Value, lease: &str) -> Value {
 #[derive(PartialEq)]
 struct ToolAuthority {
     session: Option<String>,
-    delegation: Option<Value>,
+    delegation: Option<delegation::LocalProof>,
 }
 impl Work<'_> {
     /// Gather W evidence in one short read. No PgTx escapes this method.
@@ -963,12 +965,10 @@ impl Work<'_> {
         let delegation = match session.as_deref() {
             Some(id) if read.is_finance_session(id).await? => {
                 let delegated = read.finance_session(id).await?;
-                if delegated["instance_id"] != self.api.stock.instance
-                    || delegated["grant_id"] != row["grant_id"]
-                {
-                    return Err(CoreError::Unauthorized);
-                }
-                Some(delegated)
+                Some(
+                    delegation::LocalProof::capture(&mut read, req.task, id, row, &delegated)
+                        .await?,
+                )
             }
             _ => None,
         };
@@ -983,28 +983,18 @@ impl Work<'_> {
         req: &ToolRequest<'_>,
         row: &Value,
         proof: &ToolAuthority,
-    ) -> Result<Option<u64>> {
+        call: &core_domain::ports::Call,
+    ) -> Result<Option<VerifiedDelegation>> {
         let generation = if let Some(delegated) = &proof.delegation {
             let id = proof.session.as_deref().ok_or(CoreError::Unauthorized)?;
-            let check = || {
-                self.api.identity.active_delegation(
-                    self.ctx.wid(),
-                    id,
-                    s(&row["issuer"]),
-                    s(&row["subject"]),
-                )
-            };
-            let generation = check().await?;
-            // A renewed binding may use a different lease. Its validity does
-            // not prove that this session's original delegation still exists.
-            self.api.verify_binding(delegated).await?;
-            if delegated["lease"] != row["lease"] {
-                self.api.verify_binding(row).await?;
+            let verified = self
+                .api
+                .verify_task_delegation(self.db, self.ctx, self.fence, req.task, id, call)
+                .await?;
+            if !verified.same_local(delegated) {
+                return Err(CoreError::Conflict);
             }
-            if check().await? != generation {
-                return Err(CoreError::Unauthorized);
-            }
-            Some(generation)
+            Some(verified)
         } else {
             self.recheck(row, proof.session.as_deref()).await?;
             self.api.verify_binding(row).await?;
@@ -1028,7 +1018,7 @@ impl Finance {
         ctx: &WorkspaceContext,
         fence: &WriteFence,
         req: ToolRequest<'_>,
-        cancel: &tokio_util::sync::CancellationToken,
+        call: &core_domain::ports::Call,
     ) -> Result<Value> {
         let w = Work {
             ctx,
@@ -1045,8 +1035,8 @@ impl Finance {
         } else {
             w.live().await?
         };
-        let generation = w.verify_tool(&req, &row, &authority).await?;
-        if cancel.is_cancelled() {
+        let generation = w.verify_tool(&req, &row, &authority, call).await?;
+        if call.check().is_err() {
             return Err(CoreError::Busy);
         }
         let lease = zeroize::Zeroizing::new(self.key.decrypt(s(&row["lease"]))?);
@@ -1063,8 +1053,8 @@ impl Finance {
         );
         let answer = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(CoreError::UnknownEffect),
-            timed = timeout(Duration::from_secs(45), call_fut) => match timed {
+            () = call.cancel.cancelled() => return Err(CoreError::UnknownEffect),
+            timed = tokio::time::timeout_at(call.deadline.min(Instant::now()+Duration::from_secs(45)),call_fut) => match timed {
                 Ok(Ok(v)) => Ok(v),
                 Ok(Err(e)) if is_unsent(&e) => return Err(CoreError::Busy),
                 Ok(Err(
@@ -1089,9 +1079,9 @@ impl Finance {
         };
         // A response is not publishable until both authorities and the
         // original task still match. No post-send failure is retryable.
-        if cancel.is_cancelled()
-            || w.verify_tool(&req, &row, &authority).await.ok() != Some(generation)
-            || cancel.is_cancelled()
+        if call.check().is_err()
+            || w.verify_tool(&req, &row, &authority, call).await.ok() != Some(generation)
+            || call.check().is_err()
         {
             return Err(CoreError::UnknownEffect);
         }

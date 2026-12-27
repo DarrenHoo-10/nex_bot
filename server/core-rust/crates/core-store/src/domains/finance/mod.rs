@@ -155,6 +155,46 @@ impl<M: Send> PgTx<M> {
             _ => Err(error(401, "登录已失效，请重新登录")),
         }
     }
+    /// A comparison stamp, not an authorization decision. Include the
+    /// actual edges and generation, not just the session at the leaves.
+    pub async fn finance_task_stamp(&mut self, task: &str) -> Result<String> {
+        use crate::domains::runtime::bridge::origin::{Origin, lineage};
+        let (origin, ids) = lineage(self, None, task, true).await?;
+        if origin != Origin::Local || ids.is_empty() {
+            return Err(CoreError::Forbidden);
+        }
+        let rows=all!(self,"SELECT jsonb_build_array(t.id,t.bot_id,t.conversation_id,t.run_generation,
+               t.authorized_session_id,t.status,b.version,c.status,l.origin,l.source_key,
+               a.parent_task_id,a.root_task_id,j.origin_task_id,p.root_conversation_id,s.version,
+               bp.version,ap.version)
+             FROM app.tasks t JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
+             JOIN app.conversations c ON (c.wid,c.id)=(t.wid,t.conversation_id)
+             LEFT JOIN app.agent_task_links l ON (l.wid,l.task_id)=(t.wid,t.id)
+             LEFT JOIN app.a2a_messages a ON (a.wid,a.child_task_id)=(t.wid,t.id)
+             LEFT JOIN app.agent_jobs j ON (j.wid,j.conversation_id)=(t.wid,t.conversation_id)
+             LEFT JOIN app.agent_topic_children p ON (p.wid,p.conversation_id)=(t.wid,t.conversation_id)
+             LEFT JOIN app.user_sessions s ON (s.wid,s.id)=(t.wid,t.authorized_session_id)
+             LEFT JOIN app.bot_policies bp ON (bp.wid,bp.bot_id)=(t.wid,t.bot_id)
+             LEFT JOIN app.agent_approval_settings ap ON (ap.wid,ap.bot_id)=(t.wid,t.bot_id)
+             WHERE t.wid=$1 AND t.id=ANY($2)
+             AND EXISTS(SELECT FROM app.stock_finance_sessions f WHERE (f.wid,f.session_id)=(t.wid,t.authorized_session_id) AND f.history_active)
+             ORDER BY t.id",&ids);
+        if rows.len() != ids.len() {
+            return Err(CoreError::Forbidden);
+        }
+        let caller = self.tool_caller(task).await?;
+        if caller.source != core_domain::domains::runtime::source::Source::Finance
+            || caller.external
+        {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(hash(&canonical(&json!([
+            rows,
+            caller.public,
+            caller.channel,
+            caller.topic
+        ]))))
+    }
     pub async fn finance_sessions(&mut self, instance: &str, after: &str) -> Result<Vec<Value>> {
         Ok(all!(
             self,
