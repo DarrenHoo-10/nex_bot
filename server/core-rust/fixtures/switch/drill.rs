@@ -37,6 +37,10 @@ impl Sandbox {
         let main = sql("main.db");
         let db = Connection::open(&main).unwrap();
         db.execute_batch("CREATE TABLE user_sessions(token_hash TEXT,version INTEGER,revoked_at INTEGER);
+            CREATE TABLE sync_events(seq INTEGER PRIMARY KEY AUTOINCREMENT);
+            INSERT INTO sync_events VALUES(7);
+            CREATE TABLE sync_state(id INTEGER PRIMARY KEY,privacy_epoch INTEGER);
+            INSERT INTO sync_state VALUES(1,3);
             CREATE TABLE agent_routines(id TEXT,enabled INTEGER,version INTEGER,next_due_at INTEGER);
             CREATE TABLE routine_occurrences(id TEXT,routine_id TEXT,scheduled_at INTEGER,status TEXT,reason TEXT,retry_at INTEGER,finished_at INTEGER);
             INSERT INTO agent_routines VALUES('plan',1,4,20);
@@ -212,6 +216,8 @@ struct Node {
     off: bool,
     fail: Option<Step>,
     no_lease_proof: bool,
+    freezes: usize,
+    ops: mac::tests::FakeOps,
 }
 impl Node {
     fn new(x: &Sandbox) -> Self {
@@ -230,6 +236,8 @@ impl Node {
             off: false,
             fail: None,
             no_lease_proof: false,
+            freezes: 0,
+            ops: mac::tests::FakeOps::new(),
         }
     }
     fn check(&self) {
@@ -294,8 +302,7 @@ impl Node {
             let path = reports.join(format!("{}.json", s.cut_id));
             files::save(&path, &exported).unwrap();
             let restored =
-                Connection::open(dir.join(s.rollback_id.unwrap().to_string()).join("core.db"))
-                    .unwrap();
+                Connection::open(dir.join(s.attempt.unwrap().to_string()).join("core.db")).unwrap();
             let replays = restored
                 .query_row(
                     "SELECT count(*) FROM user_sessions WHERE revoked_at IS NULL",
@@ -331,7 +338,15 @@ impl Node {
             LegacyPrimaryUnchanged,
         ]);
         if self.original {
-            facts.extend([NodeOnly, NodeProbed, PermitRevoked]);
+            facts.extend([
+                NodeOnly,
+                NodeProbed,
+                PermitRevoked,
+                WorkspaceDirsClean,
+                RootKeyDecrypted,
+                DeletedDirsChecked,
+                SidecarsClean,
+            ]);
         }
         if !self.original && !self.gateway && !self.workspace {
             facts.extend([
@@ -357,14 +372,14 @@ impl Node {
                 },
             ]);
         }
-        if s.next == Sanitize {
+        if s.next == PrepareCandidate {
             facts.insert(Sanitized);
         }
-        if s.next == VerifyReturn {
+        if s.next == PrepareCandidate {
             facts.insert(QueriesPassed);
         }
-        let report_hash = if s.next == Sanitize {
-            Some(digest(b"clean"))
+        let report_hash = if s.next == PrepareCandidate {
+            Some(return_check::reports_hash(&s.candidate_dir(&dir).unwrap()).unwrap())
         } else {
             s.report_hash.clone()
         };
@@ -394,6 +409,14 @@ impl Node {
             other_accounts: self.accounts.clone(),
             report_hash,
             facts,
+            stop: Some(StopProof {
+                processes: 0,
+                loaded_jobs: 0,
+                listeners: 0,
+                open_files: 0,
+                disabled_jobs: 4,
+            }),
+            installed: s.candidate.clone(),
             audit: Some(Audit {
                 backup_hash: s.backup_hash.clone().unwrap_or_default(),
                 pg_hash: s.before_pg.clone().unwrap_or_default(),
@@ -448,11 +471,20 @@ impl Platform for Node {
         i64::from_str_radix(&id[..15], 16).map_err(|_| Failure::Postgres)
     }
 
-    fn reconcile_jobs(&mut self, _: &State) -> Result<()> {
+    fn reconcile_jobs(&mut self, s: &State) -> Result<()> {
+        self.ops.run(s)?;
         self.check();
         Ok(())
     }
     fn probe(&mut self, s: &State) -> Result<Option<Evidence>> {
+        if s.next == PrepareCandidate
+            && !s
+                .candidate_dir(&self.root.join(s.cut_id.to_string()))?
+                .join("verify.json")
+                .is_file()
+        {
+            return Ok(None);
+        }
         Ok(self
             .applied
             .contains(&(s.cut_id, s.epoch(), s.next))
@@ -476,6 +508,7 @@ impl Platform for Node {
                 for name in ["edge-primary.sqlite", "edge-routes.sqlite"] {
                     files::save(&out.join(name), &name)?;
                 }
+                backup::bind_public(&out, s)?;
             }
             StartPublic => {
                 assert!(self.public && !self.primary);
@@ -485,9 +518,10 @@ impl Platform for Node {
                 assert!(self.primary);
                 self.workspace = true;
             }
-            Sanitize => {
-                let core = dir.join(s.rollback_id.unwrap().to_string()).join("core.db");
-                let db = Connection::open(core).unwrap();
+            PrepareCandidate => {
+                let core = dir.join(s.attempt.unwrap().to_string()).join("core.db");
+                let db = Connection::open(&core).unwrap();
+                db.execute_batch("DELETE FROM sync_events;INSERT INTO sync_events VALUES(1000000007);UPDATE sync_state SET privacy_epoch=1000003").unwrap();
                 if s.emergency {
                     db.execute("UPDATE user_sessions SET revoked_at=1", [])
                         .unwrap();
@@ -502,24 +536,69 @@ impl Platform for Node {
                         }
                     }
                 }
+                drop(db);
+                let path = core.parent().unwrap();
+                for (file, kind) in [("report.json", "sanitize"), ("verify.json", "verify")] {
+                    files::save(
+                        &path.join(file),
+                        &return_check::Report {
+                            kind: kind.into(),
+                            ok: true,
+                            input: return_check::inputs(s, &self.log, None)?,
+                            files: return_check::Candidate::measure(path)?,
+                            violations: return_check::CHECKS
+                                .iter()
+                                .map(|v| (v.to_string(), 0))
+                                .collect(),
+                            cursor_base: 7,
+                            privacy_base: 3,
+                            cursor: 1_000_000_007,
+                            privacy: 1_000_003,
+                        },
+                    )?;
+                }
             }
             StartNode => {
                 assert!(!s.switched || s.report_hash.is_some());
+                files::save(
+                    &dir.join(format!("armed-{}.json", s.epoch())),
+                    &s.rollback_id.unwrap(),
+                )?;
                 self.original = true;
             }
             _ => (),
         }
         self.check();
-        assert!(self.applied.insert((s.cut_id, s.epoch(), s.next)));
+        assert!(self.applied.insert((s.cut_id, s.epoch(), s.next)) || s.next == PrepareCandidate);
         Ok(())
     }
     fn supplement(&mut self, s: &State) -> Result<Supplement> {
+        let hash = digest(b"export");
+        let now = now();
+        let parent = self.root.join(format!("{}-{}", s.cut_id, s.cut_epoch));
+        files::directory(&parent)?;
+        fs::write(parent.join(format!("{now}-{hash}.enc")), b"export").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                parent.join(format!("{now}-{hash}.enc")),
+                fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
         Ok(Supplement {
             cut_id: s.cut_id,
             cut_epoch: s.cut_epoch,
-            captured_ms: now(),
-            sha256: digest(b"export"),
+            captured_ms: now,
+            sha256: hash,
         })
+    }
+    fn export_directory(&self) -> Result<PathBuf> {
+        Ok(self.root.clone())
+    }
+    fn online_seals(&self, _: &State) -> Result<postgres::ScopedSeals> {
+        Ok(postgres::ScopedSeals::default())
     }
     fn capacity(&self) -> Result<(u64, u64)> {
         Ok((1 << 40, 1 << 39))
@@ -541,6 +620,7 @@ impl Platform for Node {
                 self.primary = true;
             }
             Change::Freeze => {
+                self.freezes += 1;
                 assert!(!self.gateway && !self.workspace);
                 self.public = false;
                 self.primary = false;
@@ -669,7 +749,10 @@ fn launch_templates_keep_database_and_user_roles_separate() {
     assert_eq!(users.len(), 4);
     for job in jobs {
         assert!(!job.contains("PASSWORD"));
-        assert!(job.contains("ThrottleInterval") && job.contains("AbandonProcessGroup"));
+        assert!(
+            job.contains("ThrottleInterval")
+                && job.contains("<key>AbandonProcessGroup</key><false/>")
+        );
     }
     assert!(jobs[3].contains("/postgres</string>") && !jobs[3].contains("pg_ctl"));
     let pg = include_str!("../../ops/postgresql.conf");
@@ -708,7 +791,7 @@ fn primary_import_failure_replays_public_logout_through_normal_rollback() {
     let candidate = x
         .root
         .join(s.cut_id.to_string())
-        .join(s.rollback_id.unwrap().to_string());
+        .join(s.attempt.unwrap().to_string());
     for (path, expected) in [(candidate.join("core.db"), 0), (x.source.main.clone(), 1)] {
         let db = Connection::open(path).unwrap();
         assert_eq!(
@@ -721,7 +804,7 @@ fn primary_import_failure_replays_public_logout_through_normal_rollback() {
             expected
         );
     }
-    for step in [StopAll, Freeze, Restore, Sanitize, VerifyReturn, StartNode] {
+    for step in [StopAll, PrepareCandidate, StartNode] {
         assert!(n.applied.contains(&(s.cut_id, s.epoch(), step)));
     }
 }
@@ -742,6 +825,11 @@ fn lost_response_at_each_boundary_reuses_the_receipt_and_single_snapshot() {
             drop(j);
             (j, s) = Journal::resume(&x.root).unwrap();
             assert!(s.pending);
+            if s.next == PrepareCandidate {
+                rollback(&mut j, &mut s).unwrap();
+                n.applied.remove(&(s.cut_id, s.epoch(), PrepareCandidate));
+                advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+            }
             advance(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
         }
         assert_eq!(s.exit(), 0);
@@ -751,12 +839,12 @@ fn lost_response_at_each_boundary_reuses_the_receipt_and_single_snapshot() {
     let dir = x.root.join(s.cut_id.to_string());
     assert!(!dir.join("public/core.db").exists());
     assert!(!dir.join("public/runtime.db").exists());
-    assert_eq!(fs::read_dir(dir.join("public")).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(dir.join("public")).unwrap().count(), 3);
     assert_eq!(
-        fs::read_dir(dir.join(s.rollback_id.unwrap().to_string()))
+        fs::read_dir(dir.join(s.attempt.unwrap().to_string()))
             .unwrap()
             .count(),
-        2
+        4
     );
     assert!(s.returned_ms >= s.rollback_ms);
 }
@@ -793,7 +881,7 @@ fn offline_requires_lease_expiry_then_explicit_recovery_for_torn_log() {
         drive(&mut j, &mut s, &mut x.engine(&mut n)),
         Err(Failure::SingleWriter)
     );
-    assert_eq!(s.next, Freeze);
+    assert_eq!(s.next, StopAll);
     assert!(!n.original);
     n.no_lease_proof = false;
     fs::write(x.log.path(s.cut_id, None), [0, 0]).unwrap();
@@ -801,10 +889,9 @@ fn offline_requires_lease_expiry_then_explicit_recovery_for_torn_log() {
         drive(&mut j, &mut s, &mut x.engine(&mut n)),
         Err(Failure::ProtectionUnavailable)
     );
-    assert_eq!(s.next, Sanitize);
+    assert_eq!(s.next, PrepareCandidate);
     assert!(!n.original);
-    s.emergency = true;
-    j.append(&s).unwrap();
+    cli::request_return(&mut j, &mut s, true).unwrap();
     drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
     assert!(n.original && !s.preserved);
 }
@@ -846,14 +933,15 @@ fn expired_window_and_failed_verify_never_start_an_unchecked_node() {
     let (mut n, mut j, mut s) = start(&x);
     until(StartPublic, &x, &mut n, &mut j, &mut s);
     s.stopped_ms = Some(now() - 60_001);
-    n.fail = Some(VerifyReturn);
+    n.fail = Some(PrepareCandidate);
     assert_eq!(
         drive(&mut j, &mut s, &mut x.engine(&mut n)),
         Err(Failure::Process)
     );
-    assert_eq!(s.next, VerifyReturn);
+    assert_eq!(s.next, PrepareCandidate);
     assert!(!n.original && !n.gateway);
     n.fail = None;
+    cli::request_return(&mut j, &mut s, false).unwrap();
     drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
     assert!(n.original && s.returned_ms.is_some());
 }
@@ -875,6 +963,7 @@ fn checkpoint_and_restore_include_forget_journal_without_legacy_databases() {
     files::save(&x.source.forget_journal, &"encrypted journal").unwrap();
     s.primary = Some(x.source.snapshot(&dir, &s, "primary").unwrap());
     s.begin_return();
+    s.attempt = Some(Uuid::new_v4());
     let candidate = backup::restore(&dir, &s, false).unwrap();
     assert_eq!(
         files::hash(&candidate.join("forget-journal.json")).unwrap(),
@@ -957,4 +1046,204 @@ fn a_modified_drill_report_cannot_authorize_cut() {
         Err(Failure::Drill)
     );
     assert!(s.stopped_ms.is_none() && n.original);
+}
+
+#[test]
+fn review_failure_after_primary_grant_is_never_automatic_handback() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    until(Observe, &x, &mut n, &mut j, &mut s);
+    n.fail = Some(Observe);
+    assert_eq!(
+        drive(&mut j, &mut s, &mut x.engine(&mut n)),
+        Err(Failure::Process)
+    );
+    assert!(s.rollback_id.is_none() && n.primary && n.workspace);
+}
+
+#[test]
+fn review_lost_prepare_ack_cannot_skip_freeze() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    until(Snapshot, &x, &mut n, &mut j, &mut s);
+    s.intent();
+    j.append(&s).unwrap();
+    x.engine(&mut n).execute(&mut s.clone(), false).unwrap();
+    rollback(&mut j, &mut s).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(n.freezes > 0);
+}
+
+#[test]
+fn review_unverified_start_is_not_accepted_even_for_original() {
+    let x = Sandbox::new();
+    let (n, _j, mut s) = start(&x);
+    s.begin_return();
+    s.next = StartNode;
+    let mut proof = n.proof(&s);
+    proof.facts = BTreeSet::from([NodeOnly, NodeProbed, PermitRevoked]);
+    assert!(proof.verify(&s, &x.supervisor_sha256, &n.accounts).is_err());
+}
+
+thread_local! {
+    static TRIP: std::cell::Cell<Option<(usize,usize)>> = const {std::cell::Cell::new(None)};
+}
+struct PowerLoss;
+pub(super) fn point() {
+    TRIP.with(|trip| {
+        if let Some((count, armed)) = trip.get() {
+            if count == armed {
+                trip.set(None);
+                std::panic::resume_unwind(Box::new(PowerLoss));
+            }
+            trip.set(Some((count + 1, armed)));
+        }
+    });
+}
+
+#[test]
+fn crash_matrix_every_journal_and_external_boundary() {
+    let x = Sandbox::new();
+    let initial = x.initial();
+    let mut prepared = Node::new(&x);
+    prepared.rehearse(&initial);
+    // Each run gets a new journal and new files. Only immutable prerequisite
+    // drill certificates and the unchanged source fixtures are shared.
+    let run = |at: usize| {
+        let case = files::Temporary::dir(&x.root).unwrap();
+        // The CLI resolves the candidate relative to the handoff journal.
+        // The engine, the launch fixture and the journal must share that root.
+        let drills = case.path().join("drills");
+        files::directory(&drills).unwrap();
+        for drill in &prepared.drills {
+            let name = format!("{}.json", drill.id);
+            files::copy(&x.root.join("drills").join(&name), &drills.join(&name)).unwrap();
+        }
+        let x = Sandbox {
+            root: case.path().to_owned(),
+            source: x.source.clone(),
+            log: x.log.clone(),
+            supervisor_sha256: x.supervisor_sha256.clone(),
+        };
+        let mut n = Node::new(&x);
+        n.drills = prepared.drills.clone();
+        let mut s = initial.clone();
+        s.cut_id = Uuid::new_v4();
+        s.started = now();
+        let mut j = Journal::init(case.path(), &s).unwrap();
+        assert_eq!(j.root(), n.root);
+        let mut requested = false;
+        TRIP.with(|trip| trip.set(Some((0, at))));
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+            assert!(s.rollback_id.is_none() && n.primary && n.workspace);
+            requested = true;
+            cli::request_return(&mut j, &mut s, false).unwrap();
+            drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        }));
+        let trace = TRIP.with(|trip| trip.take());
+        if let Err(e) = run {
+            if !e.is::<PowerLoss>() {
+                std::panic::resume_unwind(e);
+            }
+            n.check();
+            n.ops.reboot();
+            drop(j);
+            (j, s) = Journal::resume(case.path()).unwrap();
+            if requested {
+                cli::request_return(&mut j, &mut s, false).unwrap();
+            }
+            drive(&mut j, &mut s, &mut x.engine(&mut n))
+                .unwrap_or_else(|e| panic!("boundary {at}: {:?} {e:?}", s.next));
+            if requested {
+                assert!(n.original && s.rollback_id.is_some());
+            } else {
+                assert!(
+                    s.rollback_id.is_none() && n.primary && n.workspace,
+                    "automatic handback at {at}"
+                );
+            }
+        } else {
+            assert_eq!(at, usize::MAX);
+        }
+        assert_eq!(s.exit(), 0);
+        n.check();
+        trace.map(|(count, _)| count)
+    };
+    let total = run(usize::MAX).unwrap();
+    for at in (0..total).rev() {
+        assert_eq!(run(at), None);
+    }
+    println!("injected {total} crash boundaries, recovered {total}");
+    assert!(total > 100);
+}
+
+#[test]
+fn failed_candidate_gets_new_attempt_and_pg_is_reprobed() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    until(PrepareCandidate, &x, &mut n, &mut j, &mut s);
+    assert!(s.frozen_ms.is_some());
+    n.fail = Some(PrepareCandidate);
+    assert!(advance(&mut j, &mut s, &mut x.engine(&mut n)).is_err());
+    let old = s.attempt;
+    fs::write(
+        s.candidate_dir(&x.root.join(s.cut_id.to_string()))
+            .unwrap()
+            .join("core.db"),
+        b"partial",
+    )
+    .unwrap();
+    n.off = true;
+    n.fail = None;
+    cli::request_return(&mut j, &mut s, true).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(n.original && s.pg_offline && s.emergency && n.freezes == 2);
+    assert_ne!(old, s.attempt);
+}
+
+#[test]
+fn pre_freeze_export_forged_report_and_candidate_change_are_refused() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    until(StartNode, &x, &mut n, &mut j, &mut s);
+    let mut old = s.supplement.clone().unwrap();
+    old.captured_ms = s.frozen_ms.unwrap() - 1;
+    assert_eq!(old.check(&s), Err(Failure::ProtectionUnavailable));
+    let path = s.candidate_dir(&x.root.join(s.cut_id.to_string())).unwrap();
+    let inputs = return_check::inputs(&s, &x.log, None).unwrap();
+    let report = path.join("verify.json");
+    let mut forged: return_check::Report = files::json(&report).unwrap();
+    forged.violations.insert("outbox".into(), 1);
+    files::save(&report, &forged).unwrap();
+    assert!(return_check::verify(&path, &inputs).is_err());
+    forged.violations.insert("outbox".into(), 0);
+    files::save(&report, &forged).unwrap();
+    fs::write(path.join("runtime.db"), b"other").unwrap();
+    assert_eq!(
+        advance(&mut j, &mut s, &mut x.engine(&mut n)),
+        Err(Failure::Restore)
+    );
+    assert!(!n.original);
+    let old_attempt = s.attempt;
+    cli::request_return(&mut j, &mut s, false).unwrap();
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert!(n.original);
+    assert_ne!(old_attempt, s.attempt);
+}
+
+#[test]
+fn completed_cut_can_be_repeated_without_any_platform_action() {
+    let x = Sandbox::new();
+    let (mut n, mut j, mut s) = start(&x);
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    let hash = files::hash(&x.root.join("handoff.db")).unwrap();
+    n.fail = Some(StopAll);
+    drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+    assert_eq!(hash, files::hash(&x.root.join("handoff.db")).unwrap());
+    assert!(s.rollback_id.is_none() && n.workspace);
 }

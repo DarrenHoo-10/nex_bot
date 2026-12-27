@@ -233,6 +233,15 @@ pub async fn transition(pool: &PgPool, s: &State, change: Change) -> Result<()> 
             return Err(Failure::Stale);
         }
     }
+    if change == Change::Freeze && !s.switched {
+        let untouched:Vec<bool>=sqlx::query_scalar("SELECT phase IN ('HOLD','NODE_ACTIVE') AND cut_epoch<$3
+         AND owner_boot IS NULL AND first_write_at IS NULL FROM control.authority WHERE wid IN ($1,$2)
+         ORDER BY (wid=$1) DESC FOR UPDATE")
+        .bind(s.edge).bind(s.wid).bind(s.cut_epoch as i64).fetch_all(&mut *tx).await.map_err(pg)?;
+        if untouched == [true, true] {
+            return tx.commit().await.map_err(pg);
+        }
+    }
     let mut phases = Vec::new();
     for wid in [s.edge, s.wid] {
         let phase: String = sqlx::query_scalar(

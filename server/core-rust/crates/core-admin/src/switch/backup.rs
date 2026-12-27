@@ -82,7 +82,7 @@ pub fn space(root: &Path) -> Result<(u64, u64)> {
 }
 /// Called exclusively after the entire Node process group and all open
 /// handles are gone. Do not silently take a stale main-file-only snapshot.
-fn checkpoint(path: &Path) -> Result<()> {
+pub(crate) fn checkpoint(path: &Path) -> Result<()> {
     private(path, false)?;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
@@ -266,6 +266,9 @@ impl Inventory {
             if !full {
                 checkpoint(&self.main)?;
                 checkpoint(&self.runtime)?;
+                for db in self.accounts.values().chain(self.databases.values()) {
+                    checkpoint(db)?;
+                }
             }
             let stage = Temporary::dir(dir)?;
             let tmp = stage.path();
@@ -323,19 +326,56 @@ pub(super) fn metadata(base: &Path, s: &State, kind: &str, expected: Option<&str
     }
     Ok(())
 }
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct PublicInput {
+    cut_id: Uuid,
+    cut_epoch: u64,
+    edge: Uuid,
+    snapshot: String,
+    identity: String,
+    routes: String,
+}
+fn public_input(dir: &Path, s: &State) -> Result<PublicInput> {
+    Ok(PublicInput {
+        cut_id: s.cut_id,
+        cut_epoch: s.cut_epoch,
+        edge: s.edge,
+        snapshot: s.primary.clone().ok_or(Failure::Import)?,
+        identity: hash(&dir.join("edge-primary.sqlite"))?,
+        routes: hash(&dir.join("edge-routes.sqlite"))?,
+    })
+}
+pub(crate) fn bind_public(dir: &Path, s: &State) -> Result<()> {
+    save(&dir.join("inputs.json"), &public_input(dir, s)?)
+}
 pub fn source_hash(base: &Path, s: &State, public: bool) -> Result<String> {
     let dir = base.join("primary");
     metadata(base, s, "primary", s.primary.as_deref())?;
     let m: Manifest = json(&dir.join("manifest.json"))?;
     let mut combined = Vec::new();
+    let public_files = if public {
+        let public = base.join("public");
+        let pin: PublicInput = json(&public.join("inputs.json")).map_err(|_| Failure::Import)?;
+        if pin != public_input(&public, s)? {
+            return Err(Failure::Import);
+        }
+        Some(pin)
+    } else {
+        None
+    };
     let names = if public {
         ["edge-primary.sqlite", "edge-routes.sqlite"]
     } else {
         ["core.db", "runtime.db"]
     };
     for name in names {
-        let hex = if public {
-            hash(&base.join("public").join(name))?
+        let hex = if let Some(pin) = &public_files {
+            if name == "edge-primary.sqlite" {
+                pin.identity.clone()
+            } else {
+                pin.routes.clone()
+            }
         } else {
             m.entries
                 .get(name)
@@ -391,7 +431,7 @@ pub fn restore(dir: &Path, s: &State, drill: bool) -> Result<PathBuf> {
     let dst = dir.join(if drill {
         "restored".into()
     } else {
-        s.rollback_id.ok_or(Failure::Stale)?.to_string()
+        s.attempt.ok_or(Failure::Stale)?.to_string()
     });
     if dst.exists() {
         private(&dst, true)?;

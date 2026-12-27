@@ -56,6 +56,10 @@ pub enum Fact {
     Sanitized,
     QueriesPassed,
     NodeProbed,
+    WorkspaceDirsClean,
+    RootKeyDecrypted,
+    DeletedDirsChecked,
+    SidecarsClean,
     RootKeyMatched,
     PrivateChannelClosed,
 }
@@ -117,6 +121,15 @@ pub const GATES: &[(&[Fact], Failure)] = &[
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct StopProof {
+    pub processes: u32,
+    pub loaded_jobs: u32,
+    pub listeners: u32,
+    pub open_files: u32,
+    pub disabled_jobs: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Evidence {
     pub cut_id: Uuid,
     pub epoch: u64,
@@ -124,6 +137,8 @@ pub struct Evidence {
     pub step: Step,
     pub observed_ms: i64,
     pub facts: BTreeSet<Fact>,
+    pub stop: Option<StopProof>,
+    pub installed: Option<return_check::Candidate>,
     pub other_accounts: BTreeSet<Uuid>,
     pub report_hash: Option<String>,
     pub report: Option<ImportProof>,
@@ -140,7 +155,7 @@ impl Evidence {
             || self.epoch != s.epoch()
             || self.release != s.release
             || self.step != s.next
-            || !(0..=60_000).contains(&now().saturating_sub(self.observed_ms))
+            || !(0..=10_000).contains(&now().saturating_sub(self.observed_ms))
         {
             return Err(Failure::Stale);
         }
@@ -178,9 +193,7 @@ impl Evidence {
         ];
         let required: &[Fact] = match s.next {
             Preflight => &[NodeOnly, NoTasks, MappingReady, RootKeyMatched],
-            StopNode | Snapshot | ImportPublic | ActivatePublic | StopAll | Freeze | Restore => {
-                stopped
-            }
+            StopNode | Snapshot | ImportPublic | ActivatePublic | StopAll => stopped,
             StartPublic | ImportPrimary | ActivatePrimary => &[
                 GatewayOnly,
                 LegacyPrivate,
@@ -195,19 +208,37 @@ impl Evidence {
                 LegacyPrimaryUnchanged,
                 NoRedline,
             ],
-            Sanitize | VerifyReturn => stopped,
-            StartNode => &[NodeOnly, NodeProbed, PermitRevoked],
+            PrepareCandidate => stopped,
+            StartNode => &[
+                NodeOnly,
+                NodeProbed,
+                PermitRevoked,
+                WorkspaceDirsClean,
+                RootKeyDecrypted,
+                DeletedDirsChecked,
+                SidecarsClean,
+            ],
             Backup | Archive | Preserve | Complete => return Err(Failure::Stale),
         };
-        if !has(required) || (s.next == Freeze && s.pg_offline && !has(&[LeaseExpired])) {
+        if !has(required) || (s.next == StopAll && s.pg_offline && !has(&[LeaseExpired])) {
             return Err(Failure::SingleWriter);
         }
-        if matches!(s.next, Sanitize | VerifyReturn | StartNode)
-            && s.switched
-            && (!self.report_hash.as_deref().is_some_and(valid_hash)
-                || s.next != Sanitize && self.report_hash != s.report_hash
-                || s.next == Sanitize && !has(&[Sanitized])
-                || s.next == VerifyReturn && !has(&[QueriesPassed]))
+        if has(stopped)
+            && !self.stop.as_ref().is_some_and(|proof| {
+                proof.processes == 0
+                    && proof.loaded_jobs == 0
+                    && proof.listeners == 0
+                    && proof.open_files == 0
+                    && proof.disabled_jobs == 4
+            })
+        {
+            return Err(Failure::SingleWriter);
+        }
+        if s.next == PrepareCandidate && !has(&[Sanitized, QueriesPassed])
+            || s.next == StartNode
+                && (self.report_hash != s.report_hash
+                    || self.installed != s.candidate
+                    || s.switched && s.candidate.is_none())
         {
             return Err(Failure::Ledger);
         }
@@ -339,10 +370,7 @@ pub struct DrillReport {
 
 const REQUIRED_ROLLBACK_STEPS: &[Step] = &[
     Step::StopAll,
-    Step::Freeze,
-    Step::Restore,
-    Step::Sanitize,
-    Step::VerifyReturn,
+    Step::PrepareCandidate,
     Step::StartNode,
     Step::Preserve,
 ];
