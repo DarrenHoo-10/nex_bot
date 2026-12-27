@@ -321,23 +321,27 @@ async fn fetch(
             let Some(loc) = res.location.as_deref().filter(|s| !s.is_empty()) else {
                 break (res, head);
             };
-            if run.stop.is_cancelled() || !matches!(res.status, 301 | 302 | 303 | 307 | 308) {
+            if !matches!(res.status, 301 | 302 | 303 | 307 | 308) {
                 break (res, head);
             }
-            // Keep the last response and its URL until the next hop has
-            // passed DNS, authorization and the final stop check.
-            let next = net::redirect(&url, loc, secret, hops, &mut v, res.status)?;
-            let resolved = tokio::select! {
-                biased;
-                _ = run.stop.cancelled() => break (res, head),
-                result = tokio::time::timeout_at(deadline, net::destinations(&*port.transport, &next)) => result,
-            };
+            // The first response is definitive, but a redirect with a
+            // pending hop is not a completed fetch. Never replay the first
+            // request or expose its intermediate body to the caller.
+            let incomplete = || error(502, "请求未完成，未继续跟随重定向");
             if run.stop.is_cancelled() {
-                break (res, head);
+                return Err(incomplete());
             }
-            addresses = resolved.map_err(|_| error(400, "域名解析超时"))??;
-            if !fetch_ready(run, job).await? {
-                break (res, head);
+            let next = net::redirect(&url, loc, secret, hops, &mut v, res.status)?;
+            addresses = tokio::select! {
+                biased;
+                _ = run.stop.cancelled() => return Err(incomplete()),
+                result = tokio::time::timeout_at(deadline, net::destinations(&*port.transport, &next)) =>
+                    result.ok().and_then(Result::ok).ok_or_else(incomplete)?,
+            };
+            match fetch_ready(run, job).await {
+                Ok(true) => {}
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+                _ => return Err(incomplete()),
             }
             url = next;
             hops += 1;

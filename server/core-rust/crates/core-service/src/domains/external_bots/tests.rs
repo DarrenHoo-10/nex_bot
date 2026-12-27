@@ -554,12 +554,17 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
         cancel_in_dns: bool,
         fail_dns: bool,
         redirect: bool,
+        revoke: Option<Box<dyn Fn() -> Pending<'static, ()> + Send + Sync>>,
     }
     impl net::Transport for Stopping {
         fn resolve<'a>(&'a self, _: &'a str) -> Pending<'a, Vec<std::net::IpAddr>> {
             Box::pin(async move {
                 assert!(!self.stop.is_cancelled());
-                if self.redirect && self.calls.load(Ordering::SeqCst) > 0 {
+                if let Some(revoke) = &self.revoke {
+                    if self.calls.load(Ordering::SeqCst) == usize::from(self.redirect) {
+                        revoke().await?;
+                    }
+                } else if self.redirect && self.calls.load(Ordering::SeqCst) > 0 {
                     // The first HTTP response has arrived. A shutdown during
                     // the next DNS lookup must preserve that response.
                     self.stop.cancel();
@@ -603,8 +608,15 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
             })
         }
     }
-    for (fetch, redirect) in [(false, false), (true, false), (true, true)] {
+    for (fetch, redirect, revoke) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
         isolated(move |db| async move {
+            let db = Arc::new(db);
             let store = db.store().await;
             let actor = Principal::ExternalBot("b".into());
             let ctx = context(db.wid, actor.clone()).await;
@@ -626,7 +638,16 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                 let stop = CancellationToken::new();
                 let state=AppState::new(CancellationToken::new(),Config{core_id:"fixture".into(),now:SystemTime::now},store.clone(),Arc::new(Owner(db.wid,actor.clone())))
                     .with_service(VaultKey::from_root(&[9;32],None).unwrap())
-                    .with_service(External{reader:Box::new(Fake{connected:true}),port:Box::new(Fake{connected:true}),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1,fail_dns,redirect}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
+                    .with_service(External{reader:Box::new(Fake{connected:true}),port:Box::new(Fake{connected:true}),transport:Box::new(Stopping{stop:stop.clone(),calls:calls.clone(),cancel_in_dns:stage==1,fail_dns,redirect,revoke: if revoke && stage==2 {
+                        let args=(db.clone(),store.clone(),ctx.clone(),fence.clone());
+                        Some(Box::new(move || {
+                            let (db,store,ctx,fence)=args.clone();
+                            Box::pin(async move {
+                                db.seed(&store,&ctx,&fence,"UPDATE app.external_bots SET wake_url=NULL").await;
+                                Ok(())
+                            })
+                        }))
+                    }else{None}}),origin:"https://test.example".into(),groups:None,signals:Signals::default()});
                 if stage==0 {
                     let ext=state.service::<External>().unwrap();
                     let owner=context(db.wid,Principal::User("local-owner".into())).await;
@@ -641,17 +662,28 @@ async fn stop_releases_unsent_work_and_drains_only_started_transports() {
                     stop.cancel();
                 }
                 worker(jobs::Run{state,context:context(db.wid,Principal::Job(WAKE.into())).await,fence:fence.clone(),stop:stop.clone(),phase:jobs::Phase::Tick}).await.unwrap();
-                assert!(stop.is_cancelled());
+                assert_eq!(stop.is_cancelled(),!revoke || stage<2);
                 let row:(String,i32,bool)=sqlx::query_as(
                     "SELECT o.state,o.attempts,x.result IS NOT NULL FROM app.outbox o JOIN app.external_wakes x ON x.wid=o.wid AND x.id=o.payload_ref WHERE o.kind=$1"
                 ).bind(WAKE).fetch_one(&db.admin).await.unwrap();
-                assert_eq!(calls.load(Ordering::SeqCst),usize::from(stage==2));
-                assert_eq!(row,if stage==2{("sent".into(),1,true)}else{("ready".into(),0,false)});
+                assert_eq!(calls.load(Ordering::SeqCst),usize::from(stage==2 && (!revoke || redirect)));
+                assert_eq!(row,if stage==2{(if redirect || revoke {"failed"}else{"sent"}.into(),1,true)}else{("ready".into(),0,false)});
                 if fetch && stage==2 {
                     let result:Value=sqlx::query_scalar("SELECT result FROM app.external_wakes WHERE kind='fetch'")
                         .fetch_one(&db.admin).await.unwrap();
+                    if revoke && !redirect {
+                        assert_eq!(result["error"]["status"],403);
+                        assert!(result.get("unknown").is_none());
+                        continue;
+                    }
+                    if redirect {
+                        assert_eq!(result["error"]["status"],502);
+                        assert!(result["error"]["message"].as_str().unwrap().contains("未完成"));
+                        assert!(result.get("response").is_none() && result.get("unknown").is_none());
+                        continue;
+                    }
                     let body:Value=serde_json::from_str(&key.decrypt(result["response"].as_str().unwrap()).unwrap()).unwrap();
-                    assert_eq!(body["status"],if redirect {302}else{200});
+                    assert_eq!(body["status"],200);
                     assert_eq!(body["url"],"https://fixture.example/text");
                     assert_eq!(body["text"],"done");
                 }

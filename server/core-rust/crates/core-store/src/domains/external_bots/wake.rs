@@ -333,6 +333,8 @@ impl PgWrite {
         let cancelled = job.kind == "hold" && self.clear_unsent_hold(&a.payload_ref).await?;
         let value = if cancelled {
             json!({"ok":false,"detail":"唤醒已取消","online":false})
+        } else if job.kind == "fetch" {
+            json!({"error":{"status":403,"message":"无权访问"}})
         } else {
             json!({"stale":true})
         };

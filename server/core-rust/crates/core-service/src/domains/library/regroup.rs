@@ -372,14 +372,12 @@ pub(super) async fn regroup(
             }
             let first = first.to_owned();
             tx.library_load_project(&*svc.memory, inv, &first).await?;
-            tx.library_memory(
-                inv,
-                &*svc.memory,
-                "project-update",
-                &json!({"key":feed::project(&first),"name":name}),
-                at,
-            )
-            .await?;
+            let updated = tx
+                .library_project_update(inv, &*svc.memory, &first, &json!({"name":name}), at)
+                .await?;
+            flight
+                .merge_books
+                .insert(updated.id.clone(), merge_stamp(&updated));
             tx.library_save_flight(None, &flight).await?;
             return Ok(true);
         }
@@ -683,11 +681,17 @@ async fn merge_step(
         .library_merge(inv, &*svc.memory, from, to, Some(moved), at)
         .await;
     match tx.end_item(result).await? {
-        Ok(()) => {
+        Ok(Some((source, target))) => {
+            for book in [source, target] {
+                flight
+                    .merge_books
+                    .insert(book.id.clone(), merge_stamp(&book));
+            }
             flight.merge = None;
             flight.merge_after.clear();
             Ok(true)
         }
+        Ok(None) => Err(CoreError::Conflict),
         Err(CoreError::Busy | CoreError::Timeout) => Ok(false),
         Err(error) => Err(error),
     }

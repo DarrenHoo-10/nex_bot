@@ -17,6 +17,8 @@ use core_domain::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 mod catalog;
+mod checks;
+pub use checks::dependency_stamp;
 mod commands;
 mod embedding;
 mod index;
@@ -70,14 +72,18 @@ impl<M: Send> PgTx<M> {
         let page = book.pages.pop().ok_or(CoreError::Invalid)?;
         Ok(Some(IndexView::document(book, page, reader)))
     }
+    pub async fn library_compose_current(&mut self, version: i64) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_settings WHERE wid=$1 AND id=1 AND compose_enabled AND version=$2)")
+            .bind(self.context().wid()).bind(version).fetch_one(self.connection()).await.map_err(db_error)
+    }
     pub async fn library_compose_enabled(&mut self) -> Result<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_settings WHERE wid=$1 AND id=1 AND compose_enabled)")
             .bind(self.context().wid()).fetch_one(self.connection()).await.map_err(db_error)
     }
     /// Bind the repeatable-read plan to the same workspace and privacy
     /// revision. Recheck under the workflow lock before any use of it.
-    pub async fn library_job_revision(&mut self) -> Result<(uuid::Uuid, i64, i64)> {
-        sqlx::query_as("SELECT boot_id,revision,privacy_epoch FROM app.sync_head WHERE wid=$1")
+    pub async fn library_job_revision(&mut self) -> Result<(uuid::Uuid, i64)> {
+        sqlx::query_as("SELECT boot_id,privacy_epoch FROM app.sync_head WHERE wid=$1")
             .bind(self.context().wid())
             .fetch_one(self.connection())
             .await
@@ -89,6 +95,16 @@ impl<M: Send> PgTx<M> {
             return Err(CoreError::Invalid);
         }
         let mut inv = self.load_inventory(input, None).await?;
+        self.library_retired_names(&mut inv).await?;
+        inv.unloaded_projects = inv
+            .books
+            .iter()
+            .filter(|b| core_domain::domains::library::projects::visible(&inv, b))
+            .filter_map(|b| b.project_key.clone())
+            .collect();
+        Ok(inv)
+    }
+    pub async fn library_retired_names(&mut self, inv: &mut Inventory) -> Result<()> {
         if sqlx::query_scalar::<_, bool>("SELECT to_regclass('app.memory_documents') IS NOT NULL")
             .fetch_one(self.connection())
             .await
@@ -115,13 +131,7 @@ impl<M: Send> PgTx<M> {
                 }
             }
         }
-        inv.unloaded_projects = inv
-            .books
-            .iter()
-            .filter(|b| core_domain::domains::library::projects::visible(&inv, b))
-            .filter_map(|b| b.project_key.clone())
-            .collect();
-        Ok(inv)
+        Ok(())
     }
     pub async fn library_load_project(
         &mut self,
@@ -349,7 +359,9 @@ impl PgWrite {
             chapter["readingSource"]
                 .as_str()
                 .or_else(|| sources.get(string(&chapter["id"])).and_then(|v| v.as_str()))
-                .filter(|v| v.starts_with("document:") || v.starts_with("note:"))
+                .filter(|v| {
+                    v.starts_with("document:") || v.starts_with("note:") || v.starts_with("memory:")
+                })
                 .map(str::to_owned)
         };
         if let Some(rev) = body.get("initialize") {
@@ -421,7 +433,7 @@ impl PgWrite {
         if let Some(saved) = save {
             sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,source_ref) VALUES($1,$2,$3,$4,$5,$6,$7)
              ON CONFLICT(wid,chapter_id) DO UPDATE SET source_ref=coalesce($7,library_reading.source_ref),saved=$4,seen_revision=coalesce($5,library_reading.seen_revision),seen_blocks=coalesce($6,library_reading.seen_blocks)")
-                .bind(wid).bind(chapter).bind(page.map_or("memory",|(b,_)|string(b))).bind(saved).bind(revision).bind(blocks).bind(id.as_str().filter(|s|s.starts_with("note:")||s.starts_with("document:"))).execute(self.connection()).await.map_err(db_error)?;
+                .bind(wid).bind(chapter).bind(page.map_or("memory",|(b,_)|string(b))).bind(saved).bind(revision).bind(blocks).bind(id.as_str().filter(|s|s.starts_with("note:")||s.starts_with("document:")||s.starts_with("memory:"))).execute(self.connection()).await.map_err(db_error)?;
         } else {
             sqlx::query("UPDATE app.library_reading SET seen_revision=$3,seen_blocks=$4 WHERE wid=$1 AND chapter_id=$2 AND seen_revision IS DISTINCT FROM $3").bind(wid).bind(chapter).bind(revision).bind(blocks).execute(self.connection()).await.map_err(db_error)?;
         }

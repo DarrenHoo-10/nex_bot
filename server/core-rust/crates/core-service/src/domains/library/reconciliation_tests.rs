@@ -407,3 +407,68 @@ async fn malformed_accepted_results_are_terminal_for_drafts_and_matters() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn active_workspace_completes_matters_and_chapters_but_discards_changed_inputs() {
+    isolated(|db|async move {
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.library_settings VALUES(app.current_wid(),1,false,true,0);
+          INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+          VALUES(app.current_wid(),'repo','w','local-owner','repo','事项 · repo','','workspace','active',1,1,1,'repo')").await;
+        let m=Memory::default();
+        m.0.lock().unwrap().push(("repo".into(),Page{id:"index".into(),slug:"index".into(),version:1,title:"目录".into(),content:"目录".into(),..Default::default()}));
+        let model=Model::default();
+        let run=||Run{state:command_tests::app(db.wid,store.clone(),&m).with_service(Workers(Box::new(model.clone()))),
+            context:ctx.clone(),fence:fence.clone(),phase:Phase::Recover,stop:CancellationToken::new()};
+        let chapter=JOBS.iter().find(|j|j.name=="library.drafts").unwrap().run;
+        let tick=async {
+            let mut interval=tokio::time::interval(Duration::from_millis(100));
+            for i in 0..600 {
+                interval.tick().await;
+                if i%20==0 {store.renew(&ctx,&fence).await.unwrap()}
+                db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET revision=revision+1 WHERE wid=app.current_wid()").await;
+            }
+            interval.tick().await;
+        };
+        let work=async{
+            for stage in 0..4 {
+                let mut read=store.read(&ctx).await.unwrap();
+                let revision=read.library_job_revision().await.unwrap();
+                let plan=read.library_projects(&m).await.unwrap();
+                drop(read);
+                match stage {
+                    0=>m.0.lock().unwrap()[0].1.version+=1,
+                    1=>db.seed(&store,&ctx,&fence,"UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1").await,
+                    3=>{
+                        *model.ready.lock().unwrap()=Some(json!({"pages":[synthetic_page(1)]}));
+                        db.seed(&store,&ctx,&fence,"UPDATE app.matter_state SET next_at=0").await;
+                    }
+                    _=>{}
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                worker::matters_write(run(),revision,plan).await.unwrap();
+                assert_eq!(model.inbox.load(Ordering::SeqCst),usize::from(stage>=2));
+            }
+            let pages:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(pages,1);
+            m.6.lock().unwrap().materials=topics().into_iter().take(1).collect();
+            for reply in [None,Some(json!({"sections":[{"paragraphs":[{"text":"合成草稿","refs":[1,2]}]}]})),Some(json!({"supported":true}))] {
+                *model.ready.lock().unwrap()=reply;
+                db.seed(&store,&ctx,&fence,"UPDATE app.library_drafts SET next_at=0").await;
+                let mut hold=store.write(&ctx,&fence).await.unwrap();
+                hold.lock_workflow().await.unwrap();
+                let release=async{tokio::time::sleep(Duration::from_millis(125)).await; hold.commit().await.unwrap()};
+                let (_,done)=tokio::join!(release,chapter(run()));
+                done.unwrap();
+            }
+            let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_drafts WHERE ciphertext IS NOT NULL").fetch_one(&db.admin).await.unwrap();
+            assert_eq!(count,1);
+        };
+        tokio::join!(tick,work);
+        let revision:i64=sqlx::query_scalar("SELECT revision FROM app.sync_head").fetch_one(&db.admin).await.unwrap();
+        assert!(revision>=600);
+    }).await
+}

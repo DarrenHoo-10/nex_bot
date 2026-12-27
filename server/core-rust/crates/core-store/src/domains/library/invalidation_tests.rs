@@ -454,3 +454,35 @@ async fn deleted_matter_keeps_only_a_name_reservation_until_content_erasure() {
         assert_eq!(count,0);
     }).await
 }
+
+#[tokio::test]
+async fn forget_topic_and_memory_and_invalidate_both_catalog_books() {
+    isolated(|db| async move {
+        let ctx=context(db.wid).await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE app.assistant_memories(wid uuid,id text,status text,content text);
+            CREATE TABLE app.assistant_topics(wid uuid,topic_id text);
+            SELECT control.protect(t),control.guard(t) FROM unnest(ARRAY['app.assistant_memories','app.assistant_topics']::regclass[]) t;
+            SELECT control.attach_library_sources();
+            SELECT control.provision(wid,login,purpose) FROM control.principal WHERE purpose='runtime';").execute(&db.admin).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.assistant_memories VALUES(app.current_wid(),'a','active','text'),(app.current_wid(),'b','active','text');
+            INSERT INTO app.assistant_topics VALUES(app.current_wid(),'t');
+            INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,source_ref) VALUES
+             (app.current_wid(),'memory:a','memory',true,NULL),(app.current_wid(),'saved','memory',true,'memory:b'),
+             (app.current_wid(),'topic','memory',true,'memory:t'),(app.current_wid(),'live','memory',true,'memory:c');
+            DELETE FROM app.assistant_topics;
+            DELETE FROM app.assistant_memories WHERE id='a';
+            UPDATE app.assistant_memories SET status='deleted',content='';
+            INSERT INTO app.library_page_catalog VALUES(app.current_wid(),'p','a','workspace',1,'{}');
+            INSERT INTO app.library_command_receipts SELECT app.current_wid(),repeat(k,64),repeat('0',64),1 FROM unnest(ARRAY['a','b','c']) k;
+            INSERT INTO app.library_command_results SELECT wid,receipt,'data' FROM app.library_command_receipts;
+            INSERT INTO app.library_command_refs SELECT wid,receipt,left(receipt,1),'' FROM app.library_command_receipts;
+            UPDATE app.library_page_catalog SET book_id='b'").await;
+        let rows:Vec<String>=sqlx::query_scalar("SELECT chapter_id FROM app.library_reading").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(rows,["live"]);
+        let books:Vec<String>=sqlx::query_scalar("SELECT left(receipt,1) FROM app.library_command_results").fetch_all(&db.admin).await.unwrap();
+        assert_eq!(books,["c"]);
+    }).await;
+}

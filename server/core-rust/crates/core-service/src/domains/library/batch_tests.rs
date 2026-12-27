@@ -221,9 +221,10 @@ async fn automatic_merge_keeps_history_until_the_last_locked_page_moves() {
         db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
             INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
             INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
-            SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['atlas','atlas-copy','other']) k").await;
+            SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY['atlas','atlas-copy','atlas-bak','other']) k;
+            UPDATE app.kb_books SET index_document_id='atlas-0' WHERE id='atlas'").await;
         let m = Memory::default();
-        for (key,count) in [("atlas",7),("atlas-copy",6),("other",1)] {
+        for (key,count) in [("atlas",7),("atlas-copy",6),("atlas-bak",1),("other",1)] {
             m.0.lock().unwrap().extend((0..count).map(|i|(key.into(),Page {
                 id:format!("{key}-{i}"),version:1,slug:format!("item-{i}"),
                 title:format!("测试{i}"),content:"示例".into(),..Default::default()
@@ -231,13 +232,15 @@ async fn automatic_merge_keeps_history_until_the_last_locked_page_moves() {
         }
         m.6.lock().unwrap().blocked_moves.extend((0..3).map(|i|format!("atlas-copy-{i}")));
         let model = Model::default();
-        *model.ready.lock().unwrap() = Some(json!({"items":[],"projects":[{"name":"atlas","keys":["atlas","atlas-copy","other"]}]}));
+        model.pending.store(true,Ordering::SeqCst);
+        *model.ready.lock().unwrap() = Some(json!({"items":[],"projects":[{"name":"atlas-main","keys":["atlas","atlas-copy","atlas-bak","other"]}]}));
         let workers = Workers(Box::new(model.clone()));
         let svc = command_tests::app(db.wid,store.clone(),&m).service::<Services>().unwrap();
-        for pass in 0..4 {
-            if pass == 2 {
+        for pass in 0..7 {
+            if pass==1 {model.pending.store(false,Ordering::SeqCst);}
+            if pass == 3 {
                 m.6.lock().unwrap().blocked_moves.retain(|id| id=="atlas-copy-0");
-            } else if pass == 3 {
+            } else if pass == 4 {
                 m.6.lock().unwrap().blocked_moves.clear();
             }
             let mut tx = store.write(&ctx,&fence).await.unwrap();
@@ -250,11 +253,13 @@ async fn automatic_merge_keeps_history_until_the_last_locked_page_moves() {
                 "SELECT (SELECT count(*) FROM app.matter_pages WHERE project_key='atlas'),
                     (SELECT count(*) FROM app.matter_aliases WHERE target='atlas')"
             ).fetch_one(&db.admin).await.unwrap();
-            assert_eq!(moved,[0,3,5,6][pass as usize]);
-            assert_eq!(aliases,i64::from(pass==3));
+            assert_eq!(moved,[0,0,3,5,6,7,7][pass as usize],"pass {pass}");
+            assert_eq!(aliases,[0,0,0,0,1,2,2][pass as usize],"pass {pass}");
         }
+        let title:String=sqlx::query_scalar("SELECT title FROM app.kb_books WHERE project_key='atlas'").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(title,"事项 · atlas-main");
         let writes = m.1.lock().unwrap();
-        assert_eq!(writes.len(),1);
+        assert_eq!(writes.len(),2);
         let docs = array(&writes[0][1]["documents"]);
         assert_eq!(docs.len(),6);
         for i in 0..6 {
@@ -555,4 +560,28 @@ async fn twenty_thousand_project_pages_only_load_the_selected_book_in_the_writer
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key='repo'").fetch_one(&db.admin).await.unwrap();
         assert_eq!(count,208);
     }).await;
+}
+
+#[tokio::test]
+async fn loose_turn_ranking_uses_only_the_reader() {
+    isolated(|db|async move{
+        let ctx=trusted(db.wid,"JOB","/recovery").await;
+        let store=db.store().await;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+            VALUES(app.current_wid(),'repo','w','local-owner','repo','事项 · repo','','workspace','active',1,1,1,'repo');
+            INSERT INTO app.matter_pages VALUES(app.current_wid(),'id','repo','[]','',false,1,'[]','[]',1,'{}',1)").await;
+        let m=Memory::default();
+        m.6.lock().unwrap().require_read_search=true;
+        let query=prompts::turn_query(&json!({"prompt":"采用试验数据"}));
+        m.0.lock().unwrap().push(("repo".into(),Page{id:"id".into(),slug:"item".into(),version:1,title:"试验".into(),content:query,..Default::default()}));
+        let model=Model{loose:true,..Default::default()};
+        model.pending.store(true,Ordering::SeqCst);
+        let state=command_tests::app(db.wid,store.clone(),&m).with_service(Workers(Box::new(model.clone())));
+        let scheduler=JOBS.iter().find(|j|j.name=="library.matters").unwrap().run;
+        scheduler(Run{state,context:ctx,fence,phase:Phase::Tick,stop:CancellationToken::new()}).await.unwrap();
+        assert_eq!(model.inbox.load(Ordering::SeqCst),1);
+        assert_eq!(m.6.lock().unwrap().page_rows,1);
+    }).await
 }

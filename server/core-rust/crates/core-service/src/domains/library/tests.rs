@@ -127,6 +127,7 @@ struct IndexFixture {
     blocked_moves: std::collections::HashSet<String>,
     reject_merge: bool,
     locked_members: Option<Vec<(String, i64)>>,
+    require_read_search: bool,
 }
 
 #[derive(Default, Clone)]
@@ -236,6 +237,9 @@ impl<T: Send> Sources<T> for Memory {
         ids: &'a [String],
     ) -> Reply<'a, Vec<String>> {
         Box::pin(async move {
+            if self.6.lock().unwrap().require_read_search {
+                assert_eq!(std::any::type_name::<T>(), std::any::type_name::<PgRead>());
+            }
             Ok(self
                 .0
                 .lock()
@@ -808,6 +812,7 @@ async fn library_owner_http_and_conflicting_edits() {
 #[derive(Default, Clone)]
 struct Model {
     saved: Arc<std::sync::Mutex<String>>,
+    loose: bool,
     offline: Arc<std::sync::atomic::AtomicBool>,
     invalid: Arc<std::sync::atomic::AtomicBool>,
     second: Arc<std::sync::atomic::AtomicBool>,
@@ -937,7 +942,11 @@ impl work::Organizer<PgWrite> for Model {
                 turns.push(json!({"turnId":"u","ref":"cli:d:e:s:u","at":124,"speaker":"user","prompt":"另一轮"}));
             }
             Ok((c.covered.0 == 0).then(|| work::Batch {
-                project: c.key.clone(),
+                project: if self.loose {
+                    String::new()
+                } else {
+                    c.key.clone()
+                },
                 turns,
             }))
         })

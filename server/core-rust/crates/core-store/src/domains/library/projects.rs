@@ -203,8 +203,9 @@ impl PgWrite {
         into: &str,
         previous: Option<&[String]>,
         at: i64,
-    ) -> Result<()> {
+    ) -> Result<Option<(Book, Book)>> {
         let existing = book_for(inv, key);
+        let mut changed = None;
         let wid = self.context().wid();
         let mut docs: Vec<String> = vec![];
         if let Some(b) = existing {
@@ -221,7 +222,8 @@ impl PgWrite {
                 if docs.len() > 1 {
                     return Err(CoreError::Invalid);
                 }
-                self.move_pages(inv, mem, b, &mut target, &docs, at).await?;
+                let source = self.move_pages(inv, mem, b, &mut target, &docs, at).await?;
+                changed = Some((source, target.clone()));
                 docs.extend(
                     previous
                         .iter()
@@ -254,7 +256,39 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         sqlx::query("INSERT INTO app.matter_aliases(wid,project_key,target) VALUES($1,$2,$3) ON CONFLICT(wid,project_key) DO UPDATE SET target=$3").bind(wid).bind(key).bind(into).execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        Ok(changed)
+    }
+    pub async fn library_project_update(
+        &mut self,
+        inv: &Inventory,
+        mem: &dyn MemoryWrite<Self>,
+        key: &str,
+        body: &Value,
+        at: i64,
+    ) -> Result<Book> {
+        let b = self.project_book(inv, key, key, mem, at).await?;
+        let name = if body.get("name").is_some() {
+            text(&body["name"], 24)?
+        } else {
+            b.title.trim_start_matches("事项 · ")
+        };
+        let mut data = json!({"book":b.id,"title":format!("事项 · {name}")});
+        if let Some(cover) = body.get("cover") {
+            data["cover"] = cover.clone()
+        }
+        let mut next = b.clone();
+        let i = edit_page(
+            &mut next,
+            &inv.books,
+            "update-book",
+            &data,
+            "owner",
+            at,
+            mem,
+        )?;
+        self.put_page(&next, i, mem, "owner", at).await?;
+        self.persist_book(&next, at).await?;
+        Ok(next)
     }
     pub async fn library_memory(
         &mut self,
@@ -279,28 +313,7 @@ impl PgWrite {
             let existing = book_for(inv, key);
             match op {
                 "project-update" => {
-                    let b = self.project_book(inv, key, key, mem, at).await?;
-                    let name = if body.get("name").is_some() {
-                        text(&body["name"], 24)?
-                    } else {
-                        b.title.trim_start_matches("事项 · ")
-                    };
-                    let mut data = json!({"book":b.id,"title":format!("事项 · {name}")});
-                    if let Some(cover) = body.get("cover") {
-                        data["cover"] = cover.clone()
-                    }
-                    let mut next = b.clone();
-                    let i = edit_page(
-                        &mut next,
-                        &inv.books,
-                        "update-book",
-                        &data,
-                        "owner",
-                        at,
-                        mem,
-                    )?;
-                    self.put_page(&next, i, mem, "owner", at).await?;
-                    self.persist_book(&next, at).await?;
+                    self.library_project_update(inv, mem, key, body, at).await?;
                 }
                 "project-delete" => {
                     if let Some(b) = existing {

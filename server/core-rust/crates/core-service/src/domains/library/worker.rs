@@ -439,14 +439,30 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
     if !inv.compose || !inv.source.enabled {
         return Ok(None);
     }
-    drop(read);
     let w = r.state.service::<Workers>()?;
     let s = inv.render(&*svc.memory);
+    let inputs = s
+        .chapters
+        .iter()
+        .filter(|c| eligible(c, &*svc.memory))
+        .map(|c| (&c.id, dependencies(c, string(&c.material["composeBot"]))))
+        .collect::<HashMap<_, _>>();
+    let keys = inputs.values().flatten().cloned().collect::<Vec<_>>();
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let prior = read.library_dependency_versions(&keys).await?;
+    drop(read);
     let mut tx = store.write(&r.context, &r.fence).await?;
     tx.library_lock().await?;
     if tx.library_job_revision().await? != revision || !tx.library_idle().await? {
         return Ok(None);
     }
+    let live = svc.memory.catalog(&mut tx).await?;
+    if !same_owner(&inv.source, &live) || !tx.library_compose_current(inv.settings_version).await? {
+        return Ok(None);
+    }
+    let versions = tx.library_dependency_versions(&keys).await?;
     let at = now(&r.state)?;
     let mut per_bot = HashMap::new();
     let mut model_busy = false;
@@ -464,6 +480,13 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
     for c in chapters {
         if r.stop.is_cancelled() || tx.batch_full() {
             break;
+        }
+        if inputs[&c.id]
+            .iter()
+            .any(|key| prior.get(key) != versions.get(key))
+        {
+            last = &c.id;
+            continue;
         }
         let bot = string(&c.material["composeBot"]);
         let organized = w.0.organized(&format!("library:{bot}"));
@@ -563,6 +586,20 @@ fn matters_next(again: bool) -> Option<Instant> {
     Some(Instant::now() + Duration::from_secs(if again { 5 } else { 30 }))
 }
 
+fn same_owner(plan: &Snapshot, live: &Snapshot) -> bool {
+    live.workspace == plan.workspace
+        && live.owner_user_id == plan.owner_user_id
+        && live.enabled == plan.enabled
+        && !live.finance_session
+}
+
+#[derive(Default)]
+struct Preparation {
+    changed: HashSet<String>,
+    loose: Option<(String, HashSet<String>)>,
+    request: Option<(String, Batch)>,
+}
+
 async fn matters_job(r: Run) -> Result<Option<Instant>> {
     let svc = r.state.service::<Services>()?;
     let store = r.state.store()?;
@@ -574,8 +611,32 @@ async fn matters_job(r: Run) -> Result<Option<Instant>> {
 }
 pub(super) async fn matters_write(
     r: Run,
-    revision: (uuid::Uuid, i64, i64),
+    revision: (uuid::Uuid, i64),
     mut inv: Inventory,
+) -> Result<Option<Instant>> {
+    let mut prep = Preparation::default();
+    let next = matters_pass(&r, revision, &mut inv, &mut prep).await?;
+    let Some((stamp, batch)) = prep.request.take() else {
+        return Ok(next);
+    };
+    // No writer is held across the lexical searches. The second pass reads
+    // D25 again and must see the identical sanitized turns and folder.
+    let svc = r.state.service::<Services>()?;
+    let mut read = r.state.store()?.read(&r.context).await?;
+    if read.library_job_revision().await? != revision {
+        return Ok(matters_next(true));
+    }
+    let mut fresh = read.library_projects(&*svc.reader).await?;
+    let ids = loose_candidates(&mut read, &svc, &mut fresh, &batch).await?;
+    drop(read);
+    prep.loose = Some((stamp, ids));
+    matters_pass(&r, revision, &mut fresh, &mut prep).await
+}
+async fn matters_pass(
+    r: &Run,
+    revision: (uuid::Uuid, i64),
+    inv: &mut Inventory,
+    prep: &mut Preparation,
 ) -> Result<Option<Instant>> {
     let store = r.state.store()?;
     let svc = r.state.service::<Services>()?;
@@ -589,13 +650,23 @@ pub(super) async fn matters_write(
     if tx.library_job_revision().await? != revision {
         return Ok(matters_next(true));
     }
+    let live = svc.memory.catalog(&mut tx).await?;
+    if !same_owner(&inv.source, &live) {
+        return Ok(matters_next(true));
+    }
+    prep.changed = tx.library_changed_projects(inv, &live).await?;
+    inv.source.retired_pages = live.retired_pages;
+    inv.retired_loose.clear();
+    tx.library_retired_names(inv).await?;
     let mut again = tx.library_gc(at).await?;
     if !inv.source.enabled {
         tx.commit().await?;
         return Ok(matters_next(again));
     }
     if tx.batch_full()
-        || super::regroup::regroup(&mut tx, &svc, &w, &mut inv, at).await?
+        || (prep.changed.is_empty()
+            && inv.source.folder_targets == live.folder_targets
+            && super::regroup::regroup(&mut tx, &svc, &w, inv, at).await?)
         || tx.batch_full()
     {
         tx.commit().await?;
@@ -646,7 +717,11 @@ pub(super) async fn matters_write(
                 if r.stop.is_cancelled() {
                     break 'jobs;
                 }
-                match organize(&mut tx, &svc, &w, &mut inv, &c, at, budget).await? {
+                if inv.source.folder_targets.get(&c.key) != live.folder_targets.get(&c.key) {
+                    again = true;
+                    break;
+                }
+                match organize(&mut tx, &svc, &w, inv, &c, (at, budget), prep).await? {
                     Outcome::Idle => break,
                     Outcome::Waiting(attempted) => {
                         budget -= attempted;
@@ -700,7 +775,7 @@ pub(super) async fn matters_write(
 /// project's bodies for a turn with no repository. Only the three best
 /// candidates per turn can participate in the existing round-robin.
 async fn loose_candidates(
-    tx: &mut PgWrite,
+    tx: &mut PgRead,
     svc: &Services,
     inv: &mut Inventory,
     batch: &Batch,
@@ -720,7 +795,7 @@ async fn loose_candidates(
     for turn in &batch.turns {
         let query = prompts::turn_query(turn);
         ids.extend(
-            svc.memory
+            svc.reader
                 .lexical_pages(tx, &query, &allowed)
                 .await?
                 .into_iter()
@@ -736,7 +811,7 @@ async fn loose_candidates(
         }
         for i in 0..book.pages.len() {
             if ids.contains(&book.pages[i].id) {
-                tx.library_load_pages(&*svc.memory, book, i..i + 1).await?;
+                tx.library_load_pages(&*svc.reader, book, i..i + 1).await?;
             }
         }
     }
@@ -753,8 +828,8 @@ async fn organize(
     w: &Workers,
     fresh: &mut Inventory,
     c: &Cursor,
-    at: i64,
-    budget: usize,
+    (at, budget): (i64, usize),
+    prep: &mut Preparation,
 ) -> Result<Outcome> {
     let mut flight = c.flight.clone().unwrap_or_default();
     let mut reply = None;
@@ -800,6 +875,9 @@ async fn organize(
         }
     }
     batch.end(c)?;
+    if prep.changed.contains(&batch.project) {
+        return Ok(Outcome::More);
+    }
     let fallback =
         flight.external && flight.result_hash.is_empty() && matches!(reply, Some(Answer::Failed));
     let result = if let Some(answer) = reply.filter(|_| !fallback) {
@@ -807,7 +885,31 @@ async fn organize(
     } else {
         let loose = batch.project.is_empty();
         let candidates = if loose {
-            Some(loose_candidates(tx, svc, fresh, &batch).await?)
+            let stamp = hash(
+                &json!([
+                    c.key,
+                    c.covered,
+                    c.retry,
+                    c.failures,
+                    source_hash(&c.bot, &batch)
+                ])
+                .to_string(),
+            );
+            let Some((prior, ids)) = &prep.loose else {
+                prep.request = Some((stamp, batch));
+                return Ok(Outcome::More);
+            };
+            if &stamp != prior
+                || fresh.books.iter().any(|b| {
+                    b.project_key
+                        .as_ref()
+                        .is_some_and(|k| prep.changed.contains(k))
+                        && b.pages.iter().any(|p| ids.contains(&p.id))
+                })
+            {
+                return Ok(Outcome::More);
+            }
+            Some(ids)
         } else {
             tx.library_load_project(&*svc.memory, fresh, &batch.project)
                 .await?;

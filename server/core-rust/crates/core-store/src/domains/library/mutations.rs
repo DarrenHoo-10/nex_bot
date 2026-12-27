@@ -141,9 +141,9 @@ impl PgWrite {
             .map(|b| b["id"].clone())
             .collect::<Vec<_>>();
         sqlx::query("WITH old AS (DELETE FROM app.library_reading WHERE wid=$1 AND book_id=$2 RETURNING saved,opened_at)
-         INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at)
-         SELECT $1,$3,$4,bool_or(saved),$5,$6,CASE WHEN max(opened_at) IS NOT NULL THEN $7 END,CASE WHEN max(opened_at) IS NOT NULL AND $7::text IS NOT NULL THEN 0 END,max(opened_at) FROM old HAVING count(*)>0")
-            .bind(self.context().wid()).bind(old).bind(chapter).bind(&b.id).bind(seen.then_some(rev)).bind(seen.then(||json!(ids).to_string())).bind(ids.first().and_then(Value::as_str)).execute(self.connection()).await.map_err(db_error)?;
+         INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,position_block,position_offset,opened_at,source_ref)
+         SELECT $1,$3,$4,bool_or(saved),$5,$6,CASE WHEN max(opened_at) IS NOT NULL THEN $7 END,CASE WHEN max(opened_at) IS NOT NULL AND $7::text IS NOT NULL THEN 0 END,max(opened_at),$8 FROM old HAVING count(*)>0")
+            .bind(self.context().wid()).bind(old).bind(chapter).bind(&b.id).bind(seen.then_some(rev)).bind(seen.then(||json!(ids).to_string())).bind(ids.first().and_then(Value::as_str)).bind(id).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn library_edit(

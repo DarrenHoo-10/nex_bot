@@ -119,6 +119,25 @@ BEGIN
   DELETE FROM app.library_drafts d USING app.library_inputs i, unnest(ids) k
     WHERE d.wid=w AND i.wid=w AND i.source=family||':'||k AND d.chapter_id=i.chapter_id
       AND NOT (k=ANY(coalesce(keep,'{}')));
+  IF family='memory' AND TG_TABLE_NAME IN ('assistant_memories','assistant_topics') THEN
+    IF TG_OP='DELETE' THEN
+      retired:=ids;
+    ELSIF TG_TABLE_NAME='assistant_memories' AND TG_OP='UPDATE' THEN
+      SELECT array_agg(id) INTO retired FROM lib_after
+        WHERE wid=w AND id=ANY(ids) AND (status<>'active' OR octet_length(content)=0);
+    END IF;
+    IF cardinality(retired)>0 THEN
+      DELETE FROM app.library_reading r USING unnest(retired) k
+        WHERE r.wid=w AND r.source_ref='memory:'||k;
+      -- Legacy rows predate source_ref. They can use the raw memory key
+      -- or the chapter key derived from it.
+      DELETE FROM app.library_reading r WHERE r.wid=w AND r.chapter_id IN (
+        SELECT 'memory:'||k FROM unnest(retired) k
+        UNION ALL SELECT left(encode(sha256(convert_to(
+          '["chapter",'||to_json('memory:'||k)::text||']','UTF8')),'hex'),32) FROM unnest(retired) k
+      );
+    END IF;
+  END IF;
   IF family NOT IN ('document','note') THEN RETURN NULL; END IF;
 
   DELETE FROM app.matter_vectors v USING unnest(ids) k
