@@ -39,12 +39,17 @@ impl BotInputs<PgWrite> for Inputs {
         unreachable!()
     }
     fn result<'a>(&'a self, _: &'a mut PgWrite, dispatch: &'a Value) -> InputRef<'a> {
-        assert!(
-            dispatch["result_text"]
-                .as_str()
-                .unwrap()
-                .contains("verified")
-        );
+        if dispatch["result_reason"] == "error" {
+            assert_eq!(dispatch["result_error"], "model failed");
+            assert_eq!(dispatch["result_text"], "");
+        } else {
+            assert!(
+                dispatch["result_text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("verified")
+            );
+        }
         Box::pin(async { Ok("review-task".into()) })
     }
 }
@@ -69,8 +74,8 @@ const BOT:&str="INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'l
  VALUES(app.current_wid(),'run','task','personal','local-owner','chat','b','rt',1,'inst','model',1,'model','active',1);
  INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,digest_version,status,created_at)
  VALUES(app.current_wid(),'call','task','run','personal','local-owner','chat','b','rt','entry','provider','cli.send','1','device','d','{}','{}',repeat('a',64),1,'executing',1);
- INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,after_turn,team_runs_json)
- VALUES(app.current_wid(),'dispatch','b','d:pi:w','work','running',10,1,1,0,'[]');
+ INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,after_turn,team_runs_json,account_bound)
+ VALUES(app.current_wid(),'dispatch','b','d:pi:w','work','running',10,1,1,0,'[]',true);
  INSERT INTO app.bot_cli_tool_records(wid,tool_call_id,task_id,bot_id,dispatch_id,session_key,tool_name,action,sent_at)
  VALUES(app.current_wid(),'call','task','b','dispatch','d:pi:w','cli.send','send',10);";
 
@@ -442,11 +447,49 @@ async fn replacement_during_collection_cannot_deliver_a_new_turn_or_transfer_to_
         assert_eq!(work.await,Err(CoreError::Busy));
         let mut tx=h.write_workflow(job,&call()).await.unwrap();
         assert!(!tx.team_finish_result(&Inputs,&plan,"verified",None).await.unwrap());
+        drop(tx);
+        db.seed(&h.0.store,job,&f,"UPDATE app.bot_cli_dispatches SET pending_result_due=1").await;
+        let mut tx=h.write_workflow(job,&call()).await.unwrap();
         let next=tx.team_due_result().await.unwrap().unwrap();
-        assert_eq!(next["turn"],2);
+        assert_eq!(next["turn"],1);
+        assert_eq!(next["observedTurn"],2);
         tx.commit().await.unwrap();
         db.seed(&h.0.store,job,&f,"UPDATE app.cli_agent_sessions SET account_id='other' WHERE key='d:pi:w'").await;
         let mut tx=h.write_workflow(job,&call()).await.unwrap();
         assert!(!tx.team_finish_result(&Inputs,&next,"verified",None).await.unwrap());
+    }).await;
+}
+
+#[tokio::test]
+async fn empty_error_turn_is_collected_even_after_another_turn_ends() {
+    isolated(|db|async move{
+        let (h,socket)=setup(&db,BOT).await;
+        let job=&h.0.job;
+        let f=job.claim(&h.0.store,&call()).await.unwrap();
+        db.seed(&h.0.store,job,&f,&format!("UPDATE app.bot_cli_dispatches SET prompt_hash='{}'",shots::prompt_hash("work"))).await;
+        let mut tx=h.write_workflow(job,&call()).await.unwrap();
+        tx.cli_connected("d",socket).await.unwrap();
+        let failure=json!({"type":"cli.turn","turn":1,"endedAt":100,"reason":"error","error":"model failed"});
+        h.commit_event(tx,("d",socket),KEY,&failure,("personal","local-owner")).await.unwrap();
+        end(&h,socket,2).await;
+        let mut tx=h.write_workflow(job,&call()).await.unwrap();
+        let plan=tx.team_due_result().await.unwrap().unwrap();
+        assert_eq!(plan["turn"],1);
+        tx.commit().await.unwrap();
+        let (frames,mut rx)=mpsc::channel(2);
+        h.0.test_frames.set(frames).unwrap();
+        let collect=h.collect_team_result(job,&f,&Inputs,&plan);
+        tokio::pin!(collect);
+        let (_,_,read)=tokio::select!{
+            r=&mut collect=>panic!("no read {r:?}"),
+            f=rx.recv()=>f.unwrap()
+        };
+        let mut incoming=IncomingFrames::new(Round::default());
+        let page=json!({"view":"conversation","more":false,"items":[{"kind":"user","text":"work"},
+            {"kind":"user","text":"later"},{"kind":"assistant","text":"unrelated","turnInfo":{"endedAt":200}}]});
+        h.receive_frame("d",socket,&mut incoming,&mut json!({"type":"cli.reply","opId":read["opId"],"ok":true,"result":page})).await.unwrap();
+        assert!(collect.await.unwrap());
+        let state:(String,i64,String)=sqlx::query_as("SELECT status,result_turn,result_reason FROM app.bot_cli_dispatches").fetch_one(&db.admin).await.unwrap();
+        assert_eq!(state,("reviewing".to_owned(),1,"error".to_owned()));
     }).await;
 }

@@ -642,14 +642,21 @@ impl PgWrite {
         }
         if verdict.is_empty() || verdict == "rework" {
             if !dispatch.is_empty() {
-                exec!(
+                // New assignment, follow-up and rework all start a new sent_at.
+                if exec!(
                     self,
-                    "UPDATE app.bot_cli_dispatches SET base_turn=$2,base_ended_at=$3,delivered_at=NULL,delivery_task_id=NULL,shots_tasks_json=CASE WHEN shots_off=1 OR shots_dir IS NULL OR shots_tasks_json::jsonb ? $4 THEN shots_tasks_json ELSE (shots_tasks_json::jsonb || jsonb_build_array($4::text))::text END WHERE wid=app.current_wid() AND id=$1",
+                    "UPDATE app.bot_cli_dispatches d SET base_turn=$2,base_ended_at=$3,delivered_at=NULL,delivery_task_id=NULL,
+                       account_id=x.account_id,account_bound=true,pending_result_turn=NULL,pending_result_end=NULL,
+                       pending_result_due=NULL,pending_result_sent=NULL,pending_result_reason=NULL,pending_result_error=NULL,
+                       shots_tasks_json=CASE WHEN shots_off=1 OR shots_dir IS NULL OR shots_tasks_json::jsonb ? $4 THEN shots_tasks_json ELSE (shots_tasks_json::jsonb || jsonb_build_array($4::text))::text END
+                     FROM app.cli_agent_sessions x WHERE d.wid=app.current_wid() AND d.id=$1 AND (x.wid,x.key)=(d.wid,d.session_key)",
                     &dispatch,
                     scope.base_turn,
                     scope.base_ended_at,
                     task
-                );
+                ) != 1 {
+                    return Err(CoreError::Conflict);
+                }
             }
             self.team_stage(cipher,json!({"id":format!("bot:{}",hash(&json!([bot,conversation,request]).to_string())),"op":"bot-send","sessionKey":session,"text":sender(s(&call,"name"),&prompt),"actor":format!("bot:{bot}"),"toolCallId":request,"dispatchId":dispatch,"sentAt":now}),now).await?;
             output["queued"] = true.into()
@@ -699,7 +706,7 @@ impl PgWrite {
         let now = self.team_time().await?;
         let mut d = one!(
             self,
-            "UPDATE app.bot_cli_dispatches d SET status='reviewing',send_uncertain=false,pending_result_due=NULL,pending_result_turn=NULL,pending_result_sent=NULL,pending_result_end=NULL,result_turn=$2,result_reason=coalesce($4,'end'),result_text=$5,result_at=$6,updated_at=$6,result_error=$7,checks_json=$8,git_changes_json=coalesce($9,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0 WHERE wid=app.current_wid() AND session_key=$1 AND sent_at=$3 AND status='running' AND after_turn<$2 AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
+            "UPDATE app.bot_cli_dispatches d SET status='reviewing',send_uncertain=false,pending_result_due=NULL,pending_result_turn=NULL,pending_result_sent=NULL,pending_result_end=NULL,pending_result_reason=NULL,pending_result_error=NULL,result_turn=$2,result_reason=coalesce($4,'end'),result_text=$5,result_at=$6,updated_at=$6,result_error=$7,checks_json=$8,git_changes_json=coalesce($9,git_changes_json),delivered_at=NULL,delivery_task_id=NULL,delivery_attempts=0 WHERE wid=app.current_wid() AND session_key=$1 AND sent_at=$3 AND status='running' AND after_turn<$2 AND NOT EXISTS(SELECT FROM app.cli_team_runs r WHERE r.wid=d.wid AND r.lead_key=d.session_key AND r.status IN ('active','paused') AND d.team_runs_json::jsonb @> jsonb_build_array(jsonb_build_object('id',r.id))) RETURNING to_jsonb(d)",
             session,
             turn,
             sent,

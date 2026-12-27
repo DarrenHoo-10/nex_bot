@@ -829,7 +829,8 @@ impl PgWrite {
                 self.team_batch(cipher, op, reply, uncertain, now).await?;
                 if op["mode"] == "steer"
                     && op["reviveAt"].is_i64()
-                    && (ok || uncertain)
+                    && ok
+                    && !uncertain
                     && reply["notExecuted"] != true
                     && !matches!(
                         s(reply, "status"),

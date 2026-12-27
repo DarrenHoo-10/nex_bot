@@ -105,7 +105,8 @@ impl PgWrite {
             WHERE w.wid=app.current_wid() AND w.session_key=ANY($1) AND w.status<>'stopped' AND r.status IN ('active','paused')
             ORDER BY w.id FOR UPDATE OF w",&keys);
         for w in &workers {
-            self.team_retire(cipher, w, now).await?;
+            self.team_stop_seat(cipher, w, false, "工人会话已删除", now)
+                .await?;
             self.team_notice(
                 cipher,
                 s(w, "run_id"),

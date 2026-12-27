@@ -81,6 +81,30 @@ impl PgWrite {
         }
         Ok(())
     }
+    /// Both a stop command and deletion of a single native session must
+    /// release the review gate in the same transaction as retiring the seat.
+    pub(super) async fn team_stop_seat(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        w: &V,
+        by_user: bool,
+        reason: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let worker = s(w, "id");
+        let gate = self.team_gate(worker).await?;
+        let open =
+            !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "failed" | "cancelled");
+        if open && (by_user || gate["implementer"] == worker) {
+            self.team_end_review(cipher, &gate, false, now).await?;
+        } else {
+            self.team_retire(cipher, w, now).await?;
+            if open {
+                self.team_review_error(cipher, &gate, reason, now).await?
+            }
+        }
+        Ok(open)
+    }
     pub(super) async fn team_stop(
         &mut self,
         cipher: &WorkspaceCipher,
@@ -104,19 +128,11 @@ impl PgWrite {
             return Ok(fail("审查工人已被替换"));
         }
         let worker = s(&w, "id");
-        let gate = self.team_gate(worker).await?;
         let task = self.team_task(worker).await?;
-        let open =
-            !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "failed" | "cancelled");
+        let open = self
+            .team_stop_seat(cipher, &w, by_user, reason, now)
+            .await?;
         let released = !open && w["status"] == "active" && task["status"] == "succeeded";
-        if open && (by_user || gate["implementer"] == worker) {
-            self.team_end_review(cipher, &gate, false, now).await?;
-        } else {
-            self.team_retire(cipher, &w, now).await?;
-            if open {
-                self.team_review_error(cipher, &gate, reason, now).await?
-            }
-        }
         Ok(success(
             format!(
                 "已停止 {name}（{reason}）。{}",

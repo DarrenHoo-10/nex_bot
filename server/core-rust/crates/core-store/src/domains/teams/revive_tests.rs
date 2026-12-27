@@ -95,6 +95,35 @@ case!(sweep_restores_worker_task_and_newest_dispatch, |tx, _c| {
     assert_eq!(st["dispatch"], json!(["running"]));
     assert!(st["settled"].is_null());
 });
+case!(archived_board_rejects_late_live_worker, |tx, _c| {
+    exec!(
+        tx,
+        "UPDATE app.cli_agent_workbench SET archived=1 WHERE wid=app.current_wid() AND id='child'"
+    );
+    assert!(!sweep(tx, &facts(LEAD, "running"), 5010).await?);
+    assert_eq!(status(tx).await?["worker"], "failed");
+});
+case!(
+    deleting_review_seats_advances_then_closes_the_gate,
+    |tx, c| {
+        exec!(
+            tx,
+            "UPDATE app.cli_team_workers SET status='active', session_key='dev:pi:'||id WHERE wid=app.current_wid()"
+        );
+        gate(tx, "impl", "reviewing", None).await?;
+        for (key, phase) in [("dev:pi:review", "needs_decision"), (KEY, "cancelled")] {
+            tx.team_lifecycle(
+                c,
+                "sessions/delete",
+                &json!({"deleted":true,"deletedKeys":[key]}),
+            )
+            .await?;
+            assert_eq!(tx.team_gate("w").await?["phase"], phase);
+            assert_eq!(tx.team_member("review").await?["status"], "stopped");
+        }
+        assert_eq!(tx.team_member("w").await?["status"], "stopped");
+    }
+);
 case!(sweep_waits_five_seconds, |tx, _c| {
     assert!(!sweep(tx, &facts(LEAD, "running"), 5009).await?);
     assert!(sweep(tx, &facts(LEAD, "waiting"), 5010).await?);
@@ -369,11 +398,15 @@ case!(reply_rejects_replaced_reviewer, |tx, c| {
     assert_eq!(st["answers"], 0);
     assert_eq!(st["worker"], "failed");
 });
-case!(unconfirmed_steer_revives_but_does_not_duplicate, |tx, c| {
-    let st = steer(tx, c, json!({"ok":false,"uncertain":true}), false).await?;
-    assert_eq!(st["worker"], "active");
-    assert_eq!(st["dispatch"], json!(["failed", "running"]));
-});
+case!(
+    unconfirmed_steer_keeps_failed_seat_and_assignment,
+    |tx, c| {
+        let st = steer(tx, c, json!({"ok":false,"uncertain":true}), false).await?;
+        assert_eq!(st["worker"], "failed");
+        assert_eq!(st["task"], "failed");
+        assert_eq!(st["dispatch"], json!(["failed"]));
+    }
+);
 case!(confirmed_steer_cannot_undo_midflight_stop, |tx, c| {
     let st = steer(tx, c, json!({"ok":true,"status":"confirmed"}), true).await?;
     assert_eq!(st["worker"], "stopped");
@@ -408,6 +441,8 @@ case!(offline_prefix_does_not_starve_an_online_worker, |tx, _c| {
     exec!(tx,"INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
        SELECT app.current_wid(),'p'||n,'r','extra'||n,'pi','dev','dev:pi:p'||n,'','full','failed',1,1 FROM generate_series(1,18)n");
     let mut f = facts(LEAD, "running");
+    exec!(tx,"INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
+        VALUES(app.current_wid(),'dev:pi:p18','dev','pi','p18','','/src','running',1,1,1)");
     let session = f.sessions.remove(KEY).unwrap();
     f.sessions.insert("dev:pi:p18".into(), session);
     assert!(!sweep(tx, &f, 9000).await?);

@@ -244,8 +244,9 @@ impl PgWrite {
               AND c.owner_user_id=b.owner_user_id AND r.owner_user_id=b.owner_user_id AND v.status='open'
               AND t.status='running' AND c.status='executing' AND r.status='active' AND r.run_no=t.run_generation
               AND NOT EXISTS(SELECT FROM app.task_runs n WHERE n.wid=r.wid AND n.task_id=r.task_id AND n.run_no>r.run_no)
-              AND (x.dispatch_id IS NULL OR d.status='running') FOR SHARE OF x,c,r,t,b,v",
-              s(op,"toolCallId"),s(op,"sessionKey"),s(session,"deviceId"));
+              AND (x.dispatch_id IS NULL OR d.status='running' AND d.account_bound
+                AND d.account_id IS NOT DISTINCT FROM $4) FOR SHARE OF x,c,r,t,b,v",
+              s(op,"toolCallId"),s(op,"sessionKey"),s(session,"deviceId"),session["accountId"].as_str());
         require(
             !row.is_null()
                 && op["actor"] == format!("bot:{}", s(&row, "bot"))

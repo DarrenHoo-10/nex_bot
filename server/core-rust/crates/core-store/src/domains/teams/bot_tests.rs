@@ -128,6 +128,8 @@ impl Runtime<PgWrite> for TestPorts {
     }
 }
 const SEED: &str = r#"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at,account_id)
+ VALUES(app.current_wid(),'dev:pi:lead','dev','pi','lead','','/src','idle',1,1,1,'first');
 INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'b','personal','local-owner','active','助手');
 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','b','local-owner','open');
@@ -825,4 +827,59 @@ async fn group_transfer_keeps_only_the_answer_revalidated_by_the_new_lead() {
         }
         tx.commit().await.unwrap();
     }).await;
+}
+
+#[tokio::test]
+async fn in_place_account_change_cannot_claim_an_earlier_dispatch() {
+    isolated(|db| async move {
+        let ctx = test_context(db.wid, Principal::Job("teams".into())).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let scope = BotScope {
+            bot: "b",
+            session: "dev:pi:lead",
+            conversation: "chat",
+            request: "call",
+            turn: 2,
+            base_turn: Some(2),
+            base_ended_at: None,
+            git_base: None,
+        };
+        let args = json!({"key":scope.session,"title":"UI","text":"implement"});
+        tx.team_bot_tool(&cipher, &LOCAL, &scope, &args)
+            .await
+            .unwrap();
+        let event = json!({"turn":3,"endedAt":4,"reason":"end"});
+        assert!(tx.cli_accept_end(scope.session, &event).await.unwrap());
+        tx.team_turn(&cipher, scope.session, &event).await.unwrap();
+        tx.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.cli_agent_sessions SET account_id='second' WHERE key='dev:pi:lead'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(tx.team_due_result().await.unwrap().is_none());
+        sqlx::query("UPDATE app.cli_agent_sessions SET account_id='first'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let plan = tx.team_due_result().await.unwrap().unwrap();
+        assert_eq!(plan["account"], "first");
+        sqlx::query("UPDATE app.cli_agent_sessions SET account_id='second'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        assert!(
+            !tx.team_finish_result(&LOCAL, &plan, "done", None)
+                .await
+                .unwrap()
+        );
+    })
+    .await;
 }

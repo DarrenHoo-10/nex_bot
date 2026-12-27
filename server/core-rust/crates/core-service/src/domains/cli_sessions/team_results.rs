@@ -85,7 +85,9 @@ impl Hub {
         }
         let key = string(plan, "key")?;
         let (device, reference) = split(key)?;
-        let turn = plan["turn"].as_i64().ok_or(CoreError::Invalid)?;
+        // A retry may be reading an earlier dispatch after a newer turn.
+        // Pin the current watermark for the entire device read.
+        let turn = plan["observedTurn"].as_i64().ok_or(CoreError::Invalid)?;
         let sent = plan["sent"].as_i64().ok_or(CoreError::Invalid)?;
         let source = {
             let links = self.links()?;
