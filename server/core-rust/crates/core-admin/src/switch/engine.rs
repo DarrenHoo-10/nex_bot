@@ -28,6 +28,13 @@ pub trait Platform {
     fn pg_backup(&mut self, dir: &Path, kind: &str, restore: bool) -> Result<String>;
     fn check_empty(&self, s: &State) -> Result<()>;
     fn retire_target(&self, s: &State) -> Result<()>;
+    fn stopped_inventory(
+        &self,
+        s: &mut State,
+        dir: &Path,
+        source: &backup::Inventory,
+    ) -> Result<backup::Inventory>;
+    fn returning(&self, s: &State, candidate: &Path) -> Result<Accounts>;
     fn prepare_pg(&mut self, s: &State) -> Result<()>;
     fn analyze(&mut self, s: &State, public: bool, remaining_ms: u64) -> Result<Analysis>;
     fn switch_pg(&mut self, s: &State, change: Change) -> Result<()>;
@@ -99,7 +106,7 @@ impl<T: Platform> Engine<'_, T> {
             Uuid::new_v4()
         ));
         action!(files::save(&path, &proof))?;
-        let others: BTreeSet<Uuid> = self.inventory.accounts.keys().copied().collect();
+        let others: BTreeSet<Uuid> = s.expected_accounts().keys().copied().collect();
         proof.verify(s, self.supervisor_sha256, &others)?;
         if s.next == Preflight {
             let audit = proof.audit.as_ref().ok_or(Failure::Drill)?;
@@ -156,12 +163,19 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 }
                 self.budget(&dir)?;
                 self.confirm(s)?;
-                s.primary = Some(action!(self.inventory.snapshot(&dir, s, "primary"))?);
+                let inventory = action!(self.platform.stopped_inventory(s, &dir, self.inventory))?;
+                s.primary = Some(action!(inventory.snapshot(&dir, s, "primary"))?);
+                if !s.added().is_empty() {
+                    s.additions_hash = Some(action!(inventory.snapshot(&dir, s, "additions"))?);
+                }
                 action!(protections::prepare(self.protection, s))?;
                 action!(self.platform.prepare_pg(s))?;
             }
             ImportPublic | ImportPrimary => {
                 let public = s.next == ImportPublic;
+                if public {
+                    backup::verify_additions(&dir, s)?;
+                }
                 let proof = self.confirm(s)?.report.ok_or(Failure::Import)?;
                 proof.check(s, public)?;
                 if proof.source_hash != backup::source_hash(&dir, s, public)? {
@@ -252,6 +266,10 @@ impl<T: Platform> Driver for Engine<'_, T> {
                         Err(e) => return Err(e),
                     }
                 }
+                if !s.switched && s.prepared_accounts.is_none() && s.accounts_sha256.is_some() {
+                    let data = self.inventory.main.parent().ok_or(Failure::InvalidConfig)?;
+                    s.returned_accounts = Some(action!(self.platform.returning(s, data))?);
+                }
             }
             PrepareCandidate => {
                 if !s.pg_offline && s.frozen_ms.is_none() {
@@ -281,6 +299,7 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 {
                     return Err(Failure::Ledger);
                 }
+                s.returned_accounts = Some(action!(self.platform.returning(s, &candidate))?);
                 s.report_hash = Some(hash);
                 s.candidate = Some(files);
             }
@@ -329,6 +348,7 @@ pub fn rollback(j: &mut Journal, s: &mut State) -> Result<()> {
         retry.pending = false;
         retry.supplement = None;
         retry.candidate = None;
+        retry.returned_accounts = None;
         retry.report_hash = None;
         j.append(&retry)?;
         *s = retry;

@@ -74,6 +74,13 @@ pub struct State {
     pub pg_system_id: Option<i64>,
     #[serde(default)]
     pub database_oid: Option<i64>,
+    /// Prepared list until the stop proof, then the authoritative list.
+    #[serde(default)]
+    pub accounts: Accounts,
+    pub accounts_sha256: Option<String>,
+    pub prepared_accounts: Option<Accounts>,
+    pub additions_hash: Option<String>,
+    pub returned_accounts: Option<Accounts>,
     #[serde(default)]
     pub expected_files: u64,
     pub phase: Phase,
@@ -165,6 +172,11 @@ impl State {
             config_digest: None,
             pg_system_id: None,
             database_oid: None,
+            accounts: Accounts::new(),
+            accounts_sha256: None,
+            prepared_accounts: None,
+            additions_hash: None,
+            returned_accounts: None,
             expected_files: 0,
             phase: Phase::NodeActive,
             next: Backup,

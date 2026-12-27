@@ -421,7 +421,8 @@ impl DrillReport {
             .pg_system_id
             .filter(|&id| id != 0)
             .ok_or(Failure::Drill)?;
-        if state.wid != wid
+        if state.preflight_accounts().keys().ne(accounts.iter())
+            || state.wid != wid
             || state.edge != edge
             || state.release != release
             || !valid_hash(supervisor_sha256)
@@ -490,7 +491,11 @@ impl DrillReport {
         let (final_state, states) =
             journal::verify_chain(&self.journal, &self.journal_tip).map_err(|_| Failure::Drill)?;
         verify_rollback_progression(&states)?;
-        if final_state.cut_id != self.id
+        if final_state
+            .preflight_accounts()
+            .keys()
+            .ne(self.accounts.iter())
+            || final_state.cut_id != self.id
             || final_state.rollback_id.is_none()
             || !final_state.switched
             || final_state.pending

@@ -345,6 +345,8 @@ impl Session<'_> {
         }
         m.local_health()?;
         let mut ctx = self.context();
+        let expected = self.ops.live_accounts(s)?;
+        ctx["accounts"] = json!(expected);
         ctx["listener_pid"] = json!(owner);
         ctx["traffic"] = json!(traffic);
         let result: Health = self.ops.probes.call("inspect", &ctx)?;
@@ -352,6 +354,7 @@ impl Session<'_> {
             || result.epoch != s.epoch()
             || result.traffic != traffic
             || !(0..=10_000).contains(&now().saturating_sub(result.observed_ms))
+            || result.other_accounts_healthy as usize != expected.len()
             || result.node != health.node
             || result.gateway != health.gateway
             || result.workspace != health.workspace

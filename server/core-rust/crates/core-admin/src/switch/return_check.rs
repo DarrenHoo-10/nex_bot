@@ -52,8 +52,8 @@ impl Candidate {
             );
         }
         let actual = Self {
-            core: files::hash(&path.join("core.db"))?,
-            runtime: files::hash(&path.join("runtime.db"))?,
+            core: files::live_hash(&path.join("core.db"))?,
+            runtime: files::live_hash(&path.join("runtime.db"))?,
             forget: journal
                 .try_exists()
                 .map_err(|_| Failure::Restore)?

@@ -16,6 +16,8 @@ pub(crate) mod return_check;
 pub(crate) mod target;
 pub use engine::*;
 pub use evidence::*;
+mod roster;
+pub use roster::Accounts;
 mod plan;
 pub use plan::*;
 mod cli;
@@ -40,6 +42,7 @@ pub enum Failure {
     Statistics,
     SingleWriter,
     Isolation,
+    Account(Uuid),
     Drill,
     Uncertain,
     Window,

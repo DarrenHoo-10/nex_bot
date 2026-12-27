@@ -513,7 +513,7 @@ pub(super) mod tests {
         for f in [
             config.join(format!("edge-{cut}.json")),
             config.join(format!("workspace-{cut}.json")),
-            legacy.join("config.json"),
+            legacy.join(format!("config-{cut}.json")),
             node_core.join("service.js"),
         ] {
             fs::write(&f, "{}\n").unwrap();

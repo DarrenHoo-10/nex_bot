@@ -7,6 +7,28 @@ use std::{
 };
 
 pub fn private(path: &Path, dir: bool) -> Result<()> {
+    checked(path, dir, false)
+}
+/// Live Node SQLite files may be 0644 inside the owner's private directory.
+/// This exception never applies to controller storage, backups or key files.
+pub(crate) fn live_database(path: &Path) -> Result<()> {
+    private(path.parent().ok_or(Failure::Permission)?, true)?;
+    checked(path, false, true)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = |p: &Path| {
+            fs::symlink_metadata(p)
+                .map(|m| m.uid())
+                .map_err(|_| Failure::Permission)
+        };
+        if owner(path)? != owner(path.parent().ok_or(Failure::Permission)?)? {
+            return Err(Failure::Permission);
+        }
+    }
+    Ok(())
+}
+fn checked(path: &Path, dir: bool, _live_sqlite: bool) -> Result<()> {
     let m = fs::symlink_metadata(path).map_err(|_| Failure::Permission)?;
     if !(if dir { m.is_dir() } else { m.is_file() }) || !path.is_absolute() {
         return Err(Failure::Permission);
@@ -22,7 +44,8 @@ pub fn private(path: &Path, dir: bool) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if m.mode() & 0o077 != 0 || (!dir && m.nlink() != 1) {
+        let forbidden = if _live_sqlite { 0o7133 } else { 0o077 };
+        if m.mode() & forbidden != 0 || (!dir && m.nlink() != 1) {
             return Err(Failure::Permission);
         }
     }
@@ -126,6 +149,13 @@ pub fn save<T: Serialize>(path: &Path, obj: &T) -> Result<()> {
 }
 pub fn hash(path: &Path) -> Result<String> {
     private(path, false)?;
+    file_hash(path)
+}
+pub(crate) fn live_hash(path: &Path) -> Result<String> {
+    live_database(path)?;
+    file_hash(path)
+}
+fn file_hash(path: &Path) -> Result<String> {
     let mut f = File::open(path).map_err(|_| Failure::Backup)?;
     let mut h = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = [0; 65536];

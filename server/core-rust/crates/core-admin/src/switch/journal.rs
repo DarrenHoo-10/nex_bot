@@ -45,6 +45,7 @@ pub(crate) fn verify_chain(rows: &[ChainRow], expected_tip: &str) -> Result<(Sta
             return Err(Failure::Journal);
         }
         let parsed: State = serde_json::from_str(&row.body).map_err(|_| Failure::Journal)?;
+        parsed.check_roster().map_err(|_| Failure::Journal)?;
         states.push(parsed);
         tip = row.checksum.clone();
     }
@@ -79,7 +80,9 @@ fn load_chain(db: &Connection) -> Result<(State, String, Vec<ChainRow>)> {
         tip = hash;
         expected += 1;
     }
-    Ok((state.ok_or(Failure::Journal)?, tip, chain))
+    let state: State = state.ok_or(Failure::Journal)?;
+    state.check_roster().map_err(|_| Failure::Journal)?;
+    Ok((state, tip, chain))
 }
 fn load(db: &Connection) -> Result<(State, String)> {
     let (state, tip, _) = load_chain(db)?;

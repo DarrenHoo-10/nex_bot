@@ -14,6 +14,7 @@ pub struct Inventory {
     pub main: PathBuf,
     pub runtime: PathBuf,
     pub forget_journal: PathBuf,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<Uuid, PathBuf>,
     /// Runtime companions of legacy workspaces, plus other explicitly
     /// inventoried SQLite stores (node ledgers, the N directory, etc.).
@@ -83,7 +84,7 @@ pub fn space(root: &Path) -> Result<(u64, u64)> {
 /// Called exclusively after the entire Node process group and all open
 /// handles are gone. Do not silently take a stale main-file-only snapshot.
 pub(crate) fn checkpoint(path: &Path) -> Result<()> {
-    private(path, false)?;
+    live_database(path)?;
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
     let wal = Path::new(&wal);
@@ -92,7 +93,7 @@ pub(crate) fn checkpoint(path: &Path) -> Result<()> {
         side.push(suffix);
         let side = Path::new(&side);
         if side.try_exists().map_err(|_| Failure::Backup)? {
-            private(side, false)?;
+            live_database(side)?;
         }
     }
     let db = Connection::open_with_flags(
@@ -139,10 +140,16 @@ fn integrity(file: &Path) -> Result<()> {
 }
 pub fn sqlite(src: &Path, dst: &Path) -> Result<()> {
     private(src, false)?;
+    copy_database(src, dst)
+}
+fn copy_database(src: &Path, dst: &Path) -> Result<()> {
     create(dst)?;
     {
-        let from = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|_| Failure::Backup)?;
+        let from = Connection::open_with_flags(
+            src,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|_| Failure::Backup)?;
         from.busy_timeout(Duration::from_secs(2))
             .map_err(|_| Failure::Backup)?;
         let mut to = Connection::open_with_flags(dst, OpenFlags::SQLITE_OPEN_READ_WRITE)
@@ -195,6 +202,59 @@ struct Manifest {
     sizes: BTreeMap<String, u64>,
 }
 impl Inventory {
+    pub(crate) fn for_accounts(&self, accounts: &Accounts) -> Result<Self> {
+        let base = self
+            .main
+            .parent()
+            .ok_or(Failure::InvalidConfig)?
+            .join("account-workspaces");
+        let mut inv = self.clone();
+        inv.accounts.clear();
+        inv.databases.retain(|_, file| !file.starts_with(&base));
+        for (id, key) in accounts {
+            if !valid_hash(key) {
+                return Err(Failure::Account(*id));
+            }
+            inv.accounts.insert(*id, base.join(key).join("core.db"));
+            if inv
+                .databases
+                .insert(
+                    format!("runtime_{}", id.simple()),
+                    base.join(key).join("runtime.db"),
+                )
+                .is_some()
+            {
+                return Err(Failure::Isolation);
+            }
+        }
+        Ok(inv)
+    }
+
+    fn additions(&self, s: &State) -> Result<BTreeMap<String, &PathBuf>> {
+        let mut files = BTreeMap::new();
+        for id in s.added().keys() {
+            let runtime = format!("runtime_{}", id.simple());
+            files.insert(
+                format!("{id}.db"),
+                self.accounts.get(id).ok_or(Failure::Account(*id))?,
+            );
+            files.insert(
+                format!("db_{runtime}.db"),
+                self.databases.get(&runtime).ok_or(Failure::Account(*id))?,
+            );
+        }
+        Ok(files)
+    }
+
+    fn account_for(&self, path: &Path) -> Option<Uuid> {
+        self.accounts.iter().find_map(|(id, db)| {
+            (db == path
+                || (path.file_name() == Some("runtime.db".as_ref())
+                    && db.parent() == path.parent()))
+            .then_some(*id)
+        })
+    }
+
     pub fn count(&self, s: &State) -> Result<u64> {
         Ok(self.sources(s, true)?.len() as u64)
     }
@@ -247,7 +307,12 @@ impl Inventory {
         }
         let distinct: BTreeSet<_> = src
             .values()
-            .map(|p| fs::canonicalize(p).map_err(|_| Failure::Permission))
+            .map(|p| {
+                fs::canonicalize(p).map_err(|_| {
+                    self.account_for(p)
+                        .map_or(Failure::Permission, Failure::Account)
+                })
+            })
             .collect::<Result<_>>()?;
         if distinct.len() != src.len() {
             return Err(Failure::Isolation);
@@ -257,16 +322,24 @@ impl Inventory {
     pub fn snapshot(&self, dir: &Path, s: &State, kind: &str) -> Result<String> {
         let full = kind == "backup";
         let dest = dir.join(kind);
-        if !matches!(kind, "backup" | "primary") {
+        if !matches!(kind, "backup" | "primary" | "additions") {
             return Err(Failure::Backup);
         }
-        let sources = self.sources(s, full)?;
+        let sources = if kind == "additions" {
+            self.additions(s)?
+        } else {
+            self.sources(s, full)?
+        };
         if !dest.exists() {
-            if !full {
+            if kind == "primary" {
                 checkpoint(&self.main)?;
                 checkpoint(&self.runtime)?;
-                for db in self.accounts.values().chain(self.databases.values()) {
-                    checkpoint(db)?;
+                for (id, db) in &self.accounts {
+                    checkpoint(db).map_err(|_| Failure::Account(*id))?;
+                }
+                for db in self.databases.values() {
+                    checkpoint(db)
+                        .map_err(|reason| self.account_for(db).map_or(reason, Failure::Account))?;
                 }
             }
             let stage = Temporary::dir(dir)?;
@@ -276,7 +349,16 @@ impl Inventory {
             for (id, path) in &sources {
                 let target = tmp.join(id);
                 if id.ends_with(".db") {
-                    sqlite(path, &target)?
+                    if **path == self.main || **path == self.runtime {
+                        live_database(path)?;
+                        copy_database(path, &target)?;
+                    } else if let Some(id) = self.account_for(path) {
+                        live_database(path)
+                            .and_then(|()| copy_database(path, &target))
+                            .map_err(|_| Failure::Account(id))?;
+                    } else {
+                        sqlite(path, &target)?
+                    }
                 } else {
                     copy(path, &target)?
                 }
@@ -305,6 +387,18 @@ impl Inventory {
         }
         hash(&dest.join("manifest.json"))
     }
+}
+pub(super) fn verify_additions(dir: &Path, s: &State) -> Result<()> {
+    if !s.added().is_empty() {
+        let path = dir.join("additions");
+        let manifest = verify(&path, s, "additions")?;
+        if Some(hash(&path.join("manifest.json"))?) != s.additions_hash
+            || manifest.entries.len() != s.added().len() * 2
+        {
+            return Err(Failure::Backup);
+        }
+    }
+    Ok(())
 }
 pub(super) fn metadata(base: &Path, s: &State, kind: &str, expected: Option<&str>) -> Result<()> {
     let dir = base.join(kind);

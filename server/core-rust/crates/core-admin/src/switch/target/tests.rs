@@ -94,6 +94,10 @@ async fn exercise_database(
         .await
         .unwrap();
     let (oid, system) = identity(&pool, s.cut_id).await.unwrap();
+    let removed = Uuid::new_v4();
+    let added = Uuid::new_v4();
+    s.set_prepared(Accounts::from([(removed, digest(b"removed"))]))
+        .unwrap();
     s.database_oid = Some(oid);
     s.pg_system_id = Some(system);
     empty(&pool, &s).await.unwrap();
@@ -110,10 +114,31 @@ async fn exercise_database(
     pool.execute("DELETE FROM app.empty_check").await.unwrap();
     sqlx::query("INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id) VALUES($1,'one','personal','public')")
                 .bind(s.wid).execute(&pool).await.unwrap();
+    let stage = files::Temporary::dir(&std::env::temp_dir()).unwrap();
+    s.set_stopped(stage.path(), Accounts::from([(added, digest(b"added"))]))
+        .unwrap();
+    pool.execute(format!("INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id)
+        VALUES('{}','edge','personal','public'),('{removed}','{}','personal','public');
+        INSERT INTO control.authority(wid,cut_id,phase,cut_epoch) SELECT wid,gen_random_uuid(),'HOLD',0
+        FROM control.workspace WHERE wid IN ('{}','{}')",s.edge,digest(b"removed"),s.edge,s.wid).as_str()).await.unwrap();
+    let reconcile = owner::roster_sql(&s).unwrap();
+    for _ in 0..2 {
+        pool.execute(reconcile.as_str()).await.unwrap();
+        let ids: Vec<Uuid> =
+            sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid NOT IN ($1,$2)")
+                .bind(s.wid)
+                .bind(s.edge)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(ids, [added]);
+    }
     sqlx::query("INSERT INTO control.import_batch(wid,batch_id,snapshot,mapping,cut_id,cut_epoch,state)
                     VALUES($1,gen_random_uuid(),decode(repeat('00',32),'hex'),'history',$2,1,'sealed')")
                 .bind(s.wid).bind(s.cut_id).execute(&pool).await.unwrap();
     assert_eq!(empty(&pool, &s).await, Err(Failure::NotEmpty));
+    assert!(pool.execute(reconcile.as_str()).await.is_err());
+    pool.execute("ROLLBACK").await.unwrap();
     // Only test-owned, unprivileged, generated principals may be used
     // here. Do not create or touch any of the real installation roles.
     let prefix = base.connect_options().get_database().unwrap().to_owned();
@@ -221,6 +246,7 @@ fn active_database_is_pinned_without_changing_the_drill_fingerprint() {
     )
     .unwrap();
     s.config_digest = Some(site.fingerprint().unwrap());
+    s.set_prepared(Accounts::new()).unwrap();
     s.database_oid = Some(123);
     s.next = Step::Preflight;
     assert_eq!(site.bind(&s), Err(Failure::Stale));

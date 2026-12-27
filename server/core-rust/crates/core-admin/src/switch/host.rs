@@ -49,7 +49,10 @@ impl Site {
                 }
             }
         }
-        let site: Self = files::json(&root.join("site.json"))?;
+        let mut site: Self = files::json(&root.join("site.json"))?;
+        // Older installers included the rehearsal paths. They have no authority
+        // over a later cut and must not be copied into its active configuration.
+        site.inventory = site.inventory.for_accounts(&Accounts::new())?;
         site.protection.validate()?;
         if !(1..=60_000).contains(&site.public_timeout_ms)
             || !(1_000..=2_100_000).contains(&site.return_timeout_ms)
@@ -77,6 +80,7 @@ impl Site {
             .map_err(|_| Failure::InvalidConfig)
     }
     pub fn bind(&self, s: &State) -> Result<()> {
+        s.check_roster()?;
         if s.database_oid.is_some()
             && self.postgres.source.database != target::name(s.cut_id)
             && !(s.next == Step::Backup && !s.pending)
@@ -194,6 +198,18 @@ impl Local<'_> {
     }
     fn call<T: DeserializeOwned>(&self, verb: &str, s: &State) -> Result<T> {
         self.site.bind(s)?;
+        if matches!(
+            s.next,
+            Step::Preflight
+                | Step::ImportPublic
+                | Step::StartPublic
+                | Step::StartPrimary
+                | Step::Observe
+                | Step::StartNode
+        ) || verb == "status" && s.next == Step::Complete
+        {
+            crate::site::live_accounts(self.root, self.site, s)?;
+        }
         let path = &self.site.supervisor;
         if !path.exists() {
             eprintln!(
@@ -306,6 +322,10 @@ impl Platform for Local<'_> {
         if matches!(s.next, Step::StopAll | Step::StopNode) && !self.call::<bool>("capture", s)? {
             return Err(Failure::Uncertain);
         }
+        if s.next == Step::StartPublic {
+            crate::site::live_accounts(self.root, self.site, s)?;
+            crate::site::legacy_config(self.root, self.site, s)?;
+        }
         mac::reconcile(s)
     }
     fn probe(&mut self, s: &State) -> Result<Option<Evidence>> {
@@ -354,7 +374,21 @@ impl Platform for Local<'_> {
     fn retire_target(&self, s: &State) -> Result<()> {
         target::retire(self.root, self.site, s)
     }
+    fn stopped_inventory(
+        &self,
+        s: &mut State,
+        dir: &Path,
+        source: &backup::Inventory,
+    ) -> Result<backup::Inventory> {
+        crate::site::stopped_accounts(self.root, self.site, s, dir)?;
+        source.for_accounts(&s.accounts)
+    }
+    fn returning(&self, s: &State, candidate: &Path) -> Result<Accounts> {
+        crate::site::returned_accounts(self.root, self.site, candidate, s)
+    }
     fn prepare_pg(&mut self, s: &State) -> Result<()> {
+        self.check_empty(s)?;
+        target::stopped(self.root, self.site, s)?;
         run(async {
             let pool = self.site.postgres.source.pool().await?;
             target::empty(&pool, s).await?;

@@ -21,7 +21,7 @@ impl Drop for Sandbox {
 }
 impl Sandbox {
     fn new() -> Self {
-        let accounts = (0..12).map(|_| Uuid::new_v4()).collect();
+        let accounts = (0..3).map(|_| Uuid::new_v4()).collect();
         Self::with_accounts(accounts, digest(b"core-site-v1"))
     }
     fn with_accounts(account_ids: Vec<Uuid>, supervisor_sha256: String) -> Self {
@@ -171,6 +171,14 @@ impl Sandbox {
     fn initial(&self) -> State {
         let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), "a".repeat(64), 1).unwrap();
         s.config_digest = Some(digest(&serde_json::to_vec(&self.source).unwrap()));
+        s.set_prepared(
+            self.source
+                .accounts
+                .keys()
+                .map(|id| (*id, digest(id.as_bytes())))
+                .collect(),
+        )
+        .unwrap();
         s
     }
     fn engine<'a>(&'a self, platform: &'a mut Node) -> Engine<'a, Node> {
@@ -255,7 +263,7 @@ impl Node {
         self.drills.clear();
         for offline in [false, true] {
             // Isolated drill sandbox: distinct paths (config_digest) and distinct PG system_id,
-            // matching release, supervisor_sha256, wid/edge, and the 12 legacy accounts.
+            // matching release, supervisor_sha256, wid/edge, and the prepared legacy accounts.
             let x = Sandbox::with_accounts(
                 self.accounts.iter().copied().collect(),
                 self.supervisor_sha256.clone(),
@@ -273,6 +281,7 @@ impl Node {
             assert_ne!(Some(&drill_config), target.config_digest.as_ref());
             assert_ne!(Some(drill_pg_id), target.pg_system_id);
             s.config_digest = Some(drill_config.clone());
+            s.set_prepared(target.accounts.clone()).unwrap();
             s.pg_system_id = Some(drill_pg_id);
             let dir = files::generation(&x.root, &s).unwrap();
             s.primary = Some(x.source.snapshot(&dir, &s, "primary").unwrap());
@@ -619,6 +628,27 @@ impl Platform for Node {
     fn retire_target(&self, _: &State) -> Result<()> {
         assert!(!self.primary && !self.public);
         Ok(())
+    }
+    fn stopped_inventory(
+        &self,
+        s: &mut State,
+        dir: &Path,
+        source: &backup::Inventory,
+    ) -> Result<backup::Inventory> {
+        let current = self
+            .accounts
+            .iter()
+            .map(|id| (*id, digest(id.as_bytes())))
+            .collect();
+        s.set_stopped(dir, current)?;
+        if source.accounts.keys().eq(self.accounts.iter()) {
+            Ok(source.clone())
+        } else {
+            source.for_accounts(&s.accounts)
+        }
+    }
+    fn returning(&self, s: &State, _: &Path) -> Result<Accounts> {
+        Ok(s.accounts.clone())
     }
     fn prepare_pg(&mut self, _: &State) -> Result<()> {
         Ok(())
@@ -1167,6 +1197,8 @@ fn crash_matrix_every_journal_and_external_boundary() {
         n.drills = prepared.drills.clone();
         let mut s = initial.clone();
         s.cut_id = Uuid::new_v4();
+        s.accounts_sha256 = None;
+        s.set_prepared(initial.accounts.clone()).unwrap();
         s.started = now();
         let mut j = Journal::init(case.path(), &s).unwrap();
         assert_eq!(j.root(), n.root);
@@ -1399,7 +1431,7 @@ fn export_after_freeze_loses_pg_then_retries_offline_and_after_pg_recovery() {
 }
 
 #[test]
-fn primary_snapshot_checkpoints_all_twelve_legacy_databases_without_copying_them() {
+fn primary_snapshot_checkpoints_all_legacy_databases_without_copying_them() {
     let x = Sandbox::new();
     let state = x.initial();
     let dir = files::generation(&x.root, &state).unwrap();
@@ -1410,7 +1442,7 @@ fn primary_snapshot_checkpoints_all_twelve_legacy_databases_without_copying_them
         assert!(fs::metadata(&wal).unwrap().len()>0);
         (db,wal)
     }).collect();
-    assert_eq!(handles.len(), 12);
+    assert_eq!(handles.len(), state.accounts.len());
     handles
         .last()
         .unwrap()
@@ -1488,4 +1520,53 @@ fn review_repeated_emergency_can_be_abandoned_after_pg_recovers() {
         )
         .unwrap();
     assert!(!revoked);
+}
+
+#[test]
+fn cut_and_rollback_bind_each_stopped_workspace_even_if_count_is_unchanged() {
+    for (before, after) in [(0, 0), (0, 1), (1, 0), (1, 1), (0, 13)] {
+        let x = Sandbox::with_accounts(
+            (0..before).map(|_| Uuid::new_v4()).collect(),
+            digest(b"core-site-v1"),
+        );
+        let (mut n, mut j, mut s) = start(&x);
+        let prepared = n.accounts.clone();
+        until(Snapshot, &x, &mut n, &mut j, &mut s);
+        let base = x.root.join("account-workspaces");
+        files::directory(&base).unwrap();
+        n.accounts.clear();
+        for _ in 0..after {
+            let id = Uuid::new_v4();
+            let folder = base.join(digest(id.as_bytes()));
+            files::directory(&folder).unwrap();
+            for name in ["core.db", "runtime.db"] {
+                Connection::open(folder.join(name))
+                    .unwrap()
+                    .execute_batch("CREATE TABLE test(id)")
+                    .unwrap();
+            }
+            n.accounts.insert(id);
+        }
+        until(ImportPublic, &x, &mut n, &mut j, &mut s);
+        let recorded = Journal::read(&x.root).unwrap();
+        assert!(recorded.preflight_accounts().keys().eq(prepared.iter()));
+        assert!(recorded.accounts.keys().eq(n.accounts.iter()));
+        assert_eq!(recorded.additions_hash.is_some(), after != 0);
+        until(StartPublic, &x, &mut n, &mut j, &mut s);
+        if after > 0 {
+            let mut proof = n.proof(&s);
+            proof.other_accounts.pop_first();
+            proof.other_accounts.insert(Uuid::new_v4());
+            assert_eq!(
+                proof.verify(&s, &x.supervisor_sha256, &n.accounts),
+                Err(Failure::Isolation)
+            );
+        }
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        assert!(n.primary && n.gateway && s.rollback_id.is_none());
+        cli::request_return(&mut j, &mut s, false).unwrap();
+        drive(&mut j, &mut s, &mut x.engine(&mut n)).unwrap();
+        assert!(n.original && s.expected_accounts().keys().eq(n.accounts.iter()));
+        n.check();
+    }
 }

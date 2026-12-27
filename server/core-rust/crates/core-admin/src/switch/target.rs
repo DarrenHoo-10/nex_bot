@@ -88,7 +88,7 @@ pub(super) async fn empty(pool: &PgPool, s: &State) -> Result<()> {
     tx.commit().await.map_err(postgres::pg)
 }
 
-fn write_as(dest: &Path, source: &Path, data: &[u8]) -> Result<()> {
+pub(crate) fn write_as(dest: &Path, source: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let parent = dest.parent().ok_or(Failure::Permission)?;
     files::private(source, false)?;
@@ -145,8 +145,9 @@ pub(super) fn prepare(root: &Path, site: &Site, j: &mut Journal, s: &mut State) 
     let mut effective = site.clone();
     effective.postgres.source.database = name(s.cut_id);
     if s.database_oid.is_none() {
-        let (oid, pg) = owner::create(root, &effective, s)?;
         let mut ready = s.clone();
+        ready.set_prepared(crate::site::scan_accounts(root, site)?)?;
+        let (oid, pg) = owner::create(root, &effective, &ready)?;
         ready.database_oid = Some(oid);
         ready.pg_system_id = Some(pg);
         j.append(&ready)?;
@@ -183,4 +184,9 @@ pub(super) fn retained(site: &Site, s: &State) -> Result<bool> {
             .await
             .map_err(postgres::pg)
     })
+}
+
+pub(super) fn stopped(root: &Path, site: &Site, s: &State) -> Result<()> {
+    owner::reconcile(root, site, s)?;
+    crate::site::legacy_config(root, site, s)
 }

@@ -129,6 +129,9 @@ fn guidance(state: Option<&State>, failure: Option<Failure>) -> serde_json::Valu
     if matches!(failure, Some(Failure::Permission | Failure::InvalidConfig)) {
         help["before_retry"] = json!("先修复权限或配置，再运行下一条命令。");
     }
+    if let Some(Failure::Account(id)) = failure {
+        help["before_retry"] = json!(format!("请核对工作区 {id} 的目录、双库权限和账号归属。"));
+    }
     help
 }
 pub(super) fn request_return(j: &mut Journal, s: &mut State, emergency: bool) -> Result<()> {
@@ -226,7 +229,9 @@ fn status(host: &Local<'_>, s: &State) -> Option<Health> {
     let capacity=backup::space(host.root).ok().map(|(total,free)|json!({
         "total_bytes":total,"free_bytes":free,"admit":host.site.inventory.budget.check(total,free).is_ok()
     }));
-    let processes = host.health(s).ok();
+    let health = host.health(s);
+    let health_error = health.as_ref().err().copied();
+    let processes = health.ok();
     let (db, pg_error) = match postgres::run(async {
         postgres::status(&host.site.postgres.source.pool().await?, s).await
     }) {
@@ -236,10 +241,10 @@ fn status(host: &Local<'_>, s: &State) -> Option<Health> {
     let traffic = processes.as_ref().map_or(Traffic::Unknown, |h| h.traffic);
     println!(
         "{}",
-        json!({"guidance":guidance(Some(s),pg_error),"cleaner_logs":crate::site::diagnostics::paths(host.root,s.cut_id),"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
-        "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"pg":db,"pg_error":pg_error,
+        json!({"guidance":guidance(Some(s),health_error.or(pg_error)),"cleaner_logs":crate::site::diagnostics::paths(host.root,s.cut_id),"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"next_step":s.next,"pending":s.pending,
+        "recorded_route":s.traffic(),"launchd_pg_n_g_w":mac::jobs(),"traffic":traffic,"processes":processes,"health_error":health_error,"pg":db,"pg_error":pg_error,
         "disk":capacity,"daily":latest,"backup_ms":s.backup_ms,"emergency":s.emergency,
-        "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.needs_preservation(),"target_database":s.database_oid.map(|_| target::name(s.cut_id)), "database_oid":s.database_oid,
+        "rollback_window_ms":s.rollback_ms.map(|t|s.returned_ms.unwrap_or_else(now).saturating_sub(t)),"pg_preservation_pending":s.needs_preservation(),"target_database":s.database_oid.map(|_| target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
         "primary_window_ms":s.stopped_ms.map(|t|s.work_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t)),
         "public_window_ms":s.stopped_ms.map(|t|s.public_live_ms.or(s.returned_ms).unwrap_or_else(now).saturating_sub(t))})
@@ -305,8 +310,6 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     }
     let root = PathBuf::from(path);
     let site = Site::load(&root)?;
-    let accepted =
-        |h: &Health, returning: bool| accepted(h, returning, site.inventory.accounts.len());
     let mut host = Local {
         root: &root,
         site: &site,
@@ -333,7 +336,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             if !out.is_absolute() {
                 return Err(Failure::Usage);
             }
-            let accounts: BTreeSet<Uuid> = site.inventory.accounts.keys().copied().collect();
+            let accounts: BTreeSet<Uuid> = s.preflight_accounts().keys().copied().collect();
             let report = DrillReport::export(
                 &root,
                 &site.release,
@@ -364,11 +367,15 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         let s = Journal::read(&root)?;
         site.bind(&s)?;
         if s.next == Step::Complete && s.rollback_id.is_none() {
-            return Ok(if status(&host, &s).is_some_and(|h| accepted(&h, false)) {
-                0
-            } else {
-                20
-            });
+            return Ok(
+                if status(&host, &s)
+                    .is_some_and(|h| accepted(&h, false, s.expected_accounts().len()))
+                {
+                    0
+                } else {
+                    20
+                },
+            );
         }
     }
     let (mut journal, mut s) = Journal::resume(&root)?;
@@ -407,7 +414,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
                 || s.phase != Phase::NodeActive
                 || s.exit() != 0
                 || s.needs_preservation()
-                || !accepted(&host.health(&s)?, true)
+                || !accepted(&host.health(&s)?, true, s.expected_accounts().len())
             {
                 return Err(Failure::Stale);
             }
@@ -435,7 +442,11 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
             let dir = location.join(point.to_string());
             if action == Backup {
                 let stage = files::Temporary::dir(&location)?;
-                check.backup_hash = Some(site.inventory.snapshot(stage.path(), &s, "backup")?);
+                check.backup_hash = Some(
+                    site.inventory
+                        .for_accounts(&crate::site::live_accounts(&root, host.site, &s)?)?
+                        .snapshot(stage.path(), &s, "backup")?,
+                );
                 check.pg_backup = Some(host.site.postgres.dump(stage.path(), "postgres")?);
                 check.backup_ms = Some(now());
                 files::save(&stage.path().join("point.json"), &check)?;
@@ -464,7 +475,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
                 || (!s.switched && s.database_oid.is_none())
                 || s.pending
                 || s.next != Step::Complete
-                || !accepted(&host.health(&s)?, true)
+                || !accepted(&host.health(&s)?, true, s.expected_accounts().len())
             {
                 return Err(Failure::Stale);
             }
@@ -491,11 +502,17 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         Cut if s.rollback_id.is_some() => return Err(Failure::Stale),
         Cut => (),
     }
+    let inventory = if s.next == Step::Backup {
+        site.inventory
+            .for_accounts(&crate::site::live_accounts(&root, host.site, &s)?)?
+    } else {
+        site.inventory.for_accounts(&s.accounts)?
+    };
     let mut driver = Engine {
         platform: &mut host,
         root: &root,
         protection: &site.protection,
-        inventory: &site.inventory,
+        inventory: &inventory,
         supervisor_sha256: &site.supervisor_sha256,
         public_timeout_ms: site.public_timeout_ms,
     };
@@ -510,7 +527,9 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         abandon(&mut journal, &mut s)?;
         drive(&mut journal, &mut s, &mut driver)?;
     }
-    let health = driver.platform.health(&s).ok();
+    let observed = driver.platform.health(&s);
+    let health_error = observed.as_ref().err().copied();
+    let health = observed.ok();
     if may_escalate(&s) && result.is_err() {
         eprintln!(
             "候选副本未通过整理和核对，旧端未启动。等待 PG 恢复后重试，或在核实停机后明确选择 --confirm-emergency 使主账号全部登录和设备凭据失效，关闭主账号及共享飞书外部通道。"
@@ -527,7 +546,7 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
     }
     let verified = health
         .as_ref()
-        .is_some_and(|h| accepted(h, s.rollback_id.is_some()));
+        .is_some_and(|h| accepted(h, s.rollback_id.is_some(), s.expected_accounts().len()));
     let code = if !verified || s.next != Step::Complete {
         20
     } else if result.is_err() {
@@ -539,9 +558,9 @@ fn command(action: Action, args: &[OsString]) -> Result<u8> {
         "{}",
         json!({"cut_id":s.cut_id,"epoch":s.epoch(),"phase":s.phase,"traffic":health.map(|h|h.traffic),
         "public_analysis":s.public_analysis,"primary_analysis":s.primary_analysis,
-        "recorded_route":s.traffic(),"error":result.err(),"next_step":s.next,
-        "pg_preservation_pending":s.needs_preservation(),"target_database":s.database_oid.map(|_| target::name(s.cut_id)), "database_oid":s.database_oid,
-        "guidance":guidance(Some(&s),result.err()),"cleaner_logs":crate::site::diagnostics::paths(&root,s.cut_id),"exit":code})
+        "recorded_route":s.traffic(),"error":result.err().or(health_error),"next_step":s.next,
+        "pg_preservation_pending":s.needs_preservation(),"target_database":s.database_oid.map(|_| target::name(s.cut_id)), "database_oid":s.database_oid,"accounts":s.account_summary(),
+        "guidance":guidance(Some(&s),result.err().or(health_error)),"cleaner_logs":crate::site::diagnostics::paths(&root,s.cut_id),"exit":code})
     );
     Ok(code)
 }
@@ -620,6 +639,7 @@ mod tests {
         let dir = files::Temporary::dir(&std::env::temp_dir()).unwrap();
         let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 1).unwrap();
         s.next = Step::Preflight;
+        s.set_prepared(Accounts::new()).unwrap();
         s.database_oid = Some(71);
         s.intent();
         let mut j = Journal::init(dir.path(), &s).unwrap();

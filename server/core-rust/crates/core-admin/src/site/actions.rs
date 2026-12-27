@@ -70,7 +70,6 @@ impl Session<'_> {
             || h.public_writer != Traffic::Node
             || h.node_tasks != 0
             || h.permit_live
-            || h.other_accounts_healthy as usize != self.ops.accounts.len()
         {
             return Err(Failure::SingleWriter);
         }
@@ -93,6 +92,10 @@ impl Session<'_> {
         Ok(())
     }
     fn public_inputs(&self) -> Result<()> {
+        let s = &self.req.state;
+        if s.prepared_accounts.is_none() {
+            return Err(Failure::Stale);
+        }
         let out = self.dir.join("public");
         if out.try_exists().map_err(|_| Failure::Disk)? {
             files::private(&out, true)?;
@@ -102,7 +105,7 @@ impl Session<'_> {
             return Ok(());
         }
         let key = Key::load(&self.ops.routing_key).map_err(|_| Failure::Permission)?;
-        let inv = &self.site.inventory;
+        let inv = self.site.inventory.for_accounts(&s.accounts)?;
         let main = self.dir.join("primary/core.db");
         let primary = Frozen {
             path: &main,
@@ -111,8 +114,8 @@ impl Session<'_> {
         };
         let mut legacy = Vec::new();
         for (id, path) in &inv.accounts {
-            files::private(path, false)?;
-            let account = self.ops.accounts.get(id).ok_or(Failure::Isolation)?;
+            accounts::projection_source(path).map_err(|_| Failure::Account(*id))?;
+            let account = s.accounts.get(id).ok_or(Failure::Account(*id))?;
             legacy.push(Frozen {
                 path,
                 target: *id,
@@ -148,6 +151,14 @@ impl Session<'_> {
             }
             if public {
                 self.public_inputs()?;
+                if install::stopped_accounts(
+                    &self.dir.join("public/edge-routes.sqlite"),
+                    &self.ops.issuer,
+                    s.wid,
+                )? != s.accounts
+                {
+                    return Err(Failure::Isolation);
+                }
             }
             let mut ctx = self.context();
             ctx["source_hash"] = json!(backup::source_hash(&self.dir, s, public)?);
@@ -207,14 +218,13 @@ impl Session<'_> {
             &self.ops.issuer,
             s.wid,
         )?;
-        if accounts != self.ops.accounts {
+        if accounts != s.accounts {
             return Err(Failure::Isolation);
         }
         for (kind, name) in [("sanitize", "report.json"), ("verify", "verify.json")] {
             self.current(false)?;
             let mut ctx = self.cleaner_context(&dir, &dir.join(name));
             self.attach_selection(&mut ctx)?;
-            ctx["accounts"] = json!(accounts);
             ctx["input"] = json!(inputs);
             ctx["required_checks"] = json!(return_check::CHECKS);
             if !self.ops.cleaner.call::<bool>(kind, &ctx)? {
@@ -316,7 +326,7 @@ impl Session<'_> {
             if let Ok(h) = self.inspect()
                 && h.traffic == traffic
                 && h.public_writer == traffic
-                && h.other_accounts_healthy as usize == self.ops.accounts.len()
+                && h.other_accounts_healthy as usize == self.req.state.expected_accounts().len()
                 && h.permit_live == (traffic == Traffic::Gateway)
                 && (if primary {
                     h.primary_writer == traffic
@@ -343,7 +353,7 @@ impl Session<'_> {
             facts: BTreeSet::new(),
             stop: None,
             installed: None,
-            other_accounts: self.ops.accounts.keys().copied().collect(),
+            other_accounts: s.expected_accounts().keys().copied().collect(),
             report_hash: s.report_hash.clone(),
             report: None,
             audit: None,

@@ -12,7 +12,7 @@ core-site 接收操作和步骤两个参数，核对 hooks 目录、脚本、同
 | node-fence | capture 在撤销许可前记录 pid、进程组及后代。stop_node 整停用户作业，snapshot 复查停机证据。 |
 | evidence | preflight 收集四关，activate_public 和 activate_primary 分别核无旧写者或主区不可用，observe 核路由与副本。 |
 | import | import_public 和 import_primary 使用组 1 导入内核，按区核对批次及输入摘要。 |
-| traffic | start_public 验私有服务、入口、12 旧区与主区 503。start_primary 验两区可用。 |
+| traffic | start_public 验私有服务、入口、名单中每个旧账号及主区 503。start_primary 验两区可用。 |
 | offline | stop_all、prepare_candidate。现场核对停机，读取补充记录，调用离线整理和独立核验。 |
 | node-return | start_node 以原 GUI 作业正常启动同一版 Node。确认进程身份、写权和主区及其他账号应答。 |
 
@@ -20,7 +20,14 @@ probe 只读。已完成返回 result=applied 和当次 Evidence。确认未启�
 
 ## 安装依赖与文件
 
-site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、label、plist、Node 可执行文件、数据根、私有通道、密钥路径、旧区目录库、身份签发方、主账号及 12 个账号的批准摘要。账号摘要为 [issuer,subject] 无空格 JSON 的 SHA-256。vault 和 edge_root 必须同值，export_key 使用单独生成的 32 字节密钥，全部 0600。只允许同一版旧端产物。缺失密钥不得自行创建。
+site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、label、plist、Node 可执行文件、数据根、私有通道、密钥路径、旧区目录库、身份签发方、主账号的批准摘要。账号摘要为 [issuer,subject] 无空格 JSON 的 SHA-256。vault 和 edge_root 必须同值，export_key 使用单独生成的 32 字节密钥，全部 0600。只允许同一版旧端产物。缺失密钥不得自行创建。
+
+### 本轮账号名单
+
+- `operations.json` 只指定 `primary_account`，拒绝手填 `accounts`。准备时扫描 `data/account-workspaces/`，从每个真实目录的双库核对可读性，按已连接的身份验证签发方、目录摘要和唯一工作区。工作区编号沿用安装程序的派生规则。预检、全量备份和演练使用准备名单。已获主库确认的注销跳过在线探测，保留原演练依据。
+- 取得旧端停机证明后再扫描一次。以此时的名单为准。控制器在批次目录固定 `stopped-accounts.json`，在交接链保存 `prepared_accounts`、`accounts` 和 `accounts_sha256`。摘要是无空白 JSON 数组 `[cut_id,cut_epoch,accounts]` 的 SHA-256，账号按工作区 UUID 升序。重试核对同一份名单。状态只报告数量、摘要和变化的工作区编号。
+- 公共导入前，在 `additions/` 单独补备新账号的两个库。只在本轮空库、未开写时同步 PG 的工作区登记。旧区启动使用 `legacy/config-<cut_id>.json`，沿用既有根密钥，逐个校验已存在的派生密钥。发现不匹配即停下。禁止复用安装时的静态名单。
+- 导入、探针、整理、核对的请求顶层都带 `accounts`，形如 `{"<工作区 UUID>":"<64 位目录摘要>"}`，不含主区。无其他账号时传 `{}`。整理与核对使用完整停稳名单，不因切换后注册或注销而重扫。切回探测按停稳名单扣除候选主库已确认注销的账号，保留隔离账号，允许切换后新注册的合法目录。每个必查工作区独立验证，返回的 `other_accounts_healthy` 须等于必查名单长度。目录缺失或双库打不开时以工作区编号定位，不用同数量的其他账号替代。
 
 每次启动原 Node 前（包括直接恢复和中断重试），控制器均检查以下条件。任一项失败，保持作业停用，核对原文件并修复后重跑同一命令。
 
@@ -28,7 +35,7 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 - Node 实际读取的 `data/vault-key.bin` 必须是 32 字节、权限 0600 的普通文件，内容与 vault、edge_root 一致。必须用同版 `decrypt-probe` 在待启动的主库解开至少一条已有密文。缺密钥时从可信备份找回原件，禁止启动 Node 生成新密钥。
 - 逐项核对 `deleted-workspaces/<key>.json`、同一签发方的 `deleted_subjects` 和目录位置。confirmed 必须有对应注销记录，原目录已移走。unknown 和旧版 prepared 必须保留原目录，不能有注销记录或已移走的目录。已清理完的历史注销记录可单独保留。
 
-cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结构，指向 return-cleaner.mjs，并随 operations.json 固定。整理和核对共用停稳时生成、已与公共域导入摘要核对的 edge-routes.sqlite 账号映射，排除主区。
+cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结构，指向 return-cleaner.mjs，并随 operations.json 固定。整理和核对共用交接记录中的停稳名单，并与已固定摘要的 edge-routes.sqlite 逐项比对。
 
 下表是与其他交付件的接口。每个程序配置绝对 path 和 sha256，要求 root 0700，stdin 只接收本次 JSON，argv 只传固定动作名（export-return 另传私有配置路径），stdout 只写指定结果，失败返回非零。不得用恒真脚本、示例报告或缺项的映射代替。若相应交付件的入口不同，在受信安装目录放同版适配程序。所有输入都绑定 root、cut_id、cut_epoch、epoch、wid、edge、release、pg_system_id、batch_root、step、rollback_id、snapshot。旧库副本与运行时配置不得对外发送。
 
@@ -46,9 +53,9 @@ cleaner 指向同版 core-admin。cleaner_js 使用相同的 path、sha256 结�
 
 ## 证据与重入
 
-- 预检核对全量 SQLite、PG 备份与还原，五条主流程各有 24 小时内正样本且无失败。六类外部资源由原端独占，无活动任务、未确认启动或冲突。隔离覆盖 12 个账号的拒读、拒写、主区停机时的登录、写入和事件，时效一小时。两份切回报告按交接链核对，PG 和配置与正式现场分离。
+- 预检核对全量 SQLite、PG 备份与还原，五条主流程各有 24 小时内正样本且无失败。六类外部资源由原端独占，无活动任务、未确认启动或冲突。隔离覆盖准备名单中全部账号的拒读、拒写、主区停机时的登录、写入和事件，时效一小时。两份切回报告按交接链核对，PG 和配置与正式现场分离。
 - stop_node 和 stop_all 需要 launchd 卸载且禁止自动加载、进程树及进程组退出、8799 空闲、两个私有通道无人持有、数据目录无打开者。不能只查主 PID。PG 离线时在确认退出后等待 16 秒并再次核实。进程或文件探测报错时停住。
-- 停机前全量备份在可用窗口之外进行。停机后仅主区双库做 TRUNCATE checkpoint、WAL 清空核验、SQLite Backup 及完整性和外键核验，同时保留存在的 forget-journal.json。公共输入为 edge-primary.sqlite 和 edge-routes.sqlite。12 个账号只读抽取目录，不将账号库复制到公共输入。主区按 core.db、runtime.db 顺序导入。两次交权前各核密文、对象、投影、链、表数及本代 sealed 批次。
+- 停机前全量备份在可用窗口之外进行。停机后对主区、其他账号双库和附属库执行 TRUNCATE checkpoint，确认 WAL 为空。主区双库和新增账号双库用 SQLite Backup 备份并核对完整性与外键，同时保留存在的 forget-journal.json。公共输入为 edge-primary.sqlite 和 edge-routes.sqlite。其他账号只读抽取目录，不将账号库复制到公共输入。主区按 core.db、runtime.db 顺序导入。两次交权前各核密文、对象、投影、链、表数及本代 sealed 批次。
 - 定时作业每 300 秒调用 core-admin site export --root，只有公共域接写且未切回时才工作。导出程序用独立密钥加密，在 <export_directory>/<cut_id>-<cut_epoch>/ 原子发布 latest.json 并保留三代。索引指向 <captured_ms>-<sha256>.enc。控制器保存选中索引，禁止整理中途重选。离线读取方须用 import::return_export::load 验证认证标签、域、行数及摘要，控制器不生成明文中间文件。PG 在线切回在两区冻结后现导，离线读取最近 15 分钟的同一轮记录并补保护日志。禁止向前一轮借数据。
 - 整理程序处理状态写回、保护日志、设备和团队回执、遗忘原文与隐私文件、未决任务和外发、定时及协作。最后重置同步，仅保留一条新事件，同步 sqlite_sequence。序号及隐私代次取快照、导出及保护记录可见最大值再分别加 10 亿和 100 万。核对时检查安全整数范围。整理结果、报告与摘要一起原子发布。
 - 整理程序将待处理账号标记写入副本 deleted-workspaces。确认注销必须有匹配的 deleted_subjects 和签发方、主体摘要。先写标记再移走目录。未知隔离只写 unknown，原目录必须仍在。account-workspaces 仅允许 64 位小写十六进制目录，不得放任何临时文件。启动前清理目标双库残余 WAL、SHM，每个文件同目录刷盘再替换。写完启动标记后，无论回执是否丢失，都不能再次覆盖数据库。

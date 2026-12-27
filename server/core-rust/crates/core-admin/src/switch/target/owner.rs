@@ -241,11 +241,10 @@ pub(super) fn create(root: &Path, site: &Site, s: &State) -> Result<(i64, i64)> 
             return Err(Failure::Permission);
         }
     }
-    let accounts = crate::site::approved_accounts(root, site)?;
     let plan = grants(
         &fs::read_to_string(&file).map_err(|_| Failure::Permission)?,
         s,
-        &accounts,
+        &s.accounts,
     )?;
     let admin = format!("{BASE}/current/bin/core-admin");
     let migrations = format!("{BASE}/current/migrations");
@@ -304,4 +303,57 @@ pub(super) fn retire(root: &Path, site: &Site, s: &State) -> Result<()> {
             s.pg_system_id.ok_or(Failure::Stale)?,
         ),
     )
+}
+
+// Compare the entire bootstrap inventory so interrupted retries cannot adopt
+// an unrelated row. Only the two authorities may exist at this point.
+pub(super) fn roster_sql(s: &State) -> Result<String> {
+    s.check_roster()?;
+    let prepared = s.prepared_accounts.as_ref().ok_or(Failure::Stale)?;
+    // All keys are UUIDs and values validated lowercase SHA-256. No issuer,
+    // subject, path or other untrusted string is substituted in this command.
+    let before = serde_json::to_string(prepared).map_err(|_| Failure::Stale)?;
+    let after = serde_json::to_string(&s.accounts).map_err(|_| Failure::Stale)?;
+    let main = s.wid;
+    let edge = s.edge;
+    let db = name(s.cut_id);
+    let oid = s.database_oid.ok_or(Failure::Stale)?;
+    let system = s.pg_system_id.ok_or(Failure::Stale)?;
+    let epoch = s.cut_epoch;
+    let cut = s.cut_id;
+    Ok(format!("BEGIN;
+        SET LOCAL lock_timeout='2s';
+        LOCK TABLE control.authority,control.workspace,control.import_batch IN SHARE ROW EXCLUSIVE MODE;
+        DO $roster$
+        DECLARE prior jsonb := '{before}'; approved jsonb := '{after}'; present jsonb;
+        BEGIN
+          IF current_database() <> '{db}'
+            OR (SELECT oid::bigint FROM pg_database WHERE datname=current_database()) <> {oid}
+            OR (SELECT system_identifier FROM pg_control_system()) <> {system}
+            OR EXISTS(SELECT FROM control.import_batch)
+            OR (SELECT count(*) FROM control.authority)<>2
+            OR (SELECT count(*) FROM control.authority WHERE wid IN ('{main}','{edge}')
+                AND owner_boot IS NULL AND first_write_at IS NULL AND
+                ((phase IN ('HOLD','NODE_ACTIVE') AND cut_epoch < {epoch})
+                OR (phase='IMPORTING' AND cut_id='{cut}' AND cut_epoch={epoch}))) <> 2
+          THEN RAISE EXCEPTION 'wrong cut or imported'; END IF;
+          SELECT coalesce(jsonb_object_agg(wid,legacy_key),'{{}}') INTO present FROM control.workspace
+              WHERE wid NOT IN ('{main}','{edge}');
+          IF present <> prior AND present <> approved THEN RAISE EXCEPTION 'unexpected roster'; END IF;
+          DELETE FROM control.workspace w WHERE w.wid NOT IN ('{main}','{edge}')
+             AND prior->>w.wid::text=w.legacy_key AND NOT (approved ? w.wid::text);
+          INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id)
+             SELECT r.key::uuid,r.value,'personal',w.public_core_id FROM jsonb_each_text(approved) r
+             CROSS JOIN control.workspace w WHERE w.wid='{main}'
+             ON CONFLICT(wid) DO NOTHING;
+          SELECT coalesce(jsonb_object_agg(wid,legacy_key),'{{}}') INTO present FROM control.workspace
+              WHERE wid NOT IN ('{main}','{edge}');
+          IF present <> approved THEN RAISE EXCEPTION 'roster mismatch'; END IF;
+        END $roster$;
+        COMMIT;"))
+}
+
+pub(super) fn reconcile(root: &Path, site: &Site, s: &State) -> Result<()> {
+    safe_install(root, site)?;
+    sql(&name(s.cut_id), &roster_sql(s)?)
 }

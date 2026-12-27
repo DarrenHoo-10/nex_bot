@@ -63,7 +63,7 @@ fn entries(path: &Path) -> Result<Vec<String>> {
         })
         .collect()
 }
-fn workspace_key(issuer: &str, subject: &str) -> Result<String> {
+pub(super) fn workspace_key(issuer: &str, subject: &str) -> Result<String> {
     Ok(digest(
         &serde_json::to_vec(&(issuer, subject)).map_err(|_| Failure::Isolation)?,
     ))
@@ -113,9 +113,9 @@ pub(super) fn stopped_accounts(
 }
 // The key can outlive both the marker and the directory. Index the rows
 // like Node does so even a pending marker with no subject can be checked.
-fn tombstones(data: &Path, issuer: &str) -> Result<BTreeSet<String>> {
+pub(super) fn tombstones(data: &Path, issuer: &str) -> Result<BTreeSet<String>> {
     let path = data.join("core.db");
-    files::private(&path, false)?;
+    files::live_database(&path)?;
     let core = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -210,7 +210,7 @@ fn match_owner(_src: &Path, _dst: &Path) -> Result<()> {
 fn publish(src: &Path, dst: &Path, owner: &Path) -> Result<()> {
     let parent = dst.parent().ok_or(Failure::Permission)?;
     files::private(parent, true)?;
-    if regular(dst)? && files::hash(src)? == files::hash(dst)? {
+    if regular(dst)? && files::hash(src)? == files::live_hash(dst)? {
         return Ok(());
     }
     let stage = parent.join(Uuid::new_v4().to_string());
@@ -233,11 +233,11 @@ pub(super) fn original(data: &Path) -> Result<()> {
         for suffix in ["-wal", "-shm"] {
             let path = data.join(format!("{name}{suffix}"));
             if regular(&path)? {
-                files::private(&path, false)?;
+                files::live_database(&path)?;
                 fs::remove_file(path).map_err(|_| Failure::Disk)?;
             }
         }
-        check_db(&db)?;
+        integrity(&db)?;
     }
     files::sync_dir(data)
 }
@@ -286,6 +286,9 @@ fn process_intents(candidate: &Path, data: &Path, issuer: &str, apply: bool) -> 
 
 pub(crate) fn check_db(path: &Path) -> Result<()> {
     files::private(path, false)?;
+    integrity(path)
+}
+fn integrity(path: &Path) -> Result<()> {
     for suffix in ["-journal", "-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
@@ -327,14 +330,14 @@ pub(super) fn preflight_candidate(candidate: &Path, data: &Path, issuer: &str) -
         files::private(&data.join(journal), false)?;
     }
     for name in ["core.db", "runtime.db"] {
-        files::private(&data.join(name), false)?;
+        files::live_database(&data.join(name))?;
         if regular(&data.join(format!("{name}-journal")))? {
             return Err(Failure::Restore);
         }
         for suffix in ["-wal", "-shm"] {
             let path = data.join(format!("{name}{suffix}"));
             if regular(&path)? {
-                files::private(&path, false)?;
+                files::live_database(&path)?;
             }
         }
     }
@@ -359,15 +362,15 @@ pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> 
         for suffix in ["-wal", "-shm"] {
             let path = data.join(format!("{name}{suffix}"));
             if regular(&path)? {
-                files::private(&path, false)?;
+                files::live_database(&path)?;
                 fs::remove_file(path).map_err(|_| Failure::Disk)?;
             }
         }
         files::sync_dir(data)?;
         let hash = files::hash(&candidate.join(name))?;
-        if published.get(name) != Some(&hash) || files::hash(&data.join(name))? != hash {
+        if published.get(name) != Some(&hash) || files::live_hash(&data.join(name))? != hash {
             publish(&candidate.join(name), &data.join(name), &data.join(name))?;
-            if files::hash(&data.join(name))? != hash {
+            if files::live_hash(&data.join(name))? != hash {
                 return Err(Failure::Restore);
             }
             published.insert(name.to_owned(), hash);
