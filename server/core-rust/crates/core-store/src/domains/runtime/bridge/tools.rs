@@ -223,16 +223,12 @@ impl Workspace {
                 if device {
                     local_version = local_grant(tx, &id).await?;
                 }
-                let mut connector_needs_gate = true;
                 if action == "connector.call" {
-                    let meta = tx.assistant_connector(&id).await.ok();
-                    connector_version = meta.as_ref().and_then(|r| r["version"].as_i64());
-                    let tool_meta = meta
-                        .as_ref()
-                        .and_then(|r| r["tools"].as_array())
-                        .and_then(|list| list.iter().find(|t| t["name"] == args["tool"]));
-                    connector_needs_gate =
-                        core_domain::domains::connectors::call_needs_approval(&args, tool_meta);
+                    connector_version = tx
+                        .assistant_connector(&id)
+                        .await
+                        .ok()
+                        .and_then(|r| r["version"].as_i64());
                 }
                 let resource_version = local_version.or(connector_version).unwrap_or(0);
                 let group = tx
@@ -257,9 +253,9 @@ impl Workspace {
                     && (!has_refs || s.private)
                     && (!device || local_version.is_some())
                 {
-                    let gate_required = rule.gate == ToolGate::Always
-                        || (rule.gate == ToolGate::Standard && s.standard && connector_needs_gate);
-                    approval = mismatch || gate_required;
+                    approval = mismatch
+                        || rule.gate == ToolGate::Always
+                        || (rule.gate == ToolGate::Standard && s.standard);
                     if approval && !mismatch && covered(action) && s.private {
                         plan = running_plan(tx, task).await?;
                         approval = plan.is_none();
@@ -313,20 +309,16 @@ impl Workspace {
         let expected = canonical(
             &json!({"version":1,"callId":op.call_id,"botId":s.bot,"taskId":op.task,"capability":op.action,"targetId":op.target,"arguments":args}),
         );
-        let mut connector_needs_gate = true;
         if op.action == "connector.call" {
-            let meta = tx.assistant_connector(&op.target).await.ok();
-            let live_ver = meta.as_ref().and_then(|r| r["version"].as_i64());
+            let live_ver = tx
+                .assistant_connector(&op.target)
+                .await
+                .ok()
+                .and_then(|r| r["version"].as_i64());
             let snap_ver = snapshot["resourceVersion"].as_i64().unwrap_or(0);
             if snap_ver > 0 && live_ver != Some(snap_ver) {
                 return Err(CoreError::Forbidden);
             }
-            let tool_meta = meta
-                .as_ref()
-                .and_then(|r| r["tools"].as_array())
-                .and_then(|list| list.iter().find(|t| t["name"] == args["tool"]));
-            connector_needs_gate =
-                core_domain::domains::connectors::call_needs_approval(&args, tool_meta);
         }
         if expected != env
             || hash(&env) != op.hash
@@ -341,8 +333,7 @@ impl Workspace {
             || !s.permits(rule.scope)
             || !s.grants.permits(&op.action)?
             || matches!(rule.gate, ToolGate::Missing(_))
-            || (rule.gate == ToolGate::Always
-                || (rule.gate == ToolGate::Standard && s.standard && connector_needs_gate))
+            || (rule.gate == ToolGate::Always || (rule.gate == ToolGate::Standard && s.standard))
                 && snapshot["requireApproval"] != true
                 && !(s.private
                     && covered(&op.action)

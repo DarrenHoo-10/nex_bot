@@ -337,7 +337,9 @@ pub fn webhook_url(origin: &str, monitor_id: &str) -> Result<String> {
         .map_err(|_| invalid("Core 尚未配置公网 HTTPS 地址"))
 }
 
-/// Validates optional `risk` and `riskReason` markers on assistant tool calls.
+/// Validates optional `risk` and `riskReason` markers on assistant tool calls
+/// (format check only; per legacy `policy.ts:369`, these markers do not gate
+/// execution behind user approvals).
 pub fn validate_call_risk(args: &Value) -> Result<()> {
     if let Some(risk) = args.get("risk").filter(|v| !v.is_null())
         && !matches!(risk.as_str(), Some("standard" | "dangerous"))
@@ -354,108 +356,17 @@ pub fn validate_call_risk(args: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Legacy `risk.ts:connectorNeedsApproval`: determines whether a `connector.call`
-/// is a write/destructive operation that requires user approval before execution.
-pub fn call_needs_approval(args: &Value, tool: Option<&Value>) -> bool {
-    use regex::Regex;
-    use std::sync::LazyLock;
-    static CAMEL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([a-z])([A-Z])").unwrap());
-    static DANGER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|[^a-z])(?:delete|remove|drop|truncate|destroy|send|publish|post|pay|payment|purchase|transfer|checkout|charge|refund|install|uninstall)(?:$|[^a-z])").unwrap()
-    });
-    static READ: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|[^a-z])(?:get|read|list|search|fetch|query|lookup|count|describe)(?:$|[^a-z])").unwrap()
-    });
-    static SQL_WRITE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:^|;)\s*(?:delete\s+from|drop\s+(?:table|database)|truncate\s+table|update\s+\S+\s+set)\b").unwrap()
-    });
-
-    if args["risk"] == "dangerous" {
-        return true;
-    }
-    let raw_name = args["tool"].as_str().unwrap_or("");
-    let name = CAMEL.replace_all(raw_name, "$1 $2");
-    let danger = DANGER.find(&name);
-    let read = READ.find(&name);
-    if let Some(d) = danger
-        && read.is_none_or(|r| d.start() < r.start())
-    {
-        return true;
-    }
-    let params = args.get("parameters").and_then(Value::as_object);
-    if let Some(p) = params {
-        for key in ["action", "operation", "method"] {
-            if p.get(key)
-                .and_then(Value::as_str)
-                .is_some_and(|v| DANGER.is_match(v))
-            {
-                return true;
-            }
-        }
-        for key in ["sql", "query"] {
-            if p.get(key)
-                .and_then(Value::as_str)
-                .is_some_and(|v| SQL_WRITE.is_match(v))
-            {
-                return true;
-            }
-        }
-        if p.get("command").and_then(Value::as_str).is_some() {
-            return true;
-        }
-    }
-    if tool.is_some_and(|t| t["annotations"]["destructiveHint"] == true) {
-        return true;
-    }
-    if tool.is_some_and(|t| t["annotations"]["readOnlyHint"] == true) {
-        return false;
-    }
-    args["risk"] != "standard"
-}
-
 #[cfg(test)]
-mod approval_tests {
+mod risk_format_tests {
     use super::*;
 
     #[test]
-    fn write_and_destructive_connector_calls_require_approval() {
-        let ro = json!({"annotations": {"readOnlyHint": true, "destructiveHint": false}});
-        let rw = json!({"annotations": {"readOnlyHint": false, "destructiveHint": true}});
-        assert!(!call_needs_approval(
-            &json!({"tool": "github.pr.list"}),
-            Some(&ro)
-        ));
-        assert!(!call_needs_approval(
-            &json!({"tool": "gmail.search"}),
-            Some(&ro)
-        ));
-        assert!(call_needs_approval(
-            &json!({"tool": "github.merge"}),
-            Some(&rw)
-        ));
-        assert!(call_needs_approval(
-            &json!({"tool": "github.comment"}),
-            Some(&rw)
-        ));
-        assert!(call_needs_approval(
-            &json!({"tool": "deleteItem"}),
-            Some(&ro)
-        ));
-        assert!(call_needs_approval(
-            &json!({"tool": "query_db", "parameters": {"sql": "DELETE FROM orders"}}),
-            Some(&ro)
-        ));
-        assert!(call_needs_approval(
-            &json!({"tool": "unknown_mcp_tool"}),
-            None
-        ));
-        assert!(!call_needs_approval(
-            &json!({"tool": "unknown_mcp_tool", "risk": "standard"}),
-            None
-        ));
-        assert!(call_needs_approval(
-            &json!({"tool": "github.me", "risk": "dangerous"}),
-            Some(&ro)
-        ));
+    fn validate_call_risk_checks_marker_format_only() {
+        assert!(validate_call_risk(&json!({})).is_ok());
+        assert!(validate_call_risk(&json!({"risk": "standard", "riskReason": "read"})).is_ok());
+        assert!(validate_call_risk(&json!({"risk": "dangerous", "riskReason": "write"})).is_ok());
+        assert!(validate_call_risk(&json!({"risk": "invalid"})).is_err());
+        assert!(validate_call_risk(&json!({"riskReason": 123})).is_err());
+        assert!(validate_call_risk(&json!({"riskReason": "a".repeat(501)})).is_err());
     }
 }

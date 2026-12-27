@@ -8,7 +8,7 @@ use core_store::{Store, WriteTx, domains::connectors::Services as ConnectorServi
 pub(super) const ENTRIES: &[Entry] = &[
     local("connector.list", Task, Direct, list_connectors),
     local("connector.tools", Task, Direct, list_tools),
-    stateful("connector.call", Task, ToolGate::Standard, prepare_call),
+    stateful("connector.call", Task, Direct, prepare_call),
 ];
 
 fn github_monitor_capability() -> Value {
@@ -840,7 +840,7 @@ mod tests {
             });
 
             let reg = Registry::new().unwrap();
-            assert_eq!(reg.rule("connector.call").unwrap().gate, ToolGate::Standard);
+            assert_eq!(reg.rule("connector.call").unwrap().gate, Direct);
             reg.bind_services(Services {
                 store: store.clone(),
                 shutdown: CancellationToken::new(),
