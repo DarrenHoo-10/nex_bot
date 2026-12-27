@@ -47,7 +47,11 @@ pub struct DeviceMaskPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum DeviceSettlement {
-    /// Roll back the whole D04 transaction and remask the same raw receipt.
+    /// Roll back the whole D04 transaction. For one inbound frame the
+    /// gateway may reload the policy and remask the original bytes at
+    /// most three times after the initial attempt. On further churn return
+    /// CoreError::Busy without ACK so the device can resend the receipt.
+    /// This never permits reissuing the device operation.
     RefreshPolicy,
     /// The tool ledger owns the body. Commit D04 with result_in_tool=true.
     Shared,
@@ -124,7 +128,9 @@ impl DeviceMaskPlan {
 }
 
 impl MaskedDeviceResult {
-    /// Required for D04's legacy duplicate check too. Do not ACK on false.
+    /// Required for D04's legacy duplicate check too. A false result
+    /// consumes the same refresh budget as DeviceSettlement::RefreshPolicy.
+    /// Never ACK a result checked against an obsolete policy.
     pub async fn current(&self, tx: &mut PgWrite, proof: &ReceiptProof<'_>) -> Result<bool> {
         tx.lock_workflow().await?;
         if &self.caller != tx.context().principal()
