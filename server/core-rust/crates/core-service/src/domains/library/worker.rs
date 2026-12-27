@@ -592,7 +592,7 @@ pub(super) async fn poll(tx: &mut PgWrite, w: &Workers, flight: &mut Flight) -> 
     Ok(reply)
 }
 
-enum Outcome {
+pub(super) enum Outcome {
     Idle,
     Waiting(usize),
     Applied(usize),
@@ -665,11 +665,17 @@ async fn matters_pass(
     let at = now(&r.state)?;
     let mut tx = store.write(&r.context, &r.fence).await?;
     tx.library_lock().await?;
-    if tx.library_job_revision().await? != revision {
-        return Ok(matters_next(true));
-    }
     let live = svc.memory.catalog(&mut tx).await?;
-    if !same_owner(&inv.source, &live) || !tx.library_project_context_current(inv, &live).await? {
+    if !live.enabled {
+        tx.library_discard_prepared().await?;
+        let again = tx.library_gc(at).await?;
+        tx.commit().await?;
+        return Ok(matters_next(again));
+    }
+    if tx.library_job_revision().await? != revision
+        || !same_owner(&inv.source, &live)
+        || !tx.library_project_context_current(inv, &live).await?
+    {
         return Ok(matters_next(true));
     }
     prep.changed = tx.library_changed_projects(inv, &live).await?;
@@ -680,10 +686,6 @@ async fn matters_pass(
     inv.retired_loose.clear();
     tx.library_retired_names(inv).await?;
     let mut again = tx.library_gc(at).await?;
-    if !inv.source.enabled {
-        tx.commit().await?;
-        return Ok(matters_next(again));
-    }
     if tx.batch_full()
         || (prep.changed.is_empty()
             && inv.source.folder_targets == live.folder_targets
@@ -879,9 +881,7 @@ async fn organize(
     let mut flight = c.flight.clone().unwrap_or_default();
     let mut reply = None;
     if flight.prepared {
-        return super::sources::resume(tx, svc, w, fresh, c, flight, (at, &prep.changed))
-            .await
-            .map(|more| if more { Outcome::More } else { Outcome::Idle });
+        return super::sources::resume(tx, svc, w, fresh, c, flight, (at, &prep.changed)).await;
     }
     if c.flight.is_some() {
         let answer = poll(tx, w, &mut flight).await?;

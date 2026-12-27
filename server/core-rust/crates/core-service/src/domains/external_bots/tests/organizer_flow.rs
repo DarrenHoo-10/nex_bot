@@ -225,6 +225,13 @@ async fn unbound_organizer_selects_model_before_any_request_is_reserved() {
     .await
 }
 
+tokio::task_local! {
+    static ELAPSED: Duration;
+}
+fn core_time() -> SystemTime {
+    SystemTime::now() + ELAPSED.try_with(|v| *v).unwrap_or_default()
+}
+
 #[tokio::test]
 async fn actual_library_material_apply_review_and_replay() {
     for mode in [
@@ -237,6 +244,10 @@ async fn actual_library_material_apply_review_and_replay() {
         "switch-after",
         "disable-after",
         "delete-after",
+        "library-off",
+        "parked",
+        "offline-other",
+        "change-on-resume",
         "changed",
         "source-turn",
         "hidden",
@@ -244,9 +255,17 @@ async fn actual_library_material_apply_review_and_replay() {
         "team",
         "joined",
         "conversation",
+        "started",
+        "generation",
+        "repo-root",
+        "late-start",
+        "old-generation",
         "offline",
         "cooldown",
         "siblings",
+        "siblings-existing",
+        "group-last",
+        "group-last-main",
         "independent",
         "group-rename",
         "group-merge",
@@ -271,29 +290,34 @@ async fn actual_library_material_apply_review_and_replay() {
                 INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,checkin_every_minutes,last_seen_at,created_at,updated_at)
                 VALUES(app.current_wid(),'b','muse','{token}',5,extract(epoch FROM clock_timestamp())*1000,1,1);
                 INSERT INTO app.library_settings VALUES(app.current_wid(),1,false,true,0)")).await;
-            let revoked=matches!(mode,"hidden"|"moved"|"team"|"joined"|"conversation");
-            if revoked || matches!(mode,"matter"|"source-turn") {
+            let revoked=matches!(mode,"hidden"|"moved"|"team"|"joined"|"conversation"|"started"|"generation"|"repo-root"|"late-start");
+            if revoked || matches!(mode,"matter"|"source-turn"|"old-generation"|"change-on-resume") {
                 db.seed(&store,&ctx,&fence,"
                     INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
                     SELECT app.current_wid(),'d:e:'||k,'d','codex',k,'','/repo','idle',1,1,1 FROM unnest(ARRAY['s','other']) k;
                     INSERT INTO app.cli_agent_turns(wid,session_key,turn_id,started_at,outcome,digest_json,updated_at)
                     SELECT app.current_wid(),key,'t',1,'end','{}',1 FROM app.cli_agent_sessions").await;
             }
-            if mode.starts_with("group") {
-                let keys=if matches!(mode,"group-rename"|"group-merge") {"'repo','repo-old'"} else {"'a','b'"};
-                db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
-                    INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
+            const SORT:&str="INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0)";
+            if mode.starts_with("group") || mode=="siblings-existing" {
+                if mode.starts_with("group") && !mode.starts_with("group-last") {
+                    db.seed(&store,&ctx,&fence,SORT).await;
+                }
+                let keys=if matches!(mode,"group-rename"|"group-merge"|"siblings-existing") {"'repo','repo-old'"} else {"'a','b'"};
+                db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.kb_books(wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at,project_key)
                     SELECT app.current_wid(),k,'w','local-owner',k,'事项 · '||k,'','workspace','active',1,1,1,k FROM unnest(ARRAY[{keys}]) k;
                     UPDATE app.kb_books SET index_document_id=id;
                     INSERT INTO app.matter_pages SELECT wid,id,id,'[]','',false,1,'[]','[]',1,'{{}}',1 FROM app.kb_books")).await;
             }
+            let disabled=Arc::new(AtomicBool::new(false));
+            let second=Arc::new(AtomicBool::new(matches!(mode,"siblings"|"siblings-existing"|"independent"|"group-rename"|"group-merge")));
             let (services,workers,counter)=if mode=="large" {
                 library::tests::large_organizer_fixture(&db,&store,&ctx,&fence).await
             } else {
-                let (s,w)=library::tests::organizer_fixture(mode);
+                let (s,w)=library::tests::organizer_fixture(mode,disabled.clone(),second.clone());
                 (s,w,Default::default())
             };
-            let state=AppState::new(CancellationToken::new(), Config {core_id:"fixture".into(),now:SystemTime::now},
+            let state=AppState::new(CancellationToken::new(), Config {core_id:"fixture".into(),now:core_time},
                 store.clone(),Arc::new(Owner(db.wid,Principal::ExternalBot("b".into()))))
                 .with_service(VaultKey::from_root(&[9;32],None).unwrap()).with_service(services);
             let changed=Arc::new(AtomicBool::new(false));
@@ -321,6 +345,14 @@ async fn actual_library_material_apply_review_and_replay() {
             let run=library::JOBS.iter().find(|j|j.name==name).unwrap().run;
             for round in 0..if matches!(mode,"chapter"|"negative-review"){2}else{1} {
                 run(job()).await.unwrap();
+                if mode.starts_with("group-last") {
+                    db.seed(&store,&ctx,&fence,SORT).await;
+                    run(job()).await.unwrap();
+                    if mode=="group-last-main" {
+                        db.seed(&store,&ctx,&fence,"UPDATE app.matter_sorting SET page_cursor='',inflight=(SELECT inflight||jsonb_build_object('range_key','') FROM app.library_sort_wait);
+                            DELETE FROM app.library_sort_wait").await;
+                    }
+                }
                 if mode=="ordinary-access" {
                     let counts:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.organizer_requests),(SELECT count(*) FROM app.matter_pages)").fetch_one(&db.admin).await.unwrap();
                     assert_eq!(counts,(0,1));
@@ -386,6 +418,10 @@ async fn actual_library_material_apply_review_and_replay() {
                 if matches!(mode,"chapter"|"negative-review") {assert!(material.contains("甲") && material.contains("乙"));}
                 if revoked {
                     let sql=match mode {
+                        "started"=>"INSERT INTO app.cli_agent_conversation(wid,session_key,item_id,turn_id,ts,seq,epoch,body) VALUES(app.current_wid(),'d:e:s','prompt','t:started',1,1,1,'new prompt')",
+                        "generation"=>"UPDATE app.cli_agent_sessions SET conversation_generation=gen_random_uuid() WHERE key='d:e:s'",
+                        "repo-root"=>"UPDATE app.cli_agent_sessions SET repo_root='/changed' WHERE key='d:e:s'",
+                        "late-start"=>"INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at) VALUES(app.current_wid(),'op','d','d:e:s','start','{}','succeeded','fixture',1)",
                         "hidden"=>"UPDATE app.cli_agent_sessions SET hidden=1 WHERE key='d:e:s'",
                         "moved"=>"UPDATE app.cli_agent_sessions SET cwd='/changed' WHERE key='d:e:s'",
                         "joined"=>"INSERT INTO app.group_cli_sessions VALUES(app.current_wid(),'d:e:s','group')",
@@ -399,6 +435,9 @@ async fn actual_library_material_apply_review_and_replay() {
                     let late=http("POST",&path,json!({"text":{"results":{"1":{"pages":[synthetic_page(0)]}}}})).await;
                     assert!(!late.to_string().contains("采用试验数据"));
                     break;
+                }
+                if mode=="old-generation" {
+                    db.seed(&store,&ctx,&fence,"INSERT INTO app.cli_agent_conversation(wid,session_key,item_id,turn_id,ts,seq,epoch,body,generation) VALUES(app.current_wid(),'d:e:s','i','t:started',1,1,1,'obsolete',gen_random_uuid())").await;
                 }
                 if mode=="changed"{changed.store(true,Ordering::SeqCst);}
                 // Only a change in the selected session invalidates the answer.
@@ -430,10 +469,11 @@ async fn actual_library_material_apply_review_and_replay() {
                 // lane. D22 gathers both requests into this task in order.
                 let input=match mode {
                     "fallback"=>json!({"text":{"skip":[1]}}),
-                    "siblings"|"independent"=>json!({"text":{"results":{"1":{"pages":[synthetic_page(1)]},"2":{"pages":[synthetic_page(2)]}}}}),
+                    "group-last"|"group-last-main"=>json!({"text":{"results":{"1":{"pages":[synthetic_page(1)]},"2":{"items":[]}}}}),
+                    "siblings"|"siblings-existing"|"independent"=>json!({"text":{"results":{"1":{"pages":[synthetic_page(1)]},"2":{"pages":[synthetic_page(2)]}}}}),
                     "group-rename"|"group-merge"=>{
                         let keys=if mode=="group-merge"{json!(["repo","repo-old"])}else{json!(["repo"])};
-                        json!({"text":{"results":{"1":{"items":[],"projects":[{"keys":keys,"name":"repo-main"}]},"2":{"pages":[synthetic_page(1)]}}}})
+                        json!({"text":{"results":{"1":{"items":[],"projects":[{"keys":keys,"name":"repo-main"}]},"2":{"pages":[synthetic_page(1)]},"3":{"pages":[synthetic_page(2)]}}}})
                     }
                     "group"|"group-busy"=>{
                         assert!(material.contains("采用试验数据"));
@@ -463,11 +503,29 @@ async fn actual_library_material_apply_review_and_replay() {
                 }
             }
             let status:String=sqlx::query_scalar("SELECT status FROM app.organizer_requests ORDER BY serial DESC LIMIT 1").fetch_one(&db.admin).await.unwrap();
-            if matches!(mode,"group-merge"|"group-rename"|"siblings"|"independent") {
+            if mode.starts_with("group-last") {
+                assert_eq!(status,"dropped");
+                run(job()).await.unwrap();
+                if mode=="group-last-main" {
+                    let cursor:String=sqlx::query_scalar("SELECT page_cursor FROM app.matter_sorting").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(cursor,"");
+                    run(job()).await.unwrap();
+                }
+                let retried:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.library_sort_wait w JOIN app.organizer_requests r ON r.source_id=w.inflight->>'key' AND r.version=(w.inflight->>'started')::bigint WHERE r.status='waiting' AND jsonb_array_length(w.inflight->'pages')=2)").fetch_one(&db.admin).await.unwrap();
+                assert!(retried,"{mode}");
+                return;
+            }
+            if matches!(mode,"group-merge"|"group-rename"|"siblings"|"siblings-existing"|"independent") {
                 let statuses:Vec<(String,i32)>=sqlx::query_as("SELECT status,tries FROM app.organizer_requests ORDER BY serial").fetch_all(&db.admin).await.unwrap();
-                assert_eq!(statuses,vec![("accepted".to_string(),0),(if mode=="independent"{"accepted"}else{"dropped"}.to_owned(),0)],"{mode}");
+                let mut expected=vec![("accepted".to_string(),0),(if mode=="independent"{"accepted"}else{"dropped"}.to_owned(),0)];
+                if mode.starts_with("group") {
+                    expected.push(("accepted".into(),0));
+                    let third:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key='z-other'").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!(third,1,"{mode}");
+                }
+                assert_eq!(statuses,expected,"{mode}");
                 let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages").fetch_one(&db.admin).await.unwrap();
-                assert_eq!(n,if mode=="siblings"{1}else{2},"{mode}");
+                assert_eq!(n,match mode {"siblings"=>1,"independent"=>2,_=>3},"{mode}");
                 return;
             }
             assert_eq!(status,match mode{_ if revoked=>"dropped","changed"|"source-turn"|"forgotten"|"before-read"|"between"=>"dropped","fallback"=>"skipped",_=>"accepted"},"{mode}");
@@ -490,27 +548,67 @@ async fn actual_library_material_apply_review_and_replay() {
                 if mode=="group-busy" {
                     let retained:(bool,i64)=sqlx::query_as("SELECT documents @> ARRAY['a','b'],(SELECT count(*) FROM app.library_sort_wait) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
                     assert_eq!(retained,(true,1));
-                    db.seed(&store,&ctx,&fence,"UPDATE app.library_sort_wait SET next_at=0").await;
                 }
-                if matches!(mode,"switch-after"|"disable-after"|"delete-after") {
-                    let saved:(i64,String)=sqlx::query_as("SELECT (SELECT count(*) FROM app.matter_pages),inflight->>'organizer' FROM app.matter_state").fetch_one(&db.admin).await.unwrap();
-                    assert_eq!(saved,(8,"b".to_owned()));
-                    if mode=="delete-after"{
-                        db.seed(&store,&ctx,&fence,"DELETE FROM app.external_bots WHERE bot_id='b'").await;
-                    } else {
-                        changed.store(true,Ordering::SeqCst);
+                if matches!(mode,"switch-after"|"disable-after"|"delete-after"|"library-off"|"parked"|"offline"|"offline-other") {
+                    let saved:(i64,String,i64,String)=sqlx::query_as("SELECT (SELECT count(*) FROM app.matter_pages),inflight->>'organizer',(inflight->>'confirmed_at')::bigint,inflight->>'key' FROM app.matter_state").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!((saved.0,saved.1.as_str()),(8,"b"));
+                    db.seed(&store,&ctx,&fence,"UPDATE app.external_bots SET last_seen_at=1").await;
+                    second.store(mode=="offline-other",Ordering::SeqCst);
+                    let next=run(job()).await.unwrap().unwrap();
+                    let waiting:(i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.matter_pages WHERE project_key='repo'),(SELECT count(*) FROM app.library_actions),next_at,(inflight->>'confirmed_at')::bigint FROM app.matter_state WHERE project_key='repo'").fetch_one(&db.admin).await.unwrap();
+                    assert_eq!((waiting.0,waiting.1,waiting.3),(8,1,saved.2));
+                    assert!(waiting.2>saved.2);
+                    if mode=="offline-other" {
+                        let progress:i64=sqlx::query_scalar("SELECT covered_until FROM app.matter_state WHERE project_key='z-other'").fetch_one(&db.admin).await.unwrap();
+                        assert_eq!(progress,123);
+                        return;
                     }
+                    assert!(next>tokio::time::Instant::now()+Duration::from_secs(20),"{mode}");
+                    if matches!(mode,"parked"|"delete-after") {
+                        ELAPSED.scope(Duration::from_secs(1801),run(job())).await.unwrap();
+                        let due:i64=sqlx::query_scalar("SELECT next_at FROM app.matter_state").fetch_one(&db.admin).await.unwrap();
+                        assert_eq!(due,i64::MAX);
+                        if mode=="parked" {
+                            let owner=context(db.wid,Principal::User("local-owner".into())).await;
+                            let source=core_domain::domains::library::Snapshot{owner_user_id:"local-owner".into(),..Default::default()};
+                            let mut tx=store.write(&owner,&fence).await.unwrap();
+                            tx.library_lock().await.unwrap();
+                            assert_eq!(tx.library_unknown(&source,saved.2+1_800_000,None).await.unwrap()[0]["key"],saved.3);
+                            tx.library_close_unknown(&source,&saved.3,saved.2+1_800_000).await.unwrap();
+                            tx.commit().await.unwrap();
+                            let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
+                            assert_eq!(n,0);
+                            return;
+                        }
+                    }
+                    match mode {
+                        "offline"=>db.seed(&store,&ctx,&fence,"UPDATE app.external_bots SET last_seen_at=extract(epoch FROM clock_timestamp())*1000").await,
+                        "library-off"=>disabled.store(true,Ordering::SeqCst),
+                        _=>{
+                            let mut wake=store.subscribe();
+                            let mut tx=store.write(&ctx,&fence).await.unwrap();
+                            if mode=="delete-after" {
+                                tx.organizer_release("b").await.unwrap();
+                            } else {
+                                changed.store(true,Ordering::SeqCst);
+                                tx.organizer_cancel(None).await.unwrap();
+                            }
+                            tx.commit().await.unwrap();
+                            assert_eq!(wake.try_recv().unwrap().topic,"library.matters");
+                            let due:i64=sqlx::query_scalar("SELECT next_at FROM app.matter_state").fetch_one(&db.admin).await.unwrap();
+                            assert_eq!(due,0);
+                            if mode=="delete-after" {
+                                db.seed(&store,&ctx,&fence,"DELETE FROM app.external_bots WHERE bot_id='b'").await;
+                            }
+                        }
+                    }
+                }
+                if mode=="change-on-resume" {
+                    db.seed(&store,&ctx,&fence,"UPDATE app.cli_agent_sessions SET repo_root='/other' WHERE key='d:e:s'").await;
                 }
                 if mode=="busy" {
                     let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.matter_state WHERE (inflight->>'prepared')::boolean AND (inflight->>'confirmed_at')::bigint>0)").fetch_one(&db.admin).await.unwrap();
                     assert!(pending,"the deferred edit and receipt must commit together");
-                }
-                if mode=="offline"{
-                    db.seed(&store,&ctx,&fence,"UPDATE app.external_bots SET last_seen_at=1").await;
-                    run(job()).await.unwrap();
-                    let waiting:(i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM app.matter_pages),(SELECT count(*) FROM app.library_actions)").fetch_one(&db.admin).await.unwrap();
-                    assert_eq!(waiting,(8,1));
-                    db.seed(&store,&ctx,&fence,"UPDATE app.external_bots SET last_seen_at=extract(epoch FROM clock_timestamp())*1000; UPDATE app.matter_state SET next_at=0").await;
                 }
                 if mode=="cooldown"{
                     db.seed(&store,&ctx,&fence,"UPDATE app.organizer_state SET rest_until=9223372036854775807").await;
@@ -522,9 +620,9 @@ async fn actual_library_material_apply_review_and_replay() {
                     let remaining:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
                     assert_eq!(remaining,0);
                 }
-                run(job()).await.unwrap();
+                ELAPSED.scope(Duration::from_secs(60),run(job())).await.unwrap();
                 let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.matter_pages WHERE project_key IN ('repo','target')").fetch_one(&db.admin).await.unwrap();
-                assert_eq!(count,match mode{"matter"|"offline"|"cooldown"=>10,"mid-write"|"switch-after"|"disable-after"|"delete-after"=>8,"group"|"group-busy"=>2,"fallback"|"busy"=>1,"large"=>200,_=>0},"{mode}");
+                assert_eq!(count,match mode{"matter"|"old-generation"|"offline"|"cooldown"=>10,"library-off"|"change-on-resume"|"mid-write"|"switch-after"|"disable-after"|"delete-after"=>8,"group"|"group-busy"=>2,"fallback"|"busy"=>1,"large"=>200,_=>0},"{mode}");
                 let pending:i64=sqlx::query_scalar("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap();
                 assert_eq!(pending,0,"{mode}");
             }

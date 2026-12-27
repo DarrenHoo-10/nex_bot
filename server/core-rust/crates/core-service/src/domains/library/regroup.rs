@@ -225,6 +225,31 @@ pub(super) async fn regroup(
         };
         match result {
             Answer::Pending => Answer::Pending,
+            // An earlier answer in the same task may have changed the
+            // project list. Do not count a discarded grouping as coverage.
+            Answer::Dropped
+                if !flight.prepared
+                    && flight.external
+                    && flight.merge_books != merge_books
+                    && flight.source_hash == hash(&bot) =>
+            {
+                if flight.range_key.is_empty() {
+                    tx.library_sorted(&state.cursor, 0, false, at).await?;
+                    return Ok(true);
+                }
+                if pages.is_empty() {
+                    tx.library_finish_sort(&flight, at).await?;
+                    return Ok(true);
+                }
+                // Other ranges may already have progressed. Rebuild this
+                // one from its still-live page IDs without rewinding them.
+                let previous = flight;
+                flight = current();
+                flight.range_key = previous.range_key;
+                flight.end = previous.end;
+                flight.last = previous.last;
+                dispatch(tx, w, &bot, &data, &stamp, &mut flight).await?
+            }
             Answer::Dropped => {
                 tx.library_finish_sort(&flight, at).await?;
                 return Ok(true);

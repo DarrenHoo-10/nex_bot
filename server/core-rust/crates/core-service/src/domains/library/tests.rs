@@ -126,6 +126,7 @@ struct IndexFixture {
     page_locks: Option<Uuid>,
     blocked_moves: std::collections::HashSet<String>,
     ordinary_access_only: bool,
+    disabled: Arc<std::sync::atomic::AtomicBool>,
     reject_merge: bool,
     locked_members: Option<Vec<(String, i64)>>,
     require_read_search: bool,
@@ -314,7 +315,7 @@ impl<T: Send> Sources<T> for Memory {
                 repositories: fixture.repositories.clone(),
                 workspace: "w".into(),
                 owner_user_id: "local-owner".into(),
-                enabled: true,
+                enabled: !fixture.disabled.load(Ordering::SeqCst),
                 bots: vec![json!({"id":"b","name":"Bot"})],
                 documents,
                 notes: fixture
@@ -1574,8 +1575,13 @@ async fn deleted_matter_titles_and_slugs_block_automatic_creation_only() {
     }).await
 }
 
-pub(crate) fn organizer_fixture(mode: &str) -> (Services, Workers) {
+pub(crate) fn organizer_fixture(
+    mode: &str,
+    disabled: Arc<std::sync::atomic::AtomicBool>,
+    second: Arc<std::sync::atomic::AtomicBool>,
+) -> (Services, Workers) {
     let m = Memory::default();
+    m.6.lock().unwrap().disabled = disabled;
     if mode == "ordinary-access" {
         m.6.lock().unwrap().ordinary_access_only = true;
     }
@@ -1585,12 +1591,12 @@ pub(crate) fn organizer_fixture(mode: &str) -> (Services, Workers) {
     if matches!(mode, "chapter" | "negative-review") {
         m.6.lock().unwrap().materials =
             reconciliation_tests::topics().into_iter().take(1).collect();
-    } else if mode.starts_with("group") {
+    } else if mode.starts_with("group") || mode == "siblings-existing" {
         if mode == "group-busy" {
             m.6.lock().unwrap().page_locks = Some(Uuid::nil());
         }
         m.6.lock().unwrap().compose_bot = Some("b".into());
-        let keys = if matches!(mode, "group-rename" | "group-merge") {
+        let keys = if matches!(mode, "group-rename" | "group-merge" | "siblings-existing") {
             ["repo", "repo-old"]
         } else {
             ["a", "b"]
@@ -1619,11 +1625,8 @@ pub(crate) fn organizer_fixture(mode: &str) -> (Services, Workers) {
             publisher: Box::new(m),
         },
         Workers(Box::new(Model {
-            same_project: mode == "siblings",
-            second: Arc::new(std::sync::atomic::AtomicBool::new(matches!(
-                mode,
-                "siblings" | "independent"
-            ))),
+            same_project: mode.starts_with("siblings"),
+            second,
             ..Default::default()
         })),
     )
@@ -1638,7 +1641,7 @@ pub(crate) async fn large_organizer_fixture(
     let m = Memory::default();
     batch_tests::seed_projects(db, store, ctx, fence, &m).await;
     let counter = m.6.lock().unwrap().catalog_writes.clone();
-    let (mut svc, _) = organizer_fixture("matter");
+    let (mut svc, _) = organizer_fixture("matter", Default::default(), Default::default());
     svc.memory = Box::new(m.clone());
     svc.reader = Box::new(m);
     (

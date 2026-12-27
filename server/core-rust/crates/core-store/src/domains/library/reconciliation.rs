@@ -182,6 +182,43 @@ impl PgWrite {
     pub async fn library_reconciled(&mut self, key: &str) -> Result<bool> {
         self.library_reconciled_many(&[key]).await
     }
+    /// An assistant change must reach accepted work even if it is parked.
+    /// Keep the original confirmation clock and the immutable receipt.
+    pub(crate) async fn library_wake_prepared(&mut self, bot: Option<&str>) -> Result<()> {
+        for table in ["matter_state", "matter_sorting", "library_sort_wait"] {
+            let sql = format!(
+                "UPDATE app.{table} SET next_at=0 WHERE wid=$1 AND inflight->>'prepared'='true'
+                 AND ($2::text IS NULL OR inflight->>'organizer'=$2)"
+            );
+            sqlx::query(&sql)
+                .bind(self.context().wid())
+                .bind(bot)
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        self.notify_on_commit("library.matters");
+        Ok(())
+    }
+
+    /// The owner disabled the library. Removing the last reference also
+    /// destroys the encrypted continuation via library_drop_actions.
+    pub async fn library_discard_prepared(&mut self) -> Result<()> {
+        self.lock_workflow().await?;
+        for sql in [
+            "UPDATE app.matter_state SET inflight='{}',next_at=0,last_error=NULL WHERE wid=$1 AND inflight->>'prepared'='true'",
+            "UPDATE app.matter_sorting SET inflight='{}',next_at=0 WHERE wid=$1 AND inflight->>'prepared'='true'",
+            "DELETE FROM app.library_sort_wait WHERE wid=$1 AND inflight->>'prepared'='true'",
+        ] {
+            sqlx::query(sql)
+                .bind(self.context().wid())
+                .execute(self.connection())
+                .await
+                .map_err(db_error)?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn library_reconciled_many(&mut self, keys: &[&str]) -> Result<bool> {
         let wid = self.context().wid();
         let mut resumed = false;

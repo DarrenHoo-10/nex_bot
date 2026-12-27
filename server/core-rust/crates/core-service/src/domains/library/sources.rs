@@ -844,6 +844,16 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                             &documents,
                         )
                         .await?;
+                        // Applied slices advance document versions. Keep a
+                        // separate check on the original CLI material.
+                        let binding = f.binding.as_mut().ok_or(CoreError::Internal)?;
+                        binding
+                            .keys
+                            .retain(|k| k.starts_with("cli_") || k.starts_with("turn:"));
+                        binding.versions = core_store::domains::library::dependency_stamp(
+                            &binding.keys,
+                            &tx.library_dependency_versions(&binding.keys).await?,
+                        );
                         f.prepared = true;
                         f.confirm(at);
                         tx.library_save_flight(Some(&cursor.key), &f).await?;
@@ -966,12 +976,10 @@ pub(super) async fn may_resume(tx: &mut PgWrite, w: &Workers, f: &Flight) -> Res
     tx.organizer_enabled(bot).await
 }
 
-// A confirmed answer does not depend on whether D22 is admitting new
-// work. If disconnected, retain the draft and pause the local retry clock.
+// A disconnected assistant cannot extend the owner's reconciliation deadline.
 pub(super) fn wait_for_organizer(f: &mut Flight, at: i64) {
-    f.next_at = at.saturating_add((30_000i64 << f.polls.min(4)).min(300_000));
-    f.polls = f.polls.saturating_add(1);
-    f.confirmed_at = Some(f.next_at);
+    f.confirm(at);
+    f.defer(at);
 }
 
 pub(super) async fn placement(tx: &mut PgWrite, svc: &Services, f: &Flight) -> Result<Answer> {
@@ -990,11 +998,12 @@ pub(super) async fn resume(
     c: &Cursor,
     mut f: Flight,
     (at, changed): (i64, &HashSet<String>),
-) -> Result<bool> {
+) -> Result<worker::Outcome> {
+    use worker::Outcome;
     if !may_resume(tx, w, &f).await? {
         tx.library_progress(c, f.end, at, false, Some("整理助手已更改或不可用".into()))
             .await?;
-        return Ok(false);
+        return Ok(Outcome::Idle);
     }
     if !tx
         .external_reachable(f.organizer.as_deref().ok_or(CoreError::Internal)?)
@@ -1002,22 +1011,31 @@ pub(super) async fn resume(
     {
         wait_for_organizer(&mut f, at);
         tx.library_save_flight(Some(&c.key), &f).await?;
-        return Ok(true);
+        return Ok(Outcome::Waiting(0));
     }
     let Some(raw) = tx.library_actions(&f).await? else {
         tx.library_progress(c, f.end, at, false, Some("整理材料已撤回".into()))
             .await?;
-        return Ok(false);
+        return Ok(Outcome::Idle);
     };
+    if let Some(binding) = &f.binding
+        && core_store::domains::library::dependency_stamp(
+            &binding.keys,
+            &tx.library_dependency_versions(&binding.keys).await?,
+        ) != binding.versions
+    {
+        tx.library_drop_flight(&c.key, &f, at).await?;
+        return Ok(Outcome::Idle);
+    }
     let Some(batch) = live_batch(tx, w, c, &f).await? else {
         tx.library_progress(c, f.end, at, false, Some("整理来源已变化".into()))
             .await?;
-        return Ok(false);
+        return Ok(Outcome::Idle);
     };
     // Local continuation is still a consumer of the read-side inventory.
     // Do not let the saved result bypass the live project checks.
     if changed.contains(&batch.project) || (batch.project.is_empty() && !changed.is_empty()) {
-        return Ok(true);
+        return Ok(Outcome::More);
     }
     let edits: Vec<MatterEdit> = svc.cipher.decrypt_json(&raw)?;
     let positions = f.positions(edits.len(), WRITE_BATCH)?;
@@ -1039,10 +1057,10 @@ pub(super) async fn resume(
             f.retry_later(at)
         }
         tx.library_save_flight(Some(&c.key), &f).await?;
-        return Ok(true);
+        return Ok(Outcome::More);
     }
     tx.library_progress(c, f.end, at, false, f.errors).await?;
-    Ok(false)
+    Ok(Outcome::Idle)
 }
 
 #[cfg(test)]

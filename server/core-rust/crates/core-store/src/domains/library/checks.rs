@@ -36,15 +36,21 @@ impl<M: Send> PgTx<M> {
             ("cli_session", "cli_agent_sessions", "key"),
             ("cli_session", "group_cli_sessions", "session_key"),
             ("cli_session", "cli_team_workers", "session_key"),
+            // A successful start can identify a group worker before the
+            // worker row or the group session label has been updated.
+            ("cli_session", "cli_agent_ops", "session_key"),
         ];
         let available:HashSet<String>=sqlx::query_scalar::<_,String>(
             "SELECT relname::text FROM pg_class WHERE relnamespace='app'::regnamespace AND relname::text=ANY($1)")
-            .bind(tables.iter().map(|t|t.1).collect::<Vec<_>>()).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().collect();
+            .bind(tables.iter().map(|t|t.1).chain(["cli_current_conversation"]).collect::<Vec<_>>()).fetch_all(self.connection()).await.map_err(db_error)?.into_iter().collect();
         let mut changes = BTreeMap::<String, String>::new();
         // A turn can have the same ID in two different sessions. Resolve
         // qualified inputs through the D25 primary key. Keep the old "turn"
         // lookup below for flights issued before session IDs were available.
-        if let Some(refs) = groups.get("cli_turn") {
+        if let Some(refs) = groups.get("cli_turn")
+            && available.contains("cli_agent_turns")
+            && available.contains("cli_current_conversation")
+        {
             let mut sessions = Vec::with_capacity(refs.len());
             let mut turns = Vec::with_capacity(refs.len());
             for key in refs {
@@ -55,9 +61,10 @@ impl<M: Send> PgTx<M> {
             }
             let versions: Vec<(String, String)> = sqlx::query_as(
                 "SELECT k.ref,t.xmin::text || '/' || coalesce((
-                      SELECT string_agg(c.xmin::text,',' ORDER BY c.item_id)
-                        FROM app.cli_agent_conversation c WHERE c.wid=t.wid
-                         AND c.session_key=t.session_key AND c.turn_id=t.turn_id),'')
+                      SELECT string_agg(encode(sha256(convert_to(to_jsonb(c)::text,'UTF8')),'hex'),
+                                        ',' ORDER BY c.turn_id,c.item_id)
+                        FROM app.cli_current_conversation c WHERE c.wid=t.wid
+                         AND c.session_key=t.session_key AND c.turn_id IN (t.turn_id,t.turn_id||':started')),'')
                    FROM unnest($2::text[],$3::text[],$4::text[]) k(session_key,turn_id,ref)
                    JOIN app.cli_agent_turns t ON t.wid=$1 AND t.session_key=k.session_key
                      AND t.turn_id=k.turn_id",
@@ -86,12 +93,17 @@ impl<M: Send> PgTx<M> {
                 // Unrelated output changes last_activity_at and state. Only
                 // identity, visibility and folder ownership affect this turn.
                 "cli_agent_sessions" => {
-                    "jsonb_build_array(device_id,engine,native_id,cwd,hidden,account_id)::text"
+                    "jsonb_build_array(device_id,engine,native_id,cwd,repo_root,conversation_generation,hidden,account_id)::text"
                 }
                 _ => "xmin::text",
             };
+            let filter = if table == "cli_agent_ops" {
+                " AND op='start' AND status='succeeded'"
+            } else {
+                ""
+            };
             let query = format!(
-                "SELECT {field},string_agg({version},',' ORDER BY {version}) FROM app.{table} WHERE wid=$1 AND {field}=ANY($2) GROUP BY {field}"
+                "SELECT {field},string_agg({version},',' ORDER BY {version}) FROM app.{table} WHERE wid=$1 AND {field}=ANY($2){filter} GROUP BY {field}"
             );
             let rows: Vec<(String, String)> = sqlx::query_as(&query)
                 .bind(self.context().wid())
@@ -162,7 +174,16 @@ impl<M: Send> PgTx<M> {
         .map_err(db_error)?
         .into_iter()
         .collect();
-        let rows:Vec<(String,String,i64,Option<String>,String,String,Option<String>)>=sqlx::query_as(
+        type BookRow = (
+            String,
+            String,
+            i64,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+        );
+        let rows: Vec<BookRow> = sqlx::query_as(
             "SELECT id,project_key,version,cover,title,scope,bot_id FROM app.kb_books WHERE wid=$1 AND workspace_id=$2 AND owner_user_id=$3 AND status='active' AND project_key IS NOT NULL")
             .bind(self.context().wid()).bind(&live.workspace).bind(&live.owner_user_id)
             .fetch_all(self.connection()).await.map_err(db_error)?;

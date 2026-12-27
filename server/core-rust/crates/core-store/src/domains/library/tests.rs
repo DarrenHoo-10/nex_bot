@@ -989,3 +989,45 @@ async fn book_delete_projection_only_10000() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn organizer_release_wakes_only_its_plans_in_all_three_queues() {
+    use core_domain::domains::library::work::Flight;
+    isolated(|db: Database| async move {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,1,0,0)").await;
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        tx.library_lock().await.unwrap();
+        tx.library_folders(&[("a".into(),"b".into()),("d".into(),"b".into())],&(0,String::new()),1).await.unwrap();
+        for id in ["a","b","c","d"] {
+            let mut f = Flight {
+                key:id.repeat(64), started:1, prepared:true, external:true,
+                organizer:Some(if id=="d" {"second"} else {"first"}.into()),
+                ..Default::default()
+            };
+            if id=="c" { f.range_key=f.key.clone(); }
+            f.confirm(2);
+            f.retry_later(if id=="b" {1_800_002} else {3});
+            tx.library_stage_actions(&f,"fixture",&[]).await.unwrap();
+            tx.library_save_flight(matches!(id,"a"|"d").then_some(id),&f).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+        let due = "SELECT count(*) FROM (SELECT next_at FROM app.matter_state UNION ALL SELECT next_at FROM app.matter_sorting UNION ALL SELECT next_at FROM app.library_sort_wait) q WHERE next_at=0";
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        tx.organizer_release("first").await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>(due).fetch_one(&db.admin).await.unwrap(),0);
+        tx.commit().await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>(due).fetch_one(&db.admin).await.unwrap(),3);
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        tx.organizer_cancel(None).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>(due).fetch_one(&db.admin).await.unwrap(),4);
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        tx.library_discard_prepared().await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap(),0);
+    }).await
+}

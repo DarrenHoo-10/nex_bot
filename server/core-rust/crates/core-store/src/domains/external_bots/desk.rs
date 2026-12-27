@@ -334,6 +334,10 @@ impl PgWrite {
         now: i64,
     ) -> Result<()> {
         let wid = self.context().wid();
+        // Accepted plans no longer have an open request to withdraw.
+        if source.is_none() {
+            self.library_wake_prepared(bot).await?;
+        }
         let closed:Vec<(String,String)>=sqlx::query_as("UPDATE app.organizer_requests SET status=$6
             WHERE wid=$1 AND status IN ('waiting','open') AND ($2::text IS NULL OR bot_id=$2)
             AND ($3::text IS NULL OR (domain=$3 AND source_id=$4 AND version=$5)) RETURNING domain,source_id")

@@ -101,7 +101,7 @@ impl PgWrite {
             "update-page"
         } else {
             if actor == "owner" {
-                data["slug"] = json!(free_slug(inv, &b, string(&data["slug"])))
+                data["slug"] = json!(free_slug(inv, b, string(&data["slug"])))
             }
             "create-page"
         };
