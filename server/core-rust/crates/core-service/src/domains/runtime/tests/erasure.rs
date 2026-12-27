@@ -95,7 +95,10 @@ async fn erase(db: &Database, d: &Driver, delete: bool, entries: &[&str]) {
     tx.commit().await.unwrap();
     let (run, start) = d.claim(false).await;
     hidden(d, &run, &start, entries).await;
-    for _ in 0..8 {
+    for page in 0..ids.len().div_ceil(64) + 8 {
+        if page % 20 == 0 {
+            d.store.renew(&d.ctx, &d.fence).await.unwrap();
+        }
         let mut tx = d.tx().await;
         let moved = tx.drain_erasure().await.unwrap();
         tx.commit().await.unwrap();
@@ -254,10 +257,38 @@ async fn mixed_legacy_removal(db: Database, delete: bool) {
             CASE WHEN n=10 THEN 'message:m2' END FROM generate_series(2,66) n;
         UPDATE app.session_checkpoint SET through=66,branch_head='e66',summary_id='e66';
         UPDATE app.session_branch SET head_id='e66';"#).await;
+    if !delete {
+        // Exercise load_run on both sides of an actual 10k-message purge.
+        for first in (3..=10000).step_by(100) {
+            if first % 500 == 3 {
+                d.store.renew(&d.ctx, &d.fence).await.unwrap();
+            }
+            db.seed(&d.store,&d.ctx,&d.fence,&format!(
+                "INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,content,source_key,created_ms)
+                 SELECT app.current_wid(),'m'||n,'personal','b','fixture',n,'assistant','message','PRIVATE-'||n,'forward:'||n,n
+                 FROM generate_series({first},{}) n", (first+99).min(10000))).await;
+        }
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.inbox SET next_seq=10001 WHERE bot_id='b'",
+        )
+        .await;
+        d.store.renew(&d.ctx, &d.fence).await.unwrap();
+    }
     erase(&db, &d, delete, &["h1", "e2", "e9", "e10", "e66"]).await;
     let erased:i64=sqlx::query_scalar("SELECT count(*) FROM app.session_event WHERE conversation_id='c' AND seq BETWEEN 1 AND 66 AND kind='redaction'")
         .fetch_one(&db.admin).await.unwrap();
     assert_eq!(erased, 66);
+    let compacted: bool = sqlx::query_scalar(
+        "SELECT kind='redaction' AND payload->'event_ids'='[]' AND metadata->'event_ids'='[]'
+         FROM app.session_event WHERE conversation_id='c' AND seq=67",
+    )
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    assert!(compacted);
 }
 
 #[tokio::test]

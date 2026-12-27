@@ -42,10 +42,10 @@ impl PgWrite {
     // A page is its own durable cursor. Its removal, body scrubbing and
     // progress advance commit together. A crash leaves either all or none.
     pub(super) async fn erase_page(&mut self, job: &str) -> Result<bool> {
-        type Page = (i64, String, String, Vec<String>, i64, bool);
-        let (part, kind, scope, ids, epoch, hard): Page = get!(
+        type Page = (i64, String, String, Vec<String>, i64, bool, Option<String>);
+        let (part, kind, scope, ids, epoch, hard, tail): Page = get!(
             self,
-            "SELECT part,kind,scope,ids,epoch,hard
+            "SELECT part,kind,scope,ids,epoch,hard,tail_id
             FROM app.chat_erase_batch WHERE job_id=$1 ORDER BY part LIMIT 1 FOR UPDATE",
             job
         )
@@ -83,6 +83,20 @@ impl PgWrite {
             }
             "event" => {
                 self.scrub_events(&scope, &ids, epoch, hard).await?;
+                // All previous parts committed in order. Every affected row
+                // now has an in-place redaction of its own. Keep the tail and
+                // its privacy epoch for branch continuity, without the ID list.
+                if let Some(tail) = tail {
+                    exec!(
+                        self,
+                        "UPDATE app.session_event SET payload=jsonb_set(payload,'{event_ids}','[]')
+                          WHERE conversation_id=$1 AND event_id=$2 AND kind='redaction'
+                          AND (payload->>'privacy_epoch')::bigint=$3",
+                        &scope,
+                        tail,
+                        epoch
+                    );
+                }
                 false
             }
             _ => return Err(CoreError::Invalid),

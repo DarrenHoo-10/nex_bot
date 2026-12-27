@@ -1,5 +1,9 @@
 //! Shared synthetic chat ports for isolated PostgreSQL domain fixtures.
 use super::*;
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static REVOKED_TASKS: std::cell::Cell<(usize,usize)>;
+}
 pub struct Local;
 #[allow(unused_variables)]
 impl Hooks<PgRead, PgWrite> for Local {
@@ -22,8 +26,15 @@ impl Hooks<PgRead, PgWrite> for Local {
     }
     fn change<'a>(&'a self, tx: &'a mut PgWrite, change: Change<'a>) -> Pending<'a, ()> {
         if let Change::RevokeMessages { ids, tasks, .. } = change {
-            assert!(!ids.is_empty() || !tasks.is_empty());
-            assert!(ids.len() <= 64 && tasks.len() <= 64);
+            assert_ne!(ids.is_empty(), tasks.is_empty());
+            assert!(ids.len() <= 64);
+            #[cfg(test)]
+            if !tasks.is_empty() {
+                let _ = REVOKED_TASKS.try_with(|counts| {
+                    let (calls, keys) = counts.get();
+                    counts.set((calls + 1, keys + tasks.len()));
+                });
+            }
         }
         Box::pin(async move { Ok(()) })
     }

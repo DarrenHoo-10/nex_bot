@@ -2,8 +2,9 @@ use super::*;
 
 fn assert_bounded(node: &Value) {
     if node["Relation Name"] == "conversations" && node["Node Type"] == "Seq Scan" {
-        let inspected = node["Actual Rows"].as_f64().unwrap_or_default()
-            + node["Rows Removed by Filter"].as_f64().unwrap_or_default();
+        let inspected = (node["Actual Rows"].as_f64().unwrap_or_default()
+            + node["Rows Removed by Filter"].as_f64().unwrap_or_default())
+            * node["Actual Loops"].as_f64().unwrap_or_default();
         assert!(inspected < 100., "scanned {inspected} conversations");
     }
     if matches!(
@@ -20,7 +21,17 @@ fn assert_bounded(node: &Value) {
     ) && node["Actual Loops"].as_f64().unwrap_or_default() > 0.
     {
         assert_ne!(node["Node Type"], "Seq Scan", "{}", node["Relation Name"]);
-        assert!(node["Actual Rows"].as_f64().unwrap_or_default() < 100.);
+        let inspected = (node["Actual Rows"].as_f64().unwrap_or_default()
+            + node["Rows Removed by Filter"].as_f64().unwrap_or_default()
+            + node["Rows Removed by Index Recheck"]
+                .as_f64()
+                .unwrap_or_default())
+            * node["Actual Loops"].as_f64().unwrap_or_default();
+        assert!(
+            inspected < 100.,
+            "read {inspected} rows in {}",
+            node["Relation Name"]
+        );
     }
     if let Some(children) = node["Plans"].as_array() {
         for child in children {

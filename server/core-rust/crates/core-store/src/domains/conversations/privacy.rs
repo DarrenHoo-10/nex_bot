@@ -165,10 +165,22 @@ impl PgWrite {
              AND status<>'deleted'",&tasks);
 
         let mut work = Work::default();
-        let mut task_pages = tasks.chunks(PAGE);
+        // Revoke task-level permissions once, including tasks without
+        // messages. Only file and index links follow message pagination.
+        if !tasks.is_empty() {
+            hooks
+                .change(
+                    self,
+                    Change::RevokeMessages {
+                        bot,
+                        ids: &[],
+                        tasks: &tasks,
+                    },
+                )
+                .await?;
+        }
         for (owner, messages) in &targets {
             work.add("message", owner, messages);
-            // File and index permissions must change with the fence.
             for page in messages.chunks(PAGE) {
                 hooks
                     .change(
@@ -176,29 +188,11 @@ impl PgWrite {
                         Change::RevokeMessages {
                             bot: owner,
                             ids: page,
-                            tasks: if owner == bot {
-                                task_pages.next().unwrap_or_default()
-                            } else {
-                                &[]
-                            },
+                            tasks: &[],
                         },
                     )
                     .await?;
             }
-        }
-        // A topic can contain tasks without any published message. Copies
-        // on other bots never need another pass over the source bot's tasks.
-        for page in task_pages {
-            hooks
-                .change(
-                    self,
-                    Change::RevokeMessages {
-                        bot,
-                        ids: &[],
-                        tasks: page,
-                    },
-                )
-                .await?;
         }
         work.add("task", bot, &tasks);
         // The job insertion also advances privacy for an empty topic or
@@ -255,15 +249,19 @@ impl PgWrite {
         }
         self.fence_sessions(&conversations, &tasks, epoch).await?;
         for (conv, targets) in hits {
-            self.publish_withdrawal(&conv, &targets, delete, epoch)
+            let tail = self
+                .publish_withdrawal(&conv, &targets, delete, epoch)
                 .await?;
             work.add("event", &conv, &targets);
+            if targets.len() > PAGE {
+                work.pages.last_mut().ok_or(CoreError::Invalid)?["tail"] = Value::String(tail);
+            }
         }
         exec!(
             self,
-            "INSERT INTO app.chat_erase_batch(wid,job_id,part,kind,scope,ids,epoch,hard)
+            "INSERT INTO app.chat_erase_batch(wid,job_id,part,kind,scope,ids,epoch,hard,tail_id)
             SELECT app.current_wid(),$1,part,item->>'kind',item->>'scope',
-            ARRAY(SELECT jsonb_array_elements_text(item->'ids')),$3,$4
+            ARRAY(SELECT jsonb_array_elements_text(item->'ids')),$3,$4,item->>'tail'
             FROM jsonb_array_elements($2) WITH ORDINALITY AS e(item,part)",
             &job,
             json!(work.pages),
@@ -326,7 +324,7 @@ impl PgWrite {
         targets: &[String],
         delete: bool,
         epoch: i64,
-    ) -> Result<()> {
+    ) -> Result<String> {
         // The tail is authoritative before physical erasure, for both
         // load_run and entry: search. Later appends never inherit old work.
         let redaction = id();
@@ -365,6 +363,6 @@ impl PgWrite {
             &branch,
             &redaction
         );
-        Ok(())
+        Ok(redaction)
     }
 }
