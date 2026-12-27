@@ -12,6 +12,7 @@ use core_domain::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 mod batch;
+pub use batch::WorkflowBatch;
 mod commands;
 mod registration;
 mod scheduler;

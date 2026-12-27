@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::routines::WorkflowBatch;
 use crate::postgres::PgStore;
 use core_domain::access::WriteFence;
 use std::time::Duration;
@@ -454,7 +455,6 @@ async fn pending_recovery_revisits_a_deferred_first_page_after_the_tail() {
             SELECT app.current_wid(),'orphan'||i,i FROM generate_series(1,33)i",
         )
         .await;
-        let stop = tokio_util::sync::CancellationToken::new();
         let mut holder = db.admin.begin().await.expect("lock");
         sqlx::query("SELECT FROM app.job_pending WHERE wid=$1 AND task_id='orphan1' FOR UPDATE")
             .bind(db.wid)
@@ -464,7 +464,10 @@ async fn pending_recovery_revisits_a_deferred_first_page_after_the_tail() {
         for remaining in [2i64, 1] {
             let mut tx = store.write(&ctx, &f).await.expect("page");
             assert!(tx.recover_jobs(&p, &key).await.expect("recover"));
-            assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+            assert!(matches!(
+                tx.commit_workflow_batch(RECOVER).await,
+                Ok(WorkflowBatch::Deferred(_))
+            ));
             let total: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM app.job_pending WHERE wid=$1")
                     .bind(db.wid)
@@ -476,7 +479,7 @@ async fn pending_recovery_revisits_a_deferred_first_page_after_the_tail() {
         holder.rollback().await.expect("unlock");
         let mut tx = store.write(&ctx, &f).await.expect("last");
         assert!(!tx.recover_jobs(&p, &key).await.expect("finish"));
-        tx.commit_workflow_batch(&stop).await.expect("commit");
+        tx.commit_workflow_batch(RECOVER).await.expect("commit");
         let left: i64 = sqlx::query_scalar("SELECT count(*) FROM app.job_pending WHERE wid=$1")
             .bind(db.wid)
             .fetch_one(&db.admin)
@@ -501,7 +504,6 @@ async fn automatic_archive_wraps_before_sleep_and_keeps_unblocked_jobs_of_the_sa
             INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
             SELECT app.current_wid(),'r'||i,'j'||i,'t:'||i,'failed','test',1,'m'||i,2 FROM unnest(ARRAY[1,2,101])i;
             INSERT INTO app.job_archive_state VALUES(app.current_wid(),'j1','t:1',1,NULL,3,'manual','restore');").await;
-        let stop = tokio_util::sync::CancellationToken::new();
         let mut holder = db.admin.begin().await.expect("holder");
         sqlx::query("SELECT FROM app.job_archive_state WHERE wid=$1 AND job_id='j1' FOR UPDATE")
             .bind(db.wid)
@@ -511,7 +513,10 @@ async fn automatic_archive_wraps_before_sleep_and_keeps_unblocked_jobs_of_the_sa
         for archived in [1i64, 2] {
             let mut tx = store.write(&ctx, &f).await.expect("write");
             assert!(tx.sweep_jobs(&p).await.expect("sweep"));
-            assert_eq!(tx.commit_workflow_batch(&stop).await, Err(CoreError::Busy));
+            assert!(matches!(
+                tx.commit_workflow_batch("jobs.archive").await,
+                Ok(WorkflowBatch::Deferred(_))
+            ));
             let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.job_archive_state WHERE wid=$1 AND archived_at IS NOT NULL")
                 .bind(db.wid).fetch_one(&db.admin).await.expect("progress");
             assert_eq!(count, archived);
@@ -520,7 +525,9 @@ async fn automatic_archive_wraps_before_sleep_and_keeps_unblocked_jobs_of_the_sa
         for more in [true, false] {
             let mut tx = store.write(&ctx, &f).await.expect("retry");
             assert_eq!(tx.sweep_jobs(&p).await.expect("wrap"), more);
-            tx.commit_workflow_batch(&stop).await.expect("commit");
+            tx.commit_workflow_batch("jobs.archive")
+                .await
+                .expect("commit");
         }
         let archived: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM app.job_archive_batches WHERE wid=$1 AND source='auto'",

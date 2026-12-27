@@ -149,15 +149,9 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             let more = tx
                 .drain_groups(&svc, matches!(run.phase, jobs::Phase::Recover))
                 .await?;
-            tx.commit_workflow_batch(&run.stop).await?;
-            Ok(Some(
-                tokio::time::Instant::now()
-                    + if more {
-                        Duration::from_millis(1)
-                    } else {
-                        Duration::from_secs(60)
-                    },
-            ))
+            let batch = tx.commit_workflow_batch(DRAIN).await?;
+            let delay = Duration::from_millis(if more { 1 } else { 60000 });
+            Ok(crate::domains::routines::next_batch(batch, delay).await)
         })
     },
 }];
