@@ -1610,6 +1610,8 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
 struct LocalImages {
     edge: Option<(PgStore, WorkspaceContext)>,
     fail_on: usize,
+    stall_first: bool,
+    revocations: Mutex<Vec<String>>,
     offline: std::sync::atomic::AtomicBool,
     gate: Option<Arc<Barrier>>,
     count: std::sync::atomic::AtomicUsize,
@@ -1677,6 +1679,14 @@ impl crate::domains::cli_sessions::Resources for LocalImages {
         c: &'a Call,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
+            let first = {
+                let mut sent = self.revocations.lock().unwrap();
+                sent.push(digest.clone());
+                sent.len() == 1
+            };
+            if first && self.stall_first {
+                return std::future::pending().await;
+            }
             if self.offline.load(Ordering::SeqCst) {
                 return Err(CoreError::Busy);
             }
@@ -1692,8 +1702,9 @@ impl crate::domains::cli_sessions::Resources for LocalImages {
                 }
                 tx.revoke_resource("cli_image", &digest, ctx.wid()).await?;
                 tx.commit().await?;
+                return Ok(());
             }
-            Ok(())
+            Err(CoreError::MissingService)
         })
     }
     fn origin(&self, device: &str) -> Result<String> {

@@ -33,8 +33,9 @@ pub trait Resources: Send + Sync {
         expires: i64,
         call: &'a Call,
     ) -> Pending<'a, ()>;
-    /// Revoke only this workspace's CLI image route. W blocks reads even
-    /// while the directory is unavailable and retries until ticket expiry.
+    /// Revoke only this workspace's CLI image route. Ok requires G to
+    /// confirm a terminal revocation, including against late registration.
+    /// Missing or ambiguous mappings must leave the W tombstone pending.
     fn revoke_image<'a>(
         &'a self,
         _ctx: &'a WorkspaceContext,

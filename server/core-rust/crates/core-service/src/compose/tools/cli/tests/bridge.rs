@@ -266,3 +266,35 @@ async fn signed_image_registration_uses_verified_expiry_and_one_workspace_digest
         assert!(edge.read(&auth).await.unwrap().resource_route("cli_image",&digest).await.is_ok());
     }).await;
 }
+
+#[tokio::test]
+async fn blocked_first_revoke_cannot_starve_the_four_other_images() {
+    isolated(|db|async move{
+        let wid:Uuid=sqlx::query_scalar("SELECT wid FROM control.workspace WHERE wid<>$1")
+            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        let workspace=db.other.clone();
+        let h=Harness::with_store(db,workspace,wid).await;
+        let edge=h.db.edge_store().await;
+        let auth=core_store::test_support::workspace(h.db.wid,1).0;
+        let resources=Arc::new(LocalImages{edge:Some((edge.clone(),auth.clone())),fail_on:5,stall_first:true,..Default::default()});
+        let op=setup(&h,resources.clone(),"test",&["pic","two","three","four","five"]).await;
+        assert!(matches!(h.registry.dispatch(&op,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        assert!(h.sender.frames().is_empty());
+        let attempts=resources.revocations.lock().unwrap().clone();
+        assert_eq!(attempts.len(),5);
+        let debt=copies(&h).await;
+        assert_eq!(debt.len(),1);
+        assert!(hash(&debt[0])==attempts[0]);
+        for (i,digest) in attempts.iter().enumerate(){
+            assert_eq!(edge.read(&auth).await.unwrap().resource_route("cli_image",digest).await.is_ok(),i==0);
+        }
+        let hub=Hub::new(h.store.clone(),h.job.clone(),h.cipher.clone(),Arc::new(DummyExt)).unwrap();
+        assert!(matches!(hub.retry_image_revocations(None).await,Err(CoreError::MissingService)));
+        h.seed("UPDATE app.cli_bridge_images SET next_check=0 WHERE phase='revoke'").await;
+        hub.bind_files(crate::domains::cli_sessions::Files::new(resources.clone(),&[7;32]).unwrap()).unwrap();
+        hub.retry_image_revocations(None).await.unwrap();
+        assert!(copies(&h).await.is_empty());
+        assert_eq!(resources.revocations.lock().unwrap().len(),6);
+        assert!(matches!(edge.read(&auth).await.unwrap().resource_route("cli_image",&attempts[0]).await,Err(CoreError::Unauthorized)));
+    }).await;
+}

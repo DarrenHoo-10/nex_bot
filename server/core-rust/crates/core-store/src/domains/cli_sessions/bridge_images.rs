@@ -80,8 +80,8 @@ impl PgWrite {
     pub async fn cli_bridge_revocations(&mut self, op: Option<&str>) -> Result<Vec<String>> {
         self.lock_workflow().await?;
         let now = now_ms();
-        // Reassert the tombstone until the ticket expires. In particular,
-        // registration may still be committing at the edge after a timeout.
+        // Keep retrying until G confirms a terminal revocation, or until
+        // registration can no longer produce a usable ticket.
         sqlx::query(
             "DELETE FROM app.cli_bridge_images WHERE wid=app.current_wid()
             AND id IN(SELECT id FROM app.cli_bridge_images WHERE wid=app.current_wid()
@@ -102,6 +102,19 @@ impl PgWrite {
         .fetch_all(self.connection())
         .await
         .map_err(db_error)
+    }
+
+    pub async fn cli_finish_revocations(&mut self, ids: &[String]) -> Result<()> {
+        self.lock_workflow().await?;
+        sqlx::query(
+            "DELETE FROM app.cli_bridge_images WHERE wid=app.current_wid()
+            AND phase='revoke' AND id=ANY($1)",
+        )
+        .bind(ids)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
     }
 
     pub(crate) async fn cli_recover_bridge(&mut self, c: &WorkspaceCipher) -> Result<bool> {

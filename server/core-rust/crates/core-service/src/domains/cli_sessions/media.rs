@@ -504,25 +504,48 @@ impl Hub {
     }
 
     pub(crate) async fn retry_image_revocations(&self, op: Option<&str>) -> Result<()> {
-        let Some(files) = self.0.files.get() else {
-            return Ok(());
-        };
+        let files = self.files()?;
         let mut call = self.call();
-        // An unavailable directory must not hold the queue loop or a
-        // definitely rejected dispatch open. The retry lives in W.
         call.deadline = Instant::now() + Duration::from_millis(500);
-        let mut tx = self.write_workflow(&self.0.job, &call).await?;
-        let ids = tx.cli_bridge_revocations(op).await?;
-        tx.commit().await?;
-        for id in ids {
-            call.check()?;
-            let _ = tokio::time::timeout_at(
-                call.deadline,
-                files.resources.revoke_image(&self.0.job, hash(&id), &call),
-            )
+        // Bound the whole batch including W. Poll all five peers together;
+        // reserve the end of the same budget for acknowledging W tombstones.
+        tokio::time::timeout_at(call.deadline, async {
+            let mut tx = self.write_workflow(&self.0.job, &call).await?;
+            let ids = tx.cli_bridge_revocations(op).await?;
+            tx.commit().await?;
+            if ids.is_empty() {
+                return Ok(());
+            }
+            let mut rpc = call.clone();
+            rpc.deadline -= Duration::from_millis(100);
+            let rpc = &rpc;
+            let replies = futures_util::future::join_all(ids.iter().map(|id| async move {
+                rpc.check()?;
+                tokio::time::timeout_at(
+                    rpc.deadline,
+                    files.resources.revoke_image(&self.0.job, hash(id), rpc),
+                )
+                .await
+                .map_err(|_| CoreError::Timeout)?
+            }))
             .await;
-        }
-        Ok(())
+            let mut completed = Vec::new();
+            let mut result = Ok(());
+            for (id, reply) in ids.into_iter().zip(replies) {
+                match reply {
+                    Ok(()) => completed.push(id),
+                    Err(e) => result = Err(e),
+                }
+            }
+            if !completed.is_empty() {
+                let mut tx = self.write_workflow(&self.0.job, &call).await?;
+                tx.cli_finish_revocations(&completed).await?;
+                tx.commit().await?;
+            }
+            result
+        })
+        .await
+        .map_err(|_| CoreError::Timeout)?
     }
 
     pub(crate) async fn register_images(&self, args: &Value) -> Result<()> {
