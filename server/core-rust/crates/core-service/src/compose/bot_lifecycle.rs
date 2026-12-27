@@ -349,54 +349,55 @@ mod tests {
         .await;
     }
 
+    struct TestNoopD27;
+    impl bots::Cleaner<PgWrite> for TestNoopD27 {
+        fn clean<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: bots::Cleanup<'a>,
+        ) -> bots::Pending<'a, bots::Page> {
+            Box::pin(async { Ok(bots::Page { next: None }) })
+        }
+        fn verify<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: &'a str,
+        ) -> bots::Pending<'a, bool> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    fn test_cleaners_without_d27_block(links: Arc<adapters::Links>) -> Cleaners {
+        let mut owners = std::collections::BTreeSet::new();
+        let mut phase = bots::Phase::References;
+        loop {
+            owners.extend(phase.owners().iter().copied());
+            if phase == bots::Phase::Finish {
+                break;
+            }
+            phase = bots::Phase::parse(phase.next()).unwrap();
+        }
+        Cleaners::new(owners.into_iter().map(|owner| {
+            if owner == bots::CleanupOwner::D19 {
+                return FeishuCleanup::registration();
+            }
+            if owner == bots::CleanupOwner::D26 {
+                return LibraryCleanup::registration();
+            }
+            let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = match owner {
+                bots::CleanupOwner::D14 => Arc::new(AttachmentLifecycle::new(links.clone())),
+                bots::CleanupOwner::D27 => Arc::new(TestNoopD27),
+                other => Arc::new(DomainCleaner(other)),
+            };
+            (owner, cleaner)
+        }))
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn retire_delete_resumes_across_takeover_runs_d26_and_fails_closed_on_missing_d27_memory()
     {
-        struct TestNoopD27;
-        impl bots::Cleaner<PgWrite> for TestNoopD27 {
-            fn clean<'a>(
-                &'a self,
-                _: &'a mut PgWrite,
-                _: bots::Cleanup<'a>,
-            ) -> bots::Pending<'a, bots::Page> {
-                Box::pin(async { Ok(bots::Page { next: None }) })
-            }
-            fn verify<'a>(
-                &'a self,
-                _: &'a mut PgWrite,
-                _: &'a str,
-                _: &'a str,
-            ) -> bots::Pending<'a, bool> {
-                Box::pin(async { Ok(true) })
-            }
-        }
-        fn test_cleaners_without_d27_block(links: Arc<adapters::Links>) -> Cleaners {
-            let mut owners = std::collections::BTreeSet::new();
-            let mut phase = bots::Phase::References;
-            loop {
-                owners.extend(phase.owners().iter().copied());
-                if phase == bots::Phase::Finish {
-                    break;
-                }
-                phase = bots::Phase::parse(phase.next()).unwrap();
-            }
-            Cleaners::new(owners.into_iter().map(|owner| {
-                if owner == bots::CleanupOwner::D19 {
-                    return FeishuCleanup::registration();
-                }
-                if owner == bots::CleanupOwner::D26 {
-                    return LibraryCleanup::registration();
-                }
-                let cleaner: Arc<dyn bots::Cleaner<PgWrite>> = match owner {
-                    bots::CleanupOwner::D14 => Arc::new(AttachmentLifecycle::new(links.clone())),
-                    bots::CleanupOwner::D27 => Arc::new(TestNoopD27),
-                    other => Arc::new(DomainCleaner(other)),
-                };
-                (owner, cleaner)
-            }))
-            .unwrap()
-        }
-
         isolated(|db| async move {
             let store = db.store().await;
             let ctx = owner_ctx(db.wid).await;
@@ -427,8 +428,8 @@ mod tests {
                        VALUES(app.current_wid(),'rs-1','personal','local-owner','conv-1','b-del','k','1','1','active',1);
                      INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
                        VALUES(app.current_wid(),'run-1','task-1','personal','local-owner','conv-1','b-del','rs-1',1,'w','m',1,'m','ended',1,2);
-                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,created_at)
-                       VALUES(app.current_wid(),'tc-1','task-1','run-1','personal','local-owner','conv-1','b-del','rs-1','e1','p1','web.fetch','1','connector','c','{{\"secret\":1}}','{{\"raw\":1}}','{digest}','succeeded','{{\"out\":1}}',1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,result_hash,created_at)
+                       VALUES(app.current_wid(),'tc-1','task-1','run-1','personal','local-owner','conv-1','b-del','rs-1','e1','p1','web.fetch','1','connector','c','{{\"secret\":1}}','{{\"raw\":1}}','{digest}','succeeded','{{\"out\":1}}','{digest}',1);
                      INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id,conversation_id)
                        VALUES(app.current_wid(),'msg-1','b-del','local-owner',1,'user','message','src-1','敏感消息',1,'task-1','conv-1');
                      INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at,message_id) VALUES
@@ -661,7 +662,7 @@ mod tests {
                      INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
                      INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
                        (app.current_wid(),'live','personal','local-owner','active','活跃助手',1),
-                       (app.current_wid(),'dead','personal','local-owner','deleted','已删助手',1);
+                       (app.current_wid(),'dead','personal','local-owner','active','已删助手',1);
                      INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq) VALUES
                        (app.current_wid(),'live','local-owner',0,3),
                        (app.current_wid(),'dead','local-owner',0,2);
@@ -722,6 +723,7 @@ mod tests {
                        (app.current_wid(),'ci-1','dev1','http://127.0.0.1:1','image/png',1,'enc','shared/cli-obj',1);
                      INSERT INTO app.todo_attachments(wid,todo_id,attachment_id,sort_order,created_at) VALUES
                        (app.current_wid(),'td1','a-dead-todo',0,1);
+                     UPDATE app.bots SET status='deleted' WHERE wid=app.current_wid() AND id='dead';
                      INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase,page_cursor) VALUES
                        (app.current_wid(),'op-ret','pv-ret','dead',1,'attachments','');"
                 ),
@@ -761,26 +763,24 @@ mod tests {
                 assert_eq!(retained(&mut tx, &row).await.unwrap(), expected, "{id}");
             }
             assert!(tx.cli_object("shared/cli-obj").await.unwrap());
-
-            // End-to-end D14 AttachmentLifecycle::clean removes dead bot's 5 private files
-            // and detaches/retains only the 3 surviving anchored files.
-            let links = build_links(&db, &store).await;
-            let cleaner = AttachmentLifecycle::new(links);
-            tx.lock_workflow().await.unwrap();
-            let page = cleaner
-                .clean(
-                    &mut tx,
-                    bots::Cleanup {
-                        operation: "op-ret",
-                        bot: "dead",
-                        phase: bots::Phase::Attachments,
-                        cursor: "",
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(page.is_none());
             tx.commit().await.unwrap();
+
+            // End-to-end D14 AttachmentLifecycle::clean via clean_bot removes dead bot's 5
+            // private files and detaches/retains only the 3 surviving anchored files.
+            let links = build_links(&db, &store).await;
+            let cleaners = test_cleaners_without_d27_block(links);
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let work = tx.next_cleanup().await.unwrap().expect("attachments phase");
+            tx.clean_bot(&cleaners, &work).await.unwrap();
+            tx.commit().await.unwrap();
+            let next_phase: String = sqlx::query_scalar(
+                "SELECT phase FROM app.bot_lifecycle_operations WHERE wid=$1 AND id='op-ret'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(next_phase, "tasks");
 
             let remaining: Vec<String> = sqlx::query_scalar(
                 "SELECT id FROM app.chat_attachments WHERE wid=$1 AND id LIKE 'a-dead-%' ORDER BY id",
@@ -834,10 +834,10 @@ mod tests {
                    (app.current_wid(),'b-reset','local-owner',0,1),
                    (app.current_wid(),'b-peer','local-owner',0,1);
                  INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
-                   VALUES(app.current_wid(),'rt-on','b-reset','每日汇总','汇报今日要点','interval',3600000,'Asia/Shanghai',1,9999999999999,1,1,'routine');
-                 INSERT INTO app.routine_occurrences(wid,id,routine_id,name,scheduled_for,status,attempts,created_at) VALUES
-                   (app.current_wid(),'occ-pend','rt-on','每日汇总',9999999999999,'pending',0,1),
-                   (app.current_wid(),'occ-retry','rt-on','每日汇总',9999999999998,'retrying',1,1);
+                   VALUES(app.current_wid(),'rt-on','b-reset','每日汇总','汇报今日要点','interval',3600000,'Asia/Shanghai',1,9999999999999,1,1,'report');
+                 INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts,retry_at) VALUES
+                   (app.current_wid(),'occ-pend','rt-on',1,9999999999999,'pending',1,'每日汇总','汇报今日要点','report','schedule',0,5,NULL),
+                   (app.current_wid(),'occ-retry','rt-on',1,9999999999998,'retrying',1,'每日汇总','汇报今日要点','report','schedule',1,5,9999999999999);
                  INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id,dispatch_consent)
                    VALUES(app.current_wid(),'g-reset','项目群','{}',1,0,0,1,'b-reset',0);
                  INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES
@@ -926,11 +926,12 @@ mod tests {
 
     #[tokio::test]
     async fn d07_session_event_tuple_cursor_and_domain_cleaner_verify_coverage() {
-        use core_domain::domains::bots::{Cleaner as _, Cleanup, CleanupOwner, Phase};
+        use core_domain::domains::bots::{Cleaner as _, CleanupOwner};
         isolated(|db| async move {
             let store = db.store().await;
             let ctx = owner_ctx(db.wid).await;
             let fence = ctx.claim(&store, &call()).await.unwrap();
+            let links = build_links(&db, &store).await;
             let h64 = "a".repeat(64);
             db.seed(
                 &store,
@@ -940,7 +941,7 @@ mod tests {
                     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
                      INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
                      INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
-                       (app.current_wid(),'b-p4','personal','local-owner','deleted','清理测试',1);
+                       (app.current_wid(),'b-p4','personal','local-owner','active','清理测试',1);
                      INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
                        VALUES(app.current_wid(),'b-p4','local-owner',0,2);
                      INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
@@ -964,15 +965,15 @@ mod tests {
                        VALUES(app.current_wid(),'run-p4','t-p4','personal','local-owner','c1','b-p4','rs-p4',1,'w','m',1,'m','ended',1);
                      INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
                        VALUES(app.current_wid(),'tc-p4','t-p4','run-p4','personal','local-owner','c1','b-p4','rs-p4','e1','p1','skill.delete','1','connector','s1','{{}}','{{}}','{h64}','awaiting_approval',1);
-                     -- D04 residuals (grant already revoked, but device_calls.result_json and lease remain)
+                     -- D04 residuals (grant already revoked, but open device_calls and lease remain)
                      INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
-                       VALUES(app.current_wid(),'dev-p4','personal','local-owner','Mac','mac','1','bound','[]',1,1);
+                       VALUES(app.current_wid(),'dev-p4','personal','local-owner','Mac','macos','1','bound','[]',1,1);
                      INSERT INTO app.device_local_grants(wid,device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at)
                        VALUES(app.current_wid(),'dev-p4','shared','personal','local-owner',1,'{{}}','active',1);
                      INSERT INTO app.device_grants(wid,id,workspace_id,owner_user_id,bot_id,device_id,local_grant_id,local_policy_version,scope_json,status,created_at,expires_at,version)
                        VALUES(app.current_wid(),'dg-p4','personal','local-owner','b-p4','dev-p4','shared',1,'{{}}','revoked',1,100,1);
                      INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,local_grant_id,grant_version,local_policy_version,status,delivery_count,lease_seq,deadline_at,result_hash,result_json,received_at,created_at,version,result_in_tool)
-                       VALUES(app.current_wid(),'dc-p4','personal','local-owner','b-p4','device','dev-p4','dg-p4','shared',1,1,'succeeded',1,1,100,'{h64}','{{\"out\":\"secret\"}}',2,1,1,true);
+                       VALUES(app.current_wid(),'dc-p4','personal','local-owner','b-p4','device','dev-p4','dg-p4','shared',1,1,'queued',0,0,100,NULL,'null',NULL,1,1,false);
                      INSERT INTO app.device_resource_leases(wid,device_id,resource,task_id,acquired_at)
                        VALUES(app.current_wid(),'dev-p4','screen','t-p4',1);
                      -- D09 residual (pending approval with no rules/settings)
@@ -980,9 +981,9 @@ mod tests {
                        VALUES(app.current_wid(),'apr-p4','tc-p4','personal','local-owner','{h64}',1,'pending',1,9999999999999);
                      -- D11 residuals (already disabled/deleted routine with unredacted name/prompt + running occurrence)
                      INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind,deleted_at)
-                       VALUES(app.current_wid(),'rt-p4','b-p4','私密名称','私密指令','interval',3600000,'Asia/Shanghai',0,1,1,1,'routine',1);
-                     INSERT INTO app.routine_occurrences(wid,id,routine_id,name,scheduled_for,status,attempts,created_at)
-                       VALUES(app.current_wid(),'occ-p4','rt-p4','私密名称',1,'running',1,1);
+                       VALUES(app.current_wid(),'rt-p4','b-p4','私密名称','私密指令','interval',3600000,'Asia/Shanghai',0,1,1,1,'report',1);
+                     INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
+                       VALUES(app.current_wid(),'occ-p4','rt-p4',1,1,'running','t-p4',1,'私密名称','私密指令','report','schedule',1,5);
                      -- D13 residuals (lead_bot_id + group_conversations with no group_members)
                      INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id,dispatch_consent)
                        VALUES(app.current_wid(),'g-p4','群','{{}}',1,0,0,1,'b-p4',0);
@@ -1002,53 +1003,18 @@ mod tests {
                      INSERT INTO app.stock_history_messages(wid,scope_id,external_id,session_id,message_id,source_hash,source_cursor)
                        VALUES(app.current_wid(),'sc1','ext1','s1','m-p4','{h64}',1);
                      INSERT INTO app.stock_history_compactions(wid,conversation_id,entry_id,summary,covered_count,source_hash,created_at)
-                       VALUES(app.current_wid(),'c1','ent1','摘要',1,'{h64}',1);"
+                       VALUES(app.current_wid(),'c1','ent1','摘要',1,'{h64}',1);
+                     UPDATE app.bots SET status='deleted' WHERE wid=app.current_wid() AND id='b-p4';
+                     INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase,page_cursor)
+                       VALUES(app.current_wid(),'op-p4','pv-p4','b-p4',1,'references','');"
                 ),
             )
             .await;
 
-            // 1. D07 paginated cleanup processes all 265 events across 'c1' and 'c10' in >=2 pages.
-            let d07 = DomainCleaner(CleanupOwner::D07);
-            let mut cursor = String::new();
-            let mut pages = 0;
-            loop {
-                let mut tx = store.write(&ctx, &fence).await.unwrap();
-                let page = d07
-                    .clean(
-                        &mut tx,
-                        Cleanup {
-                            operation: "op-p4",
-                            bot: "b-p4",
-                            phase: Phase::Messages,
-                            cursor: &cursor,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                tx.commit().await.unwrap();
-                pages += 1;
-                match page.next {
-                    Some(next) => cursor = next,
-                    None => break,
-                }
-                assert!(pages <= 10, "D07 cursor failed to terminate");
-            }
-            assert!(pages >= 2);
-            let unredacted: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM app.session_event WHERE wid=$1 AND kind<>'redaction'",
-            )
-            .bind(db.wid)
-            .fetch_one(&db.admin)
-            .await
-            .unwrap();
-            assert_eq!(unredacted, 0);
+            // 1. DomainCleaner::verify rejects residuals on D07/D04/D09/D11/D13/D16/D17/D21 before clean_bot.
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            assert!(d07.verify(&mut tx, "op-p4", "b-p4").await.unwrap());
-            tx.commit().await.unwrap();
-
-            // 2. DomainCleaner::verify rejects residuals on D04/D09/D11/D13/D16/D17/D21,
-            //    then passes once each owner's cleaner executes.
             for owner in [
+                CleanupOwner::D07,
                 CleanupOwner::D04,
                 CleanupOwner::D09,
                 CleanupOwner::D11,
@@ -1057,42 +1023,67 @@ mod tests {
                 CleanupOwner::D17,
                 CleanupOwner::D21,
             ] {
-                let cleaner = DomainCleaner(owner);
+                assert!(
+                    !DomainCleaner(owner)
+                        .verify(&mut tx, "op-p4", "b-p4")
+                        .await
+                        .unwrap(),
+                    "{owner:?} verify must detect residual rows before clean_bot"
+                );
+            }
+            drop(tx);
+
+            // 2. Drive the full clean_bot state machine; D07 paginates across 'c1' and 'c10' in >=2 pages
+            //    using the tuple cursor, and every cleaner's verify passes before finish_bot completes.
+            let cleaners = test_cleaners_without_d27_block(links.clone());
+            let mut d07_pages = 0usize;
+            for _ in 0..60 {
+                let current_phase: String = sqlx::query_scalar(
+                    "SELECT phase FROM app.bot_lifecycle_operations WHERE wid=$1 AND id='op-p4'",
+                )
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
                 let mut tx = store.write(&ctx, &fence).await.unwrap();
-                assert!(
-                    !cleaner.verify(&mut tx, "op-p4", "b-p4").await.unwrap(),
-                    "{owner:?} verify must detect residual rows before clean"
-                );
-                let page = cleaner
-                    .clean(
-                        &mut tx,
-                        Cleanup {
-                            operation: "op-p4",
-                            bot: "b-p4",
-                            phase: Phase::Finish,
-                            cursor: "",
-                        },
-                    )
-                    .await
-                    .unwrap();
-                assert!(page.next.is_none());
-                assert!(
-                    cleaner.verify(&mut tx, "op-p4", "b-p4").await.unwrap(),
-                    "{owner:?} verify must pass after clean"
-                );
+                let Some(work) = tx.next_cleanup().await.unwrap() else {
+                    break;
+                };
+                if current_phase == "messages" {
+                    d07_pages += 1;
+                }
+                tx.clean_bot(&cleaners, &work).await.unwrap();
                 tx.commit().await.unwrap();
             }
+            assert!(d07_pages >= 2, "D07 tuple cursor must paginate >=2 pages");
+            let unredacted: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.session_event WHERE wid=$1 AND kind<>'redaction'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(unredacted, 0);
+            let done = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .bot_operation("op-p4", links.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(done.status, "completed");
         })
         .await;
     }
 
     #[tokio::test]
     async fn d08_d07_d20_verify_catches_plaintext_runtime_and_wecom_origin_residuals() {
-        use core_domain::domains::bots::{Cleaner as _, Cleanup, CleanupOwner, Phase};
+        use core_domain::domains::bots::{Cleaner as _, CleanupOwner};
         isolated(|db| async move {
             let store = db.store().await;
             let ctx = owner_ctx(db.wid).await;
             let fence = ctx.claim(&store, &call()).await.unwrap();
+            let links = build_links(&db, &store).await;
             let h64 = "c".repeat(64);
             db.seed(
                 &store,
@@ -1102,23 +1093,24 @@ mod tests {
                     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
                      INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
                      INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
-                       (app.current_wid(),'b-v','personal','local-owner','deleted','核验助手',1),
+                       (app.current_wid(),'b-v','personal','local-owner','active','核验助手',1),
                        (app.current_wid(),'b-other','personal','local-owner','active','协作助手',1);
-                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq,active_task_id)
-                       VALUES(app.current_wid(),'b-v','local-owner',0,1,'t-v');
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b-v','local-owner',0,1);
                      INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
-                       (app.current_wid(),'c-v','b-v','local-owner','deleted','[已遗忘]'),
+                       (app.current_wid(),'c-v','b-v','local-owner','open','私密对话'),
                        (app.current_wid(),'c-child','b-other','local-owner','open','子会话');
                      INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,objective,created_at,deadline_at,ended_at) VALUES
-                       (app.current_wid(),'t-v','b-v','local-owner','c-v','succeeded','[已遗忘]',1,100,2),
+                       (app.current_wid(),'t-v','b-v','local-owner','c-v','succeeded','私密目标',1,100,2),
                        (app.current_wid(),'t-child','b-other','local-owner','c-child','succeeded','子任务',1,100,2);
+                     UPDATE app.inbox SET active_task_id='t-v' WHERE wid=app.current_wid() AND bot_id='b-v';
                      INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
                        VALUES(app.current_wid(),'rs-v','personal','local-owner','c-v','b-v','k','1','1','active',1);
                      INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
                        VALUES(app.current_wid(),'run-v','t-v','personal','local-owner','c-v','b-v','rs-v',1,'w','m',1,'m','active',1);
                      -- D08 residuals: tool_calls media + retention_stage<2, plaintext a2a_messages, active task_run
-                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,media,retention_stage,created_at)
-                       VALUES(app.current_wid(),'tc-v','t-v','run-v','personal','local-owner','c-v','b-v','rs-v','e1','p1','web.fetch','1','connector','c','{{}}','{{}}','{h64}','succeeded','null','[{{\"url\":\"x\"}}]',1,1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,result_hash,media,retention_stage,created_at)
+                       VALUES(app.current_wid(),'tc-v','t-v','run-v','personal','local-owner','c-v','b-v','rs-v','e1','p1','web.fetch','1','connector','c','{{}}','{{}}','{h64}','succeeded','null','{h64}','[{{\"url\":\"x\"}}]',1,1);
                      INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,result,created_at)
                        VALUES(app.current_wid(),'a2a-v','tc-v','t-v','b-v','b-other','c-child','t-child','t-v',1,'succeeded','{{\"prompt\":\"私密委派\"}}','私密结果',1);
                      -- D07 residuals: note items, history, handover, incomplete deletion job, inbox.active_task_id
@@ -1132,41 +1124,44 @@ mod tests {
                        VALUES(app.current_wid(),'mdj-1','b-v','[]',1);
                      -- D20 residual: detached task origin still carrying reply address (connector_id already NULL)
                      INSERT INTO app.personal_wecom_task_origins(wid,task_id,connector_id,bot_id,receiver_generation,chat_id,chat_type,sender_userid)
-                       VALUES(app.current_wid(),'t-v',NULL,'b-v',1,'chat-secret','single','user-secret');"
+                       VALUES(app.current_wid(),'t-v',NULL,'b-v',1,'chat-secret','single','user-secret');
+                     -- Retire bot and enqueue lifecycle operation so clean_bot sets app.bot_cleanup_operation.
+                     UPDATE app.bots SET status='deleted' WHERE wid=app.current_wid() AND id='b-v';
+                     INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase,page_cursor)
+                       VALUES(app.current_wid(),'op-v','pv-v','b-v',1,'references','');"
                 ),
             )
             .await;
 
-            for (owner, phase) in [
-                (CleanupOwner::D08, Phase::Tasks),
-                (CleanupOwner::D07, Phase::Messages),
-                (CleanupOwner::D20, Phase::Finish),
-            ] {
-                let cleaner = DomainCleaner(owner);
+            // Verify catches D08, D07, and D20 residuals before clean_bot runs.
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            for owner in [CleanupOwner::D08, CleanupOwner::D07, CleanupOwner::D20] {
+                assert!(
+                    !DomainCleaner(owner).verify(&mut tx, "op-v", "b-v").await.unwrap(),
+                    "{owner:?} verify must catch residuals before clean_bot"
+                );
+            }
+            drop(tx);
+
+            // Drive cleanup through the formal clean_bot state machine (sets GUC, runs cleaners,
+            // runs every cleaner's verify, and finishes via CLEANUP_REMAINS).
+            let cleaners = test_cleaners_without_d27_block(links.clone());
+            for _ in 0..40 {
                 let mut tx = store.write(&ctx, &fence).await.unwrap();
-                assert!(
-                    !cleaner.verify(&mut tx, "op-v", "b-v").await.unwrap(),
-                    "{owner:?} verify must catch residuals before clean"
-                );
-                let page = cleaner
-                    .clean(
-                        &mut tx,
-                        Cleanup {
-                            operation: "op-v",
-                            bot: "b-v",
-                            phase,
-                            cursor: "",
-                        },
-                    )
-                    .await
-                    .unwrap();
-                assert!(page.next.is_none());
-                assert!(
-                    cleaner.verify(&mut tx, "op-v", "b-v").await.unwrap(),
-                    "{owner:?} verify must pass after clean"
-                );
+                let Some(work) = tx.next_cleanup().await.unwrap() else {
+                    break;
+                };
+                tx.clean_bot(&cleaners, &work).await.unwrap();
                 tx.commit().await.unwrap();
             }
+            let done = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .bot_operation("op-v", links.as_ref())
+                .await
+                .unwrap();
+            assert_eq!(done.status, "completed");
 
             // Audit rows remain intact while private payloads/reply destinations are wiped.
             let (a2a_exists, mdj_done, origin_exists, origin_chat, origin_sender): (

@@ -876,8 +876,9 @@ impl Cleaner<PgWrite> for DomainCleaner {
                     .await
                     .map_err(db_error)?;
                     sqlx::query(
-                        "UPDATE app.device_calls SET result_json='{}'
-                         WHERE wid=$1 AND bot_id=$2 AND result_json IS NOT NULL AND result_json<>'{}'",
+                        "UPDATE app.device_calls
+                         SET status='cancelled', lease_issued_at=NULL, lease_expires_at=NULL, version=version+1
+                         WHERE wid=$1 AND bot_id=$2 AND status IN ('queued','delivered','running')",
                     )
                     .bind(wid)
                     .bind(bot)
@@ -1177,7 +1178,7 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 CleanupOwner::D03 | CleanupOwner::D24 => true,
                 CleanupOwner::D04 => sqlx::query_scalar(
                     "SELECT NOT EXISTS(SELECT FROM app.device_grants WHERE wid=$1 AND bot_id=$2 AND status='active')
-                        AND NOT EXISTS(SELECT FROM app.device_calls WHERE wid=$1 AND bot_id=$2 AND result_json IS NOT NULL AND result_json<>'{}')
+                        AND NOT EXISTS(SELECT FROM app.device_calls WHERE wid=$1 AND bot_id=$2 AND status IN ('queued','delivered','running'))
                         AND NOT EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND task_id IN (SELECT id FROM app.tasks WHERE wid=$1 AND bot_id=$2))",
                 )
                 .bind(wid)
