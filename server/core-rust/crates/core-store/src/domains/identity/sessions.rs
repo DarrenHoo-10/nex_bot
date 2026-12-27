@@ -420,6 +420,22 @@ impl PgWrite {
             .await
             .map_err(db_error)
     }
+    /// Resolve just the protected digests in this transaction, including
+    /// tokens rotated since an ongoing stream was opened.
+    pub async fn speech_revocations(&mut self, hashes: &[String]) -> Result<Vec<(Uuid, String)>> {
+        sqlx::query_as(
+            "SELECT DISTINCT r.target_wid,l.session_id
+            FROM unnest($2::text[]) h(digest)
+            JOIN control.legacy_session l ON l.wid=$1 AND l.digest=decode(h.digest,'hex')
+            JOIN control.route r ON r.wid=l.wid AND r.kind=l.kind AND r.digest=l.digest
+            WHERE r.target='N'",
+        )
+        .bind(self.context().wid())
+        .bind(hashes)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)
+    }
     pub async fn revoke_legacy_client(&mut self, owner: &Locator, id: &str) -> Result<()> {
         let sql = "SELECT encode(l.digest,'hex'),r.session_version
                    FROM control.legacy_session l

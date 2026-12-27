@@ -121,6 +121,26 @@ impl Transfer for Delegation {
         })
     }
 }
+pub(super) fn probe(db: &Database, gateway: Arc<Gateway>) -> FinanceEdge {
+    FinanceEdge {
+        primary: gateway.network.primary,
+        stock: Stock::new(
+            "http://127.0.0.1:1",
+            "x".repeat(32),
+            "fixture".into(),
+            "core".into(),
+            None,
+        )
+        .unwrap(),
+        transfer: Arc::new(Delegation {
+            gateway,
+            database: db.admin.clone(),
+            calls: AtomicUsize::new(0),
+            nonces: Default::default(),
+            change: Change::None,
+        }),
+    }
+}
 async fn setup(
     db: &Database,
     change: Change,
@@ -229,10 +249,10 @@ async fn finance_rejects_other_routes_bodies_resources_upgrades_and_old_logins()
             "/api/ext/v1/inbox",
             "/api/devices/hold-status",
             "/api/events",
-            "/api/dictation/stream",
         ] {
             run(&f.public, req(path, TOKEN, None), 403).await;
         }
+        run(&f.public, req("/api/dictation/stream", TOKEN, None), 404).await;
         let mut ws = req(READ, TOKEN, None);
         ws.headers_mut()
             .insert("upgrade", "websocket".parse().unwrap());

@@ -41,6 +41,7 @@ struct Harness {
     addr: SocketAddr,
     pool: Permits,
     locator: Locator,
+    stop: CancellationToken,
 }
 impl Harness {
     async fn new(db: &Database) -> Self {
@@ -112,18 +113,34 @@ impl Harness {
                 }
             }),
         );
+        let backend = backend
+            .route(
+                "/internal/legacy/refresh",
+                post(|| async {
+                    Json(Login {
+                        token: "legacy-next".into(),
+                        session_id: "old-session".into(),
+                        expires_at: now() + MONTH,
+                        core_id: "core".into(),
+                        protocol: "native-v1".into(),
+                        version: 1,
+                        needs_nickname: false,
+                    })
+                }),
+            )
+            .route(
+                "/internal/legacy/confirm",
+                post(|| async { Json(json!({"ok":true})) }),
+            );
         let mut f = fixture_with_receivers(db, Arc::new(Dependencies), Some(backend)).await;
         let locator = seed_old(&f, "old-session").await;
         let pool = Permits::default();
-        let state =
-            f.g.clone()
-                .install(CancellationToken::new())
-                .0
-                .with_service(Gate {
-                    permits: pool.clone(),
-                    proxy: Arc::new(Primary),
-                    account_workspaces: true,
-                });
+        let stop = CancellationToken::new();
+        let state = f.g.clone().install(stop.clone()).0.with_service(Gate {
+            permits: pool.clone(),
+            proxy: Arc::new(Primary),
+            account_workspaces: true,
+        });
         let (listener, addr) = socket().await;
         f.servers.push(serve(listener, crate::router(state)));
         Self {
@@ -132,6 +149,7 @@ impl Harness {
             addr,
             pool,
             locator,
+            stop,
         }
     }
     fn request(&self, cookie: bool) -> axum::http::Request<()> {
@@ -180,6 +198,7 @@ impl Harness {
 async fn closed(ws: &mut ClientSocket) {
     timeout(Duration::from_secs(2), async {
         while let Some(Ok(frame)) = ws.next().await {
+            assert!(!frame.is_text(), "unexpected stream event {frame:?}");
             if frame.is_close() {
                 return;
             }
@@ -188,6 +207,17 @@ async fn closed(ws: &mut ClientSocket) {
     .await
     .unwrap();
 }
+async fn unauthorized(ws: &mut ClientSocket) {
+    assert_eq!(
+        timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        Message::text(r#"{"type":"error","code":"unauthorized"}"#)
+    );
+    closed(ws).await;
+}
 
 #[tokio::test]
 async fn signed_legacy_transcription_shares_global_quota_and_checks_origin() {
@@ -195,7 +225,15 @@ async fn signed_legacy_transcription_shares_global_quota_and_checks_origin() {
         let h = Harness::new(&db).await;
         let mut bad = h.request(true);
         bad.headers_mut().remove("origin");
+        bad.headers_mut().remove("cookie");
         assert!(matches!(tokio_tungstenite::connect_async(bad).await,
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==403));
+        run(&h.f.public, req(PATH, "old-session", None), 404).await;
+        let mut stock = h.request(false);
+        stock
+            .headers_mut()
+            .insert("authorization", "Bearer stock_synthetic".parse().unwrap());
+        assert!(matches!(tokio_tungstenite::connect_async(stock).await,
             Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status()==403));
         let mut ws = h.open(true).await;
         let slots: Vec<_> = (1..GLOBAL_LIMIT)
@@ -230,7 +268,7 @@ async fn logout_and_account_deletion_close_both_speech_legs_without_node_deliver
         let h = Harness::new(&db).await;
         let mut ws = h.open(false).await;
         h.f.g.logout_local("old-session", &call()).await.unwrap();
-        closed(&mut ws).await;
+        unauthorized(&mut ws).await;
         h.released(1).await;
     })
     .await;
@@ -242,6 +280,94 @@ async fn logout_and_account_deletion_close_both_speech_legs_without_node_deliver
         tx.block_subject(&h.locator).await.unwrap();
         tx.tombstone(&h.locator).await.unwrap();
         h.f.g.protected_commit(tx).await.unwrap();
+        unauthorized(&mut ws).await;
+        h.released(1).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rotation_keeps_speaking_but_logout_of_the_new_token_is_immediate() {
+    isolated(|db| async move {
+        let h = Harness::new(&db).await;
+        let mut ws = h.open(false).await;
+        run(
+            &h.f.public,
+            req("/api/auth/refresh", "old-session", Some(json!({}))),
+            200,
+        )
+        .await;
+        assert!(alive(&h.f, "legacy-next").await);
+        assert!(!alive(&h.f, "old-session").await);
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        ws.send(Message::text("continue")).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::text("continue"));
+        h.f.g.logout_local("legacy-next", &call()).await.unwrap();
+        unauthorized(&mut ws).await;
+        h.released(1).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn speech_expiry_sends_one_error_but_unavailable_storage_and_shutdown_do_not() {
+    for expired in [true, false] {
+        isolated(move |db| async move {
+            let h = Harness::new(&db).await;
+            let mut ws = h.open(false).await;
+            if expired {
+                let g = &h.f.g;
+                let fence = g.ctx.claim(&g.store, &call()).await.unwrap();
+                db.seed(
+                    &g.store,
+                    &g.ctx,
+                    &fence,
+                    &format!(
+                        "UPDATE control.route SET expires_at=clock_timestamp()
+                        WHERE wid=app.current_wid() AND kind='session' AND target_wid='{}'",
+                        h.locator.wid
+                    ),
+                )
+                .await;
+            } else {
+                let mut tx = h.f.g.write(&call()).await.unwrap();
+                tx.start_identity_effect(
+                    &Uuid::new_v4().to_string(),
+                    "delete",
+                    &h.locator.wid.to_string(),
+                )
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            if expired {
+                unauthorized(&mut ws).await;
+            } else {
+                closed(&mut ws).await;
+            }
+            h.released(1).await;
+        })
+        .await;
+    }
+    isolated(|db| async move {
+        let h = Harness::new(&db).await;
+        let mut ws = h.open(false).await;
+        h.stop.cancel();
+        closed(&mut ws).await;
+        h.released(1).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unresponsive_node_cannot_hold_speech_quota_past_the_absolute_limit() {
+    isolated(|db| async move {
+        let h = Harness::new(&db).await;
+        let mut ws = h.open(false).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(331)).await;
+        tokio::time::resume();
         closed(&mut ws).await;
         h.released(1).await;
     })

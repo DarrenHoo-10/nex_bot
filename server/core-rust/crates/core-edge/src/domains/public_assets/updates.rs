@@ -215,6 +215,27 @@ pub struct Downloads {
 }
 impl Downloads {
     #[cfg(test)]
+    pub(crate) async fn fixture(addr: std::net::SocketAddr) -> Self {
+        assert!(addr.ip().is_loopback());
+        let mut mirror =
+            Mirror::new("oss-fixture.aliyuncs.com", "fixture", "test", b"fixture").unwrap();
+        mirror.origin = format!("http://{addr}");
+        let mut downloads = Self::offline().await;
+        downloads.client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        downloads.mirror = Some(mirror);
+        let mut entries = json!({});
+        for p in PLATFORMS {
+            entries[p] = json!({"file":"fixture.bin","key":format!("{p}/fixture.bin"),"size":7,"version":"1.2.3"});
+        }
+        *downloads.entries.lock().await =
+            Some((Instant::now() + Duration::from_secs(3600), entries));
+        downloads
+    }
+    #[cfg(test)]
     pub(crate) async fn offline() -> Self {
         let downloads = Self::new(None).unwrap();
         // Keep inventory checks isolated even when the development machine

@@ -1,9 +1,6 @@
 //! D05's legacy leg. Only the signed private request carries the selected
 //! session to N. Never forward arbitrary public headers or reconnect a stream.
-use super::{
-    routing::{Check, Lifetime},
-    *,
-};
+use super::*;
 use crate::domains::dictation::Relay;
 use axum::{
     extract::ws::{Message as Public, WebSocket},
@@ -32,6 +29,8 @@ use tokio_tungstenite::{
 
 pub(crate) const LEGACY_OWNER: &str = "legacy-dictation-owner";
 const SEND: Duration = Duration::from_secs(5);
+// N normally ends the stream after five minutes. Allow it time to flush.
+const MAX_STREAM: Duration = Duration::from_secs(330);
 
 // The gate owns the only permit pool. This bounded index links durable G
 // revocations (credential digests or workspace ids) to its live sessions.
@@ -70,13 +69,34 @@ impl Sessions {
     pub(super) fn isolate(&self, wid: Uuid) {
         self.cancel(|entry| entry.wid == wid);
     }
-    pub(super) fn revoke(&self, changes: &[Protection]) {
+    pub(super) async fn revocations(
+        &self,
+        tx: &mut PgWrite,
+        changes: &[Protection],
+    ) -> Result<Vec<(Uuid, String)>> {
+        if self.0.lock().map_err(|_| CoreError::Busy)?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let digests: Vec<_> = changes
+            .iter()
+            .filter(|c| matches!(c.action, Action::Session))
+            .map(|c| c.object.clone())
+            .collect();
+        if digests.is_empty() {
+            return Ok(Vec::new());
+        }
+        tx.speech_revocations(&digests).await
+    }
+    pub(super) fn revoke(&self, changes: &[Protection], sessions: &[(Uuid, String)]) {
         self.cancel(|entry| {
-            changes.iter().any(|change| match change.action {
-                Action::Session => change.object == entry.digest,
-                Action::Isolate | Action::Deleted => change.object == entry.wid.to_string(),
-                _ => false,
-            })
+            sessions
+                .iter()
+                .any(|(wid, id)| *wid == entry.wid && *id == entry.session)
+                || changes.iter().any(|change| match change.action {
+                    Action::Session => change.object == entry.digest,
+                    Action::Isolate | Action::Deleted => change.object == entry.wid.to_string(),
+                    _ => false,
+                })
         });
     }
 }
@@ -85,7 +105,9 @@ trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
 struct SpeechRelay {
     node: WebSocketStream<Box<dyn Socket>>,
-    watch: Lifetime,
+    gateway: Arc<Gateway>,
+    connection: http::StreamContext,
+    login: Locator,
     _subscription: Subscription,
     _capacity: OwnedSemaphorePermit,
 }
@@ -200,18 +222,53 @@ impl Gateway {
         call.check()?;
         Ok(Box::new(SpeechRelay {
             node,
-            watch: Lifetime {
-                connection,
-                gateway: self.clone(),
-                destination: target,
-                check: Check::Session {
-                    session: session.clone(),
-                    digest,
-                },
-            },
+            connection,
+            gateway: self.clone(),
+            login: live,
             _subscription: subscription,
             _capacity: capacity,
         }))
+    }
+}
+impl Gateway {
+    async fn speech_live(&self, login: &Locator) -> Result<()> {
+        self.admit_legacy(login.wid).await?;
+        let digest = self.read().await?.speech_digest(login).await?;
+        // A replacement may have committed between the read and this check.
+        if let Err(error) = self.bindings.protection.check(&digest) {
+            if !matches!(error, CoreError::Unauthorized) {
+                return Err(error);
+            }
+            let current = self.read().await?.speech_digest(login).await?;
+            return self.bindings.protection.check(&current);
+        }
+        Ok(())
+    }
+    async fn watch_speech(&self, login: &Locator, stream: &http::StreamContext) -> Result<()> {
+        let mut busy = false;
+        loop {
+            let delay = if busy {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(5)
+            };
+            tokio::select! {
+                biased;
+                _ = stream.cancelled() => return Ok(()),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let check =
+                tokio::time::timeout_at(stream.operation().deadline, self.speech_live(login));
+            tokio::select! {
+                biased;
+                _ = stream.cancelled() => return Ok(()),
+                result = check => match result {
+                    Ok(Ok(())) => busy=false,
+                    Ok(Err(CoreError::Busy | CoreError::Timeout)) | Err(_) if !busy => busy=true,
+                    other => return other.unwrap_or(Err(CoreError::Timeout)),
+                }
+            }
+        }
     }
 }
 impl Relay for SpeechRelay {
@@ -250,7 +307,8 @@ impl Relay for SpeechRelay {
                 Ok(())
             };
             tokio::select! {
-                ()=self.watch.expired()=>Err(CoreError::Unauthorized),
+                _=tokio::time::sleep(MAX_STREAM)=>Err(CoreError::Timeout),
+                result=self.gateway.watch_speech(&self.login, &self.connection)=>result,
                 result=upload=>result,
                 result=download=>result,
             }

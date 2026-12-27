@@ -10,6 +10,7 @@ extract-routes.py (e5130cee2). This fixture distinguishes upgrades and HEAD,
 and records the expected final recipient for each account.
 """
 from collections import defaultdict
+from functools import cache
 from pathlib import Path
 import argparse
 import difflib
@@ -39,6 +40,7 @@ sha = git("rev-parse", "--verify", "--end-of-options", args.ref + "^{commit}").s
 source_hashes = {}
 
 
+@cache
 def source(name):
     path = name if name.startswith("shared/") else "server/personal-os/" + name
     text = git("show", f"{sha}:{path}.ts")
@@ -131,11 +133,22 @@ for name, expr in patterns.items():
         add("POST", f"{prefix}/{action}")
 
 for method, suffix in re.findall(r'request.method === "(\w+)" && sub === "([^"]*)"', index):
-    add(method, ("/api/memory/items/" + suffix).rstrip("/"))
+    add(method, "/api/memory/items/" + suffix)
+    if not suffix:
+        add(method, "/api/memory/items")
 for suffix in re.findall(r'if \(path === "(\w+)"\)', index):
     add("GET POST", "/api/memory/library/" + suffix)
 
 shelf = source("memory-bookshelf").split("async handleWrite(", 1)[1]
+add("GET", "/api/memory/library/")
+feed = source("memory-feed")
+write = feed.split("export async function writeMemory(", 1)[1].split("switch (path)", 1)[1].split("\n}", 1)[0]
+cases_found = re.findall(r"""^\s*case\s+["']([a-z0-9-]+)["']\s*:""", write, re.M)
+if (len(cases_found) < 10 or len(cases_found) != len(re.findall(r"\bcase\b", write))
+        or "await writeMemory(" not in shelf or len(cases_found) != len(set(cases_found))):
+    raise ValueError("review writeMemory dispatch")
+for action in cases_found:
+    add("POST", "/api/memory/library/" + action)
 reads = {"", "shelf", "book"}
 for method, path in re.findall(r'method === "(\w+)" && path === "([\w-]+)"', shelf):
     if method == "GET":
@@ -200,10 +213,40 @@ for path in ["/", "/index.html", "/personal.html", "/assets/{*file}",
     add("GET HEAD", path)
 
 
+# Map delegated request, path, and upgrade consumers back to their sources.
+# An unknown handoff must be reviewed even if regenerating the snapshot.
+workspaces = source("workspaces")
+handoffs = {
+    "requestRouter": "workspaces", "route": "index", "target.handleRequest": "index",
+    "body": "http-body", "requestBody": "http-body", "readCliAttachment": "cli-agents/routes",
+    "cliRoutes.handle": "cli-agents/routes", "cliRoutes.files.serveSite": "cli-agents/files",
+    "bookshelf.handle": "memory-bookshelf", "bookshelf.handleWrite": "memory-bookshelf",
+    "groups.handle": "groups", "customAvatarId": "shared/personal-appearance",
+    "cliImageId": "shared/cli-images", "feishuScanToken": "feishu/module",
+    "feishuAccounts": "feishu/workspace-router", "externalEcosystem.handleMcp": "external-bot-ecosystem",
+    "handleUpgrade": "upgrade", "primary.handleUpgrade": "upgrade",
+    "target.gateway.handleUpgrade": "devices", "gateway.handleUpgrade": "devices",
+    "cliStream.handleUpgrade": "cli-agents/stream", "computerPreview.handleUpgrade": "computer-preview",
+    "dictation.handleUpgrade": "dictation/stream",
+}
+for caller, body in [("index", index), ("workspaces", workspaces)]:
+    calls = set(re.findall(
+        r"\b([\w.]+)(?:\?\.)?\s*\(\s*(?:request\s*[,)]|req\s*,|request\.method\b|url\.pathname\b|pathname\b)", body))
+    calls |= set(re.findall(r"\b([\w.]+\.(?:handle[A-Z]\w*|handle|serveSite))\b", body))
+    calls -= {"async", "if", "includes", "exec", "test", "response.end", "decodeURIComponent", "text"}
+    if calls - handoffs.keys():
+        raise ValueError(f"unreviewed route handoff in {caller}: {sorted(calls - handoffs.keys())}")
+    for name in calls:
+        source(handoffs[name])
+for name in ["identity", "connectors", "stock-finance", "client-updates", "client-downloads",
+             "shared/external-bots", "external-bots", "feishu/workspace-router"]:
+    source(name)
+
 # Reverse audit independent of the handler syntax. Prefixes ending in "/"
 # are dispatch groups, not standalone API paths.
 for filename, text in [("index", index), ("cli-agents/routes", cli),
-                       ("workspaces", source("workspaces")), ("upgrade", upgrade)]:
+                       ("workspaces", workspaces), ("upgrade", upgrade),
+                       ("memory-bookshelf", shelf), ("memory-feed", feed)]:
     literals = set(re.findall(r"""["'`](/(?:api|hooks|dcp)/[-.\w/]+)["'`]""", text))
     missing = sorted(path for path in literals if not path.endswith("/") and path not in routes)
     if missing:
@@ -217,6 +260,8 @@ edge = {
     "/api/client/identity", "/api/client/login", "/api/client/logout",
     "/api/clients/revoke", "/api/account/delete", "/api/finance/exchange",
     "/api/client/update", "/api/client/downloads", "/api/client/linux/install.sh",
+    "/api/feishu/accounts", "/api/feishu/accounts/bind", "/api/feishu/accounts/claim",
+    "/api/feishu/accounts/unbind",
 }
 local_session = {
     "/api/session", "/api/auth/status", "/api/clients", "/api/clients/invite",
@@ -238,9 +283,11 @@ out = HERE / "legacy-public.tsv"
 # Flag a changed prefix, dynamic matcher or dispatcher even when none of
 # its literal paths are new. Irrelevant commits need no fixture update.
 guards = []
-for text in [index, source("workspaces"), cli, upgrade, source("groups"), shelf]:
+for text in [index, workspaces, cli, upgrade, source("groups"), shelf, feed]:
     guards.extend(line.strip() for line in text.splitlines()
-                  if re.search(r"\b(?:pathname|route|request\.method|op ===|path ===|sub ===)\b", line))
+                  if re.search(r"\b(?:pathname|route|request\.method|op ===|path ===|sub ===|case|switch)\b", line))
+guards.extend(f"{p} {d}" for p, d in sorted(source_hashes.items()))
+guards.extend(f"{m} {p} {owners(p)}" for p in sorted(routes) for m in sorted(routes[p]))
 fingerprint = hashlib.sha256("\n".join(guards).encode()).hexdigest()
 rows = [f"# route guards {fingerprint}\n"]
 rows.extend(f"# source {path} {digest}\n" for path, digest in sorted(source_hashes.items()))
@@ -277,7 +324,7 @@ def verify_composition():
     assembly = "crates/core-service/src/compose"
     ref = args.compose_ref
     if not ref and not (base / assembly / "legacy.rs").exists():
-        ref = "e5130cee2ad459c044a12aa6edd8f303274c3976"
+        ref = "origin/feat/core-rust-app"
 
     def read(name):
         if ref:
@@ -298,17 +345,30 @@ def verify_composition():
             raise ValueError("composition fallback changed; review the named 503 dispatch path")
     table = dict(line.split() for line in read("fixtures/compose/legacy-routes.txt").splitlines()
                  if line.startswith("/"))
-    owners = legacy.split("fn owner(", 1)[1].split("_ => return None", 1)[0]
-    rules = re.findall(r'([^,]+?)\s*=>\s*\{?\s*"(D\d+) [^"]+"', owners)
+    owner_rules = legacy.split("fn owner(", 1)[1].split("_ => return None", 1)[0]
+    rules = re.findall(r'([^,]+?)\s*=>\s*\{?\s*"(D\d+) [^"]+"', owner_rules)
+    problems = set()
+    for path, methods in routes.items():
+        if owners(path)[0] != "W":
+            continue
+        for verb in methods:
+            wanted = "GET" if verb in {"WS", "HEAD"} else verb
+            if wanted not in table.get(path, "").split(","):
+                problems.add(f"missing workspace template {verb} {path}")
     for method, path, domain in cases("compose-503.tsv"):
         label = next((name for condition, name in rules if
                       any(path.startswith(p) for p in re.findall(r'starts_with\("([^"]+)"\)', condition))
                       or path in re.findall(r'(?<!\()"(\/[^"]+)"', condition)), None)
         methods = table.get(path, "")
         wanted = "GET" if method in {"WS", "HEAD"} else method
-        if (label != domain or wanted not in methods.split(",")
-                or f'"{methods}" =>' not in legacy or method not in routes.get(path, ())):
-            raise ValueError(f"no named {domain} handler for {method} {path}")
+        if label != domain:
+            problems.add(f"expected {domain}, got {label}: {method} {path}")
+        if method not in routes.get(path, ()) or wanted not in methods.split(","):
+            problems.add(f"missing workspace template {method} {path}")
+        elif f'"{methods}" =>' not in legacy:
+            problems.add(f"unsupported compatibility methods {methods} {path}")
+    if problems:
+        sys.exit("\n".join(sorted(problems)) + f"\n{len(problems)} composition gaps")
     print("named 503 registrations verified against", ref or "the current composition")
 
 

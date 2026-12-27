@@ -49,6 +49,17 @@ fn legacy_route_manifest_is_current() {
         "server/personal-os/upgrade.ts",
         "server/personal-os/cli-agents/routes.ts",
         "server/personal-os/workspaces.ts",
+        "server/personal-os/memory-bookshelf.ts",
+        "server/personal-os/memory-feed.ts",
+        "server/personal-os/devices.ts",
+        "server/personal-os/cli-agents/stream.ts",
+        "server/personal-os/computer-preview.ts",
+        "server/personal-os/dictation/stream.ts",
+        "server/personal-os/feishu/workspace-router.ts",
+        "server/personal-os/groups.ts",
+        "server/personal-os/cli-agents/files.ts",
+        "server/personal-os/feishu/module.ts",
+        "shared/personal-appearance.ts",
     ] {
         assert!(seen.contains(required));
     }
@@ -98,66 +109,184 @@ impl wh::RequestAuth for WorkspaceMatch {
     }
 }
 
-fn receiver(target: Target) -> Router {
-    Router::new().fallback(move |r: Request| async move {
-        let h = r.headers();
-        let proof = Proof::decode(
-            h[ENVELOPE].to_str().unwrap(),
-            h[SIGNATURE].to_str().unwrap(),
-        )
-        .unwrap();
-        let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
-        let workspace = target == Target::Workspace;
-        key(if workspace { 1 } else { 2 })
-            .verify(
-                proof.signed(),
-                &env,
-                RouteTarget {
-                    wid: env.wid,
-                    target,
-                },
-                1,
-                r.uri().path_and_query().unwrap().as_str(),
-            )
-            .unwrap();
-        assert!(env.route.starts_with(&format!("{} ", r.method())));
-        if workspace {
-            assert!(!h.contains_key(header::COOKIE));
-            if env.session_id.is_some() {
-                assert!(!h.contains_key(header::AUTHORIZATION));
-            }
-        } else if env.session_id.is_some() {
-            assert!(
-                h.contains_key(header::COOKIE)
-                    || h.contains_key(header::AUTHORIZATION)
-                    || r.uri().path() == "/api/session"
+impl http::RequestAuth for WorkspaceMatch {
+    fn authorize<'a>(
+        &'a self,
+        route: RouteId,
+        parts: &'a Parts,
+        call: &'a Call,
+    ) -> Pending<'a, WorkspaceContext> {
+        wh::RequestAuth::authorize(self, route, parts, call)
+    }
+}
+fn fields(line: &'static str) -> [&'static str; 4] {
+    line.split('\t').collect::<Vec<_>>().try_into().unwrap()
+}
+fn wire_method(method: &'static str) -> &'static str {
+    if method == "WS" { "GET" } else { method }
+}
+// Resource credentials (tickets, signed hooks, callback states, device codes)
+// have their own admission rules. All other workspace handlers require login.
+fn requires_login(main: &str, p: &str) -> bool {
+    if main == "G" {
+        return p.starts_with("/api/account/")
+            || matches!(
+                p,
+                "/api/clients"
+                    | "/api/clients/invite"
+                    | "/api/clients/revoke"
+                    | "/api/user/profile"
+                    | "/api/user/nickname"
+                    | "/api/auth/refresh"
             );
-        }
-        if h.contains_key(header::UPGRADE) {
-            let (mut parts, _) = r.into_parts();
-            let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
-                .await
-                .unwrap();
-            return ws.on_upgrade(move |mut ws| async move {
-                let _ = ws
-                    .send(Frame::Text(if workspace { "W" } else { "N" }.into()))
-                    .await;
-            });
-        }
-        (
-            [
-                (MARK, if workspace { "W" } else { "N" }),
-                ("content-security-policy", "sandbox; default-src 'none'"),
-            ],
-            Json(json!({"ok":true})),
+    }
+    !p.starts_with("/api/ext/v1/")
+        && !p.starts_with("/hooks/")
+        && !p.starts_with("/feishu/")
+        && !p.starts_with("/api/cli-agents/site/")
+        && !p.ends_with("/callback")
+        && !matches!(
+            p,
+            "/api/devices/claim" | "/api/devices/hold-status" | "/dcp/v1/connect"
         )
-            .into_response()
-    })
+}
+async fn check_local(
+    verb: &str,
+    path: &str,
+    r: Response,
+    mirror: SocketAddr,
+    failures: &mut Vec<String>,
+) {
+    let status = r.status().as_u16();
+    let valid = if path.starts_with("/api/client/installer/") && path.ends_with("/latest") {
+        let platform = path.split('/').nth(4).unwrap();
+        status == 302
+            && r.headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| {
+                    s.starts_with(&format!("http://{mirror}/{platform}/fixture.bin?"))
+                        && s.contains("Signature=")
+                })
+    } else if path.starts_with("/api/client/installer/") {
+        let mime = match path.split('/').nth(4).unwrap() {
+            "android" => "application/vnd.android.package-archive",
+            "ios" => "application/octet-stream",
+            "linux-x64" | "linux-arm64" => "application/gzip",
+            _ => panic!("unclassified installer {path}"),
+        };
+        status == 200
+            && r.headers()[header::CONTENT_TYPE] == mime
+            && to_bytes(r.into_body(), 100).await.unwrap().as_ref() == b"fixture"
+    } else if path == "/api/finance/exchange" {
+        let data: Value =
+            serde_json::from_slice(&to_bytes(r.into_body(), 4096).await.unwrap()).unwrap();
+        status == 400 && data["error"] == "金融授权码无效"
+    } else if matches!(path, "/api/auth/logout" | "/api/client/logout") {
+        status == 200 && r.headers().contains_key(header::SET_COOKIE)
+    } else if matches!(verb, "GET" | "HEAD") || matches!(path, "/api/auth/refresh" | "/api/session")
+    {
+        status == 200
+    } else {
+        matches!(status, 200 | 400 | 401 | 403 | 409 | 410)
+    };
+    if !valid {
+        failures.push(format!("G {status} {verb} {path}"));
+    }
 }
 
-// This branch has no composition root. The primary D05 adapter is a port,
-// so observe the actual invocation and reject any legacy or unrelated login.
-struct Speech;
+type Signed = Arc<SyncMutex<Option<String>>>;
+
+fn receiver(target: Target, signed: Signed) -> Router {
+    Router::new()
+        .fallback(
+            move |axum::Extension(signed): axum::Extension<Signed>, r: Request| async move {
+                let h = r.headers();
+                let proof = Proof::decode(
+                    h[ENVELOPE].to_str().unwrap(),
+                    h[SIGNATURE].to_str().unwrap(),
+                )
+                .unwrap();
+                let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
+                let workspace = target == Target::Workspace;
+                key(if workspace { 1 } else { 2 })
+                    .verify(
+                        proof.signed(),
+                        &env,
+                        RouteTarget {
+                            wid: env.wid,
+                            target,
+                        },
+                        1,
+                        r.uri().path_and_query().unwrap().as_str(),
+                    )
+                    .unwrap();
+                assert!(env.route.starts_with(&format!("{} ", r.method())));
+                if r.uri().path() == "/internal/legacy/refresh" {
+                    assert!(!workspace);
+                    return Json(Login {
+                        token: "legacy-next".into(),
+                        session_id: env.session_id.unwrap(),
+                        expires_at: now() + MONTH,
+                        core_id: "core".into(),
+                        protocol: "native-v1".into(),
+                        version: 1,
+                        needs_nickname: false,
+                    })
+                    .into_response();
+                }
+                if !workspace && r.uri().path().starts_with("/internal/legacy/") {
+                    return Json(json!({"ok":true})).into_response();
+                }
+                if env.session_id.is_none() {
+                    assert!(!h.contains_key(header::COOKIE));
+                }
+                if r.uri().query() == Some("ticket=probe") {
+                    assert!(env.session_id.is_none() && env.nonce.contains("~cli_image~"));
+                }
+                if workspace {
+                    *signed.lock().unwrap() = Some(env.route.clone());
+                    assert!(!h.contains_key(header::COOKIE));
+                    if env.session_id.is_some() {
+                        assert!(!h.contains_key(header::AUTHORIZATION));
+                    }
+                } else if env.session_id.is_some() {
+                    assert!(
+                        h.contains_key(header::COOKIE)
+                            || h.contains_key(header::AUTHORIZATION)
+                            || r.uri().path() == "/api/session"
+                    );
+                }
+                if h.contains_key(header::UPGRADE) {
+                    let (mut parts, _) = r.into_parts();
+                    let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
+                        .await
+                        .unwrap();
+                    return ws.on_upgrade(move |mut ws| async move {
+                        let _ = ws
+                            .send(Frame::Text(if workspace { "W" } else { "N" }.into()))
+                            .await;
+                    });
+                }
+                (
+                    [
+                        (MARK, if workspace { "W" } else { "N" }),
+                        ("content-security-policy", "sandbox; default-src 'none'"),
+                    ],
+                    Json(json!({"ok":true})),
+                )
+                    .into_response()
+            },
+        )
+        .layer(axum::Extension(signed))
+}
+
+// Exercise the D05 port with a real signed upgrade to the W receiver.
+// The service composition adapter lives on a separate branch.
+struct Speech(Arc<Gateway>);
+struct SpeechSocket(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+);
 impl Proxy for Speech {
     fn origin_for(&self, host: &str) -> Option<String> {
         (host == "example.org").then(|| "https://example.org".into())
@@ -170,15 +299,41 @@ impl Proxy for Speech {
     ) -> Pending<'a, Box<dyn Relay>> {
         Box::pin(async move {
             assert_eq!(ctx.session().unwrap().id, "s");
-            Ok(Box::new(Speech) as Box<dyn Relay>)
+            let net = &self.0.network;
+            #[cfg(not(unix))]
+            let Endpoint::Loopback(addr) = net.workspace.endpoint;
+            #[cfg(unix)]
+            let Endpoint::Loopback(addr) = net.workspace.endpoint else {
+                panic!("expected isolated test socket");
+            };
+            let path = core_wire::domains::dictation::PATH;
+            let template = net.probe_template(&axum::http::Method::GET, path);
+            let env = envelope(
+                net.main(),
+                net.epoch,
+                ctx.request_id(),
+                ctx.session(),
+                format!("GET {template}"),
+                path,
+            )?;
+            let (raw, sig) = net.workspace.key.sign(&env)?.encode();
+            let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+            request.headers_mut().insert(ENVELOPE, raw.parse().unwrap());
+            request
+                .headers_mut()
+                .insert(SIGNATURE, sig.parse().unwrap());
+            let (ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            Ok(Box::new(SpeechSocket(ws)) as Box<dyn Relay>)
         })
     }
 }
-impl Relay for Speech {
+impl Relay for SpeechSocket {
     fn forward<'a>(self: Box<Self>, socket: &'a mut WebSocket) -> Pending<'a, ()> {
         Box::pin(async move {
+            let mut upstream = self.0;
+            let owner = upstream.next().await.unwrap().unwrap().into_text().unwrap();
             socket
-                .send(Frame::Text("W".into()))
+                .send(Frame::Text(owner.as_str().into()))
                 .await
                 .map_err(|_| CoreError::Busy)
         })
@@ -217,6 +372,9 @@ fn sample_id(old: bool) -> &'static str {
     }
 }
 fn sample(path: &str, old: bool) -> String {
+    if path == "/api/client/update" {
+        return format!("{path}?platform=windows&version=0.0.0");
+    }
     let id = sample_id(old);
     let mut p = path
         .replace("{monitor}", id)
@@ -241,6 +399,12 @@ fn request(verb: &str, uri: &str, old: bool) -> Request {
     let mut r = HttpRequest::builder()
         .method(if verb == "WS" { "GET" } else { verb })
         .uri(uri)
+        // Use independent client IPs for the two populations, as each
+        // exercises the full set of rate-limited login and pairing routes.
+        .extension(axum::extract::ConnectInfo(SocketAddr::from((
+            [192, 0, 2, if old { 2 } else { 1 }],
+            1234,
+        ))))
         .header("host", "example.org")
         .header("content-type", "application/json")
         .header("cookie", format!("nex={session}"));
@@ -251,12 +415,16 @@ fn request(verb: &str, uri: &str, old: bool) -> Request {
             .header("authorization", format!("Bearer {id}"))
             .header("x-nexbot-signal-key", format!("nbsig_{id}"));
     }
-    // Test method admission without mutating either directory credential.
-    if matches!(
-        path,
-        "/api/auth/logout" | "/api/auth/refresh" | "/api/finance/exchange"
-    ) {
-        r = r.header("sec-fetch-site", "cross-site");
+    if path == "/api/finance/exchange" {
+        r = r.header(header::AUTHORIZATION, format!("Bearer {}", "x".repeat(32)));
+    }
+    if verb == "WS" {
+        r = r
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "AAECAwQFBgcICQoLDA0ODw==")
+            .header("origin", "https://example.org");
     }
     let body = match path {
         "/api/session" => json!({"token":session}),
@@ -274,6 +442,7 @@ async fn register(g: &Gateway, destination: RouteTarget, old: bool) {
     let id = sample_id(old);
     let mut tx = g.write(&call()).await.unwrap();
     for kind in [
+        "cli_image",
         "device",
         "device_pair",
         "ext",
@@ -309,12 +478,57 @@ async fn register(g: &Gateway, destination: RouteTarget, old: bool) {
 #[tokio::test]
 async fn legacy_public_inventory_reaches_both_account_owners() {
     async fn scenario(db: Database) {
-        let mut f = fixture_settings(
+        let capture = Arc::new(WorkspaceMatch::default());
+        let state = wh::AppState::new(
+            CancellationToken::new(),
+            wh::Config {
+                core_id: "fixture".into(),
+                now: std::time::SystemTime::now,
+            },
+            db.other.clone(),
+            capture.clone(),
+        );
+        // Retain the real method routers and paths, but force all access
+        // modes (including public) through the aborting probe above.
+        let routes: Vec<_> = core_service::domains::REGISTRY
+            .iter()
+            .flat_map(|routes| routes.iter())
+            .map(|route| route.authenticate_only())
+            .collect();
+        let workspace = wh::router(&[&routes], state);
+        let named = annotations(NAMED);
+        let mut matched = HashMap::new();
+        let mut templates = std::collections::BTreeSet::new();
+        for line in MANIFEST.lines().filter(|s| !s.starts_with('#')) {
+            let [verb, path, main, _] = fields(line);
+            if main != "W" {
+                continue;
+            }
+            let response = workspace
+                .clone()
+                .oneshot(request(verb, &sample(path, false), false))
+                .await
+                .unwrap();
+            let captured = capture.0.lock().unwrap().take();
+            if captured.is_none()
+                && (response.status() != 404
+                    || !named.get(&(verb, path)).is_some_and(|d| pending_domain(d)))
+            {
+                panic!("ROUTE-GAP W {} {verb} {path}", response.status());
+            }
+            let method = wire_method(verb);
+            let template = captured.unwrap_or(path);
+            templates.insert((method, template));
+            matched.insert((verb, path), captured);
+        }
+        let signed = Signed::default();
+        let mut f = fixture_routes(
             &db,
             Arc::new(Dependencies),
-            Some(receiver(Target::Legacy)),
+            Some(receiver(Target::Legacy, signed.clone())),
             false,
-            Some(receiver(Target::Workspace)),
+            Some(receiver(Target::Workspace, signed.clone())),
+            &templates.into_iter().collect::<Vec<_>>(),
         )
         .await;
         let locator = seed_old(&f, "legacy-probe").await;
@@ -328,17 +542,29 @@ async fn legacy_public_inventory_reaches_both_account_owners() {
             true,
         )
         .await;
-        let capture = Arc::new(WorkspaceMatch::default());
-        let state = wh::AppState::new(
-            CancellationToken::new(),
-            wh::Config {
-                core_id: "fixture".into(),
-                now: std::time::SystemTime::now,
-            },
-            db.other.clone(),
-            capture.clone(),
+        let g_capture = Arc::new(WorkspaceMatch::default());
+        let shared: Vec<_> = crate::domains::REGISTRY
+            .iter()
+            .flat_map(|routes| routes.iter())
+            .map(|route| route.authenticate_only())
+            .collect();
+        let edge = http::router(
+            &[&shared],
+            http::AppState::new(
+                CancellationToken::new(),
+                http::Config {
+                    core_id: "probe".into(),
+                    now: std::time::SystemTime::now,
+                },
+                f.g.store.clone(),
+                g_capture.clone(),
+            ),
         );
-        let workspace = wh::router(core_service::domains::REGISTRY, state);
+        let (mirror, mirror_addr) = socket().await;
+        f.servers.push(serve(
+            mirror,
+            Router::new().route("/{platform}/fixture.bin", get(|| async { "fixture" })),
+        ));
         let root = std::env::temp_dir().join(format!("routes-{}", Uuid::new_v4()));
         for entry in [
             "index.html",
@@ -358,7 +584,7 @@ async fn legacy_public_inventory_reaches_both_account_owners() {
             "https://example.org",
             true,
             true,
-            Downloads::offline().await,
+            Downloads::fixture(mirror_addr).await,
         )
         .unwrap();
         let public = crate::router(
@@ -366,86 +592,128 @@ async fn legacy_public_inventory_reaches_both_account_owners() {
                 .install(CancellationToken::new())
                 .0
                 .with_service(assets)
+                .with_service(finance_proxy::probe(&db, f.g.clone()))
                 .with_service(Gate {
                     permits: Default::default(),
                     account_workspaces: true,
-                    proxy: Arc::new(Speech),
+                    proxy: Arc::new(Speech(f.g.clone())),
                 }),
         );
         let (listener, addr) = socket().await;
         f.servers.push(serve(listener, public.clone()));
         let mut failures = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let named = annotations(NAMED);
         let old_missing = annotations(NOT_FOUND);
         let mut pending = 0;
         let mut lines: Vec<_> = MANIFEST.lines().filter(|s| !s.starts_with('#')).collect();
-        lines.sort_by_key(|s| s.contains("\t/api/client/logout\t"));
+        lines.sort_by_key(|s| match fields(s)[1] {
+            "/api/auth/refresh" => 1,
+            "/api/auth/logout" => 2,
+            "/api/client/logout" => 3,
+            _ => 0,
+        });
         for line in lines {
             let [verb, path, main, legacy] =
                 line.split('\t').collect::<Vec<_>>().try_into().unwrap();
             assert!(seen.insert((verb, path)), "duplicate route {line}");
             assert!(matches!(main, "G" | "W") && matches!(legacy, "G" | "N"));
-            for (old, expected) in [(false, main), (true, legacy)] {
-                let uri = sample(path, old);
-                if expected == "W" {
-                    capture.0.lock().unwrap().take();
-                    let r = workspace
-                        .clone()
-                        .oneshot(request(verb, &uri, old))
-                        .await
-                        .unwrap();
-                    let reached = capture.0.lock().unwrap().take();
-                    if reached.is_none()
-                        && r.status() == 404
-                        && let Some(domain) = named.get(&(verb, path))
-                        && pending_domain(domain)
-                    {
-                        pending += 1;
-                        eprintln!("ROUTE-PENDING {domain} {verb} {path}");
-                    } else if reached.is_none() {
-                        failures.push(format!("W {} {verb} {path}", r.status().as_u16()));
+            if named.get(&(verb, path)) == Some(&"D18") {
+                assert_eq!((main, legacy), ("G", "G"));
+                if pending_domain("D18") {
+                    pending += 1;
+                    eprintln!("ROUTE-PENDING D18 {verb} {path}");
+                } else {
+                    for old in [false, true] {
+                        edge.clone()
+                            .oneshot(request(verb, path, old))
+                            .await
+                            .unwrap();
+                        assert_eq!(g_capture.0.lock().unwrap().take(), Some(path), "G {line}");
                     }
                 }
-                if verb == "WS" {
-                    let actual = socket_owner(addr, &uri, old).await;
-                    if actual != expected {
-                        failures.push(format!("G->{expected} actual={actual} {verb} {path}"));
-                    }
-                    continue;
+                continue;
+            }
+            if main == "W" && matched[&(verb, path)].is_none() {
+                let domain = named[&(verb, path)];
+                pending += 1;
+                eprintln!("ROUTE-PENDING {domain} {verb} {path}");
+            }
+            if requires_login(main, path) {
+                let mut anonymous = request(verb, &sample(path, false), false);
+                anonymous.headers_mut().remove(header::COOKIE);
+                anonymous
+                    .extensions_mut()
+                    .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                        [192, 0, 2, 3],
+                        1234,
+                    ))));
+                if path == "/api/account/delete" {
+                    *anonymous.body_mut() = Body::from(json!({"confirm":"DELETE"}).to_string());
                 }
-                let r = public
-                    .clone()
-                    .oneshot(request(verb, &uri, old))
-                    .await
-                    .unwrap();
-                let actual = r
-                    .headers()
-                    .get(MARK)
-                    .and_then(|h| h.to_str().ok())
-                    .unwrap_or("none");
-                if expected == "G" {
-                    if actual != "none"
-                        || r.status().is_server_error()
-                        || r.status() == 404
-                            && !(path.starts_with("/api/client/installer/")
-                                && old_missing.contains_key(&(verb, path)))
-                    {
-                        failures.push(format!(
-                            "G actual={actual} {} {verb} {path}",
-                            r.status().as_u16()
-                        ));
-                    } else if r.status() == 404 && verb != "HEAD" {
-                        let body = to_bytes(r.into_body(), 4096).await.unwrap();
-                        assert!(std::str::from_utf8(&body).unwrap().contains("安装包不存在"));
-                    }
-                } else if actual != expected || !r.status().is_success() {
-                    failures.push(format!(
-                        "G->{expected} actual={actual} {} {verb} {path}",
-                        r.status().as_u16()
-                    ));
+                let reply = public.clone().oneshot(anonymous).await.unwrap();
+                if reply.status() != 401 {
+                    failures.push(format!("anonymous {verb} {path} {}", reply.status()));
                 }
             }
+            for (old, expected) in [(false, main), (true, legacy)] {
+                let uri = sample(path, old);
+                let mut samples = vec![uri.clone()];
+                if path == "/api/cli-agents/images/{id}" {
+                    samples.push(format!("{uri}?ticket=probe"))
+                }
+                for uri in samples {
+                    signed.lock().unwrap().take();
+                    if verb == "WS" {
+                        let actual = socket_owner(addr, &uri, old).await;
+                        if actual != expected {
+                            failures.push(format!("G->{expected} actual={actual} {verb} {path}"))
+                        }
+                    } else {
+                        let mut probe = request(verb, &uri, old);
+                        if uri.ends_with("?ticket=probe") {
+                            probe.headers_mut().remove(header::COOKIE);
+                        }
+                        let response = public.clone().oneshot(probe).await.unwrap();
+                        let actual = response
+                            .headers()
+                            .get(MARK)
+                            .and_then(|h| h.to_str().ok())
+                            .unwrap_or("none")
+                            .to_owned();
+                        if expected == "G" {
+                            assert_eq!(actual, "none", "local dispatch {line}");
+                            check_local(verb, path, response, mirror_addr, &mut failures).await;
+                        } else if actual != expected || !response.status().is_success() {
+                            failures.push(format!(
+                                "G->{expected} actual={actual} {} {verb} {uri}",
+                                response.status()
+                            ));
+                        }
+                    }
+                    if expected == "W" {
+                        let route = matched[&(verb, path)].unwrap_or(path);
+                        let actual = signed.lock().unwrap().take();
+                        let wanted = format!("{} {route}", wire_method(verb));
+                        if actual.as_ref() != Some(&wanted) {
+                            failures.push(format!(
+                                "G signature {actual:?} expected {wanted} for {uri}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for uri in [
+            "/html-preview.html",
+            "/api/client/downloads",
+            "/api/client/update?platform=windows",
+        ] {
+            let r = public
+                .clone()
+                .oneshot(request("HEAD", uri, false))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 404, "GET only {uri}");
         }
         std::fs::remove_dir_all(root).unwrap();
         assert!(

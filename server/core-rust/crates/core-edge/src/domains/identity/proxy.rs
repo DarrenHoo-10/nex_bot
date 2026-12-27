@@ -195,7 +195,7 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
         }),
     ))
 }
-fn is_ws(h: &HeaderMap) -> bool {
+pub(super) fn is_ws(h: &HeaderMap) -> bool {
     h.get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
         && h.get_all(header::CONNECTION)
@@ -365,6 +365,10 @@ pub struct Network {
     templates: Templates,
 }
 impl Network {
+    #[cfg(test)]
+    pub(super) fn probe_template(&self, method: &Method, path: &'static str) -> &'static str {
+        self.templates.resolve(method, path)
+    }
     /// Register W's (method, template) pairs, including static siblings.
     /// Resolve the method before path specificity when signing the route.
     pub fn new(

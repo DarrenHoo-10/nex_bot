@@ -292,6 +292,18 @@ impl http::RequestAuth for PublicAuth {
     ) -> BoxFuture<'a, Result<WorkspaceContext>> {
         Box::pin(async move {
             let g = &self.0;
+            if route.0 == core_wire::domains::dictation::PATH {
+                if !super::proxy::is_ws(&p.headers) || p.uri.query().is_some() {
+                    return Err(CoreError::NotFound);
+                }
+                if !p.headers.contains_key(header::ORIGIN)
+                    && !p.headers.get(header::AUTHORIZATION).is_some_and(|v| {
+                        v.as_bytes().starts_with(b"Bearer ") && v.as_bytes().len() > 7
+                    })
+                {
+                    return Err(CoreError::Forbidden);
+                }
+            }
             let resolved = g
                 .resolve_token(credential(&p.headers)?, false, call)
                 .await?;

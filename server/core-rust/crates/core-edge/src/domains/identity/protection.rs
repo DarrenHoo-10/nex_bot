@@ -53,10 +53,11 @@ impl Gateway {
                 Ok(Protection::new(action, object, version))
             })
             .collect::<Result<Vec<_>>>()?;
+        let sessions = self.speech.revocations(&mut tx, &changes).await?;
         tx.protect_changes(log, operation, changes.clone()).await?;
         // The durable denial applies even if the commit acknowledgement
         // is lost. Close both legs without waiting for Node delivery.
-        self.speech.revoke(&changes);
+        self.speech.revoke(&changes, &sessions);
         self.fault(11)?;
         tx.commit().await?;
         self.fault(12)

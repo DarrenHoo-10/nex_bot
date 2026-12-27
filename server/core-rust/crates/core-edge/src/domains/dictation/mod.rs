@@ -122,7 +122,7 @@ async fn open(
                     tokio::select! {
                         biased;
                         ()=ticket.cancelled.cancelled()=>true,
-                        _=relay.forward(client)=>false,
+                        result=relay.forward(client)=>matches!(result, Err(CoreError::Unauthorized)),
                     }
                 } else {
                     ticket.cancelled.is_cancelled()

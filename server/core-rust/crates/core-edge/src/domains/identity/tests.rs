@@ -252,6 +252,24 @@ async fn fixture_settings(
     phone_enabled: bool,
     workspace_router: Option<Router>,
 ) -> Fixture {
+    fixture_routes(
+        db,
+        receiver,
+        node_router,
+        phone_enabled,
+        workspace_router,
+        &[("GET", "/api/thing/{id}")],
+    )
+    .await
+}
+async fn fixture_routes(
+    db: &Database,
+    receiver: Arc<dyn IdentityChanges>,
+    node_router: Option<Router>,
+    phone_enabled: bool,
+    workspace_router: Option<Router>,
+    templates: &[(&'static str, &'static str)],
+) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
     let (w, workspace_addr) = socket().await;
@@ -439,7 +457,7 @@ async fn fixture_settings(
         Backend::new(Endpoint::Loopback(workspace_addr), key(1), 10).unwrap(),
         Backend::new(Endpoint::Loopback(node), key(2), 10).unwrap(),
         key(3),
-        &[("GET", "/api/thing/{id}")],
+        templates,
     )
     .unwrap();
 

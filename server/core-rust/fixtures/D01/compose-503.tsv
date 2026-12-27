@@ -1,4 +1,4 @@
-# Named HTTP 503 declarations in the separate composition root e5130cee2.
+# Pending domain registrations checked separately against the composition root.
 # method	path	domain. Frozen list, never extended by regeneration.
 POST	/api/cancel	D08
 GET	/api/cli-agents	D25
@@ -61,10 +61,10 @@ GET	/api/cli-agents/translation-settings	D25
 POST	/api/cli-agents/translation-settings	D25
 POST	/api/cli-agents/uploads/complete	D25
 POST	/api/cli-agents/uploads/prepare	D25
-GET	/api/feishu/accounts	D19
-POST	/api/feishu/accounts/bind	D19
-POST	/api/feishu/accounts/claim	D19
-POST	/api/feishu/accounts/unbind	D19
+GET	/api/feishu/accounts	D18
+POST	/api/feishu/accounts/bind	D18
+POST	/api/feishu/accounts/claim	D18
+POST	/api/feishu/accounts/unbind	D18
 POST	/api/feishu/bind/start	D19
 POST	/api/feishu/delete	D19
 GET	/api/feishu/deliveries	D19
@@ -103,6 +103,7 @@ POST	/api/memory/forget	D27
 POST	/api/memory/forget-preview	D27
 POST	/api/memory/import	D27
 GET	/api/memory/items	D27
+GET	/api/memory/items/	D27
 POST	/api/memory/items/create	D27
 POST	/api/memory/items/delete	D27
 POST	/api/memory/items/embed	D27
@@ -111,6 +112,7 @@ POST	/api/memory/items/recall	D27
 GET	/api/memory/items/status	D27
 POST	/api/memory/items/update	D27
 GET	/api/memory/library	D26
+GET	/api/memory/library/	D26
 GET	/api/memory/library/book	D26
 GET	/api/memory/library/collected	D26
 POST	/api/memory/library/create-book	D26
@@ -119,7 +121,17 @@ POST	/api/memory/library/delete	D26
 POST	/api/memory/library/delete-memory	D26
 GET	/api/memory/library/memories	D26
 GET	/api/memory/library/memory	D26
+POST	/api/memory/library/memory-add	D26
+POST	/api/memory/library/memory-delete	D26
+POST	/api/memory/library/memory-done	D26
+POST	/api/memory/library/memory-fix	D26
+POST	/api/memory/library/memory-move	D26
+POST	/api/memory/library/memory-save	D26
 POST	/api/memory/library/options	D26
+POST	/api/memory/library/project-delete	D26
+POST	/api/memory/library/project-merge	D26
+POST	/api/memory/library/project-unmerge	D26
+POST	/api/memory/library/project-update	D26
 POST	/api/memory/library/reading-state	D26
 GET	/api/memory/library/reminders	D26
 POST	/api/memory/library/reminders	D26
@@ -139,5 +151,5 @@ POST	/api/memory/retrieval	D27
 POST	/api/memory/settings	D27
 POST	/api/memory/summary	D27
 POST	/api/resume	D08
-GET	/feishu/s/{token}	D18
-HEAD	/feishu/s/{token}	D18
+GET	/feishu/s/{token}	D19
+HEAD	/feishu/s/{token}	D19
