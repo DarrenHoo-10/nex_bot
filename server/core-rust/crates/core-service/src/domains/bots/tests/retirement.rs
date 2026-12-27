@@ -1016,3 +1016,224 @@ async fn bot_deletion_cleans_private_library_books_and_releases_organizer_while_
     })
     .await;
 }
+
+#[tokio::test]
+async fn feishu_tool_results_are_purged_on_revoke_forget_and_bot_deletion_but_preserved_while_active()
+ {
+    use core_store::domains::conversations::{Submission, fixture::Local};
+
+    isolated(|db| async move {
+        memory::install(&db).await;
+        let (state, ctx, fence, partners) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let bot_keep = create(&app, "feishu-keep").await;
+        let bot_active = create(&app, "feishu-active").await;
+        let bot_del = create(&app, "feishu-del").await;
+
+        let mut created_turns = Vec::new();
+        for (bot, client, finish) in [
+            (&bot_keep, "fs-keep-settled", true),
+            (&bot_keep, "fs-rev-settled", true),
+            (&bot_keep, "fs-forget", true),
+            (&bot_keep, "fs-rev-unsettled", false),
+            (&bot_active, "fs-active", false),
+            (&bot_del, "fs-del", true),
+        ] {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.lock_workflow().await.unwrap();
+            let res = tx
+                .send_chat(
+                    Submission {
+                        bot,
+                        content: client,
+                        client,
+                        session: "owner",
+                        options: Default::default(),
+                        queued_model: None,
+                    },
+                    &Local,
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            let task_id = res.task_id.clone().expect("task id");
+            if finish {
+                db.seed(
+                    store,
+                    &ctx,
+                    &fence,
+                    &format!(
+                        "UPDATE app.tasks SET status='succeeded',ended_at=created_at+1 WHERE id='{task_id}'"
+                    ),
+                )
+                .await;
+            }
+            created_turns.push((res.message_id, task_id));
+        }
+
+        let (_, t_keep_settled) = created_turns.remove(0);
+        let (msg_rev_settled, t_rev_settled) = created_turns.remove(0);
+        let (_, t_forget) = created_turns.remove(0);
+        let (msg_rev_unsettled, t_rev_unsettled) = created_turns.remove(0);
+        let (_, t_active) = created_turns.remove(0);
+        let (_, t_del) = created_turns.remove(0);
+
+        // Seed task runs + tool calls covering:
+        // - call-inflight (executing, result_json NULL) on open t_active
+        // - call-settled (executing -> succeeded) on unrevoked t_keep_settled
+        // - call-rev-settled (succeeded) & call-rev-unsettled (executing, result_json NULL!)
+        // - call-forget (succeeded)
+        // - call-del (succeeded) & call-del-orphan (pre-scrubbed retention_stage=2) on bot_del
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at,ended_at)
+                 SELECT wid,'run-'||t.id,t.id,t.workspace_id,t.owner_user_id,t.conversation_id,t.bot_id,
+                        (SELECT id FROM app.runtime_sessions rs WHERE rs.wid=t.wid AND rs.conversation_id=t.conversation_id LIMIT 1),
+                        1,'worker','model',1,'m','ended',1,2
+                 FROM app.tasks t WHERE t.id IN ('{t_active}','{t_keep_settled}','{t_rev_settled}','{t_rev_unsettled}','{t_forget}','{t_del}');
+                 INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,result_json,result_hash,created_at,retention_stage)
+                 SELECT wid,'call-inflight',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p1','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,1,0 FROM app.task_runs WHERE task_id='{t_active}'
+                 UNION ALL
+                 SELECT wid,'call-settled',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p2','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,2,0 FROM app.task_runs WHERE task_id='{t_keep_settled}'
+                 UNION ALL
+                 SELECT wid,'call-rev-settled',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p3','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'succeeded','{{\"ok\":true}}',repeat('b',64),3,0 FROM app.task_runs WHERE task_id='{t_rev_settled}'
+                 UNION ALL
+                 SELECT wid,'call-rev-unsettled',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p4','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'executing',NULL,NULL,4,0 FROM app.task_runs WHERE task_id='{t_rev_unsettled}'
+                 UNION ALL
+                 SELECT wid,'call-forget',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p5','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'succeeded','{{\"ok\":true}}',repeat('b',64),5,0 FROM app.task_runs WHERE task_id='{t_forget}'
+                 UNION ALL
+                 SELECT wid,'call-del',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p6','feishu_manage','1','connector','c','{{}}','{{\"tool\":\"feishu\"}}',repeat('a',64),'succeeded','{{\"ok\":true}}',repeat('b',64),6,0 FROM app.task_runs WHERE task_id='{t_del}'
+                 UNION ALL
+                 SELECT wid,'call-del-orphan',task_id,id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,'a','p7','feishu_manage','1','connector','c','{{}}','{{}}',repeat('a',64),'succeeded','null',repeat('b',64),7,2 FROM app.task_runs WHERE task_id='{t_del}';"
+            ),
+        )
+        .await;
+
+        // Write cached Feishu tool results for all 7 calls.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        for call in [
+            "call-inflight",
+            "call-settled",
+            "call-rev-settled",
+            "call-rev-unsettled",
+            "call-forget",
+            "call-del",
+            "call-del-orphan",
+        ] {
+            tx.feishu_save_result(call, &"f".repeat(64), &json!({"secret": call}))
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        // 1. Normal execution transitions (executing -> succeeded with result_json)
+        // must NOT prematurely drop feishu_tool_results.
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "UPDATE app.tool_calls SET status='succeeded',result_json='{\"ok\":true}',result_hash=repeat('c',64) WHERE id='call-settled';
+             UPDATE app.tool_calls SET version=version+1 WHERE id='call-inflight';",
+        )
+        .await;
+        let active_kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.feishu_tool_results WHERE call_id IN ('call-inflight','call-settled')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            active_kept, 2,
+            "normal executing/settled calls must keep results"
+        );
+
+        // 2. Revoke BOTH the settled call's message and the unsettled executing call's message.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.revoke_chat(
+            &bot_keep,
+            &[msg_rev_settled, msg_rev_unsettled],
+            false,
+            &Local,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        loop {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let more = tx.drain_erasure().await.unwrap();
+            tx.commit().await.unwrap();
+            if !more {
+                break;
+            }
+        }
+        let revoked_left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.feishu_tool_results WHERE call_id IN ('call-rev-settled','call-rev-unsettled')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            revoked_left, 0,
+            "revoked settled and unsettled calls must be purged"
+        );
+
+        // 3. Forget a task via memory_forgotten_tasks (D27 forget path).
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.memory_forgotten_tasks(wid,task_id) VALUES(app.current_wid(),'{t_forget}')"
+            ),
+        )
+        .await;
+        let forgotten_left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.feishu_tool_results WHERE call_id='call-forget'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            forgotten_left, 0,
+            "forgotten task feishu result must be purged"
+        );
+
+        // 4. Delete bot_del (covers both trigger on D08 scrub and FeishuCleanup::clean for pre-scrubbed orphan).
+        let ticket = preview(&app, &bot_del, "delete").await;
+        assert_eq!(execute(&app, &ticket, "clean-feishu-results").await.0, 202);
+        let cleaners = domain_cleaners(&partners, true);
+        for _ in 0..40 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let Some(work) = tx.next_cleanup().await.unwrap() else {
+                break;
+            };
+            tx.clean_bot(&cleaners, &work).await.unwrap();
+            tx.commit().await.unwrap();
+        }
+        let op = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .bot_operation("clean-feishu-results", partners.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(op.status, "completed");
+
+        let remaining: Vec<String> = sqlx::query_scalar(
+            "SELECT call_id FROM app.feishu_tool_results ORDER BY call_id",
+        )
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            remaining,
+            vec!["call-inflight".to_string(), "call-settled".to_string()],
+            "only normal active/settled calls must survive"
+        );
+    })
+    .await;
+}
