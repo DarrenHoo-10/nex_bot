@@ -826,7 +826,7 @@ async fn approval_restart_device_receipt_and_fenced_duplicate() {
         let mut tx=d.tx().await;
         tx.lock_workflow().await.unwrap();
         let attempt=tx.claim_due(TOOLS,1).await.unwrap().pop().unwrap();
-        tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
+        let dispatched=tx.begin_effect(&attempt,&Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
         let mut tx=d.tx().await;
         let op=peer.prepare(&mut tx,"call").await.unwrap();
@@ -835,6 +835,8 @@ async fn approval_restart_device_receipt_and_fenced_duplicate() {
         let masked=peer.masked(&mut tx,"call",json!({"ok":true})).await.unwrap();
         assert!(peer.settle(&mut tx,&proof,&masked).await.unwrap());
         tx.commit().await.unwrap();
+        let completion=ToolReceipt{attempt:&attempt,operation:&dispatched,result:&Dispatch::Unknown,mask:&Fake};
+        d.store.register_result(&d.ctx,&d.fence,&completion).await.unwrap();
         assert!(peer.settle(&mut d.tx().await,&proof,&masked).await.is_err());
         assert!(matches!(d.store.read(&d.ctx).await.unwrap().lookup_tool(&second,"call").await.unwrap(),Reply::Result(r) if r.outcome==ToolOutcome::Succeeded));
     }).await;

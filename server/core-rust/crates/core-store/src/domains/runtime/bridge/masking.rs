@@ -1,6 +1,7 @@
 //! The D04 gateway verifies the connection and the wire proof before it
 //! calls these helpers. A prepared receipt never exposes the vault policy.
 use super::*;
+use crate::domains::runtime::registration::ReceiptSource;
 use core_domain::domains::{
     devices::{ReceiptProof, device_result_json},
     vault::{Masks, VaultKey},
@@ -172,11 +173,15 @@ impl MaskedDeviceResult {
             let attempt = super::calls::device_attempt(tx, proof.id).await?;
             let digest =
                 hash(&json!(["device", self.binding, self.digest, op.version]).to_string());
-            if let Some(receipt) = tx.check_tool_receipt(&attempt, &op, &digest).await? {
+            if let Some(receipt) = tx
+                .check_tool_receipt(&attempt, &op, &digest, ReceiptSource::Device)
+                .await?
+            {
                 tx.store_result(proof.id, outcome, &self.encoded, &self.digest, json!([]))
                     .await?;
                 tx.finish(&attempt, Outcome::Sent(proof.id)).await?;
-                tx.save_tool_receipt(&attempt, &receipt, &digest).await?;
+                tx.save_tool_receipt(&attempt, &receipt, &digest, ReceiptSource::Device)
+                    .await?;
             }
         }
         Ok(DeviceSettlement::Shared)

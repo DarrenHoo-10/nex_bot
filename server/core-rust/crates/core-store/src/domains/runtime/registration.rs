@@ -3,6 +3,12 @@
 use super::*;
 use crate::postgres::registration::{Registration, sealed};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiptSource {
+    Worker,
+    Device,
+}
+
 pub struct ToolReceipt<'a> {
     pub attempt: &'a Attempt,
     pub operation: &'a Operation,
@@ -14,8 +20,14 @@ impl sealed::Sealed for ToolReceipt<'_> {}
 impl Registration for ToolReceipt<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.record_tool(self.attempt, self.operation, self.result, self.mask)
-            .await
+        tx.record_tool(
+            self.attempt,
+            self.operation,
+            self.result,
+            self.mask,
+            ReceiptSource::Worker,
+        )
+        .await
     }
 }
 
@@ -39,6 +51,7 @@ impl PgWrite {
         op: &Operation,
         result: &Dispatch,
         mask: &dyn ToolResultMask<PgWrite>,
+        source: ReceiptSource,
     ) -> Result<()> {
         self.lock_workflow().await?;
         if attempt.kind != TOOLS
@@ -65,9 +78,13 @@ impl PgWrite {
             ])
             .to_string(),
         );
-        if let Some(receipt) = self.check_tool_receipt(attempt, op, &digest).await? {
+        if let Some(receipt) = self
+            .check_tool_receipt(attempt, op, &digest, source)
+            .await?
+        {
             self.write_tool_outcome(attempt, op, result, mask).await?;
-            self.save_tool_receipt(attempt, &receipt, &digest).await?;
+            self.save_tool_receipt(attempt, &receipt, &digest, source)
+                .await?;
         }
         Ok(())
     }
@@ -77,26 +94,34 @@ impl PgWrite {
         attempt: &Attempt,
         op: &Operation,
         digest: &str,
+        source: ReceiptSource,
     ) -> Result<Option<(String, i64)>> {
         // An explicit NotExecuted may have returned the outbox to ready
         // and cleared its attempt. In that state allow only a proven replay.
-        let (run,sending): (String,bool)=get!(self,"SELECT c.delivery_run,o.state='sending'
+        let (run,sending,device_settled): (String,bool,bool)=get!(self,"SELECT c.delivery_run,o.state='sending',
+          c.target_kind='device' AND c.status IN ('succeeded','failed') AND o.state='sent'
+            AND o.receipt_ref IS NOT DISTINCT FROM c.id AND c.version-1=$10 AND c.arguments_json::jsonb=$11
           FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key
           WHERE c.id=$1 AND c.task_id=$2 AND c.argument_hash=$3 AND c.tool_name=$4 AND c.target_id=$5
             AND o.effect_key=$6 AND o.kind=$7 AND o.payload_ref=c.id AND c.delivery_run IS NOT NULL
             AND ((o.attempt_id=$8 AND o.claim_epoch=$9) OR (o.state='ready' AND o.attempt_id IS NULL))
           FOR UPDATE OF c,o",&op.call_id,&op.task,&op.hash,&op.action,&op.target,attempt.key.as_str(),TOOLS,
-          attempt.attempt_id,number(self.fence().epoch())?).ok_or(CoreError::StaleFence)?;
+          attempt.attempt_id,number(self.fence().epoch())?,op.version,json!(op.args)).ok_or(CoreError::StaleFence)?;
         let request = attempt.attempt_id.to_string();
-        let prior: Option<(String,)> = get!(
+        let prior: Option<(String, bool)> = get!(
             self,
-            "SELECT digest FROM app.runtime_receipt
+            "SELECT digest,device_receipt FROM app.runtime_receipt
             WHERE run_id=$1 AND kind='tool' AND request_id=$2",
             &run,
             &request
         );
-        if let Some((saved,)) = prior {
-            return if saved == digest {
+        if let Some((saved, from_device)) = prior {
+            // D04 has already persisted and acknowledged this attempt. The
+            // worker's later transport outcome (including timeout) adds no fact.
+            if source == ReceiptSource::Worker && from_device && device_settled {
+                return Ok(None);
+            }
+            return if from_device == (source == ReceiptSource::Device) && saved == digest {
                 Ok(None)
             } else {
                 Err(CoreError::InputMismatch)
@@ -126,6 +151,7 @@ impl PgWrite {
         attempt: &Attempt,
         receipt: &(String, i64),
         digest: &str,
+        source: ReceiptSource,
     ) -> Result<()> {
         let (run, through) = receipt;
         self.audit_run(
@@ -137,11 +163,13 @@ impl PgWrite {
         .await?;
         exec!(
             self,
-            "INSERT INTO app.runtime_receipt VALUES(app.current_wid(),$1,$2,$3,$4,'tool')",
+            "INSERT INTO app.runtime_receipt(wid,run_id,request_id,through,digest,kind,device_receipt)
+              VALUES(app.current_wid(),$1,$2,$3,$4,'tool',$5)",
             run,
             attempt.attempt_id.to_string(),
             through,
-            digest
+            digest,
+            source == ReceiptSource::Device
         );
         Ok(())
     }

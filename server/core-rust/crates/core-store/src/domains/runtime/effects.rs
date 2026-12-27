@@ -363,7 +363,14 @@ impl PgWrite {
         dispatch: Dispatch,
         ports: &Ports,
     ) -> Result<()> {
-        self.record_tool(attempt, op, &dispatch, ports).await
+        self.record_tool(
+            attempt,
+            op,
+            &dispatch,
+            ports,
+            registration::ReceiptSource::Worker,
+        )
+        .await
     }
 
     pub(super) async fn write_tool_outcome(

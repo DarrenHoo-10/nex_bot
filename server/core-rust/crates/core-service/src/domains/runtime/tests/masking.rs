@@ -117,3 +117,44 @@ async fn prepared_device_receipt_can_reconcile_an_unknown_attempt() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn worker_completion_preserves_the_authoritative_device_receipt() {
+    isolated(|db|async move {
+        let d=driver(&db).await;
+        let (_,attempt,op)=registration::sending(&d).await;
+        let key=VaultKey::from_root(&[1;32],None).unwrap();
+        let raw=r#"{"device":"original"}"#;
+        let wire=hash(&devices::device_result_json(raw).unwrap());
+        let p=proof(&op,&wire);
+        let prepared=outside(&d,&key,&p,raw).await;
+        let mut tx=d.tx().await;
+        assert_eq!(prepared.settle(&mut tx,&p).await.unwrap(),DeviceSettlement::Shared);
+        tx.commit().await.unwrap();
+
+        let snapshot="SELECT jsonb_build_array(c.version,c.status,c.result_json,c.result_hash,o.state,o.attempts,
+            o.receipt_ref,r.digest,(SELECT count(*) FROM app.runtime_deliveries),
+            (SELECT count(*) FROM app.audit_records WHERE action='tool.receipt'),r.device_receipt)
+            FROM app.tool_calls c JOIN app.outbox o USING(effect_key)
+            JOIN app.runtime_receipt r ON r.run_id=c.delivery_run AND r.request_id=o.attempt_id::text AND r.kind='tool'";
+        let before:Value=sqlx::query_scalar(snapshot).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(before[3],prepared.result_hash());
+        assert_eq!(before[4],"sent");
+        assert_eq!(before[9],1);
+        assert_eq!(before[10],true);
+        for observed in [
+            Dispatch::Delivered(ToolResult{call_id:op.call_id.clone(),outcome:ToolOutcome::Succeeded,
+                result:json!({"worker":"transport"}),media:vec![]}),
+            Dispatch::Unknown,
+        ] {
+            let receipt=ToolReceipt{attempt:&attempt,operation:&op,result:&observed,mask:&Fake};
+            assert_eq!(d.store.register_result(&d.ctx,&d.fence,&receipt).await,Ok(()));
+            let after:Value=sqlx::query_scalar(snapshot).fetch_one(&db.admin).await.unwrap();
+            assert_eq!(after,before);
+        }
+        let mut wrong=op;
+        wrong.version+=1;
+        let receipt=ToolReceipt{attempt:&attempt,operation:&wrong,result:&Dispatch::Unknown,mask:&Fake};
+        assert_eq!(d.store.register_result(&d.ctx,&d.fence,&receipt).await,Err(CoreError::InputMismatch));
+    }).await;
+}

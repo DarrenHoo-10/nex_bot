@@ -155,8 +155,14 @@ impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
                     .await?;
             } else {
                 let attempt = device_attempt(tx, proof.id).await?;
-                tx.settle_tool_effect(&attempt, &op, Dispatch::Delivered(result), &*self.ports)
-                    .await?;
+                tx.record_tool(
+                    &attempt,
+                    &op,
+                    &Dispatch::Delivered(result),
+                    &*self.ports,
+                    registration::ReceiptSource::Device,
+                )
+                .await?;
             }
             let equal: bool = val!(
                 tx,
