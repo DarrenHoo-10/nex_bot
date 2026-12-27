@@ -349,6 +349,13 @@ async fn fixture_settings(
         }))
         .route(provider::EXCHANGE,post(move |Extension(c):Stats,Json(v):Json<Value>|async move{
             c.exchange.fetch_add(1,SeqCst);
+            match v["code"].as_str() {
+                Some("provider-error-503")=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                Some("provider-error-502")=>return StatusCode::BAD_GATEWAY.into_response(),
+                Some("provider-error-429")=>return StatusCode::TOO_MANY_REQUESTS.into_response(),
+                Some("provider-timeout")=>return std::future::pending().await,
+                _=>{}
+            }
             if v["code"]=="old-account-12345" {return login("old","3").into_response();}
             if v["code"]=="choose-account-1234" {
                 return (StatusCode::ACCEPTED,Json(json!({"status":"choose_account","provider":"google","ticket":"g".repeat(43),"expiresAt":now()+60000}))).into_response();
@@ -369,7 +376,7 @@ async fn fixture_settings(
         .layer(Extension(counters))
         .route(
             "/v1/nexbot/providers",
-            get(|Extension(c):Stats| async move { Json(json!({"google":true,"phone":true,"appleNative":c.apple_enabled.load(SeqCst)})) }).layer(Extension(counts.clone())),
+            get(|Extension(c):Stats| async move { ([("connection","close")],Json(json!({"google":true,"phone":true,"appleNative":c.apple_enabled.load(SeqCst)}))) }).layer(Extension(counts.clone())),
         )
         .route(
             "/v1/nexbot/register/code",
@@ -1255,8 +1262,8 @@ async fn denied_browser_poll_is_terminal_and_only_visible_with_binding() {
         let uri = format!("/api/auth/callback?state={state}&code=abcdefghijklmnop");
         run(&f.public, req(&uri, "", None), 200).await;
         for _ in 0..2 {
-            let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p.clone())), 503).await;
-            assert_eq!(v["error"], "该登录方式暂未开放");
+            let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p.clone())), 401).await;
+            assert_eq!(v["error"], "该登录方式暂未开放，请重新登录");
         }
         p["bindingToken"] = json!("bad");
         let (_, v) = run(&f.public, req("/api/auth/poll", "", Some(p)), 401).await;

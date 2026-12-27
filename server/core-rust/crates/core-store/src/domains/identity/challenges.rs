@@ -1,6 +1,19 @@
 use super::*;
 use core_wire::domains::identity::Challenge;
 
+// Closed browser challenges must stop the client's poll loop, even for
+// historical rows that persisted 5xx, 429 or a missing/invalid status.
+fn terminal_reason(status: Option<u64>, message: &str) -> (u16, String) {
+    match status {
+        Some(s @ (400 | 401 | 403 | 409 | 410)) => (s as u16, message.to_owned()),
+        _ if message.contains("重新登录") => (401, message.to_owned()),
+        _ => (
+            401,
+            format!("{}，请重新登录", message.trim_end_matches("，请稍后重试")),
+        ),
+    }
+}
+
 pub struct PendingLogin {
     pub configuration_valid: bool,
     pub id: String,
@@ -85,13 +98,10 @@ impl<M: Send> PgTx<M> {
                 "pending" => {}
                 _ => {
                     if let Some(msg) = step["errorMessage"].as_str().filter(|s| !s.is_empty()) {
-                        let code = step["errorStatus"]
-                            .as_u64()
-                            .filter(|s| matches!(s, 400 | 401 | 403 | 409 | 410 | 503))
-                            .unwrap_or(503);
+                        let (status, message) = terminal_reason(step["errorStatus"].as_u64(), msg);
                         return Err(CoreError::Identity {
-                            status: code as u16,
-                            message: msg.to_owned().into(),
+                            status,
+                            message: message.into(),
                             code: None,
                         });
                     }
@@ -293,11 +303,17 @@ impl PgWrite {
             .map_err(db_error)?;
         Ok(())
     }
-    pub async fn terminal_login(&mut self, id: &str, status: u16, message: &str) -> Result<()> {
+    pub async fn terminal_login(
+        &mut self,
+        id: &str,
+        status: u16,
+        message: &str,
+    ) -> Result<(u16, String)> {
+        let (status, message) = terminal_reason(Some(status.into()), message);
         sqlx::query("UPDATE control.login_transactions SET challenge_json=(coalesce(challenge_json,'{}')::jsonb || $3::jsonb)::text WHERE wid=$1 AND id=$2 AND status='denied'")
             .bind(self.context().wid()).bind(id).bind(serde_json::json!({"errorStatus":status,"errorMessage":message}))
             .execute(self.connection()).await.map_err(db_error)?;
-        Ok(())
+        Ok((status, message))
     }
     pub async fn consume_login(&mut self, id: &str) -> Result<()> {
         let sql = "UPDATE control.login_transactions SET status='consumed',consumed_at=$3

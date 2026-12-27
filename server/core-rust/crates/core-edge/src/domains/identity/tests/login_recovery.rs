@@ -24,6 +24,98 @@ fn respond(p: &Value) -> Request {
 }
 const CODE: &str = "zyxwvutsrqponmlk";
 
+async fn expect_closed_exchange(db: &Database, f: &Fixture, p: &Value, url: &str) {
+    run(&f.public, req(url, "", None), 200).await;
+    let (_, first) = run(&f.public, poll(p), 401).await;
+    assert!(first["error"].as_str().unwrap().contains("重新登录"));
+    let row: (String, Value) = sqlx::query_as(
+        "SELECT status,challenge_json::jsonb FROM control.login_transactions WHERE id=$1",
+    )
+    .bind(p["transactionId"].as_str().unwrap())
+    .fetch_one(&db.admin)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "denied");
+    assert_eq!(row.1["errorStatus"], 401);
+    assert_eq!(row.1["errorMessage"], first["error"]);
+    run(&f.public, req(url, "", None), 200).await;
+    let (_, again) = run(&f.public, poll(p), 401).await;
+    assert_eq!(again["error"], first["error"]);
+    let attempts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM control.identity_effect WHERE kind=$1 AND ref=$2")
+            .bind(provider::EXCHANGE)
+            .bind(p["transactionId"].as_str().unwrap())
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 1);
+}
+
+#[tokio::test]
+async fn failed_or_timed_out_exchange_ends_polling_without_redeeming_again() {
+    isolated(|db| async move {
+        let f = fixture(&db).await;
+        for (index, code) in [
+            "provider-error-503",
+            "provider-error-502",
+            "provider-error-429",
+            "provider-timeout",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (p, url) = browser(&f, code).await;
+            expect_closed_exchange(&db, &f, &p, &url).await;
+            assert_eq!(f.counts.exchange.load(SeqCst), index + 1);
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unavailable_token_endpoint_is_terminal_even_before_dispatch() {
+    isolated(|db| async move {
+        let mut f = fixture(&db).await;
+        let (p, url) = browser(&f, CODE).await;
+        let provider = f.servers.remove(0);
+        provider.abort();
+        let _ = provider.await;
+        expect_closed_exchange(&db, &f, &p, &url).await;
+        assert_eq!(f.counts.exchange.load(SeqCst), 0);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn persisted_retryable_or_missing_error_status_is_never_replayed_as_retryable() {
+    async fn scenario(db: Database) {
+        let f = fixture(&db).await;
+        let (p, url) = browser(&f, "provider-error-503").await;
+        run(&f.public, req(&url, "", None), 200).await;
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        for status in [400, 401, 403, 409, 410, 429, 503, 0] {
+            let mut error = json!({"errorMessage":"验证失败"});
+            if status != 0 {
+                error["errorStatus"] = json!(status);
+            }
+            db.seed(&f.g.store,&f.g.ctx,&fence,&format!(
+                "UPDATE control.login_transactions SET challenge_json='{error}' WHERE status='denied'"
+            )).await;
+            let expected = if matches!(status, 400 | 401 | 403 | 409 | 410) {
+                status
+            } else {
+                401
+            };
+            let (_, v) = run(&f.public, poll(&p), expected).await;
+            if status != expected {
+                assert!(v["error"].as_str().unwrap().contains("重新登录"));
+            }
+        }
+        assert_eq!(f.counts.exchange.load(SeqCst), 1);
+    }
+    isolated(scenario).await
+}
+
 #[tokio::test]
 async fn waiting_polls_do_not_lock_and_the_callback_waits_for_a_racing_holder() {
     isolated(|db| async move {

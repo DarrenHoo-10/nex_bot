@@ -397,7 +397,7 @@ impl Gateway {
             Err(e) => {
                 self.exchanged.lock().await.remove(&p.id);
                 if route == EXCHANGE {
-                    return Err(self.terminal(&p.id, e, true, call).await?);
+                    return Err(self.terminal(&p.id, e, call).await?);
                 }
                 let refused = matches!(
                     &e,
@@ -957,44 +957,30 @@ impl Gateway {
         .await;
         match result {
             Err(e) if retry_issuance(&e) => Err(CoreError::Busy),
-            Err(e) => Err(self.terminal(id, e, false, call).await?),
+            Err(e) => Err(self.terminal(id, e, call).await?),
             ok => ok,
         }
     }
     // A browser client stops polling only on a terminal 4xx. Preserve
     // the classified result across retries and process restarts.
-    async fn terminal(
-        &self,
-        id: &str,
-        failure: CoreError,
-        callback: bool,
-        call: &Call,
-    ) -> Result<CoreError> {
+    async fn terminal(&self, id: &str, failure: CoreError, call: &Call) -> Result<CoreError> {
         if transient(&failure) {
             return Ok(failure);
         }
         let (status, message) = match failure {
             CoreError::Identity {
                 status, message, ..
-            } => {
-                let status = match status {
-                    400 | 401 | 403 | 409 | 410 => status,
-                    _ if callback => 503,
-                    503 | 429 => 409,
-                    _ => 400,
-                };
-                (status, message)
-            }
-            _ if callback => (503, "登录验证失败，请稍后重试".into()),
-            _ => (400, "登录未能完成，请重试".into()),
+            } => (status, message),
+            CoreError::Forbidden => (403, "登录授权已失效，请重新登录".into()),
+            _ => (401, "登录验证失败，请重新登录".into()),
         };
         let mut tx = self.write(call).await?;
         tx.close_login(id).await?;
-        tx.terminal_login(id, status, &message).await?;
+        let (status, message) = tx.terminal_login(id, status, &message).await?;
         tx.commit().await?;
         Ok(CoreError::Identity {
             status,
-            message,
+            message: message.into(),
             code: None,
         })
     }
@@ -1042,7 +1028,7 @@ impl Gateway {
         let Some((effect, secret)) = saved else {
             self.exchanged.lock().await.remove(&p.id);
             return Err(self
-                .terminal(&p.id, error(409, "登录状态已中断，请重新登录"), false, call)
+                .terminal(&p.id, error(409, "登录状态已中断，请重新登录"), call)
                 .await?);
         };
         p.secret = self.vault.open(&secret)?;
