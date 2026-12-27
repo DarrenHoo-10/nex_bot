@@ -1943,12 +1943,6 @@ export class CliAgentTeamScheduler {
         }
         return { ok: false, error: error instanceof Error ? error.message : "协作命令执行失败" };
       }
-      // An authenticated self op from a `failed` row is liveness evidence: the row follows it,
-      // or the worker would stay unreachable to the lead even though it is working again.
-      if (workerIdentity && String(workerIdentity.worker.status) === "failed"
-        && this.reviveFailedWorkerTx(String(workerIdentity.worker.id), this.clock())) {
-        this.notifyRun(String(workerIdentity.worker.run_id));
-      }
       if (!workerIdentity) {
         callerSession = this.hub.session(callerKey);
         if (
@@ -2122,6 +2116,14 @@ export class CliAgentTeamScheduler {
     if (receiptActiveKey) this.activeCallReceipts.add(receiptActiveKey);
 
     try {
+      // An authenticated self op is the strongest liveness evidence, and the durable
+      // receipt above has already resolved replays. Follow it before any gate can
+      // reject the command on stale `failed` state; finished runs stay historical.
+      if (workerIdentity && String(workerIdentity.worker.status) === "failed"
+        && isRunLive(String(workerIdentity.run.status) as CliTeamRunStatus)
+        && this.reviveFailedWorker(String(workerIdentity.worker.id), this.clock())) {
+        this.notifyRun(String(workerIdentity.worker.run_id));
+      }
       if (workerIdentity && ["ask", "escalate", "note"].includes(command)
         && reviewFor(this.store, String(workerIdentity.worker.id))
         && this.workerTask(String(workerIdentity.run.id), String(workerIdentity.worker.id))?.assignment_status !== "running") {
@@ -4300,13 +4302,12 @@ export class CliAgentTeamScheduler {
     if (worker.status === "stopped") {
       return { ok: false, error: `工人 ${workerName} 已停止，请用 \`nex start\` 重新派活` };
     }
-    if (worker.status === "failed") {
-      // A failed row blocks mail only while its session looks dead on the device; when the
-      // synced session table still reports it, follow the evidence and deliver.
-      if (!this.sessionLooksAlive(worker.session_key)) {
-        return { ok: false, error: `工人 ${workerName} 失败且其会话已不在设备上，请用 \`nex start\` 重新派活` };
-      }
-      if (this.reviveFailedWorkerTx(String(worker.id), this.clock())) this.notifyRun(runId);
+    // A failed row blocks mail only while its session looks dead in the hub view; when
+    // the session is present and synced, the delivery proceeds and the revival follows
+    // once it has actually landed (queue transaction or successful steer) — never before.
+    const workerFailed = worker.status === "failed";
+    if (workerFailed && !this.sessionLooksAlive(worker.session_key)) {
+      return { ok: false, error: `工人 ${workerName} 失败且其会话已不在设备上，请用 \`nex start\` 重新派活` };
     }
     if (!worker.session_key) return { ok: false, error: `工人 ${workerName} 尚未启动完成，无法发送消息` };
 
@@ -4345,7 +4346,7 @@ export class CliAgentTeamScheduler {
     };
 
     if (mode === "steer") {
-      return await this.sendSteerToWorker({
+      const result = await this.sendSteerToWorker({
         run,
         runId,
         leadKey,
@@ -4362,13 +4363,24 @@ export class CliAgentTeamScheduler {
         link,
         isNative,
       });
+      // Follow-up steers reopen the assignment inside sendSteerToWorker; only a still-open
+      // dispatch needs the explicit revival, and only once delivery has actually succeeded.
+      if (result.ok && workerFailed && !needsFollowUp && this.reviveFailedWorker(workerId, this.clock())) {
+        this.notifyRun(runId);
+      }
+      return result;
     }
 
     this.enforceRecipientQueueLimit(runId, recipient, workerName, true);
     this.leadDispatchedAt.set(leadKey, ts);
     const mailId = this.store.transaction(() => {
       if (needsFollowUp) {
+        // The reopen itself restores worker, task and a fresh running dispatch; the
+        // failed dispatch row stays settled as history, matching other reopens.
         this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), ts, spec);
+      } else if (workerFailed) {
+        // A still-open assignment only needs the worker row (and any failed task) back.
+        this.reviveFailedWorker(workerId, ts);
       }
 
       return this.enqueueMail({
@@ -4706,13 +4718,19 @@ export class CliAgentTeamScheduler {
         return { ok: false, error: "该问题的指派已结束" };
       }
     }
-    if (worker.status === "stopped" || worker.status === "failed") {
+    if (worker.status === "stopped") {
       return { ok: false, error: `工人 ${String(worker.name)} 已停止，请用 \`nex start\` 重新派活` };
+    }
+    // Same probe as `nex send`: a failed worker whose session is still alive receives the
+    // answer, and its row follows once the reply has passed every check below.
+    if (worker.status === "failed" && !this.sessionLooksAlive(worker.session_key)) {
+      return { ok: false, error: `工人 ${String(worker.name)} 失败且其会话已不在设备上，请用 \`nex start\` 重新派活` };
     }
 
     this.enforceRecipientQueueLimit(runId, sender, String(worker.name), false);
 
     const ts = this.clock();
+    if (worker.status === "failed") this.reviveFailedWorker(workerId, ts);
     this.leadDispatchedAt.set(leadKey, ts);
     this.store.run("UPDATE cli_team_mail SET status='read', read_at=COALESCE(read_at, ?) WHERE id=?", ts, mailId);
     const leadEngine = this.hub.session(leadKey)?.engine;
@@ -8504,24 +8522,41 @@ export class CliAgentTeamScheduler {
   }
 
   /** A `failed` worker row is one failed delivery's inference, not a verdict: once the
-   * session proves alive again — any authenticated self op, a fresh device session sync,
-   * or a lead send — the row follows the evidence back to `active` and its failed task
-   * back to `running`. `stopped` is deliberate and is never revived here. */
-  private reviveFailedWorkerTx(workerId: string, ts: number): boolean {
-    const changed = Number(this.store.run(
-      "UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=? AND status='failed'", ts, workerId,
-    ).changes) > 0;
-    if (!changed) return false;
-    this.store.run("UPDATE cli_team_tasks SET status='running', updated_at=? WHERE worker_id=? AND status='failed'", ts, workerId);
-    return true;
+   * session proves alive again — any authenticated self op, fresh device activity, or a
+   * lead send — the row follows the evidence back to `active`, its failed task back to
+   * `running` and its newest failed dispatch back to an open assignment, so `nex report`,
+   * the worker view and nudge/monitor tracking keep working. `stopped` is deliberate and
+   * is never revived here. Replaced reviewers and rows a review gate has retired stay
+   * historical: only the review state machine or the lead may close those out. */
+  private reviveFailedWorker(workerId: string, ts: number): boolean {
+    return this.store.transaction(() => {
+      const gate = reviewFor(this.store, workerId);
+      if (gate && terminal(gate)) return false;
+      const changed = Number(this.store.run(
+        "UPDATE cli_team_workers SET status='active', updated_at=? WHERE id=? AND status='failed' AND review_replaced_by IS NULL",
+        ts, workerId,
+      ).changes) > 0;
+      if (!changed) return false;
+      this.store.run("UPDATE cli_team_tasks SET status='running', updated_at=? WHERE worker_id=? AND status='failed'", ts, workerId);
+      this.store.run(
+        `UPDATE cli_team_dispatches SET status='running', settled_at=NULL, updated_at=?
+         WHERE id=(SELECT id FROM cli_team_dispatches WHERE worker_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1)
+           AND status='failed'`,
+        ts, workerId,
+      );
+      return true;
+    });
   }
 
-  /** The device-synced session table is the liveness source: any visible, non-stopped row
-   * counts — an idle row still means the session is present on the device and resumable. */
+  /** The hub session view is the liveness source: online on the current device link,
+   * visible, not archived and not stopped. An idle row still counts — the session is
+   * present on the device and resumable. Reading the table directly would miss the
+   * in-memory `archivedKeys` set and stale rows kept for offline or mid-sync devices. */
   private sessionLooksAlive(key: unknown): boolean {
     if (typeof key !== "string" || !key) return false;
-    const row = this.store.get("SELECT state, hidden FROM cli_agent_sessions WHERE key=?", key);
-    return !!row && Number(row.hidden) === 0 && String(row.state) !== "stopped";
+    const session = this.hub.session(key);
+    if (!session || !session.online || session.hidden || session.archived || session.state === "stopped") return false;
+    return this.hub.isSessionSyncedOnCurrentLink(key);
   }
 
   private sweep(): void {
@@ -8552,18 +8587,29 @@ export class CliAgentTeamScheduler {
     try {
       this.store.run("DELETE FROM cli_team_call_receipts WHERE updated_at<?", ts - TEAM_RECEIPT_RETENTION_MS);
     } catch { /* ignore in mock store */ }
-    // Reconcile stale `failed` rows against the device-synced session table: a session the
-    // device still reports (resumed externally, plain idle) revives its worker and task.
+    // Reconcile stale `failed` rows against the hub session view. Passive reconciliation
+    // demands evidence newer than the failure itself: an active/waiting turn, or activity
+    // recorded after the failure was written. A quiet idle row (quota exhausted,
+    // unrecoverable model error, aborted launch) proves nothing new and stays `failed`
+    // for the lead to retry. Replaced reviewers and retired review gates never revive.
     try {
       const stale = this.store.all(
-        `SELECT w.id, w.run_id FROM cli_team_workers w
-         WHERE w.status='failed'
+        `SELECT w.id, w.run_id, w.updated_at AS failed_at, w.session_key FROM cli_team_workers w
+         WHERE w.status='failed' AND w.review_replaced_by IS NULL
            AND w.run_id IN (SELECT id FROM cli_team_runs WHERE status IN ('active','paused'))
            AND w.session_key IS NOT NULL
-           AND EXISTS (SELECT 1 FROM cli_agent_sessions s WHERE s.key=w.session_key AND s.hidden=0 AND s.state<>'stopped')`);
+           AND NOT EXISTS (SELECT 1 FROM cli_team_reviews g WHERE (g.implementer=w.id OR g.reviewer=w.id)
+                           AND g.phase IN ('accepted','failed','cancelled'))`);
       const revivedRuns = new Set<string>();
       for (const row of stale) {
-        if (this.reviveFailedWorkerTx(String(row.id), ts)) revivedRuns.add(String(row.run_id));
+        const key = String(row.session_key);
+        const session = this.hub.session(key);
+        if (!session || !session.online || session.hidden || session.archived || session.state === "stopped") continue;
+        if (!this.hub.isSessionSyncedOnCurrentLink(key)) continue;
+        const fresh = session.state === "running" || session.state === "waiting"
+          || session.lastActivityAt > Number(row.failed_at);
+        if (!fresh) continue;
+        if (this.reviveFailedWorker(String(row.id), ts)) revivedRuns.add(String(row.run_id));
       }
       for (const runId of revivedRuns) this.notifyRun(runId);
     } catch { /* ignore in mock store */ }
