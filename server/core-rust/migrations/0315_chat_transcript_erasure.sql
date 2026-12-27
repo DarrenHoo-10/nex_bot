@@ -28,13 +28,22 @@ CREATE TABLE app.chat_transcript_erase (
 );
 CREATE INDEX chat_erase_by_message ON app.chat_transcript_erase(wid,message_id);
 CREATE VIEW app.chat_transcript_stale WITH (security_invoker=true) AS
- SELECT s.wid,s.transcript_id,s.message_id FROM app.chat_transcript_sources s
- JOIN app.message m ON m.wid=s.wid AND m.id=s.message_id
- JOIN app.transcript t ON t.wid=s.wid AND t.id=s.transcript_id
- WHERE (m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]')
-        OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id)
-        OR (m.wid,m.id) IN (SELECT wid,unnest(ids) FROM app.chat_erase_batch WHERE kind='message'))
-   AND (t.content<>'[已遗忘]' OR t.stream_progress IS NOT NULL);
+ -- During import the planner may have no statistics. Do the single
+ -- tombstone pass first, then probe links only for those source IDs.
+ WITH withdrawn AS MATERIALIZED (
+   SELECT m.wid,m.id FROM app.message m
+    WHERE m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]')
+       OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id)
+       OR (m.wid,m.id) IN (SELECT wid,unnest(ids) FROM app.chat_erase_batch WHERE kind='message')
+ )
+ SELECT m.wid,s.transcript_id,m.id AS message_id FROM withdrawn m
+ CROSS JOIN LATERAL (
+   SELECT l.transcript_id FROM app.chat_transcript_sources l
+   JOIN app.transcript t ON t.wid=l.wid AND t.id=l.transcript_id
+    WHERE l.wid=m.wid AND l.message_id=m.id
+      AND (t.content<>'[已遗忘]' OR t.stream_progress IS NOT NULL)
+   OFFSET 0
+ ) s;
 INSERT INTO app.chat_transcript_erase SELECT * FROM app.chat_transcript_stale ON CONFLICT DO NOTHING;
 SELECT control.protect('app.chat_transcript_erase'),control.guard('app.chat_transcript_erase');
 
