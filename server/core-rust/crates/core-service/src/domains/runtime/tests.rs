@@ -1540,10 +1540,12 @@ async fn job_and_group_permissions_follow_the_locked_source_not_the_owner_link_a
               INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
               VALUES(app.current_wid(),'parent','b','public','{}',1);
               INSERT INTO app.agent_topic_children VALUES(app.current_wid(),'c','parent')",Source::PublicTopic),
-            ("DELETE FROM app.agent_topic_children;
+            (r#"DELETE FROM app.agent_topic_children;
+              INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+              VALUES(app.current_wid(),'c','b','public','{"channel":"wecom","chatType":"group"}',1);
               INSERT INTO app.personal_wecom_task_origins(wid,task_id,bot_id,receiver_generation,chat_type)
-                VALUES(app.current_wid(),'t','b',1,'group')",Source::ChannelOther),
-            ("DELETE FROM app.personal_wecom_task_origins; DELETE FROM app.agent_task_links",Source::Unknown),
+                VALUES(app.current_wid(),'t','b',1,'group')"#,Source::ChannelOther),
+            ("DELETE FROM app.personal_wecom_task_origins; DELETE FROM app.agent_topics; DELETE FROM app.agent_task_links",Source::Unknown),
         ]{
             db.seed(&d.store,&d.ctx,&d.fence,sql).await;
             let mut read=d.store.read(&d.ctx).await.unwrap();

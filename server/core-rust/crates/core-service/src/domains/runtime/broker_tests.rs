@@ -370,3 +370,46 @@ async fn private_group_send_preserves_history_job_scope_and_live_deltas() {
         assert!(String::from_utf8_lossy(&frame).contains("private reply"));
     }).await;
 }
+
+#[tokio::test]
+async fn queued_feishu_group_survives_deep_jobs_but_not_broken_lineage() {
+    use contracts::jobs::Reader as _;
+    use core_domain::domains::runtime::source::Source;
+    isolated(|db| async move {
+        let (d, ports) = fixture(&db).await;
+        db.seed(&d.store, &d.ctx, &d.fence, r#"
+            INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
+             VALUES(app.current_wid(),'c','b','public','{"channel":"feishu","chatType":"group"}',1);
+            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id,task_id)
+             VALUES(app.current_wid(),'m','b','local-owner',1,'user','text','inbound','question',1,'c','t');
+            INSERT INTO app.agent_topic_inputs(wid,bot_id,client_id,request_hash,conversation_id,message_id,content,session_id,task_id,status)
+             VALUES(app.current_wid(),'b','queued',repeat('f',64),'c','m','question','session','t','accepted');
+            INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,client_id,created_at,state,conversation_id)
+             VALUES(app.current_wid(),'a','g','m','group','member','queued',1,'routed','c');
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,workspace_id)
+             SELECT app.current_wid(),'child'||i,'b','local-owner','open','personal' FROM generate_series(1,11) i;
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,workspace_id)
+             SELECT app.current_wid(),'job'||i,'b','local-owner','child'||i,'queued',1,100,'personal' FROM generate_series(1,10) i;
+            INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
+             SELECT app.current_wid(),'j'||i,'b','child'||i,CASE WHEN i=1 THEN 't' ELSE 'job'||(i-1) END,
+              'title','{}','key'||i,i FROM generate_series(1,10) i;
+        "#).await;
+        let bridge = ports.bridge();
+        let mut read = d.store.read(&d.ctx).await.unwrap();
+        for task in ["t", "job10"] {
+            let ctx = bridge.context(&mut read, task).await.unwrap();
+            assert_eq!(ctx.source, Source::ChannelOther);
+            assert!(ctx.external && !ctx.private);
+            assert_eq!(read.feishu_origin(task).await.unwrap().unwrap()["message_id"], "m");
+        }
+        drop(read);
+        for sql in [
+            "INSERT INTO app.agent_topic_children VALUES(app.current_wid(),'child3','child11')",
+            "DELETE FROM app.agent_topic_children; UPDATE app.agent_jobs SET origin_task_id='job10' WHERE id='j1'",
+        ] {
+            db.seed(&d.store, &d.ctx, &d.fence, sql).await;
+            let mut read = d.store.read(&d.ctx).await.unwrap();
+            assert_eq!(bridge.context(&mut read, "job10").await.unwrap().source, Source::Unknown);
+        }
+    }).await;
+}

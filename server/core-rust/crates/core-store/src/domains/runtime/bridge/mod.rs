@@ -16,6 +16,7 @@ mod settlement;
 mod source;
 mod wake;
 mod work;
+pub(crate) use origin::channel_tasks;
 use origin::external_origin;
 pub trait DevicePorts: Dependencies<PgWrite> + ToolRecheck<PgRead> {}
 impl<T: Dependencies<PgWrite> + ToolRecheck<PgRead>> DevicePorts for T {}
