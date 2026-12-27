@@ -10,24 +10,6 @@ impl<M: Send> crate::postgres::PgTx<M> {
         ))
     }
 
-    /// Checks whether a task or conversation originates from an external channel
-    /// (Feishu, WeCom, or public/group topic) where secret fill/reveal cards are blocked.
-    pub async fn is_external_channel_task(
-        &mut self,
-        task_id: &str,
-        conversation_id: &str,
-    ) -> Result<bool> {
-        Ok(val!(
-            self,
-            "SELECT EXISTS(SELECT FROM app.chat_external WHERE conversation_id=$2)
-                OR EXISTS(SELECT FROM app.personal_feishu_messages WHERE wid=app.current_wid() AND state='routed' AND (task_id=$1 OR conversation_id=$2))
-                OR EXISTS(SELECT FROM app.personal_wecom_task_origins WHERE wid=app.current_wid() AND task_id=$1)
-                OR EXISTS(SELECT FROM app.personal_wecom_messages WHERE wid=app.current_wid() AND task_id=$1)",
-            task_id,
-            conversation_id
-        ))
-    }
-
     /// Returns `(bot_id, conversation_id)` for a live, non-forgotten task.
     pub async fn task_scope(&mut self, task_id: &str) -> Result<(String, String)> {
         let row: Option<(String, String)> = get!(

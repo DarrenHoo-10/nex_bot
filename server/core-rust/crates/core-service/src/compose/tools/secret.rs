@@ -17,9 +17,25 @@ pub(super) const ENTRIES: &[Entry] = &[
 /// Plaintext secret values are never opened, logged, published to chat, or returned.
 fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {
+        use core_domain::domains::runtime::source::Source;
         let op = c.operation;
         let args = json!(op.args);
         let actor = format!("bot:{}", c.bot);
+        let caller = tx.tool_caller(&op.task).await?;
+        if !caller.source.allows(op.action.as_str()) {
+            if matches!(op.action.as_str(), "secret.request" | "secret.reveal")
+                && matches!(
+                    caller.source,
+                    Source::PublicTopic
+                        | Source::ChannelOwner
+                        | Source::ChannelOther
+                        | Source::ExternalBot
+                )
+            {
+                return Ok(json!({"blocked": "external_channel"}));
+            }
+            return Err(CoreError::Forbidden);
+        }
         match op.action.as_str() {
             "secret.list" => {
                 let query = args["query"].as_str().unwrap_or("");
@@ -27,12 +43,6 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
                 Ok(json!({"items": list["items"].take()}))
             }
             "secret.request" => {
-                if tx
-                    .is_external_channel_task(&op.task, &c.conversation)
-                    .await?
-                {
-                    return Ok(json!({"blocked": "external_channel"}));
-                }
                 let mut payload = json!({
                     "conversationId": c.conversation,
                     "toolCallId": op.call_id,
@@ -54,6 +64,7 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
                     .as_str()
                     .ok_or(CoreError::Internal)?
                     .to_owned();
+                let status = created["status"].as_str().unwrap_or("pending").to_owned();
                 let scene = created["card"]["scene"]
                     .as_str()
                     .ok_or(CoreError::Internal)?
@@ -76,18 +87,12 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
                 tx.vault_attach(&rid, Some(&message_id), None).await?;
                 Ok(json!({
                     "requestId": rid,
-                    "status": "pending",
+                    "status": status,
                     "scene": scene,
                     "update": update,
                 }))
             }
             "secret.reveal" => {
-                if tx
-                    .is_external_channel_task(&op.task, &c.conversation)
-                    .await?
-                {
-                    return Ok(json!({"blocked": "external_channel"}));
-                }
                 let secret_id = vault::item_id(args["secretId"].as_str().unwrap_or(""))?;
                 let created = tx
                     .vault_issue(
@@ -104,6 +109,7 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
                     .as_str()
                     .ok_or(CoreError::Internal)?
                     .to_owned();
+                let status = created["status"].as_str().unwrap_or("pending").to_owned();
                 let scene = created["card"]["scene"]
                     .as_str()
                     .ok_or(CoreError::Internal)?
@@ -125,7 +131,7 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
                 tx.vault_attach(&rid, Some(&message_id), None).await?;
                 Ok(json!({
                     "requestId": rid,
-                    "status": "pending",
+                    "status": status,
                     "scene": scene,
                 }))
             }
@@ -304,6 +310,9 @@ mod tests {
                  INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id)
                      VALUES(app.current_wid(),'t-priv','b1','local-owner','c-priv','running',1,1,9999999999999,'sess-1'),
                            (app.current_wid(),'t-ext','b1','local-owner','c-ext','running',1,1,9999999999999,'sess-1');
+                 INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key)
+                     VALUES(app.current_wid(),'t-priv','b1','owner','src-priv'),
+                           (app.current_wid(),'t-ext','b1','owner','src-ext');
                  INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,task_id,created_at,state,conversation_id)
                      VALUES(app.current_wid(),'app1','chat1','m1','p2p','u1','t-ext',1,'routed','c-ext');",
             )
@@ -474,6 +483,226 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(leaked, 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn secret_request_and_reveal_are_idempotent_by_tool_call_id_and_block_group_and_finance() {
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let job = job_ctx(db.wid).await;
+            let fence = job.claim(&store, &call()).await.unwrap();
+            let root = [19u8; 32];
+            let ws = test_workspace(&root);
+            let reg = Registry::new().unwrap();
+
+            db.seed(
+                &store,
+                &job,
+                &fence,
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,status)
+                     VALUES(app.current_wid(),'b1','personal','local-owner','Helper','active');
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,workspace_id,title,status,created_at) VALUES
+                     (app.current_wid(),'c-priv','b1','local-owner','personal','Private','open',1),
+                     (app.current_wid(),'c-group','b1','local-owner','personal','Group','open',1),
+                     (app.current_wid(),'c-fin','b1','local-owner','personal','Finance','open',1);
+                 INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id,dispatch_consent)
+                     VALUES(app.current_wid(),'g1','grp','{}',1,0,0,1,'b1',0);
+                 INSERT INTO app.group_roots(wid,id,used,stopped,session_id,fallback_used)
+                     VALUES(app.current_wid(),'gr1',0,0,'sess-1',0);
+                 INSERT INTO app.stock_finance_bindings(wid,instance_id,issuer,subject,grant_id,lease,expires_at,connector_id)
+                     VALUES(app.current_wid(),'inst-1','https://issuer.example.com','sub-1','grant-1','lease',9999999999999,'fin1');
+                 INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease)
+                     VALUES(app.current_wid(),'sess-fin','inst-1','grant-1','lease');
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,authorized_session_id) VALUES
+                     (app.current_wid(),'t-priv','b1','local-owner','c-priv','running',1,1,9999999999999,'sess-1'),
+                     (app.current_wid(),'t-group','b1','local-owner','c-group','running',1,1,9999999999999,'sess-1'),
+                     (app.current_wid(),'t-fin','b1','local-owner','c-fin','running',1,1,9999999999999,'sess-fin');
+                 INSERT INTO app.agent_task_links(wid,task_id,bot_id,origin,source_key) VALUES
+                     (app.current_wid(),'t-priv','b1','owner','src-priv'),
+                     (app.current_wid(),'t-group','b1','owner','src-group'),
+                     (app.current_wid(),'t-fin','b1','owner','src-fin');
+                 INSERT INTO app.group_task_origins(wid,task_id,root_id,group_id,execution)
+                     VALUES(app.current_wid(),'t-group','gr1','g1',1);",
+            )
+            .await;
+
+            let req_op = op(
+                "dup-req",
+                "t-priv",
+                "secret.request",
+                json!({
+                    "action": "secret.request",
+                    "scene": "Idempotent Demo",
+                    "fields": [{"key": "token", "label": "Token", "type": "password"}],
+                }),
+            );
+            let mut tx = store.write(&job, &fence).await.unwrap();
+            let first = reg
+                .local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &req_op,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let second = reg
+                .local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &req_op,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let rid = first.result["requestId"].as_str().unwrap().to_owned();
+            assert_eq!(second.result["requestId"], rid);
+
+            let submitted = tx
+                .vault_decide(
+                    &ws.vault,
+                    &rid,
+                    Decision::Submit,
+                    &json!({"values": {"token": "fixture-secret-idempotent-value"}}),
+                    "sess-1",
+                    None,
+                )
+                .await
+                .unwrap();
+            let sid = submitted["itemId"].as_str().unwrap().to_owned();
+
+            // Replaying secret.reveal with the same toolCallId returns the same card and never duplicates rows/messages.
+            let rev_op = op(
+                "dup-rev",
+                "t-priv",
+                "secret.reveal",
+                json!({"action": "secret.reveal", "secretId": sid}),
+            );
+            let rev1 = reg
+                .local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &rev_op,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let rev2 = reg
+                .local(
+                    &ws,
+                    &mut tx,
+                    ToolContext {
+                        operation: &rev_op,
+                        bot: "b1".into(),
+                        conversation: "c-priv".into(),
+                        session: "sess-1".into(),
+                        private: true,
+                    },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let rev_id = rev1.result["requestId"].as_str().unwrap().to_owned();
+            assert_eq!(rev2.result["requestId"], rev_id);
+            assert!(!rev1.result.to_string().contains("fixture-secret-idempotent-value"));
+
+            // Native group and stock-finance tasks are forbidden for secret.request and secret.reveal.
+            for (tid, cid) in [("t-group", "c-group"), ("t-fin", "c-fin")] {
+                let grp_req = op(
+                    &format!("blk-req-{tid}"),
+                    tid,
+                    "secret.request",
+                    json!({
+                        "action": "secret.request",
+                        "scene": "Blocked",
+                        "fields": [{"key": "k", "label": "K", "type": "password"}],
+                    }),
+                );
+                let err = reg
+                    .local(
+                        &ws,
+                        &mut tx,
+                        ToolContext {
+                            operation: &grp_req,
+                            bot: "b1".into(),
+                            conversation: cid.into(),
+                            session: "sess-1".into(),
+                            private: false,
+                        },
+                    )
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(err, CoreError::Forbidden);
+
+                let grp_rev = op(
+                    &format!("blk-rev-{tid}"),
+                    tid,
+                    "secret.reveal",
+                    json!({"action": "secret.reveal", "secretId": sid}),
+                );
+                let err = reg
+                    .local(
+                        &ws,
+                        &mut tx,
+                        ToolContext {
+                            operation: &grp_rev,
+                            bot: "b1".into(),
+                            conversation: cid.into(),
+                            session: "sess-1".into(),
+                            private: false,
+                        },
+                    )
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(err, CoreError::Forbidden);
+            }
+            tx.commit().await.unwrap();
+
+            for (call_id, req_id) in [("dup-req", rid.as_str()), ("dup-rev", rev_id.as_str())] {
+                let req_count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM app.vault_requests WHERE wid=$1 AND tool_call_id=$2",
+                )
+                .bind(db.wid)
+                .bind(call_id)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+                assert_eq!(req_count, 1, "vault_requests count for {call_id}");
+
+                let msg_count: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM app.message WHERE wid=$1 AND source_key=$2",
+                )
+                .bind(db.wid)
+                .bind(format!("secret:{req_id}"))
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+                assert_eq!(msg_count, 1, "message count for {call_id}");
+            }
         })
         .await;
     }
