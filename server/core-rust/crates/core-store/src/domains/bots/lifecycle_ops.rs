@@ -1186,7 +1186,9 @@ impl Cleaner<PgWrite> for DomainCleaner {
             let ok = match self.0 {
                 CleanupOwner::D03 | CleanupOwner::D24 => true,
                 CleanupOwner::D04 => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT FROM app.device_grants WHERE wid=$1 AND bot_id=$2 AND status='active')",
+                    "SELECT NOT EXISTS(SELECT FROM app.device_grants WHERE wid=$1 AND bot_id=$2 AND status='active')
+                        AND NOT EXISTS(SELECT FROM app.device_calls WHERE wid=$1 AND bot_id=$2 AND result_json IS NOT NULL AND result_json<>'{}')
+                        AND NOT EXISTS(SELECT FROM app.device_resource_leases WHERE wid=$1 AND task_id IN (SELECT id FROM app.tasks WHERE wid=$1 AND bot_id=$2))",
                 )
                 .bind(wid)
                 .bind(bot)
@@ -1228,7 +1230,9 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .map_err(db_error)?,
                 CleanupOwner::D09 => sqlx::query_scalar(
                     "SELECT NOT EXISTS(SELECT FROM app.agent_approval_rules WHERE wid=$1 AND bot_id=$2)
-                        AND NOT EXISTS(SELECT FROM app.agent_approval_settings WHERE wid=$1 AND bot_id=$2)",
+                        AND NOT EXISTS(SELECT FROM app.agent_approval_settings WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.approvals a JOIN app.tool_calls c ON (c.wid,c.id)=(a.wid,a.tool_call_id)
+                            WHERE a.wid=$1 AND c.bot_id=$2 AND a.status IN ('pending','approved'))",
                 )
                 .bind(wid)
                 .bind(bot)
@@ -1244,7 +1248,10 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .await
                 .map_err(db_error)?,
                 CleanupOwner::D11 => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT FROM app.agent_routines WHERE wid=$1 AND bot_id=$2 AND (deleted_at IS NULL OR enabled=1))",
+                    "SELECT NOT EXISTS(SELECT FROM app.agent_routines WHERE wid=$1 AND bot_id=$2
+                            AND (deleted_at IS NULL OR enabled=1 OR name<>'[已遗忘]' OR prompt<>'[已遗忘]'))
+                        AND NOT EXISTS(SELECT FROM app.routine_occurrences o JOIN app.agent_routines r ON (r.wid,r.id)=(o.wid,o.routine_id)
+                            WHERE o.wid=$1 AND r.bot_id=$2 AND o.status IN ('pending','retrying','running'))",
                 )
                 .bind(wid)
                 .bind(bot)
@@ -1252,7 +1259,7 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .await
                 .map_err(db_error)?,
                 CleanupOwner::D12 => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT FROM app.agent_jobs WHERE wid=$1 AND bot_id=$2)
+                    "SELECT NOT EXISTS(SELECT FROM app.agent_jobs WHERE wid=$1 AND (bot_id=$2 OR kept_bot_id=$2))
                         AND NOT EXISTS(SELECT FROM app.job_splits WHERE wid=$1 AND bot_id=$2)
                         AND NOT EXISTS(SELECT FROM app.job_archive_batches WHERE wid=$1 AND bot_id=$2)",
                 )
@@ -1263,7 +1270,10 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .map_err(db_error)?,
                 CleanupOwner::D13 => sqlx::query_scalar(
                     "SELECT NOT EXISTS(SELECT FROM app.group_members WHERE wid=$1 AND bot_id=$2)
-                        AND NOT EXISTS(SELECT FROM app.group_dispatch_waits WHERE wid=$1 AND bot_id=$2)",
+                        AND NOT EXISTS(SELECT FROM app.group_dispatch_waits WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.native_groups WHERE wid=$1 AND lead_bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.group_conversations WHERE wid=$1 AND bot_id=$2)
+                        AND NOT EXISTS(SELECT FROM app.group_deliveries WHERE wid=$1 AND bot_id=$2 AND status IN ('waiting','queued','running'))",
                 )
                 .bind(wid)
                 .bind(bot)
@@ -1271,15 +1281,21 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .await
                 .map_err(db_error)?,
                 CleanupOwner::D16 => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT FROM app.vault_wakeups WHERE wid=$1 AND target_kind='bot' AND target_id=$2 AND status='pending')",
+                    "SELECT NOT EXISTS(SELECT FROM app.vault_wakeups WHERE wid=$1 AND target_kind='bot' AND target_id=$2 AND status='pending')
+                        AND NOT EXISTS(SELECT FROM app.vault_requests WHERE wid=$1 AND (
+                            (status='pending' AND (requester=$3
+                              OR conversation_id IN (SELECT id FROM app.conversations WHERE wid=$1 AND bot_id=$2)))
+                            OR message_id IN (SELECT id FROM app.message WHERE wid=$1 AND bot_id=$2)
+                        ))",
                 )
                 .bind(wid)
                 .bind(bot)
+                .bind(format!("bot:{bot}"))
                 .fetch_one(tx.connection())
                 .await
                 .map_err(db_error)?,
                 CleanupOwner::D17 => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT FROM app.personal_connector_monitors WHERE wid=$1 AND bot_id=$2 AND enabled=1)",
+                    "SELECT NOT EXISTS(SELECT FROM app.personal_connector_monitors WHERE wid=$1 AND bot_id=$2)",
                 )
                 .bind(wid)
                 .bind(bot)
@@ -1295,7 +1311,11 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .await
                 .map_err(db_error)?,
                 CleanupOwner::D21 => sqlx::query_scalar(
-                    "SELECT NOT EXISTS(SELECT FROM app.stock_history_aliases WHERE wid=$1 AND bot_id=$2 AND deleted_at IS NULL)",
+                    "SELECT NOT EXISTS(SELECT FROM app.stock_history_aliases WHERE wid=$1 AND bot_id=$2 AND deleted_at IS NULL)
+                        AND NOT EXISTS(SELECT FROM app.stock_history_messages WHERE wid=$1
+                            AND message_id IN (SELECT id FROM app.message WHERE wid=$1 AND bot_id=$2))
+                        AND NOT EXISTS(SELECT FROM app.stock_history_compactions WHERE wid=$1
+                            AND conversation_id IN (SELECT id FROM app.conversations WHERE wid=$1 AND bot_id=$2))",
                 )
                 .bind(wid)
                 .bind(bot)
@@ -1304,7 +1324,10 @@ impl Cleaner<PgWrite> for DomainCleaner {
                 .map_err(db_error)?,
                 CleanupOwner::D22 => sqlx::query_scalar(
                     "SELECT NOT EXISTS(SELECT FROM app.external_bots WHERE wid=$1 AND bot_id=$2)
-                        AND NOT EXISTS(SELECT FROM app.external_bot_delegations WHERE wid=$1 AND bot_id=$2 AND closed_at IS NULL)",
+                        AND NOT EXISTS(SELECT FROM app.external_bot_pairing_codes WHERE wid=$1 AND (paired_bot_id=$2 OR rebind_bot_id=$2))
+                        AND NOT EXISTS(SELECT FROM app.external_bot_delegations WHERE wid=$1 AND bot_id=$2 AND closed_at IS NULL)
+                        AND NOT EXISTS(SELECT FROM app.organizer_requests WHERE wid=$1 AND bot_id=$2 AND status IN ('waiting','open'))
+                        AND NOT EXISTS(SELECT FROM app.organizer_tasks WHERE wid=$1 AND bot_id=$2 AND outcome IS NULL)",
                 )
                 .bind(wid)
                 .bind(bot)
@@ -1632,39 +1655,51 @@ async fn clean_d07_page(
         || cursor.starts_with("transcript:")
         || cursor.starts_with("event:")
     {
-        let after = cursor.strip_prefix("event:").unwrap_or("");
+        let (after_conv, after_event) = match cursor.strip_prefix("event:") {
+            Some(raw) if !raw.is_empty() => {
+                serde_json::from_str::<(String, String)>(raw).map_err(|_| CoreError::Invalid)?
+            }
+            _ => (String::new(), String::new()),
+        };
         let epoch: i64 = sqlx::query_scalar("SELECT privacy_epoch FROM app.sync_head WHERE wid=$1")
             .bind(wid)
             .fetch_optional(tx.connection())
             .await
             .map_err(db_error)?
             .unwrap_or(1);
-        let redacted: Vec<String> = sqlx::query_scalar(
+        let redacted: Vec<(String, String)> = sqlx::query_as(
             "WITH page AS MATERIALIZED (
                 SELECT e.conversation_id, e.event_id FROM app.session_event e
                 JOIN app.conversations c ON (c.wid,c.id)=(e.wid,e.conversation_id)
                 WHERE c.wid=$1 AND c.bot_id=$2
                   AND e.kind NOT IN ('session_start','branch','redaction')
-                  AND (e.conversation_id||':'||e.event_id)>$3
-                ORDER BY e.conversation_id, e.event_id LIMIT $4 FOR UPDATE OF e
+                  AND (e.conversation_id, e.event_id) > ($3, $4)
+                ORDER BY e.conversation_id, e.event_id LIMIT $5 FOR UPDATE OF e
+            ),
+            updated AS (
+                UPDATE app.session_event e
+                SET source_ref=NULL, work_tokens=0, kind='redaction',
+                    payload=jsonb_build_object('event_ids',jsonb_build_array(e.event_id),'reason','deleted','privacy_epoch',$6::bigint)
+                FROM page p
+                WHERE e.wid=$1 AND e.conversation_id=p.conversation_id AND e.event_id=p.event_id
+                RETURNING e.conversation_id, e.event_id
             )
-            UPDATE app.session_event e
-            SET source_ref=NULL, work_tokens=0, kind='redaction',
-                payload=jsonb_build_object('event_ids',jsonb_build_array(e.event_id),'reason','deleted','privacy_epoch',$5::bigint)
-            FROM page p
-            WHERE e.wid=$1 AND e.conversation_id=p.conversation_id AND e.event_id=p.event_id
-            RETURNING e.conversation_id||':'||e.event_id",
+            SELECT conversation_id, event_id FROM updated
+            ORDER BY conversation_id, event_id",
         )
         .bind(wid)
         .bind(bot)
-        .bind(after)
+        .bind(&after_conv)
+        .bind(&after_event)
         .bind(LIMIT)
         .bind(epoch)
         .fetch_all(tx.connection())
         .await
         .map_err(db_error)?;
         if redacted.len() == LIMIT as usize {
-            return Ok(redacted.into_iter().max().map(|id| format!("event:{id}")));
+            let last = redacted.last().ok_or(CoreError::Internal)?;
+            let encoded = serde_json::to_string(last).map_err(|_| CoreError::Internal)?;
+            return Ok(Some(format!("event:{encoded}")));
         }
     }
 

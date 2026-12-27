@@ -839,4 +839,166 @@ mod tests {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn d07_session_event_tuple_cursor_and_domain_cleaner_verify_coverage() {
+        use core_domain::domains::bots::{Cleaner as _, Cleanup, CleanupOwner, Phase};
+        isolated(|db| async move {
+            let store = db.store().await;
+            let ctx = owner_ctx(db.wid).await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let h64 = "a".repeat(64);
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                &format!(
+                    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                     INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                     INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name,version) VALUES
+                       (app.current_wid(),'b-p4','personal','local-owner','deleted','清理测试',1);
+                     INSERT INTO app.inbox(wid,bot_id,owner_id,read_seq,next_seq)
+                       VALUES(app.current_wid(),'b-p4','local-owner',0,2);
+                     INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status,title) VALUES
+                       (app.current_wid(),'c1','b-p4','local-owner','open','短会话'),
+                       (app.current_wid(),'c10','b-p4','local-owner','open','更长会话');
+                     -- 260 events in 'c1' span the 256-row page boundary, followed by 5 events in 'c10'.
+                     -- Under string concatenation 'c10:...' < 'c1:...' skipped 'c10'; tuple cursor covers all.
+                     INSERT INTO app.session_event(wid,conversation_id,seq,event_id,schema_version,kind,payload,created_ms)
+                       SELECT app.current_wid(),'c1',g,'e'||lpad(g::text,3,'0'),1,'input','{{}}'::jsonb,g
+                       FROM generate_series(1,260) g;
+                     INSERT INTO app.session_event(wid,conversation_id,seq,event_id,schema_version,kind,payload,created_ms)
+                       SELECT app.current_wid(),'c10',g,'e'||lpad(g::text,3,'0'),1,'input','{{}}'::jsonb,g
+                       FROM generate_series(1,5) g;
+                     INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+                       VALUES(app.current_wid(),'m-p4','b-p4','local-owner',1,'assistant','message','k-p4','正文',1);
+                     INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+                       VALUES(app.current_wid(),'rs-p4','personal','local-owner','c1','b-p4','k','1','1','active',1);
+                     INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at)
+                       VALUES(app.current_wid(),'t-p4','b-p4','local-owner','c1','succeeded',1,100,2);
+                     INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+                       VALUES(app.current_wid(),'run-p4','t-p4','personal','local-owner','c1','b-p4','rs-p4',1,'w','m',1,'m','ended',1);
+                     INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,created_at)
+                       VALUES(app.current_wid(),'tc-p4','t-p4','run-p4','personal','local-owner','c1','b-p4','rs-p4','e1','p1','skill.delete','1','connector','s1','{{}}','{{}}','{h64}','awaiting_approval',1);
+                     -- D04 residuals (grant already revoked, but device_calls.result_json and lease remain)
+                     INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version)
+                       VALUES(app.current_wid(),'dev-p4','personal','local-owner','Mac','mac','1','bound','[]',1,1);
+                     INSERT INTO app.device_local_grants(wid,device_id,local_grant_id,workspace_id,owner_user_id,policy_version,scope_json,status,reported_at)
+                       VALUES(app.current_wid(),'dev-p4','shared','personal','local-owner',1,'{{}}','active',1);
+                     INSERT INTO app.device_grants(wid,id,workspace_id,owner_user_id,bot_id,device_id,local_grant_id,local_policy_version,scope_json,status,created_at,expires_at,version)
+                       VALUES(app.current_wid(),'dg-p4','personal','local-owner','b-p4','dev-p4','shared',1,'{{}}','revoked',1,100,1);
+                     INSERT INTO app.device_calls(wid,id,workspace_id,owner_user_id,bot_id,target_kind,device_id,grant_id,local_grant_id,grant_version,local_policy_version,status,delivery_count,lease_seq,deadline_at,result_hash,result_json,received_at,created_at,version,result_in_tool)
+                       VALUES(app.current_wid(),'dc-p4','personal','local-owner','b-p4','device','dev-p4','dg-p4','shared',1,1,'succeeded',1,1,100,'{h64}','{{\"out\":\"secret\"}}',2,1,1,true);
+                     INSERT INTO app.device_resource_leases(wid,device_id,resource,task_id,acquired_at)
+                       VALUES(app.current_wid(),'dev-p4','screen','t-p4',1);
+                     -- D09 residual (pending approval with no rules/settings)
+                     INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
+                       VALUES(app.current_wid(),'apr-p4','tc-p4','personal','local-owner','{h64}',1,'pending',1,9999999999999);
+                     -- D11 residuals (already disabled/deleted routine with unredacted name/prompt + running occurrence)
+                     INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind,deleted_at)
+                       VALUES(app.current_wid(),'rt-p4','b-p4','私密名称','私密指令','interval',3600000,'Asia/Shanghai',0,1,1,1,'routine',1);
+                     INSERT INTO app.routine_occurrences(wid,id,routine_id,name,scheduled_for,status,attempts,created_at)
+                       VALUES(app.current_wid(),'occ-p4','rt-p4','私密名称',1,'running',1,1);
+                     -- D13 residuals (lead_bot_id + group_conversations with no group_members)
+                     INSERT INTO app.native_groups(wid,id,name,rules,version,archived,read_seq,updated_at,lead_bot_id,dispatch_consent)
+                       VALUES(app.current_wid(),'g-p4','群','{{}}',1,0,0,1,'b-p4',0);
+                     INSERT INTO app.group_conversations(wid,group_id,bot_id,conversation_id,through_seq)
+                       VALUES(app.current_wid(),'g-p4','b-p4','c1',1);
+                     -- D16 residual (pending vault_requests with no vault_wakeups)
+                     INSERT INTO app.vault_requests(wid,id,kind,requester,conversation_id,message_id,status,created_at,expires_at)
+                       VALUES(app.current_wid(),'vr-p4','fill','bot:b-p4','c1','m-p4','pending',1,9999999999999);
+                     -- D17 residual (disabled monitor)
+                     INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,created_at)
+                       VALUES(app.current_wid(),'conn-p4','gh','','http','github',1);
+                     INSERT INTO app.personal_connector_monitors(wid,id,connector_id,bot_id,name,enabled,created_at)
+                       VALUES(app.current_wid(),'mon-p4','conn-p4','b-p4','仓库监控',0,1);
+                     -- D21 residuals (already deleted alias, but stock_history_messages & compactions remain)
+                     INSERT INTO app.stock_history_aliases(wid,scope_id,session_id,bot_id,deleted_at)
+                       VALUES(app.current_wid(),'sc1','s1','b-p4',1);
+                     INSERT INTO app.stock_history_messages(wid,scope_id,external_id,session_id,message_id,source_hash,source_cursor)
+                       VALUES(app.current_wid(),'sc1','ext1','s1','m-p4','{h64}',1);
+                     INSERT INTO app.stock_history_compactions(wid,conversation_id,entry_id,summary,covered_count,source_hash,created_at)
+                       VALUES(app.current_wid(),'c1','ent1','摘要',1,'{h64}',1);"
+                ),
+            )
+            .await;
+
+            // 1. D07 paginated cleanup processes all 265 events across 'c1' and 'c10' in >=2 pages.
+            let d07 = DomainCleaner(CleanupOwner::D07);
+            let mut cursor = String::new();
+            let mut pages = 0;
+            loop {
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                let page = d07
+                    .clean(
+                        &mut tx,
+                        Cleanup {
+                            operation: "op-p4",
+                            bot: "b-p4",
+                            phase: Phase::Messages,
+                            cursor: &cursor,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                pages += 1;
+                match page.next {
+                    Some(next) => cursor = next,
+                    None => break,
+                }
+                assert!(pages <= 10, "D07 cursor failed to terminate");
+            }
+            assert!(pages >= 2);
+            let unredacted: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.session_event WHERE wid=$1 AND kind<>'redaction'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(unredacted, 0);
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            assert!(d07.verify(&mut tx, "op-p4", "b-p4").await.unwrap());
+            tx.commit().await.unwrap();
+
+            // 2. DomainCleaner::verify rejects residuals on D04/D09/D11/D13/D16/D17/D21,
+            //    then passes once each owner's cleaner executes.
+            for owner in [
+                CleanupOwner::D04,
+                CleanupOwner::D09,
+                CleanupOwner::D11,
+                CleanupOwner::D13,
+                CleanupOwner::D16,
+                CleanupOwner::D17,
+                CleanupOwner::D21,
+            ] {
+                let cleaner = DomainCleaner(owner);
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                assert!(
+                    !cleaner.verify(&mut tx, "op-p4", "b-p4").await.unwrap(),
+                    "{owner:?} verify must detect residual rows before clean"
+                );
+                let page = cleaner
+                    .clean(
+                        &mut tx,
+                        Cleanup {
+                            operation: "op-p4",
+                            bot: "b-p4",
+                            phase: Phase::Finish,
+                            cursor: "",
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert!(page.next.is_none());
+                assert!(
+                    cleaner.verify(&mut tx, "op-p4", "b-p4").await.unwrap(),
+                    "{owner:?} verify must pass after clean"
+                );
+                tx.commit().await.unwrap();
+            }
+        })
+        .await;
+    }
 }
