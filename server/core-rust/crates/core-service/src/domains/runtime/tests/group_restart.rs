@@ -27,9 +27,6 @@ impl GrantVerifier for Job {
 }
 
 impl bridge::GroupState for Fake {
-    fn joined<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, i64> {
-        unreachable!()
-    }
     fn membership<'a>(
         &'a self,
         _: &'a mut PgWrite,

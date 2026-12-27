@@ -225,7 +225,22 @@ impl<A: FileServices> attachments::References<PgRead, PgWrite> for Bridge<A> {
 }
 /// Pairing, device gateway, attachment ACLs and non-chat resource operations
 /// remain with D02/D04/D06/D14/D22. No I/O is allowed during these calls.
-pub trait MailServices: Send + Sync {
+pub trait MailQueries<T>: Send + Sync {
+    fn organization_task<'a>(&'a self, tx: &'a mut T, bot: &'a str) -> Pending<'a, Option<String>>;
+    fn device<'a>(&'a self, tx: &'a mut T, id: &'a str) -> Pending<'a, Option<external::Device>>;
+    fn resource<'a>(
+        &'a self,
+        tx: &'a mut T,
+        r: external::Resource<'a>,
+    ) -> Pending<'a, external::Response>;
+    fn result<'a>(
+        &'a self,
+        tx: &'a mut T,
+        actor: &'a external::Bot,
+        receipt: &'a str,
+    ) -> Pending<'a, external::Response>;
+}
+pub trait MailServices: MailQueries<PgWrite> {
     fn directory<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -241,24 +256,6 @@ pub trait MailServices: Send + Sync {
         tx: &'a mut PgWrite,
         hashed: &'a str,
     ) -> Pending<'a, Option<(String, String)>>;
-    fn device<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        id: &'a str,
-    ) -> Pending<'a, Option<external::Device>>;
-    fn files<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        ids: &'a [String],
-    ) -> Pending<'a, HashMap<String, Value>>;
-    fn bind<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        bot: &'a str,
-        id: &'a str,
-        files: &'a [String],
-    ) -> Pending<'a, ()>;
     fn organize<'a>(
         &'a self,
         tx: &'a mut PgWrite,
@@ -267,22 +264,7 @@ pub trait MailServices: Send + Sync {
         limit: i64,
         answer: Option<&'a Value>,
     ) -> Pending<'a, Value>;
-    fn resource<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        r: external::Resource<'a>,
-    ) -> Pending<'a, external::Response>;
-    fn result<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        actor: &'a external::Bot,
-        receipt: &'a str,
-    ) -> Pending<'a, external::Response>;
 }
-const DM: &str =
-    " FROM app.chat_visible m WHERE bot_id=$1 AND seq>$2 AND (role IN ('user','assistant')
- OR (role='system' AND (source_key LIKE 'secret-submit:%' OR source_key LIKE 'secret-dismiss:%')))
- AND NOT EXISTS(SELECT FROM app.agent_topics WHERE conversation_id=m.conversation_id)";
 impl<A: MailServices> external::Runtime<PgWrite> for Bridge<A> {
     fn directory<'a>(
         &'a self,
@@ -305,258 +287,17 @@ impl<A: MailServices> external::Runtime<PgWrite> for Bridge<A> {
     ) -> Pending<'a, Option<(String, String)>> {
         self.adjacent.machine(tx, hashed)
     }
-    fn device<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        id: &'a str,
-    ) -> Pending<'a, Option<external::Device>> {
-        self.adjacent.device(tx, id)
-    }
-    fn mail<'a>(
+    fn organize<'a>(
         &'a self,
         tx: &'a mut PgWrite,
         bot: &'a str,
-        op: external::Mail<'a>,
+        chat: &'a str,
+        limit: i64,
+        answer: Option<&'a Value>,
     ) -> Pending<'a, Value> {
         Box::pin(async move {
-            use external::Mail;
-            let actor = match tx.context().principal() {
-                Principal::ExternalBot(actor) => {
-                    // Only the authenticated external actor can read its DM.
-                    // A validated D22 peer send may append, never read or steer
-                    // another assistant's owner session as the owner.
-                    match &op {
-                        Mail::Start { .. } if actor != bot => (),
-                        Mail::Publish {
-                            sender: Some(sender),
-                            role,
-                            files,
-                            ..
-                        } if *sender == actor
-                            && ((actor == bot && *role == "assistant")
-                                || (actor != bot && *role == "user" && files.is_empty())) => {}
-                        Mail::Unread { .. }
-                        | Mail::Read { .. }
-                        | Mail::Visible(_)
-                        | Mail::Intervening(_)
-                        | Mail::Organize { .. }
-                            if actor == bot => {}
-                        _ => return Err(CoreError::Forbidden),
-                    }
-                    Some(actor.clone())
-                }
-                _ => None,
-            };
-            if matches!(
-                op,
-                Mail::Start { .. } | Mail::Return { .. } | Mail::Organize { .. }
-            ) {
-                tx.lock_workflow().await?;
-            }
-            let lock = tx.lock_for_delivery(bot, actor.is_some()).await?;
-            match op {
-                Mail::Unread { after } => {
-                    let (count, seq): (i64, i64) = get!(
-                        tx,
-                        &format!(
-                            "SELECT count(*),coalesce(max(seq),$2) {DM} AND role<>'assistant'"
-                        ),
-                        bot,
-                        after
-                    )
-                    .ok_or(CoreError::Internal)?;
-                    Ok(json!({"count":count,"seq":seq}))
-                }
-                Mail::Read { after, limit } => {
-                    let mut rows: Vec<(String, Value)> = rows!(
-                        tx,
-                        &format!("SELECT id,to_jsonb(m) {DM} ORDER BY seq LIMIT $3"),
-                        bot,
-                        after,
-                        limit
-                    );
-                    let ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
-                    let mut files = self.adjacent.files(tx, bot, &ids).await?;
-                    for (id, v) in &mut rows {
-                        v["files"] = files.remove(id).unwrap_or_else(|| json!([]))
-                    }
-                    Ok(Value::Array(rows.into_iter().map(|(_, v)| v).collect()))
-                }
-                Mail::Visible(id) => {
-                    let row: Option<(String,)> = get!(
-                        tx,
-                        &format!(
-                            "SELECT content {DM} AND id=$3 AND content NOT IN ('[已遗忘]','[已替换]')"
-                        ),
-                        bot,
-                        0i64,
-                        id
-                    );
-                    Ok(json!(row.map(|r| r.0)))
-                }
-                Mail::Intervening(seq) => {
-                    let intervened: bool = val!(
-                        tx,
-                        &format!("SELECT EXISTS(SELECT 1 {DM} AND role<>'assistant')"),
-                        bot,
-                        seq
-                    );
-                    Ok(json!(intervened))
-                }
-                Mail::Publish {
-                    role,
-                    source,
-                    content,
-                    sender,
-                    files,
-                } => {
-                    let prior: Option<(String, String)> = get!(
-                        tx,
-                        "SELECT id,content FROM app.message WHERE bot_id=$1 AND source_key=$2",
-                        bot,
-                        source
-                    );
-                    let duplicate = prior.is_some();
-                    if prior.is_some_and(|(_, body)| body != content) {
-                        return Err(CoreError::InputMismatch);
-                    }
-                    let msg = tx
-                        .publish_locked(
-                            &lock,
-                            Publication {
-                                bot,
-                                role,
-                                kind: "message",
-                                source,
-                                content,
-                                sender,
-                                task: None,
-                                conversation: None,
-                            },
-                        )
-                        .await?;
-                    if !files.is_empty() && !duplicate {
-                        self.adjacent.bind(tx, bot, &msg, files).await?;
-                    }
-                    let seq: i64 = val!(tx, "SELECT seq FROM app.message WHERE id=$1", &msg);
-                    Ok(json!({"messageId":msg,"seq":seq,"duplicate":duplicate}))
-                }
-                Mail::Start { client, content } => {
-                    let sender = actor.as_deref().ok_or(CoreError::Forbidden)?;
-                    let prior:Option<(String,String,String,String)>=get!(tx,"SELECT id,task_id,conversation_id,content FROM app.message
-                      WHERE bot_id=$1 AND source_key=$2 AND sender_bot_id=$3 AND deleted_ms IS NULL",bot,client,sender);
-                    if let Some((message, task, conv, old)) = prior {
-                        if old != content {
-                            return Err(CoreError::InputMismatch);
-                        }
-                        return Ok(
-                            json!({"taskId":task,"conversationId":conv,"messageId":message,"duplicate":true}),
-                        );
-                    }
-                    // Never append an external instruction to an owner turn.
-                    // Keep the sender as a message fact and omit owner links.
-                    let conv = tx.open_locked(&lock, "外部助手消息").await?;
-                    let task = tx
-                        .accept_locked(
-                            &lock,
-                            &conv,
-                            content,
-                            client,
-                            ("external-bot", None),
-                            &*self.chat,
-                        )
-                        .await?;
-                    let message = tx
-                        .publish_locked(
-                            &lock,
-                            Publication {
-                                bot,
-                                role: "user",
-                                kind: "message",
-                                source: client,
-                                content,
-                                sender: actor.as_deref(),
-                                task: Some(&task),
-                                conversation: Some(&conv),
-                            },
-                        )
-                        .await?;
-                    Ok(json!({"taskId":task,"conversationId":conv,"messageId":message}))
-                }
-                Mail::Return {
-                    conversation,
-                    session,
-                    source,
-                    content,
-                    notice,
-                } => {
-                    let valid: bool = val!(
-                        tx,
-                        "SELECT EXISTS(SELECT FROM app.conversations WHERE id=$1 AND bot_id=$2 AND status='open')",
-                        conversation,
-                        bot
-                    );
-                    if !valid {
-                        return Err(CoreError::Forbidden);
-                    }
-                    if notice {
-                        tx.publish_locked(
-                            &lock,
-                            Publication {
-                                bot,
-                                role: "system",
-                                kind: "activity",
-                                source,
-                                content,
-                                sender: None,
-                                task: None,
-                                conversation: Some(conversation),
-                            },
-                        )
-                        .await?;
-                    } else {
-                        let busy: bool = val!(
-                            tx,
-                            "SELECT EXISTS(SELECT FROM app.tasks WHERE conversation_id=$1 AND status IN ('cancelling','needs_reconciliation','awaiting_approval'))",
-                            conversation
-                        );
-                        if busy {
-                            return Ok(json!(false));
-                        }
-                        let model = self.chat.selection(tx, bot).await?;
-                        tx.accept_chat(
-                            conversation,
-                            content,
-                            source,
-                            session,
-                            Some(&model),
-                            &*self.chat,
-                        )
-                        .await?;
-                    }
-                    Ok(json!(true))
-                }
-                Mail::Organize {
-                    chat,
-                    limit,
-                    answer,
-                } => self.adjacent.organize(tx, bot, chat, limit, answer).await,
-            }
+            super::mail::own_inbox(tx, bot).await?;
+            self.adjacent.organize(tx, bot, chat, limit, answer).await
         })
-    }
-    fn resource<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        r: external::Resource<'a>,
-    ) -> Pending<'a, external::Response> {
-        self.adjacent.resource(tx, r)
-    }
-    fn result<'a>(
-        &'a self,
-        tx: &'a mut PgWrite,
-        actor: &'a external::Bot,
-        receipt: &'a str,
-    ) -> Pending<'a, external::Response> {
-        self.adjacent.result(tx, actor, receipt)
     }
 }
