@@ -199,7 +199,7 @@ async fn send_confirmed_and_wait(
     }
 }
 
-async fn load_call_info(
+pub(super) async fn load_call_info(
     services: &Services,
     op: &Operation,
     call: &Call,
@@ -971,7 +971,7 @@ async fn deliver_bot_effect(
     Ok(bot_outcome(id, &read.team_bot_outcome(scope).await?))
 }
 
-async fn send_or_review(
+pub(super) async fn send_or_review(
     services: &Services,
     op: &Operation,
     call: &Call,
@@ -1038,6 +1038,12 @@ async fn send_or_review(
     tx.lock_workflow().await?;
     let current = match locked_call(services, &mut tx, op, Some(info), proof.as_ref()).await {
         Ok(i) => i,
+        // This transaction has only rechecked the caller and group. Persist a
+        // newly requested consent before any D23 claim or D25 reservation.
+        Err(e @ CoreError::Cli { .. }) => {
+            tx.commit().await?;
+            return Ok(error_to_dispatch(&op.call_id, e));
+        }
         Err(e) => return Ok(error_to_dispatch(&op.call_id, e)),
     };
     if let Some(reply) = &current.replay {

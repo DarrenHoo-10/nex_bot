@@ -1673,3 +1673,96 @@ async fn cli_group_requires_active_membership_even_without_owner_projection() {
         }
     }).await
 }
+
+async fn cli_owner(wid: Uuid) -> WorkspaceContext {
+    use core_domain::access::{
+        Grant, GrantVerifier, Principal, Session, SignedEnvelope, Verification,
+    };
+    use core_domain::ports::Authorize;
+    use core_wire::{
+        internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+        public::RouteId,
+    };
+    struct Owner(Uuid);
+    impl GrantVerifier for Owner {
+        async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+            Ok(req.grant(
+                RouteTarget {
+                    wid: self.0,
+                    target: Target::Workspace,
+                },
+                Principal::User("local-owner".into()),
+                Default::default(),
+                1,
+                Some(Session {
+                    id: "owner-sess".into(),
+                    version: 1,
+                }),
+            ))
+        }
+    }
+    let raw = serde_json::to_vec(&RouteEnvelope {
+        version: ROUTE_VERSION,
+        wid,
+        target: Target::Workspace,
+        route: "POST /fixture".into(),
+        session_id: Some("owner-sess".into()),
+        session_version: Some(1),
+        cut_epoch: 1,
+        request_id: Uuid::new_v4(),
+        deadline: i64::MAX,
+        nonce: "test".into(),
+    })
+    .unwrap();
+    Owner(wid)
+        .check(
+            SignedEnvelope {
+                raw: &raw,
+                signature: b"fixture",
+            },
+            "POST",
+            RouteId("/fixture"),
+            &call(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cli_consent_requested_after_preparation_survives_and_can_be_denied_once() {
+    isolated(|db|async move {
+        let h=Harness::new(db).await;
+        h.seed_bot("bot-a","Alpha","main").await;
+        h.seed_bot("bot-b","Beta","other").await;
+        h.seed_bot("outside","New","outside-conv").await;
+        h.seed_group("grp","bot-a","bot-b","root","msg","del","gt","bot-a","group-conv").await;
+        h.seed_sessions(json!([{"engine":"pi","nativeId":"team","cwd":"/repo","configDir":"","state":"idle","title":"Team","lastActivityAt":500}]),HashMap::new()).await;
+        h.seed("INSERT INTO app.group_cli_sessions(wid,session_key,group_id) VALUES(app.current_wid(),'dev-1:pi:team','grp')").await;
+        let args=json!({"action":"cli.send","key":"dev-1:pi:team","title":"assignment","text":"go"});
+        let send=h.seed_task_and_call("bot-a","group-conv","gt","owner-sess","send","cli.send",&args,None).await;
+        let services=h.registry.cli_services().unwrap();
+        let prior=dispatch::load_call_info(services,&send,&call(),None).await.unwrap();
+        h.seed("INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at)
+            VALUES(app.current_wid(),'outside','muse',repeat('a',64),1,1);
+            INSERT INTO app.group_members(wid,group_id,bot_id,position,manager) VALUES(app.current_wid(),'grp','outside',2,0)").await;
+        for _ in 0..2 {
+            let result=dispatch::send_or_review(services,&send,&call(),&prior,args.clone()).await.unwrap();
+            assert!(matches!(result,Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed && r.result["error"].as_str().is_some_and(|s|s.contains("等主人确认"))));
+        }
+        h.seed("DO $$ BEGIN IF (SELECT count(*) FROM app.group_dispatch_waits)<>1
+             OR EXISTS(SELECT FROM app.bot_cli_dispatches) OR EXISTS(SELECT FROM app.cli_agent_ops)
+             OR EXISTS(SELECT FROM app.cli_agent_outbox) THEN RAISE EXCEPTION 'missing wait or premature send'; END IF; END $$").await;
+        let owner=cli_owner(h.db.wid).await;
+        let fence=owner.claim(&h.store,&call()).await.unwrap();
+        let mut tx=h.store.write(&owner,&fence).await.unwrap();
+        let port=h.workspace.bridge();
+        let groups=core_store::domains::groups::Services{port:&port,key:&h.workspace.vault};
+        tx.group_command(&groups,"dispatch-consent",&json!({"groupId":"grp","allow":false})).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(h.registry.dispatch(&send,&call()).await.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        assert!(h.sender.frames().is_empty());
+        h.seed("DO $$ BEGIN IF EXISTS(SELECT FROM app.group_dispatch_waits)
+            OR EXISTS(SELECT FROM app.cli_agent_ops) OR (SELECT dispatch_consent FROM app.native_groups WHERE id='grp') IS DISTINCT FROM 0
+            THEN RAISE EXCEPTION 'denial not final'; END IF; END $$").await;
+    }).await
+}
