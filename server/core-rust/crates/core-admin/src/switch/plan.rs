@@ -28,17 +28,14 @@ pub enum Step {
     Observe,
     Archive,
     StopAll,
-    Freeze,
-    Restore,
-    Sanitize,
-    VerifyReturn,
+    PrepareCandidate,
     StartNode,
     Preserve,
     Complete,
 }
 use Step::*;
 impl Step {
-    fn successor(self) -> Self {
+    pub(super) fn successor(self) -> Self {
         match self {
             Backup => Preflight,
             Preflight => StopNode,
@@ -52,11 +49,8 @@ impl Step {
             StartPrimary => Observe,
             Observe => Archive,
             Archive => Complete,
-            StopAll => Freeze,
-            Freeze => Restore,
-            Restore => Sanitize,
-            Sanitize => VerifyReturn,
-            VerifyReturn => StartNode,
+            StopAll => PrepareCandidate,
+            PrepareCandidate => StartNode,
             StartNode => Preserve,
             Preserve | Complete => Complete,
         }
@@ -94,6 +88,11 @@ pub struct State {
     pub primary_import: Option<ImportProof>,
     pub public_import: Option<ImportProof>,
     pub pg_offline: bool,
+    pub pg_touched: bool,
+    pub frozen_ms: Option<i64>,
+    pub attempt: Option<Uuid>,
+    pub candidate: Option<return_check::Candidate>,
+
     pub primary: Option<String>,
     pub returned_ms: Option<i64>,
     pub rollback_ms: Option<i64>,
@@ -116,7 +115,7 @@ impl Supplement {
             || !valid_hash(&self.sha256)
             || !(0..=900_000).contains(&now().saturating_sub(self.captured_ms))
             || self.captured_ms < s.started
-            || !s.pg_offline && s.rollback_ms.is_none_or(|t| self.captured_ms < t)
+            || !s.pg_offline && s.frozen_ms.is_none_or(|t| self.captured_ms < t)
         {
             return Err(Failure::ProtectionUnavailable);
         }
@@ -161,6 +160,10 @@ impl State {
             primary_import: None,
             public_import: None,
             pg_offline: false,
+            pg_touched: false,
+            frozen_ms: None,
+            attempt: None,
+            candidate: None,
             primary: None,
             returned_ms: None,
             rollback_ms: None,
@@ -180,6 +183,8 @@ impl State {
         self.boot = Uuid::new_v4();
         // A lost activation acknowledgement is a possible external write.
         self.switched |= self.next == ActivatePublic && self.pending;
+        self.pg_touched |=
+            self.switched || self.primary.is_some() || self.next == Snapshot && self.pending;
         self.rollback_ms = Some(now());
         self.next = StopAll;
         self.phase = Phase::Hold;
@@ -187,6 +192,12 @@ impl State {
     }
     pub(super) fn intent(&mut self) {
         self.pending = true;
+        if self.next == Snapshot {
+            self.pg_touched = true;
+        }
+        if self.next == PrepareCandidate {
+            self.attempt = Some(Uuid::new_v4());
+        }
         if self.next == StopNode {
             self.stopped_ms = Some(now());
         }
@@ -213,11 +224,12 @@ impl State {
         }
         self.pending = false;
         self.next = match self.next {
-            // Before a snapshot exists, the original files are still authoritative.
-            StopAll if self.primary.is_none() && !self.switched => StartNode,
-            Freeze if !self.switched => StartNode,
+            StopAll if !self.switched => StartNode,
             _ => self.next.successor(),
         };
+    }
+    pub fn candidate_dir(&self, dir: &Path) -> Result<std::path::PathBuf> {
+        Ok(dir.join(self.attempt.ok_or(Failure::Stale)?.to_string()))
     }
     pub fn exit(&self) -> u8 {
         if self.pending || self.next != Complete {

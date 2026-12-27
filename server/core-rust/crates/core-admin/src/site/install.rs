@@ -124,6 +124,21 @@ fn publish(src: &Path, dst: &Path, owner: &Path) -> Result<()> {
     files::sync_dir(parent)
 }
 
+pub(super) fn original(data: &Path) -> Result<()> {
+    for name in ["core.db", "runtime.db"] {
+        let db = data.join(name);
+        backup::checkpoint(&db)?;
+        for suffix in ["-wal", "-shm"] {
+            let path = data.join(format!("{name}{suffix}"));
+            if regular(&path)? {
+                files::private(&path, false)?;
+                fs::remove_file(path).map_err(|_| Failure::Disk)?;
+            }
+        }
+        check_db(&db)?;
+    }
+    files::sync_dir(data)
+}
 fn publish_intents(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
     let intents = candidate.join("deleted-workspaces");
     if !real_dir(&intents)? {
@@ -179,7 +194,7 @@ fn publish_intents(candidate: &Path, data: &Path, issuer: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check_db(path: &Path) -> Result<()> {
+pub(crate) fn check_db(path: &Path) -> Result<()> {
     files::private(path, false)?;
     for suffix in ["-journal", "-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
@@ -216,6 +231,12 @@ pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> 
         check_db(&candidate.join(name))?;
         files::private(&data.join(name), false)?;
     }
+    let progress = candidate.join("published.json");
+    let mut published: BTreeMap<String, String> = if regular(&progress)? {
+        files::json(&progress)?
+    } else {
+        BTreeMap::new()
+    };
     for name in ["core.db", "runtime.db"] {
         if regular(&data.join(format!("{name}-journal")))? {
             return Err(Failure::Restore);
@@ -228,7 +249,15 @@ pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> 
             }
         }
         files::sync_dir(data)?;
-        publish(&candidate.join(name), &data.join(name), &data.join(name))?;
+        let hash = files::hash(&candidate.join(name))?;
+        if published.get(name) != Some(&hash) || files::hash(&data.join(name))? != hash {
+            publish(&candidate.join(name), &data.join(name), &data.join(name))?;
+            if files::hash(&data.join(name))? != hash {
+                return Err(Failure::Restore);
+            }
+            published.insert(name.to_owned(), hash);
+            files::save(&progress, &published)?;
+        }
     }
     let journal = "forget-journal.json";
     if regular(&candidate.join(journal))? {
@@ -239,6 +268,14 @@ pub(super) fn publish_candidate(candidate: &Path, data: &Path, issuer: &str) -> 
         )?;
     } else if regular(&data.join(journal))? {
         return Err(Failure::Restore);
+    }
+    if regular(&candidate.join(journal))? {
+        let hash = files::hash(&candidate.join(journal))?;
+        if files::hash(&data.join(journal))? != hash {
+            return Err(Failure::Restore);
+        }
+        published.insert(journal.into(), hash);
+        files::save(&progress, &published)?;
     }
     publish_intents(candidate, data, issuer)?;
     check_accounts(data)
@@ -329,6 +366,8 @@ mod tests {
         for _ in 0..2 {
             publish_candidate(&copy, &data, "issuer").unwrap();
         }
+        let actual = return_check::Candidate::measure(&copy).unwrap();
+        assert_eq!(actual.installed(&data).unwrap(), actual);
         assert!(live.join(&unknown).is_dir() && trash.join(&confirmed).is_dir());
         assert!(!live.join(&confirmed).exists());
         for name in ["core.db", "runtime.db"] {

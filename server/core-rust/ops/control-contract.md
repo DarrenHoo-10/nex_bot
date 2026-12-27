@@ -13,7 +13,7 @@ core-site 接收操作和步骤两个参数，核对 hooks 目录、脚本、同
 | evidence | preflight 收集四关，activate_public 和 activate_primary 分别核无旧写者或主区不可用，observe 核路由与副本。 |
 | import | import_public 和 import_primary 使用组 1 导入内核，按区核对批次及输入摘要。 |
 | traffic | start_public 验私有服务、入口、12 旧区与主区 503。start_primary 验两区可用。 |
-| offline | stop_all、freeze、restore、sanitize、verify_return。现场核对停机，读取补充记录，调用离线整理和独立核验。 |
+| offline | stop_all、prepare_candidate。现场核对停机，读取补充记录，调用离线整理和独立核验。 |
 | node-return | start_node 以原 GUI 作业正常启动同一版 Node。确认进程身份、写权和主区及其他账号应答。 |
 
 probe 只读。已完成返回 result=applied 和当次 Evidence。确认未启动或允许按同批次幂等续做时返回 result=absent、cut_id、epoch、step。perform 成功返回 true，控制器再次 probe 才可前进。无法判定时拒绝动作，修复后重跑同一命令。status 输出 Health。capture 只写本代的进程树清单。supplement 返回导出时间、切换号、切换代次和加密文件摘要，不输出业务正文。
@@ -52,3 +52,48 @@ site.json 以 operations_sha256 固定 operations.json。后者包含 GUI uid、
 按 pg_hba.conf 和 pg_ident.conf 的 peer 映射为作业单独创建本地登录角色 nex_return_reader。授予 BYPASSRLS、两区 schema USAGE、全部导出源和证据表 SELECT。禁止超级用户、创建角色或数据库、复制以及两区表和列的写权限。角色不可与控制和备份共用。导出程序在同一个 REPEATABLE READ READ ONLY 事务内读两区，控制器预检角色、证据表权限、目录和密钥。导出任务不能修改写权或访问 SQLite。
 
 在 pg_data 外单独建立 0700 的 export_directory，export_key 是二者之外的 0600 私有文件，内容为独立生成的 32 字节随机二进制。PG 离线时只接受同一轮同一代且年龄在 0 到 900000 毫秒内的最近一份。保护日志补查退出和删除。时间间隔内的解绑要人工核对，提醒和报告可能重复一次。应急切回还会停用 GitHub 监控、股票和历史同步。
+
+## 离线整理与核对报告格式（codex-27 与控制器共用）
+
+两次调用共用一份新尝试目录。动作 sanitize 写入 candidate/report.json，再由 verify 只读检查并写 candidate/verify.json。stdin 的 report 是本次须写的绝对路径。每次需返回退出码 0、stdout 的 JSON 布尔值 true 和对应的 0600 报告。其他结果均不得启动。报告是 UTF-8 JSON，唯一结构如下，示意字符串须换为实际 UUID 或 64 位小写 SHA-256。控制器把完整 input 和 required_checks 一起传入，两次报告均须逐项核实 input。禁止在报告中带用户正文、原始标识或本机路径。
+
+~~~json
+{
+  "kind": "sanitize",
+  "ok": true,
+  "input": {
+    "cut_id": "UUID",
+    "cut_epoch": 1,
+    "rollback_id": "UUID",
+    "epoch": 2,
+    "attempt": "UUID",
+    "emergency": false,
+    "offline": false,
+    "supplement_sha256": "HEX",
+    "protection": ["HEX", "HEX"],
+    "frozen_ms": 1234,
+    "pg_system_id": "123"
+  },
+  "files": {
+    "core": "HEX",
+    "runtime": "HEX",
+    "forget": null,
+    "intents": {}
+  },
+  "violations": {
+    "deletions": 0, "revocations": 0, "forgotten": 0, "tasks": 0, "tools": 0,
+    "outbox": 0, "dispatch": 0, "delegations": 0, "wakeups": 0, "routines": 0,
+    "jobs": 0, "foreign_keys": 0, "integrity": 0, "login": 0, "decryption": 0,
+    "sync": 0, "privacy": 0
+  },
+  "cursor_base": 7,
+  "privacy_base": 3,
+  "cursor": 1000000007,
+  "privacy": 1000003
+}
+~~~
+
+- 第二份 kind 固定为 verify。input 中 protection 数组顺序为公共域、主区日志的原始文件摘要，缺失位置为 null。应急时 supplement_sha256 为 null，离线时 frozen_ms 为 null。input.pg_system_id 使用十进制字符串，以保留 PostgreSQL 的 64 位整数精度。
+- files 是关闭数据库且已处理 WAL 后的文件原始字节摘要，core、runtime、forget 分别对应 core.db、runtime.db、forget-journal.json。遗忘文件不存在时 forget 为 null。intents 为候选 deleted-workspaces 目录内每个标记的文件名（含 .json）到摘要的映射。不得再写数据库。
+- violations 为每种阻断问题的条数，两份报告都必须覆盖全部 required_checks 且全为零。cursor_base、privacy_base 是实测基数，cursor、privacy 是旧端重置后实际值。控制器自行读取原快照和候选的 sync_state、sync_events、sqlite_sequence，另验完整性和外键。
+- 非阻断提醒与逐表统计可写同一私有目录的 details.json。核对失败时不启动。本次目录作废，重新 rollback 重探 PG 后另建尝试。正式替换前后要核同一组 files，已记录原端启动时禁止再覆盖。

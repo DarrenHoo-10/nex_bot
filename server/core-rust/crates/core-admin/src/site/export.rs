@@ -117,13 +117,6 @@ impl Session<'_> {
     }
     pub(super) fn supplement(&self) -> Result<Supplement> {
         let s = &self.req.state;
-        let path = self.candidate()?.join("verified/selection.json");
-        if path.try_exists().map_err(|_| Failure::Disk)? {
-            // The cleaner may have published its result before losing its reply.
-            let item: Supplement = files::json(&path)?;
-            selection(&self.ops.export_directory, s, &item)?;
-            return Ok(item);
-        }
         if s.pg_offline {
             latest(&self.ops.export_directory, s)
         } else {
@@ -132,7 +125,7 @@ impl Session<'_> {
     }
     pub(super) fn attach_selection(&self, ctx: &mut Value) -> Result<()> {
         let s = &self.req.state;
-        if s.emergency && s.pg_offline {
+        if s.emergency {
             ctx["supplement"] = Value::Null;
             return Ok(());
         }

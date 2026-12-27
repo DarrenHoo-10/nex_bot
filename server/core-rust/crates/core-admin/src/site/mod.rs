@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 mod actions;
 mod export;
-mod install;
+pub(crate) mod install;
 mod system;
 use system::{Mac, Machine};
 
@@ -216,10 +216,10 @@ impl Session<'_> {
         } else if self.req.command != "status" {
             let mut authorized = state.clone();
             // The driver adds only these two probe results between intent and commit.
-            if state.next == Step::Freeze {
+            if state.next == Step::StopAll {
                 authorized.pg_offline = s.pg_offline;
             }
-            if state.next == Step::Sanitize {
+            if state.next == Step::PrepareCandidate {
                 authorized.supplement = s.supplement.clone();
             }
             if !state.pending
@@ -238,18 +238,21 @@ impl Session<'_> {
     }
 }
 
+pub(crate) fn export_directory(root: &Path, site: &Site) -> Result<PathBuf> {
+    Ok(Operations::load(root, site)?.export_directory)
+}
 fn hook(step: Step, verb: &str) -> Result<&'static str> {
     use Step::*;
     match (verb, step) {
         ("status", _) => Ok("inspect"),
         ("capture", StopNode | StopAll) => Ok("node-fence"),
-        ("supplement", Sanitize) => Ok("offline"),
+        ("supplement", PrepareCandidate) => Ok("offline"),
         ("probe" | "perform", step) => match step {
             ImportPublic | ImportPrimary => Ok("import"),
             Preflight | ActivatePublic | ActivatePrimary | Observe => Ok("evidence"),
             StopNode | Snapshot => Ok("node-fence"),
             StartPublic | StartPrimary => Ok("traffic"),
-            StopAll | Freeze | Restore | Sanitize | VerifyReturn => Ok("offline"),
+            StopAll | PrepareCandidate => Ok("offline"),
             StartNode => Ok("node-return"),
             _ => Err(Failure::Usage),
         },
@@ -336,7 +339,7 @@ mod tests {
             ("probe", Step::Preflight, "evidence"),
             ("probe", Step::StartPublic, "traffic"),
             ("perform", Step::StartNode, "node-return"),
-            ("supplement", Step::Sanitize, "offline"),
+            ("supplement", Step::PrepareCandidate, "offline"),
             ("status", Step::Complete, "inspect"),
         ] {
             assert_eq!(hook(step, verb).unwrap(), expected);

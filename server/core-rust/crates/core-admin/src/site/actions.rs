@@ -18,34 +18,24 @@ struct Admission {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Checked {
-    cut_id: Uuid,
-    rollback_id: Uuid,
-    epoch: u64,
-    emergency: bool,
-    supplement: Option<String>,
-    hash: String,
-    report: String,
+struct Armed {
+    rollback: Uuid,
+    attempt: Option<Uuid>,
+    report: Option<String>,
+    installed: Option<return_check::Candidate>,
 }
-fn tree_hash(dir: &Path) -> Result<String> {
-    fn walk(base: &Path, dir: &Path, rows: &mut BTreeMap<PathBuf, String>) -> Result<()> {
-        files::private(dir, true)?;
-        for e in fs::read_dir(dir).map_err(|_| Failure::Restore)? {
-            let path = e.map_err(|_| Failure::Restore)?.path();
-            let rel = path.strip_prefix(base).map_err(|_| Failure::Restore)?;
-            if rel == Path::new("deleted-workspaces") {
-                walk(base, &path, rows)?;
-            } else {
-                rows.insert(rel.to_owned(), files::hash(&path)?);
-            }
+impl Armed {
+    fn load(path: &Path, s: &State) -> Result<Self> {
+        let r: Self = files::json(path)?;
+        if Some(r.rollback) != s.rollback_id
+            || r.attempt != s.attempt
+            || r.report != s.report_hash
+            || r.installed != s.candidate
+        {
+            return Err(Failure::Stale);
         }
-        Ok(())
+        Ok(r)
     }
-    let mut entries = BTreeMap::new();
-    walk(dir, dir, &mut entries)?;
-    Ok(digest(
-        &serde_json::to_vec(&entries).map_err(|_| Failure::Restore)?,
-    ))
 }
 impl Session<'_> {
     fn readiness(&self, dir: &Path) -> Result<()> {
@@ -142,6 +132,7 @@ impl Session<'_> {
             &key,
         )
         .map_err(|_| Failure::Import)?;
+        backup::bind_public(stage.path(), &self.req.state)?;
         files::sync_dir(stage.path())?;
         fs::rename(stage.path(), out).map_err(|_| Failure::Disk)?;
         files::sync_dir(&self.dir)
@@ -187,31 +178,8 @@ impl Session<'_> {
         }
         Ok(Some(proof))
     }
-    pub(super) fn candidate(&self) -> Result<PathBuf> {
-        Ok(self.dir.join(
-            self.req
-                .state
-                .rollback_id
-                .ok_or(Failure::Stale)?
-                .to_string(),
-        ))
-    }
-    fn checked(&self) -> Result<Checked> {
-        let s = &self.req.state;
-        let candidate = self.candidate()?.join("verified");
-        let sealed: Checked = files::json(&candidate.join("checked.json"))?;
-        if sealed.cut_id != s.cut_id
-            || Some(sealed.rollback_id) != s.rollback_id
-            || sealed.epoch != s.epoch()
-            || sealed.emergency != s.emergency
-            || sealed.supplement != s.supplement.as_ref().map(|v| v.sha256.clone())
-            || sealed.hash != tree_hash(&candidate.join("clean"))?
-            || sealed.report != files::hash(&candidate.join("report.json"))?
-            || s.report_hash.as_ref().is_some_and(|r| r != &sealed.report)
-        {
-            return Err(Failure::Restore);
-        }
-        Ok(sealed)
+    fn candidate(&self) -> Result<PathBuf> {
+        self.req.state.candidate_dir(&self.dir)
     }
     fn cleaner_context(&self, dir: &Path, report: &Path) -> Value {
         let s = &self.req.state;
@@ -228,59 +196,26 @@ impl Session<'_> {
         ctx["exported_ms"] = json!(s.supplement.as_ref().map(|v| v.captured_ms));
         ctx
     }
-    fn sanitize(&self) -> Result<()> {
+    fn prepare_candidate(&self) -> Result<String> {
         let s = &self.req.state;
-        let original = self.candidate()?;
-        let stage = files::Temporary::dir(&original)?;
-        let copy = stage.path().join("clean");
-        files::directory(&copy)?;
-        for name in ["core.db", "runtime.db", "forget-journal.json"] {
-            let src = original.join(name);
-            if name == "forget-journal.json" && !src.try_exists().map_err(|_| Failure::Restore)? {
-                continue;
+        let dir = self.candidate()?;
+        let inputs = return_check::inputs(s, &self.site.protection, None)?;
+        for (kind, name) in [("sanitize", "report.json"), ("verify", "verify.json")] {
+            self.current(false)?;
+            let mut ctx = self.cleaner_context(&dir, &dir.join(name));
+            self.attach_selection(&mut ctx)?;
+            ctx["input"] = json!(inputs);
+            ctx["required_checks"] = json!(return_check::CHECKS);
+            if !self.ops.cleaner.call::<bool>(kind, &ctx)? {
+                return Err(Failure::Restore);
             }
-            files::copy(&src, &copy.join(name))?;
+            if kind == "sanitize" {
+                let _: return_check::Report = files::json(&dir.join(name))?;
+            }
         }
-        let report = stage.path().join("report.json");
-        let mut ctx = self.cleaner_context(&copy, &report);
-        self.attach_selection(&mut ctx)?;
-        if !self.ops.cleaner.call::<bool>("sanitize", &ctx)? {
-            return Err(Failure::Restore);
-        }
-        self.current(false)?;
-        let checked = Checked {
-            cut_id: s.cut_id,
-            epoch: s.epoch(),
-            rollback_id: s.rollback_id.ok_or(Failure::Stale)?,
-            emergency: s.emergency,
-            supplement: s.supplement.as_ref().map(|v| v.sha256.clone()),
-            report: files::hash(&report)?,
-            hash: tree_hash(&copy)?,
-        };
-        files::save(&stage.path().join("checked.json"), &checked)?;
-        if let Some(item) = &s.supplement {
-            files::save(&stage.path().join("selection.json"), item)?;
-        }
-        let sealed = original.join("verified");
-        fs::rename(stage.path(), sealed).map_err(|_| Failure::Disk)?;
-        files::sync_dir(&original)
-    }
-    fn verify(&self) -> Result<Checked> {
-        let checked = self.checked()?;
-        let dir = self.candidate()?.join("verified");
-        let clean = dir.join("clean");
-        let mut ctx = self.cleaner_context(&clean, &dir.join("report.json"));
-        self.attach_selection(&mut ctx)?;
-        if !self.ops.cleaner.call::<bool>("verify", &ctx)? {
-            return Err(Failure::Restore);
-        }
-        for name in ["core.db", "runtime.db"] {
-            install::check_db(&clean.join(name))?;
-        }
-        if tree_hash(&clean)? != checked.hash {
-            return Err(Failure::Restore);
-        }
-        Ok(checked)
+        let (_, hash) = return_check::verify(&dir, &inputs)?;
+        files::save(&dir.join("done.json"), &hash)?;
+        Ok(hash)
     }
     fn start(&self) -> Result<()> {
         let s = &self.req.state;
@@ -290,18 +225,44 @@ impl Session<'_> {
                 return Err(Failure::SingleWriter);
             }
             if s.switched {
-                self.checked()?;
+                let dir = self.candidate()?;
+                let expected = s.candidate.as_ref().ok_or(Failure::Restore)?;
+                if &return_check::Candidate::measure(&dir)? != expected
+                    || Some(return_check::reports_hash(&dir)?) != s.report_hash
+                {
+                    return Err(Failure::Restore);
+                }
+                if !dir
+                    .join("published.json")
+                    .try_exists()
+                    .map_err(|_| Failure::Disk)?
+                {
+                    self.readiness(&dir)?;
+                }
                 self.current(false)?;
-                install::publish_candidate(
-                    &self.candidate()?.join("verified/clean"),
-                    &self.ops.data,
-                    &self.ops.issuer,
-                )?;
+                install::publish_candidate(&dir, &self.ops.data, &self.ops.issuer)?;
+            } else {
+                self.readiness(&self.ops.data)?;
+                install::original(&self.ops.data)?;
             }
             self.readiness(&self.ops.data)?;
             // After this durable point, a boot may have accepted writes.
             // Never replace the live files on a lost response or a retry.
-            files::save(&armed, &s.rollback_id.ok_or(Failure::Stale)?)?;
+            let installed = if let Some(expected) = &s.candidate {
+                Some(expected.installed(&self.ops.data)?)
+            } else {
+                None
+            };
+            self.current(false)?;
+            files::save(
+                &armed,
+                &Armed {
+                    rollback: s.rollback_id.ok_or(Failure::Stale)?,
+                    attempt: s.attempt,
+                    report: s.report_hash.clone(),
+                    installed,
+                },
+            )?;
         } else {
             // A crash between enabling and bootstrapping the job cannot
             // authorize a second publication. Re-prove isolation first.
@@ -311,9 +272,7 @@ impl Session<'_> {
                     return Err(Failure::SingleWriter);
                 }
             }
-            if Some(files::json::<Uuid>(&armed)?) != s.rollback_id {
-                return Err(Failure::Stale);
-            }
+            Armed::load(&armed, s)?;
             self.readiness(&self.ops.data)?;
         }
         self.start_gui()
@@ -366,6 +325,8 @@ impl Session<'_> {
             step: s.next,
             observed_ms: now(),
             facts: BTreeSet::new(),
+            stop: None,
+            installed: None,
             other_accounts: self.ops.accounts.keys().copied().collect(),
             report_hash: s.report_hash.clone(),
             report: None,
@@ -373,15 +334,7 @@ impl Session<'_> {
         };
         if matches!(
             s.next,
-            StopNode
-                | Snapshot
-                | ImportPublic
-                | ActivatePublic
-                | StopAll
-                | Freeze
-                | Restore
-                | Sanitize
-                | VerifyReturn
+            StopNode | Snapshot | ImportPublic | ActivatePublic | StopAll | PrepareCandidate
         ) {
             if matches!(s.next, StopNode | StopAll) {
                 if !self.wait_stopped(apply)? {
@@ -390,6 +343,13 @@ impl Session<'_> {
             } else if !self.stopped()? {
                 return Err(Failure::SingleWriter);
             }
+            proof.stop = Some(StopProof {
+                processes: 0,
+                loaded_jobs: 0,
+                listeners: 0,
+                open_files: 0,
+                disabled_jobs: 4,
+            });
             proof.facts.extend([
                 PermitRevoked,
                 AutostartDisabled,
@@ -430,27 +390,23 @@ impl Session<'_> {
                 }
                 proof.facts.extend([LegacyPrimaryUnchanged, NoRedline]);
             }
-            Freeze if s.pg_offline => {
+            StopAll if s.pg_offline => {
                 std::thread::sleep(Duration::from_secs(16));
                 if !self.stopped()? {
                     return Err(Failure::SingleWriter);
                 }
                 proof.facts.insert(LeaseExpired);
             }
-            Sanitize => {
-                let published = self.candidate()?.join("verified");
-                if !published.try_exists().map_err(|_| Failure::Disk)? {
-                    if !apply {
-                        return Ok(None);
-                    }
-                    self.sanitize()?;
+            PrepareCandidate => {
+                let done = self.candidate()?.join("done.json");
+                if done.try_exists().map_err(|_| Failure::Disk)? {
+                    proof.report_hash = Some(files::json(&done)?);
+                } else if apply {
+                    proof.report_hash = Some(self.prepare_candidate()?);
+                } else {
+                    return Ok(None);
                 }
-                proof.report_hash = Some(self.checked()?.report);
-                proof.facts.insert(Sanitized);
-            }
-            VerifyReturn => {
-                self.verify()?;
-                proof.facts.insert(QueriesPassed);
+                proof.facts.extend([Sanitized, QueriesPassed]);
             }
             StartNode => {
                 let armed = self.dir.join(format!("armed-{}.json", s.epoch()));
@@ -460,11 +416,18 @@ impl Session<'_> {
                     }
                     self.start()?;
                 }
-                if Some(files::json::<Uuid>(&armed)?) != s.rollback_id {
-                    return Err(Failure::Stale);
-                }
+                let receipt = Armed::load(&armed, s)?;
                 self.ready(Traffic::Node, true)?;
-                proof.facts.extend([NodeOnly, NodeProbed, PermitRevoked]);
+                proof.installed = receipt.installed;
+                proof.facts.extend([
+                    NodeOnly,
+                    NodeProbed,
+                    PermitRevoked,
+                    WorkspaceDirsClean,
+                    RootKeyDecrypted,
+                    DeletedDirsChecked,
+                    SidecarsClean,
+                ]);
             }
             _ => (),
         }

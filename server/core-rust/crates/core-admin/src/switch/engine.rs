@@ -2,6 +2,18 @@ use super::*;
 use Step::*;
 use postgres::Change;
 
+// Exercise the real driver at both sides of each external boundary.
+macro_rules! action {
+    ($call:expr) => {{
+        #[cfg(test)]
+        drill::point();
+        let outcome = $call;
+        #[cfg(test)]
+        drill::point();
+        outcome
+    }};
+}
+
 /// Operations in the import service or host supervisor are keyed by
 /// (cut_id,epoch,step). Only a positive "not started" probe permits apply.
 pub trait Platform {
@@ -10,6 +22,8 @@ pub trait Platform {
     fn probe(&mut self, s: &State) -> Result<Option<Evidence>>;
     fn perform(&mut self, s: &State) -> Result<()>;
     fn supplement(&mut self, s: &State) -> Result<Supplement>;
+    fn export_directory(&self) -> Result<std::path::PathBuf>;
+    fn online_seals(&self, s: &State) -> Result<postgres::ScopedSeals>;
     fn capacity(&self) -> Result<(u64, u64)>;
     fn pg_backup(&mut self, dir: &Path, kind: &str, restore: bool) -> Result<String>;
     fn prepare_pg(&mut self, s: &State) -> Result<()>;
@@ -26,7 +40,7 @@ pub struct Engine<'a, T> {
 }
 impl<T: Platform> Engine<'_, T> {
     fn budget(&self, dir: &Path) -> Result<()> {
-        let (total, free) = self.platform.capacity()?;
+        let (total, free) = action!(self.platform.capacity())?;
         let budget = &self.inventory.budget;
         let mut remaining = budget.clone();
         for (kind, allowance) in [
@@ -63,11 +77,11 @@ impl<T: Platform> Engine<'_, T> {
         Ok(())
     }
     fn confirm(&mut self, s: &State) -> Result<Evidence> {
-        let proof = match self.platform.probe(s)? {
+        let proof = match action!(self.platform.probe(s))? {
             Some(p) => p,
             None => {
-                self.platform.perform(s)?;
-                self.platform.probe(s)?.ok_or(Failure::Uncertain)?
+                action!(self.platform.perform(s))?;
+                action!(self.platform.probe(s))?.ok_or(Failure::Uncertain)?
             }
         };
         self.record(s, proof)
@@ -81,7 +95,7 @@ impl<T: Platform> Engine<'_, T> {
             s.next,
             Uuid::new_v4()
         ));
-        files::save(&path, &proof)?;
+        action!(files::save(&path, &proof))?;
         let others: BTreeSet<Uuid> = self.inventory.accounts.keys().copied().collect();
         proof.verify(s, self.supervisor_sha256, &others)?;
         if s.next == Preflight {
@@ -99,8 +113,10 @@ impl<T: Platform> Engine<'_, T> {
     }
 }
 impl<T: Platform> Driver for Engine<'_, T> {
-    fn execute(&mut self, s: &mut State, _recover: bool) -> Result<()> {
-        self.window(s)?;
+    fn execute(&mut self, s: &mut State, recover: bool) -> Result<()> {
+        if !recover || s.next != StartPrimary {
+            self.window(s)?;
+        }
         let dir = files::generation(self.root, s)?;
         if matches!(s.next, StartPublic | StartPrimary)
             && (!s.switched
@@ -109,25 +125,25 @@ impl<T: Platform> Driver for Engine<'_, T> {
         {
             return Err(Failure::SingleWriter);
         }
-        self.platform.reconcile_jobs(s)?;
+        action!(self.platform.reconcile_jobs(s))?;
         match s.next {
             Backup => {
-                s.pg_system_id = Some(self.platform.database_id()?);
+                s.pg_system_id = Some(action!(self.platform.database_id())?);
                 s.expected_files = self.inventory.count(s)?;
                 self.budget(&dir)?;
-                s.backup_hash = Some(self.inventory.snapshot(&dir, s, "backup")?);
-                backup::restore(&dir, s, true)?;
-                s.before_pg = Some(self.platform.pg_backup(&dir, "before", true)?);
+                s.backup_hash = Some(action!(self.inventory.snapshot(&dir, s, "backup"))?);
+                action!(backup::restore(&dir, s, true))?;
+                s.before_pg = Some(action!(self.platform.pg_backup(&dir, "before", true))?);
             }
             Snapshot => {
-                if Some(self.platform.database_id()?) != s.pg_system_id {
+                if Some(action!(self.platform.database_id())?) != s.pg_system_id {
                     return Err(Failure::Stale);
                 }
                 self.budget(&dir)?;
                 self.confirm(s)?;
-                s.primary = Some(self.inventory.snapshot(&dir, s, "primary")?);
-                protections::prepare(self.protection, s)?;
-                self.platform.prepare_pg(s)?;
+                s.primary = Some(action!(self.inventory.snapshot(&dir, s, "primary"))?);
+                action!(protections::prepare(self.protection, s))?;
+                action!(self.platform.prepare_pg(s))?;
             }
             ImportPublic | ImportPrimary => {
                 let public = s.next == ImportPublic;
@@ -144,7 +160,7 @@ impl<T: Platform> Driver for Engine<'_, T> {
             }
             ActivatePublic | ActivatePrimary => {
                 let public = s.next == ActivatePublic;
-                if Some(self.platform.database_id()?) != s.pg_system_id {
+                if Some(action!(self.platform.database_id())?) != s.pg_system_id {
                     return Err(Failure::Stale);
                 }
                 let proof = if public {
@@ -164,69 +180,121 @@ impl<T: Platform> Driver for Engine<'_, T> {
                 backup::metadata(&dir, s, "backup", s.backup_hash.as_deref())?;
                 self.confirm(s)?;
                 self.window(s)?;
-                self.platform.switch_pg(
+                action!(self.platform.switch_pg(
                     s,
                     if public {
                         Change::Public
                     } else {
                         Change::Primary
                     },
-                )?;
+                ))
+                .map_err(|e| {
+                    if !public && e == Failure::Postgres {
+                        Failure::GrantUncertain
+                    } else {
+                        e
+                    }
+                })?;
             }
             // Archiving after a verified takeover may be retried without
             // transferring traffic back across a completed cut.
             Archive => {
                 self.budget(&dir)?;
-                s.pg_backup = Some(self.platform.pg_backup(&dir, "sealed", false)?);
+                s.pg_backup = Some(action!(self.platform.pg_backup(&dir, "sealed", false))?);
             }
-            Freeze => {
-                // A DB outage is not an exit proof. Require a fresh process-tree
-                // observation and a full lease interval *after* the last writer.
-                s.pg_offline = match self.platform.switch_pg(s, Change::Freeze) {
-                    Ok(()) => false,
-                    Err(Failure::Postgres) => true,
-                    Err(e) => return Err(e),
-                };
+            StopAll => {
+                // Each invocation starts with fresh physical observations.
                 self.confirm(s)?;
-            }
-            Restore => {
-                self.confirm(s)?;
-                backup::restore(&dir, s, false)?;
-            }
-            Sanitize => {
-                if !s.emergency {
-                    let supplement = self.platform.supplement(s)?;
-                    supplement.check(s)?;
-                    s.supplement = Some(supplement);
-                }
-                if s.pg_offline && !s.emergency {
-                    match protections::read(self.protection, s) {
-                        Err(Failure::Ledger) => return Err(Failure::ProtectionUnavailable),
-                        result => {
-                            result?;
+                s.pg_offline = false;
+                s.frozen_ms = None;
+                if s.pg_touched {
+                    match action!(self.platform.switch_pg(s, Change::Freeze)) {
+                        Ok(()) => s.frozen_ms = Some(now()),
+                        Err(Failure::Postgres) => {
+                            s.pg_offline = true;
+                            self.confirm(s)?;
                         }
+                        Err(e) => return Err(e),
                     }
                 }
-                s.report_hash = self.confirm(s)?.report_hash;
+            }
+            PrepareCandidate => {
+                if !s.pg_offline && s.frozen_ms.is_none() {
+                    return Err(Failure::SingleWriter);
+                }
+                let candidate = action!(backup::restore(&dir, s, false))?;
+                if !s.emergency {
+                    let item = action!(self.platform.supplement(s))?;
+                    item.check(s)?;
+                    return_check::check_export(
+                        &action!(self.platform.export_directory())?,
+                        s,
+                        &item,
+                    )?;
+                    s.supplement = Some(item);
+                }
+                let seals = if !s.pg_offline && !s.emergency {
+                    Some(action!(self.platform.online_seals(s))?)
+                } else {
+                    None
+                };
+                let inputs = return_check::inputs(s, self.protection, seals.as_ref())?;
+                let proof = self.confirm(s)?;
+                let (files, hash) = return_check::verify(&candidate, &inputs)?;
+                if proof.report_hash.as_ref() != Some(&hash)
+                    || inputs != return_check::inputs(s, self.protection, seals.as_ref())?
+                {
+                    return Err(Failure::Ledger);
+                }
+                s.report_hash = Some(hash);
+                s.candidate = Some(files);
+            }
+            StartNode => {
+                if s.switched
+                    && !dir
+                        .join(format!("armed-{}.json", s.epoch()))
+                        .try_exists()
+                        .map_err(|_| Failure::Disk)?
+                {
+                    let path = s.candidate_dir(&dir)?;
+                    if s.candidate.as_ref() != Some(&return_check::Candidate::measure(&path)?)
+                        || s.report_hash.as_ref() != Some(&return_check::reports_hash(&path)?)
+                    {
+                        return Err(Failure::Restore);
+                    }
+                }
+                self.confirm(s)?;
             }
             Preserve => {
                 // A lost PG connection after Node takeover must not reopen Rust.
                 s.preserved = !s.switched
                     || (!s.pg_offline
                         && self.budget(&dir).is_ok()
-                        && self.platform.pg_backup(&dir, "returned", false).is_ok());
+                        && action!(self.platform.pg_backup(&dir, "returned", false)).is_ok());
             }
             Complete => return Err(Failure::Stale),
             _ => {
                 self.confirm(s)?;
             }
         }
-        self.window(s)
+        Ok(())
     }
 }
 
 pub fn rollback(j: &mut Journal, s: &mut State) -> Result<()> {
-    if s.rollback_id.is_none() {
+    if s.rollback_id.is_some() && matches!(s.next, StopAll | PrepareCandidate) {
+        let mut retry = s.clone();
+        retry.next = StopAll;
+        retry.attempt = None;
+        retry.frozen_ms = None;
+        retry.pg_offline = false;
+        retry.pending = false;
+        retry.supplement = None;
+        retry.candidate = None;
+        retry.report_hash = None;
+        j.append(&retry)?;
+        *s = retry;
+    } else if s.rollback_id.is_none() {
         let mut hold = s.clone();
         hold.begin_return();
         j.append(&hold)?;
@@ -236,10 +304,24 @@ pub fn rollback(j: &mut Journal, s: &mut State) -> Result<()> {
 }
 pub fn drive(j: &mut Journal, s: &mut State, d: &mut impl Driver) -> Result<()> {
     while s.next != Complete {
+        let uncertain_primary = s.next == ActivatePrimary && s.pending;
         if let Err(e) = advance(j, s, d) {
             if s.rollback_id.is_none()
-                && !matches!(s.next, Backup | Preflight | Archive)
-                && !matches!(e, Failure::Journal)
+                && !uncertain_primary
+                && matches!(
+                    s.next,
+                    StopNode
+                        | Snapshot
+                        | ImportPublic
+                        | ActivatePublic
+                        | StartPublic
+                        | ImportPrimary
+                        | ActivatePrimary
+                )
+                && !matches!(
+                    e,
+                    Failure::Journal | Failure::Locked | Failure::Stale | Failure::GrantUncertain
+                )
             {
                 // Persist HOLD before any cancellation. Once activation was
                 // attempted a rollback always fences both writers and Pi.

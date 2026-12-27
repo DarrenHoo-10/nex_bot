@@ -10,14 +10,14 @@ hooks=/Users/Shared/nexbot-local/ops/hooks
 case "$1" in
     status) program=inspect ;;
     capture) case "$2" in stop_node|stop_all) program=node-fence ;; *) exit 20 ;; esac ;;
-    supplement) [ "$2" = sanitize ] || exit 20; program=offline ;;
+    supplement) [ "$2" = prepare_candidate ] || exit 20; program=offline ;;
     probe|perform)
         case "$2" in
             import_primary|import_public) program=import ;;
             preflight|activate_public|activate_primary|observe) program=evidence ;;
             stop_node|snapshot) program=node-fence ;;
             start_public|start_primary) program=traffic ;;
-            stop_all|freeze|restore|sanitize|verify_return) program=offline ;;
+            stop_all|prepare_candidate) program=offline ;;
             start_node) program=node-return ;;
             *) exit 20 ;;
         esac ;;

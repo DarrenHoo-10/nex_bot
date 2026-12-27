@@ -79,6 +79,12 @@ fn wait_unloaded(
 trait LaunchOps {
     fn ensure(&mut self, label: &str) -> Result<()>;
     fn stop(&mut self, label: &str) -> Result<()>;
+    fn stop_all(&mut self) -> Result<()> {
+        let a = self.stop(WORK);
+        let b = self.stop(EDGE);
+        let c = self.stop(NODE);
+        a.and(b).and(c)
+    }
     fn write_permit(&mut self, s: &State, mode: &str, name: &str) -> Result<bool>;
 }
 
@@ -91,6 +97,17 @@ impl LaunchOps for MacOps {
     }
     fn stop(&mut self, label: &str) -> Result<()> {
         stop(label, self.deadline)
+    }
+    fn stop_all(&mut self) -> Result<()> {
+        let deadline = self.deadline;
+        std::thread::scope(|scope| {
+            let jobs = [WORK, EDGE, NODE].map(|id| scope.spawn(move || stop(id, deadline)));
+            let mut result = Ok(());
+            for job in jobs {
+                result = result.and(job.join().map_err(|_| Failure::Process)?);
+            }
+            result
+        })
     }
     fn write_permit(&mut self, s: &State, mode: &str, name: &str) -> Result<bool> {
         let path = Path::new(PREFIX).join("permits");
@@ -119,7 +136,7 @@ impl LaunchOps for MacOps {
         {
             return Ok(false);
         }
-        if name == "node-mode" {
+        if name == "node-mode" && mode != "hold" {
             self.stop(NODE)?;
         }
         let tmp = path.join(Uuid::new_v4().to_string());
@@ -155,24 +172,45 @@ fn grant(ops: &mut impl LaunchOps, s: &State, mode: &str) -> Result<()> {
 }
 fn reconcile_with(ops: &mut impl LaunchOps, s: &State) -> Result<()> {
     match s.next {
-        Step::Backup => ops.ensure(DB),
+        Step::Backup
+        | Step::Preflight
+        | Step::Snapshot
+        | Step::ImportPublic
+        | Step::ActivatePublic => ops.ensure(DB),
+        Step::ImportPrimary
+        | Step::ActivatePrimary
+        | Step::StartPrimary
+        | Step::Observe
+        | Step::Archive
+            if s.switched =>
+        {
+            ops.ensure(DB)?;
+            ops.write_permit(s, "legacy-only", "node-mode")?;
+            ops.ensure(NODE)?;
+            let main = matches!(s.next, Step::StartPrimary | Step::Observe | Step::Archive);
+            grant(ops, s, if main { "workspace" } else { "gateway" })?;
+            ops.ensure(EDGE)?;
+            if main {
+                ops.ensure(WORK)?;
+            }
+            Ok(())
+        }
         Step::StartPublic => {
+            ops.ensure(DB)?;
             ops.write_permit(s, "legacy-only", "node-mode")?;
             ops.ensure(NODE)?;
             grant(ops, s, "gateway")?;
             ops.ensure(EDGE)
         }
-        Step::StartPrimary => {
-            grant(ops, s, "workspace")?;
-            ops.ensure(WORK)
-        }
+        Step::StartPrimary
+        | Step::ImportPrimary
+        | Step::ActivatePrimary
+        | Step::Observe
+        | Step::Archive => Err(Failure::SingleWriter),
         Step::StopNode | Step::StopAll => {
             let revoke = grant(ops, s, "hold");
             let private = ops.write_permit(s, "hold", "node-mode");
-            let work = ops.stop(WORK);
-            let edge = ops.stop(EDGE);
-            let legacy = ops.stop(NODE);
-            revoke.and(private).and(work).and(edge).and(legacy)
+            revoke.and(private).and(ops.stop_all())
         }
         _ => Ok(()),
     }
@@ -191,7 +229,7 @@ pub fn reconcile(s: &State) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
@@ -202,14 +240,14 @@ mod tests {
         Permit(String, String),
     }
 
-    struct FakeOps {
+    pub(crate) struct FakeOps {
         host_boot: Uuid,
         permits: BTreeMap<String, String>,
         events: Vec<Event>,
         fail_stop: Option<&'static str>,
     }
     impl FakeOps {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 host_boot: Uuid::new_v4(),
                 permits: BTreeMap::new(),
@@ -217,17 +255,40 @@ mod tests {
                 fail_stop: None,
             }
         }
-        fn reboot(&mut self) {
+        pub(crate) fn run(&mut self, s: &State) -> Result<()> {
+            reconcile_with(self, s)?;
+            for role in ["edge", "workspace", "legacy"] {
+                let active = launch_allows(&self.permits, role, self.host_boot).is_some();
+                if matches!(s.next, Step::StopAll | Step::StopNode) {
+                    assert!(!active);
+                }
+                if matches!(
+                    s.next,
+                    Step::StartPublic | Step::ImportPrimary | Step::ActivatePrimary
+                ) {
+                    assert_eq!(active, role != "workspace");
+                }
+                if matches!(s.next, Step::StartPrimary | Step::Observe | Step::Archive) {
+                    assert!(active);
+                }
+            }
+            Ok(())
+        }
+        pub(crate) fn reboot(&mut self) {
             self.host_boot = Uuid::new_v4();
         }
     }
     impl LaunchOps for FakeOps {
         fn ensure(&mut self, label: &str) -> Result<()> {
+            drill::point();
             self.events.push(Event::Ensure(label.into()));
+            drill::point();
             Ok(())
         }
         fn stop(&mut self, label: &str) -> Result<()> {
+            drill::point();
             self.events.push(Event::Stop(label.into()));
+            drill::point();
             if self.fail_stop == Some(label) {
                 return Err(Failure::Process);
             }
@@ -245,10 +306,12 @@ mod tests {
             if self.permits.get(name).is_some_and(|v| v == &content) {
                 return Ok(false);
             }
-            if name == "node-mode" {
+            if name == "node-mode" && mode != "hold" {
                 self.stop(NODE)?;
             }
+            drill::point();
             self.permits.insert(name.into(), content);
+            drill::point();
             self.events.push(Event::Permit(name.into(), mode.into()));
             Ok(true)
         }
@@ -322,7 +385,10 @@ mod tests {
         // If stopping old Node times out, gateway permit is never written and G never starts.
         ops.fail_stop = Some(NODE);
         assert_eq!(reconcile_with(&mut ops, &s), Err(Failure::Process));
-        assert_eq!(ops.events, vec![Event::Stop(NODE.into())]);
+        assert_eq!(
+            ops.events,
+            vec![Event::Ensure(DB.into()), Event::Stop(NODE.into())]
+        );
         assert!(!ops.permits.contains_key("first-cut"));
 
         ops.fail_stop = None;
@@ -331,6 +397,7 @@ mod tests {
         assert_eq!(
             ops.events,
             vec![
+                Event::Ensure(DB.into()),
                 Event::Stop(NODE.into()),
                 Event::Permit("node-mode".into(), "legacy-only".into()),
                 Event::Ensure(NODE.into()),
@@ -356,6 +423,7 @@ mod tests {
     fn restart_and_rollback_deny_every_writer() {
         let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), "a".repeat(64), 1).unwrap();
         let mut ops = FakeOps::new();
+        s.switched = true;
         for step in [Step::StartPublic, Step::StartPrimary] {
             s.next = step;
             reconcile_with(&mut ops, &s).unwrap();
@@ -518,5 +586,22 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn review_revoke_before_waiting_and_reissue_on_restart() {
+        let mut s = State::new(Uuid::new_v4(), Uuid::new_v4(), digest(b"release"), 1).unwrap();
+        let mut ops = FakeOps::new();
+        s.next = Step::StartPublic;
+        reconcile_with(&mut ops, &s).unwrap();
+        ops.reboot();
+        s.next = Step::ImportPrimary;
+        s.switched = true;
+        reconcile_with(&mut ops, &s).unwrap();
+        assert!(launch_allows(&ops.permits, "edge", ops.host_boot).is_some());
+        ops.fail_stop = Some(NODE);
+        s.begin_return();
+        assert!(reconcile_with(&mut ops, &s).is_err());
+        assert_eq!(launch_allows(&ops.permits, "legacy", ops.host_boot), None);
     }
 }

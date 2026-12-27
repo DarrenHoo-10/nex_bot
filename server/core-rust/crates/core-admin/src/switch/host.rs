@@ -186,8 +186,8 @@ impl Local<'_> {
         let limit = match (verb, s.next) {
             ("perform", Step::ImportPrimary) => 570_000,
             ("perform", Step::ImportPublic) => 30_000,
-            ("perform", Step::Sanitize) => self.site.return_timeout_ms,
-            (_, Step::Freeze) if s.pg_offline => 20_000,
+            ("perform", Step::PrepareCandidate) => self.site.return_timeout_ms,
+            (_, Step::StopAll) if s.pg_offline => 20_000,
             (_, Step::StartNode | Step::StartPublic | Step::StartPrimary) => 15_000,
             _ => 10_000,
         };
@@ -297,6 +297,12 @@ impl Platform for Local<'_> {
     fn supplement(&mut self, s: &State) -> Result<Supplement> {
         let data: Option<Supplement> = self.call("supplement", s)?;
         data.ok_or(Failure::ProtectionUnavailable)
+    }
+    fn export_directory(&self) -> Result<PathBuf> {
+        crate::site::export_directory(self.root, self.site)
+    }
+    fn online_seals(&self, s: &State) -> Result<postgres::ScopedSeals> {
+        run(async { postgres::seals(&self.site.postgres.source.pool().await?, s).await })
     }
     fn capacity(&self) -> Result<(u64, u64)> {
         backup::space(self.root)

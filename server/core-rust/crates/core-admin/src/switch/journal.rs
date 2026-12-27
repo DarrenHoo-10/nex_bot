@@ -14,6 +14,7 @@ pub struct Journal {
     db: Connection,
     _lock: File,
     tip: String,
+    root: std::path::PathBuf,
 }
 const START: &str = "first-cut/v1";
 fn open(path: &Path, write: bool) -> Result<Connection> {
@@ -110,7 +111,11 @@ impl Journal {
             db,
             _lock: file,
             tip: START.to_owned(),
+            root: root.to_owned(),
         })
+    }
+    pub(super) fn root(&self) -> &Path {
+        &self.root
     }
     pub fn init(root: &Path, s: &State) -> Result<Self> {
         let mut j = Self::locked(root, true)?;
@@ -135,6 +140,8 @@ impl Journal {
         Ok((j, s))
     }
     pub fn append(&mut self, state: &State) -> Result<()> {
+        #[cfg(test)]
+        drill::point();
         let data = serde_json::to_string(state).map_err(|_| Failure::Journal)?;
         let hash = digest(format!("{}\n{data}", self.tip).as_bytes());
         let tx = self.db.transaction().map_err(|_| Failure::Journal)?;
@@ -156,6 +163,8 @@ impl Journal {
         .map_err(|_| Failure::Journal)?;
         tx.commit().map_err(|_| Failure::Journal)?;
         self.tip = hash;
+        #[cfg(test)]
+        drill::point();
         Ok(())
     }
 }

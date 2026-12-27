@@ -12,6 +12,7 @@ pub mod postgres;
 pub mod protections;
 pub use protections::{ProtectionDir, ProtectionDirs};
 mod restore_check;
+pub(crate) mod return_check;
 pub use engine::*;
 pub use evidence::*;
 mod plan;
@@ -45,6 +46,7 @@ pub enum Failure {
     Ledger,
     ProtectionUnavailable,
     Health,
+    GrantUncertain,
 }
 pub(crate) fn now() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
