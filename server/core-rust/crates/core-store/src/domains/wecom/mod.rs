@@ -184,6 +184,29 @@ impl PgWrite {
         key: &WorkspaceCipher,
         chat: &Services,
     ) -> Result<Value> {
+        self.change_settings(op, id, d, key, Some(chat)).await
+    }
+    /// Pausing an existing receiver is a local, version-checked update.
+    /// It must remain possible without acquiring a new registry lease.
+    pub async fn wecom_disable(
+        &mut self,
+        id: &str,
+        d: &Value,
+        key: &WorkspaceCipher,
+    ) -> Result<Value> {
+        if d["enabled"] != false {
+            return Err(invalid("启用状态无效"));
+        }
+        self.change_settings("toggle", id, d, key, None).await
+    }
+    async fn change_settings(
+        &mut self,
+        op: &str,
+        id: &str,
+        d: &Value,
+        key: &WorkspaceCipher,
+        chat: Option<&Services>,
+    ) -> Result<Value> {
         self.lock_workflow().await?;
         let new = op == "save" && d["id"].is_null();
         let app = if new {
@@ -202,6 +225,7 @@ impl PgWrite {
         };
         match op {
             "save" => {
+                let chat = chat.ok_or(CoreError::MissingService)?;
                 let field = |k: &str, prev: &str| if d[k].is_null() { &app[prev] } else { &d[k] };
                 let bot = text(field("botId", "bot_id"), 100)?;
                 if one!(self,"SELECT to_jsonb(id) FROM app.bots WHERE wid=$1 AND id=$2 AND workspace_id='personal' AND owner_user_id='local-owner' AND status='active' FOR SHARE",bot).is_none() || chat.external(self,bot).await?{return Err(invalid("助手不存在"))}

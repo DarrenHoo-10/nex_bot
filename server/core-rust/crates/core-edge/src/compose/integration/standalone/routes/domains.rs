@@ -59,6 +59,29 @@ impl Pair<'_> {
     ) {
         self.speech(user).await;
         self.devices(user, db, wid).await;
+        let view = &[
+            "/apps/0/id",
+            "/apps/0/name",
+            "/apps/0/enabled",
+            "/apps/0/version",
+            "/apps/0/ownerBound",
+        ];
+        self.fields(user, "GET", "/api/wecom", Value::Null, 200, view)
+            .await;
+        let change = json!({"id":"local-wecom","version":1,"enabled":false});
+        self.fields(
+            user,
+            "POST",
+            "/api/wecom/toggle",
+            change.clone(),
+            200,
+            &["/ok"],
+        )
+        .await;
+        self.fields(user, "POST", "/api/wecom/toggle", change, 400, &["/error"])
+            .await;
+        self.fields(user, "GET", "/api/wecom", Value::Null, 200, view)
+            .await;
         self.fields(
             user,
             "GET",

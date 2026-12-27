@@ -235,7 +235,6 @@ impl Programs {
             ("GET", "/api/memory/items"),
             ("GET", "/api/memory/library/book"),
             ("GET", "/api/feishu/accounts"),
-            ("GET", "/api/wecom"),
             ("GET", "/api/jobs/detail"),
             ("GET", "/api/routines/occurrence"),
         ] {
@@ -246,6 +245,7 @@ impl Programs {
         pair.compare("GET", "/api/cli-agents/accounts", owner, 400)
             .await;
         pair.compare("GET", "/api/finance/models", owner, 404).await;
+        pair.compare("GET", "/api/wecom", owner, 200).await;
         // Use a paired, local-only Bot on the old server. The G fixture has
         // a matching resource grant. D22 itself is not installed on W yet.
         let ext = (peer.external.as_str(), "fixture-ext");

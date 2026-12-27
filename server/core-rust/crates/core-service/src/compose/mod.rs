@@ -10,6 +10,7 @@ mod cli;
 mod devices;
 #[cfg(all(test, feature = "compose-fixtures"))]
 mod restart;
+mod wecom;
 use crate::{
     domains::{
         self,
@@ -181,7 +182,7 @@ fn unavailable() -> http::UnavailableRoutes {
         (vault::ROUTES, "D16 vault"),
         (connectors::ROUTES, "D17 connectors"),
         (finance::ROUTES, "D21 finance / Stock"),
-        (wecom::ROUTES, "D20 wecom / D07 D08"),
+        (domains::wecom::ROUTES, "D20 wecom / D07 D08"),
         (external_bots::ROUTES, "D22 external_bots"),
         (teams::ROUTES, "D23 teams / D25 cli_sessions"),
         (
@@ -194,6 +195,7 @@ fn unavailable() -> http::UnavailableRoutes {
         }
     }
     for path in [
+        "/api/wecom",
         "/api/agents/finance",
         "/api/finance/models",
         "/api/finance/aliases",
@@ -210,6 +212,7 @@ fn unavailable() -> http::UnavailableRoutes {
         map.remove(&(Method::GET, path));
     }
     map.remove(&(Method::POST, "/api/todos/daily-panel"));
+    map.remove(&(Method::POST, "/api/wecom/toggle"));
     // Only directory reads, limits, image selection and the operator
     // confirmation path are independent of D08 audit / D25 summaries.
     for path in [
@@ -387,6 +390,7 @@ async fn compose(
     let routes: Vec<_> = domains::REGISTRY
         .iter()
         .flat_map(|rs| rs.iter().copied())
+        .map(wecom::local)
         .map(|route| {
             if domains::teams::ROUTES
                 .iter()

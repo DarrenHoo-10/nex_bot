@@ -24,6 +24,8 @@ impl Peer {
     ) {
         if !self.external.is_empty() {
             db.seed(&db.other,ctx,fence,"INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name) VALUES(app.current_wid(),'team','personal','local-owner','active','Team fixture');
+                INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,name,kind,transport,url,created_at) VALUES(app.current_wid(),'local-wecom','personal','local-owner','Local','wecom','http','https://example.invalid',1);
+                INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,name,bot_id,connection,created_at) VALUES(app.current_wid(),'local-wecom','offline','unused','Local','team','idle',1);
                 INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at) VALUES
                 (app.current_wid(),'approve','team','dev:pi:approve','Offline','needs_user',1,1,1),
                 (app.current_wid(),'cancel','team','dev:pi:cancel','Offline','running',1,1,1)").await;
