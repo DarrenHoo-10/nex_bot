@@ -375,6 +375,15 @@ pub fn validate_cli_tool_args(action: &str, args: &Value) -> Result<()> {
                 check_key()?;
             }
         }
+        "cli.read" => {
+            check_key()?;
+            if args.get("before").is_some_and(|v| {
+                v.as_str()
+                    .is_none_or(|s| s.is_empty() || s.encode_utf16().count() > 200)
+            }) {
+                return Err(invalid("before 无效"));
+            }
+        }
         "cli.start" => {
             if present("team") && !args["team"].is_boolean() {
                 return Err(invalid("team 须为布尔值"));

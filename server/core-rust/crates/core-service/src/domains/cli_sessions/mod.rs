@@ -249,6 +249,22 @@ impl Hub {
             .set(Arc::downgrade(g))
             .map_err(|_| CoreError::Conflict)
     }
+    /// The broker authorizes one key before and after this read. Do not
+    /// forward caller-supplied views, segment selectors or alternate keys.
+    #[cfg(feature = "local-compose")]
+    pub(crate) async fn bot_items(
+        &self,
+        key: &str,
+        before: Option<&str>,
+        call: &Call,
+    ) -> Result<Value> {
+        let mut query = json!({"key":key});
+        if let Some(before) = before {
+            query["before"] = json!(before);
+        }
+        self.native_items(&self.0.job, query, call).await
+    }
+
     #[allow(dead_code)]
     pub(crate) fn live_link(&self, device: &str) -> Result<Option<LiveLink>> {
         Ok(self.links()?.get(device).map(|l| LiveLink {

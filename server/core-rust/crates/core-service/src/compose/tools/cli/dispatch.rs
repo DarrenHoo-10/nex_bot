@@ -34,7 +34,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-fn ok_dispatch(call_id: &str, result: Value) -> Dispatch {
+pub(super) fn ok_dispatch(call_id: &str, result: Value) -> Dispatch {
     Dispatch::Delivered(ToolResult {
         call_id: call_id.to_owned(),
         outcome: ToolOutcome::Succeeded,
@@ -56,7 +56,7 @@ fn err_dispatch(call_id: &str, message: impl Into<String>, code: Option<&str>) -
     })
 }
 
-fn error_to_dispatch(call_id: &str, err: CoreError) -> Dispatch {
+pub(super) fn error_to_dispatch(call_id: &str, err: CoreError) -> Dispatch {
     match err {
         CoreError::UnknownEffect => Dispatch::Unknown,
         CoreError::Cli {
@@ -397,10 +397,12 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
             reasons.push(e.public().message);
             continue;
         }
-        let source_key = if cand.is_fallback {
-            format!("bot:start:{}:fb", op.call_id)
+        let primary = format!("bot:start:{}", op.call_id);
+        let fallback = format!("{primary}:fb");
+        let (source_key, other) = if cand.is_fallback {
+            (&fallback, &primary)
         } else {
-            format!("bot:start:{}", op.call_id)
+            (&primary, &fallback)
         };
         let actor = format!("bot:{}", info.bot_id);
         let timeout_ms: i64 = 30_000;
@@ -433,8 +435,19 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
         {
             return Ok(error_to_dispatch(&op.call_id, e));
         }
+        // The same call can re-enter with a different live device set.
+        // Check both attempts under the reservation lock before issuing either.
+        match tx.cli_receipt(other, None, &services.cipher).await {
+            Ok(None) => {}
+            Err(CoreError::Cli { code, .. }) if code != CliErrorCode::Unknown => {}
+            Ok(Some(_)) if !cand.is_fallback && candidates.len() > 1 => {
+                reasons.push("已使用备选设备".into());
+                continue;
+            }
+            _ => return Ok(Dispatch::Unknown),
+        }
         let req = CliOp {
-            source: &source_key,
+            source: source_key,
             device,
             actor: &actor,
             op: "start",
@@ -446,7 +459,17 @@ pub(super) async fn start(services: &Services, op: &Operation, call: &Call) -> R
         let reservation = match tx.cli_reserve(&req, &services.cipher).await {
             Ok(r) => r,
             Err(e) => {
-                if !cand.is_fallback && candidates.len() > 1 && e != CoreError::UnknownEffect {
+                if !cand.is_fallback
+                    && candidates.len() > 1
+                    && !matches!(
+                        e,
+                        CoreError::UnknownEffect
+                            | CoreError::Cli {
+                                code: CliErrorCode::Unknown,
+                                ..
+                            }
+                    )
+                {
                     reasons.push(e.public().message);
                     continue;
                 }

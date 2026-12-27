@@ -18,10 +18,8 @@ use core_wire::runner::v1::{ToolOutcome, ToolResult};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
-/// Stub matching codex-30's `Gateway::cli_send_confirmed` (`a290962db`).
-/// `Ok(())` confirms `sink.send` + flush on `socket`; `Err(CoreError::UnknownEffect)`
-/// means the writer started and delivery is uncertain; every other error guarantees
-/// the frame never reached the sink.
+/// A completed send means the original socket flushed the frame.
+/// UnknownEffect must not trigger fallback or a second send.
 pub trait ConfirmedCliSender: Send + Sync {
     fn cli_send_confirmed<'a>(
         &'a self,
@@ -31,15 +29,17 @@ pub trait ConfirmedCliSender: Send + Sync {
     ) -> Pending<'a, ()>;
 }
 
-pub(super) struct PendingCliSender;
-impl ConfirmedCliSender for PendingCliSender {
+impl ConfirmedCliSender for std::sync::Weak<domains::devices::Gateway> {
     fn cli_send_confirmed<'a>(
         &'a self,
-        _: &'a str,
-        _: Uuid,
-        _: axum::extract::ws::Message,
+        id: &'a str,
+        socket: Uuid,
+        frame: axum::extract::ws::Message,
     ) -> Pending<'a, ()> {
-        Box::pin(async { Err(missing("D04 cli_send_confirmed (codex-30)")) })
+        Box::pin(async move {
+            let gateway = self.upgrade().ok_or(CoreError::StaleFence)?;
+            gateway.cli_send_confirmed(id, socket, frame).await
+        })
     }
 }
 

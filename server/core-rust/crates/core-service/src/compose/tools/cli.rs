@@ -1,6 +1,6 @@
 //! Assistant broker handlers for `cli.*`:
 //! - `cli.status`, `cli.list`: transactional `LocalWith` handlers using D23/D13 scope + live `Hub` snapshot.
-//! - `cli.read`: named gap pending codex-35 (`feat/core-rust-cli-turns`).
+//! - cli.read: one scoped D25 transcript page with a post-read ownership check.
 //! - `cli.start`, `cli.send`, `cli.review`, `cli.approve`, `cli.interrupt`:
 //!   `Remote` handlers wired to D23/D25 and `ConfirmedCliSender::cli_send_confirmed`.
 use super::*;
@@ -8,6 +8,7 @@ use core_domain::domains::{sync_push::now_ms, teams::Snapshot};
 
 mod args;
 mod dispatch;
+mod read;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -15,7 +16,7 @@ mod tests;
 pub(super) const ENTRIES: &[Entry] = &[
     local_with("cli.status", Task, Direct, handle_status),
     local_with("cli.list", Task, Direct, handle_list),
-    pending("cli.read", "codex-35 (feat/core-rust-cli-turns)"),
+    remote("cli.read", Task, Direct, read::handle),
     remote("cli.start", Task, Direct, handle_start),
     remote("cli.send", Task, Direct, handle_send_or_review),
     remote("cli.review", Task, Direct, handle_send_or_review),

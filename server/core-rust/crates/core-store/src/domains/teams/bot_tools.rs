@@ -97,7 +97,7 @@ impl PgWrite {
 
     async fn bot_is_external_task(&mut self, task: &str, conversation: &str) -> Result<bool> {
         sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT FROM app.chat_external WHERE wid=app.current_wid() AND conversation_id=$2)
+            "SELECT EXISTS(SELECT FROM app.chat_external WHERE conversation_id=$2)
              OR EXISTS(SELECT FROM app.personal_feishu_messages WHERE wid=app.current_wid() AND task_id=$1)
              OR EXISTS(SELECT FROM app.personal_wecom_task_origins WHERE wid=app.current_wid() AND task_id=$1)
              OR EXISTS(SELECT FROM app.tasks t WHERE t.wid=app.current_wid() AND t.id=$1 AND t.authorized_session_id='external-bot')

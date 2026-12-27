@@ -527,7 +527,9 @@ async fn compose(
                 .as_ref()
                 .clone(),
             bots: state.service()?,
-            cli_sender: Arc::new(tools::PendingCliSender),
+            cli_sender: Arc::new(Arc::downgrade(
+                &state.service::<domains::devices::Gateway>()?,
+            )),
         })?;
     // D23/D24/D25 replace legacy placeholders. Preserve the same-site gate
     // before both their handlers and named dependency errors.

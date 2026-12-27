@@ -25,7 +25,6 @@ use core_store::{
         PgStore, PgWrite,
         fixture::{Database, call, isolated},
     },
-    test_support::workspace,
 };
 use core_wire::runner::v1::ToolOutcome;
 use serde_json::{Value, json};
@@ -179,13 +178,23 @@ struct Harness {
 impl Harness {
     async fn new(db: Database) -> Self {
         let store = db.store().await;
-        let (job, _) = workspace(db.wid, 1);
+        let job = crate::compose::job_context(&WorkspaceAuth {
+            store: store.clone(),
+            wid: db.wid,
+            epoch: 1,
+            incoming: Key::new(&[1; 32]).unwrap(),
+            outgoing: Key::new(&[2; 32]).unwrap(),
+            endpoint: EdgeEndpoint::Loopback(SocketAddr::from(([127, 0, 0, 1], 1))),
+        })
+        .await
+        .unwrap();
         let fence = job.claim(&store, &call()).await.unwrap();
         db.seed(
             &store,
             &job,
             &fence,
-            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+             INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active')",
         )
         .await;
         let cipher = Arc::new(WorkspaceCipher::from_root(&[9; 32], None).unwrap());
@@ -231,7 +240,7 @@ impl Harness {
             &format!(
                 "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
                  VALUES
-                   (app.current_wid(),'dev-1','personal','local-owner','Mac Studio','darwin','1','bound','[]',1,1,'{socket}'),
+                   (app.current_wid(),'dev-1','personal','local-owner','Mac Studio','macos','1','bound','[]',1,1,'{socket}'),
                    (app.current_wid(),'dev-2','personal','local-owner','Offline PC','windows','1','bound','[]',2,1,NULL)"
             ),
         )
@@ -259,12 +268,12 @@ impl Harness {
 
     async fn seed_bot(&self, bot: &str, name: &str, main_conv: &str) {
         self.seed(&format!(
-            "INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,instructions,status,version,created_at,updated_at)
-             VALUES(app.current_wid(),'{bot}','personal','local-owner','{name}','inst','active',1,1,1);
-             INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,version,updated_at)
-             VALUES(app.current_wid(),'{bot}','personal','local-owner','{{\"inheritDefaults\":true}}',1,1);
-             INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at,updated_at)
-             VALUES(app.current_wid(),'{main_conv}','personal','local-owner','{bot}','Main','open',1,1);
+            "INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,name,instructions,status,version,created_at)
+             VALUES(app.current_wid(),'{bot}','personal','local-owner','{name}','inst','active',1,1);
+             INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,version,approval_mode)
+             VALUES(app.current_wid(),'{bot}','personal','local-owner','{{\"inheritDefaults\":true}}',1,'ask');
+             INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at)
+             VALUES(app.current_wid(),'{main_conv}','personal','local-owner','{bot}','Main','open',1);
              INSERT INTO app.assistant_conversations(wid,bot_id,conversation_id)
              VALUES(app.current_wid(),'{bot}','{main_conv}');"
         ))
@@ -318,11 +327,11 @@ impl Harness {
             "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,version,workspace_id,initiated_by_session_id,authorized_session_id,objective)
              VALUES(app.current_wid(),'{task}','{bot}','local-owner','{conv}','running',1,1,9999999999999,1,'personal','{session}','{session}','demo objective')
              ON CONFLICT(wid,id) DO NOTHING;
-             INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,status,created_at,updated_at)
-             VALUES(app.current_wid(),'{rt_id}','personal','local-owner','{conv}','{bot}','active',1,1)
+             INSERT INTO app.runtime_sessions(wid,id,workspace_id,owner_user_id,conversation_id,bot_id,storage_key,sdk_version,format_version,status,created_at)
+             VALUES(app.current_wid(),'{rt_id}','personal','local-owner','{conv}','{bot}','storage-{task}','1','1','active',1)
              ON CONFLICT(wid,id) DO NOTHING;
-             INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,status,started_at)
-             VALUES(app.current_wid(),'{run_id}','{task}','personal','local-owner','{conv}','{bot}','{rt_id}',1,'active',1)
+             INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+             VALUES(app.current_wid(),'{run_id}','{task}','personal','local-owner','{conv}','{bot}','{rt_id}',1,'worker','conn',1,'model','active',1)
              ON CONFLICT(wid,id) DO NOTHING;
              {link_sql}
              INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,authorization_snapshot_json,created_at)
@@ -391,22 +400,22 @@ impl Harness {
         conv: &str,
     ) {
         self.seed(&format!(
-            "INSERT INTO app.native_groups(wid,id,name,lead_bot_id,admin_bot_id,rules_json,archived,version,created_at,updated_at)
-             VALUES(app.current_wid(),'{group}','Group {group}','{lead}','{lead}','{{}}',0,1,1,1) ON CONFLICT DO NOTHING;
-             INSERT INTO app.group_members(wid,group_id,bot_id,position,joined_at)
-             VALUES(app.current_wid(),'{group}','{lead}',0,1),(app.current_wid(),'{group}','{member}',1,1) ON CONFLICT DO NOTHING;
-             INSERT INTO app.group_roots(wid,id,group_id,stopped,created_at)
-             VALUES(app.current_wid(),'{root}','{group}',0,1) ON CONFLICT DO NOTHING;
-             INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,route,created_at)
-             VALUES(app.current_wid(),'{msg}','{group}','{root}',NULL,'owner','go','[]','explicit',1) ON CONFLICT DO NOTHING;
-             INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at,updated_at)
-             VALUES(app.current_wid(),'{conv}','personal','local-owner','{bot}','GroupConv','open',1,1) ON CONFLICT DO NOTHING;
+            "INSERT INTO app.native_groups(wid,id,name,lead_bot_id,rules,archived,version,read_seq,updated_at)
+             VALUES(app.current_wid(),'{group}','Group {group}','{lead}','{{}}',0,1,0,1) ON CONFLICT DO NOTHING;
+             INSERT INTO app.group_members(wid,group_id,bot_id,position,manager)
+             VALUES(app.current_wid(),'{group}','{lead}',0,1),(app.current_wid(),'{group}','{member}',1,0) ON CONFLICT DO NOTHING;
+             INSERT INTO app.group_roots(wid,id,used,stopped,session_id,fallback_used)
+             VALUES(app.current_wid(),'{root}',1,0,'owner-sess',0) ON CONFLICT DO NOTHING;
+             INSERT INTO app.group_messages(wid,id,group_id,root_id,sender_id,author,content,mentions,route,created_at,note,return_pending)
+             VALUES(app.current_wid(),'{msg}','{group}','{root}',NULL,'owner','go','[]','explicit',1,'',0) ON CONFLICT DO NOTHING;
+             INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at)
+             VALUES(app.current_wid(),'{conv}','personal','local-owner','{bot}','GroupConv','open',1) ON CONFLICT DO NOTHING;
              INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,run_generation,created_at,deadline_at,version,workspace_id,initiated_by_session_id,authorized_session_id,objective)
              VALUES(app.current_wid(),'{task}','{bot}','local-owner','{conv}','running',1,1,9999999999999,1,'personal','owner-sess','owner-sess','group task') ON CONFLICT DO NOTHING;
              INSERT INTO app.group_task_origins(wid,task_id,group_id,root_id,execution)
              VALUES(app.current_wid(),'{task}','{group}','{root}',1) ON CONFLICT DO NOTHING;
-             INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,task_id,attempt,detail,created_at,updated_at)
-             VALUES(app.current_wid(),'{delivery}','{group}','{root}','{msg}','{bot}','reply','running','{task}',1,'',1,1) ON CONFLICT DO NOTHING;"
+             INSERT INTO app.group_deliveries(wid,id,group_id,root_id,message_id,bot_id,stage,status,task_id,attempt,detail,external_unread)
+             VALUES(app.current_wid(),'{delivery}','{group}','{root}','{msg}','{bot}','reply','running','{task}',1,'',0) ON CONFLICT DO NOTHING;"
         ))
         .await;
     }
@@ -440,13 +449,41 @@ impl Harness {
 }
 
 #[tokio::test]
-async fn cli_read_preserves_named_gap() {
-    let reg = Registry::new().unwrap();
-    let rule = reg.rule("cli.read").unwrap();
-    assert_eq!(
-        rule.gate,
-        ToolGate::Missing("codex-35 (feat/core-rust-cli-turns)")
-    );
+async fn cli_read_uses_only_the_scoped_page_and_strips_private_context() {
+    use core_domain::domains::devices::Cli;
+    isolated(|db|async move {
+        let h=Harness::new(db).await;
+        h.seed_bot("bot-a","Alpha","conv-a").await;
+        h.seed_bot("bot-b","Beta","conv-b").await;
+        h.seed_group("grp-a","bot-a","bot-b","root-a","msg-a","del-a","group-task","bot-a","group-conv").await;
+        let key="dev-1:pi:team";
+        h.seed_sessions(json!([
+            {"engine":"pi","nativeId":"team","cwd":"/repo","configDir":"","state":"idle","title":"Team","lastActivityAt":500}
+        ]),HashMap::new()).await;
+        h.hub.offline("dev-1",h.socket);
+        let fence=h.job.claim(&h.store,&call()).await.unwrap();
+        let mut tx=h.store.write(&h.job,&fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.bind_group_session(key,"grp-a").await.unwrap();
+        let history=json!({"epoch":1,"items":[
+            {"id":"a","kind":"user","ts":1,"seq":1,"text":"<pasted_content id=\"one\"><nexbot-memory-context>private</nexbot-memory-context>question</pasted_content id=\"one\">"},
+            {"id":"b","kind":"thinking","ts":2,"seq":2,"text":"private thought"},
+            {"id":"c","kind":"assistant","ts":3,"seq":3,"text":"answer","metadata":"private"},
+            {"id":"d","kind":"assistant","ts":4,"seq":4,"text":"after cursor"}
+        ]});
+        assert!(tx.cli_history(key,&history,&h.cipher).await.unwrap());
+        tx.commit().await.unwrap();
+        let args=json!({"action":"cli.read","key":key,"before":"d"});
+        let owner=h.seed_task_and_call("bot-a","conv-a","private-task","owner-sess","denied","cli.read",&args,Some("owner")).await;
+        let group=h.seed_task_and_call("bot-a","group-conv","group-task","owner-sess","allowed","cli.read",&args,None).await;
+        assert_eq!(h.registry.rule("cli.read").unwrap().gate,ToolGate::Direct);
+        let Dispatch::Delivered(denied)=h.registry.dispatch(&owner,&call()).await.unwrap() else {panic!()};
+        assert_eq!(denied.outcome,ToolOutcome::Failed);
+        assert!(!denied.result.to_string().contains("question"));
+        let Dispatch::Delivered(page)=h.registry.dispatch(&group,&call()).await.unwrap() else {panic!()};
+        assert_eq!(page.result,json!({"items":[{"id":"a","kind":"user","text":"question"},
+            {"id":"c","kind":"assistant","text":"answer"}],"more":false}));
+    }).await
 }
 
 #[tokio::test]
@@ -532,18 +569,19 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
 
         // Finance session is forbidden.
         h.seed(
-            "INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,config_json,tools_json,enabled,version,created_at,updated_at)
-             VALUES(app.current_wid(),'conn-f','personal','local-owner','stock-finance','Stock','{}','[]',1,1,1,1);
-             INSERT INTO app.stock_finance_bindings(wid,instance_id,grant_id,connector_id,bot_id,core_id,created_at,updated_at)
-             VALUES(app.current_wid(),'inst-1','grant-1','conn-f','bot-a','core-ws',1,1);
-             INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease,history_active,created_at)
-             VALUES(app.current_wid(),'fin-sess','inst-1','grant-1','lease-1',true,1);",
+            "INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,url,transport,created_at)
+             VALUES(app.current_wid(),'conn-f','personal','local-owner','stock-finance','Stock','https://fixture.invalid','http',1);
+             INSERT INTO app.stock_finance_bindings(wid,instance_id,grant_id,connector_id,issuer,subject,lease,expires_at)
+             VALUES(app.current_wid(),'inst-1','grant-1','conn-f','test','owner','lease-1',9999999999999);
+             INSERT INTO app.stock_finance_sessions(wid,session_id,instance_id,grant_id,lease,history_active)
+             VALUES(app.current_wid(),'fin-sess','inst-1','grant-1','lease-1',true);",
         )
         .await;
+        h.seed_bot("bot-fin", "Finance", "conv-fin").await;
         let fin_op = h
             .seed_task_and_call(
-                "bot-a",
-                "conv-a",
+                "bot-fin",
+                "conv-fin",
                 "task-fin",
                 "fin-sess",
                 "call-list-fin",
@@ -553,7 +591,7 @@ async fn cli_list_enforces_private_vs_group_and_finance_ownership() {
             )
             .await;
         assert_eq!(
-            h.run_local("bot-a", "conv-a", "fin-sess", &fin_op).await.unwrap_err(),
+            h.run_local("bot-fin", "conv-fin", "fin-sess", &fin_op).await.unwrap_err(),
             CoreError::Forbidden
         );
     })
@@ -577,8 +615,8 @@ async fn cli_status_enforces_ownership_cross_check_and_redaction() {
         .await;
         h.seed_group("grp-1", "bot-a", "bot-b", "root-1", "msg-1", "del-1", "task-g", "bot-a", "conv-g").await;
         h.seed(
-            "INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at,updated_at)
-             VALUES(app.current_wid(),'conv-topic','personal','local-owner','bot-a','Topic','open',1,1);
+            "INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at)
+             VALUES(app.current_wid(),'conv-topic','personal','local-owner','bot-a','Topic','open',1);
              INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
              VALUES(app.current_wid(),'conv-topic','bot-a','private','{}',1);
              INSERT INTO app.group_cli_sessions(wid,session_key,group_id)
@@ -587,7 +625,7 @@ async fn cli_status_enforces_ownership_cross_check_and_redaction() {
              VALUES
                (app.current_wid(),'d-main','bot-a','dev-1:pi:s1','conv-a','密钥 sk-abcdefghijklmnopqrst1234','running',100,100,200),
                (app.current_wid(),'d-topic','bot-a','dev-1:pi:s2','conv-topic','话题任务','running',100,100,300),
-               (app.current_wid(),'d-other','bot-b','dev-1:pi:s1','conv-b','别人的任务','running',100,100,400);
+               (app.current_wid(),'d-other','bot-b','dev-1:pi:other','conv-b','别人的任务','running',100,100,400);
              INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,conversation_id,group_id,group_root_id,group_message_id,title,status,sent_at,created_at,updated_at)
              VALUES(app.current_wid(),'d-grp','bot-a','dev-1:pi:sg','conv-g','grp-1','root-1','msg-1','群任务','running',100,100,500);",
         )
@@ -655,7 +693,7 @@ async fn cli_start_confirmed_fallback_unknown_and_group_binding() {
         let Dispatch::Delivered(res) = h.registry.dispatch(&op1, &call()).await.unwrap() else {
             panic!("expected delivered");
         };
-        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["started"], true);
         assert_eq!(res.result["key"], "dev-1:pi:fb1");
         assert_eq!(res.result["usedFallback"], true);
@@ -669,6 +707,10 @@ async fn cli_start_confirmed_fallback_unknown_and_group_binding() {
         let d2 = h.registry.dispatch(&op2, &call()).await.unwrap();
         assert!(matches!(d2, Dispatch::Unknown));
         assert_eq!(h.sender.frames().len(), 3); // strictly no fallback attempt
+        // Even if only the fallback is now online, replay cannot resend.
+        h.seed("UPDATE app.cli_dispatch_defaults SET settings_json=replace(settings_json,'\"deviceId\":\"dev-1\",\"engine\":\"claude\"','\"deviceId\":\"offline\",\"engine\":\"claude\"')").await;
+        assert!(matches!(h.registry.dispatch(&op2, &call()).await.unwrap(), Dispatch::Unknown));
+        assert_eq!(h.sender.frames().len(), 3);
 
         // 3. Group lead cli.start binds app.group_cli_sessions; team=true is blocked in groups.
         h.seed_group("grp-s", "bot-a", "bot-b", "root-s", "msg-s", "del-s", "task-gs", "bot-a", "conv-gs").await;
@@ -690,7 +732,7 @@ async fn cli_start_confirmed_fallback_unknown_and_group_binding() {
         let Dispatch::Delivered(res) = h.registry.dispatch(&op_grp, &call()).await.unwrap() else {
             panic!("expected delivered");
         };
-        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["key"], "dev-1:pi:grpnew");
         // Verify private cli.list cannot see the group-bound session.
         let list_op = h
@@ -737,7 +779,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         let Dispatch::Delivered(res) = h.registry.dispatch(&send_op, &call()).await.unwrap() else {
             panic!("expected delivered");
         };
-        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["sent"], true);
         let dispatch_id = res.result["dispatchId"].as_str().unwrap().to_owned();
 
@@ -795,7 +837,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         let Dispatch::Delivered(res) = h.registry.dispatch(&ok_approve, &call()).await.unwrap() else {
             panic!("expected delivered");
         };
-        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["approved"], true);
 
         let esc_approve = h
@@ -813,7 +855,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         let Dispatch::Delivered(res) = h.registry.dispatch(&esc_approve, &call()).await.unwrap() else {
             panic!("expected delivered");
         };
-        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["escalated"], true);
 
         // 3. cli.review: rework sends via cli_send_confirmed; accepted closes dispatch.
@@ -840,7 +882,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         let Dispatch::Delivered(res) = h.registry.dispatch(&rework_op, &call()).await.unwrap() else {
             panic!("expected delivered");
         };
-        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["reworks"], 1);
 
         h.seed(&format!(
@@ -862,7 +904,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         let Dispatch::Delivered(res) = h.registry.dispatch(&accept_op, &call()).await.unwrap() else {
             panic!("expected delivered");
         };
-        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["status"], "accepted");
 
         // 4. cli.send with UnknownEffect marks send_uncertain=true and blocks resend.
@@ -967,7 +1009,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
         let Dispatch::Delivered(res) = h.registry.dispatch(&int_op, &call()).await.unwrap() else {
             panic!("expected delivered");
         };
-        assert_eq!(res.outcome, ToolOutcome::Succeeded);
+        assert_eq!(res.outcome, ToolOutcome::Succeeded, "{}", res.result);
         assert_eq!(res.result["interrupted"], true);
 
         h.sender.push(SendBehavior::Unknown);
