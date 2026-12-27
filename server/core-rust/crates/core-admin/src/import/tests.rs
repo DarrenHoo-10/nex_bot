@@ -1911,15 +1911,20 @@ fn every_column_of_the_old_schema_is_declared() {
         let rows = rows.query_map([arg], |r| r.get(0)).unwrap();
         rows.collect::<rusqlite::Result<_>>().unwrap()
     };
-    let mut maps: Vec<Mapping> = catalog::DOMAINS
-        .iter()
-        .filter(|(_, maps)| {
-            !std::ptr::eq(*maps, crate::mapping::conversations::sessions::PROJECTIONS)
-        })
-        .flat_map(|(_, maps)| maps.iter().copied())
-        .collect();
+    // The public data and the workspace open the same file in two plans.
+    let (mut public, mut workspace) = (vec![], vec![]);
+    for &(domain, maps) in catalog::DOMAINS {
+        if std::ptr::eq(maps, crate::mapping::conversations::sessions::PROJECTIONS) {
+            continue;
+        }
+        if domain == "D18" || std::ptr::eq(maps, crate::mapping::identity::TABLES) {
+            public.extend_from_slice(maps);
+        } else {
+            workspace.extend_from_slice(maps);
+        }
+    }
     let mut wrong = vec![];
-    for m in maps.iter().filter(|m| !m.omitted()) {
+    for m in public.iter().chain(&workspace).filter(|m| !m.omitted()) {
         let columns = sources("SELECT name FROM pragma_table_xinfo(?)", m.source);
         let inputs: BTreeSet<_> = m.inputs().into_iter().map(str::to_owned).collect();
         for c in columns
@@ -1931,7 +1936,7 @@ fn every_column_of_the_old_schema_is_declared() {
     }
     assert!(wrong.is_empty(), "undeclared or unknown columns: {wrong:?}");
     // The memory domain (D27) is the only one not merged yet.
-    let known: BTreeSet<_> = maps.iter().map(|m| m.source).collect();
+    let known: BTreeSet<_> = public.iter().chain(&workspace).map(|m| m.source).collect();
     let tables = sources(
         "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE ?",
         "sqlite_%",
@@ -1949,16 +1954,15 @@ fn every_column_of_the_old_schema_is_declared() {
                 .contains(&table.as_str()),
             "table {table} belongs to no domain"
         );
-        maps.push(Mapping::omit(
-            table.clone().leak(),
-            if table.contains("search") {
-                Disposition::Rebuild
-            } else {
-                Disposition::Skip
-            },
-        ));
     }
-    drop(source::Source::open(&db.0, &maps).expect("the whole old schema opens"));
+    for (name, mut maps) in [("public", public), ("workspace", workspace)] {
+        let own: BTreeSet<_> = maps.iter().map(|m| m.source).collect();
+        let rest = tables.iter().filter(|t| !own.contains(t.as_str()));
+        maps.extend(rest.map(|t| Mapping::omit(t.clone().leak(), Disposition::Rebuild)));
+        if let Err(e) = source::Source::open(&db.0, &maps) {
+            panic!("the {name} plan refuses the old schema: {e:?}");
+        }
+    }
 }
 
 #[tokio::test]

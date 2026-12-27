@@ -192,7 +192,7 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
             }
             db.phase("IMPORTING").await;
 
-            let plan = Plan {
+            let mut plan = Plan {
                 wid: db.wid,
                 version: "routines.4",
                 chunk_size: 1,
@@ -201,7 +201,9 @@ INSERT INTO routine_origins VALUES('r','t');"#).expect("schema");
             };
             crate::import::tests::cross_domain::seed_import_parents(&db, &plan, &path, TABLES)
                 .await;
-            for _ in 0..2 {
+            // The workspace opens below, so the last pass seals the batch.
+            for seal in [false, true] {
+                plan.seal = seal;
                 let report = plan
                     .run(
                         &db.import,
