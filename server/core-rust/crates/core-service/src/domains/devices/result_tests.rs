@@ -486,6 +486,7 @@ async fn editing_during_execution_masks_both_the_new_and_injected_value() {
 #[tokio::test]
 async fn restarting_after_edit_discards_the_unrecoverable_result() {
     isolated(|db| injected_result(db, true, true, false)).await;
+    isolated(|db| injected_result(db, true, true, true)).await;
 }
 
 #[tokio::test]
@@ -608,7 +609,7 @@ async fn injected_result(db: Database, edit: bool, restart: bool, legacy: bool) 
         json!({"text":"[已隐藏]","masked":4})
     };
     // Never include plaintext or a raw result in failure output.
-    assert!(saved == expected.to_string());
+    assert!(serde_json::from_str::<Value>(&saved).is_ok_and(|v| v == expected));
     for table in [
         "device_dispatch",
         "device_calls",
