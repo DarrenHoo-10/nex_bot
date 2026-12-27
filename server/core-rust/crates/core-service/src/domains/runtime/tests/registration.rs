@@ -188,11 +188,15 @@ async fn exhausted_tool_recovers_in_same_epoch_and_accepts_a_late_device_receipt
             failed: false,
         };
         let mut tx = d.tx().await;
-        assert!(
-            bridge()
-                .settle(&mut tx, &proof, &json!({"ok":true}))
-                .await
-                .unwrap()
+        let body = r#"{"ok":true}"#;
+        let digest = core_domain::legacy_digest::hash(body);
+        let masked = devices::MaskedResult {
+            json: body,
+            digest: &digest,
+        };
+        assert_eq!(
+            bridge().settle(&mut tx, &proof, masked).await.unwrap(),
+            devices::Settled::InTool
         );
         tx.commit().await.unwrap();
         let done: bool = sqlx::query_scalar(

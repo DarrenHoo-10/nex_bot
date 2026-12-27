@@ -8,9 +8,8 @@ use core_domain::domains::{
 };
 use std::sync::Arc;
 mod calls;
-mod masking;
-pub use masking::{DeviceMaskPlan, DeviceSettlement, MaskedDeviceResult};
 mod collaboration;
+mod settlement;
 mod wake;
 mod work;
 pub trait DevicePorts: Dependencies<PgWrite> + ToolRecheck<PgRead> {}

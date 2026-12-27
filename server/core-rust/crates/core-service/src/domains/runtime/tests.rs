@@ -832,12 +832,14 @@ async fn approval_restart_device_receipt_and_fenced_duplicate() {
         let op=peer.prepare(&mut tx,"call").await.unwrap();
         assert!(op.running&&op.policy==3);
         let proof=devices::ReceiptProof{id:"call",device:"d",digest:&op.digest,wire_hash:"fixture",failed:false};
-        let masked=peer.masked(&mut tx,"call",json!({"ok":true})).await.unwrap();
-        assert!(peer.settle(&mut tx,&proof,&masked).await.unwrap());
+        let body=r#"{"ok":true}"#;
+        let digest=core_domain::legacy_digest::hash(body);
+        let masked=devices::MaskedResult{json:body,digest:&digest};
+        assert_eq!(peer.settle(&mut tx,&proof,masked).await.unwrap(),devices::Settled::InTool);
         tx.commit().await.unwrap();
         let completion=ToolReceipt{attempt:&attempt,operation:&dispatched,result:&Dispatch::Unknown,mask:&Fake};
         d.store.register_result(&d.ctx,&d.fence,&completion).await.unwrap();
-        assert!(peer.settle(&mut d.tx().await,&proof,&masked).await.is_err());
+        assert!(peer.settle(&mut d.tx().await,&proof,masked).await.is_err());
         assert!(matches!(d.store.read(&d.ctx).await.unwrap().lookup_tool(&second,"call").await.unwrap(),Reply::Result(r) if r.outcome==ToolOutcome::Succeeded));
     }).await;
 }

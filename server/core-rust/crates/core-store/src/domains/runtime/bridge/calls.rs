@@ -78,7 +78,7 @@ impl<A: ToolPolicy> approvals::Runtime<PgWrite> for Bridge<A> {
     }
 }
 
-pub(super) async fn device_attempt(tx: &mut PgWrite, id: &str) -> Result<Attempt> {
+async fn device_attempt(tx: &mut PgWrite, id: &str) -> Result<Attempt> {
     let row:Option<(String,Uuid)>=get!(tx,"SELECT o.effect_key,o.attempt_id FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key
         WHERE c.id=$1 AND c.status='executing' AND c.target_kind='device' AND o.state='sending' AND o.kind=$2 AND o.payload_ref=c.id
         AND o.claim_epoch=$3 FOR UPDATE OF o,c",id,TOOLS,number(tx.fence().epoch())?);
@@ -111,67 +111,13 @@ impl<A: ToolPolicy> devices::Runtime<PgWrite> for Bridge<A> {
             self.device_operation(tx, id, Some(epoch)).await
         })
     }
-    fn masked<'a>(&'a self, tx: &'a mut PgWrite, id: &'a str, result: Value) -> Pending<'a, Value> {
-        Box::pin(async move {
-            let mut value = ToolResult {
-                call_id: id.into(),
-                outcome: ToolOutcome::Succeeded,
-                result,
-                media: vec![],
-            };
-            self.ports.mask_result(tx, id, &mut value).await?;
-            Ok(value.result)
-        })
-    }
     fn settle<'a>(
         &'a self,
         tx: &'a mut PgWrite,
         proof: &'a devices::ReceiptProof<'a>,
-        masked: &'a Value,
-    ) -> Pending<'a, bool> {
-        Box::pin(async move {
-            tx.lock_workflow().await?;
-            let op = tx.operation(proof.id).await?;
-            if op.target != proof.device || op.hash != proof.digest || proof.wire_hash.is_empty() {
-                return Err(CoreError::Forbidden);
-            }
-            let result = ToolResult {
-                call_id: proof.id.into(),
-                outcome: if proof.failed {
-                    ToolOutcome::Failed
-                } else {
-                    ToolOutcome::Succeeded
-                },
-                result: masked.clone(),
-                media: vec![],
-            };
-            let unknown: bool = val!(
-                tx,
-                "SELECT status='unknown' FROM app.tool_calls WHERE id=$1",
-                proof.id
-            );
-            if unknown {
-                tx.resolve_unknown(&op, proof.wire_hash, &result, &*self.ports)
-                    .await?;
-            } else {
-                let attempt = device_attempt(tx, proof.id).await?;
-                tx.record_tool(
-                    &attempt,
-                    &op,
-                    &Dispatch::Delivered(result),
-                    &*self.ports,
-                    registration::ReceiptSource::Device,
-                )
-                .await?;
-            }
-            let equal: bool = val!(
-                tx,
-                "SELECT result_json=$2 FROM app.tool_calls WHERE id=$1",
-                proof.id,
-                masked.to_string()
-            );
-            Ok(equal)
-        })
+        masked: devices::MaskedResult<'a>,
+    ) -> Pending<'a, devices::Settled> {
+        Box::pin(super::settlement::settle(tx, proof, masked))
     }
     fn reviewed<'a>(
         &'a self,
