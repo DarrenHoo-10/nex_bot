@@ -95,6 +95,7 @@ impl Models {
             .build()
             .map_err(|_| fail("无法连接生图服务"))?;
         drop(secret);
+        request.recheck().await?;
         let mut tx = request.write().await?;
         tx.lock_workflow().await?;
         let task = self.links.image_task(&mut tx, operation).await?;
@@ -146,6 +147,20 @@ impl Models {
             mime: image.mime,
             bytes: &image.bytes,
         };
+        if let Err(error) = request.recheck().await {
+            match error {
+                CoreError::Unauthorized | CoreError::Forbidden => {
+                    request
+                        .register(&core_store::domains::models::RevokedImage(&result))
+                        .await?;
+                }
+                CoreError::StaleFence => {}
+                _ => {
+                    request.mark_unsaved(&result).await?;
+                }
+            }
+            return Err(error);
+        }
         let receipt = match request.register(&result).await {
             Ok(receipt) => receipt,
             Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),

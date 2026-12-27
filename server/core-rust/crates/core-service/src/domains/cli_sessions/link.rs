@@ -5,38 +5,106 @@ use core_domain::domains::{
 };
 use tokio::sync::Semaphore;
 
-// Keep approvals off both the history semaphore and the device reader. A
-// resolution must not overtake a creation still waiting on the workflow lock.
+// Construct a fresh future per attempt so large history frames can be
+// borrowed mutably across retries without cloning their contents.
+macro_rules! retry_connected {
+    ($hub:expr,$device:expr,$socket:expr,$until:expr,$work:expr) => {{
+        let until: Option<Instant> = $until;
+        let stop = $hub.0.store.revoked();
+        let mut delay = Duration::from_millis(25);
+        loop {
+            if !$hub.current($device, $socket) || stop.is_cancelled() {
+                break Err(CoreError::Conflict);
+            }
+            match ($work).await {
+                Err(CoreError::Busy | CoreError::Timeout)
+                    if until.is_none_or(|at| Instant::now() < at) =>
+                {
+                    tokio::select! {
+                        _=stop.cancelled()=>break Err(CoreError::Conflict),
+                        _=tokio::time::sleep(delay)=>{}
+                    }
+                    delay = (delay * 2).min(Duration::from_millis(500));
+                }
+                result => break result,
+            }
+        }
+    }};
+}
+
+// Match the device's recent-resolution window. A terminal answer can
+// cancel creation while the worker is still waiting for a database lock.
+#[derive(Default, Clone)]
+struct Resolutions(Arc<Mutex<std::collections::VecDeque<String>>>);
+impl Resolutions {
+    fn remember(&self, id: &str) -> Result<()> {
+        let mut recent = self.0.lock().map_err(|_| CoreError::Internal)?;
+        recent.retain(|v| v != id);
+        recent.push_back(id.to_owned());
+        if recent.len() > 512 {
+            recent.pop_front();
+        }
+        Ok(())
+    }
+    fn contains(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| CoreError::Internal)?
+            .iter()
+            .any(|v| v == id))
+    }
+}
+
+enum Approval {
+    Create(String, Value),
+    Resolve(Value),
+}
 struct Approvals {
-    tx: mpsc::Sender<(String, Value)>,
-    worker: tokio::task::JoinHandle<()>,
+    tx: mpsc::Sender<Approval>,
+    resolved: Resolutions,
+    _worker: tokio::task::JoinHandle<()>,
 }
 
 impl Approvals {
     fn start(hub: Hub, device: String, socket: Uuid) -> Self {
-        let (tx, mut rx) = mpsc::channel::<(String, Value)>(256);
+        let (tx, mut rx) = mpsc::channel(256);
+        let resolved = Resolutions::default();
+        let recent = resolved.clone();
         let worker = tokio::spawn(async move {
-            while let Some((key, frame)) = rx.recv().await {
+            while let Some(work) = rx.recv().await {
                 if !hub.current(&device, socket) {
                     break;
                 }
-                let result = hub
-                    .retry_connected(&device, socket, None, || {
-                        hub.ingest(&device, socket, &key, &frame)
-                    })
-                    .await;
+                let result = match work {
+                    Approval::Create(key, frame) => {
+                        retry_connected!(
+                            hub,
+                            &device,
+                            socket,
+                            None,
+                            hub.create_approval(&device, socket, &key, &frame, &recent)
+                        )
+                    }
+                    Approval::Resolve(frame) => hub.resolve_approval(&device, socket, &frame).await,
+                };
                 if hub.frame_result(result).is_err() {
                     hub.disconnect(&device, socket);
                     break;
                 }
             }
         });
-        Self { tx, worker }
+        Self {
+            tx,
+            resolved,
+            _worker: worker,
+        }
     }
 
+    #[cfg(test)]
     async fn finish(self) -> Result<()> {
         drop(self.tx);
-        self.worker.await.map_err(|_| CoreError::Internal)
+        self._worker.await.map_err(|_| CoreError::Internal)
     }
 }
 
@@ -217,16 +285,14 @@ impl Hub {
             .cloned()
             .collect::<Vec<_>>();
         for key in keys {
-            let page = self
+            let epoch = self
                 .0
                 .store
                 .read(job)
                 .await?
-                .cli_page(&key, None, false, &self.0.cipher)
+                .cli_history_epoch(&key)
                 .await?;
-            if self.current(d, socket) {
-                self.watch_key(&key, page["epoch"].as_i64())?
-            }
+            self.watch_socket(&key, socket, epoch)?;
         }
         let mut frames = IncomingFrames::new(round);
         let stop = self.0.store.revoked();
@@ -519,7 +585,7 @@ impl Hub {
                     let lane = approvals
                         .get_or_insert_with(|| Approvals::start(self.clone(), d.into(), socket));
                     let permit = lane.tx.reserve().await.map_err(|_| CoreError::Internal)?;
-                    permit.send((key, v.take()));
+                    permit.send(Approval::Create(key, v.take()));
                     return Ok(());
                 }
                 if kind == "cli.turn" {
@@ -562,41 +628,21 @@ impl Hub {
                     .send(v.take());
             }
             "cli.request.resolved" => {
-                if let Some(lane) = approvals.take() {
-                    lane.finish().await?;
-                    if !self.current(d, socket) {
-                        return Ok(());
-                    }
-                }
-                if !matches!(
-                    v["by"].as_str(),
-                    Some("terminal" | "gone" | "timeout" | "nexbot")
-                ) {
+                let id = string(v, "id")?;
+                if id.is_empty()
+                    || id.len() > 128
+                    || !matches!(
+                        v["by"].as_str(),
+                        Some("terminal" | "gone" | "timeout" | "nexbot")
+                    )
+                {
                     return Err(CoreError::Invalid);
                 }
-                let fence = job.claim(&self.0.store, &self.call()).await?;
-                let observation = Uuid::new_v4();
-                let (key, origin) = self
-                    .0
-                    .store
-                    .register_result(
-                        job,
-                        &fence,
-                        &ResolvedRequest {
-                            observation,
-                            device: d,
-                            socket,
-                            id: string(v, "id")?,
-                            by: string(v, "by")?,
-                            teams: self.team_receipts(),
-                        },
-                    )
-                    .await?;
-                if origin == observation && self.current(d, socket) {
-                    self.emit(
-                        json!({"type":"request.resolved","key":key,"id":v["id"],"by":v["by"]}),
-                    );
-                }
+                let lane = approvals
+                    .get_or_insert_with(|| Approvals::start(self.clone(), d.into(), socket));
+                lane.resolved.remember(id)?;
+                let permit = lane.tx.reserve().await.map_err(|_| CoreError::Internal)?;
+                permit.send(Approval::Resolve(v.take()));
             }
             "cli.team.call" | "cli.todo.call" | "cli.memory.call" | "cli.kb.call"
             | "cli.secret.call" | "cli.accounts" | "cli.auth" => {
@@ -610,34 +656,6 @@ impl Hub {
             _ => {}
         }
         Ok(())
-    }
-
-    async fn retry_connected<T, F: Future<Output = Result<T>>>(
-        &self,
-        d: &str,
-        socket: Uuid,
-        until: Option<Instant>,
-        mut work: impl FnMut() -> F,
-    ) -> Result<T> {
-        let stop = self.0.store.revoked();
-        let mut delay = Duration::from_millis(25);
-        loop {
-            if !self.current(d, socket) || stop.is_cancelled() {
-                return Err(CoreError::Conflict);
-            }
-            match work().await {
-                Err(CoreError::Busy | CoreError::Timeout)
-                    if until.is_none_or(|at| Instant::now() < at) =>
-                {
-                    tokio::select! {
-                        _=stop.cancelled()=>return Err(CoreError::Conflict),
-                        _=tokio::time::sleep(delay)=>{}
-                    }
-                    delay = (delay * 2).min(Duration::from_millis(500));
-                }
-                result => return result,
-            }
-        }
     }
 
     async fn history(
@@ -682,21 +700,38 @@ impl Hub {
                 }
                 let result = self.persist_history(d, socket, key, v).await;
                 if matches!(result, Err(CoreError::Busy | CoreError::Timeout)) {
-                    // Never let a delta stand in for a lost snapshot. Request a
-                    // fresh reset on the same socket without an epoch floor.
+                    // A failed reset leaves the previous view intact. Recheck
+                    // demand on each read retry and again just before enqueue.
                     awaiting_reset[view] = true;
-                    if self.current(d, socket) {
-                        self.watch_socket(key, socket, None)?;
-                    }
+                    let refresh = retry_connected!(self, d, socket, None, async {
+                        if !self
+                            .0
+                            .streams
+                            .lock()
+                            .map_err(|_| CoreError::Internal)?
+                            .watchers
+                            .contains_key(key)
+                        {
+                            return Ok(());
+                        }
+                        let epoch = self
+                            .0
+                            .store
+                            .read(&self.0.job)
+                            .await?
+                            .cli_history_epoch(key)
+                            .await?;
+                        self.watch_socket(key, socket, epoch)
+                    });
+                    self.frame_result(refresh)?;
                     continue;
                 }
-                if result.is_ok() {
+                if matches!(result, Ok(true)) {
                     awaiting_reset[view] = false;
                 }
-                result
+                result.map(|_| ())
             } else {
-                self.retry_connected(d, socket, None, || self.ingest(d, socket, key, &v))
-                    .await
+                retry_connected!(self, d, socket, None, self.ingest(d, socket, key, &v))
             };
             self.frame_result(result)?;
         }
@@ -709,7 +744,7 @@ impl Hub {
         socket: Uuid,
         key: &str,
         mut frame: Value,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let job = &self.0.job;
         let has_users = frame["items"]
             .as_array()
@@ -717,15 +752,25 @@ impl Hub {
         // Resolve locators and paste layouts in bounded transactions before
         // moving the CPU work off the runtime. Never hold a transaction while
         // encrypting a reassembled conversation.
-        self.resolve_history_images(key, socket, &mut frame).await?;
+        let until = Instant::now() + Duration::from_secs(8);
+        retry_connected!(
+            self,
+            d,
+            socket,
+            Some(until),
+            self.resolve_history_images(key, socket, &mut frame)
+        )?;
         if has_users {
-            let mut tx = self.write(job, &self.call()).await?;
-            tx.cli_connected(d, socket).await?;
-            tx.cli_bind_pastes(key, &mut frame, &self.0.cipher).await?;
-            if !self.current(d, socket) {
-                return Ok(());
-            }
-            tx.commit().await?;
+            retry_connected!(self, d, socket, Some(until), async {
+                let mut tx = self.write(job, &self.call()).await?;
+                tx.cli_connected(d, socket).await?;
+                tx.cli_bind_pastes(key, &mut frame, &self.0.cipher).await?;
+                if !self.current(d, socket) {
+                    return Err(CoreError::Conflict);
+                }
+                tx.commit().await?;
+                Ok(())
+            })?;
         }
         let cipher = self.0.cipher.clone();
         let prepared =
@@ -735,23 +780,21 @@ impl Hub {
         let mut epoch = None;
         for index in 0..prepared.batch_count() {
             if !self.current(d, socket) {
-                return Ok(());
+                return Ok(false);
             }
             let until = Instant::now() + Duration::from_secs(8);
-            let accepted = self
-                .retry_connected(d, socket, Some(until), || async {
-                    let mut tx = self.write(job, &self.call()).await?;
-                    tx.cli_connected(d, socket).await?;
-                    let accepted = tx.cli_history_batch(key, &prepared, index, epoch).await?;
-                    if accepted.is_none() || !self.current(d, socket) {
-                        return Ok(None);
-                    }
-                    tx.commit().await?;
-                    Ok(accepted)
-                })
-                .await?;
+            let accepted = retry_connected!(self, d, socket, Some(until), async {
+                let mut tx = self.write(job, &self.call()).await?;
+                tx.cli_connected(d, socket).await?;
+                let accepted = tx.cli_history_batch(key, &prepared, index, epoch).await?;
+                if accepted.is_none() || !self.current(d, socket) {
+                    return Ok(None);
+                }
+                tx.commit().await?;
+                Ok(accepted)
+            })?;
             if accepted.is_none() {
-                return Ok(());
+                return Ok(false);
             }
             epoch = accepted;
         }
@@ -765,7 +808,7 @@ impl Hub {
                         .as_str()
                         .is_some_and(|s| !s.is_empty())
             }) {
-                self.retry_connected(d, socket, None, || async {
+                retry_connected!(self, d, socket, None, async {
                     let mut tx = self.write_workflow(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     tx.cli_confirm_items(key, items, &self.0.cipher).await?;
@@ -773,8 +816,7 @@ impl Hub {
                         tx.commit().await?;
                     }
                     Ok(())
-                })
-                .await?;
+                })?;
                 let _ = self.publish_queue(key).await;
             }
         }
@@ -782,6 +824,150 @@ impl Hub {
             frame["type"] = json!("items");
             frame["key"] = json!(key);
             self.emit(frame);
+        }
+        Ok(true)
+    }
+
+    async fn resolve_approval(&self, d: &str, socket: Uuid, v: &Value) -> Result<()> {
+        let job = &self.0.job;
+        let id = string(v, "id")?;
+        // A creation cancelled before COMMIT has no receipt to register.
+        // Wait for table access off the reader before starting registration.
+        let exists = retry_connected!(self, d, socket, None, async {
+            self.0
+                .store
+                .read(job)
+                .await?
+                .cli_has_device_request(d, id)
+                .await
+        })?;
+        if !exists {
+            return Ok(());
+        }
+        let fence = job.claim(&self.0.store, &self.call()).await?;
+        let observation = Uuid::new_v4();
+        let (key, origin) = self
+            .0
+            .store
+            .register_result(
+                job,
+                &fence,
+                &ResolvedRequest {
+                    observation,
+                    device: d,
+                    socket,
+                    id: string(v, "id")?,
+                    by: string(v, "by")?,
+                    teams: self.team_receipts(),
+                },
+            )
+            .await?;
+        if origin == observation && self.current(d, socket) {
+            self.emit(json!({"type":"request.resolved","key":key,"id":v["id"],"by":v["by"]}));
+        }
+        Ok(())
+    }
+
+    async fn create_approval(
+        &self,
+        d: &str,
+        socket: Uuid,
+        key: &str,
+        v: &Value,
+        resolved: &Resolutions,
+    ) -> Result<()> {
+        let id = string(v, "id")?;
+        if resolved.contains(id)? {
+            return Ok(());
+        }
+        let job = &self.0.job;
+        let mut tx = self.write_workflow(job, &self.call()).await?;
+        tx.cli_connected(d, socket).await?;
+        if resolved.contains(id)? {
+            return Ok(());
+        }
+        let created = tx.cli_event(key, v, &self.0.cipher, "", "").await?;
+        if resolved.contains(id)? {
+            return Ok(());
+        }
+        let mut held = false;
+        if let Some(expires) = created
+            && let Some(hooks) = self.0.teams.get()
+        {
+            let mut req = http::select(
+                v,
+                &[
+                    "id",
+                    "kind",
+                    "tool",
+                    "summary",
+                    "detail",
+                    "trust",
+                    "always",
+                    "sensitive",
+                ],
+            );
+            req["key"] = json!(key);
+            req["expiresAt"] = json!(expires);
+            held = hooks.team_request_created(&mut tx, key, &req).await?;
+            if held {
+                tx.cli_hold_request(key, string(v, "id")?, true).await?;
+            }
+        }
+        if created.is_none() || !self.current(d, socket) || resolved.contains(id)? {
+            return Ok(());
+        }
+        let check = resolved.clone();
+        let card = id.to_owned();
+        tx.check_before_commit(Arc::new(move || {
+            if check.contains(&card)? {
+                Err(CoreError::Conflict)
+            } else {
+                Ok(())
+            }
+        }));
+        let requests = if held {
+            None
+        } else {
+            Some(tx.cli_requests(Some(key), &self.0.cipher).await?)
+        };
+        let committed = tx.commit().await.map(|_| ());
+        #[cfg(test)]
+        let committed = committed.and_then(|()| {
+            if self
+                .0
+                .lose_approval_ack
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                Err(CoreError::Timeout)
+            } else {
+                Ok(())
+            }
+        });
+        let Some(mut requests) = requests else {
+            return committed;
+        };
+        match committed {
+            Ok(()) => {}
+            Err(error @ (CoreError::Busy | CoreError::Timeout | CoreError::Internal)) => {
+                // Verify an ambiguous COMMIT by id before retrying creation.
+                // A duplicate input alone must never cause a second broadcast.
+                requests = retry_connected!(self, d, socket, None, async {
+                    self.0
+                        .store
+                        .read(job)
+                        .await?
+                        .cli_requests(Some(key), &self.0.cipher)
+                        .await
+                })?;
+                if !requests.iter().any(|row| row["id"] == id) {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        if self.current(d, socket) && !resolved.contains(id)? {
+            self.emit(json!({"type":"requests","key":key,"requests":requests}));
         }
         Ok(())
     }
@@ -799,50 +985,6 @@ impl Hub {
                 return Ok(());
             }
             tx.commit().await?;
-            return Ok(());
-        }
-        if v["type"] == "cli.request" {
-            let created = tx.cli_event(key, v, &self.0.cipher, "", "").await?;
-            let mut held = false;
-            if let Some(expires) = created
-                && let Some(hooks) = self.0.teams.get()
-            {
-                let mut req = http::select(
-                    v,
-                    &[
-                        "id",
-                        "kind",
-                        "tool",
-                        "summary",
-                        "detail",
-                        "trust",
-                        "always",
-                        "sensitive",
-                    ],
-                );
-                req["key"] = json!(key);
-                req["expiresAt"] = json!(expires);
-                held = hooks.team_request_created(&mut tx, key, &req).await?;
-                if held {
-                    tx.cli_hold_request(key, string(v, "id")?, true).await?;
-                }
-            }
-            // A failed post-commit read must not turn a retry into a silent
-            // duplicate. Build the card list before committing the creation.
-            let requests = if created.is_some() && !held {
-                Some(tx.cli_requests(Some(key), &self.0.cipher).await?)
-            } else {
-                None
-            };
-            if !self.current(d, socket) {
-                return Ok(());
-            }
-            tx.commit().await?;
-            if let Some(requests) = requests
-                && self.current(d, socket)
-            {
-                self.emit(json!({"type":"requests","key":key,"requests":requests}));
-            }
             return Ok(());
         }
         let g = self.gateway()?;

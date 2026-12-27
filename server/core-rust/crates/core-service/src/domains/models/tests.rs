@@ -136,6 +136,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct Adapters {
     running: AtomicBool,
     denied: AtomicBool,
+    remote_denied: AtomicBool,
     fail_image: AtomicBool,
     image_writes: AtomicUsize,
     busy_writes: usize,
@@ -155,6 +156,14 @@ impl Adapters {
     }
 }
 impl Links<PgWrite, PgRead> for Adapters {
+    fn recheck<'a>(&'a self, _: &'a WorkspaceContext) -> Pending<'a, ()> {
+        Box::pin(async move {
+            if self.remote_denied.load(Ordering::SeqCst) {
+                return Err(CoreError::Forbidden);
+            }
+            Ok(())
+        })
+    }
     fn authorize_read<'a>(
         &'a self,
         tx: &'a mut PgRead,
@@ -519,12 +528,17 @@ async fn only_write_methods_dispatch_and_limits_authorize_once_on_read() {
 
 #[tokio::test]
 async fn revoked_during_listing_commits_only_the_receipt() {
-    isolated(|db| async move {
+    for remote in [true, false] {
+        isolated(move |db| async move {
         let (state, _, _) = fixture(&db).await;
         let links=Arc::new(Adapters::default());
         let during_list=links.clone();
         let provider=axum::Router::new().route("/v1/models",axum::routing::get(move || async move {
-            during_list.denied.store(true,Ordering::SeqCst);
+            if remote {
+                during_list.remote_denied.store(true,Ordering::SeqCst);
+            } else {
+                during_list.denied.store(true,Ordering::SeqCst);
+            }
             axum::Json(json!({"data":[{"id":"a","display_name":"Changed"}]}))
         }));
         let (endpoint,server)=serve_fake(provider).await;
@@ -540,6 +554,32 @@ async fn revoked_during_listing_commits_only_the_receipt() {
         let state:String=sqlx::query_scalar("SELECT state FROM app.outbox WHERE wid=$1 AND kind LIKE 'models.list:%'")
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
         assert_eq!(state,"sent");
+        server.abort();
+    }).await;
+    }
+}
+
+#[tokio::test]
+async fn revoked_while_refreshing_never_installs_the_downloaded_catalog() {
+    isolated(|db| async move {
+        let (state,ctx,fence)=fixture(&db).await;
+        let links=Arc::new(Adapters::default());
+        let revoke=links.clone();
+        let provider=axum::Router::new().route("/catalog",axum::routing::get(move || async move {
+            revoke.remote_denied.store(true,Ordering::SeqCst);
+            axum::Json(json!({"openai":{"models":{"a":{"limit":{"context":102400,"output":8192}}}}}))
+        }));
+        let (endpoint,server)=serve_fake(provider).await;
+        let mut models=Models::new(Arc::new(WorkspaceCipher::from_root(&[42;32],None).unwrap()),links,false);
+        models.disabled=false;
+        models.catalog_url=Url::parse(&format!("{endpoint}/catalog")).unwrap();
+        let store=state.store().unwrap();
+        let request=Request{store,ctx:&ctx,authority:Authority::Granted(&fence),models:&models};
+        assert_eq!(request.refresh(true).await,Err(CoreError::Forbidden));
+        assert!(store.read(&ctx).await.unwrap().model_catalog().await.unwrap().is_none());
+        let receipt:String=sqlx::query_scalar("SELECT receipt_ref FROM app.outbox WHERE kind LIKE 'models.refresh:%' AND state='sent'")
+            .fetch_one(&db.admin).await.unwrap();
+        assert_eq!(receipt,"catalog-withheld");
         server.abort();
     }).await;
 }
@@ -941,6 +981,7 @@ async fn catalog_replay_cannot_overwrite_a_newer_snapshot_or_change_a_receipt() 
         };
         let mut record = CatalogResult {
             attempt: &attempt,
+            links: models.links.as_ref(),
             catalog: &old,
             status: "updated",
         };

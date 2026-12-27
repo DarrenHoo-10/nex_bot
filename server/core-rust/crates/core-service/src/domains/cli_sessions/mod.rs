@@ -127,6 +127,8 @@ pub struct Hub(Arc<Inner>);
 struct Inner {
     #[cfg(test)]
     test_frames: OnceLock<mpsc::Sender<(String, Uuid, Value)>>,
+    #[cfg(test)]
+    lose_approval_ack: std::sync::atomic::AtomicBool,
     cards: nex::Cards,
     nex_scope: nex::Scope,
     boot_ms: i64,
@@ -203,6 +205,8 @@ impl Hub {
         Ok(Self(Arc::new(Inner {
             #[cfg(test)]
             test_frames: OnceLock::new(),
+            #[cfg(test)]
+            lose_approval_ack: Default::default(),
             cards: Mutex::default(),
             nex_scope: OnceLock::new(),
             boot_ms: now_ms(),
