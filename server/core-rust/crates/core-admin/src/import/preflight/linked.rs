@@ -56,13 +56,16 @@ fn abandoned(conn: &rusqlite::Connection, db: &'static str, out: &mut Findings) 
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let n: u64 = row.get(3)?;
-        let code = if row.get::<_, bool>(1)? {
+        let device_id = row.get_ref(0)?.as_str().ok().unwrap_or("");
+        let code = if device_id.is_empty() {
+            "missing_recovery_key"
+        } else if row.get::<_, bool>(1)? {
             "unstopped_deleted"
         } else if row.get_ref(2)?.as_str().ok() == Some("revoked") {
             "unstopped_revoked"
         } else {
             // Both 'bound' and 'enrolling' are live. Fail closed on new states.
-            let hint = device_hint(&row.get::<_, String>(0)?);
+            let hint = device_hint(device_id);
             out.devices
                 .entry(db)
                 .or_default()
@@ -84,21 +87,23 @@ fn read_mail(
     // Count distinct outbox entries, including batches of multiple read mails.
     let has = |column: &str| columns.iter().any(|c| c == column);
     let direct = if has("outbox_id") {
-        "m.outbox_id"
+        "nullif(m.outbox_id,'')"
     } else {
         "NULL"
     };
     let via_request = has("delivery_request_id") && conn.prepare(&format!(
-        "SELECT 1 FROM cli_team_mail m WHERE m.status='read' AND {direct} IS NULL AND m.delivery_request_id IS NOT NULL"
+        "SELECT 1 FROM cli_team_mail m WHERE m.status='read' AND {direct} IS NULL AND nullif(m.delivery_request_id,'') IS NOT NULL"
     ))?.exists([])?;
     let lookup = if via_request {
         require_table(conn, "cli_agent_send_requests")?;
         format!(
-            "coalesce({direct},(SELECT outbox_id FROM cli_agent_send_requests WHERE request_id=m.delivery_request_id))"
+            "coalesce({direct},(SELECT nullif(outbox_id,'') FROM cli_agent_send_requests WHERE request_id=nullif(m.delivery_request_id,'')))"
         )
     } else if has("outbox_id")
         && conn
-            .prepare("SELECT 1 FROM cli_team_mail WHERE status='read' AND outbox_id IS NOT NULL")?
+            .prepare(&format!(
+                "SELECT 1 FROM cli_team_mail m WHERE m.status='read' AND {direct} IS NOT NULL"
+            ))?
             .exists([])?
     {
         direct.to_owned()

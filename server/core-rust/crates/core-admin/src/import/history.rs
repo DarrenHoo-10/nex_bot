@@ -77,10 +77,26 @@ pub(super) fn projection(m: &Mapping) -> bool {
 }
 
 pub(super) fn posted_part(row: &Row<'_>) -> Result<bool> {
-    Ok(!matches!(row.get_ref("first_post_at")?, ValueRef::Null)
-        || (row.get::<_, i64>("post_tracking_version")? == 0
-            && row.get::<_, i64>("attempts")? > 0
-            && row.get_ref("operation")?.as_str().ok() == Some("send")))
+    if !matches!(row.get_ref("first_post_at"), Ok(ValueRef::Null)) {
+        return Ok(true);
+    }
+    match row.get_ref("post_tracking_version") {
+        Ok(ValueRef::Integer(0)) => {
+            let attempts = match row.get_ref("attempts") {
+                Ok(ValueRef::Integer(n)) => n,
+                _ => return Ok(true),
+            };
+            if attempts <= 0 {
+                return Ok(false);
+            }
+            match row.get_ref("operation") {
+                Ok(ValueRef::Text(raw)) => Ok(raw == b"send"),
+                _ => Ok(true),
+            }
+        }
+        Ok(ValueRef::Integer(_)) => Ok(false),
+        _ => Ok(true),
+    }
 }
 
 pub(super) fn timestamp(db: &Connection, table: &str, row: &Row<'_>) -> Result<Option<i64>> {
@@ -92,13 +108,34 @@ pub(super) fn timestamp(db: &Connection, table: &str, row: &Row<'_>) -> Result<O
         {
             return Ok(Some(t));
         }
-        if let Ok(id) = row.get::<_, String>("message_id") {
+        if let Ok(ValueRef::Text(raw)) = row.get_ref("message_id")
+            && let Ok(id) = std::str::from_utf8(raw)
+            && db
+                .prepare_cached(
+                    "SELECT 1 FROM pragma_table_list WHERE schema='main' AND name='group_messages' AND type='table'",
+                )?
+                .exists([])?
+            && db
+                .prepare_cached(
+                    "SELECT count(DISTINCT name)=2 FROM pragma_table_xinfo('group_messages') WHERE name IN ('id','created_at')",
+                )?
+                .query_row([], |r| r.get::<_, bool>(0))?
+        {
             return Ok(db
                 .prepare_cached("SELECT created_at FROM group_messages WHERE id=?")?
-                .query_row([id], |r| r.get::<_, i64>(0))
+                .query_row([id], |r| {
+                    Ok(match r.get_ref(0)? {
+                        ValueRef::Integer(t) if t > 0 => Some(t),
+                        _ => None,
+                    })
+                })
                 .optional()?
-                .filter(|t| *t > 0));
+                .flatten());
         }
+        return Ok(None);
     }
-    Ok(row.get::<_, i64>("created_at").ok().filter(|t| *t > 0))
+    Ok(match row.get_ref("created_at") {
+        Ok(ValueRef::Integer(t)) if t > 0 => Some(t),
+        _ => None,
+    })
 }

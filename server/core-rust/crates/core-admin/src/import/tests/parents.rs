@@ -305,3 +305,199 @@ fn large_chunk_lookup_uses_indexed_probes_in_one_read_only_page() {
     assert_eq!(page.rows.len(), 10000);
     assert!(page.routes.iter().all(|r| r.accepted));
 }
+
+#[test]
+fn unfiltered_parent_uses_covering_index_and_guardrails_reject_authoritative_tables() {
+    const BIG_MODEL_COLS: &[Column] = &[
+        Column::new("id", Kind::Text),
+        Column::new("payload", Kind::Text),
+    ];
+    const SECRETS_COLS: &[Column] = &[
+        Column::new("id", Kind::Text),
+        Column::new("ciphertext", Kind::Ciphertext),
+        Column::new("model", Kind::Text),
+    ];
+    const SEQ_COLS: &[Column] = &[
+        Column::new("id", Kind::Integer),
+        Column::new("model", Kind::Text),
+    ];
+    const AUTH_COLS: &[Column] = &[
+        Column::new("id", Kind::Text),
+        Column::new("model", Kind::Text),
+    ];
+    const CONTENT_COLS: &[Column] = &[
+        Column::new("document_id", Kind::Text),
+        Column::new("content", Kind::Text),
+        Column::new("model", Kind::Text),
+    ];
+    const RULE: &[RequiredParent] = &[RequiredParent {
+        table: "vector_models",
+        columns: &[("model", "id")],
+    }];
+    let copy = CopyDb::new(&format!(
+        "{SOURCE}
+        CREATE TABLE big_models(id TEXT PRIMARY KEY, payload TEXT);
+        INSERT INTO big_models VALUES('m', printf('%.*c', 4096, 'x'));
+        CREATE TABLE secrets(id TEXT PRIMARY KEY, ciphertext TEXT, model TEXT);
+        CREATE TABLE tasks(id TEXT PRIMARY KEY, model TEXT);
+        CREATE TABLE agent_messages(id TEXT PRIMARY KEY, model TEXT);
+        CREATE TABLE memory_content(document_id TEXT PRIMARY KEY, content TEXT, model TEXT);
+        CREATE TABLE seq_idx(id INTEGER PRIMARY KEY, model TEXT);"
+    ));
+    let big_models = Mapping {
+        domain: Some("D26"),
+        ..Mapping::copy(
+            "big_models",
+            "app.import_big_models",
+            &["id"],
+            BIG_MODEL_COLS,
+        )
+    };
+    let vectors = Mapping {
+        rebuildable: Some(Rebuildable::Vector(&[
+            RequiredParent {
+                table: "document_chunks",
+                columns: &[
+                    ("document_id", "document_id"),
+                    ("chunk_index", "chunk_index"),
+                ],
+            },
+            RequiredParent {
+                table: "big_models",
+                columns: &[("model", "id")],
+            },
+        ])),
+        ..VECTORS
+    };
+    let maps = [
+        vectors,
+        CHUNKS,
+        big_models,
+        Mapping::omit("vector_models", Disposition::Skip),
+        Mapping::omit("secrets", Disposition::Skip),
+        Mapping::omit("tasks", Disposition::Skip),
+        Mapping::omit("agent_messages", Disposition::Skip),
+        Mapping::omit("memory_content", Disposition::Skip),
+        Mapping::omit("seq_idx", Disposition::Skip),
+    ];
+    let db = Source::open(&copy.0, &maps).unwrap();
+    let sql =
+        &crate::import::parents::prepare(&db.0, &maps).unwrap()[&(vectors.source, vectors.target)];
+    // Unfiltered parent big_models must not invoke import_accept_ UDF and must use COVERING INDEX.
+    assert!(
+        !sql.contains("import_accept_2"),
+        "unfiltered parent should not call UDF: {sql}"
+    );
+    assert!(
+        sql.contains("import_accept_1"),
+        "filtered parent should still call UDF: {sql}"
+    );
+    let plan: Vec<String> =
+        db.0.prepare(&format!(
+            "EXPLAIN QUERY PLAN SELECT ({sql}) FROM document_chunk_vectors AS src0"
+        ))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|s| s.contains("COVERING INDEX") && s.contains("big_models")),
+        "expected COVERING INDEX for unfiltered parent, got: {plan:?}"
+    );
+
+    // Guardrails: rebuildable must be rejected on encrypted columns, sequences, Archive, and authoritative tables.
+    let base_omits = [
+        Mapping::omit("document_chunks", Disposition::Skip),
+        Mapping::omit("document_chunk_vectors", Disposition::Skip),
+        Mapping::omit("big_models", Disposition::Skip),
+        Mapping::omit("secrets", Disposition::Skip),
+        Mapping::omit("tasks", Disposition::Skip),
+        Mapping::omit("agent_messages", Disposition::Skip),
+        Mapping::omit("memory_content", Disposition::Skip),
+        Mapping::omit("seq_idx", Disposition::Skip),
+    ];
+    let with_override = |m: Mapping| {
+        let mut list = vec![MODELS, m];
+        for o in base_omits {
+            if o.source != m.source {
+                list.push(o);
+            }
+        }
+        list
+    };
+    let cases = [
+        // 1. Encrypted column (and authoritative table `secrets`)
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy("secrets", "app.secrets_idx", &["id"], SECRETS_COLS)
+        },
+        // 2. Sequence column
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            sequence: Some("id"),
+            ..Mapping::copy("seq_idx", "app.seq_idx", &["id"], SEQ_COLS)
+        },
+        // 3. Disposition::Archive
+        Mapping {
+            disposition: Disposition::Archive,
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy("seq_idx", "app.seq_archive", &["id"], SEQ_COLS)
+        },
+        // 4. Authoritative tables: tasks, agent_messages, memory_content
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy("tasks", "app.tasks", &["id"], AUTH_COLS)
+        },
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy("agent_messages", "app.message", &["id"], AUTH_COLS)
+        },
+        Mapping {
+            rebuildable: Some(Rebuildable::Index(RULE)),
+            ..Mapping::copy(
+                "memory_content",
+                "app.memory_content",
+                &["document_id"],
+                CONTENT_COLS,
+            )
+        },
+    ];
+    for bad in cases {
+        let list = with_override(bad);
+        assert!(
+            matches!(Source::open(&copy.0, &list), Err(Error::Mapping)),
+            "expected Mapping error for rebuildable on {}",
+            bad.source
+        );
+    }
+}
+
+#[tokio::test]
+async fn non_rebuildable_child_fk_rejects_rebuildable_parent_target() {
+    isolated(|db| async move {
+        target(&db).await;
+        let copy = CopyDb::new(SOURCE);
+        // Make MODELS rebuildable while a non-rebuildable child table references app.import_models.
+        let maps = [
+            Mapping {
+                rebuildable: None,
+                ..VECTORS
+            },
+            CHUNKS,
+            Mapping {
+                rebuildable: Some(Rebuildable::Index(&[RequiredParent {
+                    table: "document_chunks",
+                    columns: &[("id", "document_id")],
+                }])),
+                ..MODELS
+            },
+        ];
+        assert!(matches!(
+            run(&db, &copy, &maps, &plan(db.wid)).await,
+            Err(Error::Mapping)
+        ));
+    })
+    .await;
+}

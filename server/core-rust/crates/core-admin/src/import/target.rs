@@ -106,7 +106,11 @@ impl Destination {
         Ok(())
     }
 
-    pub async fn order(conn: &mut PgConnection, names: Vec<String>) -> Result<Vec<order::Group>> {
+    pub async fn order(
+        conn: &mut PgConnection,
+        names: Vec<String>,
+        rebuildable: &BTreeSet<String>,
+    ) -> Result<Vec<order::Group>> {
         let mut tx = conn.begin().await?;
         sqlx::query("SET TRANSACTION READ ONLY")
             .execute(&mut *tx)
@@ -114,6 +118,24 @@ impl Destination {
         sqlx::query("SET LOCAL transaction_timeout='300s'")
             .execute(&mut *tx)
             .await?;
+        if !rebuildable.is_empty() {
+            let list: Vec<String> = rebuildable.iter().cloned().collect();
+            let referenced: bool = sqlx::query_scalar(
+                "WITH targets AS (SELECT name::regclass AS id FROM unnest($1::text[]) AS t(name))
+                 SELECT EXISTS(
+                     SELECT FROM pg_constraint f
+                     JOIN targets p ON f.confrelid = p.id
+                     WHERE f.contype = 'f'
+                       AND f.conrelid NOT IN (SELECT id FROM targets)
+                 )",
+            )
+            .bind(&list)
+            .fetch_one(&mut *tx)
+            .await?;
+            if referenced {
+                return Err(Error::Mapping);
+            }
+        }
         let edges = sqlx::query_as(
             "WITH targets AS (SELECT name,name::regclass AS id FROM unnest($1::text[]) AS t(name))
              SELECT a.name,b.name,f.condeferrable FROM pg_constraint f
@@ -372,36 +394,50 @@ impl Table {
             .checkpoint(tx, &input.key, number, page)
             .await?
             .ok_or(Error::Integrity)?;
-        let join = if self.pk.is_empty() {
+        let (from, and_keys) = if self.pk.is_empty() {
             if page.rows.len() != 1 {
                 return Err(Error::Integrity);
             }
-            String::from("ON true")
+            (String::from("(SELECT 0 AS __pos)"), String::new())
         } else {
-            let keys = self.stage(tx, m, page, true).await?;
-            format!("USING({keys})")
+            let _ = self.stage(tx, m, page, true).await?;
+            let pred = self
+                .pk
+                .iter()
+                .map(|k| {
+                    let q = quote(k);
+                    format!("AND t.{q}=p.{q}")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (self.stage.clone(), pred)
         };
-        let columns = m
+        let inner = m
             .columns
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(i, c)| {
                 let column = format!("t.{}", quote(c.target));
-                if c.kind == Kind::Jsonb {
+                let expr = if c.kind == Kind::Jsonb {
                     canonical_jsonb(&column)
                 } else {
                     column
-                }
+                };
+                format!("{expr} AS c{i}")
             })
             .collect::<Vec<_>>()
             .join(",");
-        let from = if self.pk.is_empty() {
-            String::from("(SELECT 0 AS __pos)")
-        } else {
-            self.stage.clone()
-        };
+        let outer = (0..m.columns.len())
+            .map(|i| format!("r.c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        // Use a LATERAL LIMIT 1 probe per staged PK so PostgreSQL always
+        // executes indexed point lookups against the primary key instead of
+        // choosing a Hash Join + full-table scan before ANALYZE runs.
         let rows = sqlx::query(&format!(
-            "SELECT {columns} FROM {} t JOIN {from} p {join}
-             WHERE t.wid=$1 ORDER BY p.__pos",
+            "SELECT {outer} FROM {from} p
+             JOIN LATERAL (SELECT {inner} FROM {} t WHERE t.wid=$1 {and_keys} LIMIT 1) r ON true
+             ORDER BY p.__pos",
             m.table()?
         ))
         .bind(dst.wid)

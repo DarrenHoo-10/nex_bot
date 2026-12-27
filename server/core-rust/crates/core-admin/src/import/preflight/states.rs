@@ -59,7 +59,9 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
             Some(("phase", "unfinished_lifecycle"))
         }
         "bot_lifecycle_objects" => Some(("operation_id", "unfinished_lifecycle")),
-        "memory_privacy_maintenance" if row.get::<_, i64>("active")? != 0 => {
+        "memory_privacy_maintenance"
+            if !matches!(row.get_ref("active"), Ok(ValueRef::Integer(0))) =>
+        {
             Some(("active", "privacy_maintenance"))
         }
         "assistant_memory_migrations" if state == "running" => Some(("state", "running_migration")),
@@ -102,7 +104,7 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
         "cli_team_runs" if matches!(status, "active" | "paused") => team("lead_key"),
         "cli_team_tasks" if running => team("worker_id"),
         // A queued action takes precedence even if the phase looks passive.
-        "cli_team_reviews" if !matches!(row.get_ref("action")?, ValueRef::Null) => {
+        "cli_team_reviews" if !matches!(row.get_ref("action"), Ok(ValueRef::Null)) => {
             Some(("action", "pending_review_action"))
         }
         "cli_team_reviews"
@@ -156,7 +158,7 @@ pub(super) fn check(table: &str, row: &rusqlite::Row<'_>) -> Result<Option<Findi
         }
         t if usage(t) && status == "running" => Some((
             "status",
-            if stale(row.get("created_at")?) {
+            if matches!(row.get_ref("created_at"), Ok(ValueRef::Integer(t)) if stale(t)) {
                 "usage_unknown"
             } else {
                 "running_usage"

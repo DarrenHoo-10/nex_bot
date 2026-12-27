@@ -213,7 +213,15 @@ pub struct Mapping {
     pub filter: fn(RowView<'_>) -> Result<bool>,
     pub validate: fn(RowView<'_>) -> Result<()>,
 }
+#[inline(never)]
+fn accept_all(_: RowView<'_>) -> Result<bool> {
+    Ok(true)
+}
+
 impl Mapping {
+    pub(super) fn custom_filter(&self) -> bool {
+        !std::ptr::fn_addr_eq(self.filter, accept_all as fn(RowView<'_>) -> Result<bool>)
+    }
     fn invalid_source(&self, c: &Column) -> Error {
         Error::InvalidSource {
             table: self.source,
@@ -243,7 +251,7 @@ impl Mapping {
             ignored: &[],
             defaults: &[],
             sequence: None,
-            filter: |_| Ok(true),
+            filter: accept_all,
             validate: |_| Ok(()),
         }
     }
@@ -705,8 +713,20 @@ impl<'a> Import<'a> {
         progress: &mut impl FnMut(&Report) -> bool,
     ) -> Result<Option<target::Destination>> {
         let mut destination: Option<target::Destination> = None;
+        let rebuildable: BTreeSet<String> = self
+            .targets
+            .iter()
+            .filter(|(_, table)| {
+                table
+                    .inputs
+                    .iter()
+                    .any(|&i| self.inputs[i].mapping.rebuildable.is_some())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         let groups =
-            target::Destination::order(conn, self.targets.keys().cloned().collect()).await?;
+            target::Destination::order(conn, self.targets.keys().cloned().collect(), &rebuildable)
+                .await?;
         for group in groups {
             let mut tx = target::scoped(conn, self.plan.wid).await?;
             let mut bound = false;

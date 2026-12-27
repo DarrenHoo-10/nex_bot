@@ -505,3 +505,92 @@ fn posted_parts_project_to_reconciliation_even_when_source_returns_to_pending() 
         .map(|s| Value::Text(s.into()))
     );
 }
+
+#[test]
+fn malformed_timestamps_and_flags_never_abort_table_scan() {
+    let db = CopyDb::new(&format!(
+        "{LEDGER}
+        CREATE TABLE group_messages(id TEXT PRIMARY KEY,created_at);
+        INSERT INTO group_messages VALUES('m_null',NULL),('m_text','bad'),('m_zero',0);
+        CREATE TABLE group_deliveries(id TEXT PRIMARY KEY,status,dispatch_sent_at,message_id);
+        INSERT INTO group_deliveries VALUES
+            ('a','unknown',NULL,'m_null'),
+            ('b','uncertain','bad','m_text'),
+            ('c','needs_reconciliation',0,'m_zero'),
+            ('d','running',NULL,'m_null');
+        CREATE TABLE assistant_usage(id INTEGER PRIMARY KEY,status,created_at);
+        INSERT INTO assistant_usage VALUES(1,'running',NULL),(2,'running','bad'),(3,'running',1);
+        CREATE TABLE memory_privacy_maintenance(active);
+        INSERT INTO memory_privacy_maintenance VALUES(NULL),('yes'),(0),(1);
+        CREATE TABLE feishu_delivery_parts(state,first_post_at,post_tracking_version,attempts,operation);
+        INSERT INTO feishu_delivery_parts VALUES
+            ('pending',NULL,NULL,1,'send'),
+            ('pending',NULL,0,'bad','send'),
+            ('pending',NULL,0,1,NULL),
+            ('sending',NULL,1,0,'send');"
+    ));
+    let result = inspect(&options(&db), None);
+    assert_eq!(
+        count(&result, "unreadable_table"),
+        0,
+        "unexpected unreadable_table: {}",
+        result.output()
+    );
+    let report = result.output();
+    assert_eq!(
+        report["carried_unknown"],
+        serde_json::json!([
+            {"db":"core","table":"group_deliveries","count":3,"earliest_at":null,"latest_at":null,"untimed":3}
+        ])
+    );
+    assert_eq!(count(&result, "unsettled_operation"), 2);
+    assert_eq!(count(&result, "running_usage"), 2);
+    assert_eq!(result.stale[0]["count"], 1);
+    assert_eq!(count(&result, "privacy_maintenance"), 3);
+    assert_eq!(count(&result, "unknown_domain_gap"), 3);
+
+    // Missing group_messages table must not fail scan or hide later blockers.
+    let no_msgs = CopyDb::new(&format!(
+        "{LEDGER}
+        CREATE TABLE group_deliveries(id TEXT PRIMARY KEY,status,dispatch_sent_at,message_id);
+        INSERT INTO group_deliveries VALUES('a','unknown',NULL,'m1'),('b','running',NULL,'m2');"
+    ));
+    let res2 = inspect(&options(&no_msgs), None);
+    assert_eq!(
+        count(&res2, "unreadable_table"),
+        0,
+        "missing group_messages aborted scan: {}",
+        res2.output()
+    );
+    assert_eq!(
+        res2.output()["carried_unknown"],
+        serde_json::json!([
+            {"db":"core","table":"group_deliveries","count":1,"earliest_at":null,"latest_at":null,"untimed":1}
+        ])
+    );
+    assert_eq!(count(&res2, "unsettled_operation"), 1);
+
+    // Source::page on group_deliveries must also treat NULL group_messages.created_at as untimed.
+    let page_db = CopyDb::new(
+        "CREATE TABLE group_messages(id TEXT PRIMARY KEY,created_at);
+         INSERT INTO group_messages VALUES('m_null',NULL);
+         CREATE TABLE group_deliveries(id TEXT PRIMARY KEY,status,dispatch_sent_at,message_id);
+         INSERT INTO group_deliveries VALUES('a','unknown',NULL,'m_null');",
+    );
+    const GD_COLS: &[Column] = &[
+        Column::new("id", Kind::Text),
+        Column::new("status", Kind::Text),
+        Column {
+            nullable: true,
+            ..Column::new("dispatch_sent_at", Kind::Integer)
+        },
+        Column::new("message_id", Kind::Text),
+    ];
+    let maps = [
+        Mapping::copy("group_deliveries", "app.group_deliveries", &["id"], GD_COLS),
+        Mapping::omit("group_messages", Disposition::Skip),
+    ];
+    let src = Source::open(&page_db.0, &maps).unwrap();
+    let page = src.page(&maps[0], &[], 10, None).unwrap();
+    assert_eq!(page.carried_unknown, [None]);
+}

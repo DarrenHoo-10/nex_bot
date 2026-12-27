@@ -388,8 +388,8 @@ fn scan_table(
             if name == "cli_team_reviews" && code == "resume_team" {
                 // states::check only admits the fixed list of passive phases.
                 let pending = !matches!(
-                    row.get_ref("pending_phase")?,
-                    rusqlite::types::ValueRef::Null
+                    row.get_ref("pending_phase"),
+                    Ok(rusqlite::types::ValueRef::Null)
                 );
                 *out.reviews
                     .entry((db, row.get("phase")?, pending))
@@ -449,7 +449,7 @@ fn scan_table(
                 }
             } else if name == "user_preferences"
                 && c == "value_json"
-                && row.get_ref("key")?.as_str().ok() == Some("memory.reminders")
+                && row.get_ref("key").ok().and_then(|v| v.as_str().ok()) == Some("memory.reminders")
             {
                 let Some(serde_json::Value::Object(v)) =
                     text.and_then(|s| serde_json::from_str(s).ok())

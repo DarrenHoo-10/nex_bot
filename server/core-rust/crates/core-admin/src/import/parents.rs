@@ -63,6 +63,104 @@ pub(super) fn prepare(db: &Connection, tables: &[Mapping]) -> Result<Predicates>
     Ok(compiled)
 }
 
+fn bare_name(table: &str) -> &str {
+    table.split_once('.').map_or(table, |(_, name)| name)
+}
+
+fn is_authoritative(name: &str) -> bool {
+    matches!(
+        name,
+        // Messages & transcripts
+        "agent_messages"
+            | "message"
+            | "group_messages"
+            | "transcript"
+            | "a2a_messages"
+            | "personal_feishu_messages"
+            | "personal_wecom_messages"
+            | "cli_team_mail"
+            | "cli_agent_conversation"
+            | "cli_agent_items"
+            | "conversation_inputs"
+            // Tasks, runs, tool calls, receipts & outboxes
+            | "tasks"
+            | "task_runs"
+            | "tool_calls"
+            | "outbox"
+            | "outbox_events"
+            | "device_calls"
+            | "input_receipt"
+            | "inbound_receipt"
+            | "runtime_sessions"
+            | "conversations"
+            | "agent_inboxes"
+            | "inbox"
+            | "agent_journal"
+            | "context_checkpoints"
+            | "cli_agent_outbox"
+            | "cli_agent_ops"
+            | "feishu_delivery_parts"
+            | "personal_feishu_outbound"
+            | "personal_wecom_outbound"
+            | "group_deliveries"
+            | "routine_occurrences"
+            | "routine_occurrence_attempts"
+            | "approvals"
+            | "todos"
+            | "todo_events"
+            // Document bodies, books, drafts & authoritative memories
+            | "memory_documents"
+            | "memory_content"
+            | "memory_document_versions"
+            | "kb_books"
+            | "library_drafts"
+            | "assistant_memories"
+            | "assistant_memory_versions"
+            | "workspace_memories"
+            | "workspace_memory_versions"
+            | "assistant_core_memory"
+            // Secrets, credentials, identities, vault, devices, bots & attachments
+            | "secrets"
+            | "identity_secrets"
+            | "vault_items"
+            | "vault_requests"
+            | "vault_events"
+            | "users"
+            | "workspaces"
+            | "memberships"
+            | "user_sessions"
+            | "external_identities"
+            | "devices"
+            | "device_credentials"
+            | "bots"
+            | "bot_custom_avatars"
+            | "external_bots"
+            | "personal_connectors"
+            | "personal_feishu_apps"
+            | "personal_wecom_apps"
+            | "stock_finance_bindings"
+            | "stock_finance_sessions"
+            | "model_connections"
+            | "image_models"
+            | "chat_attachments"
+            | "attachment_objects"
+            | "cli_agent_images"
+    )
+}
+
+fn check_rebuildable(m: &Mapping) -> Result<()> {
+    if m.omitted()
+        || m.disposition == Disposition::Archive
+        || m.columns.iter().any(|c| c.kind.encrypted())
+        || m.sequence_source().is_some()
+        || is_authoritative(m.source)
+        || is_authoritative(bare_name(m.target))
+    {
+        return Err(Error::Mapping);
+    }
+    Ok(())
+}
+
 fn predicate(
     m: &Mapping,
     tables: &[Mapping],
@@ -72,7 +170,8 @@ fn predicate(
     let Some(Rebuildable::Vector(rules) | Rebuildable::Index(rules)) = m.rebuildable else {
         return Err(Error::Mapping);
     };
-    if rules.is_empty() || m.omitted() || stack.contains(&m.source) {
+    check_rebuildable(m)?;
+    if rules.is_empty() || stack.contains(&m.source) {
         return Err(Error::Mapping);
     }
     let child = format!("src{}", stack.len());
@@ -101,13 +200,15 @@ fn predicate(
             }
             terms.push(format!("{alias}.{}={child}.{}", quote(to), quote(from)));
         }
-        let args = names
-            .iter()
-            .map(|s| format!("{alias}.{}", quote(s)))
-            .collect::<Vec<_>>()
-            .join(",");
-        filters.insert(index);
-        terms.push(format!("import_accept_{index}({args})"));
+        if parent.custom_filter() {
+            let args = names
+                .iter()
+                .map(|s| format!("{alias}.{}", quote(s)))
+                .collect::<Vec<_>>()
+                .join(",");
+            filters.insert(index);
+            terms.push(format!("import_accept_{index}({args})"));
+        }
         if parent.rebuildable.is_some() {
             terms.push(predicate(parent, tables, stack, filters)?);
         }
