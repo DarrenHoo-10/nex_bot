@@ -731,6 +731,15 @@ impl<'a> Import<'a> {
         let groups =
             target::Destination::order(conn, self.targets.keys().cloned().collect(), &rebuildable)
                 .await?;
+        let backfill_after = if self.targets.contains_key(target::BOTS_TABLE) {
+            if self.targets.contains_key(target::INBOX_TABLE) {
+                Some(target::INBOX_TABLE)
+            } else {
+                Some(target::BOTS_TABLE)
+            }
+        } else {
+            None
+        };
         for group in groups {
             let mut tx = target::scoped(conn, self.plan.wid).await?;
             let mut bound = false;
@@ -799,6 +808,17 @@ impl<'a> Import<'a> {
                         return Err(Error::Integrity);
                     }
                     self.report.tables += 1;
+                }
+                // Backfill missing app.inbox anchors right after app.inbox (or app.bots when
+                // app.inbox is not mapped) so downstream tables with FKs to app.inbox load cleanly.
+                if backfill_after == Some(name.as_str())
+                    && let Some(dst) = &destination
+                {
+                    if !bound {
+                        dst.bind(&mut tx).await?;
+                        bound = true;
+                    }
+                    dst.ensure_bot_inboxes(&mut tx).await?;
                 }
             }
             if group.cyclic {
@@ -943,11 +963,14 @@ impl<'a> Import<'a> {
                 .ok_or(Error::Integrity)?;
             self.report.sources.push(audit);
         }
+        let has_bots = self.targets.contains_key(target::BOTS_TABLE);
         for table in self.targets.values_mut() {
             let verified = table.inputs.iter().map(|&i| verified[i]).sum();
             let mut tx = dst.transaction(conn).await?;
             let mapping = self.inputs[table.inputs[0]].mapping;
-            table.verify(&mut tx, dst, mapping, verified).await?;
+            table
+                .verify(&mut tx, dst, mapping, verified, has_bots)
+                .await?;
             tx.commit().await?;
             watermarks += i64::from(mapping.sequence_source().is_some());
             self.report.verified_tables += 1;
