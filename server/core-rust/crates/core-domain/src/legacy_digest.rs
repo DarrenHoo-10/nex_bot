@@ -159,6 +159,14 @@ pub fn json_stringify(value: &JsValue) -> Option<String> {
     value.encode(Format::Compact)
 }
 
+/// Compact JSON.stringify for an already decoded JSON tree. Reuse its
+/// fields and strings without allocating a second JsValue tree.
+pub fn json_stringify_value(value: &Value) -> String {
+    let mut out = String::new();
+    Node::Json(value).write(&mut out, Format::Compact);
+    out
+}
+
 /// JSON.stringify(value, null, 2), as used for the optional formatted text
 /// in file-preview.ts. No trailing newline. Apply the preview's eligibility
 /// checks separately, then hash the compact revision tuple.

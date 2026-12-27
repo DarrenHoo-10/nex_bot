@@ -1,6 +1,6 @@
 mod calls;
 mod masks;
-pub use masks::{DeviceMasks, PreparedDeviceResult};
+pub use masks::{DeviceInjection, DeviceMasks, PreparedDeviceResult};
 mod results;
 pub use results::{
     DeviceDisconnected, DeviceReceipt, DeviceUnknown, UpgradeProgress, UpgradeReconnect,

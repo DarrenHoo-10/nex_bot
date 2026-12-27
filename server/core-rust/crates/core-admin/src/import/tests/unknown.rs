@@ -500,7 +500,7 @@ async fn cross_device_unknown_check_uses_native_unknown_partial_index() {
                         CASE WHEN g<=2000 THEN 'unknown' ELSE 'succeeded' END,
                         (g<=2000),1,1,g+1000,
                         CASE WHEN g<=2000 THEN NULL ELSE repeat('b',64) END,
-                        CASE WHEN g<=2000 THEN NULL ELSE '{{}}' END,
+                        'null',
                         CASE WHEN g<=2000 THEN NULL ELSE g+10 END,
                         g,1,false
                      FROM generate_series(1,10000) g;
