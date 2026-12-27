@@ -1331,54 +1331,106 @@ async fn check_device_review(
 /// Stopping a task cancels its read-only calls immediately. The device call is
 /// still open until the device answers, is removed, or the owner closes it.
 #[tokio::test]
-async fn stopped_read_only_call_does_not_block_the_device_forever() {
-    isolated(|db| async move {
+async fn closing_the_review_of_a_stopped_read_unlocks_the_device() {
+    check_stopped_read(false).await;
+}
+
+#[tokio::test]
+async fn removing_the_device_of_a_stopped_read_succeeds() {
+    check_stopped_read(true).await;
+}
+
+async fn check_stopped_read(remove: bool) {
+    type Tool = (String, i64, Option<String>);
+    const TOOL: &str =
+        "SELECT status,version,result_json::text FROM app.tool_calls WHERE id='call'";
+    isolated(move |db| async move {
         let d = driver(&db).await;
-        let (run,attempt,op) = registration::sending(&d).await;
-        let mut tx=d.tx().await;
-        tx.settle_tool_effect(&attempt,&op,Dispatch::Unknown,&Fake).await.unwrap();
-        tx.interrupt_run(&run,RunOutcome::UnknownEffect,&Fake).await.unwrap();
+        let (run, attempt, op) = registration::sending(&d).await;
+        let mut tx = d.tx().await;
+        tx.settle_tool_effect(&attempt, &op, Dispatch::Unknown, &Fake)
+            .await
+            .unwrap();
+        tx.interrupt_run(&run, RunOutcome::UnknownEffect, &Fake)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
-        db.seed(&d.store,&d.ctx,&d.fence,include_str!("../../../../../fixtures/D08/device-review.sql")).await;
-        let mut tx=d.tx().await;
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            include_str!("../../../../../fixtures/D08/device-review.sql"),
+        )
+        .await;
         // The state stop_tasks leaves behind for a read-only call.
-        sqlx::query("UPDATE app.tool_calls SET tool_name='device.read',status='cancelled',version=version+1 WHERE id='call'")
-            .execute(tx.connection()).await.unwrap();
-        tx.commit().await.unwrap();
-        let before:(String,i64,Option<String>)=sqlx::query_as("SELECT status,version,result_json::text FROM app.tool_calls WHERE id='call'")
-            .fetch_one(&db.admin).await.unwrap();
-        let owner=devices::Owner{
-            workspace:"personal".into(),user:"fixture".into(),core:"personal".into(),
-            public_core:"public".into(),nex_user:None,host:None,
+        db.seed(
+            &d.store,
+            &d.ctx,
+            &d.fence,
+            "UPDATE app.tool_calls SET tool_name='device.read',status='cancelled',version=version+1
+             WHERE id='call'",
+        )
+        .await;
+        let before: Tool = sqlx::query_as(TOOL).fetch_one(&db.admin).await.unwrap();
+        let owner = devices::Owner {
+            workspace: "personal".into(),
+            user: "fixture".into(),
+            core: "personal".into(),
+            public_core: "public".into(),
+            nex_user: None,
+            host: None,
         };
-        let peer=bridge();
-        // Both ways out: closing the review, and removing the device.
-        for remove in [false,true] {
-            let mut tx=d.tx().await;
-            if remove {
-                sqlx::query("UPDATE app.devices SET status='revoked' WHERE id='d'").execute(tx.connection()).await.unwrap();
-                tx.close_removed_device(&owner,"d",&peer).await.unwrap();
-            } else {
-                let review=d.store.read(&d.ctx).await.unwrap().pending_device_reviews(&owner)
-                    .await.unwrap().pop().unwrap();
-                tx.resolve_device_review(&owner,&review,devices::Resolution::ClosedUnknown,"owner review",&peer).await.unwrap();
-            }
-            let open:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.device_calls WHERE device_id='d' AND status='unknown')")
-                .fetch_one(tx.connection()).await.unwrap();
-            assert!(!open);
-            let recorded:i64=sqlx::query_scalar("SELECT count(*) FROM app.call_reconciliations WHERE tool_call_id='call' AND outcome='inconclusive'")
-                .fetch_one(tx.connection()).await.unwrap();
-            assert_eq!(recorded,1);
-            // A stopped read can be asked for again.
-            let retired:i64=sqlx::query_scalar("SELECT count(*) FROM app.retired_call_keys")
-                .fetch_one(tx.connection()).await.unwrap();
-            assert_eq!(retired,0);
-            let after:(String,i64,Option<String>)=sqlx::query_as("SELECT status,version,result_json::text FROM app.tool_calls WHERE id='call'")
-                .fetch_one(tx.connection()).await.unwrap();
-            assert_eq!(after,before);
-            drop(tx);
+        let peer = bridge();
+        if remove {
+            db.seed(
+                &d.store,
+                &d.ctx,
+                &d.fence,
+                "UPDATE app.devices SET status='revoked' WHERE id='d'",
+            )
+            .await;
+            let mut tx = d.tx().await;
+            tx.close_removed_device(&owner, "d", &peer).await.unwrap();
+            tx.commit().await.unwrap();
+        } else {
+            let review = d
+                .store
+                .read(&d.ctx)
+                .await
+                .unwrap()
+                .pending_device_reviews(&owner)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let mut tx = d.tx().await;
+            tx.resolve_device_review(
+                &owner,
+                &review,
+                devices::Resolution::ClosedUnknown,
+                "owner review",
+                &peer,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
         }
-    }).await;
+        // The device accepts writes again, the closing is on record, and a
+        // stopped read can be asked for once more.
+        let facts: (bool, i64, i64) = sqlx::query_as(
+            "SELECT EXISTS(SELECT FROM app.device_calls WHERE device_id='d' AND status='unknown'),
+             (SELECT count(*) FROM app.call_reconciliations
+              WHERE tool_call_id='call' AND outcome='inconclusive'),
+             (SELECT count(*) FROM app.retired_call_keys)",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(facts, (false, 1, 0));
+        let after: Tool = sqlx::query_as(TOOL).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(after, before);
+    })
+    .await;
 }
 
 #[tokio::test]
