@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPersonalApp } from "../index.ts";
 import { enableCapture, pauseCapture } from "./capture.ts";
 import { drainForHandoff, inspectDrainBlockers, type PersonalApp } from "./drain.ts";
@@ -52,6 +52,7 @@ async function createFixtureApp(options?: { enableCdc?: boolean }): Promise<Pers
     serviceOrigin: "http://127.0.0.1:18799",
   });
   openedApps.push(app);
+  await vi.waitFor(() => expect(app.handoff.inspectInFlight()).not.toContain("reminder_in_flight"));
   if (options?.enableCdc !== false) {
     enableCapture({ core: app.store.db, runtime: app.runtime.projection.db }, SELECTION);
   }
