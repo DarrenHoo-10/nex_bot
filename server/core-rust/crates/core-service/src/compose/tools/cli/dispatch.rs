@@ -945,8 +945,12 @@ async fn deliver_bot_effect(
                 if !media.ids.is_empty() || !media.existing.is_empty(){
                   for registered in [false,true] {
                     if registered {
-                        services.hub.register_producer_images(&prepared.frame["args"],call,&fence).await?;
+                        let bridge=(!media.copies.is_empty()).then_some((prepared.id.as_str(),prepared.socket));
+                        services.hub.register_producer_images(&prepared.frame["args"],call,&fence,bridge).await?;
                         services.store.validate(&services.job,&fence).await?;
+                        if let Some((id,socket))=bridge {
+                            services.store.read(&services.job).await?.cli_check_registering(id,socket,fence.owner_boot()).await?;
+                        }
                     }
                     let proof=super::finance_proof(services,op,call).await?;
                     let mut tx=services.store.write(&services.job,&fence).await?;

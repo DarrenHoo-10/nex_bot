@@ -193,3 +193,47 @@ async fn writer_takeover_stops_a_late_registration_before_any_further_rpc() {
             THEN RAISE EXCEPTION 'unexpected takeover settlement'; END IF; END $$").await;
     }).await;
 }
+
+#[tokio::test]
+async fn recovered_producer_stops_before_the_next_image_and_selection_is_not_a_revoke_attempt() {
+    isolated(|db| async move {
+        let h = Harness::new(db).await;
+        let gate = Arc::new(Barrier::default());
+        let resources = Arc::new(LocalImages {
+            before_register: Some(gate.clone()),
+            ..Default::default()
+        });
+        let op = bridge::setup(&h, resources.clone(), "late", &["pic", "second"]).await;
+        let ctx = tool_call();
+        let (result, ()) = tokio::join!(h.registry.dispatch(&op, &ctx), async {
+            gate.wait().await;
+            h.seed(
+                "UPDATE app.cli_op_receipts SET deadline=1;
+                UPDATE app.cli_bridge_images SET next_check=1",
+            )
+            .await;
+            recover(&h).await;
+            gate.resume.notify_one();
+        });
+        assert!(matches!(result.unwrap(),Dispatch::Delivered(r) if r.outcome==ToolOutcome::Failed));
+        assert_eq!(resources.count.load(Ordering::SeqCst), 1);
+        assert!(h.sender.frames().is_empty());
+        let fence = h.job.claim(&h.store, &call()).await.unwrap();
+        for _ in 0..2 {
+            let mut tx = h.store.write(&h.job, &fence).await.unwrap();
+            assert_eq!(tx.cli_bridge_revocations(None).await.unwrap().len(), 2);
+            tx.commit().await.unwrap();
+        }
+        assert!(matches!(
+            h.hub.retry_image_revocations(None).await,
+            Err(CoreError::MissingService)
+        ));
+        let attempts = resources.revocations.lock().unwrap().len();
+        h.seed("UPDATE app.cli_bridge_images SET expires_at=1 WHERE phase='revoke'")
+            .await;
+        h.hub.retry_image_revocations(None).await.unwrap();
+        assert_eq!(resources.revocations.lock().unwrap().len(), attempts);
+        assert!(bridge::copies(&h).await.is_empty());
+    })
+    .await;
+}

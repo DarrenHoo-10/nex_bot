@@ -1,6 +1,30 @@
 use super::*;
 use crate::domains::teams::Work;
 
+impl crate::postgres::PgRead {
+    /// A live workspace alone cannot authorize the next registration.
+    /// Recovery may already have settled the first image's operation.
+    pub async fn cli_check_registering(
+        &mut self,
+        op: &str,
+        socket: Uuid,
+        boot: Uuid,
+    ) -> Result<()> {
+        let live:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_bridge_images b
+            JOIN app.cli_op_receipts r USING(wid,op_id,socket)
+            JOIN app.cli_agent_ops d ON (d.wid,d.id)=(b.wid,b.op_id)
+            JOIN app.outbox o ON (o.wid,o.effect_key,o.attempt_id)=(b.wid,b.effect_key,b.attempt_id)
+            WHERE b.wid=app.current_wid() AND b.op_id=$1 AND b.socket=$2 AND b.owner_boot=$3
+            AND b.phase='registering' AND b.next_check>$4 AND r.deadline>$4 AND r.reply IS NULL
+            AND d.status='sent' AND o.kind='cli.team' AND o.state='sending' AND o.claim_until>clock_timestamp())")
+            .bind(op).bind(socket).bind(boot).bind(now_ms()).fetch_one(self.connection()).await.map_err(db_error)?;
+        if !live {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
+}
+
 impl PgWrite {
     // Only inserts can acquire this ownership. A path from an existing image
     // can never be attached to a new attempt and then removed on a rejection.

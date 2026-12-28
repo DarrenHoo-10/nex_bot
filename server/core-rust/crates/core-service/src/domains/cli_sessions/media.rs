@@ -495,6 +495,12 @@ impl Hub {
         Ok(())
     }
 }
+struct Producer<'a> {
+    call: &'a Call,
+    fence: &'a core_domain::access::WriteFence,
+    bridge: Option<(&'a str, Uuid)>,
+}
+
 impl Hub {
     pub(crate) async fn admit_bridge(&self, op: &str, socket: Uuid) -> Result<()> {
         let mut tx = self.write_workflow(&self.0.job, &self.call()).await?;
@@ -573,15 +579,20 @@ impl Hub {
         args: &Value,
         call: &Call,
         fence: &core_domain::access::WriteFence,
+        bridge: Option<(&str, Uuid)>,
     ) -> Result<()> {
-        self.register_routes(args, Some((call, fence))).await
+        self.register_routes(
+            args,
+            Some(Producer {
+                call,
+                fence,
+                bridge,
+            }),
+        )
+        .await
     }
 
-    async fn register_routes(
-        &self,
-        args: &Value,
-        producer: Option<(&Call, &core_domain::access::WriteFence)>,
-    ) -> Result<()> {
+    async fn register_routes(&self, args: &Value, producer: Option<Producer<'_>>) -> Result<()> {
         let Some(text) = args["text"]
             .as_str()
             .filter(|s| s.contains("/api/cli-agents/images/") && s.contains("?ticket="))
@@ -612,11 +623,19 @@ impl Hub {
                 return Err(CoreError::Forbidden);
             }
             let mut rpc = self.call();
-            if let Some((call, fence)) = producer {
-                call.check()?;
-                self.0.store.validate(&self.0.job, fence).await?;
-                rpc.deadline = rpc.deadline.min(call.deadline);
-                rpc.cancel = call.cancel.child_token();
+            if let Some(p) = &producer {
+                p.call.check()?;
+                self.0.store.validate(&self.0.job, p.fence).await?;
+                if let Some((op, socket)) = p.bridge {
+                    self.0
+                        .store
+                        .read(&self.0.job)
+                        .await?
+                        .cli_check_registering(op, socket, p.fence.owner_boot())
+                        .await?;
+                }
+                rpc.deadline = rpc.deadline.min(p.call.deadline);
+                rpc.cancel = p.call.cancel.child_token();
             }
             rpc.check()?;
             tokio::time::timeout_at(
