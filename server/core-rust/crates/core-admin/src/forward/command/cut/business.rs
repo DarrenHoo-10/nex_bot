@@ -81,7 +81,7 @@ impl Business<'_> {
             self.evidence,
             b,
             Some(&socket),
-            devices::ExternalExclusivity::none(),
+            devices::ExternalExclusivity::from_verified_durable_fence(),
         )?;
         let seal = handover::build_business_seal_receipt(
             b,

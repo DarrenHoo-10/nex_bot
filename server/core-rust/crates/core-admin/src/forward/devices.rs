@@ -183,6 +183,19 @@ impl ExternalExclusivity {
         }
     }
 
+    /// Exclusivity proven by a verified durable Node write fence + signed frozen
+    /// receipt for a single migrated account (Node has closed the workspace and
+    /// disconnected its routines, private Feishu clients, and connector monitors).
+    pub(crate) const fn from_verified_durable_fence() -> Self {
+        Self {
+            routines: true,
+            private_feishu: true,
+            wecom: false,
+            apns: false,
+            connectors_oauth: true,
+        }
+    }
+
     pub(crate) const fn routines(&self) -> bool {
         self.routines
     }

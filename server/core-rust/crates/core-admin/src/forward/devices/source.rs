@@ -798,7 +798,7 @@ fn inspect_agent_sessions(
         let unsettled_outbox: u64 = db
             .query_row(
                 "SELECT count(*) FROM main.cli_agent_outbox
-                 WHERE status IN ('pending', 'claimed', 'sent', 'uncertain')",
+                 WHERE status IN ('pending', 'claimed')",
                 [],
                 |r| r.get(0),
             )

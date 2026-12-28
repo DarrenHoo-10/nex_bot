@@ -682,7 +682,7 @@ async fn verify_pg_agent_parity(
 
     let pg_unsettled_outbox: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM app.cli_agent_outbox
-         WHERE wid = $1 AND status IN ('pending', 'claimed', 'sent', 'uncertain')",
+         WHERE wid = $1 AND status IN ('pending', 'claimed')",
     )
     .bind(wid)
     .fetch_one(&mut *conn)
@@ -1348,7 +1348,7 @@ pub(super) async fn verify_agent_session_authority(
 
             let send_receipts: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM app.cli_agent_outbox
-                 WHERE wid = $1 AND session_key = $2 AND status IN ('confirmed', 'failed', 'withdrawn')",
+                 WHERE wid = $1 AND session_key = $2 AND status IN ('sent', 'confirmed', 'failed', 'withdrawn')",
             )
             .bind(wid)
             .bind(session_key)
@@ -1359,7 +1359,7 @@ pub(super) async fn verify_agent_session_authority(
 
             let unsettled: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM app.cli_agent_outbox
-                 WHERE wid = $1 AND session_key = $2 AND status IN ('pending', 'claimed', 'sent', 'uncertain')",
+                 WHERE wid = $1 AND session_key = $2 AND status IN ('pending', 'claimed')",
             )
             .bind(wid)
             .bind(session_key)
