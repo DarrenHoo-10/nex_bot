@@ -80,10 +80,10 @@ function insertTask(
     authorized_session_id: app.store.session,
     objective: "drain fixture task",
     status: overrides.status,
-    max_model_calls: 10,
-    max_tool_calls: 10,
-    token_budget: 10_000,
-    deadline_at: createdAt + 60_000,
+    legacy_max_model_calls: 10,
+    legacy_max_tool_calls: 10,
+    legacy_token_budget: 10_000,
+    legacy_deadline_at: createdAt + 60_000,
     run_generation: 1,
     result_summary: overrides.endedAt ? "done" : null,
     created_at: createdAt,
@@ -286,7 +286,7 @@ describe("CDC handoff drain (drainForHandoff)", () => {
       nonce_hash: "e".repeat(64),
       status: "pending",
       state_hash: "f".repeat(64),
-      secret_ref: null,
+      secret_ref: "identity-login:lt-1",
       challenge_json: null,
       attempts: 0,
       created_at: Date.now(),
@@ -294,7 +294,7 @@ describe("CDC handoff drain (drainForHandoff)", () => {
     });
     expect(inspectDrainBlockers(app, false)).toContain("login_transactions_pending");
     expect(await drainForHandoff(app, false)).toBe(false);
-    app.store.run("UPDATE login_transactions SET status = 'consumed' WHERE id = ?", "lt-1");
+    app.store.run("UPDATE login_transactions SET status = 'consumed', secret_ref = NULL, consumed_at = ? WHERE id = ?", Date.now(), "lt-1");
 
     // 5. Pending attachment deletion
     app.store.insert("pending_attachment_deletions", {
