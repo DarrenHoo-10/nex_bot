@@ -2,6 +2,7 @@ import { COMPUTER_STREAM_PATH } from "../../shared/computer-preview.ts";
 import { DICTATION_PATH } from "../../shared/dictation.ts";
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createPersonalApp, type AppOptions } from "./index.ts";
@@ -17,6 +18,9 @@ import { GOOGLE_CALLBACK } from "./gmail-provider.ts";
 import { GITHUB_CALLBACK } from "./github-provider.ts";
 import { CLI_STREAM_PATH } from "./upgrade.ts";
 import { cliImageId } from "../../shared/cli-images.ts";
+import { createCdcController, type CdcWorkspaceEntry } from "./cdc/control.ts";
+import { createHandoffFenceController, type CdcFenceTarget } from "./cdc/fence.ts";
+import { prepareDecoupledRootHost } from "./cdc/root.ts";
 
 type App = Awaited<ReturnType<typeof createPersonalApp>>;
 
@@ -25,16 +29,39 @@ export async function createWorkspaceService(options: AppOptions) {
   if (options.identity === false) throw new Error("账号工作区必须启用 NexorAI 登录");
   const dictationGlobalLimit: DictationConcurrencyLimit = { active: 0, max: 8 };
   const phoneLoginEnabled = options.phoneLoginEnabled ?? (process.env.NEXBOT_ENABLE_PHONE_LOGIN === "1");
-  const primary = await createPersonalApp({ ...options, phoneLoginEnabled, hostDevice: false, accountWorkspaces: true, isAdmin: true, dictationGlobalLimit });
+  const sharedFeishuAppId = options.sharedFeishuAppId ?? options.stock?.managedAppId ?? process.env.NEX_CORE_STOCK_FEISHU_APP_ID;
+  const rootHost = prepareDecoupledRootHost({ legacyRootDir: options.dir, sharedFeishuAppId });
+  const primary = rootHost.mode === "decoupled"
+    ? await createPersonalApp({
+        ...options,
+        dir: rootHost.hostDir,
+        key: createHmac("sha256", options.key).update("nexbot-root-host-v1:" + rootHost.publicCoreId).digest(),
+        token: randomBytes(32).toString("base64url"),
+        publicCoreId: rootHost.publicCoreId,
+        phoneLoginEnabled,
+        hostDevice: false,
+        accountWorkspaces: true,
+        isAdmin: false,
+        dictationGlobalLimit,
+      })
+    : await createPersonalApp({ ...options, phoneLoginEnabled, hostDevice: false, accountWorkspaces: true, isAdmin: true, dictationGlobalLimit });
   const workspaces = new Map<string, App>(), pending = new Map<string, Promise<App>>();
   const deleting = new Set<string>(), quarantined = new Set<string>(), retiredKeys = new Set<string>(), retiring = new Set<Promise<void>>();
+  const fencedKeys = new Set<string>(), freezingKeys = new Set<string>(), inFlightRequests = new Map<string, number>(), workspaceKeys = new WeakMap<App, string>();
+  function trackInFlight(key: string, delta: 1 | -1) {
+    const next = (inFlightRequests.get(key) ?? 0) + delta;
+    if (next <= 0) inFlightRequests.delete(key);
+    else inFlightRequests.set(key, next);
+  }
   const directory = path.join(options.dir, "account-workspaces");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   // Deleted accounts: `<key>.json` is the deletion intent, `<key>/` the moved workspace awaiting removal.
   const trash = path.join(options.dir, "deleted-workspaces");
   mkdirSync(trash, { recursive: true, mode: 0o700 });
-  const publicCoreId = String(primary.store.get("SELECT core_id FROM workspaces")!.core_id);
+  const publicCoreId = rootHost.mode === "decoupled" ? rootHost.publicCoreId : String(primary.store.get("SELECT core_id FROM workspaces")!.core_id);
   const issuer = String(primary.identity!.configuration()!.base_url);
+  const workspaceDirFor = (key: string) =>
+    rootHost.mode === "decoupled" && key === rootHost.legacyRootKey ? rootHost.legacyRootDir : path.join(directory, key);
   const workspaceKey = (subject: string) => hash(JSON.stringify([issuer, subject]));
   function verifyWorkspaceSubject(key: string, candidateIssuer: string | undefined, candidateSubject: string | undefined): candidateSubject is string {
     return Boolean(candidateIssuer && candidateSubject && candidateIssuer === issuer && workspaceKey(candidateSubject) === key);
@@ -63,7 +90,7 @@ export async function createWorkspaceService(options: AppOptions) {
   let closing = false;
   let shutdown: Promise<void> | undefined;
   let channelsReady = false;
-  const apps = () => [primary, ...workspaces.values()];
+  const apps = () => (rootHost.mode === "decoupled" ? [...workspaces.values()] : [primary, ...workspaces.values()]);
   const sessionRoutes = new Map<string, App>();
   function workspaceForSession(token: string) {
     if (!token || token.length > 200) return undefined;
@@ -81,7 +108,7 @@ export async function createWorkspaceService(options: AppOptions) {
     return target;
   }
   const feishuRouter=new FeishuWorkspaceRouter(primary.store,apps);
-  feishuRouter.setSharedApp(options.sharedFeishuAppId ?? options.stock?.managedAppId ?? process.env.NEX_CORE_STOCK_FEISHU_APP_ID);
+  feishuRouter.setSharedApp(sharedFeishuAppId);
   function installChannels(app:App) {
     app.wecom.otherWorkspaces = () => apps().filter(other => other !== app).map(other => other.wecom);
     // A device signing into a different account after an offline logout must stop receiving the old account's alerts.
@@ -89,7 +116,7 @@ export async function createWorkspaceService(options: AppOptions) {
     feishuRouter.install(app);
     app.setFeishuAccounts((action,data)=> action==='list'?feishuRouter.appsFor(app):action==='bind'?feishuRouter.startBinding(app,data):action==='unbind'?feishuRouter.unbind(app,data):feishuRouter.claim(app,data));
   }
-  installChannels(primary);
+  if (rootHost.mode === "legacy") installChannels(primary);
   const feishuRecovery=setInterval(()=>{if(!closing)void feishuRouter.recover();},1000);feishuRecovery.unref();
   function existingSubject(app: App) {
     return app.store.get("SELECT e.subject FROM external_identities e JOIN identity_provider p ON p.external_identity_id=e.id WHERE e.issuer=? AND e.status='active'", issuer)?.subject;
@@ -344,10 +371,101 @@ export async function createWorkspaceService(options: AppOptions) {
       }
     }
   }
+  const rootCdcEntry: CdcWorkspaceEntry = {
+    id: "root",
+    isRoot: true,
+    dbs: { core: primary.store.db, runtime: primary.runtime.projection.db },
+    isEligible: () => !closing,
+  };
+  function accountCdcEntry(key: string, app: App): CdcWorkspaceEntry {
+    return {
+      id: key,
+      isRoot: false,
+      expectedKey: key,
+      dbs: { core: app.store.db, runtime: app.runtime.projection.db },
+      isEligible: () => {
+        if (closing || workspaces.get(key) !== app) return false;
+        // Draining still writes the last CDC events; only detachment ends capture.
+        if (fencedKeys.has(key)) return false;
+        if (deletedKeySet.has(key) || retiredKeys.has(key) || quarantined.has(key) || deleting.has(key)) return false;
+        return parseIntent(key).kind === "missing";
+      },
+    };
+  }
+  const cdcControl = createCdcController({
+    issuer,
+    listWorkspaces: () => (
+      rootHost.mode === "decoupled"
+        ? [...workspaces.entries()].map(([k, a]) => accountCdcEntry(k, a))
+        : [rootCdcEntry, ...[...workspaces.entries()].map(([k, a]) => accountCdcEntry(k, a))]
+    ),
+    isSubjectDeleted: (subject) => isDeletedSubject(subject),
+    onRefresh: () => { void fenceControl.poll(); },
+  });
+  const rootFenceTarget: CdcFenceTarget = {
+    id: "root",
+    isRoot: true,
+    workspaceDir: options.dir,
+    dbs: { core: primary.store.db, runtime: primary.runtime.projection.db },
+    app: primary,
+    isEligible: () => !closing,
+    inFlightCount: () => 0,
+    beginAdmissionFreeze: () => {},
+    cancelAdmissionFreeze: () => {},
+    commitFrozen: async () => {},
+  };
+  function accountFenceTarget(key: string, app: App): CdcFenceTarget {
+    return {
+      id: key,
+      isRoot: false,
+      expectedKey: key,
+      workspaceDir: workspaceDirFor(key),
+      dbs: { core: app.store.db, runtime: app.runtime.projection.db },
+      app,
+      isEligible: () => {
+        if (closing || workspaces.get(key) !== app || fencedKeys.has(key)) return false;
+        if (deletedKeySet.has(key) || retiredKeys.has(key) || quarantined.has(key) || deleting.has(key)) return false;
+        return parseIntent(key).kind === "missing";
+      },
+      inFlightCount: () => inFlightRequests.get(key) ?? 0,
+      beginAdmissionFreeze: () => { freezingKeys.add(key); },
+      cancelAdmissionFreeze: () => { freezingKeys.delete(key); },
+      commitFrozen: async () => {
+        fencedKeys.add(key);
+        freezingKeys.delete(key);
+        cdcControl.markFenced(app.store.db);
+        detachWorkspace(key, app);
+        await app.close();
+      },
+    };
+  }
+  const fenceControl = createHandoffFenceController({
+    issuer,
+    listTargets: () => (
+      rootHost.mode === "decoupled"
+        ? [...workspaces.entries()].map(([k, a]) => accountFenceTarget(k, a))
+        : [rootFenceTarget, ...[...workspaces.entries()].map(([k, a]) => accountFenceTarget(k, a))]
+    ),
+    isSubjectDeleted: (subject) => isDeletedSubject(subject),
+    getAuthorizedCapture: (key) => cdcControl.getAuthorizedCapture(key),
+  });
+  function guardWorkspaceFenceState(key: string) {
+    if (fencedKeys.has(key) || freezingKeys.has(key)) {
+      throw new IdentityError(503, "该账号正在迁移维护，请稍后重试");
+    }
+    if (fenceControl.checkPersistedFence(key, workspaceDirFor(key)).fenced) {
+      fencedKeys.add(key);
+      throw new IdentityError(503, "该账号正在迁移维护，请稍后重试");
+    }
+  }
   async function load(key: string) {
     if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
     guardWorkspaceDeletionState(key);
+    guardWorkspaceFenceState(key);
     const existing = workspaces.get(key); if (existing) return existing;
+    if (rootHost.mode === "decoupled" && key === rootHost.legacyRootKey) {
+      throw new IdentityError(503, "该账号正在迁移维护，请稍后重试");
+    }
     const inFlight = pending.get(key); if (inFlight) return inFlight;
     if (options.maxWorkspaces && workspaces.size + pending.size >= options.maxWorkspaces) throw new IdentityError(503, "工作区容量已满，请联系服务管理员");
     const promise = (async () => {
@@ -361,6 +479,7 @@ export async function createWorkspaceService(options: AppOptions) {
       if (subject && workspaceKey(String(subject)) !== key) { await app.close(); throw new Error("工作区身份索引不一致"); }
       try {
         guardWorkspaceDeletionState(key);
+        guardWorkspaceFenceState(key);
       } catch (error) {
         await app.close().catch(() => {});
         throw error;
@@ -368,6 +487,7 @@ export async function createWorkspaceService(options: AppOptions) {
       // Only additional accounts can be deleted from a client; the owner's workspace has no hook and refuses.
       app.identity!.isSubjectDeleted = (s: string) => isDeletedSubject(s);
       app.identity!.prepareAccountDelete = (deletingSubject) => {
+        if (fencedKeys.has(key) || freezingKeys.has(key)) throw new IdentityError(409, "该账号正在迁移维护，暂不可注销");
         if (retiredKeys.has(key)) throw new IdentityError(410, "该账号正在注销，请稍后重试");
         if (quarantined.has(key)) throw new IdentityError(409, "该账号注销状态待确认，暂不可操作");
         if (deleting.has(key)) throw new IdentityError(409, "该账号正在注销，请勿重复操作");
@@ -392,6 +512,7 @@ export async function createWorkspaceService(options: AppOptions) {
             objects,
             ...(harvested.failed ? { inspectFailed: true } : {}),
           });
+          cdcControl.pauseWorkspace({ core: app.store.db, runtime: app.runtime.projection.db });
         } catch (error) {
           deleting.delete(key);
           throw error;
@@ -405,12 +526,14 @@ export async function createWorkspaceService(options: AppOptions) {
           }
         } finally {
           deleting.delete(key);
+          cdcControl.reconcileWorkspace(accountCdcEntry(key, app));
         }
       };
       app.identity!.markAccountDeleteUnknown = (deletingSubject) => {
         quarantined.add(key);
         detachWorkspace(key, app);
         deleting.delete(key);
+        cdcControl.pauseWorkspace({ core: app.store.db, runtime: app.runtime.projection.db });
         try {
           const prev = parseIntent(key);
           const prevIntent = prev.kind === "valid" ? prev.intent : undefined;
@@ -438,6 +561,7 @@ export async function createWorkspaceService(options: AppOptions) {
         // Freeze, verify subject, record permanent tombstone, invalidate pending OAuth transactions, and detach immediately upon upstream 202.
         retiredKeys.add(key);
         detachWorkspace(key, app);
+        cdcControl.pauseWorkspace({ core: app.store.db, runtime: app.runtime.projection.db });
         try {
           const prev = parseIntent(key);
           const prevIntent = prev.kind === "valid" ? prev.intent : undefined;
@@ -467,8 +591,9 @@ export async function createWorkspaceService(options: AppOptions) {
         }
       };
       app.identity!.onAccountDeleted = () => retire(key, app);
+      workspaceKeys.set(app, key);
       workspaces.set(key, app); installChannels(app);
-      if (channelsReady) { app.feishu.start(); app.wecom.start(); }
+      if (channelsReady) { cdcControl.reconcileWorkspace(accountCdcEntry(key, app)); app.feishu.start(); app.wecom.start(); }
       return app;
     })();
     pending.set(key, promise);
@@ -498,6 +623,7 @@ export async function createWorkspaceService(options: AppOptions) {
     retiredKeys.add(key);
     deleting.add(key);
     detachWorkspace(key, app);
+    cdcControl.pauseWorkspace({ core: app.store.db, runtime: app.runtime.projection.db });
     let subject: string | undefined;
     let intent: Intent = { key, state: "confirmed", at: Date.now() };
     let persistedConfirmed = false;
@@ -674,8 +800,11 @@ export async function createWorkspaceService(options: AppOptions) {
     if (shutdown) return shutdown;
     closing = true;
     clearInterval(feishuRecovery); clearInterval(sweeper);
+    cdcControl.close();
+    fenceControl.close();
     shutdown = (async () => {
       await Promise.allSettled(pending.values());
+      await fenceControl.drainPending();
       await Promise.allSettled(retiring);
       const closed = await Promise.allSettled([...workspaces.values()].map(app => app.close()));
       await Promise.allSettled(retiring);
@@ -745,8 +874,40 @@ export async function createWorkspaceService(options: AppOptions) {
       }
     }
     void sweep();
+    if (rootHost.mode === "decoupled") {
+      if (fenceControl.checkPersistedFence(rootHost.legacyRootKey, rootHost.legacyRootDir).fenced) {
+        fencedKeys.add(rootHost.legacyRootKey);
+      } else {
+        guardWorkspaceDeletionState(rootHost.legacyRootKey);
+        const legacyRoot = await createPersonalApp({
+          ...options,
+          dir: rootHost.legacyRootDir,
+          key: options.key,
+          token: options.token,
+          publicCoreId,
+          phoneLoginEnabled,
+          dictationProvider: primary.dictation.provider ?? null,
+          dictationGlobalLimit,
+          listen: false,
+          serviceOrigin: primary.origin,
+          hostDevice: false,
+          accountWorkspaces: true,
+          isAdmin: true,
+        });
+        const rootSubject = existingSubject(legacyRoot);
+        if (!rootSubject || String(rootSubject) !== rootHost.legacyRootSubject) {
+          await legacyRoot.close().catch(() => {});
+          throw new Error("工作区身份索引不一致");
+        }
+        legacyRoot.identity!.isSubjectDeleted = (s: string) => isDeletedSubject(s);
+        workspaceKeys.set(legacyRoot, rootHost.legacyRootKey);
+        workspaces.set(rootHost.legacyRootKey, legacyRoot);
+        installChannels(legacyRoot);
+      }
+    }
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       if (!/^[a-f0-9]{64}$/.test(entry.name) || !entry.isDirectory() || lstatSync(path.join(directory, entry.name)).isSymbolicLink()) throw new Error("工作区目录无效");
+      if (rootHost.mode === "decoupled" && entry.name === rootHost.legacyRootKey) throw new Error("工作区身份索引不一致");
       if (quarantined.has(entry.name) || deletedKeySet.has(entry.name)) continue;
       const intent = parseIntent(entry.name);
       if (intent.kind !== "missing") {
@@ -757,19 +918,52 @@ export async function createWorkspaceService(options: AppOptions) {
         }
         continue;
       }
+      if (fenceControl.checkPersistedFence(entry.name, path.join(directory, entry.name)).fenced) {
+        fencedKeys.add(entry.name);
+        continue;
+      }
       await load(entry.name);
     }
-    primary.feishu.start();
+    if (rootHost.mode === "legacy") primary.feishu.start();
     channelsReady = true;
     for (const app of workspaces.values()) app.feishu.start();
     for (const app of apps()) app.wecom.start();
+    async function dispatchChildRequest(target: App, request: IncomingMessage, response: ServerResponse): Promise<boolean> {
+      const key = workspaceKeys.get(target);
+      if (!key || fencedKeys.has(key) || freezingKeys.has(key) || workspaces.get(key) !== target) {
+        if (!response.headersSent) {
+          response.writeHead(503, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+          response.end(JSON.stringify({ error: "该账号正在迁移维护，请稍后重试" }));
+        }
+        return true;
+      }
+      trackInFlight(key, 1);
+      try {
+        await target.handleRequest(request, response);
+        return true;
+      } finally {
+        trackInFlight(key, -1);
+      }
+    }
     primary.finance.routeGrant = async (grant) => {
       if (closing || grant.issuer !== issuer) throw new IdentityError(403, "金融账号的签发方不匹配");
       if (isDeletedSubject(grant.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
-      const target = existingSubject(primary) === grant.subject ? primary : await load(workspaceKey(grant.subject));
+      const isPrimary = rootHost.mode === "legacy" && existingSubject(primary) === grant.subject;
+      const targetKey = isPrimary ? undefined : workspaceKey(grant.subject);
+      if (targetKey) guardWorkspaceFenceState(targetKey);
+      const target = isPrimary ? primary : await load(targetKey!);
       if (closing) throw new IdentityError(503, "服务正在重启");
-      const session = await target.finance.accept(grant, () => target.agents.finance().botId, target !== primary);
-      target.runtime.startRecovered(); target.changed(); return session;
+      if (targetKey) {
+        guardWorkspaceFenceState(targetKey);
+        trackInFlight(targetKey, 1);
+      }
+      try {
+        const session = await target.finance.accept(grant, () => target.agents.finance().botId, target !== primary && !(rootHost.mode === "decoupled" && targetKey === rootHost.legacyRootKey));
+        cdcControl.reconcileWorkspace(target === primary ? rootCdcEntry : accountCdcEntry(targetKey!, target));
+        target.runtime.startRecovered(); target.changed(); return session;
+      } finally {
+        if (targetKey) trackInFlight(targetKey, -1);
+      }
     };
     const canaryHandoff = createCanaryHandoffClient(undefined, primary.identity!.clients.coreId());
     primary.identity!.routeVerified = async (upstream, client, loginOptions) => {
@@ -777,7 +971,9 @@ export async function createWorkspaceService(options: AppOptions) {
       if (isDeletedSubject(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
       if (canaryHandoff) {
         const key = workspaceKey(upstream.subject);
+        guardWorkspaceFenceState(key);
         const hasExistingNodeWorkspace = existingSubject(primary) === upstream.subject
+          || (rootHost.mode === "decoupled" && key === rootHost.legacyRootKey)
           || workspaces.has(key)
           || existsSync(path.join(directory, key, "core.db"));
         const handed = await canaryHandoff({
@@ -789,11 +985,24 @@ export async function createWorkspaceService(options: AppOptions) {
         });
         if (handed.handled) return handed.login;
       }
-      const target = existingSubject(primary) === upstream.subject ? primary : await load(workspaceKey(upstream.subject));
+      const isPrimary = rootHost.mode === "legacy" && existingSubject(primary) === upstream.subject;
+      const targetKey = isPrimary ? undefined : workspaceKey(upstream.subject);
+      if (targetKey) guardWorkspaceFenceState(targetKey);
+      const target = isPrimary ? primary : await load(targetKey!);
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
-      const login = target.identity!.acceptVerified(upstream, client, loginOptions);
-      target.runtime.startRecovered(); target.changed(); return login;
+      if (targetKey) {
+        guardWorkspaceFenceState(targetKey);
+        trackInFlight(targetKey, 1);
+      }
+      try {
+        const login = target.identity!.acceptVerified(upstream, client, loginOptions);
+        cdcControl.reconcileWorkspace(target === primary ? rootCdcEntry : accountCdcEntry(targetKey!, target));
+        target.runtime.startRecovered(); target.changed(); return login;
+      } finally {
+        if (targetKey) trackInFlight(targetKey, -1);
+      }
     };
+    if (rootHost.mode === "decoupled") primary.identity!.enableLoginRelay();
     primary.setRequestRouter(async (request, response) => {
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
       const route = new URL(request.url ?? "/", primary.origin).pathname;
@@ -801,63 +1010,62 @@ export async function createWorkspaceService(options: AppOptions) {
       if (monitorId) {
         const target = apps().find(app => app.store.get("SELECT 1 FROM personal_connector_monitors WHERE id=?", monitorId));
         if (!target || target === primary) return false;
-        await target.handleRequest(request, response);
-        return true;
+        return dispatchChildRequest(target, request, response);
       }
       const scanToken = feishuScanToken(route);
       if (scanToken) {
         const target = apps().find(app => app.feishu.registrationTarget(scanToken));
         if (!target || target === primary) return false;
-        await target.handleRequest(request, response); return true;
+        return dispatchChildRequest(target, request, response);
       }
       if ((route === GOOGLE_CALLBACK || route === GITHUB_CALLBACK) && request.method === "GET") {
         const state = new URL(request.url!, primary.origin).searchParams.get("state") ?? "";
         const target = apps().find((app) => app.connectors.oauth.ownsState(state));
         if (!target || target === primary) return false;
-        await target.handleRequest(request, response); return true;
+        return dispatchChildRequest(target, request, response);
       }
       // All password challenges belong to the endpoint, regardless of old cookies.
       const fileId = (request.method === "GET" || request.method === "HEAD") ? cliImageId(route) : undefined;
       if (fileId && new URL(request.url!, primary.origin).searchParams.has("ticket")) {
         const target = apps().find((app) => app.store.get("SELECT id FROM cli_agent_images WHERE id=? AND published=1", fileId));
-        if (target && target !== primary) { await target.handleRequest(request, response); return true; }
+        if (target && target !== primary) return dispatchChildRequest(target, request, response);
       }
       if ((request.method === "GET" || request.method === "HEAD") && route.startsWith(SITE_PREFIX)) {
         const target = apps().find((app) => app.cliRoutes.files.ownsSite(route));
         if (!target || target === primary) return false;
-        await target.handleRequest(request, response); return true;
+        return dispatchChildRequest(target, request, response);
       }
       if (route === "/api/devices/claim" && request.method === "POST") {
         // A Linux pairing code is spent in the workspace that issued it; the claim carries no session.
         const code = (await requestBody(request)).code;
         const target = apps().find((app) => app.gateway.ownsPairingCode(code));
         if (!target || target === primary) return false;
-        await target.handleRequest(request, response); return true;
+        return dispatchChildRequest(target, request, response);
       }
       if (route === "/api/devices/hold-status" && request.method === "GET") {
         const devToken = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
         const target = apps().find((app) => Boolean(app.gateway.authenticateDeviceToken(devToken)));
         if (!target || target === primary) return false;
-        await target.handleRequest(request, response); return true;
+        return dispatchChildRequest(target, request, response);
       }
       if (route === "/api/ext/v1/pair" && request.method === "POST") {
         const code = (await requestBody(request)).code;
         const target = apps().find((app) => app.externalBots.ownsPairingCode(code));
         if (!target || target === primary) return false;
-        await target.handleRequest(request, response); return true;
+        return dispatchChildRequest(target, request, response);
       }
       if (route === "/api/ext/v1/signal" && request.method === "GET") {
         const rawKey = request.headers["x-nexbot-signal-key"];
         const signalKey = typeof rawKey === "string" ? rawKey.trim() : "";
         const target = apps().find((app) => app.externalBots.ownsSignalKey(signalKey));
         if (!target || target === primary) return false;
-        await target.handleRequest(request, response); return true;
+        return dispatchChildRequest(target, request, response);
       }
       if (route.startsWith("/api/ext/v1/")) {
         const extToken = request.headers.authorization?.replace(/^Bearer /, "") ?? "";
         const target = apps().find((app) => app.externalBots.ownsToken(extToken));
         if (!target || target === primary) return false;
-        await target.handleRequest(request, response); return true;
+        return dispatchChildRequest(target, request, response);
       }
       if (["/api/auth/start", "/api/auth/respond", "/api/auth/poll", "/api/auth/callback", "/api/auth/email/continue", "/api/auth/register/code", "/api/auth/register", "/api/client/identity", "/api/client/downloads", "/api/client/update"].includes(route) || route.startsWith("/api/client/installer/") || !route.startsWith("/api/")) return false;
       let token = request.headers.authorization?.replace(/^Bearer /, "") ?? request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) ?? "";
@@ -865,7 +1073,7 @@ export async function createWorkspaceService(options: AppOptions) {
       const target = workspaceForSession(token);
       if (!target || target === primary) return false;
       // The chosen Core still checks expiry, revocation, membership and upstream status.
-      await target.handleRequest(request, response); return true;
+      return dispatchChildRequest(target, request, response);
     });
     primary.server.removeListener("upgrade", primary.handleUpgrade);
     primary.server.on("upgrade", (request, socket, head) => {
@@ -876,6 +1084,11 @@ export async function createWorkspaceService(options: AppOptions) {
         if (closing) { socket.destroy(); return; }
         const token = bearer || request.headers.cookie?.split(";").map((part) => part.trim()).find((part) => part.startsWith("nex="))?.slice(4) || "";
         const target = workspaceForSession(token);
+        if (!target && rootHost.mode === "decoupled") { socket.destroy(); return; }
+        if (target && target !== primary) {
+          const key = workspaceKeys.get(target);
+          if (!key || fencedKeys.has(key) || freezingKeys.has(key) || workspaces.get(key) !== target) { socket.destroy(); return; }
+        }
         (target ?? primary).handleUpgrade(request, socket, head);
         return;
       }
@@ -884,10 +1097,16 @@ export async function createWorkspaceService(options: AppOptions) {
       const digest = hash(token);
       const target = apps().find((app) => app.store.get("SELECT id FROM device_credentials WHERE access_hash=? AND status='active' AND access_expires_at>?", digest, Date.now()));
       if (!target) { socket.destroy(); return; }
+      if (target !== primary) {
+        const key = workspaceKeys.get(target);
+        if (!key || fencedKeys.has(key) || freezingKeys.has(key) || workspaces.get(key) !== target) { socket.destroy(); return; }
+      }
       target.gateway.handleUpgrade(request, socket, head);
     });
     primary.dictation.provider?.warmup?.();
-    return { ...primary, workspaces, feishuRouter, close: closeService };
+    cdcControl.start();
+    void fenceControl.poll();
+    return { ...primary, workspaces, feishuRouter, cdcControl, fenceControl, close: closeService };
   } catch (error) {
     await closeService(); throw error;
   }

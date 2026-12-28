@@ -2,7 +2,7 @@ import { publicDelegation, publicMessage, publicTask, publicToolFailure } from "
 import { httpErrorText, isSwitchSignal, publicFailureText } from "../../shared/public-errors.ts";
 import { WecomModule, type WecomOptions } from "./wecom/module.ts";
 import { AssistantLifecycle } from "./assistant-lifecycle.ts";
-import { Readable } from "node:stream";
+import { Readable, type Duplex } from "node:stream";
 import { createHash } from "node:crypto";
 import { HTML_PREVIEW_CSP, htmlPreviewShell } from '../../shared/html-preview-shell.mjs';
 import { THEME_BOOT_SCRIPT } from "../../shared/theme-boot.ts";
@@ -61,7 +61,7 @@ import { DictationStream, type DictationConcurrencyLimit } from "./dictation/str
 import { assertPublicUrl, canonicalIp, createPublicFetch, parseAllowedPrivateHosts, rateLimitIpKey } from "./net-guard.ts";
 import { configuredDictationProvider } from "./dictation/configuration.ts";
 import type { DictationProvider } from "./dictation/provider.ts";
-import { installUpgrade } from "./upgrade.ts";
+import { routeUpgrade } from "./upgrade.ts";
 import { DeviceNode } from "./node.ts";
 import { MessageActions } from "./message-actions.ts";
 import { AgentModule, isScreenImage } from "./agents.ts";
@@ -163,6 +163,15 @@ export async function createPersonalApp(options: AppOptions) {
   let lastLegacyStreamRefresh = 0;
   const verifyingStreams = new Set<ServerResponse>();
   let closing = false;
+  let activeRequests = 0;
+  let activeUpgrades = 0;
+  let vaultWakeupRunning = 0;
+  let handoffDraining = false;
+  let handoffDrained = false;
+  let handoffDrainPromise: Promise<boolean> | undefined;
+  let closePromise: Promise<void> | undefined;
+  let fullyClosed = false;
+  const trackedOAuthAttempts = new Map<string, string>();
   let wecom!: WecomModule;
   let feishu!: FeishuModule;
   let feishuAccounts: ((action:string,data:Record<string,unknown>)=>unknown|Promise<unknown>) | undefined;
@@ -385,7 +394,7 @@ export async function createPersonalApp(options: AppOptions) {
   };
   let origin = "";
   let requestRouter: ((request: IncomingMessage, response: ServerResponse) => Promise<boolean>) | undefined;
-  const server = createServer((request, response) => { void (async () => { if (!await requestRouter?.(request, response)) await route(request, response); })().catch((error: unknown) => {
+  const server = createServer((request, response) => { void (async () => { if (!await requestRouter?.(request, response)) await trackedRoute(request, response); })().catch((error: unknown) => {
     if (response.headersSent) { response.end(); return; }
     if (error instanceof NicknameRateLimitError) {
       json(response, error.status, { error: error.message, code: error.code, quota: error.quota });
@@ -568,32 +577,69 @@ export async function createPersonalApp(options: AppOptions) {
   const wakeupPage = 50;
   const drainVaultWakeups = async () => {
     if (closing) return;
-    const rows = vault.pendingWakeups(wakeupPage);
-    let postponed = false;
-    for (const row of rows) {
-      if (closing) break;
-      const requestId = String(row.request_id);
-      if (inFlightWakeups.has(requestId)) continue;
-      const kind = String(row.target_kind);
-      const targetId = String(row.target_id);
-      const content = String(row.content);
-      const sourceKey = String(row.source_key);
-      const attempts = Number(row.attempts ?? 0);
+    vaultWakeupRunning++;
+    try {
+      const rows = vault.pendingWakeups(wakeupPage);
+      let postponed = false;
+      for (const row of rows) {
+        if (closing) break;
+        const requestId = String(row.request_id);
+        if (inFlightWakeups.has(requestId)) continue;
+        const kind = String(row.target_kind);
+        const targetId = String(row.target_id);
+        const content = String(row.content);
+        const sourceKey = String(row.source_key);
+        const attempts = Number(row.attempts ?? 0);
 
-      if (kind === "bot") {
-        const activeBot = store.get(
-          "SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'",
-          targetId,
-          store.workspace,
-          store.owner,
-        );
-        if (!activeBot) {
-          vault.markWakeupDead(requestId);
-          continue;
-        }
-        if (store.isExternalBot(targetId)) {
+        if (kind === "bot") {
+          const activeBot = store.get(
+            "SELECT id FROM bots WHERE id=? AND workspace_id=? AND owner_user_id=? AND status='active'",
+            targetId,
+            store.workspace,
+            store.owner,
+          );
+          if (!activeBot) {
+            vault.markWakeupDead(requestId);
+            continue;
+          }
+          if (store.isExternalBot(targetId)) {
+            try {
+              const delivered = externalBots.deliverSystemNotice(targetId, content, sourceKey);
+              if (delivered) vault.markWakeupDelivered(requestId);
+              else vault.markWakeupDead(requestId);
+            } catch {
+              vault.rescheduleWakeup(requestId, attempts);
+            }
+            continue;
+          }
+          const rawConv = row.conversation_id ? String(row.conversation_id) : null;
+          const targetConv = rawConv && (
+            store.get("SELECT id FROM agent_jobs WHERE conversation_id=? AND bot_id=? AND stopped_at IS NULL", rawConv, targetId) ||
+            store.get("SELECT id FROM conversations WHERE id=? AND bot_id=? AND status='open'", rawConv, targetId)
+          )
+            ? rawConv
+            : String(store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", targetId)?.conversation_id ?? "");
+          if (!targetConv) {
+            vault.markWakeupDead(requestId);
+            continue;
+          }
+          if (
+            store.get("SELECT id FROM agent_messages WHERE source_key=?", sourceKey) ||
+            store.get("SELECT id FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", targetConv, sourceKey)
+          ) {
+            vault.markWakeupDelivered(requestId);
+            continue;
+          }
+          // Deliver only when the target conversation is idle (no unfinished task / live worker). A busy one is
+          // postponed with backoff so it moves behind other due rows instead of starving other sessions.
+          const busyTask = store.get("SELECT id FROM tasks WHERE conversation_id=? AND ended_at IS NULL", targetConv);
+          if (busyTask) {
+            vault.rescheduleWakeup(requestId, attempts);
+            postponed = true;
+            continue;
+          }
           try {
-            const delivered = externalBots.deliverSystemNotice(targetId, content, sourceKey);
+            const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id), null);
             if (delivered) vault.markWakeupDelivered(requestId);
             else vault.markWakeupDead(requestId);
           } catch {
@@ -601,60 +647,28 @@ export async function createPersonalApp(options: AppOptions) {
           }
           continue;
         }
-        const rawConv = row.conversation_id ? String(row.conversation_id) : null;
-        const targetConv = rawConv && (
-          store.get("SELECT id FROM agent_jobs WHERE conversation_id=? AND bot_id=? AND stopped_at IS NULL", rawConv, targetId) ||
-          store.get("SELECT id FROM conversations WHERE id=? AND bot_id=? AND status='open'", rawConv, targetId)
-        )
-          ? rawConv
-          : String(store.get("SELECT a.conversation_id FROM assistant_conversations a JOIN conversations c ON c.id=a.conversation_id WHERE a.bot_id=? AND c.status='open'", targetId)?.conversation_id ?? "");
-        if (!targetConv) {
-          vault.markWakeupDead(requestId);
-          continue;
-        }
-        if (
-          store.get("SELECT id FROM agent_messages WHERE source_key=?", sourceKey) ||
-          store.get("SELECT id FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", targetConv, sourceKey)
-        ) {
-          vault.markWakeupDelivered(requestId);
-          continue;
-        }
-        // Deliver only when the target conversation is idle (no unfinished task / live worker). A busy one is
-        // postponed with backoff so it moves behind other due rows instead of starving other sessions.
-        const busyTask = store.get("SELECT id FROM tasks WHERE conversation_id=? AND ended_at IS NULL", targetConv);
-        if (busyTask) {
-          vault.rescheduleWakeup(requestId, attempts);
-          postponed = true;
-          continue;
-        }
-        try {
-          const delivered = agents.systemInput(targetId, targetConv, content, sourceKey, String(row.session_id), null);
-          if (delivered) vault.markWakeupDelivered(requestId);
-          else vault.markWakeupDead(requestId);
-        } catch {
-          vault.rescheduleWakeup(requestId, attempts);
-        }
-        continue;
-      }
 
-      if (kind === "cli") {
-        if (cliSecrets.hasFillWaiter(requestId)) continue;
-        inFlightWakeups.add(requestId);
-        void cliSecrets
-          .deliverWakeup(requestId, targetId, content, sourceKey)
-          .then((delivered) => {
-            if (delivered) vault.markWakeupDelivered(requestId);
-          })
-          .catch(() => {
-            vault.rescheduleWakeup(requestId, attempts);
-          })
-          .finally(() => {
-            inFlightWakeups.delete(requestId);
-          });
+        if (kind === "cli") {
+          if (cliSecrets.hasFillWaiter(requestId)) continue;
+          inFlightWakeups.add(requestId);
+          void cliSecrets
+            .deliverWakeup(requestId, targetId, content, sourceKey)
+            .then((delivered) => {
+              if (delivered) vault.markWakeupDelivered(requestId);
+            })
+            .catch(() => {
+              vault.rescheduleWakeup(requestId, attempts);
+            })
+            .finally(() => {
+              inFlightWakeups.delete(requestId);
+            });
+        }
       }
+      // A full page may hide due rows behind the postponed ones: take the next page right away.
+      if (postponed && rows.length >= wakeupPage) scheduleVaultWakeups?.();
+    } finally {
+      vaultWakeupRunning--;
     }
-    // A full page may hide due rows behind the postponed ones: take the next page right away.
-    if (postponed && rows.length >= wakeupPage) scheduleVaultWakeups?.();
   };
   scheduleVaultWakeups = () => {
     if (closing || wakeupScheduled || !vault.hasPendingWakeups()) return;
@@ -801,7 +815,20 @@ export async function createPersonalApp(options: AppOptions) {
     dictation.close();
     await ownedDictationProvider?.close?.();
   }
-  const handleUpgrade = installUpgrade(server, { device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, computerPreview: computerPreview.handleUpgrade, dictation: dictation.handleUpgrade });
+  const dispatchUpgrade = routeUpgrade({ device: gateway.handleUpgrade, stream: cliStream.handleUpgrade, computerPreview: computerPreview.handleUpgrade, dictation: dictation.handleUpgrade });
+  const handleUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    if (closing || handoffDraining || handoffDrained) {
+      socket.destroy();
+      return;
+    }
+    activeUpgrades++;
+    try {
+      dispatchUpgrade(request, socket, head);
+    } finally {
+      activeUpgrades--;
+    }
+  };
+  server.on("upgrade", handleUpgrade);
   clients.protectedSessionIds = () => gateway.onlineDeviceSessionIds();
   clients.onSessionEvicted = (sessionId) => {
     gateway.closePhoneSession(sessionId);
@@ -997,11 +1024,23 @@ export async function createPersonalApp(options: AppOptions) {
         const task = store.get("SELECT * FROM tasks WHERE id=?", worker.taskId);
         if (task && !await runtime.authorizeTask!(task).catch(() => false)) runtime.cancel(worker.taskId, TASK_CANCEL_AUTH_LOST_SUMMARY, "auth_lost");
       }
-    })().catch(() => {}).finally(() => { checkingSessions = false; });
+    })().catch(() => {}).finally(() => { checkingSessions = false; heartbeatJob = undefined; });
   }, 15_000); heartbeat.unref();
   function setCookie(response: ServerResponse, token: string, requestOrigin: string, expiresAt: number) {
     const maxAge = Math.max(1, Math.floor((expiresAt - Date.now()) / 1000));
     response.setHeader("Set-Cookie", `nex=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${requestOrigin.startsWith("https:") ? "; Secure" : ""}`);
+  }
+  async function trackedRoute(request: IncomingMessage, response: ServerResponse) {
+    if (closing || handoffDraining || handoffDrained) {
+      json(response, 503, { error: "工作区正在切换，请稍后重试", code: "workspace_handoff" });
+      return;
+    }
+    activeRequests++;
+    try {
+      await route(request, response);
+    } finally {
+      activeRequests--;
+    }
   }
   async function route(request: IncomingMessage, response: ServerResponse) {
     const url = new URL(request.url ?? "/", origin);
@@ -1145,7 +1184,7 @@ export async function createPersonalApp(options: AppOptions) {
     // A NexAgent page preview: the capability token in the path is the only credential (files.ts).
     if (isReadMethod && url.pathname.startsWith(SITE_PREFIX)) { sendFileBytes(await cliRoutes.files.serveSite(url.pathname)); return; }
     if (url.pathname === "/api/finance/exchange" && request.method === "POST") {
-      if (options.isAdmin === false) throw new IdentityError(403, "仅主工作区可以交换金融会话");
+      if (options.isAdmin === false && !finance.routeGrant) throw new IdentityError(403, "仅主工作区可以交换金融会话");
       if (request.headers.origin || request.headers["sec-fetch-site"]) throw new IdentityError(403, "金融会话交换仅供服务端使用");
       const exchange = await finance.exchange(request.headers.authorization, await body(request), () => agents.finance().botId);
       changed(); json(response, 200, exchange); return;
@@ -2329,7 +2368,9 @@ export async function createPersonalApp(options: AppOptions) {
       if (url.pathname === "/api/client/logout") { connectors.oauth.cancelSession(String(session.id)); cliStream.closeSession(String(session.id)); computerPreview.closeSession(String(session.id)); dictation.closeSession(String(session.id)); cliRoutes.files.closeSession(String(session.id)); if (session.id !== store.session) await revokeClient(String(session.id)); response.setHeader("Set-Cookie", "nex=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"); changed(); json(response, 200, { ok: true }); return; }
       if (url.pathname === "/api/connectors/oauth/start") {
         if (data.provider !== "gmail" && data.provider !== "github") throw new Error("不支持此连接器");
-        json(response, 200, await connectors.oauth.begin(data, requestOrigin, String(session.id), async () => { const current = await authenticate(token); if (!current || current.id !== session.id || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效"); })); return;
+        const started = await connectors.oauth.begin(data, requestOrigin, String(session.id), async () => { const current = await authenticate(token); if (!current || current.id !== session.id || current.user_id !== store.owner) throw new IdentityError(401, "登录已失效"); });
+        trackedOAuthAttempts.set(started.id, String(session.id));
+        json(response, 200, started); return;
       }
       if (url.pathname === "/api/connectors/oauth/cancel") { json(response, 200, connectors.oauth.cancel(text(data.id, 100), String(session.id))); return; }
       if (url.pathname === "/api/connectors/save") {
@@ -2932,21 +2973,171 @@ export async function createPersonalApp(options: AppOptions) {
     feishu.start(); wecom.start();
     dictation.provider?.warmup?.();
   }
-  return { server, store, stateBody, vault, push, runtime, agents, externalBots, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: route, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
-
+  const hasActiveConnectorOAuth = (): boolean => {
+    let active = false;
+    for (const [attemptId, sessionId] of trackedOAuthAttempts) {
+      try {
+        const view = connectors.oauth.status(attemptId, sessionId);
+        if (view.status === "pending" || view.status === "exchanging") active = true;
+        else trackedOAuthAttempts.delete(attemptId);
+      } catch {
+        trackedOAuthAttempts.delete(attemptId);
+      }
+    }
+    return active;
+  };
+  const inspectHandoffInFlight = () => {
+    const reasons: Array<
+      | "http_request_in_flight"
+      | "ws_upgrade_in_flight"
+      | "stream_auth_in_flight"
+      | "heartbeat_in_flight"
+      | "attachment_archive_in_flight"
+      | "reminder_in_flight"
+      | "attachment_job_in_flight"
+      | "vault_wakeup_in_flight"
+      | "runtime_work_in_flight"
+      | "memory_execution_in_flight"
+      | "connector_oauth_in_flight"
+      | "feishu_registration_in_flight"
+      | "feishu_oauth_in_flight"
+      | "feishu_app_busy"
+      | "wecom_binding_in_flight"
+      | "device_wake_in_flight"
+      | "device_calls_in_flight"
+    > = [];
+    if (activeRequests > 0) reasons.push("http_request_in_flight");
+    if (activeUpgrades > 0) reasons.push("ws_upgrade_in_flight");
+    if (verifyingStreams.size > 0) reasons.push("stream_auth_in_flight");
+    if (checkingSessions || heartbeatJob) reasons.push("heartbeat_in_flight");
+    if (archiveJob) reasons.push("attachment_archive_in_flight");
+    if (reminderJob) reasons.push("reminder_in_flight");
+    if (store.attachmentJobs.size > 0) reasons.push("attachment_job_in_flight");
+    if (inFlightWakeups.size > 0 || vaultWakeupRunning > 0) reasons.push("vault_wakeup_in_flight");
+    if (runtime.hasActiveWork()) reasons.push("runtime_work_in_flight");
+    if (runtime.memory.personal.pending) reasons.push("memory_execution_in_flight");
+    if (hasActiveConnectorOAuth()) reasons.push("connector_oauth_in_flight");
+    const feishuState = feishu.state();
+    if (feishuState.job && (feishuState.job.stage === "preparing" || feishuState.job.stage === "qr")) reasons.push("feishu_registration_in_flight");
+    if (feishuState.userAuth && feishuState.userAuth.stage === "polling") reasons.push("feishu_oauth_in_flight");
+    if (feishuState.apps.some((appView) => appView.status === "busy" || appView.profileStatus === "pending")) reasons.push("feishu_app_busy");
+    if (wecom.state().apps.some((appView) => appView.bindCode !== null)) reasons.push("wecom_binding_in_flight");
+    if (gateway.pending.size > 0) reasons.push("device_calls_in_flight");
+    if (gateway.inventory().some((device) => externalBots.deviceWakeInfo(String(device.id))?.wakeState === "waking")) reasons.push("device_wake_in_flight");
+    return reasons;
+  };
+  const stopBackgroundSubsystems = async () => {
     clearTimeout(collaborationTimer);
-    closing = true; externalBots.close(); clearInterval(reminderTimer); autoApproval.close(); push?.close(); groups.close(); stockHistory.stop(); clearInterval(heartbeat); clearInterval(archiveTimer); clearInterval(jobRecovery); clearInterval(jobArchiveTimer); clearInterval(vaultPurge); clearInterval(cliImageSweep); clearInterval(vaultWakeupTimer); vault.invalidateMaskCache(); await archiveJob; await files.waitForPendingDeletions(); await lifecycle.close();
+    collaborationTimer = undefined;
+    trackedOAuthAttempts.clear();
+    externalBots.close();
+    clearInterval(reminderTimer);
+    autoApproval.close();
+    push?.close();
+    groups.close();
+    stockHistory.stop();
+    clearInterval(heartbeat);
+    clearInterval(archiveTimer);
+    clearInterval(jobRecovery);
+    clearInterval(jobArchiveTimer);
+    clearInterval(vaultPurge);
+    clearInterval(cliImageSweep);
+    clearInterval(vaultWakeupTimer);
+    vault.invalidateMaskCache();
+    await archiveJob;
+    await files.waitForPendingDeletions();
+    await lifecycle.close();
     await reminderJob;
     await identity?.close();
     await closeDictation();
     await heartbeatJob;
     routines.close();
-    await finance.close(); await stockHistory.close(); await wecom.close(); await feishu.close(); await connectors.close(); await monitors.close();
+    await finance.close();
+    await stockHistory.close();
+    await wecom.close();
+    await feishu.close();
+    await connectors.close();
+    await monitors.close();
     await runtime.memory.personal.close();
     // Upgraded sockets are not tracked by closeAllConnections, so the Agent mode and computer preview streams end their own.
-    computerPreview.close(); cliStream.close(); cliNextStep.close(); cliMemoryKb.close(); cliTodos.close(); cliSecrets.close(); cliTeams.close(); cliWorkbench.close(); cliSupervisor.close(); cliAttention.close(); botLinks.close(); await cliHub.close();
-    gateway.close(); await node.close(); for (const response of streams.keys()) response.end();
-    await runtime.close(); await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }); await Promise.allSettled(store.attachmentJobs.values());
-    try { archiveUploads.close(); } finally { store.close(); }
+    computerPreview.close();
+    cliStream.close();
+    cliNextStep.close();
+    cliMemoryKb.close();
+    cliTodos.close();
+    cliSecrets.close();
+    cliTeams.close();
+    cliWorkbench.close();
+    cliSupervisor.close();
+    cliAttention.close();
+    botLinks.close();
+    await cliHub.close();
+    if (handoffDraining) {
+      // The server close event follows all DCP socket close callbacks, which can still update the store.
+      if (gateway.pending.size) throw new Error("device_calls_in_flight");
+      const disconnected = new Promise<void>((resolve) => gateway.wss.once("close", resolve));
+      for (const client of gateway.wss.clients) client.terminate();
+      gateway.close();
+      await disconnected;
+      if (gateway.sockets.size || gateway.wss.clients.size || gateway.pending.size) throw new Error("device_drain_failed");
+    } else {
+      gateway.close();
+    }
+    await node.close();
+    for (const response of streams.keys()) response.end();
+    streams.clear();
+    incrementalStreams.clear();
+  };
+  const beginStopBackground = async (recheckBeforeStop?: () => boolean): Promise<boolean> => {
+    if (fullyClosed || closePromise) return false;
+    if (handoffDrained) return true;
+    if (handoffDrainPromise) return false;
+    if (inspectHandoffInFlight().length > 0) return false;
+    if (recheckBeforeStop && !recheckBeforeStop()) return false;
+    if (!runtime.stopForHandoff()) return false;
+    handoffDraining = true;
+    closing = true;
+    const drainWork = (async () => {
+      try {
+        await stopBackgroundSubsystems();
+        handoffDrained = true;
+        return true;
+      } finally {
+        handoffDraining = false;
+      }
+    })();
+    handoffDrainPromise = drainWork;
+    return drainWork;
+  };
+  const handoff = {
+    isDrained: () => handoffDrained,
+    isDraining: () => handoffDraining,
+    hasStoppedAdmission: () => closing,
+    isClosed: () => fullyClosed || Boolean(closePromise),
+    inspectInFlight: inspectHandoffInFlight,
+    beginStopBackground,
+  };
+  return { server, store, stateBody, vault, push, runtime, agents, externalBots, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, handoff, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: trackedRoute, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      if (handoffDrainPromise) await handoffDrainPromise.catch(() => undefined);
+      closing = true;
+      if (!handoffDrained) {
+        await stopBackgroundSubsystems();
+      }
+      await runtime.close();
+      if (server.listening) {
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeAllConnections();
+        });
+      } else {
+        server.closeAllConnections();
+      }
+      await Promise.allSettled(store.attachmentJobs.values());
+      try { archiveUploads.close(); } finally { store.close(); }
+      fullyClosed = true;
+    })();
+    return closePromise;
   } };
 }

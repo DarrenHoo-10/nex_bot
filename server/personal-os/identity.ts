@@ -127,6 +127,12 @@ export class CoreIdentity {
   }
   configuration() { return this.store.get("SELECT * FROM identity_provider WHERE id=1"); }
   connected() { return this.configuration()?.connected === 1; }
+  private routingOnly = false;
+  enableLoginRelay() {
+    if (!this.routeVerified || this.connected()) throw new IdentityError(409, "账号路由未就绪");
+    this.routingOnly = true;
+  }
+  private loginAvailable() { return this.routingOnly ? Boolean(this.routeVerified) : this.connected(); }
   private provider(config = this.configuration()) {
     if (!config) throw new IdentityError(503, "用户中心配置不可用");
     return new NexUserProvider(identityBase(config.base_url, !!this.fixtureOrigin), this.controller.signal, this.attestationSecret);
@@ -154,12 +160,12 @@ export class CoreIdentity {
   private linkedForLogin() {
     const config = this.configuration();
     if (!config) throw new IdentityError(409, "请先在主设备设置用户中心地址");
-    if (!this.connected()) throw new IdentityError(409, "请先在主设备关联账号");
+    if (!this.loginAvailable()) throw new IdentityError(409, "请先在主设备关联账号");
     return config;
   }
   publicConfiguration() {
     const row = this.configuration();
-    return { mode: "connected", loginRequired: true, initialized: this.connected(), provider: { type: "nex-user", name: row?.display_name, baseUrl: row?.base_url } };
+    return { mode: "connected", loginRequired: true, initialized: this.loginAvailable(), provider: { type: "nex-user", name: row?.display_name, baseUrl: row?.base_url } };
   }
   locallyAllowed(token: string) {
     const session = this.clients.authenticate(token);
@@ -180,7 +186,7 @@ export class CoreIdentity {
       version: 1,
       coreId: this.clients.coreId(),
       authenticated: !!session,
-      canInitialize: !this.connected() && bootstrap?.id === this.store.session,
+      canInitialize: !this.routingOnly && !this.connected() && bootstrap?.id === this.store.session,
       ...(session && profile ? {
         sessionId: session.id,
         expiresAt: session.expires_at,
@@ -201,16 +207,16 @@ export class CoreIdentity {
   start(data: Record<string, unknown>, operator?: Row, client?: ClientContext) {
     const config = this.configuration();
     if (!config) throw new IdentityError(409, "请先在主设备设置用户中心地址");
-    const purpose = this.connected() ? "login" : "link";
-    if (purpose === "link" && (this.connected() || operator?.id !== this.store.session)) throw new IdentityError(403, "账号关联必须由主设备 owner 发起");
-    if (purpose === "login" && !this.connected()) throw new IdentityError(409, "请先在主设备关联账号");
+    const purpose = this.routingOnly || this.connected() ? "login" : "link";
+    if (purpose === "link" && (this.loginAvailable() || operator?.id !== this.store.session)) throw new IdentityError(403, "账号关联必须由主设备 owner 发起");
+    if (purpose === "login" && !this.loginAvailable()) throw new IdentityError(409, "请先在主设备关联账号");
     return this.openTransaction(data, config, purpose, "password", 5 * 60_000, operator, {}, undefined, client);
   }
   /** Determines whether an email should proceed to password login or registration, sending a code when unregistered. */
   async continueEmail(data: Record<string, unknown>, client?: ClientContext) {
     const email = parseRegisterEmail(data.email);
     const config = this.configuration();
-    if (!config || !this.connected()) return { status: "login" as const, email };
+    if (!config || !this.loginAvailable()) return { status: "login" as const, email };
     try {
       const next = await this.provider(config).continueEmail({ email }, client);
       if (next.status === "register") {
@@ -279,13 +285,13 @@ export class CoreIdentity {
   async startSms(data: Record<string, unknown>, client: ClientContext) {
     if (!this.phoneLoginEnabled || !this.attestationSecret) throw new IdentityError(503, "手机号登录暂未开放");
     if (!this.configuration()) throw new IdentityError(409, "请先在主设备设置用户中心地址");
-    if (!this.connected()) throw new IdentityError(409, "请先在主设备关联账号");
+    if (!this.loginAvailable()) throw new IdentityError(409, "请先在主设备关联账号");
     const phone = typeof data.account === "string" ? data.account.trim() : "";
     if (!/^\+?[0-9][0-9 ()-]{5,30}$/.test(phone)) throw new IdentityError(400, "请输入有效的手机号");
     this.prunePending(client);
     const { resendAfterSeconds } = await this.provider().requestSmsCode(phone, client);
     const config = this.configuration();
-    if (this.closed || !config || !this.connected()) throw new IdentityError(409, "登录事务已失效，请重新登录");
+    if (this.closed || !config || !this.loginAvailable()) throw new IdentityError(409, "登录事务已失效，请重新登录");
     return { ...this.openTransaction({ ...data, account: phone }, config, "login", "sms_otp", SMS_TRANSACTION_MS, undefined, {}, undefined, client), resendAfterSeconds };
   }
   private untrackPending(transactionId: string) {
@@ -531,7 +537,7 @@ export class CoreIdentity {
     const secret = JSON.parse(this.store.decrypt(String(encrypted.ciphertext))) as LoginSecret;
     const config = this.configuration();
     if (!config || config.version !== secret.version || hash(secret.nonce) !== transaction.nonce_hash) throw new IdentityError(409, "用户中心配置已变化，请重新登录");
-    if (secret.purpose === "link" && (this.connected() || operator?.id !== this.store.session || operator.id !== secret.operator)) throw new IdentityError(403, "关联操作的本机登录已失效");
+    if (secret.purpose === "link" && (this.routingOnly || this.connected() || operator?.id !== this.store.session || operator.id !== secret.operator)) throw new IdentityError(403, "关联操作的本机登录已失效");
     if (challenge?.type === "account_choice") return this.respondChoice(data, transaction, secret, config, client);
     if (challenge?.type === "sms_otp") return this.respondSms(data, transaction, secret, config, client);
     if (challenge?.type === "apple_id_token") return this.respondApple(data, transaction, secret, config, client);
@@ -763,6 +769,7 @@ export class CoreIdentity {
     if (this.accountDeleted || this.isSubjectDeleted?.(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
     const config = this.configuration()!;
     const operator = this.store.get("SELECT * FROM user_sessions WHERE id=?", this.store.session);
+    if (this.routingOnly) throw new IdentityError(403, "此入口仅支持账号转交");
     return this.issueVerified(upstream, { ...client, account: "", nonce: "", version: Number(config.version), purpose: this.connected() ? "login" : "link" }, operator, undefined, Infinity, options);
   }
   private issueVerified(upstream: UpstreamSession, secret: LoginSecret, operator?: Row, transactionId?: string, expiresAtLimit = Infinity, options?: VerifiedLoginOptions) {
