@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createPersonalApp, type AppOptions } from "./index.ts";
 import { SITE_PREFIX } from "./cli-agents/files.ts";
 import type { DictationConcurrencyLimit } from "./dictation/stream.ts";
+import { createCanaryHandoffClient } from "./canary-handoff.ts";
 import { hash } from "./store.ts";
 import { IdentityError } from "./identity-provider.ts";
 import { requestBody } from "./http-body.ts";
@@ -770,9 +771,24 @@ export async function createWorkspaceService(options: AppOptions) {
       const session = await target.finance.accept(grant, () => target.agents.finance().botId, target !== primary);
       target.runtime.startRecovered(); target.changed(); return session;
     };
+    const canaryHandoff = createCanaryHandoffClient(undefined, primary.identity!.clients.coreId());
     primary.identity!.routeVerified = async (upstream, client, loginOptions) => {
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
       if (isDeletedSubject(upstream.subject)) throw new IdentityError(410, "该账号已注销，请重新注册");
+      if (canaryHandoff) {
+        const key = workspaceKey(upstream.subject);
+        const hasExistingNodeWorkspace = existingSubject(primary) === upstream.subject
+          || workspaces.has(key)
+          || existsSync(path.join(directory, key, "core.db"));
+        const handed = await canaryHandoff({
+          issuer,
+          upstream,
+          client,
+          loginOptions,
+          hasExistingNodeWorkspace,
+        });
+        if (handed.handled) return handed.login;
+      }
       const target = existingSubject(primary) === upstream.subject ? primary : await load(workspaceKey(upstream.subject));
       if (closing) throw new IdentityError(503, "服务正在重启，请稍后重试");
       const login = target.identity!.acceptVerified(upstream, client, loginOptions);
