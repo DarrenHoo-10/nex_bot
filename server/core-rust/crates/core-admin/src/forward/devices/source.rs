@@ -994,7 +994,7 @@ fn inspect_external_surfaces(
              WHERE (state IN ('pending','retry') AND payload IS NOT NULL)
                 OR state IS NULL
                 OR (state = 'retry' AND payload IS NULL)
-                OR state NOT IN ('pending','retry','routed','ignored','failed','cancelled')",
+                OR state NOT IN ('pending','retry','routed','ignored','failed','cancelled','social_sent')",
         )?
     } else {
         0

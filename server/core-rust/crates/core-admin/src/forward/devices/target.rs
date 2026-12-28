@@ -731,7 +731,7 @@ async fn verify_pg_external_queues(
                  WHERE wid = $1
                    AND ((state IN ('pending', 'retry') AND payload IS NOT NULL)
                         OR (state = 'retry' AND payload IS NULL)
-                        OR state NOT IN ('pending', 'retry', 'routed', 'ignored', 'failed', 'cancelled')))
+                        OR state NOT IN ('pending', 'retry', 'routed', 'ignored', 'failed', 'cancelled', 'social_sent')))
               + (SELECT count(*) FROM app.feishu_delivery_parts
                  WHERE wid = $1
                    AND (state IN ('pending', 'sending', 'unknown', 'needs_reconciliation')
