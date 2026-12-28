@@ -117,8 +117,8 @@ impl Peers {
             .disable_statement_logging()
             .options([
                 ("lock_timeout", "2000"),
-                ("statement_timeout", "30000"),
-                ("idle_in_transaction_session_timeout", "30000"),
+                ("statement_timeout", "180000"),
+                ("idle_in_transaction_session_timeout", "180000"),
                 (
                     "default_transaction_read_only",
                     if read_only { "on" } else { "off" },

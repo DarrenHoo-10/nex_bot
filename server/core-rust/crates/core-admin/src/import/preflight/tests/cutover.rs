@@ -197,7 +197,11 @@ fn read_mail_follows_both_outbox_references_and_counts_each_pending_delivery_onc
     assert_eq!(active.len(), 1);
     assert_eq!(active[0]["count"], 1);
     assert_eq!(active[0]["table"], "cli_agent_outbox");
-    assert_eq!(entries(&v, "blockers", "unknown_domain_gap")[0]["count"], 1);
+    assert_eq!(entries(&v, "blockers", "unknown_domain_gap").len(), 0);
+    assert_eq!(
+        v["carried_unknown"].as_array().unwrap()[0],
+        serde_json::json!({"db":"core","table":"cli_agent_outbox","count":1,"earliest_at":null,"latest_at":null,"untimed":1})
+    );
 }
 
 #[test]

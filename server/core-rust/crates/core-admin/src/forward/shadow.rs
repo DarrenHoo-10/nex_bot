@@ -19,7 +19,7 @@ pub(crate) use prepare::{PrepareSpec, prepare, verify_prepared};
 /// Contract capacity ceilings shared across shadow reads and validation.
 pub(crate) const MAX_BLOCKS: usize = 65_536;
 pub(crate) const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_BYTES: usize = wire::MAX_BATCH_BYTES;
 
 /// Consistent read-only snapshot of a committed shadow workspace for offline audit.
 pub struct View {

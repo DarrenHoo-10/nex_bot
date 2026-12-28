@@ -15,8 +15,8 @@ use std::fmt::Write;
 use uuid::Uuid;
 
 const LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '2000ms'";
-const APPLY_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '30000ms'";
-const LOOKUP_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '15000ms'";
+const APPLY_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '180000ms'";
+const LOOKUP_STATEMENT_TIMEOUT_SQL: &str = "SET LOCAL statement_timeout = '30000ms'";
 const SYNC_COMMIT_SQL: &str = "SET LOCAL synchronous_commit = 'on'";
 
 /// Atomically applies one validated forward-migration shadow image into

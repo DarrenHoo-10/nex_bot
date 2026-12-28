@@ -11,7 +11,7 @@ use std::{
 };
 
 pub(crate) const MAX_BLOCKS_PER_BATCH: usize = 65_536;
-pub(crate) const MAX_CIPHERTEXT_BYTES_PER_BATCH: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_CIPHERTEXT_BYTES_PER_BATCH: usize = super::super::wire::MAX_BATCH_BYTES;
 const MAX_SAFE_JS_INT: i64 = 9_007_199_254_740_991;
 
 pub(crate) trait Clock: Sync {

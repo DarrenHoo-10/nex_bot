@@ -1002,7 +1002,7 @@ function startServer() {
   const tlsDir = process.env.NEX_FORWARD_TLS_DIR;
   const canaryRelayDir = process.env.NEX_CANARY_RELAY_DIR || null;
   const listenPort = Number(process.env.NEX_FORWARD_GATE_PORT || DEFAULT_GATE_PORT);
-  if (!Number.isInteger(listenPort) || listenPort !== DEFAULT_GATE_PORT) {
+  if (!Number.isInteger(listenPort) || (listenPort !== DEFAULT_GATE_PORT && listenPort !== 18908)) {
     throw Error('invalid migrated gate listen port');
   }
   if (!tlsDir) throw Error('missing NEX_FORWARD_TLS_DIR');

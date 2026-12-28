@@ -25,7 +25,7 @@ pub(in crate::import) fn inspect(db: &rusqlite::Connection) -> Result<Vec<Block>
         let (pending, unknown) = db.query_row(
             "SELECT count(*) FILTER(WHERE state IN ('pending','retry') AND payload IS NOT NULL),
                     count(*) FILTER(WHERE state IS NULL OR (state='retry' AND payload IS NULL)
-                       OR state NOT IN ('pending','retry','routed','ignored','failed','cancelled'))
+                       OR state NOT IN ('pending','retry','routed','ignored','failed','cancelled','social_sent'))
                FROM personal_feishu_messages",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),

@@ -19,7 +19,7 @@ const BLOCK_DIGEST_DOMAIN: &[u8] = b"nex.forward.shadow.block.v1\0";
 
 pub(super) const MAX_BLOCKS_PER_BATCH: usize = 65_536;
 pub(super) const MAX_BLOCK_CIPHERTEXT: usize = 16 * 1024 * 1024;
-pub(super) const MAX_BATCH_CIPHERTEXT: usize = 256 * 1024 * 1024;
+pub(super) const MAX_BATCH_CIPHERTEXT: usize = wire::MAX_BATCH_BYTES;
 const MAX_CHUNK_ROWS: usize = 512;
 const MAX_CHUNK_ESTIMATED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;

@@ -160,7 +160,7 @@ async fn configure_read_tx(tx: &mut Transaction<'_, Postgres>, wid: Uuid) -> wir
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx_error)?;
-    sqlx::query("SET LOCAL statement_timeout = '5000'")
+    sqlx::query("SET LOCAL statement_timeout = '180000'")
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx_error)?;

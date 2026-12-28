@@ -105,6 +105,8 @@ pub struct Image {
     pub blocks: Vec<Block>,
 }
 
+pub(crate) const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
 pub fn payload_digest(blocks: &[Block]) -> Result<String> {
     use ring::digest::{Context, SHA256};
     use std::fmt::Write;
@@ -118,7 +120,7 @@ pub fn payload_digest(blocks: &[Block]) -> Result<String> {
     for block in blocks {
         let len = block.ciphertext.len();
         total = total.checked_add(len).ok_or(Failure::Capacity)?;
-        if len > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 {
+        if len > 16 * 1024 * 1024 || total > MAX_BATCH_BYTES {
             return Err(Failure::Capacity);
         }
         if len == 0

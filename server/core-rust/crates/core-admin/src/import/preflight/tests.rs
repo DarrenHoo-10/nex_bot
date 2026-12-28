@@ -102,7 +102,8 @@ fn scans_all_blockers_without_returning_data_or_changing_snapshot() {
     assert_eq!(count(&report, "running_worker"), 1);
     assert_eq!(report.carry.len(), 1);
     assert_eq!(count(&report, "unsettled_operation"), 2);
-    assert_eq!(count(&report, "unknown_domain_gap"), 2);
+    assert_eq!(count(&report, "unknown_domain_gap"), 1);
+    assert_eq!(report.carried_unknown.get(&("core", "tool_calls".to_owned())).map(|r| r.count), Some(1));
     assert_eq!(count(&report, "projection_cleanup"), 1);
     for (table, column, check) in [
         ("user_preferences", "extra", "unmapped_column"),
@@ -157,7 +158,9 @@ fn checks_orphans_and_settled_versus_unsettled_dispatches() {
     let findings = inspect(&options(&db), Some(&keys));
     assert_eq!(count(&findings, "orphan_reference"), 1);
     assert_eq!(count(&findings, "unsettled_operation"), 3);
-    assert_eq!(count(&findings, "unknown_domain_gap"), 3);
+    assert_eq!(count(&findings, "unknown_domain_gap"), 1);
+    assert_eq!(findings.carried_unknown.get(&("core", "cli_agent_ops".to_owned())).map(|r| r.count), Some(1));
+    assert_eq!(findings.carried_unknown.get(&("core", "cli_agent_outbox".to_owned())).map(|r| r.count), Some(1));
     assert_eq!(count(&findings, "invalid_ciphertext"), 1);
     let args = [db.0.clone().into_os_string(), OsString::from("unused")];
     let command = crate::commands()
@@ -439,18 +442,18 @@ fn carry_is_per_table_and_gaps_name_the_domain_instead_of_requesting_retries() {
     assert_eq!(
         report["carried_unknown"],
         serde_json::json!([
+            {"db":"core","table":"cli_agent_ops","count":1,"earliest_at":null,"latest_at":null,"untimed":1},
+            {"db":"core","table":"cli_agent_outbox","count":1,"earliest_at":null,"latest_at":null,"untimed":1},
             {"db":"core","table":"device_calls","count":2,"earliest_at":13,"latest_at":42,"untimed":0},
-            {"db":"core","table":"group_deliveries","count":3,"earliest_at":101,"latest_at":212,"untimed":1}
+            {"db":"core","table":"group_deliveries","count":3,"earliest_at":101,"latest_at":212,"untimed":1},
+            {"db":"core","table":"tool_calls","count":1,"earliest_at":null,"latest_at":null,"untimed":1}
         ])
     );
     assert_eq!(count(&result, "unsettled_operation"), 13);
-    assert_eq!(count(&result, "unknown_domain_gap"), 12);
+    assert_eq!(count(&result, "unknown_domain_gap"), 9);
     let blockers = report["blockers"].as_array().unwrap();
     for (table, domain, n) in [
         ("tasks", "D08", 1),
-        ("tool_calls", "D08", 1),
-        ("cli_agent_ops", "D25", 1),
-        ("cli_agent_outbox", "D25", 1),
         ("cli_agent_supervision_actions", "D25", 1),
         ("cli_team_call_receipts", "D23", 1),
         ("cli_team_mail", "D23", 1),
