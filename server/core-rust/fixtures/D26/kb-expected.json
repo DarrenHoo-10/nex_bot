@@ -1,0 +1,130 @@
+{
+  "examples": [
+    [
+      "list",
+      "list",
+      {
+        "ok": true,
+        "text": "书架上暂无知识库文档。",
+        "data": {
+          "books": []
+        }
+      }
+    ],
+    [
+      "toc",
+      "toc",
+      {
+        "ok": false,
+        "error": "用法: nex kb toc <知识库名或slug>"
+      }
+    ],
+    [
+      "read",
+      "read",
+      {
+        "ok": false,
+        "error": "用法: nex kb read <知识库> [页标识]"
+      }
+    ],
+    [
+      "show",
+      "read",
+      {
+        "ok": false,
+        "error": "用法: nex kb read <知识库> [页标识]"
+      }
+    ],
+    [
+      "get",
+      "read",
+      {
+        "ok": false,
+        "error": "用法: nex kb read <知识库> [页标识]"
+      }
+    ],
+    [
+      "link",
+      "links",
+      {
+        "ok": false,
+        "error": "用法: nex kb links <知识库>"
+      }
+    ],
+    [
+      "links",
+      "links",
+      {
+        "ok": false,
+        "error": "用法: nex kb links <知识库>"
+      }
+    ],
+    [
+      "search",
+      "search",
+      {
+        "ok": false,
+        "error": "用法: nex kb search <查询词> [--book <知识库>]"
+      }
+    ],
+    [
+      "create-book",
+      "create-book",
+      {
+        "ok": false,
+        "error": "用法: nex kb create-book --title <书名> [--slug <标识>] [--description <简介>] [--file <索引页md>]"
+      }
+    ],
+    [
+      "add",
+      "create",
+      {
+        "ok": false,
+        "error": "用法: nex kb create --book <知识库> --title <页标题> --file <md路径> [--slug <页标识>] [--index]"
+      }
+    ],
+    [
+      "create",
+      "create",
+      {
+        "ok": false,
+        "error": "用法: nex kb create --book <知识库> --title <页标题> --file <md路径> [--slug <页标识>] [--index]"
+      }
+    ],
+    [
+      "update",
+      "update",
+      {
+        "ok": false,
+        "error": "用法: nex kb update <知识库> [页标识] --file <md路径> [--version <v>]"
+      }
+    ],
+    [
+      "rm",
+      "delete",
+      {
+        "ok": false,
+        "error": "用法: nex kb delete <知识库> [页标识] [--version <v>]"
+      }
+    ],
+    [
+      "delete",
+      "delete",
+      {
+        "ok": false,
+        "error": "用法: nex kb delete <知识库> [页标识] [--version <v>]"
+      }
+    ]
+  ],
+  "approved": {
+    "ok": true,
+    "text": "已删除知识库页面「示例」",
+    "data": {
+      "kind": "page",
+      "deleted": true,
+      "title": "示例",
+      "count": 1,
+      "bookDeleted": false
+    }
+  }
+}

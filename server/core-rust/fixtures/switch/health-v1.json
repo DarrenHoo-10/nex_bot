@@ -1,0 +1,83 @@
+{
+  "request": {
+    "version": 1,
+    "request_id": "00000000-0000-4000-8000-000000000001",
+    "cut_id": "00000000-0000-4000-8000-000000000002",
+    "cut_epoch": 7,
+    "boot": "00000000-0000-4000-8000-000000000003",
+    "release": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "edge": "00000000-0000-4000-8000-000000000004",
+    "wid": "00000000-0000-4000-8000-000000000005",
+    "listener_pid": 70144,
+    "root_observation": {
+      "version": 1,
+      "request_id": "00000000-0000-4000-8000-000000000001",
+      "cut_id": "00000000-0000-4000-8000-000000000002",
+      "cut_epoch": 7,
+      "boot": "00000000-0000-4000-8000-000000000003",
+      "release": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "observed_ms": 1800000000000,
+      "listener_pid": 70144,
+      "gateway_pid": 70144,
+      "workspace_pid": 70145,
+      "node_pid": 70146,
+      "postgres_pid": 70147,
+      "legacy_primary_handles": 0,
+      "dual_writers": 0,
+      "resources": null
+    }
+  },
+  "response": {
+    "version": 1,
+    "request_id": "00000000-0000-4000-8000-000000000001",
+    "cut_id": "00000000-0000-4000-8000-000000000002",
+    "cut_epoch": 7,
+    "boot": "00000000-0000-4000-8000-000000000003",
+    "release": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "edge": "00000000-0000-4000-8000-000000000004",
+    "wid": "00000000-0000-4000-8000-000000000005",
+    "observed_ms": 1800000000020,
+    "measurement": {
+      "listener_pid": 70144,
+      "traffic": "gateway",
+      "public_writer": "gateway",
+      "primary_writer": "gateway",
+      "node": "healthy",
+      "gateway": "healthy",
+      "workspace": "healthy",
+      "postgres": "healthy",
+      "permit_live": true,
+      "node_tasks": 3,
+      "node_outbox": 2,
+      "node_unknown": 1,
+      "wrong_routes": 0,
+      "dual_writers": 0
+    },
+    "edge_fence": {
+      "owner_boot": "00000000-0000-4000-8000-000000000006",
+      "epoch": 11
+    },
+    "workspace_fence": {
+      "owner_boot": "00000000-0000-4000-8000-000000000007",
+      "epoch": 17
+    },
+    "primary_status": 200,
+    "accounts": [
+      {
+        "wid": "00000000-0000-4000-8000-000000000008",
+        "directory": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "state": "healthy"
+      },
+      {
+        "wid": "00000000-0000-4000-8000-000000000009",
+        "directory": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "state": "held_denied"
+      },
+      {
+        "wid": "00000000-0000-4000-8000-000000000010",
+        "directory": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "state": "retired"
+      }
+    ]
+  }
+}

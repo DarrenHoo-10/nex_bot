@@ -1,0 +1,102 @@
+# 清理包括删除、脱敏、失效或联动清理。清理者在切换前还须依照跨域遗忘合同接线。
+# 所有 app 实表只要含 bot_id 或会话标识（conversation、conv、session、chat，含前缀及复数）即纳入。纯索引表亦显式登记。
+清理	D07 revoke_chat 及其分页作业负责物理擦除，D27 同事务清标题	a2a_messages agent_journal agent_topic_inputs conversation_inputs conversations message pending_tool runtime_input_deliveries session_checkpoint session_event tasks tool_calls transcript chat_dispatch conversation_handovers context_checkpoints
+清理	D27 取消对应会话的消息归档请求及扫描游标	memory_episode_requests
+清理	D27 按助手、来源或引用删除及失效	assistant_core_memory assistant_memories assistant_memory_imports assistant_memory_settings assistant_memory_steps assistant_topic_member_scan assistant_topic_members assistant_topic_moves assistant_topic_organize assistant_topics assistant_working_notes conversation_episodes conversation_note_items conversation_note_item_history memory_work resident_shortened task_recall topic_delegations user_topic_indexed workspace_memories user_topic_access
+清理	D11 和 D12 的任务派生数据，专用回执入口另验	agent_jobs agent_routines job_splits
+清理	D26 书内页撤回及元数据脱敏	kb_books
+清理	D07 和群组域的消息副本、编辑和关联说明，需关联清理器	agent_topic_edits agent_topics assistant_conversations group_conversations group_deliveries group_dispatch_waits
+清理	设备及附件域的调用参数、文件正文与派生产物，需关联清理器	archive_upload chat_attachments device_calls device_dispatch file_annotations
+清理	运行时和日志归属域的派生载荷，需关联清理器	job_archive_batches runtime_sessions session_branch
+保留	仅用于幂等或追溯的标识、版本、计数及游标，不可用于打开已撤回正文	agent_input_receipts agent_task_links agent_topic_children assistant_memory_migrations assistant_topic_state assistant_usage attachment_revision bot_lifecycle_revisions chat_provenance conversation_note_counters conversation_topic_marks core_memory_receipts inbox input_receipt message_deletion_jobs task_runs todo_lifecycle_revisions
+保留	用户单独配置或明确创建的业务数据，不由本域自动抹除	agent_approval_rules agent_approval_settings agent_model_settings agent_roles bot_appearance bot_policies bot_projects bot_public_profiles bot_skills device_grants group_members native_groups todos workspace_memory_settings
+不适用	设备推送、助手生命周期和独立凭据域的控制记录	apns_devices bot_lifecycle_operations bot_previews vault_requests vault_wakeups
+清理	D22 外部通知载荷及暂存状态中涉及的正文，需关联清理器	external_wakes external_holds
+保留	独立的外部助手与监视器配置、配对和投递标识、已读游标	external_bots external_bot_delegations external_bot_group_cursors external_bot_pairing_codes personal_connector_monitors
+清理	D26 事项查询、D13 群文件关联正文，需关联清理器	matter_lookups group_files
+保留	群组会话编号和来源关联或审批状态、参数摘要	group_roots group_cli_sessions approvals
+不适用	设备登记和连接器登录、凭据交换的认证会话	devices device_enrollments connector_oauth connector_work
+清理	D27 保留外键需要的文档标识和归属，status 置 deleted，抹除标题、正文、摘要、路径、来源、书页定位和版本内容，移除向量及倒排	memory_documents
+保留	D27 不可变写入凭据按 tool_call_id 重放文档编号与已提交版本，storage_key 是按编号生成的定位键。不得由回执读取或重建已删正文	memory_write_receipts
+# 合并预演 1a87585d3 新增 61 表。下列是应执行的策略，清理项须由所属域实现、验证后才能视为已清除。
+# 依据 origin/dev 的 server/personal-os/memory-privacy.ts。仅在相同 wid 内沿已选消息、任务、工具、会话及派生关系扩展。
+# 单独遗忘文档不反向清空读过它的聊天。不能仅因 bot_id、session_key、chat_id 相同而清空独立输入或账号配置。
+# 清理含当前副本、历史、缓存和待发送路径。先阻断读取、重放和迟到结果，再清载荷，保留必要的去重键和终态。
+# D23 以遗忘任务的 tool_call_id 或 delivery_task_id、源消息的 cli-dispatch-start 前缀、shots_tasks_json 和派发号定位。共享会话只处理命中的派发及其派生回合。
+清理	D23 关联派发的旧授权不能再执行。state 置 closed，allow_always 取消，保留 request_id 防止重复处理	bot_cli_approvals
+清理	D23 派发可复述目标、回答和截图。清 title、done_when_json、checks_json、team_runs_json、git_base、git_changes_json、result_reason、result_error、result_text、question、options_json、answer_text、answer_ref、relay_json、shots_dir、shots_tasks_json、shots_json，先置 shots_off 并撤销未执行派发与截图对象，保留幂等和不明发送标记	bot_cli_dispatches
+保留	D23 归属和创建来源用于校验设备会话访问，session_key 不能作为读取旧消息的授权。origin 限定为 started、linked、assigned	bot_cli_sessions
+清理	D23 工具记录能重新定位派发和设备会话。先固定 dispatch_id、session_key，再按 team_forget_task 删除命中 task_id 的整行，工具调用防重由 D08 保持	bot_cli_tool_records
+清理	D23 绑定被撤回请求的审批不能再生效。state 置 closed，due_at、next_check 清空，保留请求和工作者键防重	cli_team_approvals
+保留	D23 first_seen 是停机宽限计时，不含指令。保留以免重置停止期限	cli_team_stop_grace
+清理	D23 只处理派生工作者。清 title、progress_note、git_changes_json 和任务生成的 role、cwd、base_ref，终止派生运行。name 如含任务文本须替换为唯一占位，勿损坏 run_id 与复审关系，待确认命名来源	cli_team_workers
+# D25 从派发到 session_key，再以 op_id、item_id、turn_id 和覆盖区间标记。镜像、分叉、换号接力及设备重新上报均须执行撤回检查。
+保留	D25 未认领进程的 op_id、stopped 供重启后停止遗留进程，无正文。删除会丢失停止依据	cli_agent_abandoned_starts
+清理	D25 会话浏览与检索直接读取 body，按 session_key 和 item_id 删除对应投影并拦截旧 epoch 回填	cli_agent_conversation
+清理	D25 原始事件 body 能重建上述投影，移除命中内容并阻止旧帧重放。保留必要的 item_id、seq、epoch 去重信息	cli_agent_items
+清理	D25 args_json 可能包含提示、路径或回答。清参数及非枚举 error_code，停止未发送操作，保留 id 和未知执行状态防重放	cli_agent_ops
+清理	D25 body 含待发输入，撤回未送条目并清 body、非枚举 error_code，沿 revises_message_id 清修订副本，保留不明投递的原键	cli_agent_outbox
+清理	D25 layout 虽为加密的摘要与偏移，仍可把同一段文本重新绑定到历史。按 op_id 或 item_id 删除 layout 所在行	cli_agent_pastes
+保留	D25 paused、pause_reason 和 next_seq 是队列控制，保留失败及不明投递暂停，避免意外恢复发送	cli_agent_queue_state
+清理	D25 权限和问答可能复述输入。清 summary_json、options_json、decision_json，未决 status 置 expired，保留决议归属和请求键	cli_agent_requests
+保留	D25 state 和起止时间仅记录执行区间，未存输入、回答或摘要	cli_agent_spans
+清理	D25 旧摘要可再次进入上下文。清 summary_json、failed_batch，重置 covered_until、covered_turn_id 与 retry_at，待重建时只读取已过滤回合	cli_agent_summaries
+清理	D25 自动重试或唤醒可能重放旧轮次。清 reason，取消命中的 pending 动作，保留已送尝试记录	cli_agent_supervision_actions
+清理	D25 旧翻译裁决可再次触发翻译。删除命中 item_id 的裁决行，包括 selected_parts、source_hash 和 retry_at，拒绝旧回执	cli_agent_translation_verdicts
+清理	D25 ciphertext 解密后就是译文。删除该 item_id 全部 cache_key 对应的密文，阻止旧任务回填	cli_agent_translations
+清理	D25 digest_json 汇总回合输入和输出。删除或清空受影响回合摘要，保留结束状态和排序边界	cli_agent_turns
+清理	D25 清 pending_handoff_json 及派生 title，撤销携带旧内容的接力。独立工作区路径和手工标题保留，派生 cwd 与标题来源待核对	cli_agent_workbench
+保留	D25 换号事件仅指明账号、轮次边界和 transition。保留分段依据，pending 不得触发已撤回的接力	cli_agent_workbench_events
+保留	D25 账号与会话的分段关系用于追踪跨账号副本，account_name 为账号元数据，未保存回合正文	cli_agent_workbench_segments
+清理	D25 locator 和 file_id 能重新打开图片。按 item_id 移除引用，最后引用消失时联动清图片密文及对象	cli_history_images
+保留	D25 previous_ids、item_id 和 entry_id 仅证明输入归属并阻止重复发送。保留证据键，发件内容另行抹除	cli_input_proofs
+清理	D25 preview 直接用于移动通知，删除命中会话和结束时点的待通知行，禁止再次推送	cli_mobile_pending
+清理	D25 下一步建议 body 可复述被遗忘回合，按 session_key 和 turn_id 删除	cli_native_suggestions
+清理	D25 turn_error 可能包含原始模型或设备文本。清命中轮次的 turn_error，保留 turn_reason 枚举和已读时间	cli_session_attention
+清理	D25 派生任务 input、result 可含摘要、翻译、接力原文。清两列并停止挂起任务，保留 source_key 及未知结果以免重发	cli_tasks
+清理	D25 分段译文 result 也能独立展示，按来源清 result 并阻断旧 request_id 回填，part_key 到原文的关系待确认	cli_translation_parts
+# D08 从 task_id 定位 run、tool_call_id 和 conversation_id。D02 的 client_sessions 是独立登录域。
+清理	D08 旧版明确清 evidence_json。清正文证据及 evidence_artifact_id 对应的对象引用，保留裁决和必需 reviewerHash。immutable_reconciliation 禁改，专用脱敏路径待确认	call_reconciliations
+不适用	D02 session_id 是登录会话，name 和 client_instance_hash 识别客户端，与聊天会话及消息无关	client_sessions
+清理	D08 error 可能包含维护输入片段，清 error 并终止依赖旧上下文的活动维护，保留 reason 枚举及计量	maintenance_runs
+清理	D08 旧执行租约允许继续读取检查点，撤销相应 run_id 的租约行及 checkpoint_id 引用，保留独立代次防止旧执行者恢复	run_lease
+清理	D08 未应用结果可被重新送入运行时，置 pending 为 blocked，撤销派生 runtime_entry_id 对应的正文，已应用回执保留键和摘要	runtime_deliveries
+清理	D08 删除交接正文时按外键级联删除 history_through、privacy_epoch、branch_head 证明，禁止复用旧覆盖范围	runtime_handover_proof
+清理	D08 旧维护计划会重建摘要，取消或重置命中会话的 due_ms、estimate 并推进 generation，重新从净化后的状态排程	runtime_maintenance_due
+保留	D08 call_id、event_id、task_id、provider_id 是防重提案关联，无参数和结果。先脱敏工具调用与会话事件，禁止按键恢复正文	runtime_proposal
+# D18 共享路由在 control，以下 app 表由 D19 及 D18 共享接入使用。以 app_id、chat_id、message_id 三元组及任务和投递来源定位。
+清理	D19 聊天缓存能直接回放。清 text_content、sender_name、mentions_json、image_key、file_key 与媒体引用，保留去重号，阻止历史同步回填	feishu_chat_history
+清理	D19 卡片及消息分片 content、error 可含正文。清所有命中分片并终止待发送或更新，保留 uuid、attempt、message_id 和不明结果供核对	feishu_delivery_parts
+保留	D18/D19 目标绑定、actor_open_id、成员资料和同步游标决定可投递范围，无聊天内容。保留版本以拒绝旧授权	feishu_destinations
+保留	D19 管理员配置的 context、jev_config_json 和会话策略独立于单条消息，名称来自群资料。删除话题时再断开 conversation_id	feishu_group_settings
+清理	D19 判定预览可复述消息，清 sender_name、preview、reason、error、interaction_json，保留判定枚举与统计值	feishu_jev_decisions
+保留	D19 回复进度只含 bot_id 和 seq，回退可能导致旧回复重复发送	feishu_reply_cursors
+不适用	D18/D19 共享连接器到助手和应用的身份映射，无消息正文，按连接器生命周期注销	feishu_shared_apps
+保留	D19 kinds_json、scenarios_json、audience 是独立订阅偏好，保留启用状态及版本，撤回具体投递内容	feishu_subscriptions
+清理	D19 按 task_id 清 detail_json 中的操作参数和结果，保留 action 和消息号供防重	feishu_task_actions
+清理	D19 命中已撤回消息的 alias 仍可把回复引回原话题，按消息号删除该 alias 路由，保留同群无关映射。根话题共享时待确认边界	feishu_topic_aliases
+不适用	D19 应用凭据、令牌、配对和资料属于独立连接器，不能因为遗忘聊天而解绑。error 仅允许连接错误码，待确认旧数据	personal_feishu_apps
+清理	D19 按消息号或 task_id 清 payload、trigger_reason、error，取消未投递入站消息，保留去重号和绑定代次以防回灌	personal_feishu_messages
+保留	D19 source_key、message_id、job_id 是已发送回执。保留以免重发，分片正文由投递表清除	personal_feishu_outbound
+# D20 以 wecom_bot_id、chat_id、message_id 和 task_id 确认来源。回执中的外部编号不能作为重新读取消息的授权。
+不适用	D20 企业微信账号、配对和接收代次独立于对话，不因消息遗忘撤销连接。error 仅允许连接错误码，待确认旧数据	personal_wecom_apps
+保留	D20 消息和任务去重映射只有外部编号、发送者、输入序号和租约。保留以阻止再次摄入，关联任务与输入正文由 D27 清理	personal_wecom_messages
+清理	D20 可操作回执可能再次投递。取消 actionable 和 retry_at，封闭未发送重试，保留 answer_id、尝试代次和不明状态防止重发	personal_wecom_outbound
+保留	D20 不可变任务来源仅记录连接器、发送者和路由代次，保留以校验回执归属，不得据此打开已撤回内容	personal_wecom_task_origins
+不适用	D20 due_at 与 failures 仅调度连接器释放，无消息、输入或结果	wecom_releases
+# D21 对来自金融历史的消息按 scope_id、external_id、message_id 关联，金融委托会话和历史会话不能混用。
+不适用	D21 会话是金融实例委托授权与租约，history_active 属于授权配置，记忆遗忘不改变授权	stock_finance_sessions
+保留	D21 scope_id 和 session_id 映射到本地会话，保留既有 deleted_at 防止整段历史复活。单条撤回不可连带清其他消息	stock_history_aliases
+清理	D21 删除覆盖命中消息的会话压缩行，包括 summary、source_hash、entry_id 和覆盖计数，同时撤回对应会话事件，禁止从旧摘要重建	stock_history_compactions
+清理	D21 消息映射须设置 deleted_at 并保留 external_id、source_cursor 和防重摘要，阻止更高游标再次写回已遗忘内容	stock_history_messages
+保留	D22 仅存排队坐标、时钟、材料与答案摘要、固定校验文案及确认结果，撤回后由 D27 拒绝重建正文	organizer_state organizer_tasks organizer_requests organizer_receipts
+不适用	D25 仅保存会话轮次、结束时间和等待连接编号，清除会令已结束轮次重新被领取	cli_turn_end cli_turn_wait
+保留	D10 Linux 待办不可变回执只有去重号、会话、代次和到期时间，不含待办正文，防止重复执行	todo_linux_receipts
+保留	保险库命令不可变回执记录操作类型、目标编号与版本、会话代次及等待时间，未存凭据或对话正文，保留用于幂等与核对	vault_cli_receipts
+清理	D07 事件脱敏时由聊天触发器移除无来源事件的编号，避免旧引用复用	chat_unowned
+保留	D07 旧群历史恢复的会话与群组编号及已处理序号，不含正文，避免重投	chat_group_restart
+保留	D07 仅存工作区和群执行会话编号，群解散后仍须阻止历史、归档和委派来源被当作私人会话读取	chat_group_executions
+清理	D27 按助手冻结待复查消息编号和进度，复查完成即删除	memory_deletion_reviews
+清理	D27 归档助手共享复查分派回执只含页编号，父页清理时级联删除	memory_archived_routes
+清理	D27 原任务或文档永久遗忘时删除版本级复查结论	memory_document_reviews
+清理	D26 本地模型不保存输入，撤销过期加密答复并清除脱离工作项的结果	memory_model_results

@@ -1,0 +1,41 @@
+{
+  "uid": 501,
+  "job_prefix": "cn.nexorai.core",
+  "http_port": 8799,
+  "label": "example.core",
+  "plist": "/absolute/path/example.core.plist",
+  "data": "/Users/Shared/nexbot-local/source",
+  "node": "/absolute/path/node",
+  "legacy_socket": "/Users/Shared/nexbot-local/run/legacy.sock",
+  "work_socket": "/Users/Shared/nexbot-local/run/workspace.sock",
+  "vault": "/Users/Shared/nexbot-local/source/vault-key.bin",
+  "edge_root": "/Users/Shared/nexbot-local/config/edge-root.bin",
+  "routing_key": "/Users/Shared/nexbot-local/config/routes.bin",
+  "legacy_directory": "/Users/Shared/nexbot-local/legacy/legacy-directory.db",
+  "export_key": "/Users/Shared/nexbot-local/control/independent-export.bin",
+  "issuer": "https://example.invalid",
+  "primary_account": "REPLACE_WITH_APPROVED_SHA256",
+  "importer": {
+    "path": "/Users/Shared/nexbot-local/ops/providers/importer",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "exporter": {
+    "path": "/Users/Shared/nexbot-local/ops/core-admin",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "cleaner": {
+    "path": "/Users/Shared/nexbot-local/ops/core-admin",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "cleaner_js": {
+    "path": "/Users/Shared/nexbot-local/ops/return-cleaner.mjs",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "probes": {
+    "path": "/Users/Shared/nexbot-local/ops/providers/probes",
+    "sha256": "REPLACE_WITH_BINARY_SHA256"
+  },
+  "export_directory": "/Users/Shared/nexbot-local/control/return-exports",
+  "export_role": "nex_return_reader",
+  "pg_data": "/Users/Shared/nexbot-local/pg17"
+}

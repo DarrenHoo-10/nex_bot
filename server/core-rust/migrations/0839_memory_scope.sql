@@ -1,0 +1,1 @@
+-- The shared migrator installs Bot scope triggers after all domain tables exist.

@@ -1,0 +1,885 @@
+[
+  {
+    "name": "broker",
+    "description": "Top-level fields. Discover via tool.search. Verify success.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "type": "string"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "label"
+            ],
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "screens": {
+          "type": "boolean"
+        },
+        "team": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "role",
+                  "engine"
+                ],
+                "properties": {
+                  "role": {
+                    "type": "string"
+                  },
+                  "engine": {
+                    "type": "string"
+                  },
+                  "model": {
+                    "type": "string"
+                  },
+                  "effort": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "stage": {
+          "type": "string"
+        },
+        "since": {
+          "type": "integer"
+        },
+        "until": {
+          "type": "integer"
+        },
+        "taskId": {
+          "type": "string"
+        },
+        "batchId": {
+          "type": "string"
+        },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "taskId",
+              "version"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "taskId": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer"
+              }
+            }
+          },
+          "minItems": 1,
+          "maxItems": 100
+        },
+        "groupId": {
+          "type": "string"
+        },
+        "leadId": {
+          "type": "string"
+        },
+        "memberIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "managerIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mentions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "quoteId": {
+          "type": "string"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "rules": {
+          "type": "object",
+          "properties": {
+            "instructions": {
+              "type": "string"
+            },
+            "minimum": {
+              "type": "number"
+            },
+            "margin": {
+              "type": "number"
+            },
+            "history": {
+              "type": "integer"
+            }
+          }
+        },
+        "url": {
+          "type": "string"
+        },
+        "method": {
+          "type": "string"
+        },
+        "headers": {
+          "type": "object",
+          "patternProperties": {
+            "^.*$": {
+              "type": "string"
+            }
+          }
+        },
+        "body": {
+          "type": "string"
+        },
+        "maxChars": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 100000
+        },
+        "secretId": {
+          "type": "string"
+        },
+        "scene": {
+          "type": "string"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "patternProperties": {
+              "^.*$": {}
+            }
+          }
+        },
+        "secretEnv": {
+          "type": "object",
+          "patternProperties": {
+            "^.*$": {
+              "type": "string"
+            }
+          }
+        },
+        "appId": {
+          "type": "string"
+        },
+        "chatId": {
+          "type": "string"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scenarios": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "audience": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "todoId": {
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "todo"
+            },
+            {
+              "type": "string",
+              "const": "done"
+            }
+          ]
+        },
+        "description": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "date": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "priority": {
+          "type": "string"
+        },
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "title",
+              "note"
+            ],
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "note": {
+                "type": "string"
+              }
+            }
+          },
+          "minItems": 2,
+          "maxItems": 3
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "text",
+              "done"
+            ],
+            "properties": {
+              "text": {
+                "type": "string"
+              },
+              "done": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "modelId": {
+          "type": "string"
+        },
+        "size": {
+          "type": "string"
+        },
+        "attachmentId": {
+          "type": "string"
+        },
+        "attachmentIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "usageHint": {
+          "type": "string"
+        },
+        "connectorId": {
+          "type": "string"
+        },
+        "connectorVersion": {
+          "type": "integer"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "risk": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "standard"
+            },
+            {
+              "type": "string",
+              "const": "dangerous"
+            }
+          ]
+        },
+        "riskReason": {
+          "type": "string"
+        },
+        "skillId": {
+          "type": "string"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "parameters": {
+          "type": "object",
+          "patternProperties": {
+            "^.*$": {}
+          }
+        },
+        "query": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "ref": {
+          "type": "string"
+        },
+        "toc": {
+          "type": "boolean"
+        },
+        "section": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer",
+              "minimum": 1
+            }
+          ]
+        },
+        "chunk": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "startLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "endLine": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "level": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "L1"
+            },
+            {
+              "type": "string",
+              "const": "L2"
+            },
+            {
+              "type": "string",
+              "const": "L3"
+            }
+          ]
+        },
+        "accessLevel": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "L1"
+            },
+            {
+              "type": "string",
+              "const": "L2"
+            },
+            {
+              "type": "string",
+              "const": "L3"
+            }
+          ]
+        },
+        "purge": {
+          "type": "boolean"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "documentId": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "op": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              },
+              "id": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "patch": {
+          "type": "object",
+          "patternProperties": {
+            "^.*$": {}
+          }
+        },
+        "expectedVersion": {
+          "type": "integer"
+        },
+        "quote": {
+          "type": "string"
+        },
+        "on": {
+          "type": "boolean"
+        },
+        "role": {
+          "type": "string"
+        },
+        "bot": {
+          "type": "string"
+        },
+        "op": {
+          "type": "string"
+        },
+        "topic": {
+          "type": "string"
+        },
+        "topics": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "to": {
+          "type": "string"
+        },
+        "into": {
+          "type": "string"
+        },
+        "moveId": {
+          "type": "string"
+        },
+        "anchor": {
+          "type": "string"
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "summary": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "botId": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "expertise": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deviceId": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "command": {
+          "type": "string"
+        },
+        "routineId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "scheduleKind": {
+          "type": "string"
+        },
+        "taskKind": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "reminder"
+            },
+            {
+              "type": "string",
+              "const": "monitor"
+            },
+            {
+              "type": "string",
+              "const": "report"
+            },
+            {
+              "type": "string",
+              "const": "action"
+            }
+          ]
+        },
+        "runAt": {
+          "type": "integer"
+        },
+        "delaySeconds": {
+          "type": "integer"
+        },
+        "intervalMinutes": {
+          "type": "number"
+        },
+        "localTime": {
+          "type": "string"
+        },
+        "timeZone": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "jobId": {
+          "type": "string"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "note": {
+          "type": "string"
+        },
+        "done": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "ready"
+            },
+            {
+              "type": "string",
+              "const": "question"
+            },
+            {
+              "type": "string",
+              "const": "blocked"
+            },
+            {
+              "type": "string",
+              "const": "failed"
+            },
+            {
+              "type": "string",
+              "const": "dropped"
+            }
+          ]
+        },
+        "question": {
+          "type": "string"
+        },
+        "waitingFor": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "requestId": {
+          "type": "string"
+        },
+        "always": {
+          "type": "boolean"
+        },
+        "doneWhen": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dispatchId": {
+          "type": "string"
+        },
+        "verdict": {
+          "type": "string"
+        },
+        "engine": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "claude"
+            },
+            {
+              "type": "string",
+              "const": "codex"
+            },
+            {
+              "type": "string",
+              "const": "zcode"
+            },
+            {
+              "type": "string",
+              "const": "agy"
+            }
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "worktree": {
+          "type": "boolean"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "baseBranch": {
+          "type": "string"
+        },
+        "before": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ]
+        },
+        "through": {
+          "type": "string"
+        }
+      }
+    },
+    "promptGuidelines": []
+  },
+  {
+    "name": "computer_use",
+    "description": "在已授权的 Windows / macOS / Linux 设备上（macOS 默认 NexComputer，其他平台 cua-driver）观察、操控并验证桌面应用界面（Computer Use）。先用 device.inventory 确认目标设备 computer=true；优先 list_windows/launch_app 定位窗口，用 get_window_state(query) 获取无障碍树与截图，再用 element_token 或 run_steps(steps, observe:{}) 执行后台输入并验证结果。",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "deviceId",
+        "operation"
+      ],
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "description": "目标设备 ID（从 broker(action='device.inventory') 获取；未指定设备时优先用 currentClient.deviceId）。"
+        },
+        "operation": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "tools"
+            },
+            {
+              "type": "string",
+              "const": "check_permissions"
+            },
+            {
+              "type": "string",
+              "const": "list_apps"
+            },
+            {
+              "type": "string",
+              "const": "list_windows"
+            },
+            {
+              "type": "string",
+              "const": "get_window_state"
+            },
+            {
+              "type": "string",
+              "const": "get_desktop_state"
+            },
+            {
+              "type": "string",
+              "const": "get_screen_size"
+            },
+            {
+              "type": "string",
+              "const": "get_cursor_position"
+            },
+            {
+              "type": "string",
+              "const": "zoom"
+            },
+            {
+              "type": "string",
+              "const": "verify_state"
+            },
+            {
+              "type": "string",
+              "const": "clipboard_read"
+            },
+            {
+              "type": "string",
+              "const": "launch_app"
+            },
+            {
+              "type": "string",
+              "const": "bring_to_front"
+            },
+            {
+              "type": "string",
+              "const": "set_window_frame"
+            },
+            {
+              "type": "string",
+              "const": "click"
+            },
+            {
+              "type": "string",
+              "const": "double_click"
+            },
+            {
+              "type": "string",
+              "const": "right_click"
+            },
+            {
+              "type": "string",
+              "const": "move_cursor"
+            },
+            {
+              "type": "string",
+              "const": "type_text"
+            },
+            {
+              "type": "string",
+              "const": "set_value"
+            },
+            {
+              "type": "string",
+              "const": "press_key"
+            },
+            {
+              "type": "string",
+              "const": "hotkey"
+            },
+            {
+              "type": "string",
+              "const": "scroll"
+            },
+            {
+              "type": "string",
+              "const": "drag"
+            },
+            {
+              "type": "string",
+              "const": "invoke_menu"
+            },
+            {
+              "type": "string",
+              "const": "clipboard_write"
+            },
+            {
+              "type": "string",
+              "const": "run_steps"
+            }
+          ],
+          "description": "电脑操作名（macOS 默认 NexComputer，其他平台 cua-driver，操作名一致）。常用：tools、check_permissions、list_apps、list_windows、launch_app、get_window_state、get_desktop_state、click、double_click、right_click、type_text、set_value、press_key、hotkey、scroll、drag、invoke_menu、run_steps、verify_state、zoom、bring_to_front、set_window_frame、clipboard_read、clipboard_write。"
+        },
+        "parameters": {
+          "type": "object",
+          "patternProperties": {
+            "^.*$": {}
+          },
+          "description": "操作参数对象。窗口观测：{ pid, window_id, query }；元素交互：{ pid, window_id, element_token }；像素交互：macOS NexComputer 用 { pid, window_id, x, y, screenshot_id }（附对应截图的 screenshot_id），Windows/Linux cua-driver 用 { pid, window_id, x, y }（不假设返回归一化 pointer）；批量：{ pid, window_id, steps: [...], observe: {} }；桌面：{ target: { kind: 'desktop', display_id: 'primary' } }。"
+        },
+        "risk": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "standard"
+            },
+            {
+              "type": "string",
+              "const": "dangerous"
+            }
+          ]
+        },
+        "riskReason": {
+          "type": "string"
+        }
+      }
+    },
+    "promptSnippet": "操控已授权 Windows/macOS/Linux 电脑的桌面界面（观察窗口/桌面、点击、输入、快捷键、菜单、剪贴板、run_steps 批量执行）。",
+    "promptGuidelines": [
+      "操作电脑 GUI 前先确认目标设备已开启 computer 能力（device.inventory），未指定设备时优先 currentClient.deviceId；macOS 遇黑屏或空树先调用 operation='check_permissions'。",
+      "优先采用 Observe → Act → Verify：list_windows/launch_app 定位窗口 → get_window_state(query) 获取带 [N] 编号的无障碍树与截图 → 用 element_token='<snapshot_id>:N' 交互；连续已知步骤合并为一次 run_steps(steps, observe:{})。",
+      "默认使用后台输入（delivery_mode='background'）不抢占焦点，仅在返回 background_unavailable 后重新观察再切 foreground；禁止操作 NexBot 自身窗口，遇 unknown=true 不自动重放。"
+    ]
+  }
+]

@@ -1,0 +1,4 @@
+# SQLx hashes migration bytes; the relay and launch scripts run on Unix.
+migrations/*.sql text eol=lf
+ops/signup/*.py text eol=lf
+ops/signup/*.mjs text eol=lf

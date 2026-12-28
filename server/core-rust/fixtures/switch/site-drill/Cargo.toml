@@ -1,0 +1,13 @@
+[package]
+name = "nex-site-test-tools"
+version = "0.0.0"
+edition = "2024"
+publish = false
+autobins = false
+
+[workspace]
+
+[[test]]
+name = "launchctl"
+path = "launchctl.rs"
+harness = false

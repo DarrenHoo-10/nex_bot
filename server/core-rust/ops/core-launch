@@ -1,0 +1,182 @@
+#!/bin/sh
+# This launcher runs as the service user. It cannot issue a permit.
+set -eu
+umask 077
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+base=/Users/Shared/nexbot-local
+http_port=8799
+ulimit -c 0
+
+valid_uuid() {
+    case "$1" in
+        [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_epoch() {
+    case "$1" in
+        ''|0|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+valid_env_key() {
+    [ "${#1}" -le 128 ] || return 1
+    case "$1" in
+        ''|[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_]*) return 1 ;;
+        *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+valid_legacy_path() {
+    rest=$1
+    [ -n "$rest" ] || return 1
+    case "$rest" in
+        *' '*|*'	'*) return 1 ;;
+    esac
+    while :; do
+        seg=${rest%%:*}
+        case "$seg" in
+            /*) ;;
+            *) return 1 ;;
+        esac
+        case "$seg/" in
+            */./*|*/../*) return 1 ;;
+        esac
+        case "$rest" in
+            *:*) rest=${rest#*:} ;;
+            *) break ;;
+        esac
+    done
+    return 0
+}
+
+env_fail() {
+    reason=$1
+    printf '%s refuse %s env=%s\n' "$(date -u +%s)" "$role" "$reason" 2>/dev/null >> "$base/log/$role/starts.log" || :
+    printf 'core-launch: refused %s (%s)\n' "$role" "$reason" >&2 || :
+    exit 0
+}
+
+load_env() {
+    env_file=$1
+    env_role=$2
+    env_dir=${env_file%/*}
+    [ -d "$env_dir" ] && [ ! -L "$env_dir" ] || env_fail parent
+    [ -f "$env_file" ] && [ ! -L "$env_file" ] || env_fail missing
+    [ -r "$env_file" ] || env_fail read
+    my_uid=$(id -u) || env_fail uid
+    meta=$(stat -f '%u:%l:%Lp' "$env_file" 2>/dev/null) || env_fail stat
+    case "$meta" in
+        "$my_uid":1:400|"$my_uid":1:600) ;;
+        *) env_fail permissions ;;
+    esac
+    file_bytes=$(wc -c < "$env_file" | tr -d ' \t') || env_fail read
+    case "$file_bytes" in
+        ''|*[!0-9]*) env_fail read ;;
+    esac
+    [ "$file_bytes" -le 1048576 ] || env_fail size
+    clean_bytes=$(LC_ALL=C tr -d '\000-\011\013-\037\177' < "$env_file" | wc -c | tr -d ' \t') || env_fail read
+    [ "$file_bytes" = "$clean_bytes" ] || env_fail format
+
+    seen_keys=' '
+    legacy_path=''
+    line=''
+    while IFS= read -r line; do
+        case "$line" in
+            *=*) ;;
+            *) env_fail format ;;
+        esac
+        key=${line%%=*}
+        val=${line#*=}
+        valid_env_key "$key" || env_fail key
+        case "$seen_keys" in
+            *" $key "*) env_fail "duplicate:$key" ;;
+        esac
+        seen_keys="${seen_keys}${key} "
+        case "$key" in
+            CORE_*|PG*|DYLD_*|LD_*|IFS|ENV|BASH_ENV|NODE_OPTIONS|NODE_EXTRA_CA_CERTS|HOME|USER|LOGNAME|SHELL)
+                env_fail "forbidden:$key"
+                ;;
+            PATH)
+                [ "$env_role" = legacy ] || env_fail "forbidden:PATH"
+                valid_legacy_path "$val" || env_fail "invalid:PATH"
+                legacy_path=$val
+                continue
+                ;;
+        esac
+        export "$key=$val"
+    done < "$env_file"
+    [ -z "$line" ] || env_fail format
+}
+
+load_permit() {
+    permit=$1
+    [ -d "$base/permits" ] && [ ! -L "$base/permits" ] || exit 0
+    [ -f "$permit" ] && [ ! -L "$permit" ] && [ ! -w "$permit" ] || exit 0
+    [ "$(stat -f '%u:%Lp' "$permit")" = 0:644 ] || exit 0
+    [ "$(wc -l < "$permit" | tr -d ' ')" = 1 ] || exit 0
+    mode=''
+    cut=''
+    epoch=''
+    machine=''
+    boot=''
+    extra=''
+    read -r mode cut epoch machine boot extra < "$permit" || exit 0
+    [ -z "$extra" ] || exit 0
+    [ -n "$mode" ] && [ -n "$cut" ] && [ -n "$epoch" ] && [ -n "$machine" ] && [ -n "$boot" ] || exit 0
+    valid_uuid "$cut" || exit 0
+    valid_epoch "$epoch" || exit 0
+    valid_uuid "$machine" || exit 0
+    valid_uuid "$boot" || exit 0
+    host_boot=$(sysctl -n kern.bootsessionuuid) || exit 0
+    valid_uuid "$host_boot" || exit 0
+    [ "$machine" = "$host_boot" ] || exit 0
+}
+
+role=${1:-}
+case "$role" in
+    edge|workspace)
+        load_permit "$base/permits/first-cut"
+        case "$mode/$role" in gateway/edge|workspace/edge|workspace/workspace) ;; *) exit 0 ;; esac
+        export CORE_PERMIT_FILE="$permit"
+        export CORE_CONFIG_FILE="$base/config/$role-$cut.json"
+        [ -f "$CORE_CONFIG_FILE" ] && [ ! -L "$CORE_CONFIG_FILE" ] || exit 0
+        case "$(stat -f '%Lp' "$CORE_CONFIG_FILE")" in 400|600) ;; *) exit 0 ;; esac
+        load_env "$base/config/$role.env" "$role"
+        # Ignore stale launchd or role settings on the two Rust processes only.
+        unset NEX_CORE_STOCK_URL NEX_CORE_STOCK_TOKEN NEX_CORE_STOCK_INSTANCE NEX_CORE_STOCK_CORE_ID NEX_CORE_STOCK_FEISHU_APP_ID
+        if [ "$role" = edge ]; then
+            export CORE_EDGE_CONFIG="$CORE_CONFIG_FILE"
+            export CORE_EDGE_ADDR="127.0.0.1:$http_port" CORE_EDGE_INTERNAL_SOCKET="$base/run/edge.sock"
+            export CORE_DB_MAX_CONNECTIONS=2 CORE_MEMORY_BUDGET_MIB=384
+            program=core-edge
+        else
+            export CORE_SERVICE_CONFIG="$CORE_CONFIG_FILE"
+            export CORE_DB_MAX_CONNECTIONS=6 CORE_MEMORY_BUDGET_MIB=640
+            export CORE_SERVICE_SOCKET="$base/run/workspace.sock"
+            program=core-service
+        fi
+        printf '%s boot %s generation=%s\n' "$(date -u +%s)" "$role" "$epoch" 2>/dev/null >> "$base/log/$role/starts.log" || :
+        exec "$base/current/bin/$program" >/dev/null 2>&1
+        ;;
+    legacy)
+        load_permit "$base/permits/node-mode"
+        [ "$mode" = legacy-only ] || exit 0
+        config="$base/legacy/cuts/$cut/config.json"
+        [ -f "$config" ] && [ ! -L "$config" ] || exit 0
+        case "$(stat -f '%Lp' "$config")" in 400|600) ;; *) exit 0 ;; esac
+        load_env "$base/legacy/legacy.env" legacy
+        export CORE_NODE_MODE_FILE="$permit"
+        printf '%s boot %s generation=%s\n' "$(date -u +%s)" "$mode" "$epoch" 2>/dev/null >> "$base/log/legacy/starts.log" || :
+        if [ -n "$legacy_path" ]; then
+            export "PATH=$legacy_path"
+        fi
+        exec "$base/node/bin/node" --max-old-space-size=1792 "$base/node/core/service.js" start \
+            "--legacy-only=$config" >/dev/null 2>&1
+        ;;
+    *) exit 20 ;;
+esac

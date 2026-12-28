@@ -1,0 +1,59 @@
+{
+  "mode": "production",
+  "wid": "10000000-0000-4000-8000-000000000001",
+  "edge": "20000000-0000-4000-8000-000000000002",
+  "release": "REPLACE_WITH_RELEASE_MANIFEST_SHA256",
+  "initial_epoch": 1,
+  "supervisor": "/Users/Shared/nexbot-local/ops/core-site",
+  "operations_sha256": "REPLACE_WITH_OPERATIONS_JSON_SHA256",
+  "supervisor_sha256": "REPLACE_WITH_CORE_SITE_SHA256",
+  "protection": {
+    "edge": {
+      "dir": "/Users/Shared/nexbot-local/recovery/edge",
+      "user": "_nex_edge"
+    },
+    "workspace": {
+      "dir": "/Users/Shared/nexbot-local/recovery/workspace",
+      "user": "_nex_work"
+    }
+  },
+  "public_timeout_ms": 300000,
+  "return_timeout_ms": 2100000,
+  "inventory": {
+    "main": "/Users/Shared/nexbot-local/source/core.db",
+    "runtime": "/Users/Shared/nexbot-local/source/runtime.db",
+    "forget_journal": "/Users/Shared/nexbot-local/source/forget-journal.json",
+    "databases": {},
+    "files": {
+      "configuration": "/Users/Shared/nexbot-local/source/inventory/config.json",
+      "object_versions": "/Users/Shared/nexbot-local/source/inventory/objects.json",
+      "deletion_intents": "/Users/Shared/nexbot-local/source/inventory/deletions.json",
+      "handoff": "/Users/Shared/nexbot-local/source/inventory/control.json",
+      "protection": "/Users/Shared/nexbot-local/source/inventory/protection.bin"
+    },
+    "budget": {
+      "pg": 6442450944,
+      "wal": 4294967296,
+      "staging": 4294967296,
+      "backups": 8589934592,
+      "restore": 6442450944,
+      "growth": 2147483648
+    }
+  },
+  "postgres": {
+    "bin": "/opt/homebrew/opt/postgresql@17/bin",
+    "source": {
+      "socket": "/Users/Shared/nexbot-local/run/pg",
+      "port": 55432,
+      "database": "nex_core",
+      "role": "nex_controller"
+    },
+    "restore": {
+      "socket": "/Users/Shared/nexbot-local/run/drill",
+      "port": 55433,
+      "database": "nex_drill",
+      "role": "nex_restore_admin"
+    },
+    "backup_role": "nex_backup"
+  }
+}

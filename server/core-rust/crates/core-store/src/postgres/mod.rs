@@ -1,0 +1,551 @@
+//! Only repositories inside this crate can see the SQLx transaction.
+mod events;
+mod outbox;
+pub mod probe_todos;
+pub mod probe_use;
+pub mod registration;
+mod savepoint;
+pub mod site;
+pub use outbox::{Attempt, Decision, Outcome};
+#[cfg(feature = "test-support")]
+pub mod fixture;
+
+use crate::Store;
+use crate::events::{Cursor, EffectKey, InputKey, RequestHash};
+use core_domain::{
+    CoreError, Result,
+    access::{Lease, LeaseAuthority, LeaseClaim, WorkspaceContext, WriteFence},
+    ports::Call,
+};
+use sqlx::{PgPool, Postgres, Transaction, postgres::PgPoolOptions};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::{OnceCell, broadcast};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+/// Only the schema owner applies files. Import principals recheck the
+/// same postcondition and have no DDL rights to repair a missing trigger.
+pub enum Migration<'a> {
+    Apply(&'a std::path::Path),
+    VerifyImport,
+}
+pub async fn migrate(
+    pool: &PgPool,
+    mode: Migration<'_>,
+) -> std::result::Result<(), sqlx::migrate::MigrateError> {
+    if let Migration::Apply(path) = mode {
+        sqlx::migrate::Migrator::new(path.to_path_buf())
+            .await?
+            .run(pool)
+            .await?;
+    }
+    // Re-run even when SQLx skipped every file, including version 999.
+    sqlx::query("SELECT control.attach_bot_scope()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Issued by the local cutover controller, never derived from request headers.
+/// The controller cancels `revoked` on loss of its channel or a new cut.
+#[derive(Clone)]
+pub struct Permit {
+    pub wid: Uuid,
+    pub cut_id: Uuid,
+    pub cut_epoch: u64,
+    pub revoked: CancellationToken,
+}
+
+#[derive(Clone, Copy)]
+pub struct Notice {
+    pub wid: Uuid,
+    pub topic: &'static str,
+    pub cursor: Cursor,
+}
+
+#[derive(Clone)]
+pub struct PgStore {
+    pool: PgPool,
+    permit: Permit,
+    edge: bool,
+    site_owner: Option<core_domain::site::account::SiteOwner>,
+    signup_slot: Option<crate::domains::identity::SignupSlotPin>,
+    boot: Uuid,
+    generation: Arc<OnceCell<i64>>,
+    notices: broadcast::Sender<Notice>,
+    apns_topic: Arc<OnceLock<String>>,
+}
+
+pub struct PgTx<Mode> {
+    cut_id: Uuid,
+    sql: Transaction<'static, Postgres>,
+    context: WorkspaceContext,
+    edge: bool,
+    pub(crate) site_owner: Option<core_domain::site::account::SiteOwner>,
+    pub(crate) signup_slot: Option<crate::domains::identity::SignupSlotPin>,
+    mode: Mode,
+}
+impl<M> PgTx<M> {
+    pub(crate) fn connection(&mut self) -> &mut sqlx::PgConnection {
+        &mut self.sql
+    }
+    pub(crate) fn is_edge(&self) -> bool {
+        self.edge
+    }
+}
+pub struct Reader;
+pub struct Writer {
+    fence: WriteFence,
+    revoked: CancellationToken,
+    pending: HashMap<InputKey, RequestHash>,
+    effects: Vec<EffectKey>,
+    topics: BTreeSet<&'static str>,
+    notices: broadcast::Sender<Notice>,
+    apns_topic: Option<String>,
+    workflow: bool,
+    commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    started: Instant,
+    items: Vec<savepoint::Item>,
+    busy: u32,
+    /// An item was left half undone. Nothing may commit any more.
+    broken: bool,
+}
+pub type PgRead = PgTx<Reader>;
+pub type PgWrite = PgTx<Writer>;
+
+impl<M> PgTx<M> {
+    /// The trusted cut verified by check_read or bind_writer, independent of SQL settings.
+    pub(crate) fn cut_id(&self) -> Uuid {
+        self.cut_id
+    }
+}
+
+/// Shared SQLx classification for runtime and offline import. This only
+/// classifies a failure. It does not authorize retrying the operation.
+pub fn db_error(error: sqlx::Error) -> CoreError {
+    if matches!(error, sqlx::Error::PoolTimedOut) {
+        return CoreError::Busy;
+    }
+    match error.as_database_error().and_then(|e| e.code()).as_deref() {
+        Some("P7001") => CoreError::StaleFence,
+        Some("42501") => CoreError::Forbidden,
+        Some("23505") => CoreError::Conflict,
+        Some("55P03" | "40P01" | "40001" | "57014" | "25P03" | "25P04") => CoreError::Busy,
+        _ => CoreError::Internal,
+    }
+}
+fn number(n: u64) -> Result<i64> {
+    n.try_into().map_err(|_| CoreError::Invalid)
+}
+
+impl PgStore {
+    pub async fn connect(url: &str, max_connections: u32, permit: Permit) -> Result<Self> {
+        if max_connections == 0 || permit.wid.is_nil() || permit.cut_id.is_nil() {
+            return Err(CoreError::Invalid);
+        }
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(Duration::from_secs(2))
+            .connect(url)
+            .await
+            .map_err(db_error)?;
+        Self::from_pool(pool, permit).await
+    }
+
+    pub(crate) async fn from_pool(pool: PgPool, permit: Permit) -> Result<Self> {
+        let permitted: bool =
+            sqlx::query_scalar("SELECT control.allowed($1,ARRAY['runtime','edge','shadow'])")
+                .bind(permit.wid)
+                .fetch_one(&pool)
+                .await
+                .map_err(db_error)?;
+        if !permitted {
+            return Err(CoreError::Forbidden);
+        }
+        let edge = sqlx::query_scalar("SELECT control.allowed($1,ARRAY['edge'])")
+            .bind(permit.wid)
+            .fetch_one(&pool)
+            .await
+            .map_err(db_error)?;
+        Ok(Self {
+            pool,
+            edge,
+            permit,
+            site_owner: None,
+            signup_slot: None,
+            boot: Uuid::new_v4(),
+            generation: Arc::default(),
+            notices: broadcast::channel(256).0,
+            apns_topic: Arc::new(OnceLock::new()),
+        })
+    }
+
+    pub(crate) fn edge_role(&self) -> bool {
+        self.edge
+    }
+    pub(crate) fn permit_wid(&self) -> Uuid {
+        self.permit.wid
+    }
+    pub(crate) fn has_owner_pin(&self) -> bool {
+        self.site_owner.is_some() || self.signup_slot.is_some()
+    }
+    pub(crate) fn signup_slot(&self) -> Option<&crate::domains::identity::SignupSlotPin> {
+        self.signup_slot.as_ref()
+    }
+    pub(crate) fn set_signup_slot(&mut self, pin: crate::domains::identity::SignupSlotPin) {
+        self.signup_slot = Some(pin);
+    }
+    pub(crate) async fn scoped_read(&self) -> Result<Transaction<'static, Postgres>> {
+        self.scoped(true).await
+    }
+
+    pub fn enable_apns(&self, topic: &str) {
+        if !self.edge && !topic.is_empty() {
+            let _ = self.apns_topic.set(topic.to_owned());
+        }
+    }
+
+    pub(crate) fn check_log_writer(&self, cut: Uuid, wid: Uuid, edge: bool) -> Result<()> {
+        if self.generation.get().is_none()
+            || self.permit.revoked.is_cancelled()
+            || self.permit.cut_id != cut
+            || self.permit.wid != wid
+            || self.edge != edge
+        {
+            return Err(CoreError::StaleFence);
+        }
+        Ok(())
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
+        self.notices.subscribe()
+    }
+    pub fn revoked(&self) -> CancellationToken {
+        self.permit.revoked.child_token()
+    }
+
+    async fn begin(
+        &self,
+        ctx: &WorkspaceContext,
+        read: bool,
+    ) -> Result<Transaction<'static, Postgres>> {
+        self.check_scope(ctx)?;
+        self.scoped(read).await
+    }
+    fn check_scope(&self, ctx: &WorkspaceContext) -> Result<()> {
+        if self.permit.wid != ctx.wid() {
+            return Err(CoreError::Forbidden);
+        }
+        if self.permit.revoked.is_cancelled() || self.permit.cut_epoch != ctx.cut_epoch() {
+            return Err(CoreError::StaleFence);
+        }
+        Ok(())
+    }
+    async fn scoped(&self, read: bool) -> Result<Transaction<'static, Postgres>> {
+        if self.permit.revoked.is_cancelled() {
+            return Err(CoreError::StaleFence);
+        }
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        if read {
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+        }
+        let wid = self.permit.wid.to_string();
+        let limit = if read {
+            "0".to_owned()
+        } else {
+            format!("{}ms", savepoint::WRITE_LIMIT.as_millis())
+        };
+        let bound:String=sqlx::query_scalar("SELECT set_config('app.wid',$1,true),set_config('lock_timeout','200ms',true),set_config('statement_timeout','2s',true),set_config('idle_in_transaction_session_timeout','2s',true),set_config('transaction_timeout',$2,true)")
+            .bind(&wid).bind(limit).fetch_one(&mut *tx).await.map_err(db_error)?;
+        if bound != wid {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(tx)
+    }
+
+    /// Check ownership without extending it or acquiring a new generation.
+    pub async fn validate(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<()> {
+        self.matches(ctx, fence)?;
+        let mut tx = self.begin(ctx, true).await?;
+        let result = sqlx::query("SELECT control.validate($1,$2,$3,$4)")
+            .bind(fence.cut_id())
+            .bind(number(fence.cut_epoch())?)
+            .bind(self.boot)
+            .bind(number(fence.epoch())?)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error);
+        self.checked(result)?;
+        tx.rollback().await.map_err(db_error)
+    }
+    fn checked<T>(&self, result: Result<T>) -> Result<T> {
+        if matches!(result, Err(CoreError::StaleFence)) {
+            self.revoke();
+        }
+        result
+    }
+    pub fn revoke(&self) {
+        self.permit.revoked.cancel();
+    }
+    pub async fn renew(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<()> {
+        self.check_scope(ctx)?;
+        self.matches(ctx, fence)?;
+        self.renew_current().await
+    }
+    pub async fn renew_current(&self) -> Result<()> {
+        let epoch = self.generation.get().ok_or(CoreError::StaleFence)?;
+        let mut tx = self.scoped(false).await?;
+        let result = sqlx::query("SELECT control.renew($1,$2,$3,$4)")
+            .bind(self.permit.cut_id)
+            .bind(number(self.permit.cut_epoch)?)
+            .bind(self.boot)
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error);
+        self.checked(result)?;
+        tx.commit().await.map_err(db_error)
+    }
+
+    /// Single-flight ownership and crash recovery, once per process boot.
+    pub async fn activate(&self) -> Result<()> {
+        if self.permit.revoked.is_cancelled() {
+            return Err(CoreError::StaleFence);
+        }
+        let result = self
+            .generation
+            .get_or_try_init(|| async {
+                let mut tx = self.scoped(false).await?;
+                let epoch: i64 = sqlx::query_scalar("SELECT control.claim($1,$2,$3)")
+                    .bind(self.permit.cut_id)
+                    .bind(number(self.permit.cut_epoch)?)
+                    .bind(self.boot)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+                if !self.edge {
+                    sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
+                        .bind(self.permit.cut_id)
+                        .bind(number(self.permit.cut_epoch)?)
+                        .bind(self.boot)
+                        .bind(epoch)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                    outbox::recover(&mut tx, self.permit.wid, epoch).await?;
+                    sqlx::query("UPDATE app.sync_head SET boot_id=$2 WHERE wid=$1 AND boot_id<>$2")
+                        .bind(self.permit.wid)
+                        .bind(self.boot)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db_error)?;
+                }
+                if self.permit.revoked.is_cancelled() {
+                    return Err(CoreError::StaleFence);
+                }
+                tx.commit().await.map_err(db_error)?;
+                Ok(epoch)
+            })
+            .await;
+        self.checked(result).map(|_| ())
+    }
+
+    fn matches(&self, ctx: &WorkspaceContext, f: &WriteFence) -> Result<()> {
+        if f.wid() != ctx.wid() {
+            return Err(CoreError::Forbidden);
+        }
+        if self.generation.get().copied() != Some(number(f.epoch())?)
+            || f.cut_id() != self.permit.cut_id
+            || f.cut_epoch() != ctx.cut_epoch()
+            || f.owner_boot() != self.boot
+        {
+            return Err(CoreError::StaleFence);
+        }
+        Ok(())
+    }
+}
+
+impl LeaseAuthority for PgStore {
+    async fn claim(&self, claim: LeaseClaim<'_>, call: &Call) -> Result<Lease> {
+        let ctx = claim.context();
+        call.check()?;
+        self.check_scope(ctx)?;
+        self.activate().await?;
+        let epoch = *self.generation.get().ok_or(CoreError::StaleFence)?;
+        self.check_scope(ctx)?;
+        Ok(claim.issue(
+            self.permit.cut_id,
+            self.boot,
+            epoch.try_into().map_err(|_| CoreError::StaleFence)?,
+        ))
+    }
+}
+
+impl Store for PgStore {
+    type Read = PgRead;
+    type Write = PgWrite;
+    async fn read(&self, ctx: &WorkspaceContext) -> Result<PgRead> {
+        let mut sql = self.begin(ctx, true).await?;
+        let result = sqlx::query("SELECT control.check_read($1,$2,$3)")
+            .bind(self.permit.cut_id)
+            .bind(number(ctx.cut_epoch())?)
+            .bind(self.boot)
+            .execute(&mut *sql)
+            .await
+            .map_err(db_error);
+        self.checked(result)?;
+        Ok(PgTx {
+            sql,
+            context: ctx.clone(),
+            edge: self.edge,
+            site_owner: self.site_owner,
+            signup_slot: self.signup_slot.clone(),
+            cut_id: self.permit.cut_id,
+            mode: Reader,
+        })
+    }
+    async fn write(&self, ctx: &WorkspaceContext, fence: &WriteFence) -> Result<PgWrite> {
+        self.matches(ctx, fence)?;
+        let mut sql = self.begin(ctx, false).await?;
+        // The server's limit started a moment ago. Waiting for a connection
+        // before that is not part of the transaction.
+        let started = Instant::now();
+        let result = sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
+            .bind(fence.cut_id())
+            .bind(number(fence.cut_epoch())?)
+            .bind(self.boot)
+            .bind(number(fence.epoch())?)
+            .execute(&mut *sql)
+            .await
+            .map_err(db_error);
+        self.checked(result)?;
+        let mode = Writer {
+            fence: fence.clone(),
+            revoked: self.permit.revoked.clone(),
+            pending: HashMap::new(),
+            effects: Vec::new(),
+            topics: BTreeSet::new(),
+            notices: self.notices.clone(),
+            apns_topic: self.apns_topic.get().cloned(),
+            workflow: false,
+            commit_checks: Vec::new(),
+            started,
+            items: Vec::new(),
+            busy: 0,
+            broken: false,
+        };
+        Ok(PgTx {
+            sql,
+            context: ctx.clone(),
+            edge: self.edge,
+            site_owner: self.site_owner,
+            signup_slot: self.signup_slot.clone(),
+            cut_id: self.permit.cut_id,
+            mode,
+        })
+    }
+}
+impl PgWrite {
+    pub fn fence(&self) -> &WriteFence {
+        &self.mode.fence
+    }
+    pub fn apns_topic(&self) -> Option<&str> {
+        self.mode.apns_topic.as_deref()
+    }
+    /// Revalidate local authority after all database waits, immediately before
+    /// COMMIT. Checks apply to the whole transaction and must never perform I/O.
+    pub fn check_before_commit(&mut self, check: Arc<dyn Fn() -> Result<()> + Send + Sync>) {
+        self.mode.commit_checks.push(check);
+    }
+    /// Lossy hints only. Durable work must also be discoverable in the DB.
+    pub fn notify_on_commit(&mut self, topic: &'static str) {
+        self.mode.topics.insert(topic);
+    }
+    /// Serializes one workspace's state transitions that span tasks and the
+    /// domains driving them: start, settle, stop, recover, archive, hand over.
+    /// Call it before any other statement on `app` tables. Taking it after a
+    /// row lock is what lets settlement and cancellation deadlock each other.
+    /// Streams, plain reads and single-domain edits do not need it. Never
+    /// wait for the network while holding it.
+    pub async fn lock_workflow(&mut self) -> Result<()> {
+        if self.mode.workflow {
+            return Ok(());
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let locked: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT 'app.' || c.relname FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+                   WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.granted
+                   AND l.mode IN ('RowShareLock','RowExclusiveLock')
+                   AND c.relkind IN ('r','p') AND c.relnamespace='app'::regnamespace ORDER BY 1",
+            )
+            .fetch_all(&mut *self.sql)
+            .await
+            .map_err(db_error)?;
+            assert!(
+                locked.is_empty(),
+                "lock_workflow() must precede row locks on {}",
+                locked.join(", ")
+            );
+        }
+        // Queueing here is normal, so wait longer than for a stray row lock. The
+        // transaction timeout still bounds the whole write.
+        for sql in [
+            "SELECT set_config('lock_timeout','1500ms',true),$1::uuid",
+            "SELECT pg_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
+            "SELECT set_config('lock_timeout','200ms',true),$1::uuid",
+        ] {
+            sqlx::query(sql)
+                .bind(self.context.wid())
+                .execute(&mut *self.sql)
+                .await
+                .map_err(db_error)?;
+        }
+        self.mode.workflow = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_exhaustion_is_busy_but_pool_shutdown_is_not() {
+        assert_eq!(db_error(sqlx::Error::PoolTimedOut), CoreError::Busy);
+        assert_eq!(db_error(sqlx::Error::PoolClosed), CoreError::Internal);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn database_timeouts_are_retryable_without_hiding_conflicts() {
+        fixture::isolated(|db| async move {
+            for (code, expected) in [
+                ("57014", CoreError::Busy),
+                ("25P03", CoreError::Busy),
+                ("25P04", CoreError::Busy),
+                ("55P03", CoreError::Busy),
+                ("40P01", CoreError::Busy),
+                ("40001", CoreError::Busy),
+                ("23505", CoreError::Conflict),
+                ("42501", CoreError::Forbidden),
+                ("P7001", CoreError::StaleFence),
+                ("22012", CoreError::Internal),
+            ] {
+                let statement = format!("DO $$ BEGIN RAISE SQLSTATE '{code}'; END $$");
+                let error = sqlx::query(&statement)
+                    .execute(&db.admin)
+                    .await
+                    .expect_err("injected");
+                assert_eq!(db_error(error), expected, "{code}");
+            }
+        })
+        .await;
+    }
+}
