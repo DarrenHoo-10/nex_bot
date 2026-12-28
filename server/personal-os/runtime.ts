@@ -327,6 +327,7 @@ export class TaskRuntime {
   /** Total timeout for background handover writing (10 min). */
   handoverBackgroundTimeoutMs = HANDOVER_BACKGROUND_TIMEOUT_MS;
   closing = false;
+  private projectionClosed = false;
   deviceExecutor?: (call: Row, args: Record<string, unknown>) => Promise<unknown>;
   phoneAllowed?: (taskId: string) => boolean;
   /** Plans need someone in the NexBot app to approve them: only the owner's own app chat. */
@@ -2719,10 +2720,27 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     }
     this.assert(worker);
   }
+  hasActiveWork(): boolean {
+    return (
+      this.workers.size > 0 ||
+      this.pendingReplies.size > 0 ||
+      this.maintenance.size > 0 ||
+      this.modelJobs.size > 0
+    );
+  }
+  stopForHandoff(): boolean {
+    if (this.projectionClosed || this.hasActiveWork()) return false;
+    this.closing = true;
+    for (const timer of this.maintenanceTimers.values()) clearTimeout(timer);
+    this.maintenanceTimers.clear();
+    this.maintenanceDue.clear();
+    return true;
+  }
   async close() {
     this.closing = true;
     for (const timer of this.maintenanceTimers.values()) clearTimeout(timer);
     this.maintenanceTimers.clear();
+    this.maintenanceDue.clear();
     const runs = [...this.maintenance.values()];
     for (const run of runs) { run.stopped = true; run.controller.abort(); }
     const workers = [...this.workers.values()];
@@ -2731,6 +2749,9 @@ ${commonToolPrompt(granted, origin)}${role ? "\n" + role : ""}
     // eslint-disable-next-line unicorn/no-useless-spread
     await Promise.allSettled([...this.modelJobs]);
     await Promise.all([...workers, ...runs].map((w) => new Promise<void>((resolve) => { w.child.once("close", resolve); w.child.kill(); })));
-    this.projection.close();
+    if (!this.projectionClosed) {
+      this.projectionClosed = true;
+      this.projection.close();
+    }
   }
 }
