@@ -41,9 +41,10 @@ pub(crate) fn immutable(path: &Path) -> Result<Connection> {
     if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Err(Failure::Permission);
     }
-    let name = path
-        .to_str()
-        .ok_or(Failure::Permission)?
+    let raw = path.to_str().ok_or(Failure::Permission)?;
+    #[cfg(windows)]
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let name = raw
         .replace('%', "%25")
         .replace('?', "%3F")
         .replace('#', "%23");

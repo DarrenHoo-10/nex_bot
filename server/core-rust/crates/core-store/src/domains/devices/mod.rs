@@ -157,7 +157,8 @@ impl<M: Send> PgTx<M> {
         }
     }
     pub async fn device_token(&mut self, token: &str) -> Result<Link> {
-        if token.is_empty() || token.len() > 200 {
+        let mode = core_domain::site::account::route_mode().map_err(|_| CoreError::Unauthorized)?;
+        if !valid_device_token_for_mode(token, &mode) {
             return Err(CoreError::Unauthorized);
         }
         let w = self.context().wid();
@@ -454,6 +455,23 @@ impl PgWrite {
 fn equal_token(raw: &str, digest: &str) -> bool {
     !raw.trim().is_empty() && bool::from(hash(raw.trim()).as_bytes().ct_eq(digest.as_bytes()))
 }
+fn valid_device_token_for_mode(token: &str, mode: &core_domain::site::account::RouteMode) -> bool {
+    if token.is_empty() || token.len() > 200 {
+        return false;
+    }
+    if matches!(
+        mode,
+        core_domain::site::account::RouteMode::ForwardMigrated(_)
+    ) {
+        return core_domain::site::account::strip_routed_for_mode(token, mode).is_some_and(|raw| {
+            raw.len() == 43
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+    }
+    true
+}
 impl PgWrite {
     pub async fn collector_identity(&mut self, link: &Link, scope: &Value) -> Result<()> {
         let w = self.context().wid();
@@ -539,5 +557,20 @@ mod token_label_tests {
         assert!(!equal_token(&raw, &digest));
         assert!(!equal_token(&format!("nxc1_{raw}"), &digest));
         assert!(!equal_token(&format!("nxc2_0002_{raw}"), &digest));
+
+        // Forward-migrated account (`nxf1_`) strictly refuses unmarked legacy device tokens,
+        // `nxc1_`, and `nxc2_` tokens, and binds the `nxf1_` prefix into the stored digest.
+        let fwd = core_domain::site::account::RouteMode::ForwardMigrated("a".repeat(64));
+        let fwd_token = core_domain::site::account::routed_for_mode(raw.clone(), &fwd).unwrap();
+        assert_eq!(fwd_token, format!("nxf1_{raw}"));
+        assert!(valid_device_token_for_mode(&fwd_token, &fwd));
+        assert!(!valid_device_token_for_mode(&raw, &fwd));
+        assert!(!valid_device_token_for_mode(&format!("nxc1_{raw}"), &fwd));
+        assert!(!valid_device_token_for_mode(&token, &fwd));
+        assert!(!valid_device_token_for_mode("nxf1_short", &fwd));
+        let fwd_digest = hash(&fwd_token);
+        assert!(equal_token(&fwd_token, &fwd_digest));
+        assert!(!equal_token(&raw, &fwd_digest));
+        assert!(!equal_token(&format!("nxc1_{raw}"), &fwd_digest));
     }
 }

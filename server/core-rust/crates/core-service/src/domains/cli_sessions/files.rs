@@ -136,6 +136,16 @@ impl Files {
         }
     }
 }
+fn valid_site_token_for_mode(token: &str, mode: &core_domain::site::account::RouteMode) -> bool {
+    let Some(raw) = core_domain::site::account::unrouted_resource_for_mode(token, mode) else {
+        return false;
+    };
+    raw.len() == 43
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+#[cfg(test)]
 fn valid_site_token_for(token: &str, canary: bool, slot: Option<&str>) -> bool {
     let Some(raw) = core_domain::site::account::unrouted_resource_for(token, canary, slot) else {
         return false;
@@ -146,10 +156,10 @@ fn valid_site_token_for(token: &str, canary: bool, slot: Option<&str>) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 fn valid_site_token(token: &str) -> bool {
-    let Ok(slot) = core_domain::site::account::signup_slot() else {
+    let Ok(mode) = core_domain::site::account::route_mode() else {
         return false;
     };
-    valid_site_token_for(token, cfg!(feature = "account-canary"), slot.as_deref())
+    valid_site_token_for_mode(token, &mode)
 }
 pub(super) fn random() -> Result<[u8; 32]> {
     let mut b = [0; 32];
@@ -862,6 +872,23 @@ mod tests {
             &format!("nxc2_0000_{raw}"),
             true,
             Some("0000")
+        ));
+
+        let fwd = core_domain::site::account::RouteMode::ForwardMigrated("a".repeat(64));
+        let nxf1 = core_domain::site::account::routed_for_mode(raw.clone(), &fwd).unwrap();
+        assert_eq!(nxf1, format!("nxf1_{raw}"));
+        assert!(valid_site_token_for_mode(&nxf1, &fwd));
+        assert!(!valid_site_token_for_mode(&raw, &fwd));
+        assert!(!valid_site_token_for_mode(&format!("nxc1_{raw}"), &fwd));
+        assert!(!valid_site_token_for_mode(&slotted, &fwd));
+        assert!(!valid_site_token_for_mode(
+            &format!("nxf1_nxf1_{raw}"),
+            &fwd
+        ));
+        assert!(!valid_site_token_for_mode("nxf1_short", &fwd));
+        assert!(!valid_site_token_for_mode(
+            &nxf1,
+            &core_domain::site::account::RouteMode::Canary
         ));
     }
 }

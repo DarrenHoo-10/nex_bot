@@ -642,6 +642,108 @@ impl Request {
             issuer: ops.issuer,
         })
     }
+
+    /// Constructs a strictly single-account (`accounts = {}`, `shared_app = None`)
+    /// `Request` + `Inputs` pair for forward finalization without touching or
+    /// relaxing the first-cut `Request::load` path.
+    pub(super) fn for_forward_finalize(
+        action: Action,
+        spec: &super::forward::BridgeCut,
+    ) -> Result<(Self, Inputs)> {
+        if !matches!(action, Action::Public | Action::Primary)
+            || !valid_hash(&spec.workspace_key)
+            || !valid_hash(&spec.release)
+            || !valid_hash(&spec.snapshot)
+            || !valid_hash(&spec.public_source_hash)
+            || !valid_hash(&spec.primary_source_hash)
+            || spec.issuer.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        let source_hash = if action == Action::Public {
+            spec.public_source_hash.clone()
+        } else {
+            spec.primary_source_hash.clone()
+        };
+        let shared_app = std::sync::OnceLock::new();
+        let _ = shared_app.set(None);
+        let mut req = Self {
+            version: 2,
+            root: spec.root.clone(),
+            cut_id: spec.cut_id,
+            cut_epoch: spec.cut_epoch,
+            wid: spec.app_wid,
+            edge: spec.edge_wid,
+            release: spec.release.clone(),
+            batch_root: spec.batch_root.clone(),
+            rollback_id: None,
+            epoch: spec.cut_epoch,
+            step: action.step().to_owned(),
+            pg_system_id: spec.pg_system_id,
+            database_oid: spec.database_oid,
+            quarantined_accounts: BTreeMap::new(),
+            primary_started: false,
+            snapshot: Some(spec.snapshot.clone()),
+            source_hash: Some(source_hash),
+            backup_hash: None,
+            accounts: BTreeMap::new(),
+            inputs: None,
+            shared_app,
+        };
+        let paths = req.paths(action);
+        req.inputs = Some(paths.clone());
+        req.validate(action)?;
+        private(&req.root, true)?;
+        private(&req.batch_root, true)?;
+
+        let vault_root = read_key(&spec.vault_root_key_path)?;
+        let edge_root = read_key(&spec.edge_root_key_path)?;
+        if *vault_root != *edge_root {
+            return Err(Error::Key);
+        }
+        let derived_scope = spec.derived_key.then_some(spec.workspace_key.as_str());
+        let secrets = Secrets::from_root(&*vault_root, derived_scope)?;
+
+        let journal = if action == Action::Public {
+            None
+        } else {
+            let dir = req.batch_root.join(action.scope());
+            private(&dir, true)?;
+            Journal::load(&dir)?
+        };
+        req.verify_files(action, &paths, journal.as_deref())?;
+
+        let mut accounts = BTreeMap::new();
+        accounts.insert(spec.app_wid, spec.workspace_key.clone());
+
+        let inputs = Inputs {
+            edge: spec.edge_wid,
+            feishu_configured: true,
+            journal,
+            paths,
+            cluster: Cluster {
+                socket: spec.cluster.socket.clone(),
+                port: spec.cluster.port,
+                database: spec.cluster.database.clone(),
+                role: spec.cluster.role.clone(),
+            },
+            secrets,
+            receipt_auth: Some(match action {
+                Action::Public => (
+                    Action::Public,
+                    receipt_key(&edge_root, b"nex/first-cut/public-verification/v1"),
+                ),
+                Action::Primary => (
+                    Action::Primary,
+                    receipt_key(&vault_root, b"nex/first-cut/primary-verification/v1"),
+                ),
+                Action::Preflight => return Err(Error::Invalid),
+            }),
+            accounts,
+            issuer: spec.issuer.clone(),
+        };
+        Ok((req, inputs))
+    }
 }
 
 /// Use the immutable, pinned extraction. Do not open live legacy databases

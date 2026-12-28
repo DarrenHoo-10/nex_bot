@@ -457,6 +457,9 @@ impl Gateway {
             None
         }
     }
+    pub(super) fn is_forward_migrated(&self) -> bool {
+        cfg!(feature = "account-canary") && self.store.is_forward_migrated()
+    }
     pub(super) async fn configuration_and_signup_state(
         &self,
     ) -> Result<(Provider, Option<SignupState>)> {

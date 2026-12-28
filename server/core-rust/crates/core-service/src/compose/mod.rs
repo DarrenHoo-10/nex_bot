@@ -679,7 +679,15 @@ pub async fn start() -> io::Result<()> {
         return Err(io::Error::other("controller admission is not configured"));
     }
     let invalid = || io::Error::other("invalid workspace startup configuration");
-    let slot = core_domain::site::account::signup_slot().map_err(|_| invalid())?;
+    let mode = core_domain::site::account::route_mode().map_err(|_| invalid())?;
+    let slot = match &mode {
+        core_domain::site::account::RouteMode::SignupSlot(slot) => Some(slot.clone()),
+        _ => None,
+    };
+    let forward_key = match &mode {
+        core_domain::site::account::RouteMode::ForwardMigrated(key) => Some(key.clone()),
+        _ => None,
+    };
     let file = std::env::var_os("CORE_SERVICE_CONFIG").ok_or_else(invalid)?;
     let config_path = PathBuf::from(&file);
     let c: Config = serde_json::from_slice(&std::fs::read(&config_path)?).map_err(|_| invalid())?;
@@ -714,6 +722,23 @@ pub async fn start() -> io::Result<()> {
                 bridge: &c.bridge,
                 workspace_key: &c.workspace_key,
                 protection: &c.protection,
+                has_shared_feishu: c.shared_feishu.is_some(),
+            },
+        )
+        .map_err(|_| invalid())?;
+    }
+    if let Some(key) = forward_key.as_deref() {
+        admission::validate_forward_workspace(
+            key,
+            &admission::ForwardWorkspaceConfig {
+                addr,
+                edge_internal: c.edge_internal,
+                wid: c.wid,
+                cut_id: c.cut_id,
+                cut_epoch: c.cut_epoch,
+                core_id: &c.core_id,
+                workspace_core_id: &c.workspace_core_id,
+                origin: &c.origin,
                 has_shared_feishu: c.shared_feishu.is_some(),
             },
         )
@@ -754,6 +779,14 @@ pub async fn start() -> io::Result<()> {
     )
     .await
     .map_err(|_| invalid())?;
+    let store = if let Some(key) = forward_key.as_deref() {
+        store
+            .pin_forward_workspace(key, &c.workspace_core_id)
+            .await
+            .map_err(|_| invalid())?
+    } else {
+        store
+    };
     let app = compose(
         store.clone(),
         Settings {

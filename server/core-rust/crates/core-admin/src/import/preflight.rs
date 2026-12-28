@@ -479,3 +479,53 @@ fn scan_table(
     }
     Ok(())
 }
+
+/// Runs the full offline preflight blocker scan against a closed dual-DB
+/// snapshot using already-loaded `Secrets`. Rejects if any blocking finding exists.
+pub(in crate::import) fn verify_offline_blockers(
+    core: &Path,
+    runtime: &Path,
+    journal: Option<&Path>,
+    keys: &Secrets,
+) -> Result<()> {
+    let opts = Options {
+        core: core.to_path_buf(),
+        keys: PathBuf::new(),
+        workspace: None,
+        runtime: Some(runtime.to_path_buf()),
+        journal: journal.map(Path::to_path_buf),
+    };
+    let findings = inspect(&opts, Some(keys));
+    if findings.counts.is_empty() {
+        return Ok(());
+    }
+    if findings
+        .counts
+        .keys()
+        .any(|(_, _, _, code)| *code == "wal_present")
+    {
+        return Err(Error::WalPresent);
+    }
+    if findings
+        .counts
+        .keys()
+        .any(|(_, _, _, code)| matches!(*code, "vault_key_unavailable" | "invalid_ciphertext"))
+    {
+        return Err(Error::Key);
+    }
+    if findings.counts.keys().any(|(_, _, _, code)| {
+        matches!(
+            *code,
+            "unmapped_table"
+                | "unmapped_column"
+                | "missing_column"
+                | "ambiguous_mapping"
+                | "unsupported_table"
+                | "unsupported_schema_version"
+                | "unknown_domain_gap"
+        )
+    }) {
+        return Err(Error::Unmapped);
+    }
+    Err(Error::Integrity)
+}

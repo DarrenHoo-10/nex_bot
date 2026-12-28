@@ -161,6 +161,12 @@ impl<M: Send> PgTx<M> {
         {
             return Err(CoreError::Forbidden);
         }
+        if let (Some(pin), Some((_, _, _, _, _, subject, _, _, issuer, _))) =
+            (self.forward_owner, &row)
+            && !pin.selected(issuer, subject)?
+        {
+            return Err(CoreError::Forbidden);
+        }
         if self.signup_slot.is_some()
             && let Some((_, _, _, _, _, subject, _, _, issuer, ext_id)) = &row
         {
@@ -211,7 +217,7 @@ impl<M: Send> PgTx<M> {
     /// A running dictation stream belongs to a login, not to one generation
     /// of its token. Use the same denial and expiry rules as a fresh login.
     pub async fn speech_digest(&mut self, login: &Locator) -> Result<String> {
-        if self.signup_slot.is_some() {
+        if self.signup_slot.is_some() || self.forward_owner.is_some() {
             return Err(CoreError::Forbidden);
         }
         if let Some(pin) = self.site_owner {
@@ -251,7 +257,7 @@ impl<M: Send> PgTx<M> {
         if let (Some(pin), Some((wid, _, _, issuer, subject))) = (self.site_owner, &row) {
             pin.check(issuer, subject, *wid, false)?;
         }
-        if self.signup_slot.is_some() && row.is_some() {
+        if (self.signup_slot.is_some() || self.forward_owner.is_some()) && row.is_some() {
             return Err(CoreError::Forbidden);
         }
         Ok(row.map(|(wid, id, version, issuer, subject)| Locator {
@@ -296,6 +302,13 @@ impl<M: Send> PgTx<M> {
         }
         if self.signup_slot.is_some() {
             return self.signup_session_owner(issuer, subject, primary).await;
+        }
+        if let Some(pin) = self.forward_owner {
+            if !active || other.is_some_and(|t| t != primary) {
+                return Err(CoreError::Forbidden);
+            }
+            pin.check_primary(issuer, subject, primary)?;
+            return Ok(primary);
         }
         if let Some(pin) = self.site_owner {
             // NotFound enrolls a new legacy account. Losing the selected mapping must

@@ -122,7 +122,11 @@ pub fn token(signal: bool) -> Result<String> {
         crate::site::account::try_routed(URL_SAFE_NO_PAD.encode(random::<32>()?))?
     ))
 }
-pub fn authenticate(raw: &str, signal: bool) -> Result<String> {
+pub fn authenticate_for_mode(
+    raw: &str,
+    signal: bool,
+    mode: &crate::site::account::RouteMode,
+) -> Result<String> {
     let err = || {
         error(
             401,
@@ -149,7 +153,28 @@ pub fn authenticate(raw: &str, signal: bool) -> Result<String> {
     {
         return Err(err());
     }
+    if matches!(mode, crate::site::account::RouteMode::ForwardMigrated(_)) {
+        let Some(inner) = crate::site::account::strip_routed_for_mode(suffix, mode) else {
+            return Err(err());
+        };
+        if inner.len() != 43 {
+            return Err(err());
+        }
+    }
     Ok(sha(t))
+}
+pub fn authenticate(raw: &str, signal: bool) -> Result<String> {
+    let mode = crate::site::account::route_mode().map_err(|_| {
+        error(
+            401,
+            if signal {
+                INVALID_SIGNAL
+            } else {
+                INVALID_TOKEN
+            },
+        )
+    })?;
+    authenticate_for_mode(raw, signal, &mode)
 }
 pub fn platform(s: &str) -> Result<&'static str> {
     match s {

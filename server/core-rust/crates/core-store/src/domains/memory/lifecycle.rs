@@ -10,7 +10,9 @@
 //!   rebuild after retirement, scrubs bot-private documents/notes/memories/
 //!   episodes and their derived postings/vectors/recalls in bounded pages,
 //!   detaches retired `bot_id` attribution from surviving workspace-shared
-//!   records, and elects replacement stewards for surviving user topics.
+//!   records, elects replacement stewards for surviving user topics, and
+//!   transfers surviving user-owned topics still attributed to the retired bot
+//!   to their effective active steward.
 //!
 //! Preserves other bots' private records, workspace-shared knowledge/notes,
 //! surviving user-owned topics, and content-free idempotency receipts
@@ -22,6 +24,71 @@ use std::collections::HashSet;
 const OWNER: &str = "local-owner";
 const PAGE_LIMIT: i64 = 64;
 const EPISODE_LIMIT: i64 = 32;
+
+/// Selects surviving active `owner='user'` topics still attributed to the
+/// retiring bot (`$2`) that have an effective active steward under the
+/// existing `TOPIC_CTES` ancestor-precedence rules (explicit principal over
+/// `'*'`, nearest ancestor up to 3 hops). Prefers memory-enabled active
+/// stewards, nearest grant depth, explicit steward over wildcard, then recent
+/// user activity and bot id.
+const USER_TOPIC_STEWARD_HANDOFF: &str = r#"
+WITH RECURSIVE active_topics AS (
+    SELECT t.wid, t.topic_id, t.parent_id
+    FROM app.assistant_topics t
+    JOIN app.assistant_memories m ON m.wid=t.wid AND m.id=t.topic_id
+    WHERE t.wid=app.current_wid() AND t.owner='user' AND m.status='active'
+), ancestors AS (
+    SELECT wid, topic_id AS leaf, topic_id, parent_id, ARRAY[topic_id] AS path
+    FROM active_topics
+    UNION ALL
+    SELECT a.wid, a.leaf, p.topic_id, p.parent_id, a.path || p.topic_id
+    FROM ancestors a
+    JOIN active_topics p ON p.wid=a.wid AND p.topic_id=a.parent_id
+    WHERE NOT p.topic_id=ANY(a.path)
+)
+SELECT t.topic_id, c.id AS steward_id
+FROM app.assistant_topics t
+JOIN app.assistant_memories m ON m.wid=t.wid AND m.id=t.topic_id
+CROSS JOIN LATERAL (
+    SELECT b.id
+    FROM app.bots b
+    CROSS JOIN LATERAL (
+        SELECT
+            (array_agg(u.role ORDER BY cardinality(a.path), (u.principal=b.id) DESC)
+                FILTER (WHERE u.role IS NOT NULL AND cardinality(a.path)<=3))[1] AS role,
+            (array_agg(u.principal=b.id ORDER BY cardinality(a.path), (u.principal=b.id) DESC)
+                FILTER (WHERE u.role IS NOT NULL AND cardinality(a.path)<=3))[1] AS explicit_grant,
+            (array_agg(cardinality(a.path) ORDER BY cardinality(a.path), (u.principal=b.id) DESC)
+                FILTER (WHERE u.role IS NOT NULL AND cardinality(a.path)<=3))[1] AS grant_depth
+        FROM ancestors a
+        LEFT JOIN app.user_topic_access u
+          ON u.wid=a.wid AND u.topic_id=a.topic_id AND u.principal IN ('*', b.id)
+        WHERE a.wid=t.wid AND a.leaf=t.topic_id
+    ) eff
+    WHERE b.wid=t.wid
+      AND b.status='active'
+      AND b.owner_user_id=$1
+      AND b.id<>$2
+      AND eff.role='steward'
+    ORDER BY
+      EXISTS(
+        SELECT FROM app.assistant_memory_settings s
+        WHERE s.wid=b.wid AND s.bot_id=b.id AND s.enabled=1
+      ) DESC,
+      eff.grant_depth ASC NULLS LAST,
+      coalesce(eff.explicit_grant, false) DESC,
+      (SELECT max(created_ms) FROM app.message WHERE wid=b.wid AND bot_id=b.id AND role='user') DESC NULLS LAST,
+      b.id COLLATE "C"
+    LIMIT 1
+) c
+WHERE t.wid=app.current_wid()
+  AND t.owner='user'
+  AND m.status='active'
+  AND (t.bot_id=$2 OR m.bot_id=$2)
+  AND t.topic_id COLLATE "C">$3
+ORDER BY t.topic_id COLLATE "C"
+LIMIT $4
+"#;
 
 pub struct MemoryCleanup;
 
@@ -698,24 +765,82 @@ async fn clean_memories_page(tx: &mut PgWrite, bot: &str, cursor: &str) -> Resul
 
     // 7. Elect replacement stewards for surviving user-owned topics that lost
     //    their steward when `bot` was retired.
-    let excluded = [bot];
-    let elected: Vec<String> = vals!(
-        tx,
-        concat!(
-            "INSERT INTO app.user_topic_access(wid,topic_id,principal,role,granted_by_bot,task_id,quote,updated_at) ",
-            include_str!("privacy/stewards.sql"),
-            " ORDER BY t.topic_id COLLATE \"C\" LIMIT $4
-              ON CONFLICT(wid,topic_id,principal) DO UPDATE
-                SET role='steward', granted_by_bot='system', quote='', task_id='', updated_at=excluded.updated_at
-              RETURNING topic_id"
-        ),
-        OWNER,
-        &excluded[..],
-        at,
-        PAGE_LIMIT
-    );
-    if elected.len() == PAGE_LIMIT as usize {
-        return Ok(elected.into_iter().max().map(|id| format!("steward:{id}")));
+    if !cursor.starts_with("handoff:") {
+        let excluded = [bot];
+        let elected: Vec<String> = vals!(
+            tx,
+            concat!(
+                "INSERT INTO app.user_topic_access(wid,topic_id,principal,role,granted_by_bot,task_id,quote,updated_at) ",
+                include_str!("privacy/stewards.sql"),
+                " ORDER BY t.topic_id COLLATE \"C\" LIMIT $4
+                  ON CONFLICT(wid,topic_id,principal) DO UPDATE
+                    SET role='steward', granted_by_bot='system', quote='', task_id='', updated_at=excluded.updated_at
+                  RETURNING topic_id"
+            ),
+            OWNER,
+            &excluded[..],
+            at,
+            PAGE_LIMIT
+        );
+        if elected.len() == PAGE_LIMIT as usize {
+            return Ok(elected.into_iter().max().map(|id| format!("steward:{id}")));
+        }
+    }
+
+    // 8. Reassign surviving active user-owned topics (and their matching
+    //    assistant_memories rows) still attributed to `bot` to their effective
+    //    active steward — covering both stewards that already held the role
+    //    prior to deletion and newly elected stewards from step 7.
+    let after = cursor.strip_prefix("handoff:").unwrap_or("");
+    let handoffs: Vec<(String, String)> = sqlx::query_as(USER_TOPIC_STEWARD_HANDOFF)
+        .bind(OWNER)
+        .bind(bot)
+        .bind(after)
+        .bind(PAGE_LIMIT)
+        .fetch_all(tx.connection())
+        .await
+        .map_err(db_error)?;
+    if !handoffs.is_empty() {
+        let topic_ids: Vec<String> = handoffs.iter().map(|(t, _)| t.clone()).collect();
+        let steward_ids: Vec<String> = handoffs.iter().map(|(_, s)| s.clone()).collect();
+        exec!(
+            tx,
+            "UPDATE app.assistant_memories m
+             SET bot_id=h.steward_id
+             FROM unnest($2::text[], $3::text[]) AS h(topic_id, steward_id)
+             WHERE m.wid=app.current_wid()
+               AND m.id=h.topic_id
+               AND m.bot_id=$1
+               AND EXISTS(
+                 SELECT FROM app.assistant_topics t
+                 WHERE t.wid=m.wid AND t.topic_id=m.id AND t.owner='user'
+               )",
+            bot,
+            &topic_ids,
+            &steward_ids
+        );
+        exec!(
+            tx,
+            "UPDATE app.assistant_topics t
+             SET bot_id=h.steward_id,
+                 maintainer=CASE
+                   WHEN t.maintainer IS NULL OR t.maintainer=$1 THEN h.steward_id
+                   ELSE t.maintainer
+                 END
+             FROM unnest($2::text[], $3::text[]) AS h(topic_id, steward_id)
+             WHERE t.wid=app.current_wid()
+               AND t.topic_id=h.topic_id
+               AND t.owner='user'
+               AND t.bot_id=$1",
+            bot,
+            &topic_ids,
+            &steward_ids
+        );
+        if handoffs.len() == PAGE_LIMIT as usize {
+            return Ok(handoffs
+                .last()
+                .map(|(topic_id, _)| format!("handoff:{topic_id}")));
+        }
     }
 
     Ok(None)
@@ -889,7 +1014,320 @@ impl Cleaner<PgWrite> for MemoryCleanup {
                 &excluded[..],
                 now()
             );
-            Ok(!missing_steward)
+            if missing_steward {
+                return Ok(false);
+            }
+            let pending_handoff = sqlx::query_as::<_, (String, String)>(USER_TOPIC_STEWARD_HANDOFF)
+                .bind(OWNER)
+                .bind(bot)
+                .bind("")
+                .bind(1_i64)
+                .fetch_optional(tx.connection())
+                .await
+                .map_err(db_error)?
+                .is_some();
+            Ok(!pending_handoff)
         })
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::{
+        Store, WriteTx,
+        domains::memory::tests::organizer_flow::context,
+        postgres::fixture::{call, isolated},
+    };
+
+    async fn run_cleanup_phase(
+        store: &crate::postgres::PgStore,
+        ctx: &core_domain::access::WorkspaceContext,
+        fence: &core_domain::access::WriteFence,
+        op_id: &str,
+        bot: &str,
+        phase: Phase,
+    ) {
+        let cleaner = MemoryCleanup;
+        let mut cursor = String::new();
+        for _ in 0..16 {
+            let mut tx = store.write(ctx, fence).await.unwrap();
+            sqlx::query("SELECT set_config('app.bot_cleanup_operation',$1,true)")
+                .bind(op_id)
+                .execute(tx.connection())
+                .await
+                .unwrap();
+            let page = cleaner
+                .clean(
+                    &mut tx,
+                    Cleanup {
+                        operation: op_id,
+                        bot,
+                        phase,
+                        cursor: &cursor,
+                    },
+                )
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            match page.next {
+                Some(next) => cursor = next,
+                None => return,
+            }
+        }
+        panic!("cleanup phase {:?} did not converge", phase);
+    }
+
+    #[tokio::test]
+    async fn ordinary_bot_deletion_hands_off_user_topics_to_existing_and_elected_stewards() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let ctx = context(db.wid, Principal::User(OWNER.into())).await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let op_id = "op-delete-bot-a";
+
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,owner_user_id,name,status) VALUES
+                   (app.current_wid(),'bot-a','local-owner','Bot A','active'),
+                   (app.current_wid(),'bot-b','local-owner','Bot B','active'),
+                   (app.current_wid(),'bot-c','local-owner','Bot C','active');
+                 INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
+                 INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES
+                   (app.current_wid(),'bot-a',1,1),
+                   (app.current_wid(),'bot-b',1,1),
+                   (app.current_wid(),'bot-c',1,1);
+                 INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES
+                   (app.current_wid(),'bot-a','local-owner'),
+                   (app.current_wid(),'bot-b','local-owner'),
+                   (app.current_wid(),'bot-c','local-owner');
+                 INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES
+                   (app.current_wid(),'conv-a','bot-a','local-owner','open'),
+                   (app.current_wid(),'conv-b','bot-b','local-owner','open');
+                 INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at) VALUES
+                   (app.current_wid(),'task-b','bot-b','local-owner','conv-b','running',1,100);
+                 INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms) VALUES
+                   (app.current_wid(),'msg-a','bot-a','local-owner',1,'conv-a','user','message','s-a','A 的原始记录',10),
+                   (app.current_wid(),'msg-b','bot-b','local-owner',1,'conv-b','user','message','s-b','B 的有效来源',20);
+                 -- t-elected: B was reader, elected steward on deleting A (container + child).
+                 -- t-existing: B was already steward before deleting A.
+                 -- t-orphan: no active bot has access -> must NOT leak to B or C.
+                 -- m-private: bot-a private memory -> must be deleted, never transferred.
+                 INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at) VALUES
+                   (app.current_wid(),'t-elected','bot-a','topic','选举接任容器','容器摘要',
+                    jsonb_build_array(
+                      jsonb_build_object('id','msg-a','hash',encode(sha256(convert_to('A 的原始记录','UTF8')),'hex')),
+                      jsonb_build_object('id','msg-b','hash',encode(sha256(convert_to('B 的有效来源','UTF8')),'hex'))
+                    )::text,1,1),
+                   (app.current_wid(),'t-elected-child','bot-a','topic','选举接任子主题','子主题内容',
+                    jsonb_build_array(
+                      jsonb_build_object('id','msg-b','hash',encode(sha256(convert_to('B 的有效来源','UTF8')),'hex'))
+                    )::text,1,1),
+                   (app.current_wid(),'t-existing','bot-a','topic','既有维护者主题','已有维护者内容',
+                    jsonb_build_array(
+                      jsonb_build_object('id','msg-a','hash',encode(sha256(convert_to('A 的原始记录','UTF8')),'hex')),
+                      jsonb_build_object('id','msg-b','hash',encode(sha256(convert_to('B 的有效来源','UTF8')),'hex'))
+                    )::text,1,1),
+                   (app.current_wid(),'t-orphan','bot-a','topic','无接任者主题','受限内容',
+                    jsonb_build_array(
+                      jsonb_build_object('id','msg-b','hash',encode(sha256(convert_to('B 的有效来源','UTF8')),'hex'))
+                    )::text,1,1),
+                   (app.current_wid(),'m-private','bot-a','topic','A 私有记忆','绝不外泄',
+                    jsonb_build_array(
+                      jsonb_build_object('id','msg-a','hash',encode(sha256(convert_to('A 的原始记录','UTF8')),'hex'))
+                    )::text,1,1);
+                 INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary,owner,role,parent_id,maintainer,overview_stale) VALUES
+                   (app.current_wid(),'t-elected','bot-a','容器摘要','user','container',NULL,'bot-a',0),
+                   (app.current_wid(),'t-elected-child','bot-a','子主题摘要','user','leaf','t-elected','bot-a',0),
+                   (app.current_wid(),'t-existing','bot-a','已有维护者摘要','user','leaf',NULL,'bot-a',0),
+                   (app.current_wid(),'t-orphan','bot-a','无接任者摘要','user','leaf',NULL,'bot-a',0),
+                   (app.current_wid(),'m-private','bot-a','私有摘要','bot','leaf',NULL,NULL,0);
+                 INSERT INTO app.user_topic_access(wid,topic_id,principal,role,granted_by_bot,task_id,quote,updated_at) VALUES
+                   (app.current_wid(),'t-elected','bot-a','steward','bot-a','','',1),
+                   (app.current_wid(),'t-elected','bot-b','reader','bot-a','','',1),
+                   (app.current_wid(),'t-elected','bot-c','none','bot-a','','',1),
+                   (app.current_wid(),'t-existing','bot-a','steward','bot-a','','',1),
+                   (app.current_wid(),'t-existing','bot-b','steward','bot-a','','',1),
+                   (app.current_wid(),'t-existing','bot-c','none','bot-a','','',1),
+                   (app.current_wid(),'t-orphan','bot-a','steward','bot-a','','',1),
+                   (app.current_wid(),'t-orphan','bot-c','none','bot-a','','',1);",
+            )
+            .await;
+
+            // Mark bot-a deleted under an active ordinary-deletion lifecycle op.
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                &format!(
+                    "INSERT INTO app.bot_lifecycle_operations(wid,id,preview_id,bot_id,created_at,phase)
+                     VALUES(app.current_wid(),'{op_id}','prev-1','bot-a',30,'memories');
+                     UPDATE app.bots SET status='deleted', version=version+1 WHERE id='bot-a';"
+                ),
+            )
+            .await;
+
+            // Before cleanup finishes, verify must report incomplete (stewards & handoffs pending).
+            {
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                assert!(
+                    !MemoryCleanup
+                        .verify(&mut tx, op_id, "bot-a")
+                        .await
+                        .unwrap()
+                );
+            }
+
+            run_cleanup_phase(&store, &ctx, &fence, op_id, "bot-a", Phase::References).await;
+            run_cleanup_phase(&store, &ctx, &fence, op_id, "bot-a", Phase::Versions).await;
+            run_cleanup_phase(&store, &ctx, &fence, op_id, "bot-a", Phase::Memories).await;
+
+            {
+                let mut tx = store.write(&ctx, &fence).await.unwrap();
+                assert!(
+                    MemoryCleanup
+                        .verify(&mut tx, op_id, "bot-a")
+                        .await
+                        .unwrap()
+                );
+                tx.commit().await.unwrap();
+            }
+
+            // Verify ownership handoff and private-memory deletion in DB.
+            {
+                let mut read = store.read(&ctx).await.unwrap();
+                for tid in ["t-elected", "t-elected-child", "t-existing"] {
+                    let (m_bot, t_bot, maint): (String, String, Option<String>) = sqlx::query_as(
+                        "SELECT m.bot_id, t.bot_id, t.maintainer
+                         FROM app.assistant_memories m
+                         JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
+                         WHERE m.id=$1",
+                    )
+                    .bind(tid)
+                    .fetch_one(read.connection())
+                    .await
+                    .unwrap();
+                    assert_eq!(m_bot, "bot-b", "{tid}");
+                    assert_eq!(t_bot, "bot-b", "{tid}");
+                    assert_eq!(maint.as_deref(), Some("bot-b"), "{tid}");
+                }
+                // Orphan user topic without any eligible active steward stays un-transferred.
+                let (orphan_m_bot, orphan_t_bot, orphan_maint): (String, String, Option<String>) =
+                    sqlx::query_as(
+                        "SELECT m.bot_id, t.bot_id, t.maintainer
+                         FROM app.assistant_memories m
+                         JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
+                         WHERE m.id='t-orphan'",
+                    )
+                    .fetch_one(read.connection())
+                    .await
+                    .unwrap();
+                assert_eq!(orphan_m_bot, "bot-a");
+                assert_eq!(orphan_t_bot, "bot-a");
+                assert_eq!(orphan_maint, None);
+
+                // Bot A's private memory was deleted.
+                let private_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM app.assistant_memories WHERE id='m-private')",
+                )
+                .fetch_one(read.connection())
+                .await
+                .unwrap();
+                assert!(!private_exists);
+
+                // Bot B can read both newly-elected and pre-existing steward topics,
+                // and cannot see the orphan topic or Bot A's private memory.
+                let reader_b = Reader {
+                    owner: OWNER,
+                    bot: "bot-b",
+                    public: false,
+                    search_allowed: true,
+                };
+                let rows_b = read
+                    .memory_rows(
+                        &reader_b,
+                        Pool::Memory,
+                        &Filter {
+                            all: true,
+                            exact: true,
+                            ..Default::default()
+                        },
+                        20,
+                    )
+                    .await
+                    .unwrap();
+                let ids_b: HashSet<&str> = rows_b.iter().map(|r| r.id.as_str()).collect();
+                assert!(ids_b.contains("t-elected"));
+                assert!(ids_b.contains("t-elected-child"));
+                assert!(ids_b.contains("t-existing"));
+                assert!(!ids_b.contains("t-orphan"));
+                assert!(!ids_b.contains("m-private"));
+
+                // Unauthorized Bot C cannot read any of the topics.
+                let reader_c = Reader {
+                    owner: OWNER,
+                    bot: "bot-c",
+                    public: false,
+                    search_allowed: true,
+                };
+                let rows_c = read
+                    .memory_rows(
+                        &reader_c,
+                        Pool::Memory,
+                        &Filter {
+                            all: true,
+                            exact: true,
+                            ..Default::default()
+                        },
+                        20,
+                    )
+                    .await
+                    .unwrap();
+                assert!(rows_c.is_empty());
+            }
+
+            // Bot B can also inspect and manage the handed-off topics via memory_topic_tool.
+            let reader_b = Reader {
+                owner: OWNER,
+                bot: "bot-b",
+                public: false,
+                search_allowed: true,
+            };
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let catalog = tx
+                .memory_topic_tool(&reader_b, "task-b", &json!({"op":"tree"}))
+                .await
+                .unwrap();
+            let catalog_str = catalog.to_string();
+            assert!(catalog_str.contains("t-elected"));
+            assert!(catalog_str.contains("t-elected-child"));
+            assert!(catalog_str.contains("t-existing"));
+            assert!(!catalog_str.contains("t-orphan"));
+            assert!(!catalog_str.contains("m-private"));
+            let access_existing = tx
+                .memory_topic_tool(
+                    &reader_b,
+                    "task-b",
+                    &json!({"op":"access","topic":"t-existing"}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(access_existing["you"], "steward");
+            let access_elected = tx
+                .memory_topic_tool(
+                    &reader_b,
+                    "task-b",
+                    &json!({"op":"access","topic":"t-elected"}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(access_elected["you"], "steward");
+            tx.commit().await.unwrap();
+        })
+        .await;
     }
 }

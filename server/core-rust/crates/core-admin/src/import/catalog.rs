@@ -5,7 +5,7 @@ use crate::mapping::*;
 /// Domains with no persistent SQLite tables (无需导入).
 const NO_IMPORT: &[Mapping] = &[];
 
-pub(super) const DOMAINS: &[(&str, &[Mapping])] = &[
+pub(crate) const DOMAINS: &[(&str, &[Mapping])] = &[
     ("D01", public_assets::TABLES),
     ("D02", identity::TABLES),
     ("D02", identity::WORKSPACE),
@@ -38,7 +38,7 @@ pub(super) const DOMAINS: &[(&str, &[Mapping])] = &[
     ("D27", memory::TABLES),
 ];
 
-pub(super) fn validate(domains: &[(&str, &[Mapping])]) -> super::Result<()> {
+pub(crate) fn validate(domains: &[(&str, &[Mapping])]) -> super::Result<()> {
     let mut destinations = std::collections::BTreeSet::new();
     let mut sources = std::collections::BTreeMap::new();
     for &(domain, maps) in domains {
@@ -59,7 +59,7 @@ pub(super) fn validate(domains: &[(&str, &[Mapping])]) -> super::Result<()> {
     Ok(())
 }
 
-pub(super) fn domain(m: &Mapping) -> &'static str {
+pub(crate) fn domain(m: &Mapping) -> &'static str {
     m.domain
         .or_else(|| {
             DOMAINS.iter().find_map(|(domain, maps)| {
@@ -71,7 +71,7 @@ pub(super) fn domain(m: &Mapping) -> &'static str {
         .unwrap_or("unassigned")
 }
 
-pub(super) fn reason(m: &Mapping) -> &'static str {
+pub(crate) fn reason(m: &Mapping) -> &'static str {
     m.filter_reason.unwrap_or(match (m.disposition, m.source) {
         (Disposition::Skip, _) => "skip",
         (Disposition::Rebuild, _) => "rebuild",

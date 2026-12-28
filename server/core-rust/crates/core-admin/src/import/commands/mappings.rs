@@ -4,14 +4,14 @@ use std::path::PathBuf;
 
 /// The public SQLite extraction is a *copy* of core.db with expired login
 /// transactions removed. The unselected half must still be catalogued.
-pub(super) struct Layout {
+pub(crate) struct Layout {
     pub core: Vec<Mapping>,
     pub companion: Vec<Mapping>,
 }
 
 // Written and independently read back by import_sessions, outside the
 // ordinary mapping-page writer. Do not count these as source mappings.
-const SESSION_TARGETS: &[&str] = &[
+pub(crate) const SESSION_TARGETS: &[&str] = &[
     "session_event",
     "session_branch",
     "session_checkpoint",
@@ -22,6 +22,9 @@ const SESSION_TARGETS: &[&str] = &[
     "context_checkpoints",
     "runtime_proposal",
 ];
+
+#[cfg(test)]
+pub(crate) const APPROVAL_PROOF_TABLE: &str = approvals::TABLE;
 
 impl Layout {
     pub(super) fn files<'a>(&'a self, paths: &'a [PathBuf; 2]) -> [Snapshot<'a>; 2] {
@@ -61,7 +64,7 @@ impl Layout {
         }
         Ok(names)
     }
-    pub(super) fn stock_table(&self) -> Option<&'static str> {
+    pub(crate) fn stock_table(&self) -> Option<&'static str> {
         if self
             .core
             .iter()
@@ -78,15 +81,15 @@ impl Layout {
             None
         }
     }
-    pub(super) fn approvals(&self) -> bool {
+    pub(crate) fn approvals(&self) -> bool {
         self.core.iter().any(|m| m.target == "app.approvals")
     }
-    pub(super) fn sessions(&self) -> bool {
+    pub(crate) fn sessions(&self) -> bool {
         self.core.iter().any(|m| m.target == "app.runtime_sessions")
     }
 }
 
-pub(super) struct Registry {
+pub(crate) struct Registry {
     pub public: Layout,
     pub primary: Layout,
     pub preflight_core: Vec<Mapping>,
@@ -94,7 +97,7 @@ pub(super) struct Registry {
 
 /// A release can contain fewer domains than the first-cut contract.
 /// A nonempty placeholder or a reused domain number is not sufficient.
-pub(super) const REQUIRED_DOMAINS: &[(&str, &str)] = &[
+pub(crate) const REQUIRED_DOMAINS: &[(&str, &str)] = &[
     ("D01", "public_assets"),
     ("D02", "identity"),
     ("D03", "sync_push"),
@@ -174,7 +177,7 @@ const REQUIRED_TARGETS: &[(&str, &str)] = &[
     ("D27", "app.memory_vectors"),
 ];
 
-pub(super) fn missing_domains(domains: &[(&str, &[Mapping])]) -> Vec<String> {
+pub(crate) fn missing_domains(domains: &[(&str, &[Mapping])]) -> Vec<String> {
     let mut gaps = Vec::new();
     for &(code, name) in REQUIRED_DOMAINS {
         if WITHOUT_SOURCE.contains(&code) {
@@ -203,7 +206,7 @@ pub(super) fn missing_domains(domains: &[(&str, &[Mapping])]) -> Vec<String> {
 }
 
 impl Registry {
-    pub(super) fn production() -> Result<Self> {
+    pub(crate) fn production() -> Result<Self> {
         let domains = catalog::DOMAINS;
         let gaps = missing_domains(domains);
         if !gaps.is_empty() {
@@ -215,7 +218,7 @@ impl Registry {
 
     // The doctor needs every registered target even while another domain
     // is awaiting integration. Only production() admits a cut.
-    pub(super) fn registered() -> Result<Self> {
+    pub(crate) fn registered() -> Result<Self> {
         let domains = catalog::DOMAINS;
         catalog::validate(domains)?;
         let maps: Vec<_> = domains
@@ -230,7 +233,7 @@ impl Registry {
         Self::build(&maps)
     }
 
-    pub(super) fn build(maps: &[Mapping]) -> Result<Self> {
+    pub(crate) fn build(maps: &[Mapping]) -> Result<Self> {
         let mut core = BTreeMap::<_, Vec<Mapping>>::new();
         let mut runtime = Vec::new();
         for &m in maps {

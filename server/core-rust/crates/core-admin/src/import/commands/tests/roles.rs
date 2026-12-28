@@ -36,7 +36,7 @@ async fn installed<F: Future<Output = ()> + Send + 'static>(
     isolated(move |mut db| async move {
         let admin=db.admin.clone();
         let name:String=sqlx::query_scalar("SELECT current_database()").fetch_one(&admin).await.unwrap();
-        assert!(name.starts_with("core_test_") && name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'));
+        assert!((name.starts_with("core_test_") || name.starts_with("test_core_")) && name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'));
         let prefix=format!("ct{}_",Uuid::new_v4().simple());
         let edge=Uuid::new_v4();
         // Remove only the generic fixture's initial scope metadata. The site

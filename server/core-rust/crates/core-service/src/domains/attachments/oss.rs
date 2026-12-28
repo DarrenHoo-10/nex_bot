@@ -555,5 +555,33 @@ mod ticket_tests {
         assert!(!k1.valid_with("img-1", &stripped_prefix, expires - 1, parse_plain));
         let nxc1_prefix = format!("0{expires}.{mac}");
         assert!(!k1.valid_with("img-1", &nxc1_prefix, expires - 1, parse_nxc1));
+
+        // Forward-migrated (`03<13-digit-ms>`) HMAC covers the `03` prefix and isolates from nxc1/nxc2/plain.
+        let fwd = core_domain::site::account::RouteMode::ForwardMigrated("a".repeat(64));
+        let fwd_time =
+            core_domain::site::account::image_ticket_expiry_for_mode(expires, &fwd).unwrap();
+        assert_eq!(fwd_time, "031700000000000");
+        let fwd_ticket = k1.sign_with_expiry("img-1", &fwd_time);
+        let parse_fwd =
+            |raw: &str| core_domain::site::account::parse_image_ticket_expiry_for_mode(raw, &fwd);
+        assert!(k1.valid_with("img-1", &fwd_ticket, expires - 1, parse_fwd));
+        assert!(!k2.valid_with("img-1", &fwd_ticket, expires - 1, parse_fwd));
+        assert!(!k1.valid_with("img-1", &fwd_ticket, expires - 1, parse_nxc1));
+        assert!(!k1.valid_with("img-1", &fwd_ticket, expires - 1, parse_slot_1));
+        assert!(!k1.valid_with("img-1", &fwd_ticket, expires - 1, parse_plain));
+        assert!(!k1.valid_with("img-1", &ticket, expires - 1, parse_fwd));
+        let (_, fwd_mac) = fwd_ticket.split_once('.').unwrap();
+        assert!(!k1.valid_with(
+            "img-1",
+            &format!("{expires}.{fwd_mac}"),
+            expires - 1,
+            parse_plain
+        ));
+        assert!(!k1.valid_with(
+            "img-1",
+            &format!("0{expires}.{fwd_mac}"),
+            expires - 1,
+            parse_nxc1
+        ));
     }
 }

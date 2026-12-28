@@ -71,6 +71,17 @@ pub fn official(s: &str, avatar: bool) -> bool {
                 .any(|d| host == *d || host.ends_with(&format!(".{d}")))
         }
 }
+pub fn valid_token_for_mode(s: &str, mode: &crate::site::account::RouteMode) -> bool {
+    let Some(raw) = crate::site::account::unrouted_resource_for_mode(s, mode) else {
+        return false;
+    };
+    raw.len() == 22
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
 fn valid_token_for(s: &str, canary: bool, slot: Option<&str>) -> bool {
     let Some(raw) = crate::site::account::unrouted_resource_for(s, canary, slot) else {
         return false;
@@ -82,10 +93,10 @@ fn valid_token_for(s: &str, canary: bool, slot: Option<&str>) -> bool {
 }
 
 pub fn valid_token(s: &str) -> bool {
-    let Ok(slot) = crate::site::account::signup_slot() else {
+    let Ok(mode) = crate::site::account::route_mode() else {
         return false;
     };
-    valid_token_for(s, cfg!(feature = "account-canary"), slot.as_deref())
+    valid_token_for_mode(s, &mode)
 }
 pub fn sticker_bytes(raw: &str) -> Result<(Vec<u8>, String)> {
     let raw = raw.trim();
@@ -601,6 +612,23 @@ mod tests {
             &format!("nxc2_0000_{raw}"),
             true,
             Some("0000")
+        ));
+        let fwd = crate::site::account::RouteMode::ForwardMigrated("a".repeat(64));
+        let nxf1 = crate::site::account::routed_for_mode(raw.into(), &fwd).unwrap();
+        assert_eq!(nxf1, format!("nxf1_{raw}"));
+        assert!(valid_token_for_mode(&nxf1, &fwd));
+        assert!(!valid_token_for_mode(raw, &fwd));
+        assert!(!valid_token_for_mode(&format!("nxc1_{raw}"), &fwd));
+        assert!(!valid_token_for_mode(&format!("nxc2_0001_{raw}"), &fwd));
+        assert!(!valid_token_for_mode(&format!("nxf1_nxf1_{raw}"), &fwd));
+        assert!(!valid_token_for_mode("nxf1_short", &fwd));
+        assert!(!valid_token_for_mode(
+            &nxf1,
+            &crate::site::account::RouteMode::Canary
+        ));
+        assert!(!valid_token_for_mode(
+            &nxf1,
+            &crate::site::account::RouteMode::Plain
         ));
         for host in [
             "https://feishu.cn.fake.test",

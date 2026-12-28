@@ -74,20 +74,36 @@ fn query_count(r: &Request, key: &str) -> usize {
         .filter(|(k, _)| k == key)
         .count()
 }
-fn classify(r: &Request) -> Result<Option<(&'static str, String)>> {
+fn valid_forward_routed_43(value: &str, mode: &core_domain::site::account::RouteMode) -> bool {
+    core_domain::site::account::strip_routed_for_mode(value, mode).is_some_and(|raw| {
+        raw.len() == 43
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+fn classify_for_mode(
+    r: &Request,
+    mode: &core_domain::site::account::RouteMode,
+) -> Result<Option<(&'static str, String)>> {
     let p = r.uri().path();
     let method = r.method();
     let read = matches!(*method, Method::GET | Method::HEAD);
+    let forward = matches!(
+        mode,
+        core_domain::site::account::RouteMode::ForwardMigrated(_)
+    );
     let found = if let Some(id) = p.strip_prefix("/hooks/github/") {
         if method != Method::POST
             || id.len() != 36
             || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+            || (forward && !core_domain::site::account::is_forward_monitor_id(id))
         {
             return Err(CoreError::NotFound);
         }
         ("github", id.to_owned())
     } else if let Some(token) = p.strip_prefix("/feishu/s/") {
-        if !read || !core_domain::domains::feishu::valid_token(token) {
+        if !read || !core_domain::domains::feishu::valid_token_for_mode(token, mode) {
             return Err(CoreError::NotFound);
         }
         ("feishu_scan", token.to_owned())
@@ -117,15 +133,20 @@ fn classify(r: &Request) -> Result<Option<(&'static str, String)>> {
     } else if let Some(site) = p.strip_prefix("/api/cli-agents/site/")
         && read
     {
-        (
-            "site",
-            site.split('/').next().unwrap_or_default().to_owned(),
-        )
+        let token = site.split('/').next().unwrap_or_default();
+        if forward && !valid_forward_routed_43(token, mode) {
+            return Err(CoreError::NotFound);
+        }
+        ("site", token.to_owned())
     } else if matches!(p, "/api/devices/hold-status" | "/dcp/v1/connect") {
         if method != Method::GET || (p == "/dcp/v1/connect" && r.uri().query().is_some()) {
             return Err(CoreError::NotFound);
         }
-        ("device", bearer(r.headers())?.into())
+        let token = bearer(r.headers())?;
+        if forward && !valid_forward_routed_43(token, mode) {
+            return Err(CoreError::Unauthorized);
+        }
+        ("device", token.into())
     } else if p == "/api/ext/v1/signal" && method == Method::GET {
         let key = r
             .headers()
@@ -133,12 +154,24 @@ fn classify(r: &Request) -> Result<Option<(&'static str, String)>> {
             .and_then(|v| v.to_str().ok())
             .ok_or(CoreError::Unauthorized)?
             .trim();
-        if !key.starts_with("nbsig_") {
+        let Some(suffix) = key.strip_prefix("nbsig_") else {
+            return Err(CoreError::Unauthorized);
+        };
+        if forward && !valid_forward_routed_43(suffix, mode) {
             return Err(CoreError::Unauthorized);
         }
         ("signal", key.into())
     } else if p.starts_with("/api/ext/v1/") {
-        ("ext", bearer(r.headers())?.into())
+        let token = bearer(r.headers())?;
+        if forward {
+            let Some(suffix) = token.strip_prefix("nbext_") else {
+                return Err(CoreError::Unauthorized);
+            };
+            if !valid_forward_routed_43(suffix, mode) {
+                return Err(CoreError::Unauthorized);
+            }
+        }
+        ("ext", token.into())
     } else {
         return Ok(None);
     };
@@ -148,6 +181,10 @@ fn classify(r: &Request) -> Result<Option<(&'static str, String)>> {
         return Err(CoreError::Unauthorized);
     }
     Ok(Some(found))
+}
+fn classify(r: &Request) -> Result<Option<(&'static str, String)>> {
+    let mode = core_domain::site::account::route_mode()?;
+    classify_for_mode(r, &mode)
 }
 
 #[derive(Clone)]
@@ -425,6 +462,17 @@ impl Gateway {
             }
         };
         let (target, check) = if let Some((kind, value)) = resource {
+            if self.is_forward_migrated() && matches!(kind, "device_pair" | "ext_pair") {
+                let normalized: String = value
+                    .to_uppercase()
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .take(32)
+                    .collect();
+                if !normalized.starts_with("NXF1") {
+                    return unknown(kind, req.method());
+                }
+            }
             let Ok(digest) = self.resource_digest(kind, &value) else {
                 return unknown(kind, req.method());
             };
@@ -547,5 +595,143 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn forward_mode_strictly_enforces_nxf1_markers_for_resources_devices_and_hooks() {
+        let fwd = core_domain::site::account::RouteMode::ForwardMigrated("a".repeat(64));
+        let raw43 = "0123456789abcdefABCDEF0123456789abcdefABCDE";
+        let raw22 = "0123456789abcdefABCDEF";
+        let f1_43 = format!("nxf1_{raw43}");
+        let f1_22 = format!("nxf1_{raw22}");
+
+        // Feishu scan token: accepts nxf1_<22>, rejects unprefixed/nxc1/nxc2.
+        assert_eq!(
+            classify_for_mode(&req(Method::GET, &format!("/feishu/s/{f1_22}")), &fwd).unwrap(),
+            Some(("feishu_scan", f1_22.clone()))
+        );
+        assert!(classify_for_mode(&req(Method::GET, &format!("/feishu/s/{raw22}")), &fwd).is_err());
+        assert!(
+            classify_for_mode(&req(Method::GET, &format!("/feishu/s/nxc1_{raw22}")), &fwd).is_err()
+        );
+
+        // Site token: accepts nxf1_<43>, rejects unprefixed/nxc1/nxc2.
+        assert_eq!(
+            classify_for_mode(
+                &req(
+                    Method::GET,
+                    &format!("/api/cli-agents/site/{f1_43}/index.html")
+                ),
+                &fwd
+            )
+            .unwrap(),
+            Some(("site", f1_43.clone()))
+        );
+        assert!(
+            classify_for_mode(
+                &req(
+                    Method::GET,
+                    &format!("/api/cli-agents/site/{raw43}/index.html")
+                ),
+                &fwd
+            )
+            .is_err()
+        );
+        assert!(
+            classify_for_mode(
+                &req(
+                    Method::GET,
+                    &format!("/api/cli-agents/site/nxc1_{raw43}/index.html")
+                ),
+                &fwd
+            )
+            .is_err()
+        );
+
+        // GitHub monitor hook: accepts group-3 `c` RFC4122 UUID, rejects v4/v8/bNNN.
+        let hook_c = "12345678-9abc-cdef-9123-456789abcdef";
+        let hook_v4 = "12345678-9abc-4def-9123-456789abcdef";
+        let hook_b = "12345678-9abc-b001-9123-456789abcdef";
+        assert_eq!(
+            classify_for_mode(&req(Method::POST, &format!("/hooks/github/{hook_c}")), &fwd)
+                .unwrap(),
+            Some(("github", hook_c.into()))
+        );
+        assert!(
+            classify_for_mode(
+                &req(Method::POST, &format!("/hooks/github/{hook_v4}")),
+                &fwd
+            )
+            .is_err()
+        );
+        assert!(
+            classify_for_mode(&req(Method::POST, &format!("/hooks/github/{hook_b}")), &fwd)
+                .is_err()
+        );
+
+        // Device bearer token: accepts nxf1_<43>, strictly rejects unmarked legacy/nxc1/nxc2 tokens.
+        let with_auth = |uri: &str, auth: &str| {
+            Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(header::AUTHORIZATION, auth)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            classify_for_mode(
+                &with_auth("/dcp/v1/connect", &format!("Bearer {f1_43}")),
+                &fwd
+            )
+            .unwrap(),
+            Some(("device", f1_43.clone()))
+        );
+        assert!(
+            classify_for_mode(
+                &with_auth("/dcp/v1/connect", &format!("Bearer {raw43}")),
+                &fwd
+            )
+            .is_err()
+        );
+        assert!(
+            classify_for_mode(
+                &with_auth("/api/devices/hold-status", &format!("Bearer nxc1_{raw43}")),
+                &fwd
+            )
+            .is_err()
+        );
+
+        // External bot bearer and signal keys: require nbext_nxf1_<43> / nbsig_nxf1_<43>.
+        let ext_ok = format!("nbext_{f1_43}");
+        assert_eq!(
+            classify_for_mode(
+                &with_auth("/api/ext/v1/messages", &format!("Bearer {ext_ok}")),
+                &fwd
+            )
+            .unwrap(),
+            Some(("ext", ext_ok))
+        );
+        assert!(
+            classify_for_mode(
+                &with_auth("/api/ext/v1/messages", &format!("Bearer nbext_{raw43}")),
+                &fwd
+            )
+            .is_err()
+        );
+        let sig_req = |val: &str| {
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/ext/v1/signal")
+                .header("x-nexbot-signal-key", val)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let sig_ok = format!("nbsig_{f1_43}");
+        assert_eq!(
+            classify_for_mode(&sig_req(&sig_ok), &fwd).unwrap(),
+            Some(("signal", sig_ok))
+        );
+        assert!(classify_for_mode(&sig_req(&format!("nbsig_{raw43}")), &fwd).is_err());
+        assert!(classify_for_mode(&sig_req(&format!("nbsig_nxc1_{raw43}")), &fwd).is_err());
     }
 }

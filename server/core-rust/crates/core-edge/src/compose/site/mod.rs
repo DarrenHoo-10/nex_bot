@@ -14,7 +14,11 @@ pub(super) async fn start() -> io::Result<()> {
     if core_domain::site::account::signup_slot()
         .map_err(|_| invalid())?
         .is_some()
+        || core_domain::site::account::forward_workspace_key()
+            .map_err(|_| invalid())?
+            .is_some()
         || std::env::var_os("CORE_CANARY_EMAIL_SHA256").is_some()
+        || std::env::var_os("CORE_CANARY_WORKSPACE_KEY").is_some()
     {
         return Err(invalid());
     }

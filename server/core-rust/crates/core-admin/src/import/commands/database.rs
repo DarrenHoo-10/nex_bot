@@ -209,7 +209,7 @@ pub(super) enum Batch {
 
 /// A scoped role cannot detect another workspace's data. This check must
 /// run with the controller's read access and fail if RLS would hide rows.
-async fn empty_outside(conn: &mut PgConnection, allowed: &[Uuid], primary: Uuid) -> Result<()> {
+async fn check_no_unrelated_relations(conn: &mut PgConnection) -> Result<()> {
     // This is a dedicated first-cut database. Check the catalog rather
     // than asking for SELECT on unrelated user schemas or foreign tables.
     let unrelated: bool = sqlx::query_scalar(
@@ -224,6 +224,11 @@ async fn empty_outside(conn: &mut PgConnection, allowed: &[Uuid], primary: Uuid)
     if unrelated {
         return Err(Error::BatchConflict);
     }
+    Ok(())
+}
+
+async fn empty_outside(conn: &mut PgConnection, allowed: &[Uuid], primary: Uuid) -> Result<()> {
+    check_no_unrelated_relations(conn).await?;
     let tables:Vec<(String,bool,bool)>=sqlx::query_as(
         "SELECT format('%I.%I',n.nspname,c.relname), EXISTS(
             SELECT FROM pg_attribute WHERE attrelid=c.oid AND attname='wid' AND NOT attisdropped), n.nspname='app'
@@ -475,4 +480,624 @@ pub(super) async fn check(
     empty_outside(&mut tx, &allowed, r.wid).await?;
     tx.commit().await?;
     Ok(batch)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ForwardCheckMode {
+    /// Target DB is fresh/loading for G, or G is already sealed (matching exact
+    /// cut/mapping/source_hash) while W is still unsealed (resuming after a
+    /// post-G-seal / pre-W-seal crash). Refuses an already-sealed W.
+    MaterializePublicOrResumeSealed,
+    /// G must already be sealed (retired `import_edge`), W unsealed; both still in `IMPORTING`.
+    MaterializePrimary,
+    /// Read-only verification immediately after G seals (before W runs); both in `IMPORTING`.
+    ReadSealedPublic,
+    /// Read-only verification after both G and W seal; both still unactivated in `IMPORTING`.
+    ReadSealedBoth,
+}
+
+pub(super) struct BusinessTargetCheck<'a> {
+    pub database: &'a str,
+    pub database_oid: i64,
+    pub pg_system_id: i64,
+    pub controller_role: &'a str,
+    pub edge_wid: Uuid,
+    pub app_wid: Uuid,
+    pub shadow_wid: Uuid,
+    pub shadow_database_oid: Option<i64>,
+    pub workspace_key: &'a str,
+    pub cut_id: Uuid,
+    pub cut_epoch: i64,
+}
+
+const RESERVED_FINALIZE_DBS: &[&str] = &[
+    "postgres",
+    "template0",
+    "template1",
+    "nex_core",
+    "nex_drill",
+];
+
+async fn table_has_rows(tx: &mut PgConnection, qualified: &str) -> Result<bool> {
+    let exists: bool = sqlx::query_scalar("SELECT pg_catalog.to_regclass($1) IS NOT NULL")
+        .bind(qualified)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !exists {
+        return Ok(false);
+    }
+    let sql = format!("SELECT EXISTS(SELECT 1 FROM {qualified})");
+    Ok(sqlx::query_scalar::<_, bool>(&sql)
+        .fetch_one(&mut *tx)
+        .await?)
+}
+
+type RegistryRow = (String, String, String, Uuid, bool, bool);
+
+// Migration 1000 also registers identities inserted by the offline importer.
+// A partial G batch may have either origin; a sealed one must have both.
+pub(crate) async fn check_forward_registry(
+    conn: &mut PgConnection,
+    edge: Uuid,
+    app: Uuid,
+    workspace_key: &str,
+    sealed: bool,
+) -> Result<()> {
+    let rows: Vec<RegistryRow> = sqlx::query_as(
+        "WITH expected AS (
+             SELECT DISTINCT issuer COLLATE \"C\" AS issuer, subject COLLATE \"C\" AS subject, 'external_identity'::text AS origin, wid
+             FROM control.external_identities WHERE user_id='local-owner'
+             UNION ALL
+             SELECT issuer COLLATE \"C\" AS issuer, subject COLLATE \"C\" AS subject, 'legacy_identity'::text, wid
+             FROM control.identity WHERE target_wid=$1 AND revoked_at IS NULL
+         )
+         SELECT issuer, subject, origin, wid, e.wid IS NOT NULL, r.wid IS NOT NULL
+         FROM expected e FULL JOIN control.signup_subject_registry r USING (issuer,subject,origin,wid)
+         LIMIT 3",
+    ).bind(app).fetch_all(&mut *conn).await?;
+    validate_forward_registry(rows, edge, workspace_key, sealed)
+}
+
+fn validate_forward_registry(
+    rows: Vec<RegistryRow>,
+    edge: Uuid,
+    workspace_key: &str,
+    sealed: bool,
+) -> Result<()> {
+    let mut origins = BTreeSet::new();
+    if rows.len() > 2 || (sealed && rows.len() != 2) {
+        return Err(Error::Integrity);
+    }
+    for (issuer, subject, origin, wid, source, registered) in rows {
+        if !matches!(origin.as_str(), "legacy_identity" | "external_identity")
+            || !origins.insert(origin)
+            || !source
+            || !registered
+            || wid != edge
+            || issuer != core_domain::site::config::ISSUER
+            || crate::forward::progress::derive_workspace_key(&issuer, &subject).as_deref()
+                != Ok(workspace_key)
+        {
+            return Err(Error::Integrity);
+        }
+    }
+    Ok(())
+}
+
+async fn check_business_principals_and_triggers(
+    tx: &mut PgConnection,
+    edge_wid: Uuid,
+    app_wid: Uuid,
+) -> Result<()> {
+    let principals_ok: bool = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM control.principal) = 5
+            AND (SELECT count(DISTINCT login) FROM control.principal) = 5
+            AND NOT EXISTS (SELECT 1 FROM control.principal WHERE login::text = session_user::text)
+            AND (SELECT count(*) FROM control.principal p
+                 JOIN pg_catalog.pg_roles r ON r.oid = p.role_oid AND r.rolname = p.login
+                 WHERE p.wid = $1 AND p.purpose = 'edge'
+                   AND r.rolcanlogin
+                   AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication)
+                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)) = 1
+            AND (SELECT count(*) FROM control.principal p
+                 JOIN pg_catalog.pg_roles r ON r.oid = p.role_oid AND r.rolname = p.login
+                 WHERE p.wid = $1 AND p.purpose = 'import'
+                   AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication)
+                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)) = 1
+            AND (SELECT count(*) FROM control.principal p
+                 JOIN pg_catalog.pg_roles r ON r.oid = p.role_oid AND r.rolname = p.login
+                 WHERE p.wid = $2 AND p.purpose = 'runtime'
+                   AND r.rolcanlogin
+                   AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication)
+                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)) = 1
+            AND (SELECT count(*) FROM control.principal p
+                 JOIN pg_catalog.pg_roles r ON r.oid = p.role_oid AND r.rolname = p.login
+                 WHERE p.wid = $2 AND p.purpose = 'shadow'
+                   AND r.rolcanlogin
+                   AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication)
+                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)) = 1
+            AND (SELECT count(*) FROM control.principal p
+                 JOIN pg_catalog.pg_roles r ON r.oid = p.role_oid AND r.rolname = p.login
+                 WHERE p.wid = $2 AND p.purpose = 'import'
+                   AND NOT (r.rolsuper OR r.rolbypassrls OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication)
+                   AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m WHERE m.member = r.oid)) = 1",
+    )
+    .bind(edge_wid)
+    .bind(app_wid)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !principals_ok {
+        return Err(Error::Database);
+    }
+
+    let triggers_ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger
+                       WHERE tgname = 'retire_site_import' AND tgenabled = 'O'
+                         AND tgrelid = 'control.import_batch'::regclass)
+            AND EXISTS(SELECT 1 FROM pg_catalog.pg_trigger
+                       WHERE tgname = 'guard_authority_activation' AND tgenabled = 'O'
+                         AND tgrelid = 'control.authority'::regclass)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !triggers_ok {
+        return Err(Error::Integrity);
+    }
+    Ok(())
+}
+
+/// Validates a business PostgreSQL controller connection across post-provision
+/// stages (`require_pre_freeze_empty = false`, allowing populated/sealed batches
+/// and `IMPORTING`/`SHADOW`/`RUST_ACTIVE` phases for the exact cut) OR as a
+/// strict pre-freeze empty-target check (`require_pre_freeze_empty = true`).
+pub(super) async fn verify_business_controller(
+    pool: &PgPool,
+    spec: &BusinessTargetCheck<'_>,
+    require_pre_freeze_empty: bool,
+) -> Result<()> {
+    if spec.edge_wid.is_nil()
+        || spec.app_wid.is_nil()
+        || spec.shadow_wid.is_nil()
+        || spec.cut_id.is_nil()
+        || spec.cut_epoch <= 0
+        || spec.edge_wid == spec.app_wid
+        || spec.edge_wid == spec.shadow_wid
+        || spec.app_wid == spec.shadow_wid
+        || !name(spec.database)
+        || !name(spec.controller_role)
+        || spec.pg_system_id == 0
+        || !(1..=i64::from(u32::MAX)).contains(&spec.database_oid)
+    {
+        return Err(Error::Invalid);
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    verify_control_role(&mut tx).await?;
+    sqlx::query("SET LOCAL row_security=off")
+        .execute(&mut *tx)
+        .await?;
+
+    let (system, oid, dbname, local_peer, same_user, session_role, not_recovery): (
+        i64,
+        i64,
+        String,
+        bool,
+        bool,
+        String,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT system_identifier,
+                oid::bigint,
+                current_database()::text,
+                inet_server_addr() IS NULL,
+                session_user = current_user,
+                session_user::text,
+                NOT pg_is_in_recovery()
+         FROM pg_catalog.pg_control_system(), pg_catalog.pg_database
+         WHERE datname = current_database()",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !local_peer
+        || !same_user
+        || !not_recovery
+        || session_role != spec.controller_role
+        || dbname != spec.database
+        || system != spec.pg_system_id
+        || oid != spec.database_oid
+    {
+        return Err(Error::Integrity);
+    }
+    if spec.shadow_database_oid == Some(oid)
+        || dbname.starts_with("nex_forward_")
+        || dbname.starts_with("test_canary_")
+        || RESERVED_FINALIZE_DBS.contains(&dbname.as_str())
+    {
+        return Err(Error::BatchConflict);
+    }
+
+    // Refuse any shadow DB or multi-user canary/signup DB.
+    for forbidden in [
+        "control.forward_pin",
+        "control.forward_stream",
+        "control.forward_block",
+        "control.forward_receipt",
+        "control.signup_slot",
+    ] {
+        if table_has_rows(&mut tx, forbidden).await? {
+            return Err(Error::BatchConflict);
+        }
+    }
+
+    // Shadow wid must never appear in the target business database.
+    let shadow_present: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM control.workspace WHERE wid=$1)
+             OR EXISTS(SELECT 1 FROM control.authority WHERE wid=$1)
+             OR EXISTS(SELECT 1 FROM control.principal WHERE wid=$1)",
+    )
+    .bind(spec.shadow_wid)
+    .fetch_one(&mut *tx)
+    .await?;
+    if shadow_present {
+        return Err(Error::BatchConflict);
+    }
+
+    check_no_unrelated_relations(&mut tx).await?;
+
+    // Target business DB must contain strictly the single target account + edge.
+    let exact_workspaces: bool = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM control.workspace) = 2
+            AND EXISTS(SELECT 1 FROM control.workspace e
+                       JOIN control.workspace m ON m.wid=$2
+                       WHERE e.wid=$1 AND e.legacy_key='edge' AND e.status='active'
+                         AND m.legacy_key=$3 AND m.status='active'
+                         AND e.public_core_id = m.public_core_id)",
+    )
+    .bind(spec.edge_wid)
+    .bind(spec.app_wid)
+    .bind(spec.workspace_key)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !exact_workspaces {
+        return Err(Error::Integrity);
+    }
+
+    check_business_principals_and_triggers(&mut tx, spec.edge_wid, spec.app_wid).await?;
+
+    let phases: Vec<(Uuid, String, bool, bool)> = sqlx::query_as(
+        "SELECT wid, phase, cut_id=$1 AND cut_epoch=$2,
+                epoch=0 AND first_write_at IS NULL AND owner_boot IS NULL
+         FROM control.authority",
+    )
+    .bind(spec.cut_id)
+    .bind(spec.cut_epoch)
+    .fetch_all(&mut *tx)
+    .await?;
+    if phases.len() != 2
+        || ![spec.edge_wid, spec.app_wid]
+            .iter()
+            .all(|id| phases.iter().any(|row| row.0 == *id))
+    {
+        return Err(Error::Integrity);
+    }
+    for (_, phase, matches_cut, unused) in &phases {
+        if !*matches_cut {
+            return Err(Error::BatchConflict);
+        }
+        if require_pre_freeze_empty {
+            if !*unused || phase != "IMPORTING" {
+                return Err(Error::BatchConflict);
+            }
+        } else if !matches!(phase.as_str(), "IMPORTING" | "SHADOW" | "RUST_ACTIVE") {
+            return Err(Error::BatchConflict);
+        }
+    }
+
+    let batch_rows: Vec<(Uuid, Uuid, String, bool)> = sqlx::query_as(
+        "SELECT wid, batch_id, state, cut_id=$1 AND cut_epoch=$2 FROM control.import_batch",
+    )
+    .bind(spec.cut_id)
+    .bind(spec.cut_epoch)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if require_pre_freeze_empty {
+        if !batch_rows.is_empty() {
+            return Err(if batch_rows.iter().any(|(_, _, s, _)| s == "sealed") {
+                Error::AlreadySealed
+            } else {
+                Error::BatchConflict
+            });
+        }
+        for empty_table in [
+            "control.signup_subject_registry",
+            "control.lease",
+            "control.import_chunk",
+            "control.import_watermark",
+        ] {
+            if table_has_rows(&mut tx, empty_table).await? {
+                return Err(Error::BatchConflict);
+            }
+        }
+        empty_outside(&mut tx, &[], spec.app_wid).await?;
+    } else {
+        let sealed = batch_rows
+            .iter()
+            .any(|(wid, _, state, _)| *wid == spec.edge_wid && state == "sealed");
+        check_forward_registry(
+            &mut tx,
+            spec.edge_wid,
+            spec.app_wid,
+            spec.workspace_key,
+            sealed,
+        )
+        .await?;
+        let mut seen = BTreeSet::new();
+        for (wid, batch_id, state, same_cut) in batch_rows {
+            if !same_cut {
+                return Err(Error::NewDatabaseRequired);
+            }
+            if batch_id.is_nil()
+                || (wid != spec.edge_wid && wid != spec.app_wid)
+                || !seen.insert(wid)
+                || !matches!(state.as_str(), "loading" | "sealed")
+            {
+                return Err(Error::BatchConflict);
+            }
+        }
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Strictly validates a fresh, non-shadow, unactivated single-account target
+/// PostgreSQL database for forward finalization (D2) inside a single
+/// `REPEATABLE READ READ ONLY` controller transaction.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_forward_finalize(
+    pool: &PgPool,
+    r: &Request,
+    action: Action,
+    accounts: &BTreeMap<Uuid, String>,
+    shadow_wid: Uuid,
+    shadow_database_oid: Option<i64>,
+    workspace_key: &str,
+    mode: ForwardCheckMode,
+) -> Result<Batch> {
+    if !matches!(action, Action::Public | Action::Primary)
+        || shadow_wid.is_nil()
+        || shadow_wid == r.edge
+        || shadow_wid == r.wid
+        || r.edge == r.wid
+        || !r.accounts.is_empty()
+    {
+        return Err(Error::Invalid);
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    verify_control_role(&mut tx).await?;
+    sqlx::query("SET LOCAL row_security=off")
+        .execute(&mut *tx)
+        .await?;
+
+    let (system, oid, dbname, local_peer): (i64, i64, String, bool) = sqlx::query_as(
+        "SELECT system_identifier, oid::bigint, current_database()::text, inet_server_addr() IS NULL
+         FROM pg_catalog.pg_control_system(), pg_catalog.pg_database
+         WHERE datname = current_database()",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !local_peer || system != r.pg_system_id || oid != r.database_oid {
+        return Err(Error::Integrity);
+    }
+    if shadow_database_oid == Some(oid)
+        || dbname.starts_with("nex_forward_")
+        || dbname.starts_with("test_canary_")
+        || RESERVED_FINALIZE_DBS.contains(&dbname.as_str())
+    {
+        return Err(Error::BatchConflict);
+    }
+
+    // Refuse any shadow DB, active lease, or multi-user canary/signup DB.
+    for forbidden in [
+        "control.forward_pin",
+        "control.forward_stream",
+        "control.forward_block",
+        "control.forward_receipt",
+        "control.lease",
+        "control.signup_slot",
+    ] {
+        if table_has_rows(&mut tx, forbidden).await? {
+            return Err(Error::BatchConflict);
+        }
+    }
+
+    // Shadow wid must never appear in the target business database.
+    let shadow_present: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM control.workspace WHERE wid=$1)
+             OR EXISTS(SELECT 1 FROM control.authority WHERE wid=$1)
+             OR EXISTS(SELECT 1 FROM control.principal WHERE wid=$1)",
+    )
+    .bind(shadow_wid)
+    .fetch_one(&mut *tx)
+    .await?;
+    if shadow_present {
+        return Err(Error::BatchConflict);
+    }
+
+    // Target business DB must contain strictly the single target account + edge.
+    let exact_workspaces: bool = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM control.workspace) = 2
+            AND EXISTS(SELECT 1 FROM control.workspace WHERE wid=$1 AND legacy_key='edge' AND status='active')
+            AND EXISTS(SELECT 1 FROM control.workspace WHERE wid=$2 AND legacy_key=$3 AND status='active')",
+    )
+    .bind(r.edge)
+    .bind(r.wid)
+    .bind(workspace_key)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !exact_workspaces {
+        return Err(Error::Integrity);
+    }
+
+    check_business_principals_and_triggers(&mut tx, r.edge, r.wid).await?;
+
+    if accounts.len() != 1 || accounts.get(&r.wid).map(String::as_str) != Some(workspace_key) {
+        return Err(Error::Integrity);
+    }
+
+    let target = r.target(action);
+    let mut batch = Batch::Empty;
+    let mut allowed = Vec::new();
+    let mut public_sealed = false;
+    let mut primary_sealed = false;
+    let rows: Vec<(Uuid, Uuid, String, String, String, bool)> = sqlx::query_as(
+        "SELECT wid,batch_id,state,encode(snapshot,'hex'),mapping,cut_id=$1 AND cut_epoch=$2
+         FROM control.import_batch",
+    )
+    .bind(r.cut_id)
+    .bind(r.cut_epoch)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (wid, id, state, digest, version, same_cut) in rows {
+        if !same_cut {
+            return Err(Error::NewDatabaseRequired);
+        }
+        if id.is_nil() || allowed.contains(&wid) {
+            return Err(Error::BatchConflict);
+        }
+        let scope = if wid == r.edge {
+            Action::Public
+        } else if wid == r.wid {
+            Action::Primary
+        } else {
+            return Err(Error::BatchConflict);
+        };
+        if version != format!("{}:{CHUNK}", r.mapping(scope)?) {
+            return Err(Error::BatchConflict);
+        }
+        allowed.push(wid);
+        if scope == Action::Public {
+            public_sealed = state == "sealed";
+        }
+        if scope == Action::Primary {
+            primary_sealed = state == "sealed";
+        }
+        if wid == target {
+            if action == Action::Public && r.source_hash.as_ref() != Some(&digest) {
+                return Err(Error::BatchConflict);
+            }
+            batch = match state.as_str() {
+                "loading" => Batch::Loading(id, digest),
+                "sealed" => Batch::Sealed(id, digest),
+                _ => return Err(Error::BatchConflict),
+            };
+        }
+    }
+
+    check_forward_registry(&mut tx, r.edge, r.wid, workspace_key, public_sealed).await?;
+    match mode {
+        ForwardCheckMode::MaterializePublicOrResumeSealed => {
+            if action != Action::Public {
+                return Err(Error::BatchConflict);
+            }
+            if primary_sealed {
+                return Err(Error::AlreadySealed);
+            }
+            if !public_sealed && allowed.contains(&r.wid) {
+                return Err(Error::BatchConflict);
+            }
+        }
+        ForwardCheckMode::MaterializePrimary => {
+            if action != Action::Primary || !public_sealed {
+                return Err(Error::BatchConflict);
+            }
+            if primary_sealed {
+                return Err(Error::AlreadySealed);
+            }
+        }
+        ForwardCheckMode::ReadSealedPublic => {
+            if action != Action::Public || !public_sealed || primary_sealed {
+                return Err(Error::Integrity);
+            }
+        }
+        ForwardCheckMode::ReadSealedBoth => {
+            if !public_sealed || !primary_sealed {
+                return Err(Error::Integrity);
+            }
+        }
+    }
+
+    inventory(&mut tx, r, action, public_sealed).await?;
+
+    // Both G and W must remain strictly unactivated in `IMPORTING` (epoch=0,
+    // first_write_at IS NULL, owner_boot IS NULL) matching exact cut_id/cut_epoch.
+    let phases: Vec<(Uuid, String, bool, bool)> = sqlx::query_as(
+        "SELECT wid, phase, cut_id=$1 AND cut_epoch=$2,
+                epoch=0 AND first_write_at IS NULL AND owner_boot IS NULL
+         FROM control.authority",
+    )
+    .bind(r.cut_id)
+    .bind(r.cut_epoch)
+    .fetch_all(&mut *tx)
+    .await?;
+    if phases.len() != 2
+        || ![r.edge, r.wid]
+            .iter()
+            .all(|id| phases.iter().any(|row| row.0 == *id))
+    {
+        return Err(Error::Integrity);
+    }
+    for (_, phase, matches_cut, unused) in phases {
+        if !matches_cut || !unused || phase != "IMPORTING" {
+            return Err(Error::BatchConflict);
+        }
+    }
+
+    empty_outside(&mut tx, &allowed, r.wid).await?;
+    tx.commit().await?;
+    Ok(batch)
+}
+
+#[cfg(test)]
+mod forward_registry_tests {
+    use super::*;
+    use core_domain::site::config::ISSUER;
+
+    #[test]
+    fn only_the_imported_account_can_populate_the_registry() {
+        let edge = Uuid::new_v4();
+        let key = crate::forward::progress::derive_workspace_key(ISSUER, "owner").unwrap();
+        let row = |subject: &str, origin: &str| {
+            (
+                ISSUER.to_string(),
+                subject.to_owned(),
+                origin.to_owned(),
+                edge,
+                true,
+                true,
+            )
+        };
+        let external = row("owner", "external_identity");
+        let legacy = row("owner", "legacy_identity");
+        let check = |rows, sealed| validate_forward_registry(rows, edge, &key, sealed).is_ok();
+        assert!(check(vec![external.clone()], false));
+        assert!(!check(vec![external.clone()], true));
+        assert!(check(vec![external.clone(), legacy.clone()], true));
+        let mut unregistered = legacy.clone();
+        unregistered.5 = false;
+        for wrong in [
+            unregistered,
+            external.clone(),
+            row("owner", "signup_slot"),
+            row("other", "legacy_identity"),
+        ] {
+            assert!(!check(vec![external.clone(), wrong], true));
+        }
+    }
 }

@@ -57,6 +57,31 @@ fn signup_slot_external_bot_pairing_and_tokens_preserve_full_entropy_and_outer_p
         authenticate(&format!("Bearer {bearer}"), false).unwrap(),
         authenticate(&format!("Bearer {other_slot}"), false).unwrap()
     );
+
+    // Forward-migrated formal account (nxf1_ / NXF1-) strictly rejects unmarked, nxc1_, and nxc2_.
+    let fwd = crate::site::account::RouteMode::ForwardMigrated("a".repeat(64));
+    let fwd_code = crate::site::account::pairing_for_mode(raw_code.into(), &fwd).unwrap();
+    assert_eq!(fwd_code, "NXF1-ABCD-2345");
+    assert_eq!(code_hash(&json!(fwd_code)), Some(sha("NXF1ABCD2345")));
+    assert_ne!(code_hash(&json!(fwd_code)), code_hash(&json!(raw_code)));
+
+    let fwd_inner = crate::site::account::routed_for_mode(raw43.into(), &fwd).unwrap();
+    let fwd_bearer = format!("nbext_{fwd_inner}");
+    let fwd_signal = format!("nbsig_{fwd_inner}");
+    assert_eq!(
+        authenticate_for_mode(&format!("Bearer {fwd_bearer}"), false, &fwd).unwrap(),
+        sha(&fwd_bearer)
+    );
+    assert_eq!(
+        authenticate_for_mode(&fwd_signal, true, &fwd).unwrap(),
+        sha(&fwd_signal)
+    );
+    assert!(authenticate_for_mode(&format!("Bearer nbext_{raw43}"), false, &fwd).is_err());
+    assert!(authenticate_for_mode(&format!("Bearer nbext_nxc1_{raw43}"), false, &fwd).is_err());
+    assert!(authenticate_for_mode(&format!("Bearer {bearer}"), false, &fwd).is_err());
+    assert!(authenticate_for_mode(&format!("nbsig_{raw43}"), true, &fwd).is_err());
+    assert!(authenticate_for_mode(&format!("nbsig_nxc1_{raw43}"), true, &fwd).is_err());
+    assert!(authenticate_for_mode(&signal, true, &fwd).is_err());
 }
 #[test]
 fn exact_body_and_signed_bytes() {

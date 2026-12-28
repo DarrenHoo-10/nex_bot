@@ -36,10 +36,34 @@ impl SessionVerification {
     }
 }
 
-pub(super) fn callback_digest(query: &[(String, String)]) -> Option<String> {
+pub(super) fn callback_digest_for_mode(
+    query: &[(String, String)],
+    mode: &core_domain::site::account::RouteMode,
+) -> Option<String> {
     let mut values = query.iter().filter(|(k, _)| k == "state");
     let value = &values.next()?.1;
-    (value.len() <= 200 && values.next().is_none()).then(|| sha(value))
+    if value.len() > 200 || values.next().is_some() {
+        return None;
+    }
+    if matches!(
+        mode,
+        core_domain::site::account::RouteMode::ForwardMigrated(_)
+    ) {
+        let raw = core_domain::site::account::strip_routed_for_mode(value, mode)?;
+        if raw.len() != 43
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+    }
+    Some(sha(value))
+}
+
+pub(super) fn callback_digest(query: &[(String, String)]) -> Option<String> {
+    let mode = core_domain::site::account::route_mode().ok()?;
+    callback_digest_for_mode(query, &mode)
 }
 
 impl PgRead {
@@ -121,9 +145,32 @@ mod tests {
         );
         // Duplicate or oversized state parameters are rejected.
         assert_eq!(
-            callback_digest(&[("state".into(), state.clone()), ("state".into(), state)]),
+            callback_digest(&[
+                ("state".into(), state.clone()),
+                ("state".into(), state.clone())
+            ]),
             None
         );
         assert_eq!(callback_digest(&[("state".into(), "a".repeat(201))]), None);
+
+        let fwd = core_domain::site::account::RouteMode::ForwardMigrated("a".repeat(64));
+        let fwd_state = core_domain::site::account::routed_for_mode(raw.into(), &fwd).unwrap();
+        assert_eq!(fwd_state, format!("nxf1_{raw}"));
+        assert_eq!(
+            callback_digest_for_mode(&[("state".into(), fwd_state.clone())], &fwd),
+            Some(sha(&fwd_state))
+        );
+        assert_eq!(
+            callback_digest_for_mode(&[("state".into(), raw.into())], &fwd),
+            None
+        );
+        assert_eq!(
+            callback_digest_for_mode(&[("state".into(), format!("nxc1_{raw}"))], &fwd),
+            None
+        );
+        assert_eq!(
+            callback_digest_for_mode(&[("state".into(), state)], &fwd),
+            None
+        );
     }
 }

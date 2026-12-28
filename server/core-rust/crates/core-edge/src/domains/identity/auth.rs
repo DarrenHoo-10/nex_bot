@@ -92,12 +92,23 @@ impl Gateway {
         if token.is_empty() || token.encode_utf16().count() > 200 {
             return Err(CoreError::Unauthorized);
         }
+        if self.is_forward_migrated() {
+            let Some(raw) = core_domain::site::account::strip_routed(token) else {
+                return Err(CoreError::Unauthorized);
+            };
+            if !provider::word(raw, 43, 43) {
+                return Err(CoreError::Unauthorized);
+            }
+        }
         let bytes = sha(token.as_bytes());
         self.bindings.protection.check(&hex(&bytes))?;
         let (primary, legacy) = self.lookup_session(&bytes, call).await?;
         match (primary, legacy) {
             (Some(s), None) => self.verify_user(s, fresh, call).await,
             (None, Some(l)) => {
+                if self.is_forward_migrated() {
+                    return Err(CoreError::Forbidden);
+                }
                 self.admit_legacy(l.wid).await?;
                 Ok(Resolved::Old(l))
             }

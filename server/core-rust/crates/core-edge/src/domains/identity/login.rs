@@ -126,13 +126,17 @@ fn apple(data: &Value, p: &PendingLogin) -> Result<Value> {
     }
     Ok(out)
 }
+fn valid_callback_state_for_mode(s: &str, mode: &core_domain::site::account::RouteMode) -> bool {
+    let Some(raw) = core_domain::site::account::strip_routed_for_mode(s, mode) else {
+        return false;
+    };
+    word(raw, 43, 43)
+}
 fn valid_callback_state(s: &str) -> bool {
-    if cfg!(feature = "account-canary") {
-        let raw = core_domain::site::account::unrouted(s);
-        raw.len() < s.len() && word(raw, 43, 43)
-    } else {
-        word(s, 43, 43)
-    }
+    let Ok(mode) = core_domain::site::account::route_mode() else {
+        return false;
+    };
+    valid_callback_state_for_mode(s, &mode)
 }
 fn unique_query(uri: &Uri, key: &str) -> Option<String> {
     let mut values = url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
@@ -1199,6 +1203,9 @@ impl Gateway {
         }
         let id = text(&data["transactionId"], 100)?;
         let binding = text(&data["bindingToken"], 100)?;
+        if self.is_forward_migrated() && !valid_callback_state(binding) {
+            return Err(invalid_challenge());
+        }
         let poll = path.ends_with("/poll");
         let step = if poll {
             None
@@ -1584,6 +1591,28 @@ mod canary_unit_tests {
             assert!(!valid_callback_state(&format!("nxc2_0001_{raw}")));
             assert!(!valid_callback_state(&"a".repeat(42)));
         }
+
+        let fwd = core_domain::site::account::RouteMode::ForwardMigrated("a".repeat(64));
+        let nxf1 = format!("nxf1_{raw}");
+        assert!(valid_callback_state_for_mode(&nxf1, &fwd));
+        assert!(!valid_callback_state_for_mode(&raw, &fwd));
+        assert!(!valid_callback_state_for_mode(&marked, &fwd));
+        assert!(!valid_callback_state_for_mode(
+            &format!("nxc2_0001_{raw}"),
+            &fwd
+        ));
+        assert!(!valid_callback_state_for_mode(
+            &format!("nxf1_{}", "a".repeat(42)),
+            &fwd
+        ));
+        assert!(!valid_callback_state_for_mode(
+            &nxf1,
+            &core_domain::site::account::RouteMode::Canary
+        ));
+        assert!(!valid_callback_state_for_mode(
+            &nxf1,
+            &core_domain::site::account::RouteMode::Plain
+        ));
     }
 
     #[test]

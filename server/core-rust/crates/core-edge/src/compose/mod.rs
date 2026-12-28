@@ -183,7 +183,7 @@ async fn compose_with_ingress(
         return Err(CoreError::Invalid);
     }
     let secret = identity::user_service_secret_from_env()?;
-    let signup_slot = core_domain::site::account::signup_slot()?;
+    let mode = core_domain::site::account::route_mode()?;
     let signup_email = std::env::var_os("CORE_CANARY_EMAIL_SHA256");
     let (store, provider) = if cfg!(feature = "account-canary") {
         if !c.legacy.is_empty()
@@ -193,29 +193,43 @@ async fn compose_with_ingress(
         {
             return Err(CoreError::Forbidden);
         }
-        let store = if let Some(slot) = signup_slot {
-            if std::env::var_os("CORE_CANARY_WORKSPACE_KEY").is_some() || wecom_cutover.is_some() {
-                return Err(CoreError::Forbidden);
+        let store = match mode {
+            core_domain::site::account::RouteMode::ForwardMigrated(expected_key) => {
+                if wecom_cutover.is_some() {
+                    return Err(CoreError::Forbidden);
+                }
+                store
+                    .pin_forward(c.primary, &expected_key, &c.core_id)
+                    .await?
             }
-            let expected_email = signup_email
-                .and_then(|v| v.into_string().ok())
-                .filter(|v| identity::valid_sha256_hex(v))
-                .ok_or(CoreError::Forbidden)?;
-            store.pin_signup(c.primary, &slot, &expected_email).await?
-        } else {
-            if signup_email.is_some() {
-                return Err(CoreError::Forbidden);
+            core_domain::site::account::RouteMode::SignupSlot(slot) => {
+                if std::env::var_os("CORE_CANARY_WORKSPACE_KEY").is_some()
+                    || wecom_cutover.is_some()
+                {
+                    return Err(CoreError::Forbidden);
+                }
+                let expected_email = signup_email
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| identity::valid_sha256_hex(v))
+                    .ok_or(CoreError::Forbidden)?;
+                store.pin_signup(c.primary, &slot, &expected_email).await?
             }
-            let expected =
-                std::env::var("CORE_CANARY_WORKSPACE_KEY").map_err(|_| CoreError::Forbidden)?;
-            store.pin_canary(c.primary, &expected).await?
+            core_domain::site::account::RouteMode::Canary => {
+                if signup_email.is_some() {
+                    return Err(CoreError::Forbidden);
+                }
+                let expected =
+                    std::env::var("CORE_CANARY_WORKSPACE_KEY").map_err(|_| CoreError::Forbidden)?;
+                store.pin_canary(c.primary, &expected).await?
+            }
+            core_domain::site::account::RouteMode::Plain => return Err(CoreError::Forbidden),
         };
         (
             store,
             ProviderClient::new(secret.as_deref().map(Vec::as_slice))?,
         )
     } else {
-        if signup_slot.is_some() || signup_email.is_some() {
+        if !matches!(mode, core_domain::site::account::RouteMode::Plain) || signup_email.is_some() {
             return Err(CoreError::Forbidden);
         }
         (
@@ -407,23 +421,40 @@ pub async fn start() -> io::Result<()> {
         serde_json::from_slice(&std::fs::read(&config_path)?).map_err(|_| invalid())?;
     let public = http::listen_addr("CORE_EDGE_ADDR", 8800)?;
     let internal = http::listen_addr("CORE_EDGE_INTERNAL_ADDR", 8802)?;
-    if let Some(slot) = core_domain::site::account::signup_slot().map_err(|_| invalid())? {
-        let ports = admission::signup_ports(&slot).map_err(|_| invalid())?;
-        if public != ports.edge_public
-            || internal != ports.edge_internal
-            || c.workspace != ports.workspace
-            || c.node != ports.node
-            || c.issuer != ports.issuer
-            || c.cut_epoch != 1
-            || c.workspace_epoch != 1
-            || std::env::var_os("CORE_EDGE_INTERNAL_SOCKET").is_some()
-        {
-            return Err(invalid());
+    match core_domain::site::account::route_mode().map_err(|_| invalid())? {
+        core_domain::site::account::RouteMode::SignupSlot(slot) => {
+            let ports = admission::signup_ports(&slot).map_err(|_| invalid())?;
+            if public != ports.edge_public
+                || internal != ports.edge_internal
+                || c.workspace != ports.workspace
+                || c.node != ports.node
+                || c.issuer != ports.issuer
+                || c.cut_epoch != 1
+                || c.workspace_epoch != 1
+                || std::env::var_os("CORE_EDGE_INTERNAL_SOCKET").is_some()
+            {
+                return Err(invalid());
+            }
+            #[cfg(unix)]
+            if c.workspace_socket.is_some() || c.node_socket.is_some() {
+                return Err(invalid());
+            }
         }
-        #[cfg(unix)]
-        if c.workspace_socket.is_some() || c.node_socket.is_some() {
-            return Err(invalid());
+        core_domain::site::account::RouteMode::ForwardMigrated(_) => {
+            admission::validate_forward_edge_ports(public, internal, c.workspace, c.node, c.issuer)
+                .map_err(|_| invalid())?;
+            if c.primary.is_nil()
+                || c.wid == c.primary
+                || c.wid == c.cut_id
+                || c.primary == c.cut_id
+                || !c.legacy.is_empty()
+                || c.ui.is_some()
+            {
+                return Err(invalid());
+            }
         }
+        core_domain::site::account::RouteMode::Canary
+        | core_domain::site::account::RouteMode::Plain => {}
     }
     let endpoints = [public, internal, c.workspace, c.node, c.issuer];
     if !endpoints.iter().copied().all(admission::endpoint)

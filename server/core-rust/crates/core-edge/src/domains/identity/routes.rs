@@ -70,7 +70,8 @@ impl Gateway {
             out["loginMethods"] = json!(methods);
         } else {
             out["authenticated"] = json!(active.is_some());
-            out["canInitialize"] = json!(!signup && !p.connected && bootstrap);
+            out["canInitialize"] =
+                json!(!signup && !self.is_forward_migrated() && !p.connected && bootstrap);
             if let Some(s) = active {
                 let profile = self.read().await?.identity_profile().await?;
                 out["account"] = json!({"displayName":profile.nickname,"nickname":profile.nickname,"nicknameIsCustom":profile.is_custom,"nicknameVersion":profile.version,"nicknameQuota":profile.quota,"protocol":"native-v1","deviceName":s.name});
@@ -349,6 +350,9 @@ impl Gateway {
         ip: Option<IpAddr>,
         call: &Call,
     ) -> Result<Response> {
+        if self.is_forward_migrated() {
+            return Err(CoreError::Forbidden);
+        }
         let mail = registration_email(data)?;
         let login = || reply(200, json!({"status":"login","email":mail}));
         if let Some(expected_email) = self.signup_email_sha256() {
@@ -629,6 +633,7 @@ pub(super) async fn handle(
     }
     let mut bootstrap = None;
     if g.signup_email_sha256().is_none()
+        && !g.is_forward_migrated()
         && peer.loopback
         && matches!(
             path,
@@ -706,6 +711,9 @@ pub(super) async fn handle(
         if path == "/api/auth/email/continue" {
             return Ok(g.continue_email(&data, ip, &call).await?);
         }
+        if reg && g.is_forward_migrated() {
+            return Err(CoreError::Forbidden.into());
+        }
         if path == "/api/auth/start"
             && data["method"] == "sms"
             && (!g.phone_enabled || !g.provider.attested())
@@ -763,6 +771,7 @@ pub(super) async fn handle(
             .ok_or(CoreError::Unauthorized)?;
         auth::reject_stock(token)?;
         if g.signup_email_sha256().is_none()
+            && !g.is_forward_migrated()
             && peer.loopback
             && g.read().await?.desktop_bootstrap(&hash(token)).await?
         {

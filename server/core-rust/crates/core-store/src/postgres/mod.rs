@@ -74,6 +74,7 @@ pub struct PgStore {
     edge: bool,
     site_owner: Option<core_domain::site::account::SiteOwner>,
     signup_slot: Option<crate::domains::identity::SignupSlotPin>,
+    forward_owner: Option<core_domain::site::account::ForwardOwner>,
     boot: Uuid,
     generation: Arc<OnceCell<i64>>,
     notices: broadcast::Sender<Notice>,
@@ -87,6 +88,7 @@ pub struct PgTx<Mode> {
     edge: bool,
     pub(crate) site_owner: Option<core_domain::site::account::SiteOwner>,
     pub(crate) signup_slot: Option<crate::domains::identity::SignupSlotPin>,
+    pub(crate) forward_owner: Option<core_domain::site::account::ForwardOwner>,
     mode: Mode,
 }
 impl<M> PgTx<M> {
@@ -177,6 +179,7 @@ impl PgStore {
             permit,
             site_owner: None,
             signup_slot: None,
+            forward_owner: None,
             boot: Uuid::new_v4(),
             generation: Arc::default(),
             notices: broadcast::channel(256).0,
@@ -191,7 +194,13 @@ impl PgStore {
         self.permit.wid
     }
     pub(crate) fn has_owner_pin(&self) -> bool {
-        self.site_owner.is_some() || self.signup_slot.is_some()
+        self.site_owner.is_some() || self.signup_slot.is_some() || self.forward_owner.is_some()
+    }
+    pub fn is_forward_migrated(&self) -> bool {
+        self.forward_owner.is_some()
+    }
+    pub(crate) fn set_forward_owner(&mut self, owner: core_domain::site::account::ForwardOwner) {
+        self.forward_owner = Some(owner);
     }
     pub(crate) fn signup_slot(&self) -> Option<&crate::domains::identity::SignupSlotPin> {
         self.signup_slot.as_ref()
@@ -406,6 +415,7 @@ impl Store for PgStore {
             edge: self.edge,
             site_owner: self.site_owner,
             signup_slot: self.signup_slot.clone(),
+            forward_owner: self.forward_owner,
             cut_id: self.permit.cut_id,
             mode: Reader,
         })
@@ -446,6 +456,7 @@ impl Store for PgStore {
             edge: self.edge,
             site_owner: self.site_owner,
             signup_slot: self.signup_slot.clone(),
+            forward_owner: self.forward_owner,
             cut_id: self.permit.cut_id,
             mode,
         })

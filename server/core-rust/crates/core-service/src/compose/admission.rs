@@ -133,6 +133,165 @@ fn valid_sha256_hex(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
+const RESERVED_NON_FORWARD_PORTS: &[u16] = &[8799, 18901, 18907, 56434];
+
+fn is_signup_port_range(port: u16) -> bool {
+    (20_006..=25_000).contains(&port)
+}
+
+fn is_reserved_non_forward_port(port: u16) -> bool {
+    RESERVED_NON_FORWARD_PORTS.contains(&port) || is_signup_port_range(port)
+}
+
+/// Validates loopback port placement for formal forward-migrated `G` (`nxf1`).
+/// Public ingress MUST sit in the dedicated migrated range `25101..=25999` on
+/// `127.0.0.1`; internal/peer endpoints must be loopback, pairwise distinct,
+/// and never collide with Node (`8799`), `nxc1` (`18901`), `nxf1` gate (`18907`),
+/// canary PG (`56434`), or `nxc2` signup slots (`20006..=25000`).
+pub fn validate_forward_edge_ports(
+    public: SocketAddr,
+    internal: SocketAddr,
+    workspace: SocketAddr,
+    node: SocketAddr,
+    issuer: SocketAddr,
+) -> Result<()> {
+    let endpoints = [public, internal, workspace, node, issuer];
+    if !endpoints.iter().copied().all(endpoint)
+        || endpoints
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != endpoints.len()
+    {
+        return Err(CoreError::Invalid);
+    }
+    if !public.ip().is_ipv4() || !core_domain::site::account::is_forward_edge_port(public.port()) {
+        return Err(CoreError::Forbidden);
+    }
+    for peer in [internal, workspace, node, issuer] {
+        if is_reserved_non_forward_port(peer.port())
+            || core_domain::site::account::is_forward_edge_port(peer.port())
+        {
+            return Err(CoreError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+fn validate_forward_url(raw: &str, pg_env: bool, cut_id: Uuid, process: Process) -> Result<()> {
+    let url = reqwest::Url::parse(raw).map_err(|_| CoreError::Invalid)?;
+    let db = url.path().strip_prefix('/').ok_or(CoreError::Invalid)?;
+    let expected_db = format!("nexbot_{}", cut_id.simple());
+    let user = url.username();
+    if pg_env
+        || cut_id.is_nil()
+        || !matches!(url.scheme(), "postgres" | "postgresql")
+        || !url.host_str().is_some_and(loopback)
+        || url.port().is_none_or(|p| p == 0)
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || raw.chars().any(|c| c.is_control() || c == '\\')
+        || !raw.ends_with(url.path())
+        || db != expected_db
+        || user.is_empty()
+        || url.password().is_none_or(str::is_empty)
+        || user == "postgres"
+        || user.ends_with("_import")
+        || user.ends_with("_shadow")
+        || user.ends_with("_admin")
+    {
+        return Err(CoreError::Invalid);
+    }
+    if matches!(process, Process::Edge(_)) && user == "nex_workspace" {
+        return Err(CoreError::Forbidden);
+    }
+    if matches!(process, Process::Workspace) && user == "nex_edge" {
+        return Err(CoreError::Forbidden);
+    }
+    Ok(())
+}
+
+fn validate_forward_env(
+    canary: bool,
+    workspace_key: &str,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    if !canary {
+        return Err(CoreError::Forbidden);
+    }
+    if !core_domain::site::account::valid_workspace_key(workspace_key) {
+        return Err(CoreError::Invalid);
+    }
+    for forbidden in [
+        "CORE_CANARY_SLOT",
+        "CORE_CANARY_EMAIL_SHA256",
+        "CORE_CANARY_WORKSPACE_KEY",
+    ] {
+        if get(forbidden).is_some() {
+            return Err(CoreError::Forbidden);
+        }
+    }
+    Ok(())
+}
+
+pub struct ForwardWorkspaceConfig<'a> {
+    pub addr: SocketAddr,
+    pub edge_internal: SocketAddr,
+    pub wid: Uuid,
+    pub cut_id: Uuid,
+    pub cut_epoch: u64,
+    pub core_id: &'a str,
+    pub workspace_core_id: &'a str,
+    pub origin: &'a str,
+    pub has_shared_feishu: bool,
+}
+
+fn validate_forward_workspace_inner(
+    canary: bool,
+    workspace_key: &str,
+    cfg: &ForwardWorkspaceConfig<'_>,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    validate_forward_env(canary, workspace_key, &get)?;
+    if !endpoint(cfg.addr)
+        || !endpoint(cfg.edge_internal)
+        || cfg.addr == cfg.edge_internal
+        || is_reserved_non_forward_port(cfg.addr.port())
+        || is_reserved_non_forward_port(cfg.edge_internal.port())
+        || core_domain::site::account::is_forward_edge_port(cfg.addr.port())
+        || core_domain::site::account::is_forward_edge_port(cfg.edge_internal.port())
+        || cfg.origin != "https://bot.nexorai.com.cn"
+        || cfg.wid.is_nil()
+        || cfg.cut_id.is_nil()
+        || cfg.wid == cfg.cut_id
+        || cfg.cut_epoch == 0
+        || cfg.core_id.trim().is_empty()
+        || cfg.core_id != cfg.core_id.trim()
+        || cfg.core_id == "personal"
+        || cfg.core_id.chars().any(char::is_control)
+        || cfg.workspace_core_id.trim().is_empty()
+        || cfg.workspace_core_id != cfg.workspace_core_id.trim()
+        || cfg.workspace_core_id == "personal"
+        || cfg.workspace_core_id.chars().any(char::is_control)
+        || cfg.has_shared_feishu
+    {
+        return Err(CoreError::Forbidden);
+    }
+    Ok(())
+}
+
+pub fn validate_forward_workspace(
+    workspace_key: &str,
+    cfg: &ForwardWorkspaceConfig<'_>,
+) -> Result<()> {
+    validate_forward_workspace_inner(
+        cfg!(feature = "account-canary"),
+        workspace_key,
+        cfg,
+        |name| std::env::var(name).ok(),
+    )
+}
+
 fn canary_database_name(db: &str, strict_hex: bool) -> bool {
     if !strict_hex {
         return db.starts_with("test_canary_");
@@ -429,33 +588,152 @@ async fn check_role(pool: &PgPool, wid: Uuid, process: Process, slot: Option<&st
     tx.rollback().await.map_err(|_| CoreError::Internal)
 }
 
-pub async fn connect(variable: &'static str, permit: Permit, process: Process) -> Result<PgStore> {
-    let slot = core_domain::site::account::signup_slot()?;
-    if let Some(slot) = slot.as_deref() {
-        if !cfg!(feature = "account-canary") {
-            return Err(CoreError::Forbidden);
-        }
-        validate_signup_env(process, slot, |name| std::env::var(name).ok())?;
+async fn check_forward_role(
+    pool: &PgPool,
+    permit: &Permit,
+    process: Process,
+    workspace_key: &str,
+) -> Result<()> {
+    let mut tx = pool.begin().await.map_err(|_| CoreError::Busy)?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| CoreError::Internal)?;
+    let role = match process {
+        Process::Edge(_) => "edge",
+        Process::Workspace => "runtime",
+    };
+    let expected_db = format!("nexbot_{}", permit.cut_id.simple());
+    let base_ok: bool = sqlx::query_scalar(
+        "SELECT current_database()=$1
+          AND current_user=session_user
+          AND NOT pg_is_in_recovery()
+          AND EXISTS(SELECT FROM pg_roles r WHERE r.rolname=current_user AND NOT r.rolsuper AND NOT r.rolbypassrls)
+          AND control.allowed($2,ARRAY[$3::text])
+          AND NOT control.import_open($2)
+          AND NOT (CASE WHEN to_regclass('control.signup_slot') IS NOT NULL
+                   THEN has_table_privilege(current_user,to_regclass('control.signup_slot'),'SELECT')
+                   ELSE false END)
+          AND NOT (CASE WHEN to_regclass('control.forward_stream') IS NOT NULL
+                   THEN has_table_privilege(current_user,to_regclass('control.forward_stream'),'SELECT')
+                   ELSE false END)",
+    )
+    .bind(&expected_db)
+    .bind(permit.wid)
+    .bind(role)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| CoreError::Forbidden)?;
+    if !base_ok {
+        return Err(CoreError::Forbidden);
     }
+    sqlx::query("SELECT set_config('app.wid',$1,true)")
+        .bind(permit.wid.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| CoreError::Internal)?;
+    match process {
+        Process::Edge(_) => {
+            let subject: String = sqlx::query_scalar(
+                "SELECT e.subject FROM control.identity_provider p
+                 JOIN control.external_identities e ON e.wid=p.wid AND e.id=p.external_identity_id
+                 WHERE p.wid=$1 AND p.id=1 AND p.connected AND p.base_url=$2
+                   AND e.issuer=$2 AND e.user_id='local-owner' AND e.status='active' AND e.revoked_at IS NULL
+                   AND NOT EXISTS(SELECT FROM control.deleted_subjects WHERE wid=$1)",
+            )
+            .bind(permit.wid)
+            .bind(core_domain::site::config::ISSUER)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| CoreError::Forbidden)?
+            .ok_or(CoreError::Forbidden)?;
+            let derived = core_domain::site::account::workspace_key_for_identity(
+                core_domain::site::config::ISSUER,
+                &subject,
+            )?;
+            if derived != workspace_key {
+                return Err(CoreError::Forbidden);
+            }
+        }
+        Process::Workspace => {
+            let ok: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.sync_head WHERE wid=$1)
+                  AND (SELECT count(*) FROM app.users WHERE wid=$1)=1
+                  AND EXISTS(SELECT FROM app.users WHERE wid=$1 AND id='local-owner' AND status='active')
+                  AND EXISTS(SELECT FROM app.memberships WHERE wid=$1 AND workspace_id='personal' AND user_id='local-owner' AND status='active')
+                  AND NOT EXISTS(SELECT FROM app.feishu_shared_apps WHERE wid=$1)
+                  AND NOT EXISTS(SELECT FROM app.stock_finance_bindings WHERE wid=$1)",
+            )
+            .bind(permit.wid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| CoreError::Forbidden)?;
+            if !ok {
+                return Err(CoreError::Forbidden);
+            }
+        }
+    }
+    tx.rollback().await.map_err(|_| CoreError::Internal)
+}
+
+pub async fn connect(variable: &'static str, permit: Permit, process: Process) -> Result<PgStore> {
+    use core_domain::site::account::RouteMode;
+    let mode = core_domain::site::account::route_mode()?;
     let raw = Zeroizing::new(std::env::var(variable).map_err(|_| CoreError::Invalid)?);
     let pg_env = std::env::vars_os().any(|(name, _)| {
         name.to_string_lossy()
             .to_ascii_uppercase()
             .starts_with("PG")
     });
-    validate_url(&raw, pg_env)?;
-    if cfg!(feature = "account-canary") {
-        validate_canary_url(&raw, process, slot.as_deref())?;
+    match &mode {
+        RouteMode::ForwardMigrated(workspace_key) => {
+            validate_forward_env(cfg!(feature = "account-canary"), workspace_key, |name| {
+                std::env::var(name).ok()
+            })?;
+            validate_forward_url(&raw, pg_env, permit.cut_id, process)?;
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect(&raw)
+                .await
+                .map_err(|_| CoreError::Busy)?;
+            check_forward_role(&pool, &permit, process, workspace_key).await?;
+            pool.close().await;
+            PgStore::connect(&raw, pool_size(process, None), permit).await
+        }
+        RouteMode::SignupSlot(slot) => {
+            if !cfg!(feature = "account-canary") {
+                return Err(CoreError::Forbidden);
+            }
+            validate_signup_env(process, slot, |name| std::env::var(name).ok())?;
+            validate_url(&raw, pg_env)?;
+            validate_canary_url(&raw, process, Some(slot.as_str()))?;
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect(&raw)
+                .await
+                .map_err(|_| CoreError::Busy)?;
+            check_role(&pool, permit.wid, process, Some(slot.as_str())).await?;
+            pool.close().await;
+            PgStore::connect(&raw, pool_size(process, Some(slot.as_str())), permit).await
+        }
+        RouteMode::Canary | RouteMode::Plain => {
+            validate_url(&raw, pg_env)?;
+            if cfg!(feature = "account-canary") {
+                validate_canary_url(&raw, process, None)?;
+            }
+            let pool = PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect(&raw)
+                .await
+                .map_err(|_| CoreError::Busy)?;
+            check_role(&pool, permit.wid, process, None).await?;
+            pool.close().await;
+            PgStore::connect(&raw, pool_size(process, None), permit).await
+        }
     }
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_secs(2))
-        .connect(&raw)
-        .await
-        .map_err(|_| CoreError::Busy)?;
-    check_role(&pool, permit.wid, process, slot.as_deref()).await?;
-    pool.close().await;
-    PgStore::connect(&raw, pool_size(process, slot.as_deref()), permit).await
 }
 
 /// Open once and check the exact file descriptor supplying both uses.
@@ -845,5 +1123,130 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forward_admission_enforces_ports_database_and_mutual_exclusion() {
+        let wk = "a".repeat(64);
+        let cut_id = Uuid::new_v4();
+        let other_cut = Uuid::new_v4();
+        let wid = Uuid::new_v4();
+        let issuer = SocketAddr::from(([127, 0, 0, 1], 26005));
+
+        // Forward URL requires exact `nexbot_<cut_id.simple()>` DB, loopback, non-shadow/canary/admin user.
+        let good_edge_url = format!(
+            "postgres://nex_edge:secret@127.0.0.1:56435/nexbot_{}",
+            cut_id.simple()
+        );
+        let good_work_url = format!(
+            "postgres://nex_workspace:secret@127.0.0.1:56435/nexbot_{}",
+            cut_id.simple()
+        );
+        assert!(validate_forward_url(&good_edge_url, false, cut_id, Process::Edge(issuer)).is_ok());
+        assert!(validate_forward_url(&good_work_url, false, cut_id, Process::Workspace).is_ok());
+        assert!(validate_forward_url(&good_edge_url, true, cut_id, Process::Edge(issuer)).is_err());
+        assert!(
+            validate_forward_url(&good_edge_url, false, other_cut, Process::Edge(issuer)).is_err()
+        );
+        assert!(validate_forward_url(&good_edge_url, false, cut_id, Process::Workspace).is_err());
+        assert!(
+            validate_forward_url(&good_work_url, false, cut_id, Process::Edge(issuer)).is_err()
+        );
+        for bad_url in [
+            format!(
+                "postgres://nex_edge:secret@127.0.0.1:56435/nex_forward_{}",
+                cut_id.simple()
+            ),
+            format!(
+                "postgres://nex_edge:secret@127.0.0.1:56435/test_canary_{}",
+                cut_id.simple()
+            ),
+            format!(
+                "postgres://postgres:secret@127.0.0.1:56435/nexbot_{}",
+                cut_id.simple()
+            ),
+            format!(
+                "postgres://nex_edge@127.0.0.1:56435/nexbot_{}",
+                cut_id.simple()
+            ),
+            format!(
+                "postgres://nex_edge:secret@example.com:56435/nexbot_{}",
+                cut_id.simple()
+            ),
+        ] {
+            assert!(
+                validate_forward_url(&bad_url, false, cut_id, Process::Edge(issuer)).is_err(),
+                "{bad_url}"
+            );
+        }
+
+        // Edge ports: public MUST be in 25101..=25999; peers must not collide with reserved or signup ranges.
+        let p = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(
+            validate_forward_edge_ports(p(25101), p(26002), p(26003), p(26004), p(26005)).is_ok()
+        );
+        assert!(
+            validate_forward_edge_ports(p(25999), p(26002), p(26003), p(26004), p(26005)).is_ok()
+        );
+        for bad_pub in [8799, 18901, 18907, 20006, 25000, 25100, 26000] {
+            assert!(
+                validate_forward_edge_ports(p(bad_pub), p(26002), p(26003), p(26004), p(26005))
+                    .is_err(),
+                "public port {bad_pub}"
+            );
+        }
+        for bad_peer in [8799, 18901, 18907, 20006, 24996, 25102, 56434] {
+            assert!(
+                validate_forward_edge_ports(p(25101), p(bad_peer), p(26003), p(26004), p(26005))
+                    .is_err(),
+                "peer port {bad_peer}"
+            );
+        }
+
+        // Workspace config validation & env mutual exclusion.
+        let cfg = |addr: u16, edge_int: u16, shared_feishu: bool| ForwardWorkspaceConfig {
+            addr: p(addr),
+            edge_internal: p(edge_int),
+            wid,
+            cut_id,
+            cut_epoch: 1,
+            core_id: "public-migrated-core",
+            workspace_core_id: "ws-migrated-core",
+            origin: "https://bot.nexorai.com.cn",
+            has_shared_feishu: shared_feishu,
+        };
+        assert!(
+            validate_forward_workspace_inner(true, &wk, &cfg(26003, 26002, false), |_| None)
+                .is_ok()
+        );
+        assert!(
+            validate_forward_workspace_inner(false, &wk, &cfg(26003, 26002, false), |_| None)
+                .is_err()
+        );
+        assert!(
+            validate_forward_workspace_inner(true, &wk, &cfg(26003, 26002, true), |_| None)
+                .is_err()
+        );
+        assert!(
+            validate_forward_workspace_inner(true, &wk, &cfg(25101, 26002, false), |_| None)
+                .is_err()
+        );
+        assert!(
+            validate_forward_workspace_inner(true, &wk, &cfg(20007, 26002, false), |_| None)
+                .is_err()
+        );
+        for mixed in [
+            "CORE_CANARY_SLOT",
+            "CORE_CANARY_EMAIL_SHA256",
+            "CORE_CANARY_WORKSPACE_KEY",
+        ] {
+            assert!(
+                validate_forward_workspace_inner(true, &wk, &cfg(26003, 26002, false), |k| {
+                    (k == mixed).then(|| "x".into())
+                })
+                .is_err(),
+                "mixed {mixed}"
+            );
+        }
     }
 }

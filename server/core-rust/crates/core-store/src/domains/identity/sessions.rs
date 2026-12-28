@@ -17,7 +17,7 @@ pub struct Issue<'a> {
 impl PgWrite {
     pub async fn record_legacy(&mut self, l: &Locator, digest: &[u8], expires: i64) -> Result<()> {
         let w = self.context().wid();
-        if self.signup_slot.is_some() {
+        if self.signup_slot.is_some() || self.forward_owner.is_some() {
             return Err(CoreError::Forbidden);
         }
         if let Some(pin) = self.site_owner {
@@ -475,7 +475,7 @@ impl PgWrite {
 }
 impl<M: Send> PgTx<M> {
     pub async fn desktop_bootstrap(&mut self, digest: &str) -> Result<bool> {
-        if self.signup_slot.is_some() {
+        if self.signup_slot.is_some() || self.forward_owner.is_some() {
             return Ok(false);
         }
         let sql = "SELECT EXISTS(SELECT FROM control.user_sessions s
@@ -623,6 +623,7 @@ impl PgWrite {
         let w = self.context().wid();
         if self.site_owner.is_some()
             || self.signup_slot.is_some()
+            || self.forward_owner.is_some()
             || cfg.connected
             || !self.desktop_bootstrap(credential).await?
         {

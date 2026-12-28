@@ -16,8 +16,7 @@ impl PgStore {
         use core_domain::site::{DRILL, LOCAL};
         use std::path::Path;
         if !self.edge
-            || self.site_owner.is_some()
-            || self.signup_slot.is_some()
+            || self.has_owner_pin()
             || config.wid != self.permit.wid
             || config.cut_id != self.permit.cut_id
             || config.cut_epoch != self.permit.cut_epoch
@@ -40,7 +39,7 @@ impl PgStore {
     }
 
     pub async fn pin_canary(mut self, primary: Uuid, expected: &str) -> Result<Self> {
-        if !self.edge || self.site_owner.is_some() || self.signup_slot.is_some() {
+        if !self.edge || self.has_owner_pin() {
             return Err(CoreError::Forbidden);
         }
         let owner = self.bound_owner(primary).await?;
@@ -48,6 +47,188 @@ impl PgStore {
             return Err(CoreError::Forbidden);
         }
         self.site_owner = Some(owner);
+        Ok(self)
+    }
+
+    /// Pin a formal forward-migrated edge (`G`) store to a single real imported
+    /// `(issuer, subject)` -> `workspace_key` and claim its exact active
+    /// `RUST_ACTIVE` lease for `(edge_wid, cut_id, cut_epoch)`.
+    /// Mutually exclusive with `pin_site_owner`, `pin_canary`, and `pin_signup`.
+    /// Refuses unsealed/non-active cuts, shadow DBs, signup slots, wrong account,
+    /// or any legacy `N` fallback identity/route.
+    pub async fn pin_forward(
+        mut self,
+        primary: Uuid,
+        expected_key: &str,
+        core_id: &str,
+    ) -> Result<Self> {
+        use core_domain::site::account::{ForwardOwner, valid_workspace_key};
+        let edge = self.permit.wid;
+        let cut_id = self.permit.cut_id;
+        let cut_epoch = self.permit.cut_epoch;
+        if !self.edge
+            || self.has_owner_pin()
+            || edge.is_nil()
+            || primary.is_nil()
+            || cut_id.is_nil()
+            || cut_epoch == 0
+            || edge == primary
+            || edge == cut_id
+            || primary == cut_id
+            || !valid_workspace_key(expected_key)
+            || core_id.trim().is_empty()
+            || core_id != core_id.trim()
+            || core_id == "personal"
+            || core_id.chars().any(char::is_control)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        // Atomically claims and proves `control.authority` is `RUST_ACTIVE` for
+        // this exact `(edge_wid, cut_id, cut_epoch)` with an exclusive live lease.
+        // 0992 blocks `RUST_ACTIVE` when any batch is loading or from another cut;
+        // 1001 blocks `RUST_ACTIVE` on any shadow workspace with `forward_pin`.
+        self.activate().await?;
+
+        let expected_db = format!("nexbot_{}", cut_id.simple());
+        let mut tx = self.scoped(true).await?;
+        sqlx::query("SELECT control.check_read($1,$2,$3)")
+            .bind(cut_id)
+            .bind(number(cut_epoch)?)
+            .bind(self.boot)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let env_ok: bool = sqlx::query_scalar(
+            "SELECT current_database()=$1
+              AND current_user=session_user
+              AND NOT pg_is_in_recovery()
+              AND control.allowed($2,ARRAY['edge'::text])
+              AND NOT control.import_open($2)
+              AND NOT (CASE WHEN to_regclass('control.signup_slot') IS NOT NULL
+                       THEN has_table_privilege(current_user,to_regclass('control.signup_slot'),'SELECT')
+                       ELSE false END)
+              AND NOT (CASE WHEN to_regclass('control.forward_stream') IS NOT NULL
+                       THEN has_table_privilege(current_user,to_regclass('control.forward_stream'),'SELECT')
+                       ELSE false END)",
+        )
+        .bind(&expected_db)
+        .bind(edge)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if !env_ok {
+            return Err(CoreError::Forbidden);
+        }
+
+        let subject: String = sqlx::query_scalar(
+            "SELECT e.subject FROM control.identity_provider p
+             JOIN control.external_identities e ON e.wid=p.wid AND e.id=p.external_identity_id
+             JOIN control.users u ON u.wid=e.wid AND u.id=e.user_id
+             JOIN control.workspaces w ON w.wid=u.wid AND w.id='personal' AND w.owner_user_id=u.id
+             JOIN control.memberships m ON m.wid=w.wid AND m.workspace_id=w.id AND m.user_id=u.id
+             WHERE p.wid=$1 AND p.id=1 AND p.connected AND p.base_url=$2
+               AND w.core_id=$3 AND w.status='active'
+               AND e.issuer=$2 AND e.user_id='local-owner'
+               AND e.status='active' AND e.revoked_at IS NULL
+               AND u.status='active' AND m.status='active'
+               AND (SELECT count(*) FROM control.users WHERE wid=$1)=1
+               AND (SELECT count(*) FROM control.workspaces WHERE wid=$1)=1
+               AND (SELECT count(*) FROM control.external_identities WHERE wid=$1 AND status='active')=1
+               AND NOT EXISTS(SELECT FROM control.deleted_subjects WHERE wid=$1)
+               AND EXISTS(SELECT FROM control.identity i WHERE i.wid=$1 AND i.target_wid=$4 AND (i.issuer,i.subject)=(e.issuer,e.subject) AND i.revoked_at IS NULL)
+               AND NOT EXISTS(SELECT FROM control.identity i WHERE i.wid=$1
+                   AND (i.target_wid<>$4 OR (i.issuer,i.subject)<>(e.issuer,e.subject) OR i.revoked_at IS NOT NULL))
+               AND NOT EXISTS(SELECT FROM control.route r WHERE r.wid=$1
+                   AND r.target='N' AND r.revoked_at IS NULL)",
+        )
+        .bind(edge)
+        .bind(ISSUER)
+        .bind(core_id)
+        .bind(primary)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Forbidden)?;
+
+        let owner = ForwardOwner::bind(
+            edge,
+            primary,
+            cut_id,
+            cut_epoch,
+            ISSUER,
+            &subject,
+            expected_key,
+        )?;
+        tx.rollback().await.map_err(db_error)?;
+        self.set_forward_owner(owner);
+        Ok(self)
+    }
+
+    /// Verify and activate a formal forward-migrated workspace (`W`) store on
+    /// its exact `RUST_ACTIVE` lease for `(app_wid, cut_id, cut_epoch)`.
+    /// Refuses unsealed/non-active cuts, shadow DBs, missing imported owner
+    /// projection, or enabled shared Feishu / Stock bindings.
+    pub async fn pin_forward_workspace(
+        self,
+        expected_key: &str,
+        workspace_core_id: &str,
+    ) -> Result<Self> {
+        use core_domain::site::account::valid_workspace_key;
+        let wid = self.permit.wid;
+        let cut_id = self.permit.cut_id;
+        let cut_epoch = self.permit.cut_epoch;
+        if self.edge
+            || self.has_owner_pin()
+            || wid.is_nil()
+            || cut_id.is_nil()
+            || cut_epoch == 0
+            || wid == cut_id
+            || !valid_workspace_key(expected_key)
+            || workspace_core_id.trim().is_empty()
+            || workspace_core_id != workspace_core_id.trim()
+            || workspace_core_id == "personal"
+            || workspace_core_id.chars().any(char::is_control)
+        {
+            return Err(CoreError::Forbidden);
+        }
+        // Claims and proves exact active `RUST_ACTIVE` lease for `(app_wid, cut_id, cut_epoch)`
+        // and runs `bind_writer` + outbox recovery + `app.sync_head` boot registration.
+        self.activate().await?;
+
+        let expected_db = format!("nexbot_{}", cut_id.simple());
+        let mut tx = self.scoped(true).await?;
+        sqlx::query("SELECT control.check_read($1,$2,$3)")
+            .bind(cut_id)
+            .bind(number(cut_epoch)?)
+            .bind(self.boot)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        let ok: bool = sqlx::query_scalar(
+            "SELECT current_database()=$1
+              AND current_user=session_user
+              AND NOT pg_is_in_recovery()
+              AND control.allowed($2,ARRAY['runtime'::text])
+              AND NOT control.import_open($2)
+              AND NOT (CASE WHEN to_regclass('control.forward_stream') IS NOT NULL
+                       THEN has_table_privilege(current_user,to_regclass('control.forward_stream'),'SELECT')
+                       ELSE false END)
+              AND EXISTS(SELECT FROM app.sync_head WHERE wid=$2)
+              AND (SELECT count(*) FROM app.users WHERE wid=$2)=1
+              AND EXISTS(SELECT FROM app.users WHERE wid=$2 AND id='local-owner' AND status='active')
+              AND EXISTS(SELECT FROM app.memberships WHERE wid=$2 AND workspace_id='personal' AND user_id='local-owner' AND status='active')
+              AND NOT EXISTS(SELECT FROM app.feishu_shared_apps WHERE wid=$2)
+              AND NOT EXISTS(SELECT FROM app.stock_finance_bindings WHERE wid=$2)",
+        )
+        .bind(&expected_db)
+        .bind(wid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if !ok {
+            return Err(CoreError::Forbidden);
+        }
+        tx.rollback().await.map_err(db_error)?;
         Ok(self)
     }
 
@@ -187,6 +368,11 @@ impl PgRead {
         {
             return Err(CoreError::Forbidden);
         }
+        if let Some(pin) = self.forward_owner
+            && primary != pin.workspace()
+        {
+            return Err(CoreError::Forbidden);
+        }
         let ok=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM control.workspaces w JOIN control.identity_provider p USING(wid)
           WHERE w.wid=$1 AND w.id='personal' AND w.owner_user_id='local-owner' AND w.status='active' AND w.core_id=$2 AND p.id=1 AND p.base_url=$3 AND p.connected)")
           .bind(w).bind(core).bind(ISSUER).fetch_one(self.connection()).await.map_err(db_error)?;
@@ -207,7 +393,7 @@ impl PgRead {
              LEFT JOIN imported m ON (m.target_wid,m.issuer,m.subject)=(i.target_wid,i.issuer,i.subject)
              WHERE i.wid=$1 AND i.target_wid<>$2 ORDER BY i.target_wid")
              .bind(w).bind(primary).fetch_all(self.connection()).await.map_err(db_error)?;
-        if self.signup_slot.is_some() && !rows.is_empty() {
+        if (self.signup_slot.is_some() || self.forward_owner.is_some()) && !rows.is_empty() {
             return Err(CoreError::Forbidden);
         }
         let mut accounts = BTreeMap::new();

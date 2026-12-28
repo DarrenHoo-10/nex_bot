@@ -1,7 +1,8 @@
 //! Offline import of closed SQLite backup copies. No SQL, row values,
 //! credential material or paths are retained in errors or progress reports.
-mod catalog;
+pub(crate) mod catalog;
 pub mod commands;
+pub(crate) mod forward;
 mod history;
 mod order;
 mod parents;
@@ -116,7 +117,7 @@ pub struct ObjectLookup {
 }
 
 impl Kind {
-    fn encrypted(self) -> bool {
+    pub(crate) fn encrypted(self) -> bool {
         matches!(
             self,
             Self::Ciphertext | Self::OptionalCiphertext | Self::OffloadableCiphertext { .. }
@@ -225,7 +226,7 @@ fn accept_all(_: RowView<'_>) -> Result<bool> {
 }
 
 impl Mapping {
-    pub(super) fn custom_filter(&self) -> bool {
+    pub(crate) fn custom_filter(&self) -> bool {
         !std::ptr::fn_addr_eq(self.filter, accept_all as fn(RowView<'_>) -> Result<bool>)
     }
     fn invalid_source(&self, c: &Column) -> Error {
@@ -267,10 +268,10 @@ impl Mapping {
             ..Self::copy(source, "", &[], &[])
         }
     }
-    fn omitted(&self) -> bool {
+    pub(crate) fn omitted(&self) -> bool {
         matches!(self.disposition, Disposition::Skip | Disposition::Rebuild)
     }
-    fn sequence_source(&self) -> Option<&'static str> {
+    pub(crate) fn sequence_source(&self) -> Option<&'static str> {
         self.sequence.or_else(|| {
             self.columns
                 .iter()
@@ -283,7 +284,7 @@ impl Mapping {
             .map(|name| self.index(name).map(|i| self.columns[i].target))
             .transpose()
     }
-    fn table(&self) -> Result<String> {
+    pub(crate) fn table(&self) -> Result<String> {
         let (schema, name) = self.target.split_once('.').unwrap_or(("app", self.target));
         if !matches!(schema, "app" | "control") {
             return Err(Error::Mapping);
@@ -299,7 +300,7 @@ impl Mapping {
     }
 }
 
-fn ident(name: &str) -> Result<()> {
+pub(crate) fn ident(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 63
         || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
@@ -307,6 +308,18 @@ fn ident(name: &str) -> Result<()> {
         return Err(Error::Mapping);
     }
     Ok(())
+}
+pub(crate) const fn max_legacy_version() -> i64 {
+    source::MAX_LEGACY_VERSION
+}
+pub(crate) fn legacy_migration_version(db: &rusqlite::Connection) -> Result<i64> {
+    source::migration_version(db)
+}
+pub(crate) fn mapping_inputs(mapping: &Mapping) -> Vec<&'static str> {
+    mapping.inputs()
+}
+pub(crate) fn history_owner(table: &str) -> Option<&'static str> {
+    history::owner(table)
 }
 fn quote(name: &str) -> String {
     format!("\"{name}\"")

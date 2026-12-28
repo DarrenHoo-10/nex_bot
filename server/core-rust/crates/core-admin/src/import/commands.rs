@@ -10,9 +10,11 @@ pub(crate) use contract::frozen_session_counts;
 #[cfg(all(test, windows))]
 pub(crate) use contract::load_installed_feishu;
 mod database;
+pub(crate) use database::check_forward_registry;
 pub use database::verify_control_role;
 mod evidence;
-mod mappings;
+pub(crate) mod forward;
+pub(crate) mod mappings;
 mod preparation;
 mod receipts;
 mod stock;
