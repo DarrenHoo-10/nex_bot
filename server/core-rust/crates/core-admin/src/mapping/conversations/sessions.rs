@@ -35,10 +35,21 @@ fn blocks(value: &Value) -> Result<Vec<Content>> {
             match string(v, "type")? {
                 "text" => Ok(part(v["text"].as_str().ok_or(Error::Invalid)?)),
                 // Only opaque attachment references can leave the conversion area.
-                "image" => Ok(Content::Media(core_wire::content::Media {
-                    attachment_ref: string(v, "attachmentRef")?.into(),
-                    mime: string(v, "mimeType")?.into(),
-                })),
+                // Legacy toolResult screenshots embedded inline base64 (`data` + `mimeType`)
+                // without an attachment_objects row; never emit raw bytes.
+                "image" => {
+                    let mime = string(v, "mimeType")?;
+                    if let Ok(attachment_ref) = string(v, "attachmentRef") {
+                        Ok(Content::Media(core_wire::content::Media {
+                            attachment_ref: attachment_ref.into(),
+                            mime: mime.into(),
+                        }))
+                    } else if v["data"].as_str().is_some_and(|s| !s.is_empty()) {
+                        Ok(part(""))
+                    } else {
+                        Err(Error::Invalid)
+                    }
+                }
                 _ => Err(Error::Invalid),
             }
         })
