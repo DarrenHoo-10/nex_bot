@@ -693,13 +693,46 @@ impl PgWrite {
             .map(|a| a.attempt_id)
             .or(job.proof)
             .ok_or(CoreError::StaleFence)?;
+        // Recovery and a late producer have different observations. Persist
+        // a distinct, scoped recovery fingerprint only after atomically proving
+        // non-delivery on the matching D25 reservation below.
+        let recovered_hash = unsent
+            .filter(|_| reply["notExecuted"] == true && job.operation["op"] == "bot-send")
+            .map(|(id, socket)| {
+                let op = &job.operation;
+                RequestHash::of(
+                    json!([
+                        "cli.bridge.not_sent",
+                        job.key.as_str(),
+                        token,
+                        id,
+                        socket,
+                        op["id"],
+                        op["toolCallId"],
+                        op["sessionKey"],
+                        op["dispatchId"],
+                        op["sentAt"],
+                        op["receipt"]["caller"],
+                        op["receipt"]["command"],
+                        op["receipt"]["request"]
+                    ])
+                    .to_string()
+                    .as_bytes(),
+                )
+            });
+        let hash = if recovered_pending {
+            recovered_hash.as_ref().ok_or(CoreError::Conflict)?
+        } else {
+            &hash
+        };
         // Keep the last receipt even after the envelope is deleted (terminal)
         // or the attempt ID is cleared (definitely unsent, back to ready).
-        let (state, current, replay, same) =
-            sqlx::query_as::<_, (String, Option<Uuid>, bool, bool)>(
+        let (state, current, replay, same, recovered) =
+            sqlx::query_as::<_, (String, Option<Uuid>, bool, bool, bool)>(
                 "SELECT o.state,o.attempt_id,
                 coalesce(r.attempt_id=$2 AND r.observation_id=$3,false),
-                coalesce(r.result_hash=$4,false)
+                coalesce(r.result_hash=$4,false),
+                coalesce(r.attempt_id=$2 AND r.result_hash=$6 AND o.claim_epoch=$7,false)
              FROM app.outbox o LEFT JOIN app.cli_team_result_receipts r USING(wid,effect_key)
              WHERE o.wid=app.current_wid() AND o.effect_key=$1 AND o.kind=$5 FOR UPDATE OF o",
             )
@@ -708,6 +741,8 @@ impl PgWrite {
             .bind(job.observation)
             .bind(hash.bytes().as_slice())
             .bind(TOPIC)
+            .bind(recovered_hash.as_ref().map(|h| h.bytes().as_slice()))
+            .bind(i64::try_from(self.fence().epoch()).map_err(|_| CoreError::StaleFence)?)
             .fetch_optional(self.connection())
             .await
             .map_err(db_error)?
@@ -721,6 +756,29 @@ impl PgWrite {
             } else {
                 Err(CoreError::Conflict)
             };
+        }
+        if let Some((id, _)) = unsent
+            && recovered
+            && !job.lookup()
+            && state == "failed"
+            && current == Some(token)
+        {
+            let confirmed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.cli_agent_ops d
+                JOIN app.bot_cli_tool_records t ON (t.wid,t.session_key)=(d.wid,d.session_key)
+                WHERE d.wid=app.current_wid() AND d.id=$1 AND d.status='failed' AND d.error_code='not_sent'
+                AND d.session_key=$2 AND t.tool_call_id=$3 AND t.sent_at=$4)")
+                .bind(id).bind(s(&job.operation,"sessionKey")).bind(s(&job.operation,"toolCallId"))
+                .bind(job.operation["sentAt"].as_i64()).fetch_one(self.connection()).await.map_err(db_error)?;
+            if !confirmed {
+                return Err(CoreError::StaleFence);
+            }
+            // A registration may have completed after the first G lookup.
+            // Make its pending compensation immediately eligible, even if the
+            // original producer dies before it can run the short revoke pass.
+            exec!(self,"UPDATE app.cli_bridge_images SET next_check=0
+                WHERE wid=app.current_wid() AND op_id=$1 AND effect_key=$2 AND attempt_id=$3 AND phase='revoke'",
+                id,job.key.as_str(),token);
+            return Ok(());
         }
         let expected = if job.attempt.is_some() {
             "sending"

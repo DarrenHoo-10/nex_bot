@@ -38,7 +38,7 @@ fn ticket(id: &str) -> String {
         .issue(id, now_ms())
 }
 
-async fn copies(h: &Harness) -> Vec<String> {
+pub(super) async fn copies(h: &Harness) -> Vec<String> {
     sqlx::query_scalar("SELECT id FROM app.cli_bridge_images WHERE wid=$1 ORDER BY id")
         .bind(h.job.wid())
         .fetch_all(&h.db.admin)
@@ -46,7 +46,12 @@ async fn copies(h: &Harness) -> Vec<String> {
         .unwrap()
 }
 
-async fn setup(h: &Harness, resources: Arc<LocalImages>, text: &str, ids: &[&str]) -> Operation {
+pub(super) async fn setup(
+    h: &Harness,
+    resources: Arc<LocalImages>,
+    text: &str,
+    ids: &[&str],
+) -> Operation {
     h.hub
         .bind_files(crate::domains::cli_sessions::Files::new(resources, &[7; 32]).unwrap())
         .unwrap();

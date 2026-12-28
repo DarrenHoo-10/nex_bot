@@ -10,17 +10,40 @@ impl PgWrite {
         op: &str,
         socket: Uuid,
         copies: &[(String, Image)],
+        producer_deadline: i64,
     ) -> Result<()> {
         let (effect, attempt) = work.bot_send_attempt()?;
         let boot = self.fence().owner_boot();
         let now = now_ms();
+        // This deadline belongs to one actual producer, receipt and outbox
+        // attempt. Neither a slow registration nor recovery can extend it.
+        let until: i64 = sqlx::query_scalar(
+            "SELECT least($5::bigint, r.deadline,
+                    floor(extract(epoch FROM o.claim_until)*1000)::bigint)
+                FROM app.cli_op_receipts r JOIN app.outbox o ON o.wid=r.wid
+                WHERE r.wid=app.current_wid() AND r.op_id=$1 AND r.socket=$2 AND r.reply IS NULL
+                AND o.effect_key=$3 AND o.attempt_id=$4 AND o.kind='cli.team'
+                AND o.state='sending' AND o.claim_until IS NOT NULL",
+        )
+        .bind(op)
+        .bind(socket)
+        .bind(effect)
+        .bind(attempt)
+        .bind(producer_deadline)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Conflict)?;
+        if until <= now {
+            return Err(CoreError::Timeout);
+        }
         for (source, image) in copies {
             self.cli_save_image(image).await?;
             sqlx::query("INSERT INTO app.cli_bridge_images
                 (wid,id,source_id,op_id,socket,owner_boot,effect_key,attempt_id,phase,next_check,expires_at)
                 VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,'registering',$8,$9)")
                 .bind(&image.id).bind(source).bind(op).bind(socket).bind(boot)
-                .bind(effect).bind(attempt).bind(now+60_000).bind(now+3_900_000)
+                .bind(effect).bind(attempt).bind(until).bind(now+3_900_000)
                 .execute(self.connection()).await.map_err(db_error)?;
         }
         Ok(())
@@ -92,10 +115,9 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
         sqlx::query_scalar(
-            "UPDATE app.cli_bridge_images SET next_check=$1+60000::bigint
-            WHERE wid=app.current_wid() AND id IN (SELECT id FROM app.cli_bridge_images
-            WHERE wid=app.current_wid() AND phase='revoke' AND next_check<=$1
-            AND ($2::text IS NULL OR op_id=$2) ORDER BY next_check,id LIMIT 5) RETURNING id",
+            "SELECT id FROM app.cli_bridge_images
+            WHERE wid=app.current_wid() AND phase='revoke' AND next_check<=$1 AND expires_at>$1
+            AND ($2::text IS NULL OR op_id=$2) ORDER BY next_check,id LIMIT 5",
         )
         .bind(now)
         .bind(op)
@@ -104,8 +126,22 @@ impl PgWrite {
         .map_err(db_error)
     }
 
-    pub async fn cli_finish_revocations(&mut self, ids: &[String]) -> Result<()> {
+    pub async fn cli_finish_revocations(
+        &mut self,
+        ids: &[String],
+        failed: &[String],
+    ) -> Result<()> {
         self.lock_workflow().await?;
+        // Selection alone is not an attempt. Advance only actual failed RPCs.
+        sqlx::query(
+            "UPDATE app.cli_bridge_images SET next_check=$2 WHERE wid=app.current_wid()
+           AND phase='revoke' AND id=ANY($1)",
+        )
+        .bind(failed)
+        .bind(now_ms() + 60_000)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         sqlx::query(
             "DELETE FROM app.cli_bridge_images WHERE wid=app.current_wid()
             AND phase='revoke' AND id=ANY($1)",

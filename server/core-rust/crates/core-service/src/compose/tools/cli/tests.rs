@@ -192,6 +192,7 @@ impl ConfirmedCliSender for MockCliSender {
 }
 
 mod bridge;
+mod recover_images;
 mod stock;
 use std::sync::atomic::Ordering;
 use stock::{Endpoints, StockFixture};
@@ -1616,6 +1617,7 @@ async fn cli_send_review_approve_and_interrupt_end_to_end() {
 struct LocalImages {
     edge: Option<(PgStore, WorkspaceContext)>,
     fail_on: usize,
+    before_register: Option<Arc<Barrier>>,
     stall_first: bool,
     revocations: Mutex<Vec<String>>,
     offline: std::sync::atomic::AtomicBool,
@@ -1635,6 +1637,11 @@ impl crate::domains::cli_sessions::Resources for LocalImages {
         let n = self.count.fetch_add(1, Ordering::SeqCst) + 1;
         let fail = self.fail.load(Ordering::SeqCst) || n == self.fail_on;
         Box::pin(async move {
+            if n == 1
+                && let Some(barrier) = &self.before_register
+            {
+                barrier.stop().await;
+            }
             if let Some((edge, auth)) = &self.edge {
                 use core_wire::internal::{RouteTarget, Target};
                 let fence = auth.claim(edge, c).await?;

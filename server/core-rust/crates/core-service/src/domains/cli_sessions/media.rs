@@ -511,35 +511,51 @@ impl Hub {
         // reserve the end of the same budget for acknowledging W tombstones.
         tokio::time::timeout_at(call.deadline, async {
             let mut tx = self.write_workflow(&self.0.job, &call).await?;
+            let fence = tx.fence().clone();
             let ids = tx.cli_bridge_revocations(op).await?;
             tx.commit().await?;
             if ids.is_empty() {
                 return Ok(());
             }
+            self.0.store.validate(&self.0.job, &fence).await?;
+            let revoked = self.0.store.revoked();
             let mut rpc = call.clone();
             rpc.deadline -= Duration::from_millis(100);
             let rpc = &rpc;
-            let replies = futures_util::future::join_all(ids.iter().map(|id| async move {
-                rpc.check()?;
-                tokio::time::timeout_at(
-                    rpc.deadline,
-                    files.resources.revoke_image(&self.0.job, hash(id), rpc),
+            let batch = futures_util::future::join_all(ids.iter().map(|id| async move {
+                rpc.check().ok()?;
+                Some(
+                    tokio::time::timeout_at(
+                        rpc.deadline,
+                        files.resources.revoke_image(&self.0.job, hash(id), rpc),
+                    )
+                    .await
+                    .unwrap_or(Err(CoreError::Timeout)),
                 )
-                .await
-                .map_err(|_| CoreError::Timeout)?
-            }))
-            .await;
+            }));
+            let replies = tokio::select! {
+                biased;
+                _=revoked.cancelled()=>return Err(CoreError::StaleFence),
+                res=batch=>res,
+            };
             let mut completed = Vec::new();
+            let mut failed = Vec::new();
             let mut result = Ok(());
             for (id, reply) in ids.into_iter().zip(replies) {
                 match reply {
-                    Ok(()) => completed.push(id),
-                    Err(e) => result = Err(e),
+                    Some(Ok(())) => completed.push(id),
+                    None => result = Err(CoreError::Timeout),
+                    Some(Err(CoreError::StaleFence)) => return Err(CoreError::StaleFence),
+                    Some(Err(CoreError::MissingService)) => result = Err(CoreError::MissingService),
+                    Some(Err(e)) => {
+                        failed.push(id);
+                        result = Err(e)
+                    }
                 }
             }
-            if !completed.is_empty() {
-                let mut tx = self.write_workflow(&self.0.job, &call).await?;
-                tx.cli_finish_revocations(&completed).await?;
+            if !completed.is_empty() || !failed.is_empty() {
+                let mut tx = self.0.store.write(&self.0.job, &fence).await?;
+                tx.cli_finish_revocations(&completed, &failed).await?;
                 tx.commit().await?;
             }
             result
@@ -549,6 +565,23 @@ impl Hub {
     }
 
     pub(crate) async fn register_images(&self, args: &Value) -> Result<()> {
+        self.register_routes(args, None).await
+    }
+
+    pub(crate) async fn register_producer_images(
+        &self,
+        args: &Value,
+        call: &Call,
+        fence: &core_domain::access::WriteFence,
+    ) -> Result<()> {
+        self.register_routes(args, Some((call, fence))).await
+    }
+
+    async fn register_routes(
+        &self,
+        args: &Value,
+        producer: Option<(&Call, &core_domain::access::WriteFence)>,
+    ) -> Result<()> {
         let Some(text) = args["text"]
             .as_str()
             .filter(|s| s.contains("/api/cli-agents/images/") && s.contains("?ticket="))
@@ -578,9 +611,21 @@ impl Hub {
             if expires <= now_ms() {
                 return Err(CoreError::Forbidden);
             }
-            f.resources
-                .register(&self.0.job, "cli_image", hash(id), expires, &self.call())
-                .await?;
+            let mut rpc = self.call();
+            if let Some((call, fence)) = producer {
+                call.check()?;
+                self.0.store.validate(&self.0.job, fence).await?;
+                rpc.deadline = rpc.deadline.min(call.deadline);
+                rpc.cancel = call.cancel.child_token();
+            }
+            rpc.check()?;
+            tokio::time::timeout_at(
+                rpc.deadline,
+                f.resources
+                    .register(&self.0.job, "cli_image", hash(id), expires, &rpc),
+            )
+            .await
+            .map_err(|_| CoreError::Timeout)??;
         }
         if first_expiry <= now_ms() {
             return Err(CoreError::Forbidden);

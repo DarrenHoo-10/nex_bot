@@ -741,6 +741,7 @@ async fn prepare_delivery(
     key: &str,
     work: &core_store::domains::teams::Work,
     copies: &[(String, core_store::domains::cli_sessions::Image)],
+    call: &Call,
 ) -> Result<PreparedDelivery> {
     let send = work.operation["op"] == "bot-send";
     let (device, _) = session_key(key).ok_or(CoreError::Invalid)?;
@@ -786,7 +787,14 @@ async fn prepare_delivery(
                 message: "".into(),
             })?;
         if !copies.is_empty() {
-            tx.cli_stage_bridge(work, &claimed.id, link.socket, copies)
+            call.check()?;
+            let remaining = call
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            let until = core_domain::domains::sync_push::now_ms()
+                .saturating_add(i64::try_from(remaining).map_err(|_| CoreError::Invalid)?);
+            tx.cli_stage_bridge(work, &claimed.id, link.socket, copies, until)
                 .await?;
         }
         services
@@ -903,6 +911,7 @@ async fn deliver_bot_effect(
         scope.session,
         &work,
         prompt.map_or(&[], |(media, _, _)| media.copies.as_slice()),
+        call,
     )
     .await;
     let prepared = match tx.end_item(prepared).await? {
@@ -925,8 +934,10 @@ async fn deliver_bot_effect(
     tx.commit().await?;
     // Neither ticket registration nor a visibility check dispatches a frame.
     // Treat any failure here as definitive producer evidence of non-delivery.
+    let revoked = services.store.revoked();
     let publish = tokio::select! {
         biased;
+        _=revoked.cancelled()=>return Err(CoreError::StaleFence),
         _=call.cancel.cancelled()=>Err(CoreError::Busy),
         _=tokio::time::sleep_until(call.deadline)=>Err(CoreError::Timeout),
         result=async {
@@ -934,7 +945,8 @@ async fn deliver_bot_effect(
                 if !media.ids.is_empty() || !media.existing.is_empty(){
                   for registered in [false,true] {
                     if registered {
-                        services.hub.register_images(&prepared.frame["args"]).await?;
+                        services.hub.register_producer_images(&prepared.frame["args"],call,&fence).await?;
+                        services.store.validate(&services.job,&fence).await?;
                     }
                     let proof=super::finance_proof(services,op,call).await?;
                     let mut tx=services.store.write(&services.job,&fence).await?;
@@ -944,6 +956,8 @@ async fn deliver_bot_effect(
                     media.check(&mut tx,info,scope.session).await?;
                     if registered {
                         tx.cli_arm_bridge(&prepared.id,prepared.socket,&media.copies).await?;
+                        let original=call.clone();
+                        tx.check_before_commit(std::sync::Arc::new(move || original.check()));
                     }
                     tx.commit().await?;
                   }
@@ -952,6 +966,11 @@ async fn deliver_bot_effect(
             Ok(())
         }=>result,
     };
+    // Losing actual W authority must never become a producer rejection.
+    // In particular do not start a follow-up RPC or acquire a new fence.
+    if prompt.is_some_and(|(media, _, _)| !media.copies.is_empty() || !media.existing.is_empty()) {
+        services.store.validate(&services.job, &fence).await?;
+    }
     let outcome = match publish {
         Err(e) => ConfirmedOutcome::PreSendFailed(e),
         Ok(()) => {
