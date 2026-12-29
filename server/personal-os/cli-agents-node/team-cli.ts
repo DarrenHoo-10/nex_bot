@@ -119,6 +119,10 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_secret_delete",
   "nex_todo_list",
   "nex_todo_show",
+  "nex_todo_create",
+  "nex_todo_update",
+  "nex_todo_done",
+  "nex_todo_delete",
   "nex_linux_command",
   "nex_find",
   "nex_memory_save",
@@ -157,7 +161,7 @@ export function leadInstruction(mode: CliTeamDispatchMode): string {
 }
 
 const NEX_TODO_INSTRUCTION =
-  "读取用户 NexBot 待办可运行 `nex todo list` / `nex todo show <id>`（或调用 `nex_todo_list` / `nex_todo_show`）。" +
+  "读写用户 NexBot 待办可运行 `nex todo list` / `show <id>` / `create` / `update <id>` / `done <id>` / `delete <id>`（或调用 `nex_todo_list` / `nex_todo_show` / `nex_todo_create` / `nex_todo_update` / `nex_todo_done` / `nex_todo_delete`；删除操作会弹审批确认）。" +
   "把 Linux 服务器接入 NexBot：运行 `nex linux command`（或调用 `nex_linux_command`）取一次性安装命令，再用 `ssh <主机> '<命令>'` 在服务器上执行。" +
   "查以前的事用 `nex find <问题>`，看正文用 `nex find --open <标识>`，核对原话用 `nex find --source <标识>`（或 `nex_find`）。" +
   "读写项目与工作区记忆用 `nex memory save|delete|list|status`（或 `nex_memory_save` / `nex_memory_delete` / `nex_memory_list` / `nex_memory_status`）。改正已有记忆用 `nex memory save <标识> --text <新内容>`；当前用户明确纠正记忆时加 `--supersede`，保留取代关系；`delete` 和 `delete --purge` 都要等用户确认卡通过；" +
@@ -756,7 +760,7 @@ function usage() {
     "更换审查者: nex decide <实现者> extend --assignment <编号> --review <agent> [--review-model <模型>] [--review-effort <强度>]，每个关卡最多 extend 两次",
     "审查汇报:   nex report [--assignment <指派编号>] [--verdict pass|fail] --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
-    "待办命令:   todo list | show",
+    "待办命令:   todo list | show | create | update | done | delete",
     "查找事项:   find <问题> | find --open <标识> | find --source <标识> [--json]",
     "记忆命令:   memory save | delete [--purge] | list | status | embed",
     "知识库命令: kb list | toc | read | search | create-book | create | update | delete | links",
@@ -770,6 +774,10 @@ function todoUsage() {
     "用法: nex todo <子命令> [选项]",
     "  list [关键词] [--status <open|all|todo|running|review|done>] [--owner <me|botId|名称>] [--date <YYYY-MM-DD|today|overdue|undated>] [--limit <n>] [--json]",
     "  show <id> [--json]",
+    "  create --title <标题> [--description <描述>|--file <正文文件>] [--priority <高|普通|低>] [--date <YYYY-MM-DD|today|undated>] [--owner <me|botId|名称>] [--status <todo|running|review|done>] [--json]",
+    "  update <id> [--title <标题>] [--description <描述>|--file <正文文件>] [--priority <高|普通|低>] [--date <YYYY-MM-DD|today|undated>] [--owner <me|botId|名称>] [--status <todo|running|review|done>] [--version <v>] [--json]",
+    "  done <id> [--version <v>] [--json]",
+    "  delete <id> [--version <v>] [--json]  (删除将弹 NexBot 审批卡)",
   ].join("\\n");
 }
 
@@ -1589,12 +1597,61 @@ async function runTodoCli(rawArgv) {
     }
   } else if (parsedTodo.sub === "show") {
     if (!positional[0]) throw new Error("用法: nex todo show <id>");
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
     args.todoId = positional[0];
+  } else if (parsedTodo.sub === "create") {
+    if (positional.length > 0) throw new Error("多余的位置参数：" + positional.join(" "));
+    if (flags.title === undefined || !flags.title.trim()) {
+      throw new Error("缺少待办标题，用法: nex todo create --title <标题> [--description <描述>|--file <正文文件>] [--priority 高|普通|低] [--date <YYYY-MM-DD>|today|undated] [--owner me|<助手名或ID>] [--status todo|running|review|done]");
+    }
+    args.title = flags.title;
+    if (flags.file !== undefined) args.description = readUtf8File(flags.file, "--file", 200 * 1024);
+    else if (flags.description !== undefined) args.description = flags.description;
+    if (flags.priority !== undefined) args.priority = flags.priority;
+    if (flags.date !== undefined) args.date = flags.date;
+    if (flags.owner !== undefined) args.owner = flags.owner;
+    if (flags.status !== undefined) args.status = flags.status;
+  } else if (parsedTodo.sub === "update") {
+    if (!positional[0]) throw new Error("用法: nex todo update <id> [--title <标题>] [--description <描述>|--file <正文文件>] [--priority 高|普通|低] [--date <YYYY-MM-DD>|today|undated] [--owner me|<助手名或ID>] [--status todo|running|review|done] [--version <v>]");
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    args.todoId = positional[0];
+    if (flags.title !== undefined) args.title = flags.title;
+    if (flags.file !== undefined) args.description = readUtf8File(flags.file, "--file", 200 * 1024);
+    else if (flags.description !== undefined) args.description = flags.description;
+    if (flags.priority !== undefined) args.priority = flags.priority;
+    if (flags.date !== undefined) args.date = flags.date;
+    if (flags.owner !== undefined) args.owner = flags.owner;
+    if (flags.status !== undefined) args.status = flags.status;
+    if (flags.version !== undefined) args.expectedVersion = Number(flags.version);
+    const hasChanges =
+      args.title !== undefined ||
+      args.description !== undefined ||
+      args.priority !== undefined ||
+      args.date !== undefined ||
+      args.owner !== undefined ||
+      args.status !== undefined;
+    if (!hasChanges) {
+      throw new Error("请至少指定一个要修改的字段（--title / --description / --file / --priority / --date / --owner / --status）");
+    }
+  } else if (parsedTodo.sub === "done") {
+    if (!positional[0]) throw new Error("用法: nex todo done <id> [--version <v>]");
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    args.todoId = positional[0];
+    if (flags.version !== undefined) args.expectedVersion = Number(flags.version);
+  } else if (parsedTodo.sub === "delete") {
+    if (!positional[0]) throw new Error("用法: nex todo delete <id> [--version <v>]");
+    if (positional.length > 1) throw new Error("多余的位置参数：" + positional.slice(1).join(" "));
+    args.todoId = positional[0];
+    if (flags.version !== undefined) args.expectedVersion = Number(flags.version);
   } else {
     throw new Error(\`未知的待办子命令: \${String(parsedTodo.sub)}\\n\` + todoUsage());
   }
 
-  const reply = await sendTodoRequest(parsedTodo.sub, args);
+  const reply = await sendTodoRequest(
+    parsedTodo.sub,
+    args,
+    parsedTodo.sub === "delete" ? SECRET_WAIT_TIMEOUT_MS : TIMEOUT_MS,
+  );
   const ok = Boolean(reply && reply.ok);
   if (json) process.stdout.write(JSON.stringify(reply, null, 2) + "\\n");
   else if (ok) {
@@ -2370,6 +2427,60 @@ const TOOLS = [
     },
   },
   {
+    name: "nex_todo_create", kind: "todo", command: "create", description: "新建一条 NexBot 待办（未传日期默认当天，优先级默认普通，状态默认 todo，负责人默认 me）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "待办标题（必填，最多 120 字）" },
+        description: { type: "string", description: "待办详情/备注（最多 4000 字）" },
+        priority: { type: "string", enum: ["高", "普通", "低"], description: "优先级，默认普通" },
+        date: { type: "string", description: "截止日期：YYYY-MM-DD、today 或 undated（省略默认当天）" },
+        owner: { type: "string", description: "负责人：me（默认）或助手 ID/名称" },
+        status: { type: "string", enum: ["todo", "running", "review", "done"], description: "状态，默认 todo" },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "nex_todo_update", kind: "todo", command: "update", description: "更新一条已有的 NexBot 待办（至少传一个修改字段）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        todoId: { type: "string", description: "待办 ID" },
+        title: { type: "string", description: "新标题（最多 120 字）" },
+        description: { type: "string", description: "新详情/备注（最多 4000 字）" },
+        priority: { type: "string", enum: ["高", "普通", "低"], description: "新优先级" },
+        date: { type: "string", description: "新截止日期：YYYY-MM-DD、today 或 undated" },
+        owner: { type: "string", description: "新负责人：me 或助手 ID/名称" },
+        status: { type: "string", enum: ["todo", "running", "review", "done"], description: "新状态" },
+        expectedVersion: { type: "integer", description: "可选版本号校验" },
+      },
+      required: ["todoId"],
+    },
+  },
+  {
+    name: "nex_todo_done", kind: "todo", command: "done", description: "快捷将指定 NexBot 待办标记为已完成（若已完成则幂等返回成功）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        todoId: { type: "string", description: "待办 ID" },
+        expectedVersion: { type: "integer", description: "可选版本号校验" },
+      },
+      required: ["todoId"],
+    },
+  },
+  {
+    name: "nex_todo_delete", kind: "todo", command: "delete", description: "删除指定 NexBot 待办（会向用户发送 NexBot 审批确认卡）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        todoId: { type: "string", description: "待办 ID" },
+        expectedVersion: { type: "integer", description: "可选版本号校验" },
+      },
+      required: ["todoId"],
+    },
+  },
+  {
     name: "nex_linux_command", kind: "todo", command: "linux.command", description: "生成把一台 Linux 服务器接入 NexBot 的一次性安装命令（10 分钟内有效，只能用一次）；拿到后用 ssh <主机> '<命令>' 在服务器上执行。",
     inputSchema: { type: "object", properties: {} },
   },
@@ -2753,7 +2864,7 @@ async function invokeTool(tool, rawArgs, meta = null) {
   const route = kind === "secret" ? "/secret" : kind === "todo" ? "/todo" : kind === "memory" ? "/memory" : kind === "kb" ? "/kb" : "/team";
   const isStageableTeam = kind === "team" && !caller && TEAM_STAGEABLE_COMMANDS.has(wireCommand) && !(wireCommand === "send" && args && (args.mode === "steer" || args.steer === true));
   const isCrossDeviceStart = kind === "team" && wireCommand === "start" && args && (args.device !== undefined || (typeof args.in === "string" && args.in !== "here" && args.in !== "worktree"));
-  const timeoutMs = (kind === "secret" && (wireCommand === "delete" || (wireCommand === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb") && (wireCommand === "delete" || wireCommand === "forget"))
+  const timeoutMs = (kind === "secret" && (wireCommand === "delete" || (wireCommand === "request" && args.wait === true))) || ((kind === "memory" || kind === "kb" || kind === "todo") && (wireCommand === "delete" || wireCommand === "forget"))
     ? 560_000
     : kind === "team" && wireCommand === "wake"
       ? WAKE_TIMEOUT_MS
@@ -2803,7 +2914,8 @@ async function invokeTool(tool, rawArgs, meta = null) {
         }
       }
       if (msg.startsWith("UNCERTAIN_")) {
-        if (kind === "todo") return { ok: false, requestId, error: "读取待办超时或连接中断，请重试。" };
+        if (kind === "todo" && (wireCommand === "list" || wireCommand === "show")) return { ok: false, requestId, error: "读取待办超时或连接中断，请重试。" };
+        if (kind === "todo") return { ok: false, status: "unknown", uncertain: true, requestId, error: \`待办操作结果未知（requestId: \${requestId}），可能已送达服务端，请调用 nex_todo_list 核对，不要盲目重试。\` };
         return {
           ok: false,
           status: "unknown",
