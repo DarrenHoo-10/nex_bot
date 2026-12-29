@@ -4,6 +4,7 @@ use super::{directory::valid_digest, *};
 use sqlx::{Row, postgres::PgRow};
 
 pub mod cutover;
+mod profile;
 mod resources;
 mod sessions;
 pub use resources::ResolvedAccountResource;
