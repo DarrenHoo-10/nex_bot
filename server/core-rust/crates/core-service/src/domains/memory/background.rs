@@ -386,10 +386,13 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
             },
     ))
 }
-pub const JOBS: &[jobs::Job] = &[jobs::Job {
-    name: "memory.due",
-    owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Due,
-    stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
-    run: |run| Box::pin(pump(run)),
-}];
+pub const JOBS: &[jobs::Job] = &[
+    jobs::Job {
+        name: "memory.due",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Due,
+        stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        run: |run| Box::pin(pump(run)),
+    },
+    health::JOB,
+];

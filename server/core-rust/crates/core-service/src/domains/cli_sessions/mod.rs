@@ -1119,6 +1119,8 @@ pub const QUEUE_JOBS: &[jobs::Job] = JOBS.split_at(5).1;
 pub const TRANSLATION_JOBS: &[jobs::Job] = JOBS.split_at(1).1.split_at(1).0;
 /// Next-step suggestion worker (only enabled when Assistance is bound).
 pub const NEXT_STEP_JOBS: &[jobs::Job] = JOBS.split_at(2).1.split_at(1).0;
+/// Supervision automation worker (only enabled when Assistance proves PG write lease).
+pub const SUPERVISION_JOBS: &[jobs::Job] = JOBS.split_at(3).1.split_at(1).0;
 /// Fork receipt reconciliation worker (only enabled when Assistance + D07 are bound).
 pub const FORK_JOBS: &[jobs::Job] = JOBS.split_at(4).1.split_at(1).0;
 pub const JOBS: &[jobs::Job] = &[

@@ -375,7 +375,10 @@ impl bots::Links<PgWrite> for Links {
                     tx.lock_inbox(bot).await?;
                     ("bot.bootstrap", json!({}))
                 }
-                bots::Update::ProfileChanged => ("bot.profile", json!({})),
+                bots::Update::ProfileChanged => {
+                    tx.feishu_queue_profile(bot).await?;
+                    ("bot.profile", json!({}))
+                }
                 bots::Update::Archive => {
                     self.runtime
                         .get()

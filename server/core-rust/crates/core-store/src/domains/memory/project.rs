@@ -15,12 +15,17 @@ fn normalize_path(raw: &str) -> String {
     }
     path
 }
-struct ProjectMap {
+pub(super) struct ProjectMap {
     roots: HashMap<(String, String), String>,
     aliases: HashMap<String, String>,
 }
 impl ProjectMap {
-    fn resolve(&self, cwd: &str, root: Option<&str>, device: Option<&str>) -> Option<String> {
+    pub(super) fn resolve(
+        &self,
+        cwd: &str,
+        root: Option<&str>,
+        device: Option<&str>,
+    ) -> Option<String> {
         let clean = normalize_path(cwd);
         let path = root
             .filter(|s| !s.is_empty())
@@ -39,7 +44,7 @@ impl ProjectMap {
     }
 }
 impl<M: Send> PgTx<M> {
-    async fn project_map(&mut self) -> Result<ProjectMap> {
+    pub(super) async fn project_map(&mut self) -> Result<ProjectMap> {
         let aliases = sqlx::query_as::<_, (String, String)>(
             "SELECT project_key,target FROM app.matter_aliases WHERE wid=app.current_wid()",
         )
