@@ -27,7 +27,8 @@ impl CallbackSink for Gateway {
                         .state,
                 )?;
             }
-            tx.apply_callback(target, r).await?;
+            tx.apply_indexed_callback(target, r, &self.bindings.index_key)
+                .await?;
             tx.commit().await.map(|_| ())
         })
     }
