@@ -179,8 +179,8 @@ async fn shared_guards_allow_coexisting_account_and_reject_residue_shadow_edge_a
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO app.users(wid, id, display_name, status, created_at, version)
-             VALUES($1, 'local-owner', 'Account A', 'active', 1, 1)",
+            "INSERT INTO app.users(wid, id, status)
+             VALUES($1, 'local-owner', 'active')",
         )
         .bind(account_a_wid)
         .execute(&mut *seed_a)
@@ -350,8 +350,8 @@ async fn shared_guards_allow_coexisting_account_and_reject_residue_shadow_edge_a
             .await
             .unwrap();
         sqlx::query(
-            "INSERT INTO app.users(wid, id, display_name, status, created_at, version)
-             VALUES($1, 'local-owner', 'Stray B', 'active', 1, 1)",
+            "INSERT INTO app.users(wid, id, status)
+             VALUES($1, 'local-owner', 'active')",
         )
         .bind(account_b_wid)
         .execute(&mut *stray_tx)
