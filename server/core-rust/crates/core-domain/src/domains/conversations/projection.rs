@@ -143,7 +143,7 @@ fn card(
     Some(item)
 }
 
-fn from_search_hit(hit: &Value) -> Option<Value> {
+fn from_search_hit(hit: &Value) -> Option<(Option<String>, Value)> {
     let reference = words(&hit["ref"]);
     let source = words(&hit["source"]);
     let body = if !words(&hit["conclusion"]).is_empty() {
@@ -153,6 +153,9 @@ fn from_search_hit(hit: &Value) -> Option<Value> {
     };
     let at = positive_ms(&hit["updatedAt"]).or_else(|| parse_date_ms(&hit["date"]));
     if reference.starts_with("episode:") || source == "对话档案" {
+        let dedup = reference
+            .starts_with("episode:")
+            .then(|| format!("episode|{reference}"));
         return card(
             "episode",
             &hit["title"],
@@ -160,14 +163,20 @@ fn from_search_hit(hit: &Value) -> Option<Value> {
             non_empty(source).unwrap_or("对话档案"),
             None,
             at,
-        );
+        )
+        .map(|item| (dedup, item));
     }
     if source == "笔记" {
-        return card("memory", &hit["title"], body, "笔记", None, at);
+        let dedup = reference
+            .strip_prefix("memory:")
+            .or_else(|| reference.strip_prefix("note:"))
+            .filter(|s| !s.is_empty())
+            .map(|id| format!("memory|note:{id}"));
+        return card("memory", &hit["title"], body, "笔记", None, at).map(|item| (dedup, item));
     }
     if source.ends_with("的记忆") || source == "助手记忆" {
         let target = reference.starts_with("memory:").then_some(reference);
-        return card("memory", &hit["title"], body, source, target, at);
+        return card("memory", &hit["title"], body, source, target, at).map(|item| (None, item));
     }
     let doc_target = reference
         .strip_prefix("memory:")
@@ -180,6 +189,7 @@ fn from_search_hit(hit: &Value) -> Option<Value> {
         doc_target.as_deref(),
         at,
     )
+    .map(|item| (None, item))
 }
 
 fn objects(value: &Value) -> impl Iterator<Item = &Value> {
@@ -190,7 +200,7 @@ fn objects(value: &Value) -> impl Iterator<Item = &Value> {
         .filter(|entry| entry.is_object())
 }
 
-fn references_from_call(call: &Value, since: i64) -> Vec<Value> {
+fn references_from_call(call: &Value, since: i64) -> Vec<(Option<String>, Value)> {
     static WEB_HEADING: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?m)^\s{0,3}#{1,2}\s+(.+)$").expect("constant"));
     if call["status"] != "succeeded" {
@@ -209,6 +219,13 @@ fn references_from_call(call: &Value, since: i64) -> Vec<Value> {
                     out.push(item);
                 }
             }
+            if let Some(project) = result.get("project").filter(|v| v.is_object()) {
+                for hit in objects(&project["items"]) {
+                    if let Some(item) = from_search_hit(hit) {
+                        out.push(item);
+                    }
+                }
+            }
             if let Some(semantic) = result.get("semantic").filter(|v| v.is_object()) {
                 for fact in objects(&semantic["facts"]) {
                     let target = memory_item(&fact["ref"]);
@@ -220,14 +237,16 @@ fn references_from_call(call: &Value, since: i64) -> Vec<Value> {
                         target.as_deref(),
                         positive_ms(&fact["updatedAt"]),
                     ) {
-                        out.push(item);
+                        out.push((None, item));
                     }
                 }
             }
             for doc in objects(&result["documents"]) {
                 let doc_source = words(&doc["source"]);
                 let item = if doc_source == "笔记" {
+                    let dedup = id_string(&doc["id"]).map(|id| format!("memory|note:{id}"));
                     card("memory", &doc["title"], &doc["content"], "笔记", None, None)
+                        .map(|item| (dedup, item))
                 } else {
                     let target = id_string(&doc["id"]).map(|id| format!("document:{id}"));
                     card(
@@ -238,6 +257,7 @@ fn references_from_call(call: &Value, since: i64) -> Vec<Value> {
                         target.as_deref(),
                         None,
                     )
+                    .map(|item| (None, item))
                 };
                 if let Some(item) = item {
                     out.push(item);
@@ -252,7 +272,7 @@ fn references_from_call(call: &Value, since: i64) -> Vec<Value> {
                     None,
                     positive_ms(&episode["endedAt"]),
                 ) {
-                    out.push(item);
+                    out.push((None, item));
                 }
             }
             // What was said in this very turn is the question, not material.
@@ -274,67 +294,92 @@ fn references_from_call(call: &Value, since: i64) -> Vec<Value> {
                     None,
                     created_at,
                 ) {
-                    out.push(item);
+                    out.push((None, item));
                 }
             }
         }
         "memory.read" | "memory.open" => {
-            let document_id = non_empty(words(&result["id"]))
+            let reference = non_empty(words(&result["ref"]))
+                .or_else(|| non_empty(words(&args["ref"])))
+                .unwrap_or("");
+            let item_id = non_empty(words(&result["documentId"]))
+                .or_else(|| non_empty(words(&result["id"])))
                 .or_else(|| non_empty(words(&args["documentId"])))
                 .or_else(|| {
-                    non_empty(words(&args["ref"])).map(|r| {
-                        r.strip_prefix("memory:")
-                            .or_else(|| r.strip_prefix("personal:"))
-                            .unwrap_or(r)
-                    })
+                    let id = reference
+                        .strip_prefix("memory:")
+                        .or_else(|| reference.strip_prefix("personal:"))
+                        .or_else(|| reference.strip_prefix("note:"))
+                        .or_else(|| reference.strip_prefix("episode:"))
+                        .unwrap_or(reference);
+                    non_empty(id)
                 });
-            let reference = words(&result["ref"]);
             let source = words(&result["source"]);
             let kind = words(&result["kind"]);
-            let item =
-                if reference.starts_with("episode:") || source == "对话档案" || kind == "episode"
-                {
-                    let at = positive_ms(&result["endedAt"])
-                        .or_else(|| positive_ms(&result["updatedAt"]));
-                    card(
-                        "episode",
-                        &result["title"],
-                        &result["content"],
-                        non_empty(source).unwrap_or("对话档案"),
-                        None,
-                        at,
-                    )
-                } else if source == "笔记" || kind == "note" {
-                    card(
-                        "memory",
-                        &result["title"],
-                        &result["content"],
-                        "笔记",
-                        None,
-                        positive_ms(&result["updatedAt"]),
-                    )
-                } else if source.ends_with("的记忆") || source == "助手记忆" || kind == "memory"
-                {
-                    let target = document_id.map(|id| format!("memory:{id}"));
-                    card(
-                        "memory",
-                        &result["title"],
-                        &result["content"],
-                        non_empty(source).unwrap_or("助手记忆"),
-                        target.as_deref(),
-                        positive_ms(&result["updatedAt"]),
-                    )
-                } else {
-                    let target = document_id.map(|id| format!("document:{id}"));
-                    card(
-                        "document",
-                        &result["title"],
-                        &result["content"],
-                        "知识库",
-                        target.as_deref(),
-                        None,
-                    )
-                };
+            let has_document_marker = non_empty(words(&result["documentId"])).is_some()
+                || non_empty(words(&args["documentId"])).is_some()
+                || non_empty(words(&result["accessLevel"])).is_some()
+                || non_empty(words(&result["access_level"])).is_some();
+            let is_episode =
+                reference.starts_with("episode:") || source == "对话档案" || kind == "episode";
+            let is_note = source == "笔记"
+                || kind == "note"
+                || (source.is_empty()
+                    && !has_document_marker
+                    && !result["refs"].is_array()
+                    && (result.get("projectKey").is_some()
+                        || (non_empty(words(&result["scope"])).is_some() && !kind.is_empty())));
+            let is_assistant_memory = source.ends_with("的记忆")
+                || source == "助手记忆"
+                || kind == "memory"
+                || (source.is_empty() && !has_document_marker && result["refs"].is_array());
+            let item = if is_episode {
+                let at =
+                    positive_ms(&result["endedAt"]).or_else(|| positive_ms(&result["updatedAt"]));
+                let dedup = item_id.map(|id| format!("episode|episode:{id}"));
+                card(
+                    "episode",
+                    &result["title"],
+                    &result["content"],
+                    non_empty(source).unwrap_or("对话档案"),
+                    None,
+                    at,
+                )
+                .map(|item| (dedup, item))
+            } else if is_note {
+                let dedup = item_id.map(|id| format!("memory|note:{id}"));
+                card(
+                    "memory",
+                    &result["title"],
+                    &result["content"],
+                    "笔记",
+                    None,
+                    positive_ms(&result["updatedAt"]),
+                )
+                .map(|item| (dedup, item))
+            } else if is_assistant_memory {
+                let target = item_id.map(|id| format!("memory:{id}"));
+                card(
+                    "memory",
+                    &result["title"],
+                    &result["content"],
+                    non_empty(source).unwrap_or("助手记忆"),
+                    target.as_deref(),
+                    positive_ms(&result["updatedAt"]),
+                )
+                .map(|item| (None, item))
+            } else {
+                let target = item_id.map(|id| format!("document:{id}"));
+                card(
+                    "document",
+                    &result["title"],
+                    &result["content"],
+                    non_empty(source).unwrap_or("知识库"),
+                    target.as_deref(),
+                    None,
+                )
+                .map(|item| (None, item))
+            };
             if let Some(item) = item {
                 out.push(item);
             }
@@ -351,7 +396,7 @@ fn references_from_call(call: &Value, since: i64) -> Vec<Value> {
                 target.as_deref(),
                 None,
             ) {
-                out.push(item);
+                out.push((None, item));
             }
         }
         "web.fetch" => {
@@ -370,7 +415,7 @@ fn references_from_call(call: &Value, since: i64) -> Vec<Value> {
             let source = non_empty(&site).unwrap_or("网页");
             let target = (url.starts_with("http://") || url.starts_with("https://")).then_some(url);
             if let Some(item) = card("web", &json!(title), &result["text"], source, target, None) {
-                out.push(item);
+                out.push((None, item));
             }
         }
         _ => {}
@@ -384,16 +429,16 @@ pub fn references(calls: &[Value], since: i64) -> Option<Value> {
     let mut seen = HashSet::new();
     let mut items = Vec::new();
     for call in calls {
-        for item in references_from_call(call, since) {
+        for (dedup_key, item) in references_from_call(call, since) {
             let kind = words(&item["kind"]);
-            let key = match non_empty(words(&item["target"])) {
+            let key = dedup_key.unwrap_or_else(|| match non_empty(words(&item["target"])) {
                 Some(target) => format!("{kind}|{target}"),
                 None => format!(
                     "{kind}|{}|{}",
                     words(&item["title"]),
                     words(&item["excerpt"])
                 ),
-            };
+            });
             if seen.insert(key) {
                 items.push(item);
             }
@@ -881,6 +926,306 @@ mod reference_tests {
                 (Some("message"), Some("你说过"), Some("聊天记录"), None),
                 (Some("memory"), Some("补充笔记"), Some("笔记"), None),
                 (Some("episode"), Some("另一段复盘"), Some("对话档案"), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn cards_real_memory_open_receipts_with_and_without_source_without_duplicate_count() {
+        let refs = references(
+            &[
+                call(
+                    "memory.find",
+                    json!({
+                        "hits": [
+                            { "ref": "memory:m1", "title": "沟通偏好", "date": "2026-12-24", "source": "助手记忆", "conclusion": "回复保持简短。" },
+                            { "ref": "memory:n1", "title": "发版笔记", "date": "2026-12-24", "source": "笔记", "conclusion": "优先使用 release 分支。" },
+                            { "ref": "memory:d1", "title": "架构手册", "date": "2026-12-24", "source": "文档", "conclusion": "Core 只监听回环地址。" },
+                            { "ref": "episode:e1", "title": "上周复盘", "date": "2026-12-23", "source": "对话档案", "conclusion": "决定拆成两步上线。" }
+                        ],
+                        "messages": [],
+                        "hint": "用 memory.open(ref) 打开正文，memory.source(ref) 查看原文。"
+                    }),
+                    json!({ "query": "发布" }),
+                    "succeeded",
+                ),
+                // Legacy memory.open receipts (no `source` field, business `kind` values)
+                call(
+                    "memory.open",
+                    json!({
+                        "id": "m1",
+                        "ref": "memory:m1",
+                        "kind": "fact",
+                        "title": "沟通偏好",
+                        "content": "回复保持简短，先给结论再展开细节。",
+                        "version": 1,
+                        "updatedAt": 10,
+                        "refs": ["message:msg1"]
+                    }),
+                    json!({ "ref": "memory:m1" }),
+                    "succeeded",
+                ),
+                call(
+                    "memory.open",
+                    json!({
+                        "id": "n1",
+                        "ref": "memory:n1",
+                        "kind": "decision",
+                        "scope": "workspace",
+                        "projectKey": null,
+                        "title": "发版笔记",
+                        "content": "优先使用 release 分支。\n上线前先完成静态检查。",
+                        "version": 1,
+                        "updatedAt": 12
+                    }),
+                    json!({ "ref": "memory:n1" }),
+                    "succeeded",
+                ),
+                call(
+                    "memory.open",
+                    json!({
+                        "id": "d1",
+                        "ref": "memory:d1",
+                        "documentId": "d1",
+                        "scope": "workspace",
+                        "accessLevel": "L1",
+                        "title": "架构手册",
+                        "content": "Core 只监听回环地址，对外经由隧道转发。",
+                        "version": 1,
+                        "updatedAt": 14
+                    }),
+                    json!({ "ref": "memory:d1" }),
+                    "succeeded",
+                ),
+                call(
+                    "memory.open",
+                    json!({
+                        "id": "e1",
+                        "ref": "episode:e1",
+                        "title": "上周复盘",
+                        "content": "完整复盘正文：决定拆成两步上线。",
+                        "version": 1,
+                        "updatedAt": 15
+                    }),
+                    json!({ "ref": "episode:e1" }),
+                    "succeeded",
+                ),
+                // Direct legacy memory.open without prior find
+                call(
+                    "memory.open",
+                    json!({
+                        "id": "m2",
+                        "ref": "memory:m2",
+                        "kind": "experience",
+                        "title": "迁移经验",
+                        "content": "先在副本演练再切流。",
+                        "version": 1,
+                        "updatedAt": 16,
+                        "refs": ["episode:e1"]
+                    }),
+                    json!({ "ref": "memory:m2" }),
+                    "succeeded",
+                ),
+                call(
+                    "memory.open",
+                    json!({
+                        "id": "n2",
+                        "ref": "memory:n2",
+                        "kind": "fact",
+                        "scope": "project",
+                        "projectKey": "nex_bot",
+                        "title": "项目笔记",
+                        "content": "不要直接推送 main 分支。",
+                        "version": 1,
+                        "updatedAt": 17
+                    }),
+                    json!({ "ref": "memory:n2" }),
+                    "succeeded",
+                ),
+                // New memory.open receipt with explicit `source`
+                call(
+                    "memory.open",
+                    json!({
+                        "id": "d2",
+                        "ref": "memory:d2",
+                        "documentId": "d2",
+                        "source": "文档",
+                        "scope": "workspace",
+                        "accessLevel": "L1",
+                        "title": "运维手册",
+                        "content": "发版前备份配置与数据库。",
+                        "version": 1,
+                        "updatedAt": 18
+                    }),
+                    json!({ "ref": "memory:d2" }),
+                    "succeeded",
+                ),
+                // Legacy Node memory.read document carrying scope + access_level (no documentId)
+                call(
+                    "memory.read",
+                    json!({
+                        "id": "d3",
+                        "scope": "workspace",
+                        "access_level": "L1",
+                        "title": "旧版文档",
+                        "content": "兼容历史文档读取结果。"
+                    }),
+                    json!({ "ref": "memory:d3" }),
+                    "succeeded",
+                ),
+            ],
+            50,
+        )
+        .unwrap();
+        assert_eq!(refs["total"], 8);
+        let summary: Vec<_> = refs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["kind"].as_str(),
+                    i["title"].as_str(),
+                    i["source"].as_str(),
+                    i.get("target").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    Some("memory"),
+                    Some("沟通偏好"),
+                    Some("助手记忆"),
+                    Some("memory:m1")
+                ),
+                (Some("memory"), Some("发版笔记"), Some("笔记"), None),
+                (
+                    Some("document"),
+                    Some("架构手册"),
+                    Some("文档"),
+                    Some("document:d1")
+                ),
+                (Some("episode"), Some("上周复盘"), Some("对话档案"), None),
+                (
+                    Some("memory"),
+                    Some("迁移经验"),
+                    Some("助手记忆"),
+                    Some("memory:m2")
+                ),
+                (Some("memory"), Some("项目笔记"), Some("笔记"), None),
+                (
+                    Some("document"),
+                    Some("运维手册"),
+                    Some("文档"),
+                    Some("document:d2")
+                ),
+                (
+                    Some("document"),
+                    Some("旧版文档"),
+                    Some("知识库"),
+                    Some("document:d3")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn cards_project_memory_find_items_and_folds_duplicates() {
+        let refs = references(
+            &[
+                call(
+                    "memory.find",
+                    json!({
+                        "project": {
+                            "name": "nex_bot",
+                            "source": "编码代理的项目记忆（只读）",
+                            "items": [
+                                {
+                                    "ref": "memory:p1",
+                                    "title": "迁移预演",
+                                    "date": "2026-12-24",
+                                    "source": "文档",
+                                    "conclusion": "发布前先在副本上演练。",
+                                    "location": "流程 第 1–8 行",
+                                    "excerpt": "发布前先在副本上演练。"
+                                },
+                                {
+                                    "ref": "memory:pn1",
+                                    "title": "项目发版笔记",
+                                    "date": "2026-12-24",
+                                    "source": "笔记",
+                                    "conclusion": "仅允许从 main 发版。"
+                                }
+                            ]
+                        }
+                    }),
+                    json!({ "query": "发布", "project": "nex_bot" }),
+                    "succeeded",
+                ),
+                call(
+                    "memory.open",
+                    json!({
+                        "id": "p1",
+                        "ref": "memory:p1",
+                        "documentId": "p1",
+                        "source": "文档",
+                        "scope": "workspace",
+                        "accessLevel": "L1",
+                        "title": "迁移预演",
+                        "content": "发布前先在副本上演练，确认迁移脚本幂等。",
+                        "version": 1,
+                        "updatedAt": 20
+                    }),
+                    json!({ "ref": "memory:p1" }),
+                    "succeeded",
+                ),
+                call(
+                    "memory.open",
+                    json!({
+                        "id": "pn1",
+                        "ref": "memory:pn1",
+                        "source": "笔记",
+                        "kind": "decision",
+                        "scope": "project",
+                        "projectKey": "nex_bot",
+                        "title": "项目发版笔记",
+                        "content": "仅允许从 main 发版。\n并同步更新首页。",
+                        "version": 1,
+                        "updatedAt": 21
+                    }),
+                    json!({ "ref": "memory:pn1" }),
+                    "succeeded",
+                ),
+            ],
+            50,
+        )
+        .unwrap();
+        assert_eq!(refs["total"], 2);
+        let summary: Vec<_> = refs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["kind"].as_str(),
+                    i["title"].as_str(),
+                    i["source"].as_str(),
+                    i.get("target").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    Some("document"),
+                    Some("迁移预演"),
+                    Some("文档"),
+                    Some("document:p1")
+                ),
+                (Some("memory"), Some("项目发版笔记"), Some("笔记"), None),
             ]
         );
     }

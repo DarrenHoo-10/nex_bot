@@ -55,58 +55,59 @@ const ORDINARY_COMMANDS: &[&str] = &[
 static MASK_QUOTES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"'[^']*'|"[^"$`]*""#).expect("constant"));
 static DYNAMIC_SOURCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i-u)[$`&]|\b(?:python\d*|node|powershell|pwsh|cmd|sh|bash|eval|invoke-expression|iex)\b")
+    Regex::new(r"(?i)[$`&]|(?-u:\b)(?:python[0-9]*|node|powershell|pwsh|cmd|sh|bash|eval|invoke-expression|iex)(?-u:\b)")
         .expect("constant")
 });
 static DANGEROUS_WORDS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i-u)(?:^|[^A-Za-z0-9_-])(?:remove-item|clear-content|clear-item|rm|rmdir|rd|del|erase|unlink|truncate|shred|format-volume|format|diskpart|mkfs|shutdown|restart-computer|stop-computer|send-mailmessage|sendmail|chmod|chown|set-acl|set-executionpolicy|set-mppreference|disable-netfirewallrule|reg\s+(?:add|delete)|git\s+(?:push|clean|reset\s+--hard)|(?:npm|pnpm|yarn|pip|pip3|brew|apt|apt-get|winget|choco)\s+(?:install|add|remove|uninstall)|(?:os|fs|shutil)\.(?:remove|unlink|rmdir|rmtree|rmSync|unlinkSync))(?:$|[^A-Za-z0-9_-])",
+        r"(?i)(?:^|[^A-Za-z0-9_-])(?:remove-item|clear-content|clear-item|rm|rmdir|rd|del|erase|unlink|truncate|shred|format-volume|format|diskpart|mkfs|shutdown|restart-computer|stop-computer|send-mailmessage|sendmail|chmod|chown|set-acl|set-executionpolicy|set-mppreference|disable-netfirewallrule|reg\s+(?:add|delete)|git\s+(?:push|clean|reset\s+--hard)|(?:npm|pnpm|yarn|pip|pip3|brew|apt|apt-get|winget|choco)\s+(?:install|add|remove|uninstall)|(?:os|fs|shutil)\.(?:remove|unlink|rmdir|rmtree|rmSync|unlinkSync))(?:$|[^A-Za-z0-9_-])",
     )
     .expect("constant")
 });
 static HTTP_CLIENT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i-u)\b(?:curl|wget|invoke-restmethod|invoke-webrequest)\b").expect("constant")
+    Regex::new(r"(?i)(?-u:\b)(?:curl|wget|invoke-restmethod|invoke-webrequest)(?-u:\b)")
+        .expect("constant")
 });
 static HTTP_MUTATION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i-u)(?:--data(?:-[A-Za-z0-9_]+)?\b|--upload-file\b|\s-d(?:\s|=)|\s-T\s|(?:-X\s*|--request[=\s]+|-method\s+)(?:POST|PUT|PATCH|DELETE)\b)",
+        r"(?i)(?:--data(?:-[A-Za-z0-9_]+)?(?-u:\b)|--upload-file(?-u:\b)|\s-d(?:\s|=)|\s-T\s|(?:-X\s*|--request[=\s]+|-method\s+)(?:POST|PUT|PATCH|DELETE)(?-u:\b))",
     )
     .expect("constant")
 });
 static WRITES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i-u)(?:>|\b(?:set-content|add-content|out-file|new-item|tee|cp|copy|copy-item|mv|move-item|writefile|writefilesync|write_text|write_bytes)\b)",
+        r"(?i)(?:>|(?-u:\b)(?:set-content|add-content|out-file|new-item|tee|cp|copy|copy-item|mv|move-item|writefile|writefilesync|write_text|write_bytes)(?-u:\b))",
     )
     .expect("constant")
 });
 static IMPORTANT_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i-u)(?:\.env(?:\b|\.)|\.ssh\b|\.aws\b|\.git[\\/]|id_rsa\b|id_ed25519\b|credentials\b|[\\/]etc[\\/]|[\\/]windows[\\/]|\b(?:package(?:-lock)?\.json|pnpm-lock\.yaml|core\.db|backend\.json|authorized_keys|config\.(?:json|ya?ml|toml))\b)",
+        r"(?i)(?:\.env(?:(?-u:\b)|\.)|\.ssh(?-u:\b)|\.aws(?-u:\b)|\.git[\\/]|id_rsa(?-u:\b)|id_ed25519(?-u:\b)|credentials(?-u:\b)|[\\/]etc[\\/]|[\\/]windows[\\/]|(?-u:\b)(?:package(?:-lock)?\.json|pnpm-lock\.yaml|core\.db|backend\.json|authorized_keys|config\.(?:json|ya?ml|toml))(?-u:\b))",
     )
     .expect("constant")
 });
 static PART_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[;|&\r\n]+").expect("constant"));
 static NEW_ITEM_TYPE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i-u)-itemtype\s+(?:file|directory)\b").expect("constant"));
+    LazyLock::new(|| Regex::new(r"(?i)-itemtype\s+(?:file|directory)(?-u:\b)").expect("constant"));
 static REGISTRY_HIVE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i-u)\bhklm:|\bhkcu:").expect("constant"));
+    LazyLock::new(|| Regex::new(r"(?i)(?-u:\b)hklm:|(?-u:\b)hkcu:").expect("constant"));
 static CAMEL_SPLIT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([a-z])([A-Z])").expect("constant"));
 static DANGEROUS_VERB: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i-u)(?:^|[^a-z])(?:delete|remove|drop|truncate|destroy|send|publish|post|pay|payment|purchase|transfer|checkout|charge|refund|install|uninstall)(?:$|[^a-z])",
+        r"(?i)(?:^|[^a-z])(?:delete|remove|drop|truncate|destroy|send|publish|post|pay|payment|purchase|transfer|checkout|charge|refund|install|uninstall)(?:$|[^a-z])",
     )
     .expect("constant")
 });
 static READ_VERB: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i-u)(?:^|[^a-z])(?:get|read|list|search|fetch|query|lookup|count|describe)(?:$|[^a-z])",
+        r"(?i)(?:^|[^a-z])(?:get|read|list|search|fetch|query|lookup|count|describe)(?:$|[^a-z])",
     )
     .expect("constant")
 });
 static DANGEROUS_SQL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i-u)(?:^|;)\s*(?:delete\s+from|drop\s+(?:table|database)|truncate\s+table|update\s+\S+\s+set)\b",
+        r"(?i)(?:^|;)\s*(?:delete\s+from|drop\s+(?:table|database)|truncate\s+table|update\s+\S+\s+set)(?-u:\b)",
     )
     .expect("constant")
 });
@@ -266,6 +267,33 @@ pub fn dangerous_effect(args: &Value, connector_tool: Option<&Value>) -> Result<
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn all_regex_constants_compile_without_panic() {
+        for re in [
+            &*MASK_QUOTES,
+            &*DYNAMIC_SOURCE,
+            &*DANGEROUS_WORDS,
+            &*HTTP_CLIENT,
+            &*HTTP_MUTATION,
+            &*WRITES,
+            &*IMPORTANT_PATH,
+            &*PART_SPLIT,
+            &*NEW_ITEM_TYPE,
+            &*REGISTRY_HIVE,
+            &*CAMEL_SPLIT,
+            &*DANGEROUS_VERB,
+            &*READ_VERB,
+            &*DANGEROUS_SQL,
+        ] {
+            assert!(!re.as_str().is_empty());
+        }
+        assert!(DANGEROUS_WORDS.is_match("中文 rm -rf tmp"));
+        assert!(DANGEROUS_SQL.is_match("UPDATE 用户表 SET name='x'"));
+        assert!(HTTP_CLIENT.is_match("中文curl https://example.test"));
+        assert!(DANGEROUS_VERB.is_match("中文delete_file"));
+        assert!(READ_VERB.is_match("中文get_item"));
+    }
 
     #[test]
     fn literal_device_observations_and_ordinary_scripts_bypass_blanket_approval() {
