@@ -45,11 +45,13 @@ export function AboutSettings() {
       if (!install) setUpdate(state => previous?.status === "ready" ? previous : ({ ...state, status: "error" }));
     } finally { operation.current = false; setPendingAction(null); }
   };
-  const busy = pendingAction !== null || update?.status === "checking" || update?.status === "downloading";
+  const installing = update?.status === "installing";
+  const busy = pendingAction !== null || update?.status === "checking" || update?.status === "downloading" || installing;
   const ready = update?.status === "ready";
   const message = update?.status === "checking" ? "正在检查更新…"
     : update?.status === "current" ? "已是最新版"
     : update?.status === "downloading" ? `新版本 ${update.version ?? ""} 正在下载${typeof update.progress === "number" ? ` ${Math.round(update.progress * 100)}%` : "…"}`
+    : installing ? (update.waiting ? "正在等待后台任务完成后自动更新…" : update.version ? `正在准备更新至 ${update.version}…` : "正在准备更新…")
     : ready ? (desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本")
     : update?.status === "unsupported" ? "此安装方式不支持应用内更新"
     : update?.status === "error" && !error ? `检查更新失败${update.error ? `：${update.error}` : ""}` : "";
@@ -63,8 +65,8 @@ export function AboutSettings() {
         : !updater.checkUpdate && update?.status !== "unsupported" ? <p role="status">此版本暂不支持手动检查更新</p> : null}
       {alertError ? <p role="alert" className="model-error">{alertError}</p> : null}
       <div className="preferences-actions">
-        {ready && updater.installUpdate ? <>
-          <button type="button" className="primary" disabled={busy} onClick={() => void perform(true)}>{pendingAction === "install" ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button>
+        {(ready || installing) && updater.installUpdate ? <>
+          <button type="button" className="primary" disabled={busy} onClick={() => void perform(true)}>{installing || pendingAction === "install" ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button>
           {desktop && updater.checkUpdate ? <button type="button" disabled={busy} onClick={() => void perform(false)}>检查更新</button> : null}
         </>
           : updater.checkUpdate && update?.status !== "unsupported" ? <button type="button" disabled={busy} onClick={() => void perform(false)}>{update?.status === "downloading" ? "正在下载…" : busy ? "检查中…" : "检查更新"}</button> : null}
