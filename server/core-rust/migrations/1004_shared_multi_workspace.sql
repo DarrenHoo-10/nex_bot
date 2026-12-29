@@ -184,6 +184,9 @@ BEGIN
   IF to_regprocedure('app.chat_group_execution(text)') IS NOT NULL THEN
     EXECUTE format('GRANT EXECUTE ON FUNCTION app.chat_group_execution(text) TO %I', login_role);
   END IF;
+  IF to_regprocedure('app.memory_privacy_required(uuid,text)') IS NOT NULL THEN
+    EXECUTE format('GRANT EXECUTE ON FUNCTION app.memory_privacy_required(uuid, text) TO %I', login_role);
+  END IF;
 END $$;
 
 CREATE FUNCTION control.unprovision_shared(w uuid, login_role name) RETURNS void

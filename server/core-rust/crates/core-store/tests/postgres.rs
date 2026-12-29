@@ -1264,7 +1264,21 @@ mod shared_pg {
             let wid_edge = create_active_workspace(&db, "edge", cut_e).await;
 
             let shared_role = format!("shared_guard_{}", Uuid::new_v4().simple());
+            db.admin
+                .execute("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA app, control FROM PUBLIC")
+                .await
+                .expect("revoke public function execute");
             let pool = db.shared_role_pool(&[wid_a, wid_b], &shared_role, 2).await;
+
+            // Verify hardened runtime function execute grants survive PUBLIC revocation.
+            let mem_priv_ok: bool = sqlx::query_scalar(
+                "SELECT has_function_privilege($1, 'app.memory_privacy_required(uuid,text)', 'EXECUTE')",
+            )
+            .bind(&shared_role)
+            .fetch_one(&db.admin)
+            .await
+            .expect("memory_privacy_required grant");
+            assert!(mem_priv_ok);
 
             // Idempotent re-provisioning of the same (wid, login_role).
             sqlx::query("SELECT control.provision_shared($1,$2::text::name)")
