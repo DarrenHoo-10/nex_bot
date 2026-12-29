@@ -56,6 +56,12 @@ pub struct CliServices {
 }
 
 type Local = for<'a> fn(&'a Workspace, &'a mut PgWrite, ToolContext<'a>) -> Pending<'a, Value>;
+type ChatImage = for<'a> fn(
+    &'a Workspace,
+    &'a mut PgWrite,
+    ToolContext<'a>,
+    attachment::ImageInput<'a>,
+) -> Pending<'a, Option<Value>>;
 type CliLocal = for<'a> fn(
     &'a CliServices,
     &'a Workspace,
@@ -121,6 +127,7 @@ pub enum Handler {
     Catalog,
     Reflect,
     Local(Local),
+    ChatImage(ChatImage),
     CliLocal(CliLocal),
     CliRemote(CliRemote),
     Remote(Remote),
@@ -142,6 +149,14 @@ const fn local(name: &'static str, scope: ToolScope, gate: ToolGate, f: Local) -
         scope,
         gate,
         handler: Handler::Local(f),
+    }
+}
+const fn chat_image(name: &'static str, gate: ToolGate, f: ChatImage) -> Entry {
+    Entry {
+        name,
+        scope: Task,
+        gate,
+        handler: Handler::ChatImage(f),
     }
 }
 const fn stateful(name: &'static str, scope: ToolScope, gate: ToolGate, f: Stateful) -> Entry {
@@ -390,6 +405,7 @@ impl ToolBindings for Registry {
             remote: matches!(
                 e.handler,
                 Handler::Remote(_)
+                    | Handler::ChatImage(_)
                     | Handler::CliRemote(_)
                     | Handler::Prepared(_)
                     | Handler::Stateful(_)
@@ -413,6 +429,15 @@ impl ToolBindings for Registry {
                 .ok_or(CoreError::Forbidden)?;
             let result = match entry.handler {
                 Handler::Local(run) => run(w, tx, c).await?,
+                Handler::ChatImage(run) => {
+                    let input = attachment::ImageInput::Local(
+                        self.services.get().map(|s| s.files.as_ref()),
+                    );
+                    let Some(value) = run(w, tx, c, input).await? else {
+                        return Ok(None);
+                    };
+                    value
+                }
                 Handler::CliLocal(run) => run(self.cli_services()?.as_ref(), w, tx, c).await?,
                 Handler::Unavailable(owner) => return Err(missing(owner)),
                 Handler::Catalog => return Err(CoreError::Conflict),
@@ -445,6 +470,12 @@ impl ToolBindings for Registry {
                     .await
                     .map(Some),
                 Some(Handler::Prepared(prepare)) => prepare(w, tx, op).await.map(Some),
+                Some(Handler::ChatImage(run)) => {
+                    let services = self.services.get().ok_or(CoreError::MissingService)?;
+                    attachment::prepare_image(services, w, tx, op, run)
+                        .await
+                        .map(Some)
+                }
                 Some(Handler::Stateful(prepare)) => {
                     let services = self.services.get().ok_or(CoreError::MissingService)?;
                     prepare(services, w, tx, op).await.map(Some)

@@ -454,10 +454,13 @@ impl Hub {
                     round.directory = true;
                 }
                 let mut upserts = vec![];
+                let mut samples = vec![];
                 if let Some(l) = self.links()?.get_mut(d).filter(|l| l.socket == socket) {
-                    if v["full"] == true {
-                        l.sessions.clear()
-                    }
+                    let mut previous = if v["full"] == true {
+                        std::mem::take(&mut l.sessions)
+                    } else {
+                        HashMap::new()
+                    };
                     if round.id.is_none() {
                         l.ready = true
                     }
@@ -469,6 +472,11 @@ impl Hub {
                         };
                         let fields = s.as_object_mut().ok_or(CoreError::Invalid)?;
                         fields.retain(|_, v| !v.is_null());
+                        if let Some(raw) = fields.shift_remove("telemetry")
+                            && let Some(sample) = stream::telemetry(&raw)
+                        {
+                            fields.insert("telemetry".into(), sample);
+                        }
                         for name in ["hidden", "createdAt", "sortOrder", "accountId"] {
                             fields.remove(name);
                             if let Some(v) = extra.get(name) {
@@ -481,8 +489,11 @@ impl Hub {
                         l.turns
                             .insert(k.clone(), extra["turn"].as_i64().unwrap_or_default());
                         l.observe(&k, &s);
-                        l.sessions.insert(k, s.clone());
-                        upserts.push(s)
+                        let old = l
+                            .sessions
+                            .insert(k.clone(), s.clone())
+                            .or_else(|| previous.remove(&k));
+                        stream::directory_update(&k, old, s, &mut upserts, &mut samples);
                     }
                     for k in &removes {
                         l.sessions.remove(k);
@@ -497,10 +508,20 @@ impl Hub {
                     self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 }
                 if self.current(d, socket) {
-                    let mut delta = json!({"type":"list.delta","upserts":upserts,"removes":removes});
-                    if initial
-                        && let Ok(devices) = self.devices(job).await
-                    {
+                    if !samples.is_empty() {
+                        let streams = self.0.streams.lock().map_err(|_| CoreError::Internal)?;
+                        for sample in samples {
+                            if streams.watchers.contains_key(string(&sample, "key")?) {
+                                self.emit(sample);
+                            }
+                        }
+                    }
+                    if !initial && upserts.is_empty() && removes.is_empty() {
+                        return Ok(());
+                    }
+                    let mut delta =
+                        json!({"type":"list.delta","upserts":upserts,"removes":removes});
+                    if initial && let Ok(devices) = self.devices(job).await {
                         delta["devices"] = json!(devices);
                     }
                     self.emit(delta);

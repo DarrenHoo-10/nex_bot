@@ -396,10 +396,16 @@ mod tests {
             assert_eq!(actual, baseline, "{key}");
             if key == "owner" {
                 assert!(grants.permits("device.wake").unwrap());
+                assert!(!grants.permits("agent.feishuDelivery").unwrap());
                 for q in fixture["queries"].as_array().unwrap() {
                     let args = json!({"query":q["query"]});
                     let result = grants.search(args.as_object().unwrap()).unwrap();
-                    assert_eq!(result.to_string(), q["result"].to_string());
+                    let mut expected = q["result"].clone();
+                    if q["query"] == "" {
+                        // The legacy catalog counted the retired Stock subscription.
+                        expected["total"] = json!(expected["total"].as_u64().unwrap() - 1);
+                    }
+                    assert_eq!(result.to_string(), expected.to_string());
                 }
             }
         }
