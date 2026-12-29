@@ -246,6 +246,18 @@ struct ChatView: View {
                 }
             }
             .onChange(of: isMainChatActive) { conv.isActive = isMainChatActive }
+            .onChange(of: workspace.selectedBotID) { _, selected in
+                if isMainChatActive, selected == botID {
+                    conv.isActive = true
+                    Task { await conv.markReadIfNeeded() }
+                }
+            }
+            .onChange(of: scenePhase) { _, next in
+                if next == .active, isMainChatActive {
+                    conv.isActive = true
+                    Task { await conv.markReadIfNeeded() }
+                }
+            }
             .onChange(of: conv.messages.last?.seq) { Task { await conv.markReadIfNeeded() } }
             .onChange(of: memorySignature) { _, signature in
                 guard workspace.state != nil else { return }
