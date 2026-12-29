@@ -23,6 +23,10 @@ struct Fixture {
 }
 
 impl Factory for Fixture {
+    fn provision(&self, _: config::Entry) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn prepare(
         &self,
         entry: config::Entry,
@@ -407,6 +411,94 @@ fn write_private_file(path: &std::path::Path, content: &[u8]) {
 }
 
 #[test]
+fn signup_directory_is_private_idempotent_and_never_rotates_keys() {
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let base = temp.join(format!("signup-{}", Uuid::new_v4()));
+    make_private_dir(&base);
+    let [a, b, cut] = std::array::from_fn(|_| Uuid::new_v4());
+    let provision = |wid, cut_id, fresh| {
+        config::provision_directory(
+            &base,
+            config::Entry { wid, epoch: 3 },
+            cut_id,
+            "workspace-core".into(),
+            "https://bot.nexorai.com.cn",
+            fresh,
+        )
+    };
+    assert!(provision(a, cut, false).is_err());
+    provision(a, cut, true).unwrap();
+    let dir = base.join(a.to_string());
+    let key_path = dir.join("workspace_key");
+    let (original, _) = admission::key(&key_path).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("workspace.json")).unwrap()).unwrap();
+    assert_eq!(manifest["shared_db"], true);
+    assert_eq!(manifest["cut_id"], cut.to_string());
+    assert_eq!(manifest["cut_epoch"], 3);
+    assert!(core_domain::site::account::valid_workspace_key(
+        manifest["forward_workspace_key"].as_str().unwrap()
+    ));
+    provision(a, cut, false).unwrap();
+    assert!(provision(a, Uuid::new_v4(), true).is_err());
+    assert!(original.same_as(&admission::key(&key_path).unwrap().0));
+    provision(b, cut, true).unwrap();
+    assert!(
+        !original.same_as(
+            &admission::key(&base.join(b.to_string()).join("workspace_key"))
+                .unwrap()
+                .0
+        )
+    );
+    std::fs::remove_file(&key_path).unwrap();
+    assert!(provision(a, cut, true).is_err());
+    assert!(!key_path.exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(base.join(b.to_string()), base.join(cut.to_string())).unwrap();
+        assert!(provision(cut, Uuid::new_v4(), true).is_err());
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[tokio::test]
+async fn signed_provision_retries_persistence_before_acknowledging_ready() {
+    let base = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("signup-state-{}", Uuid::new_v4()));
+    make_private_dir(&base);
+    let path = base.join("state.json");
+    let h = MultiWorkspaceHost::new_with_state(
+        Arc::new(Fixture::default()),
+        key(1),
+        key(2),
+        key(3),
+        Some(StateStore::new(path.clone(), vec![])),
+    )
+    .unwrap();
+    let wid = Uuid::new_v4();
+    let url = format!("/internal/admin/workspaces/{wid}/provision");
+    let wrong = signed(&h.incoming, wid, 1, Method::POST, &url);
+    assert_eq!(h.admin_router().oneshot(wrong).await.unwrap().status(), 401);
+    let mut body = signed(&h.admin, wid, 1, Method::POST, &url);
+    *body.body_mut() = Body::from("{}");
+    assert_eq!(h.admin_router().oneshot(body).await.unwrap().status(), 400);
+    assert!(h.slots.read().await.is_empty());
+    make_private_dir(&path);
+    assert_eq!(change(&h, wid, 1, "provision").await, 503);
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(change(&h, wid, 1, "provision").await, 200);
+    assert_eq!(change(&h, wid, 1, "provision").await, 200);
+    assert_eq!(
+        config::load_state_file(&path).unwrap(),
+        vec![config::Entry { wid, epoch: 1 }]
+    );
+    assert_eq!(change(&h, wid, 2, "provision").await, 409);
+    h.stop().await;
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn validate_shared_workspace_url_accepts_valid_and_rejects_unsafe_urls() {
     for good in [
         "postgres://nex_shared:secret@127.0.0.1:5432/nexbot_shared",
@@ -581,7 +673,7 @@ async fn state_file_persists_hot_activations_merges_higher_epoch_and_removes_on_
         key(1),
         key(2),
         key(3),
-        Some((state_file.clone(), Vec::new())),
+        Some(StateStore::new(state_file.clone(), Vec::new())),
     )
     .unwrap();
     assert_eq!(change(&h1, a, 1, "activate").await, 200);
@@ -642,7 +734,7 @@ async fn state_file_persists_hot_activations_merges_higher_epoch_and_removes_on_
         key(1),
         key(2),
         key(3),
-        Some((state_file.clone(), after_stop)),
+        Some(StateStore::new(state_file.clone(), after_stop)),
     )
     .unwrap();
     for entry in merged_cfg_higher {

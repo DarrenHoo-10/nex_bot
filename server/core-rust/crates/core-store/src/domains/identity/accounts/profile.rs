@@ -47,12 +47,19 @@ impl<M: Send> PgTx<M> {
         } else {
             format!("account:{account_wid}")
         };
-        self.account_profile_for(&user_id, is_local_owner, fallback_display, fallback_email)
-            .await
+        self.account_profile_for(
+            account_wid,
+            &user_id,
+            is_local_owner,
+            fallback_display,
+            fallback_email,
+        )
+        .await
     }
 
     async fn account_profile_for(
         &mut self,
+        account_wid: Uuid,
         user_id: &str,
         is_local_owner: bool,
         fallback_display: &str,
@@ -104,6 +111,21 @@ impl<M: Send> PgTx<M> {
             .map_err(db_error)?;
             raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
                 .filter(|v| v["pending"] == true)
+        } else if !is_local_owner
+            && nick.is_none()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM control.account_route a
+                   WHERE wid=$1 AND account_wid=$2 AND to_jsonb(a)->>'signup_state' IS NOT NULL)",
+            )
+            .bind(w)
+            .bind(account_wid)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?
+        {
+            // Per-account onboarding ends with the first custom nickname.
+            // The singleton preference belongs to G's original local owner.
+            Some(serde_json::json!({"suggestedNickname":display}))
         } else {
             None
         };
@@ -195,10 +217,18 @@ impl PgWrite {
         .map_err(db_error)?
         .ok_or(CoreError::Busy)?;
         let p = self
-            .account_profile_for(&user_id, is_local_owner, fallback_display, fallback_email)
+            .account_profile_for(
+                account_wid,
+                &user_id,
+                is_local_owner,
+                fallback_display,
+                fallback_email,
+            )
             .await?;
-        if is_local_owner && p.needs_nickname {
-            self.nickname_onboarding(None).await?;
+        if p.needs_nickname {
+            if is_local_owner {
+                self.nickname_onboarding(None).await?;
+            }
             let audit = Uuid::new_v4().to_string();
             let metadata = serde_json::json!({
                 "version": p.version + 1,
@@ -241,7 +271,13 @@ impl PgWrite {
         .map_err(db_error)?;
         self.queue_account_change(account_wid, "profile", &(p.version + 1).to_string())
             .await?;
-        self.account_profile_for(&user_id, is_local_owner, fallback_display, fallback_email)
-            .await
+        self.account_profile_for(
+            account_wid,
+            &user_id,
+            is_local_owner,
+            fallback_display,
+            fallback_email,
+        )
+        .await
     }
 }

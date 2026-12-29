@@ -22,6 +22,10 @@ type Server = BoxFuture<'static, io::Result<()>>;
 type ControlResult = std::result::Result<(), StatusCode>;
 
 trait Factory: Send + Sync {
+    fn provision(&self, _entry: config::Entry) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Err(CoreError::Forbidden) })
+    }
+
     fn prepare(
         &self,
         entry: config::Entry,
@@ -79,6 +83,7 @@ impl WorkspaceSlot {
 struct StateStore {
     path: PathBuf,
     entries: std::collections::BTreeMap<Uuid, u64>,
+    signup_only: bool,
 }
 
 impl StateStore {
@@ -90,7 +95,11 @@ impl StateStore {
                 .and_modify(|epoch| *epoch = (*epoch).max(entry.epoch))
                 .or_insert(entry.epoch);
         }
-        Self { path, entries }
+        Self {
+            path,
+            entries,
+            signup_only: false,
+        }
     }
 
     fn snapshot(&self) -> Vec<config::Entry> {
@@ -100,11 +109,11 @@ impl StateStore {
             .collect()
     }
 
-    async fn flush(&self, wid: Uuid) {
+    async fn flush(&self, wid: Uuid) -> ControlResult {
         let path = self.path.clone();
         let entries = self.snapshot();
         match tokio::task::spawn_blocking(move || config::write_state_file(&path, &entries)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => return Ok(()),
             Ok(Err(err)) => {
                 eprintln!(
                     "WARN: W {wid} failed to persist state file {}: {err}",
@@ -118,6 +127,29 @@ impl StateStore {
                 );
             }
         }
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    async fn record(&mut self, entry: config::Entry, provision: bool) -> ControlResult {
+        let config::Entry { wid, epoch } = entry;
+        if self.signup_only && !provision && !self.entries.contains_key(&wid) {
+            return Ok(());
+        }
+        if !provision && self.entries.get(&wid) == Some(&epoch) && self.path.exists() {
+            return Ok(());
+        }
+        let previous = self.entries.insert(wid, epoch);
+        if let Err(status) = self.flush(wid).await
+            && provision
+        {
+            // A retry against an already running slot must retry persistence.
+            self.entries.remove(&wid);
+            if let Some(old) = previous {
+                self.entries.insert(wid, old);
+            }
+            return Err(status);
+        }
+        Ok(())
     }
 }
 
@@ -145,14 +177,14 @@ impl MultiWorkspaceHost {
         incoming: Key,
         bridge: Key,
         admin: Key,
-        state_file: Option<(PathBuf, Vec<config::Entry>)>,
+        state_file: Option<StateStore>,
     ) -> Result<Arc<Self>> {
         if incoming.same_as(&bridge) || incoming.same_as(&admin) || bridge.same_as(&admin) {
             return Err(CoreError::Invalid);
         }
         Ok(Arc::new(Self {
             slots: Default::default(),
-            changes: Mutex::new(state_file.map(|(path, entries)| StateStore::new(path, entries))),
+            changes: Mutex::new(state_file),
             shutdown: CancellationToken::new(),
             factory,
             incoming,
@@ -163,6 +195,10 @@ impl MultiWorkspaceHost {
     }
 
     async fn activate(&self, entry: config::Entry) -> ControlResult {
+        self.activate_inner(entry, false).await
+    }
+
+    async fn activate_inner(&self, entry: config::Entry, provision: bool) -> ControlResult {
         let mut state_store = self.changes.lock().await;
         let config::Entry { wid, epoch } = entry;
         if self.shutdown.is_cancelled() {
@@ -170,6 +206,18 @@ impl MultiWorkspaceHost {
         }
         if wid.is_nil() || epoch == 0 || epoch > i64::MAX as u64 {
             return Err(StatusCode::BAD_REQUEST);
+        }
+        if provision {
+            if state_store
+                .as_ref()
+                .is_some_and(|s| s.entries.get(&wid).is_some_and(|e| *e > epoch))
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            self.factory.provision(entry).await.map_err(|e| match e {
+                CoreError::Forbidden => StatusCode::FORBIDDEN,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            })?;
         }
         let previous = {
             let mut slots = self.slots.write().await;
@@ -179,11 +227,8 @@ impl MultiWorkspaceHost {
                         return Err(StatusCode::CONFLICT);
                     }
                     drop(slots);
-                    if let Some(store) = state_store.as_mut()
-                        && store.entries.get(&wid) != Some(&epoch)
-                    {
-                        store.entries.insert(wid, epoch);
-                        store.flush(wid).await;
+                    if let Some(store) = state_store.as_mut() {
+                        store.record(entry, provision).await?;
                     }
                     return Ok(());
                 }
@@ -202,11 +247,8 @@ impl MultiWorkspaceHost {
             result = timeout(START_LIMIT, self.install(entry)) =>
                 result.unwrap_or(Err(StatusCode::GATEWAY_TIMEOUT))?,
         };
-        if let Some(store) = state_store.as_mut()
-            && (store.entries.get(&wid) != Some(&epoch) || !store.path.exists())
-        {
-            store.entries.insert(wid, epoch);
-            store.flush(wid).await;
+        if let Some(store) = state_store.as_mut() {
+            store.record(entry, provision).await?;
         }
         Ok(())
     }
@@ -292,7 +334,7 @@ impl MultiWorkspaceHost {
             && (was_removed || store.entries.get(&wid) == Some(&epoch))
             && store.entries.remove(&wid).is_some()
         {
-            store.flush(wid).await;
+            let _ = store.flush(wid).await;
         }
         Ok(())
     }

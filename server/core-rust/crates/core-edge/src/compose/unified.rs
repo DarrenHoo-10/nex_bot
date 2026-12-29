@@ -26,6 +26,11 @@ struct UnifiedSettings {
     internal_listen: SocketAddr,
     admin_listen: SocketAddr,
     workspace: SocketAddr,
+    workspace_admin: Option<SocketAddr>,
+    workspace_admin_key: Option<PathBuf>,
+    shared_runtime_login: Option<String>,
+    #[serde(default)]
+    auto_provision_signup: bool,
     passthrough_node: SocketAddr,
     issuer: Option<SocketAddr>,
     protection: PathBuf,
@@ -78,12 +83,23 @@ impl UnifiedSettings {
             || self.wid == self.cut_id
             || self.cut_epoch == 0
             || self.workspace_epoch == 0
+            || self.auto_provision_signup
+                && (self.workspace_epoch > i64::MAX as u64
+                    || self.workspace_admin.is_none()
+                    || self.workspace_admin_key.is_none()
+                    || self.shared_runtime_login.as_deref().is_none_or(|login| {
+                        login.is_empty()
+                            || login.len() > 63
+                            || login.trim() != login
+                            || login.chars().any(char::is_control)
+                    }))
             || self.core_id.trim().is_empty()
             || !(local || self.origin == "https://bot.nexorai.com.cn")
             || self.issuer.is_some() && !(local && cfg!(feature = "local-compose"))
             || !addresses
                 .into_iter()
                 .chain(self.issuer)
+                .chain(self.workspace_admin)
                 .all(|a| admission::endpoint(a) && ports.insert(a))
             || !matches!(account::route_mode()?, RouteMode::Plain | RouteMode::Canary)
             || [
@@ -118,6 +134,22 @@ async fn assemble(
         }
         keys.push(key);
     }
+    let signup_admin = if c.auto_provision_signup {
+        let (key, _) = admission::key(c.workspace_admin_key.as_deref().ok_or(CoreError::Invalid)?)?;
+        if key.same_as(&master) || keys.iter().any(|k| key.same_as(k)) {
+            return Err(CoreError::Invalid);
+        }
+        Some((
+            Backend::new(
+                Endpoint::Loopback(c.workspace_admin.ok_or(CoreError::Invalid)?),
+                key,
+                16,
+            )?,
+            c.shared_runtime_login.clone().ok_or(CoreError::Invalid)?,
+        ))
+    } else {
+        None
+    };
     let [incoming, outgoing, admin, bridge, index]: [Key; 5] =
         keys.try_into().map_err(|_| CoreError::Invalid)?;
     let proxy = identity::trust_proxy_from_env()?;
@@ -202,6 +234,7 @@ async fn assemble(
         )?
         .with_wecom_cutover(cutover.is_some())
         .with_passthrough(identity::PassthroughBackend::new(c.passthrough_node)?)?
+        .with_signup_admin(signup_admin)
         .with_account_bridge(move |wid| {
             Ok(Arc::new(bridge::Bridge::new(
                 account_endpoint.clone(),

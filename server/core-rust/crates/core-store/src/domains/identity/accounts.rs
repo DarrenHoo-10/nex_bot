@@ -6,9 +6,11 @@ use sqlx::{Row, postgres::PgRow};
 mod changes;
 pub mod cutover;
 mod profile;
+mod provision;
 mod refresh;
 mod resources;
 mod sessions;
+pub use provision::UnifiedSignup;
 pub use resources::ResolvedAccountResource;
 pub use sessions::*;
 
@@ -46,6 +48,9 @@ pub struct AccountRoute {
     pub route_epoch: i64,
     pub email_sha256: Option<String>,
     pub updated_at: i64,
+    /// G committed this registration, but no W readiness acknowledgement
+    /// has been committed with its first session yet.
+    pub signup_pending: bool,
 }
 
 pub struct UpsertAccountRoute<'a> {
@@ -65,6 +70,13 @@ fn account(row: PgRow) -> Result<AccountRoute> {
         route_epoch: row.try_get("route_epoch").map_err(db_error)?,
         email_sha256: row.try_get("email_sha256").map_err(db_error)?,
         updated_at: row.try_get("updated_at").map_err(db_error)?,
+        signup_pending: match row.try_get::<Option<&str>, _>("signup_state") {
+            // Allow a staged deployment with the flag off before 1006.
+            Err(sqlx::Error::ColumnNotFound(_)) | Ok(None | Some("ready")) => false,
+            Ok(Some("pending")) => true,
+            Ok(Some(_)) => return Err(CoreError::Internal),
+            Err(e) => return Err(db_error(e)),
+        },
     })
 }
 

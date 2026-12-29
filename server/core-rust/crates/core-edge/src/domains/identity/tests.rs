@@ -29,6 +29,8 @@ mod service_auth;
 mod speech;
 mod unified_cutover;
 mod unified_edge;
+#[cfg(feature = "site")]
+mod unified_signup;
 struct Dependencies;
 impl Devices for Dependencies {
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
@@ -372,6 +374,31 @@ async fn fixture_full(
     provider_secret: Option<&[u8]>,
     unified: bool,
 ) -> Fixture {
+    fixture_with_signup(
+        db,
+        receiver,
+        node_router,
+        phone_enabled,
+        workspace_router,
+        templates,
+        provider_secret,
+        unified,
+        None,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn fixture_with_signup(
+    db: &Database,
+    receiver: Arc<dyn IdentityChanges>,
+    node_router: Option<Router>,
+    phone_enabled: bool,
+    workspace_router: Option<Router>,
+    templates: &[(&'static str, &'static str)],
+    provider_secret: Option<&[u8]>,
+    unified: bool,
+    signup: Option<(Backend, String)>,
+) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
     let (w, workspace_addr) = socket().await;
@@ -397,6 +424,7 @@ async fn fixture_full(
     provider.base = format!("http://{addr}");
     let counts = Arc::new(Counters::default());
     let counters = counts.clone();
+    let signup_enabled = signup.is_some();
     let login = |who: &str, n: &str| {
         (
             [(
@@ -466,10 +494,10 @@ async fn fixture_full(
             c.resume.notified().await;
             (StatusCode::ACCEPTED,Json(json!({"status":"choose_account","provider":"phone","ticket":"a".repeat(43),"expiresAt":now()+60000})))
         }))
-        .route(provider::CHOICE,post(move |Extension(c):Stats|async move{
+        .route(provider::CHOICE,post(move |Extension(c):Stats,Json(body):Json<Value>|async move{
             c.choice.fetch_add(1,SeqCst);
             c.resume.notified().await;
-            login("one","1")
+            if signup_enabled && body["choice"]=="register" { login("new","4") } else { login("one","1") }
         }))
         .route(provider::EXCHANGE,post(move |Extension(c):Stats,Json(v):Json<Value>|async move{
             c.exchange.fetch_add(1,SeqCst);
@@ -725,6 +753,7 @@ async fn fixture_full(
         g = g
             .with_passthrough(PassthroughBackend::new(node).unwrap())
             .unwrap()
+            .with_signup_admin(signup)
             .with_account_bridge(|wid| Ok(Arc::new(AccountDevices(wid))));
     }
     g.phone_enabled = phone_enabled;
