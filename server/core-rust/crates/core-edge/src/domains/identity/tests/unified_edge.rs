@@ -479,3 +479,234 @@ async fn all_resource_namespaces_precede_session_lookup() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn unified_account_routes_state_profile_status_and_install_script() {
+    isolated(|db| async move {
+        let (f, other) = setup(&db, Some(workspace())).await;
+        let primary_login = login_as(&f, "dev@example.org").await;
+        let other_login = login_as(&f, "new@example.org").await;
+        let primary_token = primary_login["token"].as_str().unwrap();
+        let other_token = other_login["token"].as_str().unwrap();
+
+        // 1. /api/client/linux/install.sh (GET & HEAD) passes through to Node even with a migrated cookie.
+        let (_, install_get) = run(
+            &f.public,
+            req("/api/client/linux/install.sh", primary_token, None),
+            200,
+        )
+        .await;
+        assert_eq!(install_get["node"], true);
+        let head_req = HttpRequest::builder()
+            .method("HEAD")
+            .uri("/api/client/linux/install.sh")
+            .header("cookie", format!("nex={other_token}"))
+            .header("host", "example.org")
+            .body(Body::empty())
+            .unwrap();
+        run(&f.public, head_req, 200).await;
+
+        // 2. /api/client/login and /api/clients/invite return 410 matching Standard Edge.
+        for token in ["", primary_token, other_token] {
+            let (_, body) = run(
+                &f.public,
+                req("/api/client/login", token, Some(json!({"code":"x"}))),
+                410,
+            )
+            .await;
+            assert_eq!(body["error"], "请使用 NexorAI 账号登录");
+        }
+        for token in [primary_token, other_token] {
+            let (_, body) = run(
+                &f.public,
+                req("/api/clients/invite", token, Some(json!({}))),
+                410,
+            )
+            .await;
+            assert_eq!(body["error"], "请在其他设备使用同一账号登录");
+        }
+
+        // 3. Per-account profile, nickname rename, quota isolation, /api/auth/status, /api/session, and /api/state userProfile.
+        let (_, p0) = run(
+            &f.public,
+            req("/api/user/profile", primary_token, None),
+            200,
+        )
+        .await;
+        let (_, o0) = run(&f.public, req("/api/user/profile", other_token, None), 200).await;
+        assert_eq!(p0["isCustom"], false);
+        assert_eq!(o0["isCustom"], false);
+
+        let (_, p1) = run(
+            &f.public,
+            req(
+                "/api/user/nickname",
+                primary_token,
+                Some(json!({"nickname": "主号新昵称"})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(p1["nickname"], "主号新昵称");
+        assert_eq!(p1["isCustom"], true);
+        assert_eq!(p1["quota"]["used"], 1);
+
+        let (_, o1) = run(
+            &f.public,
+            req(
+                "/api/user/nickname",
+                other_token,
+                Some(json!({"nickname": "副号新昵称"})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(o1["nickname"], "副号新昵称");
+        assert_eq!(o1["isCustom"], true);
+        assert_eq!(o1["quota"]["used"], 1);
+
+        let (_, p_after) = run(
+            &f.public,
+            req("/api/user/profile", primary_token, None),
+            200,
+        )
+        .await;
+        let (_, o_after) = run(&f.public, req("/api/user/profile", other_token, None), 200).await;
+        assert_eq!(p_after["nickname"], "主号新昵称");
+        assert_eq!(p_after["quota"]["used"], 1);
+        assert_eq!(o_after["nickname"], "副号新昵称");
+        assert_eq!(o_after["quota"]["used"], 1);
+
+        for path in ["/api/auth/status", "/api/session"] {
+            let (_, st_p) = run(&f.public, req(path, primary_token, None), 200).await;
+            assert_eq!(st_p["account"]["nickname"], "主号新昵称");
+            assert_eq!(st_p["account"]["nicknameIsCustom"], true);
+            assert_eq!(st_p["account"]["nicknameVersion"], p_after["version"]);
+            assert_eq!(st_p["account"]["nicknameQuota"]["used"], 1);
+            assert_eq!(st_p["account"]["needsNickname"], false);
+
+            let (_, st_o) = run(&f.public, req(path, other_token, None), 200).await;
+            assert_eq!(st_o["account"]["nickname"], "副号新昵称");
+            assert_eq!(st_o["account"]["nicknameIsCustom"], true);
+            assert_eq!(st_o["account"]["nicknameVersion"], o_after["version"]);
+            assert_eq!(st_o["account"]["nicknameQuota"]["used"], 1);
+            assert_eq!(st_o["account"]["needsNickname"], false);
+        }
+
+        let (_, state_p) = run(&f.public, req("/api/state", primary_token, None), 200).await;
+        assert_eq!(state_p["wid"], json!(f.g.network.primary));
+        assert_eq!(state_p["userProfile"]["nickname"], "主号新昵称");
+        assert_eq!(state_p["userProfile"]["isCustom"], true);
+
+        let (_, state_o) = run(&f.public, req("/api/state", other_token, None), 200).await;
+        assert_eq!(state_o["wid"], json!(other));
+        assert_eq!(state_o["userProfile"]["nickname"], "副号新昵称");
+        assert_eq!(state_o["userProfile"]["isCustom"], true);
+
+        // 4. /api/account/methods & /api/account/link/{start,poll,confirm} with cross-account ticket isolation.
+        let (_, methods) = run(
+            &f.public,
+            req("/api/account/methods", other_token, Some(json!({}))),
+            200,
+        )
+        .await;
+        assert_eq!(methods["canBind"], true);
+
+        let (_, started_primary) = run(
+            &f.public,
+            req(
+                "/api/account/link/start",
+                primary_token,
+                Some(json!({"provider":"google","password":"secret"})),
+            ),
+            200,
+        )
+        .await;
+        let ticket_primary = started_primary["ticket"].as_str().unwrap();
+
+        let (_, started_other) = run(
+            &f.public,
+            req(
+                "/api/account/link/start",
+                other_token,
+                Some(json!({"provider":"google","password":"secret"})),
+            ),
+            200,
+        )
+        .await;
+        let ticket_other = started_other["ticket"].as_str().unwrap();
+        assert_ne!(ticket_primary, ticket_other);
+
+        let (_, polled) = run(
+            &f.public,
+            req(
+                "/api/account/link/poll",
+                other_token,
+                Some(json!({"ticket": ticket_other})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(polled["status"], "pending");
+
+        // Primary cannot confirm other's link ticket.
+        run(
+            &f.public,
+            req(
+                "/api/account/link/confirm",
+                primary_token,
+                Some(json!({"ticket": ticket_other})),
+            ),
+            410,
+        )
+        .await;
+
+        let (_, confirmed) = run(
+            &f.public,
+            req(
+                "/api/account/link/confirm",
+                other_token,
+                Some(json!({"ticket": ticket_other})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(confirmed["status"], "linked");
+
+        // 5. /api/account/delete: bad confirm -> 400; primary -> 403; non-primary -> 503 (never 403 primary or 404).
+        run(
+            &f.public,
+            req(
+                "/api/account/delete",
+                primary_token,
+                Some(json!({"confirm":"NO"})),
+            ),
+            400,
+        )
+        .await;
+        let (_, del_primary) = run(
+            &f.public,
+            req(
+                "/api/account/delete",
+                primary_token,
+                Some(json!({"confirm":"DELETE"})),
+            ),
+            403,
+        )
+        .await;
+        assert!(del_primary["error"].as_str().unwrap().contains("主账号"));
+
+        let (_, del_other) = run(
+            &f.public,
+            req(
+                "/api/account/delete",
+                other_token,
+                Some(json!({"confirm":"DELETE"})),
+            ),
+            503,
+        )
+        .await;
+        assert!(!del_other["error"].as_str().unwrap().contains("主账号"));
+    })
+    .await;
+}

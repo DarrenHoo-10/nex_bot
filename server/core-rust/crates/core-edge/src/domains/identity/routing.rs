@@ -12,7 +12,7 @@ use core_domain::access::{Principal, Session};
 use core_wire::internal::{RouteTarget, Target};
 use std::time::Duration;
 #[path = "state_profile.rs"]
-mod state_profile;
+pub(super) mod state_profile;
 fn expired_scan(method: &Method) -> Response {
     use axum::http::StatusCode;
     if !matches!(*method, Method::GET | Method::HEAD) {

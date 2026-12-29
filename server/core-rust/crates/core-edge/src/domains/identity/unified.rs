@@ -27,6 +27,12 @@ const fn mutation(path: &'static str) -> Route {
         .csrf(Csrf::Json("无效的会话请求"))
 }
 
+const fn account_mutation(path: &'static str) -> Route {
+    Route::new(path, Timeout::Normal, || post(routes::proxy))
+        .public()
+        .csrf(Csrf::Json("无效的账号请求"))
+}
+
 const LOCAL: &[Route] = &[
     login_route("/api/auth/start"),
     login_route("/api/auth/respond"),
@@ -38,6 +44,7 @@ const LOCAL: &[Route] = &[
     login_route("/api/auth/register/code"),
     get_route("/api/auth/callback"),
     get_route("/api/client/identity"),
+    post_route("/api/client/login"),
 ];
 
 #[derive(Clone)]
@@ -60,8 +67,22 @@ pub(crate) fn router(g: Arc<Gateway>, state: http::AppState) -> Router {
         })
         .public()
         .csrf(Csrf::SameSite("无效的会话请求")),
+        Route::new("/api/clients/invite", Timeout::Normal, || {
+            post(routes::proxy)
+        })
+        .public(),
         mutation("/api/clients/revoke"),
         mutation("/api/auth/sessions/revoke"),
+        mutation("/api/user/nickname"),
+        account_mutation("/api/account/methods"),
+        account_mutation("/api/account/link/start"),
+        account_mutation("/api/account/link/poll"),
+        account_mutation("/api/account/link/confirm"),
+        Route::new("/api/account/delete", Timeout::Normal, || {
+            post(routes::proxy)
+        })
+        .public()
+        .csrf(Csrf::Json("Invalid request")),
     ];
     let app = http::routes(&[LOCAL, MUTATIONS, PROXY_ROUTES], &state);
     let app = http::with_request_ids(security::layer(app, &state));
@@ -181,7 +202,10 @@ impl Gateway {
             && !path.starts_with("/hooks/github/")
             && !path.starts_with("/feishu/s/")
             && path != "/dcp/v1/connect"
-            || matches!(path, "/api/client/update" | "/api/client/downloads")
+            || matches!(
+                path,
+                "/api/client/update" | "/api/client/downloads" | "/api/client/linux/install.sh"
+            )
             || path.starts_with("/api/client/installer/")
         {
             return Ok(Decision::Node);
@@ -279,33 +303,103 @@ impl Gateway {
     ) -> ResultResponse {
         let Destination { target, check } =
             req.extensions_mut().remove().ok_or(CoreError::Forbidden)?;
-        let path = req.uri().path();
+        let path = req.uri().path().to_owned();
+        let path = path.as_str();
+        let method = req.method().clone();
         if let Check::Session { session, digest } = &check {
             let account = Some(target.wid);
-            let active = self.live_session(account, session).await?;
-            if &active.digest != digest {
-                return Err(CoreError::Unauthorized.into());
-            }
-            let logout = matches!(path, "/api/auth/logout" | "/api/client/logout");
-            if logout && req.method() == Method::POST {
+            let is_account = path.starts_with("/api/account/");
+            let is_delete = path == "/api/account/delete";
+            let is_status = path == "/api/auth/status" && method == Method::GET;
+            let logout =
+                matches!(path, "/api/auth/logout" | "/api/client/logout") && method == Method::POST;
+            let active = match self.live_session(account, session).await {
+                Ok(active) if &active.digest == digest => active,
+                Ok(_) | Err(CoreError::Unauthorized) if is_status => {
+                    return Ok(self.status(false, None, false).await?);
+                }
+                Ok(_) | Err(CoreError::Unauthorized)
+                    if is_account || path == "/api/auth/refresh" =>
+                {
+                    return Err(expired().into());
+                }
+                Ok(_) => return Err(CoreError::Unauthorized.into()),
+                Err(e) => return Err(e.into()),
+            };
+            if logout {
                 return Ok(self
                     .account_logout(target.wid, session, &session.id, false, call)
                     .await?);
             }
-            let Resolved::Main(s, u) = self.verify_scoped(account, active, false, call).await?
-            else {
-                return Err(CoreError::Forbidden.into());
+            if method == Method::POST
+                && matches!(
+                    path,
+                    "/api/auth/refresh"
+                        | "/api/account/delete"
+                        | "/api/account/link/start"
+                        | "/api/account/link/confirm"
+                )
+            {
+                let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
+                self.budgets
+                    .login
+                    .take(limits::ip_key(peer.ip), "登录尝试过多，请稍后重试")
+                    .await?;
+            }
+            if is_account {
+                let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
+                let origin = req
+                    .extensions()
+                    .get::<crate::domains::public_assets::RequestOrigin>()
+                    .map_or(self.origin.as_str(), |v| v.0.as_str());
+                let remote = !peer.private && !peer.loopback && !origin.starts_with("https:");
+                if remote {
+                    return Err(error(
+                        426,
+                        if is_delete {
+                            "远程账号注销须使用 HTTPS Core 地址"
+                        } else {
+                            "远程账号绑定须使用 HTTPS Core 地址"
+                        },
+                    )
+                    .into());
+                }
+                if !is_delete && !self.provider.attested() {
+                    return Err(error(404, "账号绑定暂未开放").into());
+                }
+            }
+            let fresh = is_delete
+                || path == "/api/account/link/start"
+                || path == "/api/account/link/confirm";
+            let (s, u) = match self.verify_scoped(account, active, fresh, call).await {
+                Ok(Resolved::Main(s, u)) => (s, u),
+                Ok(Resolved::Old(_)) => return Err(CoreError::Forbidden.into()),
+                Err(CoreError::Unauthorized) if is_status => {
+                    return Ok(self.status(false, None, false).await?);
+                }
+                Err(CoreError::Unauthorized) if is_account || path == "/api/auth/refresh" => {
+                    return Err(expired().into());
+                }
+                Err(e) => return Err(e.into()),
             };
             if matches!(
                 path,
                 "/api/session"
                     | "/api/auth/status"
                     | "/api/clients"
+                    | "/api/clients/invite"
                     | "/api/clients/revoke"
                     | "/api/auth/refresh"
                     | "/api/auth/sessions"
                     | "/api/auth/sessions/list"
                     | "/api/auth/sessions/revoke"
+                    | "/api/user/profile"
+                    | "/api/user/nickname"
+                    | "/api/account/methods"
+                    | "/api/account/link/start"
+                    | "/api/account/link/poll"
+                    | "/api/account/link/confirm"
+                    | "/api/account/delete"
             ) {
                 return self
                     .account_request(state, target.wid, s, &u, req, call)
@@ -334,6 +428,14 @@ impl Gateway {
                 check: check.clone(),
             });
         }
-        Ok(self.network.route(target, &check, req, id).await?)
+        let state_profile =
+            method == Method::GET && path == "/api/state" && matches!(check, Check::Session { .. });
+        let response = self.network.route(target, &check, req, id).await?;
+        if state_profile {
+            return Ok(
+                routing::state_profile::attach_account(self, target.wid, &check, response).await?,
+            );
+        }
+        Ok(response)
     }
 }
