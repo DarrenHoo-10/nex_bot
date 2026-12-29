@@ -121,7 +121,8 @@ async fn setup_shared_controller_role(admin: &PgPool, role: &str, dbname: &str) 
     admin
         .execute(
             format!(
-                "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS;
+                "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA app, control FROM PUBLIC;
+                 CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS;
                  GRANT CONNECT ON DATABASE {dbname} TO {role};
                  GRANT USAGE ON SCHEMA app, control TO {role};
                  GRANT SELECT ON ALL TABLES IN SCHEMA app, control TO {role};
@@ -156,46 +157,56 @@ async fn shared_guards_allow_coexisting_account_and_reject_residue_shadow_edge_a
         let shared_runtime_role = format!("{prefix}rt");
         setup_shared_controller_role(&admin, &controller_role, &dbname).await;
 
-        let edge_wid: Uuid =
-            sqlx::query_scalar("SELECT wid FROM control.workspace WHERE legacy_key = 'edge'")
-                .fetch_one(&admin)
-                .await
-                .unwrap();
+        let edge_wid = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO control.workspace(wid, legacy_key, legacy_core_id, public_core_id, status)
+             VALUES($1, 'edge', 'personal', 'public', 'active')",
+        )
+        .bind(edge_wid)
+        .execute(&admin)
+        .await
+        .unwrap();
         let account_a_wid = db.wid;
         let account_b_wid = Uuid::new_v4();
         let key_b = "b".repeat(64);
         let cut_b = Uuid::new_v4();
         let cut_epoch_b = 2i64;
 
-        // Account A is already active and holds live rows in app.* and control.import_chunk.
+        // Account A is already active and holds live rows in app.* and control.import_batch.
+        let mut seed_a = admin.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *seed_a)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO app.users(wid, id, display_name, status, created_at, version)
              VALUES($1, 'local-owner', 'Account A', 'active', 1, 1)",
         )
         .bind(account_a_wid)
-        .execute(&admin)
+        .execute(&mut *seed_a)
         .await
         .unwrap();
         let batch_a = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO control.import_batch(wid, batch_id, snapshot, mapping, cut_id, cut_epoch, state)
-             VALUES($1, $2, decode('00', 'hex'), 'm', $3, 1, 'sealed')",
+             VALUES($1, $2, decode(repeat('00', 32), 'hex'), 'm', $3, 1, 'sealed')",
         )
         .bind(account_a_wid)
         .bind(batch_a)
         .bind(db.cut)
-        .execute(&admin)
+        .execute(&mut *seed_a)
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO control.import_chunk(wid, batch_id, source, cursor, rows)
-             VALUES($1, $2, '0:users:app.users', '[]'::jsonb, 1)",
+            "INSERT INTO control.import_chunk(wid, batch_id, source, chunk, rows, source_hash, target_hash)
+             VALUES($1, $2, '0:users:app.users', 0, 1, decode(repeat('11', 32), 'hex'), decode(repeat('11', 32), 'hex'))",
         )
         .bind(account_a_wid)
         .bind(batch_a)
-        .execute(&admin)
+        .execute(&mut *seed_a)
         .await
         .unwrap();
+        seed_a.commit().await.unwrap();
 
         // Provision Account B in the same shared DB (3 workspaces total: edge + A + B).
         sqlx::query(
@@ -230,7 +241,7 @@ async fn shared_guards_allow_coexisting_account_and_reject_residue_shadow_edge_a
             )
             .await
             .unwrap();
-        sqlx::query("SELECT control.provision($1, $2, 'import')")
+        sqlx::query("SELECT control.provision($1, $2::text::name, 'import')")
             .bind(account_b_wid)
             .bind(&import_b_role)
             .execute(&admin)
@@ -245,7 +256,7 @@ async fn shared_guards_allow_coexisting_account_and_reject_residue_shadow_edge_a
             )
             .await
             .unwrap();
-        sqlx::query("SELECT control.provision_shared($1, $2)")
+        sqlx::query("SELECT control.provision_shared($1, $2::text::name)")
             .bind(account_b_wid)
             .bind(&shared_runtime_role)
             .execute(&admin)
@@ -333,14 +344,20 @@ async fn shared_guards_allow_coexisting_account_and_reject_residue_shadow_edge_a
         );
 
         // 5. Stray row for Account B causes empty_for_wid & controller check to reject.
+        let mut stray_tx = admin.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *stray_tx)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO app.users(wid, id, display_name, status, created_at, version)
              VALUES($1, 'local-owner', 'Stray B', 'active', 1, 1)",
         )
         .bind(account_b_wid)
-        .execute(&admin)
+        .execute(&mut *stray_tx)
         .await
         .unwrap();
+        stray_tx.commit().await.unwrap();
         assert_eq!(
             verify_shared_target_controller_inner(
                 &control_pool,
@@ -351,11 +368,17 @@ async fn shared_guards_allow_coexisting_account_and_reject_residue_shadow_edge_a
             .await,
             Err(Error::BatchConflict)
         );
-        sqlx::query("DELETE FROM app.users WHERE wid = $1")
-            .bind(account_b_wid)
-            .execute(&admin)
+        let mut clean_tx = admin.begin().await.unwrap();
+        sqlx::query("SET LOCAL session_replication_role = replica")
+            .execute(&mut *clean_tx)
             .await
             .unwrap();
+        sqlx::query("DELETE FROM app.users WHERE wid = $1")
+            .bind(account_b_wid)
+            .execute(&mut *clean_tx)
+            .await
+            .unwrap();
+        clean_tx.commit().await.unwrap();
 
         // 6. Import role check passes for clean one-shot role, rejects over-privileged grants.
         let registry = Registry::production().unwrap();
