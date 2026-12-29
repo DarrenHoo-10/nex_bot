@@ -3,8 +3,8 @@ pub(super) const ENTRIES: &[Entry] = &[
     local("agent.feishuDelivery", Task, Direct, run),
     local("agent.directory", Task, Direct, run),
     local("agent.delegate", Task, Direct, run),
-    local("agent.create", Task, Direct, run),
-    local("agent.update", Task, Direct, run),
+    local("agent.create", Task, ToolGate::Standard, run),
+    local("agent.update", Task, ToolGate::Standard, run),
 ];
 fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
     Box::pin(async move {

@@ -51,6 +51,7 @@ pub struct Grants {
     pub allowed: Vec<String>,
     pub phone: bool,
     pub avatar: bool,
+    pub standard: bool,
 }
 impl Grants {
     fn expanded(&self) -> HashSet<&str> {
@@ -288,9 +289,15 @@ impl Prompt {
         } else {
             format!("\n{}", self.kept)
         };
+        let permission_mode = if self.grants.standard {
+            "标准权限。普通操作直接执行，危险操作需要批准。"
+        } else {
+            "完全权限。所有可用操作均已放开，无需请求审批，直接调用工具执行即可。"
+        };
         let stable = render(
             include_str!("systemPrompt.txt"),
             &[
+                ("permissionMode", permission_mode.into()),
                 ("financeEvidence", self.finance_evidence.clone()),
                 ("topicNote", self.topic_note.clone()),
                 ("SECRET_SYSTEM_RULE", cat.secret.clone()),
@@ -354,6 +361,7 @@ mod tests {
                 origin,
                 avatar: true,
                 phone: true,
+                standard: false,
             };
             let common = grants.common().unwrap();
             let legacy = fixture["common"][key].as_str().unwrap();
@@ -409,5 +417,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn system_prompt_renders_permission_mode_from_grants() {
+        let build = |standard| {
+            Prompt {
+                grants: Grants {
+                    source: super::super::source::Source::OwnerChat,
+                    origin: Origin::Owner,
+                    allowed: vec!["tool.search".into()],
+                    phone: false,
+                    avatar: false,
+                    standard,
+                },
+                profile: json!({"id":"b","name":"bot"}),
+                peers: json!([]),
+                peer_status: json!({}),
+                devices: json!([]),
+                skills: json!([]),
+                connectors: json!([]),
+                memory: String::new(),
+                history: String::new(),
+                topic_note: String::new(),
+                topic_volatile: String::new(),
+                finance_evidence: String::new(),
+                iso: "2026-12-29T00:00:00.000Z".into(),
+                zone: "Asia/Shanghai".into(),
+                kept: String::new(),
+                external: false,
+                public: false,
+                group: None,
+                discussion: false,
+                public_child: false,
+            }
+            .parts()
+            .unwrap()
+            .0
+        };
+        let full = build(false);
+        let standard = build(true);
+        assert!(full.starts_with(
+            "当前权限模式：完全权限。所有可用操作均已放开，无需请求审批，直接调用工具执行即可。\n"
+        ));
+        assert!(
+            standard.starts_with("当前权限模式：标准权限。普通操作直接执行，危险操作需要批准。\n")
+        );
     }
 }

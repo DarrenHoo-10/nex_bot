@@ -190,14 +190,27 @@ impl PgRead {
             .filter_map(|m| m["task_id"].as_str())
             .collect();
         if !task_ids.is_empty() {
-            let steps:Vec<(String,Value)>=rows!(self,"SELECT task_id,jsonb_build_object('id',id,'status',status,'tool_name',tool_name,
-              'args',arguments_json::jsonb,'result',result_json::jsonb,'target_id',target_id,'created_at',created_at)
-              FROM app.tool_calls c WHERE task_id=ANY($1) AND retention_stage<2 AND tool_name NOT LIKE 'plan.%'
-              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=c.task_id)
-              ORDER BY task_id,created_at,legacy_seq",task_ids);
-            let mut cards = std::collections::HashMap::<String, (Vec<Value>, Vec<Value>)>::new();
-            for (task, call) in steps {
-                let (asks, tools) = cards.entry(task).or_default();
+            let steps: Vec<(String, Option<i64>, Value)> = rows!(
+                self,
+                "SELECT c.task_id,t.created_at,jsonb_build_object('id',c.id,'status',c.status,'tool_name',c.tool_name,
+                  'args',CASE WHEN c.arguments_json IS JSON THEN c.arguments_json::jsonb ELSE '{}'::jsonb END,
+                  'result',CASE WHEN c.result_json IS JSON THEN c.result_json::jsonb ELSE to_jsonb(c.result_json) END,
+                  'target_id',c.target_id,'created_at',c.created_at)
+                  FROM app.tool_calls c LEFT JOIN app.tasks t ON t.id=c.task_id
+                  WHERE c.task_id=ANY($1) AND c.retention_stage<2 AND c.tool_name NOT LIKE 'plan.%'
+                  AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=c.task_id)
+                  ORDER BY c.task_id,c.created_at,c.legacy_seq",
+                task_ids
+            );
+            let mut cards = std::collections::HashMap::<
+                String,
+                (Option<i64>, Vec<Value>, Vec<Value>, Vec<Value>),
+            >::new();
+            for (task, started_at, call) in steps {
+                let (task_started, asks, raw_calls, tools) = cards.entry(task).or_default();
+                if task_started.is_none() {
+                    *task_started = started_at;
+                }
                 if call["tool_name"]
                     .as_str()
                     .is_some_and(|name| name.starts_with("ask."))
@@ -207,8 +220,20 @@ impl PgRead {
                     }
                 } else {
                     tools.push(projection::step(&call));
+                    raw_calls.push(call);
                 }
             }
+            let folded: std::collections::HashMap<String, (Vec<Value>, Option<Value>, Vec<Value>)> =
+                cards
+                    .into_iter()
+                    .map(|(task, (started_at, asks, raw_calls, tools))| {
+                        let since = started_at
+                            .filter(|&at| at > 0)
+                            .map_or(i64::MAX, |at| at.saturating_sub(5_000));
+                        let refs = projection::references(&raw_calls, since);
+                        (task, (asks, refs, tools))
+                    })
+                    .collect();
             for m in messages.iter_mut().filter(|m| {
                 m["role"] == "assistant"
                     && m["kind"] == "message"
@@ -217,9 +242,13 @@ impl PgRead {
                         .as_str()
                         .is_some_and(|k| k.starts_with("image:"))
             }) {
-                if let Some((asks, tools)) = m["task_id"].as_str().and_then(|k| cards.get(k)) {
+                if let Some((asks, refs, tools)) = m["task_id"].as_str().and_then(|k| folded.get(k))
+                {
                     if !asks.is_empty() {
                         m["asks"] = json!(asks);
+                    }
+                    if let Some(refs) = refs {
+                        m["references"] = refs.clone();
                     }
                     if !tools.is_empty() {
                         m["tool_steps"] = json!(tools);

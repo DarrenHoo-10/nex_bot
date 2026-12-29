@@ -26,6 +26,7 @@ fn grants() -> Grants {
         ],
         phone: false,
         avatar: false,
+        standard: false,
     }
 }
 fn prompt() -> Prompt {
@@ -753,6 +754,7 @@ fn complete_prompts_match_legacy_runtime() {
             allowed: catalog::actions().unwrap().map(str::to_owned).collect(),
             avatar: true,
             phone: true,
+            standard: false,
         };
         p.kept = "保留说明".into();
         p.history = "历史".into();
