@@ -13,10 +13,20 @@ impl CallbackSink for Gateway {
         call: &'a Call,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
-            if target != self.network.primary || epoch != self.network.epoch {
+            if (!self.network.unified && target != self.network.primary)
+                || epoch != self.network.epoch
+            {
                 return Err(CoreError::Forbidden);
             }
             let mut tx = self.write(call).await?;
+            if self.network.unified {
+                unified::admit(
+                    tx.account_route_by_wid(target)
+                        .await?
+                        .ok_or(CoreError::Forbidden)?
+                        .state,
+                )?;
+            }
             tx.apply_callback(target, r).await?;
             tx.commit().await.map(|_| ())
         })
@@ -30,7 +40,7 @@ pub struct DeviceDirectory {
 }
 impl DeviceDirectory {
     fn scope(&self, ctx: &WorkspaceContext) -> Result<()> {
-        if ctx.wid() != self.gateway.network.primary
+        if (!self.gateway.network.unified && ctx.wid() != self.gateway.network.primary)
             || ctx.cut_epoch() != self.gateway.network.epoch
         {
             return Err(CoreError::Forbidden);
@@ -96,8 +106,25 @@ impl AuxiliaryPort for DeviceDirectory {
                 return Err(CoreError::Forbidden);
             }
             let mut tx = g.write(call).await?;
-            tx.lock_owner().await?;
+            if !g.network.unified {
+                tx.lock_owner().await?;
+            }
             let owner = ctx.session().ok_or(CoreError::Forbidden)?;
+            if g.network.unified {
+                let live = tx
+                    .lookup_account_session_by_id(ctx.wid(), owner)
+                    .await?
+                    .ok_or(CoreError::Unauthorized)?;
+                unified::admit(live.state)?;
+                g.bindings.protection.check(&live.active.digest)?;
+                if let Auxiliary::Revoke { session } = op {
+                    tx.revoke_account_session(ctx.wid(), &session, true, &g.vault)
+                        .await?;
+                    g.protected_commit(tx).await?;
+                    return Ok(json!({"ok":true}));
+                }
+                return Err(CoreError::Forbidden);
+            }
             let active = tx
                 .primary(None, Some(owner))
                 .await?
@@ -239,7 +266,8 @@ pub(super) async fn command(
             let applied = g.read().await?.pair_receipt(wid, &key, &proof).await?;
             if applied {
                 let route = g.lookup_resource("device_pair", &index).await?;
-                if route.destination != g.network.main()
+                if route.destination.wid != wid
+                    || route.destination.target != core_wire::internal::Target::Workspace
                     || route.version != registration.expires
                     || route.principal != format!("device_pair:{}", registration.expires)
                 {

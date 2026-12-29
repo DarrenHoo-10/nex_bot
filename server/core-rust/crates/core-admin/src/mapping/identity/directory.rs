@@ -116,7 +116,7 @@ CREATE TABLE routes(kind TEXT,digest BLOB,target_wid TEXT,target TEXT,route_vers
 CREATE TABLE legacy(digest BLOB PRIMARY KEY,kind TEXT,session_id TEXT,issuer TEXT,subject TEXT);
 CREATE TABLE resources(kind TEXT,digest BLOB,principal TEXT,PRIMARY KEY(kind,digest));";
 
-fn source(path: &Path, full_check: bool) -> Result<Connection> {
+pub(crate) fn source(path: &Path, full_check: bool) -> Result<Connection> {
     if !path.symlink_metadata()?.is_file() {
         return Err(Error::Source);
     }
@@ -255,6 +255,28 @@ fn build_directory(
     stage.execute_batch("COMMIT")?;
     Ok(prepared)
 }
+/// Apply the same owner checks and W routing transformations without making a
+/// second on-disk copy of the account or writing any credentials to the stage.
+pub(crate) fn unified_index(
+    db: &Connection,
+    account: &Frozen<'_>,
+    issuer: &str,
+    at: i64,
+    key: &Key,
+) -> Result<Connection> {
+    let stage = Connection::open_in_memory()?;
+    stage.execute_batch(SCHEMA)?;
+    Index {
+        stage: &stage,
+        issuer,
+        at,
+        key,
+        counts: &mut Counts::default(),
+    }
+    .collect(db, account, "W")?;
+    Ok(stage)
+}
+
 struct Index<'a> {
     stage: &'a Connection,
     issuer: &'a str,
@@ -262,7 +284,7 @@ struct Index<'a> {
     key: &'a Key,
     counts: &'a mut Counts,
 }
-fn decode(s: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode(s: &str) -> Result<Vec<u8>> {
     if s.len() != 64 || !s.is_ascii() {
         return Err(Error::Invalid);
     }

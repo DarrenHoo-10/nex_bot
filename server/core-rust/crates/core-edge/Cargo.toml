@@ -45,6 +45,8 @@ serde_json.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+core-admin = { path = "../core-admin" }
+rusqlite.workspace = true
 sqlx.workspace = true
 core-service = { path = "../core-service", features = ["compose-fixtures"] }
 tokio = { workspace = true, features = ["test-util","process"] }

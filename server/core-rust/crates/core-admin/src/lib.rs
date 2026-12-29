@@ -1,5 +1,6 @@
 //! Administrative commands are deliberately unreachable from HTTP handlers.
 pub mod forward;
+pub use forward::unified_cutover;
 pub mod import;
 pub mod mapping;
 pub mod probes;
@@ -21,6 +22,7 @@ pub fn commands() -> impl Iterator<Item = &'static Command> {
         .chain(switch::COMMANDS)
         .chain(std::iter::once(&site::COMMAND))
         .chain(std::iter::once(&forward::COMMAND))
+        .chain(std::iter::once(&unified_cutover::COMMAND))
         .chain(mapping::identity::COMMANDS)
         .chain(mapping::devices::COMMANDS)
 }

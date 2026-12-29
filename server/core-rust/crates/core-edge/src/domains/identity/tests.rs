@@ -27,6 +27,8 @@ mod resolution;
 mod route_inventory;
 mod service_auth;
 mod speech;
+mod unified_cutover;
+mod unified_edge;
 struct Dependencies;
 impl Devices for Dependencies {
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
@@ -278,6 +280,7 @@ async fn unattested_fixture(db: &Database) -> Fixture {
         None,
         &[("GET", "/api/thing/{id}")],
         None,
+        false,
     )
     .await
 }
@@ -324,9 +327,11 @@ async fn fixture_routes(
         workspace_router,
         templates,
         Some(&[9; 32]),
+        false,
     )
     .await
 }
+#[allow(clippy::too_many_arguments)]
 async fn fixture_full(
     db: &Database,
     receiver: Arc<dyn IdentityChanges>,
@@ -335,6 +340,7 @@ async fn fixture_full(
     workspace_router: Option<Router>,
     templates: &[(&'static str, &'static str)],
     provider_secret: Option<&[u8]>,
+    unified: bool,
 ) -> Fixture {
     let (issuer, addr) = socket().await;
     let (edge, internal) = socket().await;
@@ -645,7 +651,11 @@ async fn fixture_full(
     let network = Network::new(
         primary,
         1,
-        [legacy].into(),
+        if unified {
+            Default::default()
+        } else {
+            [legacy].into()
+        },
         Backend::new(Endpoint::Loopback(workspace_addr), key(1), 10).unwrap(),
         Backend::new(Endpoint::Loopback(node), key(2), 10).unwrap(),
         key(3),
@@ -677,6 +687,11 @@ async fn fixture_full(
     .unwrap()
     .ingress(&["localhost:8800".into()], None, None)
     .unwrap();
+    if unified {
+        g = g
+            .with_passthrough(PassthroughBackend::new(node).unwrap())
+            .unwrap();
+    }
     g.phone_enabled = phone_enabled;
     let g = Arc::new(g);
     let (a, b) = g.clone().install(CancellationToken::new());

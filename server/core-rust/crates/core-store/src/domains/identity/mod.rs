@@ -11,6 +11,8 @@ use core_wire::{
 };
 use serde_json::Value;
 use uuid::Uuid;
+mod accounts;
+pub use accounts::*;
 mod ports;
 mod projection;
 pub use ports::*;

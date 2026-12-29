@@ -273,7 +273,7 @@ impl PgWrite {
         }
         Ok(())
     }
-    async fn discard_refresh(&mut self, digest: &str, version: u64) -> Result<()> {
+    pub(super) async fn discard_refresh(&mut self, digest: &str, version: u64) -> Result<()> {
         let old:Option<String>=sqlx::query_scalar("DELETE FROM control.refresh_receipt WHERE wid=$1 AND previous=$2 RETURNING replacement")
             .bind(self.context().wid()).bind(digest).fetch_optional(self.connection()).await.map_err(db_error)?;
         if let Some(next) = old {
