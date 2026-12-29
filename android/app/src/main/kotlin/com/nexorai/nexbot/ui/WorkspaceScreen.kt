@@ -365,6 +365,7 @@ internal class AndroidWorkspace(
     private var reattachJob: Job? = null
     private var reattachAttempts = 0
     private data class OutboundFrame(val kind: String, val id: String, val type: String, val data: String, val estimatedBytes: Int)
+    private data class AssetGeneration(val coreId: String, val workspaceId: String, val bootId: String, val privacyEpoch: Long)
     private data class PendingAction(val generation: Long, val port: WebMessagePort, val id: String)
     private data class PendingFileChooser(val generation: Long, val port: WebMessagePort, val callback: ValueCallback<Array<Uri>>)
     private data class PendingGalleryPick(val generation: Long, val port: WebMessagePort, val id: String, val maxCount: Int, val original: Boolean)
@@ -1608,7 +1609,7 @@ internal class AndroidWorkspace(
         }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var cursor: String? = null
-            var assetGeneration: Triple<String, String, Long>? = null
+            var assetGeneration: AssetGeneration? = null
             while (isActive && isCurrentGeneration(generation)) {
                 repository.awaitRefreshIfInFlight()
                 if (!isCurrentGeneration(generation)) break
@@ -1636,19 +1637,12 @@ internal class AndroidWorkspace(
                         when (frame) {
                             is LiveFrame.Change -> {
                                 cursor = frame.cursor.toString()
-                                val nextAssetGeneration = Triple(frame.coreId, frame.bootId, frame.privacyEpoch)
+                                val nextAssetGeneration = AssetGeneration(
+                                    frame.coreId, frame.workspaceCoreId ?: frame.coreId, frame.bootId, frame.privacyEpoch,
+                                )
                                 if (frame.reset || (assetGeneration != null && assetGeneration != nextAssetGeneration)) transport.clearAssets()
                                 assetGeneration = nextAssetGeneration
-                                val change = JSONObject().put("cursor", frame.cursor).put("privacyEpoch", frame.privacyEpoch)
-                                    .put("coreId", frame.coreId).put("bootId", frame.bootId).put("reset", frame.reset)
-                                    .put("revision", frame.revision ?: JSONObject.NULL)
-                                frame.callRetention?.let { batch ->
-                                    change.put("callRetention", JSONObject().put("since", batch.since).put("tasks", JSONArray(batch.tasks)))
-                                }
-                                frame.removed?.let { entries ->
-                                    change.put("removed", JSONArray(entries.map { JSONObject().put("epoch", it.epoch).put("ids", JSONArray(it.ids)) }))
-                                }
-                                event(generation, id, "change", change.toString())
+                                event(generation, id, "change", frame.toWorkspaceChangeJson())
                             }
                             LiveFrame.Revoked -> {
                                 revoked = true
@@ -2062,6 +2056,21 @@ internal val CLI_SESSION_KEY_PATTERN = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}:
 private val WORKSPACE_LIGHT_BG: Int = 0xFFFFFFFF.toInt()
 private val WORKSPACE_DARK_BG: Int = 0xFF161618.toInt()
 private const val THEME_BOOT_CSP_HASH = "'sha256-xR8ZFiBJokwZUNze+EEpvGaw0xPKMwAt+xYcsANWEpY='"
+
+/** Keep the same public and workspace identities as /api/state, including on idle heartbeats. */
+internal fun LiveFrame.Change.toWorkspaceChangeJson(): String {
+    val change = JSONObject().put("cursor", cursor).put("privacyEpoch", privacyEpoch)
+        .put("coreId", coreId).put("bootId", bootId).put("reset", reset)
+        .put("revision", revision ?: JSONObject.NULL)
+    workspaceCoreId?.let { change.put("workspaceCoreId", it) }
+    callRetention?.let { batch ->
+        change.put("callRetention", JSONObject().put("since", batch.since).put("tasks", JSONArray(batch.tasks)))
+    }
+    removed?.let { entries ->
+        change.put("removed", JSONArray(entries.map { JSONObject().put("epoch", it.epoch).put("ids", JSONArray(it.ids)) }))
+    }
+    return change.toString()
+}
 
 internal fun workspaceCanvasColor(dark: Boolean): Int =
     if (dark) WORKSPACE_DARK_BG else WORKSPACE_LIGHT_BG
