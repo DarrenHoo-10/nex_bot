@@ -1,6 +1,24 @@
 use super::*;
 use crate::domains::conversations::Services;
 
+impl<M: Send> crate::postgres::PgTx<M> {
+    /// Returns active `(vault_item_id, ciphertext)` pairs for incremental
+    /// monotonic `runMask` synchronization without re-decrypting unchanged rows.
+    pub async fn vault_mask_rows(&mut self) -> Result<Vec<(String, String)>> {
+        self.mask_rows().await
+    }
+
+    /// Returns the active `delivery_run` ID recorded on an executing tool call.
+    pub async fn tool_call_run_id(&mut self, call_id: &str) -> Result<Option<String>> {
+        let row: Option<(Option<String>,)> = get!(
+            self,
+            "SELECT delivery_run FROM app.tool_calls WHERE id=$1",
+            call_id
+        );
+        Ok(row.and_then(|(run_id,)| run_id))
+    }
+}
+
 impl PgRead {
     pub async fn parkable(&mut self, run: &Run) -> Result<bool> {
         Ok(val!(self,"SELECT EXISTS(SELECT FROM app.tool_calls WHERE task_id=$1 AND status='awaiting_approval')
@@ -227,6 +245,28 @@ impl PgWrite {
         Ok(())
     }
 
+    /// Appends an already-masked stream chunk (from `OwnedStreamMasker`) to
+    /// `app.chat_dispatch.stream_text` and returns the SSE delta payload using
+    /// the post-mask UTF-16 offset of `stream_text`.
+    pub async fn append_stream_text(
+        &mut self,
+        run: &Run,
+        masked: &str,
+    ) -> Result<Option<(bool, core_wire::domains::sync_push::Delta)>> {
+        self.assert_run(run).await?;
+        let task = run.task.as_ref().ok_or(CoreError::Forbidden)?;
+        if masked.is_empty() {
+            return Ok(None);
+        }
+        let current: String = val!(
+            self,
+            "SELECT stream_text FROM app.chat_dispatch WHERE task_id=$1 FOR UPDATE",
+            task
+        );
+        let offset = current.encode_utf16().count() as u64;
+        self.write_stream_delta(task, offset, masked).await
+    }
+
     pub async fn stream_run(
         &mut self,
         run: &Run,
@@ -245,11 +285,23 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         let masked = ports.visible(self, run, text).await?;
+        if masked.is_empty() {
+            return Ok(None);
+        }
+        self.write_stream_delta(task, offset, &masked).await
+    }
+
+    async fn write_stream_delta(
+        &mut self,
+        task: &str,
+        offset: u64,
+        masked: &str,
+    ) -> Result<Option<(bool, core_wire::domains::sync_push::Delta)>> {
         exec!(
             self,
             "UPDATE app.chat_dispatch SET stream_text=stream_text||$2 WHERE task_id=$1",
             task,
-            &masked
+            masked
         );
         self.notify_on_commit("runtime.delta");
         // Only an owner's chat or its named topic can be streamed. Never
@@ -272,7 +324,7 @@ impl PgWrite {
             core_wire::domains::sync_push::Delta {
                 task_id: task.to_owned(),
                 offset,
-                text: masked,
+                text: masked.to_owned(),
             },
         )))
     }

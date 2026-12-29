@@ -30,6 +30,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod run_mask;
+#[cfg(test)]
+use run_mask::RunMasks;
+use run_mask::{ActiveToolPorts, RunMaskPorts, RunMaskRegistry, RunStream};
+
 /// D24 supplies an allowlisted audit projection, never the raw CLI arguments.
 pub struct Audit;
 impl crate::domains::cli_environment::Audit for Audit {
@@ -81,6 +86,7 @@ pub struct Engine {
     supervisor: Supervisor,
     ports: Arc<Ports>,
     recovery: Startup,
+    run_masks: Arc<RunMaskRegistry>,
 }
 impl Engine {
     pub fn new(supervisor: Supervisor, ports: Arc<Ports>) -> Self {
@@ -88,6 +94,7 @@ impl Engine {
             supervisor,
             ports,
             recovery: Default::default(),
+            run_masks: Arc::new(RunMaskRegistry::default()),
         }
     }
 }
@@ -187,6 +194,7 @@ impl MediaCache {
 struct Driver {
     engine: Arc<Engine>,
     sync: Option<Arc<crate::domains::sync_push::Sync>>,
+    vault: Option<Arc<core_domain::domains::vault::VaultKey>>,
     store: PgStore,
     ctx: WorkspaceContext,
     fence: WriteFence,
@@ -215,6 +223,10 @@ impl Driver {
         let driver = Self {
             engine: job.state.service::<Engine>()?,
             sync: job.state.service::<crate::domains::sync_push::Sync>().ok(),
+            vault: job
+                .state
+                .service::<core_domain::domains::vault::VaultKey>()
+                .ok(),
             store: job.state.store()?.clone(),
             ctx: job.context,
             fence: job.fence,
@@ -235,13 +247,85 @@ impl Driver {
         .await?;
         Ok(driver)
     }
+    fn publish_delta(
+        &self,
+        run: &Run,
+        visible: Option<(bool, core_wire::domains::sync_push::Delta)>,
+    ) {
+        if let (Some(sync), Some((topic, delta))) = (&self.sync, visible) {
+            sync.streams.publish(
+                self.ctx.wid(),
+                &run.bot,
+                &run.conversation,
+                topic,
+                false,
+                &delta,
+            );
+        }
+    }
+
+    async fn flush_stream_in_tx(
+        &self,
+        tx: &mut core_store::postgres::PgWrite,
+        run: &Run,
+        stream: &mut RunStream,
+    ) -> Result<Option<(bool, core_wire::domains::sync_push::Delta)>> {
+        if run.task.is_none() || !stream.has_pending() {
+            return Ok(None);
+        }
+        let tail = if let Some(vault) = &self.vault {
+            let latest = match stream.masks.refresh(tx, vault).await {
+                Ok(masks) => masks,
+                Err(error) => {
+                    stream.discard();
+                    return Err(error);
+                }
+            };
+            stream.flush_with_masks(latest)
+        } else {
+            stream.flush()
+        };
+        if tail.is_empty() {
+            return Ok(None);
+        }
+        tx.append_stream_text(run, &tail).await
+    }
+
+    async fn flush_stream_standalone(&self, run: &Run, stream: &mut RunStream) -> Result<()> {
+        if run.task.is_none() || !stream.has_pending() {
+            return Ok(());
+        }
+        let mut tx = self.store.write(&self.ctx, &self.fence).await?;
+        let visible = self.flush_stream_in_tx(&mut tx, run, stream).await?;
+        tx.commit().await?;
+        self.publish_delta(run, visible);
+        Ok(())
+    }
+
+    async fn flush_stream_best_effort(&self, run: &Run, stream: &mut RunStream) {
+        if run.task.is_none() || !stream.has_pending() {
+            return;
+        }
+        if self.flush_stream_standalone(run, stream).await.is_err() {
+            stream.discard();
+        }
+    }
+
     async fn run_one(&self, run: &Run, mut start: StartRun) -> Result<RunOutcome> {
+        let mask_guard = self.engine.run_masks.register(self.ctx.wid(), run);
         let mut read = self.store.read(&self.ctx).await?;
+        // Snapshot the current vault into this run's monotonic protected set
+        // before starting the runner, so a secret deleted or rotated before
+        // the first delta or tool call stays masked for the entire run.
+        if let Some(vault) = &self.vault {
+            mask_guard.masks().refresh(&mut read, vault).await?;
+        }
         if start.tools.is_empty() {
             start.tools = declarations()?;
         }
         let spec = read.load_run(run, start).await?;
         drop(read);
+        let mut stream = RunStream::new(mask_guard.masks().clone());
         let mut sent = spec.start.inputs.iter().map(|i| i.seq).max().unwrap_or(0);
         let call = Call {
             cancel: self.stop.child_token(),
@@ -258,14 +342,24 @@ impl Driver {
         loop {
             tokio::select! {
                 biased;
-                ()=self.stop.cancelled()=>{handle.cancel.cancel();break}
+                ()=self.stop.cancelled()=>{
+                    self.flush_stream_best_effort(run,&mut stream).await;
+                    handle.cancel.cancel();
+                    break
+                }
                 _=tick.tick(),if !finished=>{
                     let mut read=self.store.read(&self.ctx).await?;
-                    if !read.run_alive(run).await?{handle.cancel.cancel();break}
+                    if !read.run_alive(run).await?{
+                        stream.discard();
+                        handle.cancel.cancel();
+                        break
+                    }
                     // A proposal can contain several parallel calls. Do not tear
                     // down the runner on the first approval request. Wait until
                     // every committed call has a durable disposition.
                     if awaiting && read.parkable(run).await? {
+                        drop(read);
+                        self.flush_stream_best_effort(run,&mut stream).await;
                         handle.cancel.cancel();
                         let _=handle.outcome.await;
                         return Ok(RunOutcome::AwaitingApproval)
@@ -275,6 +369,22 @@ impl Driver {
                     for (call_id,key) in &pending{
                         if let Reply::Result(result)=read.lookup_tool(run,call_id).await?{
                             ready.push((key.clone(),result));
+                        }
+                    }
+                    if !ready.is_empty() {
+                        let masks = if let Some(vault) = &self.vault {
+                            stream.masks.refresh(&mut read, vault).await?
+                        } else {
+                            stream.masks.current()
+                        };
+                        if !masks.is_empty() {
+                            for (_, result) in &mut ready {
+                                result.result = core_domain::domains::runtime::media::mask_media_value(
+                                    &result.result,
+                                    &masks,
+                                )
+                                .0;
+                            }
                         }
                     }
                     drop(read);
@@ -289,13 +399,18 @@ impl Driver {
                     }
                 }
                 next=handle.events.recv()=>{
-                    let Some(event)=next else{break};
+                    let Some(event)=next else{
+                        self.flush_stream_best_effort(run,&mut stream).await;
+                        break
+                    };
                     let terminal=matches!(&event,RunEvent::Message(Frame{message:Message::Finish{..},..}));
-                    let response=match self.process_with_cache(run,event,&call,&mut media_cache).await {
+                    let response=match self.process_with_state(run,event,&call,&mut media_cache,&mut stream).await {
                         Ok(response)=>response,
                         Err(error)=>{
                             // A failed registration cannot ACK the runner.
-                            // Cancel out of band and reap it before leaving work.
+                            // Flush any safe tail if still verifiable, then
+                            // cancel out of band and reap it before leaving work.
+                            self.flush_stream_best_effort(run,&mut stream).await;
                             handle.cancel.cancel();
                             let _=handle.outcome.await;
                             return Err(error);
@@ -303,6 +418,14 @@ impl Driver {
                     };
                     if let Some(mut command)=response{
                         if let Message::ToolResult(result)=&mut command.message{
+                            let masks = stream.masks.current();
+                            if !masks.is_empty() {
+                                result.result = core_domain::domains::runtime::media::mask_media_value(
+                                    &result.result,
+                                    &masks,
+                                )
+                                .0;
+                            }
                             self.deliver_pairing(run,result);
                         }
                         if let Message::ToolPending{call_id,state}= &command.message{
@@ -310,7 +433,10 @@ impl Driver {
                             awaiting |= *state==PendingState::Approval;
                         }
                         finished=terminal;
-                        if send(&handle,command.request_id,command.message).await.is_err(){break}
+                        if send(&handle,command.request_id,command.message).await.is_err(){
+                            self.flush_stream_best_effort(run,&mut stream).await;
+                            break
+                        }
                     }
                 }
             }
@@ -399,6 +525,7 @@ impl Driver {
         self.process_with_cache(run, event, call, &mut cache).await
     }
 
+    #[cfg(test)]
     async fn process_with_cache(
         &self,
         run: &Run,
@@ -406,7 +533,26 @@ impl Driver {
         call: &Call,
         media_cache: &mut MediaCache,
     ) -> Result<Option<RunCommand>> {
-        let ports = &*self.engine.ports;
+        let mut stream = RunStream::new(Arc::new(RunMasks::new()));
+        self.process_with_state(run, event, call, media_cache, &mut stream)
+            .await
+    }
+
+    async fn process_with_state(
+        &self,
+        run: &Run,
+        event: RunEvent,
+        call: &Call,
+        media_cache: &mut MediaCache,
+        stream: &mut RunStream,
+    ) -> Result<Option<RunCommand>> {
+        let raw_ports = &*self.engine.ports;
+        let masked_ports = RunMaskPorts::new(
+            self.engine.ports.clone(),
+            stream.masks.clone(),
+            self.vault.clone(),
+        );
+        let ports: &Ports = &masked_ports;
         if let RunEvent::Message(Frame {
             message:
                 Message::MediaRead {
@@ -424,7 +570,7 @@ impl Driver {
                 self.read_tool_image(run, call_id, index, *offset, *limit, media_cache)
                     .await
             } else {
-                ports
+                raw_ports
                     .media(run, attachment_ref, *offset, *limit, call)
                     .await
             };
@@ -453,6 +599,9 @@ impl Driver {
             ..
         }) = &event
         {
+            if usage.purpose == Purpose::Answer {
+                self.flush_stream_standalone(run, stream).await?;
+            }
             let through = self
                 .store
                 .register_result(&self.ctx, &self.fence, &UsageReceipt { run, usage })
@@ -465,7 +614,15 @@ impl Driver {
                 },
             }));
         }
+        if let RunEvent::Message(Frame {
+            message: Message::TextDelta { offset, .. },
+            ..
+        }) = &event
+        {
+            stream.check_raw_offset(*offset)?;
+        }
         let mut tx = self.store.write(&self.ctx, &self.fence).await?;
+        let mut flushed = None;
         let (request_id, reply) = match event {
             RunEvent::Checkpoint {
                 seq,
@@ -473,6 +630,7 @@ impl Driver {
                 id,
                 mut snapshot,
             } => {
+                flushed = self.flush_stream_in_tx(&mut tx, run, stream).await?;
                 let n = tx.checkpoint_run(run, &id, &mut snapshot, ports).await?;
                 (
                     Some(request_id),
@@ -499,18 +657,25 @@ impl Driver {
                         model,
                         purpose,
                         max_tokens,
-                    } => Some(
-                        tx.model_permit(
-                            run,
-                            request_id.as_deref().ok_or(CoreError::Invalid)?,
-                            purpose,
-                            &model,
-                            max_tokens,
-                            ports,
+                    } => {
+                        flushed = self.flush_stream_in_tx(&mut tx, run, stream).await?;
+                        Some(
+                            tx.model_permit(
+                                run,
+                                request_id.as_deref().ok_or(CoreError::Invalid)?,
+                                purpose,
+                                &model,
+                                max_tokens,
+                                ports,
+                            )
+                            .await?,
                         )
-                        .await?,
-                    ),
+                    }
                     Message::ToolIntent { entry_id, proposal } => {
+                        flushed = self.flush_stream_in_tx(&mut tx, run, stream).await?;
+                        if let Some(vault) = &self.vault {
+                            stream.masks.refresh(&mut tx, vault).await?;
+                        }
                         let intent = map_intent(entry_id, proposal)?;
                         Some(tool_reply(
                             intent.call.call_id.clone(),
@@ -518,41 +683,65 @@ impl Driver {
                         ))
                     }
                     Message::ToolLookup { call_id } => {
+                        flushed = self.flush_stream_in_tx(&mut tx, run, stream).await?;
                         if let Some((entry, proposal)) = tx.unsubmitted(run, &call_id).await? {
+                            if let Some(vault) = &self.vault {
+                                stream.masks.refresh(&mut tx, vault).await?;
+                            }
                             let result = tx
                                 .propose(run, &map_intent(entry, proposal)?, ports)
                                 .await?;
                             tx.commit().await?;
+                            self.publish_delta(run, flushed);
                             return Ok(Some(RunCommand {
                                 request_id,
                                 message: tool_reply(call_id, result),
                             }));
                         }
-                        drop(tx);
-                        let result = self
-                            .store
-                            .read(&self.ctx)
-                            .await?
-                            .lookup_tool(run, &call_id)
-                            .await?;
+                        if flushed.is_some() {
+                            tx.commit().await?;
+                            self.publish_delta(run, flushed);
+                        } else {
+                            drop(tx);
+                        }
+                        let mut read = self.store.read(&self.ctx).await?;
+                        if let Some(vault) = &self.vault {
+                            stream.masks.refresh(&mut read, vault).await?;
+                        }
+                        let result = read.lookup_tool(run, &call_id).await?;
                         return Ok(Some(RunCommand {
                             request_id,
                             message: tool_reply(call_id, result),
                         }));
                     }
                     Message::TextDelta { offset, text } => {
-                        let visible = tx.stream_run(run, offset, &text, ports).await?;
+                        tx.assert_run(run).await?;
+                        let masked = if let Some(vault) = &self.vault {
+                            let latest = match stream.masks.refresh(&mut tx, vault).await {
+                                Ok(masks) => masks,
+                                Err(error) => {
+                                    stream.discard();
+                                    return Err(error);
+                                }
+                            };
+                            stream.advance_raw_offset(offset, &text)?;
+                            stream.push_with_masks(&text, latest)
+                        } else {
+                            stream.advance_raw_offset(offset, &text)?;
+                            let latest = stream.masks.current();
+                            if !latest.is_empty() || stream.has_pending() {
+                                stream.push_with_masks(&text, latest)
+                            } else {
+                                raw_ports.visible(&mut tx, run, &text).await?
+                            }
+                        };
+                        let visible = if masked.is_empty() {
+                            None
+                        } else {
+                            tx.append_stream_text(run, &masked).await?
+                        };
                         tx.commit().await?;
-                        if let (Some(sync), Some((topic, delta))) = (&self.sync, visible) {
-                            sync.streams.publish(
-                                self.ctx.wid(),
-                                &run.bot,
-                                &run.conversation,
-                                topic,
-                                false,
-                                &delta,
-                            );
-                        }
+                        self.publish_delta(run, visible);
                         return Ok(None);
                     }
                     Message::HandoverContext { covered_ids } => {
@@ -562,8 +751,12 @@ impl Driver {
                         ))
                     }
                     Message::HandoverDiscard => ack(tx.discard_prepared(run).await?),
-                    Message::Compact(c) => Some(tx.compact_run(run, &c, seq, ports).await?),
+                    Message::Compact(c) => {
+                        flushed = self.flush_stream_in_tx(&mut tx, run, stream).await?;
+                        Some(tx.compact_run(run, &c, seq, ports).await?)
+                    }
                     Message::Finish { output, .. } => {
+                        flushed = self.flush_stream_in_tx(&mut tx, run, stream).await?;
                         ack(tx.finish_run(run, &output, ports).await?)
                     }
                     _ => return Err(CoreError::Invalid),
@@ -572,6 +765,7 @@ impl Driver {
             }
         };
         tx.commit().await?;
+        self.publish_delta(run, flushed);
         Ok(reply.map(|message| RunCommand {
             request_id,
             message,
@@ -742,13 +936,27 @@ async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
     for attempt in attempts {
         let lane = driver.clone();
         work.spawn(async move {
+            let begin_ports = ActiveToolPorts::new(
+                lane.engine.ports.clone(),
+                lane.engine.run_masks.clone(),
+                lane.ctx.wid(),
+                None,
+                lane.vault.clone(),
+            );
             let mut tx = lane.store.write(&lane.ctx, &lane.fence).await?;
-            let ready = tx.begin_effect(&attempt, &*lane.engine.ports).await?;
+            let ready = tx.begin_effect(&attempt, &begin_ports).await?;
             let Some(op) = ready else {
                 return tx.commit().await.map(|_| ());
             };
+            let tool_ports = ActiveToolPorts::new(
+                lane.engine.ports.clone(),
+                lane.engine.run_masks.clone(),
+                lane.ctx.wid(),
+                Some(op.task.clone()),
+                lane.vault.clone(),
+            );
             let Preparation::Ready(outbound) =
-                prepare_outbound(&mut tx, &attempt, &op, &*lane.engine.ports).await?
+                prepare_outbound(&mut tx, &attempt, &op, &tool_ports).await?
             else {
                 return tx.commit().await.map(|_| ());
             };
@@ -771,7 +979,7 @@ async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
                 attempt: &attempt,
                 operation: &op,
                 result: &result,
-                mask: ports,
+                mask: &tool_ports,
             };
             lane.store
                 .register_result(&lane.ctx, &lane.fence, &receipt)
