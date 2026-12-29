@@ -570,7 +570,7 @@ describe("NexAgent nex todo", () => {
     const denyPromise = runNode(nexMjs, ["todo", "delete", newId, "--version", "3"], { env: baseEnv });
     const denyCard = await waitConfirmCard();
     expect(denyCard.summary).toContain("CLI已更新待办");
-    await app.cliHub.answer(denyCard.id, "deny", undefined, "owner");
+    await app.cliHub.answer("owner", denyCard.id, "deny");
     const denyRes = await denyPromise;
     expect(denyRes.code).toBe(1);
     expect(denyRes.stderr).toContain("未执行删除");
@@ -578,7 +578,7 @@ describe("NexAgent nex todo", () => {
 
     const allowPromise = runNode(nexMjs, ["todo", "delete", newId, "--version", "3", "--json"], { env: baseEnv });
     const allowCard = await waitConfirmCard();
-    await app.cliHub.answer(allowCard.id, "allow", undefined, "owner");
+    await app.cliHub.answer("owner", allowCard.id, "allow");
     const allowRes = await allowPromise;
     expect(allowRes.code).toBe(0);
     expect(JSON.parse(allowRes.stdout).data).toMatchObject({ deleted: true, id: newId, title: "CLI已更新待办" });
