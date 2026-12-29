@@ -58,6 +58,7 @@ enum Decision {
     Login,
     Workspace(Destination),
     Fallback(Miss),
+    DenyResource(&'static str),
 }
 
 // During migration these requests belong to Node. Once the directory is
@@ -171,6 +172,9 @@ async fn dispatch(
                 }
                 Decision::Fallback(miss) => {
                     req.extensions_mut().insert(miss);
+                }
+                Decision::DenyResource(kind) => {
+                    req.extensions_mut().insert(Miss::Resource(kind));
                 }
                 Decision::Login => {}
             }
@@ -520,12 +524,13 @@ impl Gateway {
             let Ok(digest) = self.resource_digest(kind, &value) else {
                 return Ok(Decision::Fallback(Miss::Resource(kind)));
             };
-            let Some(found) = self
-                .read()
-                .await?
-                .lookup_account_resource(kind, &digest)
-                .await?
-            else {
+            // Use one repeatable-read snapshot so concurrent deletion/revocation
+            // cannot create a window that leaks a revoked credential to Node.
+            let mut read = self.read().await?;
+            let Some(found) = read.lookup_account_resource(kind, &digest).await? else {
+                if read.is_account_resource_revoked(kind, &digest).await? {
+                    return Ok(Decision::DenyResource(kind));
+                }
                 return Ok(Decision::Fallback(Miss::Resource(kind)));
             };
             admit(found.state)?;

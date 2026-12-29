@@ -21,7 +21,9 @@ struct DeleteHarness {
     ws_admin: WorkspaceAdminClient,
     ws_admin_addr: SocketAddr,
     ws_admin_down: Arc<AtomicBool>,
+    ws_activate_failures: Arc<AtomicUsize>,
     ws_deactivate_calls: Arc<AtomicUsize>,
+    node_calls: Arc<AtomicUsize>,
     provider_delete_status: Arc<AtomicUsize>,
     provider_delete_calls: Arc<AtomicUsize>,
     primary: Uuid,
@@ -50,7 +52,7 @@ fn ws_app(wid: Uuid, stop: CancellationToken) -> Application {
     }
 }
 
-fn passthrough_node() -> Router {
+fn passthrough_node(calls: Arc<AtomicUsize>) -> Router {
     let echo = get(|socket: WebSocketUpgrade| async move {
         socket.on_upgrade(|mut ws| async move {
             while let Some(Ok(msg)) = ws.recv().await {
@@ -60,10 +62,26 @@ fn passthrough_node() -> Router {
             }
         })
     });
+    let ws_calls = calls.clone();
+    let dcp_echo = get(move |socket: WebSocketUpgrade| {
+        ws_calls.fetch_add(1, SeqCst);
+        async move {
+            socket.on_upgrade(|mut ws| async move {
+                while let Some(Ok(msg)) = ws.recv().await {
+                    if ws.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        }
+    });
     Router::new()
-        .route("/dcp/v1/connect", echo.clone())
+        .route("/dcp/v1/connect", dcp_echo)
         .route("/api/cli-agents/stream", echo)
-        .fallback(|| async { Json(json!({"node": true})) })
+        .fallback(move || {
+            calls.fetch_add(1, SeqCst);
+            async { Json(json!({"node": true})) }
+        })
 }
 
 async fn setup_delete_harness(db: &Database) -> DeleteHarness {
@@ -103,16 +121,27 @@ async fn setup_delete_harness(db: &Database) -> DeleteHarness {
         .unwrap();
 
     let ws_admin_down = Arc::new(AtomicBool::new(false));
+    let ws_activate_failures = Arc::new(AtomicUsize::new(0));
     let ws_deactivate_calls = Arc::new(AtomicUsize::new(0));
+    let node_calls = Arc::new(AtomicUsize::new(0));
     let down_flag = ws_admin_down.clone();
+    let act_failures = ws_activate_failures.clone();
     let deact_counter = ws_deactivate_calls.clone();
     let gated_admin_router = Router::new().fallback(move |req: Request| {
         let down = down_flag.clone();
+        let act_fail = act_failures.clone();
         let counter = deact_counter.clone();
         let inner = raw_admin_router.clone();
         async move {
             if req.uri().path().ends_with("/deactivate") {
                 counter.fetch_add(1, SeqCst);
+            }
+            if req.uri().path().ends_with("/activate")
+                && act_fail
+                    .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             if down.load(SeqCst) {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -241,7 +270,7 @@ async fn setup_delete_harness(db: &Database) -> DeleteHarness {
         serve(issuer_listener, issuer_router),
         serve(ws_business_listener, business_router),
         serve(ws_admin_listener, gated_admin_router),
-        serve(node_listener, passthrough_node()),
+        serve(node_listener, passthrough_node(node_calls.clone())),
         serve(public_listener, public.clone()),
     ];
 
@@ -274,7 +303,9 @@ async fn setup_delete_harness(db: &Database) -> DeleteHarness {
         ws_admin,
         ws_admin_addr,
         ws_admin_down,
+        ws_activate_failures,
         ws_deactivate_calls,
+        node_calls,
         provider_delete_status,
         provider_delete_calls,
         primary,
@@ -869,6 +900,200 @@ async fn unified_delete_provider_rejection_restores_and_unknown_reconciles() {
         drop(read);
         assert!(h.g.bindings.protection.check(&h.other.to_string()).is_err());
         run(&h.public, req("/api/thing/42", "other-tok", None), 401).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unified_delete_rejected_retries_w_activation_via_maintenance_until_active() {
+    isolated(|db| async move {
+        let h = setup_delete_harness(&db).await;
+        issue_session(&h.g, h.other, "new", "4", "o-1", "other-tok").await;
+
+        // Provider rejects (403) while W's old PG lease temporarily rejects
+        // the first two `activate` attempts (immediate + 1st maintenance tick).
+        h.provider_delete_status.store(403, SeqCst);
+        h.ws_activate_failures.store(2, SeqCst);
+        run(
+            &h.public,
+            req(
+                "/api/account/delete",
+                "other-tok",
+                Some(json!({"confirm": "DELETE"})),
+            ),
+            403,
+        )
+        .await;
+
+        // Account stays safely draining with a durable `account_restore` effect.
+        assert_eq!(
+            h.g.read()
+                .await
+                .unwrap()
+                .account_route_by_wid(h.other)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            AccountRouteState::Draining
+        );
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.identity_effect
+             WHERE kind='account_restore' AND ref=$1 AND state='ready')",
+        )
+        .bind(h.other.to_string())
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(ready);
+
+        // 1st maintenance retry still sees old lease (503) -> stays `ready` & `draining`.
+        assert!(h.g.process_account_restore(&call()).await.is_err());
+        assert_eq!(
+            h.g.read()
+                .await
+                .unwrap()
+                .account_route_by_wid(h.other)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            AccountRouteState::Draining
+        );
+
+        // Advance `due_ms` to simulate backoff elapsing -> 2nd maintenance retry succeeds.
+        let fence = h.g.ctx.claim(&h.g.store, &call()).await.unwrap();
+        db.seed(
+            &h.g.store,
+            &h.g.ctx,
+            &fence,
+            "UPDATE control.identity_effect SET due_ms=0 WHERE kind='account_restore'",
+        )
+        .await;
+        assert_eq!(h.g.process_account_restore(&call()).await.unwrap(), true);
+        assert_eq!(h.g.process_account_restore(&call()).await.unwrap(), false);
+
+        // Route restored to `active`, W slot ready again, session works!
+        assert_eq!(
+            h.g.read()
+                .await
+                .unwrap()
+                .account_route_by_wid(h.other)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            AccountRouteState::Active
+        );
+        let restored: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.identity_effect
+             WHERE kind='account_restore' AND ref=$1 AND state='done' AND resolution='restored')",
+        )
+        .bind(h.other.to_string())
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(restored);
+        assert!(
+            h.ws_admin
+                .list(&call())
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s.wid == h.other && s.ready)
+        );
+        assert_eq!(
+            run(&h.public, req("/api/thing/42", "other-tok", None), 200)
+                .await
+                .1["wid"],
+            json!(h.other)
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unified_delete_revoked_resources_never_passthrough_to_node() {
+    isolated(|db| async move {
+        let h = setup_delete_harness(&db).await;
+        issue_session(&h.g, h.other, "new", "4", "o-1", "other-tok").await;
+        let monitor = Uuid::new_v4().to_string();
+        let scan = "0123456789abcdefABCDEF";
+        seed_resource(&h.g, h.other, "device", "dev-other").await;
+        seed_resource(&h.g, h.other, "device_pair", "ABCD-5678").await;
+        seed_resource(&h.g, h.other, "ext", "nbext_other").await;
+        seed_resource(&h.g, h.other, "signal", "nbsig_other").await;
+        seed_resource(&h.g, h.other, "feishu_scan", scan).await;
+        seed_resource(&h.g, h.other, "github", &monitor).await;
+
+        run(
+            &h.public,
+            req(
+                "/api/account/delete",
+                "other-tok",
+                Some(json!({"confirm": "DELETE"})),
+            ),
+            202,
+        )
+        .await;
+        h.node_calls.store(0, SeqCst);
+
+        // Every revoked resource of the deleted account must be rejected locally
+        // at G and must NEVER fall through to passthrough Node.
+        let device_req = |uri: &str, token: &str| {
+            let mut r = req(uri, "", None);
+            r.headers_mut().remove(header::COOKIE);
+            r.headers_mut().insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            r
+        };
+        run(
+            &h.public,
+            device_req("/api/devices/hold-status", "dev-other"),
+            401,
+        )
+        .await;
+        run(&h.public, device_req("/dcp/v1/connect", "dev-other"), 401).await;
+        run(
+            &h.public,
+            device_req("/api/ext/v1/messages", "nbext_other"),
+            401,
+        )
+        .await;
+        let mut sig_req = req("/api/ext/v1/signal", "", None);
+        sig_req.headers_mut().remove(header::COOKIE);
+        sig_req
+            .headers_mut()
+            .insert("x-nexbot-signal-key", "nbsig_other".parse().unwrap());
+        run(&h.public, sig_req, 401).await;
+        let mut scan_req = req(&format!("/feishu/s/{scan}"), "", None);
+        scan_req.headers_mut().remove(header::COOKIE);
+        run(&h.public, scan_req, 410).await;
+        run(
+            &h.public,
+            req(&format!("/hooks/github/{monitor}"), "", Some(json!({}))),
+            404,
+        )
+        .await;
+        run(
+            &h.public,
+            req("/api/devices/claim", "", Some(json!({"code": "ABCD-5678"}))),
+            404,
+        )
+        .await;
+        assert_eq!(h.node_calls.load(SeqCst), 0);
+
+        // Unmigrated device credential still relays to passthrough Node as before.
+        let (_, relayed) = run(
+            &h.public,
+            device_req("/api/devices/hold-status", "never-migrated-dev"),
+            200,
+        )
+        .await;
+        assert_eq!(relayed["node"], true);
+        assert_eq!(h.node_calls.load(SeqCst), 1);
     })
     .await
 }

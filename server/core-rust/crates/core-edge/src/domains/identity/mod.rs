@@ -768,6 +768,15 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                 // recovering a logout whose public request disconnected.
                 let (result, changes) = tokio::join!(revoke, dispatch_changes(&run));
                 result?;
+                if !run.stop.is_cancelled() {
+                    let call = Call {
+                        cancel: run.stop.child_token(),
+                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                    };
+                    let _ =
+                        tokio::time::timeout_at(call.deadline, g.process_account_restore(&call))
+                            .await;
+                }
                 if !run.stop.is_cancelled()
                     && let Ok(checks) = run.state.service::<DeletionVerifier>()
                 {

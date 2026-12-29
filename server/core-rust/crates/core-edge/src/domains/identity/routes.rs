@@ -283,6 +283,17 @@ impl Gateway {
         workspace_admin: &WorkspaceAdminClient,
         fence: &core_domain::access::WriteFence,
     ) {
+        // Persist a durable retryable restore intent BEFORE trying immediate
+        // activation: W's previous PG lease may still be active (~15s), in
+        // which case `identity.maintenance` retries until activation succeeds.
+        if let Ok(mut tx) = self.store.write(&self.ctx, fence).await
+            && tx
+                .queue_account_restore(id, wid, self.network.primary)
+                .await
+                .is_ok()
+        {
+            let _ = tx.commit().await;
+        }
         let restore = Call {
             cancel: tokio_util::sync::CancellationToken::new(),
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
@@ -290,12 +301,40 @@ impl Gateway {
         if workspace_admin.activate(wid, &restore).await.is_ok()
             && let Ok(mut tx) = self.store.write(&self.ctx, fence).await
             && tx
-                .restore_account_after_rejected_delete(id, wid, self.network.primary)
+                .complete_account_restore(id, wid, self.network.primary)
                 .await
                 .is_ok()
         {
             let _ = tx.commit().await;
         }
+    }
+
+    /// Retry one due durable account restore queued after a rejected or
+    /// cancelled deletion whose W slot had already been deactivated.
+    pub(super) async fn process_account_restore(&self, call: &Call) -> Result<bool> {
+        let Some(workspace_admin) = self.workspace_admin.clone() else {
+            return Ok(false);
+        };
+        let mut tx = self.write(call).await?;
+        let fence = tx.fence().clone();
+        let next = tx.next_account_restore().await?;
+        tx.commit().await?;
+        let Some((id, wid)) = next else {
+            return Ok(false);
+        };
+        let Ok(_guard) = self
+            .exchange_lock(&format!("delete:{wid}"))
+            .await
+            .try_lock_owned()
+        else {
+            return Ok(false);
+        };
+        workspace_admin.activate(wid, call).await?;
+        let mut tx = self.store.write(&self.ctx, &fence).await?;
+        tx.complete_account_restore(id, wid, self.network.primary)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn account_delete(
@@ -371,15 +410,9 @@ impl Gateway {
             return Err(error(503, "暂时无法注销账号，请稍后重试"));
         }
         if let Err(e) = call.check() {
-            let restore = Call {
-                cancel: tokio_util::sync::CancellationToken::new(),
-                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-            };
-            if workspace_admin.activate(wid, &restore).await.is_ok() {
-                self.abort_account_delete(id, wid).await;
-            } else {
-                let _ = self.unsent(&id.to_string(), None).await;
-            }
+            let _ = self.unsent(&id.to_string(), None).await;
+            self.restore_rejected_account_delete(id, wid, &workspace_admin, &fence)
+                .await;
             return Err(e);
         }
         let (result, rejected) = self.provider.delete(u, ip).await;
