@@ -85,6 +85,7 @@ struct Directory {
     origin: String,
     shared_db: Option<SharedDbConfig>,
     shared_pool: tokio::sync::OnceCell<sqlx::PgPool>,
+    job_concurrency: http::jobs::JobConcurrency,
 }
 
 fn private_dir(path: &Path) -> Result<()> {
@@ -447,6 +448,7 @@ pub(super) fn load(path: &Path) -> Result<(MultiSettings, Arc<MultiWorkspaceHost
         admin: admin.clone(),
         shared_db,
         shared_pool: tokio::sync::OnceCell::new(),
+        job_concurrency: http::jobs::JobConcurrency::for_pool_size(max_connections),
     };
     let host =
         MultiWorkspaceHost::new_with_state(Arc::new(directory), incoming, bridge, admin, state)?;
@@ -662,6 +664,12 @@ impl Directory {
             ),
             collector: domains::cli_environment::stats::Client::from_env()?,
         };
-        compose_checked(store, settings, shutdown).await
+        compose_checked_with_concurrency(
+            store,
+            settings,
+            shutdown,
+            self.job_concurrency.clone(),
+        )
+        .await
     }
 }

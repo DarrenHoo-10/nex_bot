@@ -108,6 +108,7 @@ impl PgWrite {
                 kind,
                 through
             );
+            self.notify_on_commit(crate::postgres::topics::WECOM);
         }
         Ok(count == 128)
     }

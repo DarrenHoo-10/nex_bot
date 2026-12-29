@@ -249,6 +249,7 @@ const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Every(Duration::from_secs(60)),
     stop: jobs::Stop::Cancel,
+    wake_topics: &[],
     run: |run| {
         Box::pin(async move {
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
@@ -500,6 +501,7 @@ async fn due_job_only_wakes_on_committed_topic() {
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &[],
         run: |run| {
             Box::pin(async move {
                 if matches!(run.phase, jobs::Phase::Tick) {

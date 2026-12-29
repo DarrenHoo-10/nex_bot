@@ -15,6 +15,7 @@ pub const JOBS: &[Job] = &[
         owner: Owner::Workspace,
         schedule: Schedule::Due,
         stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &["library.index"],
         run: |r| Box::pin(index(r)),
     },
     Job {
@@ -22,6 +23,7 @@ pub const JOBS: &[Job] = &[
         owner: Owner::Workspace,
         schedule: Schedule::Every(Duration::from_secs(60)),
         stop: Stop::Cancel,
+        wake_topics: &[],
         run: |r| Box::pin(remind(r)),
     },
     Job {
@@ -29,6 +31,7 @@ pub const JOBS: &[Job] = &[
         owner: Owner::Workspace,
         schedule: Schedule::Every(Duration::from_secs(60)),
         stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[],
         run: |r| Box::pin(compose(r)),
     },
     Job {
@@ -36,6 +39,7 @@ pub const JOBS: &[Job] = &[
         owner: Owner::Workspace,
         schedule: Schedule::Due,
         stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &["library.matters"],
         run: |r| Box::pin(matters_job(r)),
     },
 ];

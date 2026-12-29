@@ -376,6 +376,7 @@ fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
             "cli.attention",
             "cli.requests",
             "cli.image_sweep",
+            "queue.prune",
         ] {
             assert_eq!(
                 registry

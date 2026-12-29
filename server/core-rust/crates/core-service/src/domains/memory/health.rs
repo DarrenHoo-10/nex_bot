@@ -29,5 +29,6 @@ pub const JOB: jobs::Job = jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Every(HEALTH_INTERVAL),
     stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+    wake_topics: &[],
     run: |run| Box::pin(check(run)),
 };

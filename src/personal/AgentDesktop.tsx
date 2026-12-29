@@ -1,6 +1,24 @@
 import { startWebUpdateChecks, webUpdates } from "./web-updates";
 import { useEventCallback } from "./use-event-callback";
 import { canAppendHistory, expireCallDetails, isCallRetention, isExplicitRewindEvent, isOlderSync, isPrivacyUpdate, mergeHistoryMessages, PRIVACY_CHANGE, refreshHistory, reuseWorkspaceRows, sameDurableHistory, sameHistory, syncWorkspaceId, type HistoryWindow } from "./workspace-sync";
+import {
+  applyBotLastMessagePreview,
+  applyOptimisticReadToBots,
+  applyOptimisticReadToTopics,
+  buildOutgoingPreviewText,
+  canMarkChatRead,
+  createOptimisticReadEntry,
+  createRefreshCoalescer,
+  extractLatestPreviewFromHistory,
+  maxHistorySeq,
+  reconcileOptimisticReadsOnState,
+  reconcileOptimisticReadsOnTopics,
+  revertBotLastMessagePreview,
+  shouldClearHistoryTargetOnScrollToBottom,
+  shouldRefreshOnForeground,
+  type BotPreviewSnapshot,
+  type OptimisticReadEntry,
+} from "./unread-responsiveness";
 import { userErrorText } from "../lib/http-errors";
 import { formatCompactTokens } from "../lib/token-count";
 import { messageActionTarget, type MessageQuote, MessageSelectionBar, quotePrefix, SelectableMessage, useMessageActions } from "./components/MessageSelection";
@@ -632,6 +650,8 @@ export function AgentDesktop() {
   };
   const draftRevision = (key: string) => draftRevisions.current.get(key) ?? 0;
   const conversation = topicMode ? topicId : undefined;
+  const conversationRef = useRef<string | undefined>(conversation);
+  conversationRef.current = conversation;
   const draftKey = conversation ? JSON.stringify([botId,conversation]) : botId;
   const [dictating, setDictating] = useState(false);
   const destination = useRef(draftKey);
@@ -1254,13 +1274,39 @@ export function AgentDesktop() {
   }, [showingAgentWorkspace, activeAndroidBotId]);
   const memoryVersions = useRef(new Map<string, string>()), messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const markReadRef = useRef<((currentBot: string, key: string, topicConversation: string | undefined, history: RecordRow[]) => void) | undefined>(undefined);
   const transcriptScroll = useTranscriptScroll({
     scrollRef: scroll,
     contentRef: transcriptInner,
     observeKey: state && chatInView ? `${draftKey}:${chatEntrySeq}` : null,
     pillShowDistance: SCROLL_TO_BOTTOM_THRESHOLD,
     pillHideDistance: SCROLL_TO_BOTTOM_HIDE_THRESHOLD,
-    onFollowingChange: (next) => { if (next) setNewBelowCount(0); },
+    onFollowingChange: (next) => {
+      if (!next) return;
+      setNewBelowCount(0);
+      const currentBot = selected.current;
+      const currentKey = destination.current;
+      const currentWindow = loaded.current;
+      if (
+        currentWindow?.key === currentKey
+        && shouldClearHistoryTargetOnScrollToBottom({
+          historyTarget: historyTarget.current,
+          currentBotId: currentBot,
+          scrolledTargetId: scrolledTarget.current,
+          atLatestTail: Boolean(currentWindow.atLatestTail),
+        })
+      ) {
+        historyTarget.current = undefined;
+        scrolledTarget.current = "";
+        setFocusedMessage("");
+        setShowScrollPill(false);
+        markReadRef.current?.(currentBot, currentKey, conversationRef.current, currentWindow.messages);
+        return;
+      }
+      if (currentWindow?.key === currentKey && chatInViewRef.current) {
+        markReadRef.current?.(currentBot, currentKey, conversationRef.current, currentWindow.messages);
+      }
+    },
     onPillChange: (visible) => {
       if (historyTarget.current) { setShowScrollPill(messagesRef.current.length > 0); return; }
       setShowScrollPill(visible && messagesRef.current.length > 0);
@@ -1390,19 +1436,75 @@ export function AgentDesktop() {
     setStreaming((current) => (current.length ? [] : current));
   }, [cancelDeltaRaf]);
   const pendingRewind = useRef<{ workspaceId: string; bootId: string; cursor: number; privacyEpoch: number } | undefined>(undefined);
-  const offline = useCallback(() => { ++serial.current; pendingRewind.current = undefined; loaded.current = undefined; localHistory.current.clear(); readPositions.current.clear(); historySync.current = undefined; pendingSend.current = undefined; clearStreaming({ resetGeneration: true }); setConnected(false); setMessages([]); setSendingBotId(undefined); setExternalWait(null); setState(undefined); setDialog(null); setComputerPreview(null); setError("Core 连接中断，正在重新同步…"); }, [clearStreaming, setMessages]);
+  const optimisticReads = useRef(new Map<string, OptimisticReadEntry>());
+  const offline = useCallback(() => { ++serial.current; pendingRewind.current = undefined; loaded.current = undefined; localHistory.current.clear(); readPositions.current.clear(); optimisticReads.current.clear(); historySync.current = undefined; pendingSend.current = undefined; clearStreaming({ resetGeneration: true }); setConnected(false); setMessages([]); setSendingBotId(undefined); setExternalWait(null); setState(undefined); setDialog(null); setComputerPreview(null); setError("Core 连接中断，正在重新同步…"); }, [clearStreaming, setMessages]);
   const drafts = useRef(new Map<string, string>()), readPositions = useRef(new Map<string, number>()), retries = useRef(new Map<string, { botId: string; text: string; id: string }>());
   selected.current = botId; pageRef.current = page;
-  const markRead = useCallback((currentBot: string, key: string, topicConversation: string | undefined, history: RecordRow[]) => {
-    const through = Number(history.at(-1)?.seq ?? 0);
-    if (!currentBot || !through) return;
-    if (historyTarget.current?.botId === currentBot || !chatInViewRef.current || !document.hasFocus()) return;
-    if (through <= (readPositions.current.get(key) ?? 0)) return;
+  const markRead = useCallback((
+    currentBot: string,
+    key: string,
+    topicConversation: string | undefined,
+    history: RecordRow[],
+    options?: {
+      knownServerSeq?: number;
+      bots?: readonly RecordRow[];
+      topics?: readonly FinanceTopic[];
+      baselineCursor?: number;
+      skipStateUpdate?: boolean;
+    },
+  ) => {
+    const through = maxHistorySeq(history);
+    const previousReadPos = readPositions.current.get(key);
+    if (!canMarkChatRead({
+      currentBotId: currentBot,
+      through,
+      lastReadSeq: previousReadPos ?? 0,
+      historyTargetBotId: historyTarget.current?.botId,
+      chatInView: chatInViewRef.current,
+      documentFocused: document.hasFocus(),
+      visibilityState: document.visibilityState,
+    })) return;
     readPositions.current.set(key, through);
+    const entry = createOptimisticReadEntry({
+      key,
+      botId: currentBot,
+      conversationId: topicConversation,
+      through,
+      history,
+      bots: options?.bots ?? botsRef.current,
+      topics: options?.topics ?? topicsRef.current,
+      knownServerSeq: options?.knownServerSeq,
+      baselineCursor: options?.baselineCursor ?? latestSyncRef.current?.cursor,
+    });
+    optimisticReads.current.set(key, entry);
+    if (!options?.skipStateUpdate) {
+      if (topicConversation) {
+        setTopicCatalog((catalog) => {
+          if (catalog.botId !== currentBot) return catalog;
+          const nextTopics = applyOptimisticReadToTopics(catalog.topics, entry, history, options?.knownServerSeq).topics;
+          return nextTopics === catalog.topics ? catalog : { ...catalog, topics: nextTopics };
+        });
+      }
+      setState((current) => {
+        if (!current) return current;
+        const nextBots = applyOptimisticReadToBots(current.bots, entry, {
+          history,
+          knownServerSeq: options?.knownServerSeq ?? (currentBot === selected.current && !topicConversation ? current.historySeq : undefined),
+        }).bots;
+        return nextBots === current.bots ? current : { ...current, bots: nextBots };
+      });
+    }
     void api("agents/read", { botId: currentBot, seq: through, conversationId: topicConversation }).catch(() => {
-      if (readPositions.current.get(key) === through) readPositions.current.delete(key);
+      if (readPositions.current.get(key) === through) {
+        if (previousReadPos === undefined) readPositions.current.delete(key);
+        else readPositions.current.set(key, previousReadPos);
+      }
+      if (optimisticReads.current.get(key)?.through === through) {
+        optimisticReads.current.delete(key);
+      }
     });
   }, []);
+  markReadRef.current = markRead;
 
   // Layout effect: the theme reveal captures the new palette in the same frame.
   useLayoutEffect(() => {
@@ -1457,6 +1559,7 @@ export function AgentDesktop() {
     loaded.current = undefined;
     localHistory.current.clear();
     readPositions.current.clear();
+    optimisticReads.current.clear();
     clearStreaming({ resetGeneration: true });
     setCacheGeneration(value => value + 1);
     setTopicCatalog({ scope: "", botId: "", syncKey: "", topics: EMPTY_TOPICS });
@@ -1563,6 +1666,7 @@ export function AgentDesktop() {
     }
     memoryVersions.current = new Map(next.memories.map((m) => [str(m.id), `${m.version}:${m.updated_at}`]));
 
+    let latestHistoryPreview: ReturnType<typeof extractLatestPreviewFromHistory>;
     if (chatVisible && !deferChat && current) {
       // Commit task state with its feed below, so the typing indicator cannot
       // disappear a network round trip before the final reply arrives.
@@ -1602,6 +1706,7 @@ export function AgentDesktop() {
         feed = await loadPage(latestCursor(next.sync.at));
       }
       let olderEnd = target && historyTarget.current ? true : same ? cached.olderEnd : !(feed?.hasOlder ?? (feed?.messages.length ?? 0) >= 40);
+      let lastFeedHasMore = false;
       while (feed) {
         if (!valid()) return;
         if (!sameHistory(feed.sync, next.sync)) {
@@ -1618,6 +1723,7 @@ export function AgentDesktop() {
         const beforeCount = history.length;
         const beforeLastSeq = Number(history.at(-1)?.seq ?? 0);
         history = mergeHistoryMessages(history, feed.messages);
+        lastFeedHasMore = Boolean(feed.hasMore);
         if (!feed.hasMore) break;
         if (!feed.messages.length) break;
         const nextLastSeq = Number(history.at(-1)?.seq ?? 0);
@@ -1691,7 +1797,8 @@ export function AgentDesktop() {
         }
       }
       setOlderEnd(!!olderEnd);
-      loaded.current = { botId: current, key: draftKey, messages: history, sync: feed?.sync ?? next.sync, olderEnd };
+      const atLatestTail = !target || (!lastFeedHasMore && (next.historySeq === undefined || maxHistorySeq(history) >= next.historySeq));
+      loaded.current = { botId: current, key: draftKey, messages: history, sync: feed?.sync ?? next.sync, olderEnd, atLatestTail };
       if (!target) rememberHistory(loaded.current);
       const previousTail = same ? cached.messages.at(-1)?.seq : undefined;
       const cacheBookmark = persistedScope ? JSON.stringify([persistedScope, cacheKey, history.at(-1)?.seq ?? 0]) : undefined;
@@ -1700,8 +1807,28 @@ export function AgentDesktop() {
         queueLocalCache(persistedScope, cacheKey, { ...loaded.current, messages: history.slice(-200), olderEnd: history.length <= 200 && olderEnd });
       }
       feedRetry.current = false;
+      if (!target) {
+        const activeTopicRow = conversation ? topicList?.topics.find((item) => item.conversationId === conversation) : undefined;
+        if (!(activeTopicRow && isExternalGroupTopic(activeTopicRow))) {
+          latestHistoryPreview = extractLatestPreviewFromHistory(history);
+        }
+        markRead(current, draftKey, conversation, history, {
+          knownServerSeq: next.historySeq,
+          bots: next.bots,
+          topics: topicList?.topics,
+          baselineCursor: next.sync.cursor,
+          skipStateUpdate: true,
+        });
+      }
+      const reconciledTopics = topicList?.topics
+        ? reconcileOptimisticReadsOnTopics(topicList.topics, optimisticReads.current, current, {
+            activeConversationId: conversation,
+            history,
+            knownServerSeq: next.historySeq,
+          })
+        : EMPTY_TOPICS;
       setMessages((shown) => withPendingOptimistic(history, shown));
-      setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: topicList?.topics ?? EMPTY_TOPICS });
+      setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: reconciledTopics });
       if (pendingJump) setUnreadAnchor(pendingJump);
       const offsets = liveOffsets.current.get(draftKey);
       const texts = streamTextRef.current.get(draftKey);
@@ -1761,14 +1888,25 @@ export function AgentDesktop() {
         publishStreaming(draftKey);
       }
       setHistoryLoading(false);
-      if (!target) markRead(current, draftKey, conversation, history);
     }
     if (valid()) {
       if (!chatVisible && wantsTopics) {
-        setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: topicList?.topics ?? EMPTY_TOPICS });
+        const reconciledTopics = topicList?.topics
+          ? reconcileOptimisticReadsOnTopics(topicList.topics, optimisticReads.current, current)
+          : EMPTY_TOPICS;
+        setTopicCatalog({ scope: nextScope, botId: current, syncKey: nextSyncKey, topics: reconciledTopics });
       }
       if (pendingCreatedBotId.current === current) setCreatedBot(undefined);
-      publishedSync.current = next.sync; setState(previous => reuseWorkspaceRows(previous, next)); setServerStateLoaded(true); setConnected(true); linkDownRef.current = false; setLinkDown(false); setError("");
+      let reconciledNext = reconcileOptimisticReadsOnState(next, optimisticReads.current, {
+        activeBotId: current,
+        activeConversationId: conversation,
+        history: loaded.current?.key === draftKey ? loaded.current.messages : undefined,
+      });
+      if (latestHistoryPreview && current) {
+        const synced = applyBotLastMessagePreview(reconciledNext.bots, current, latestHistoryPreview, { onlyIfNewer: true });
+        if (synced.bots !== reconciledNext.bots) reconciledNext = { ...reconciledNext, bots: synced.bots };
+      }
+      publishedSync.current = reconciledNext.sync; setState(previous => reuseWorkspaceRows(previous, reconciledNext)); setServerStateLoaded(true); setConnected(true); linkDownRef.current = false; setLinkDown(false); setError("");
       if (!deferChat) { setHistoryLoading(false); releaseSend(); }
     }
   }, [chatVisible, topicMode, conversation, draftKey, botId, accountStatus?.sessionId, markRead, setMessages, setHistoryLoading, clearStreaming, cancelDeltaRaf, publishStreaming, isStreamDirty, changeGeneration]);
@@ -1993,7 +2131,6 @@ export function AgentDesktop() {
     };
     let events!: EventSource;
     const scope = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
     let foregroundProbe: ReturnType<typeof setTimeout> | undefined;
     let reopenTimer: ReturnType<typeof setTimeout> | undefined;
     let reopenAttempt = 0;
@@ -2085,11 +2222,18 @@ export function AgentDesktop() {
         }
       } finally { if (generation === drainGeneration) running = false; }
     };
-    const refresh = (force = false) => {
+    const coalescer = createRefreshCoalescer({
+      onFire: () => { void drain(); },
+    });
+    const refresh = (force = false, immediate = false) => {
       stale = true; forceHistory ||= force;
-      if (!timer && !running) timer = setTimeout(() => { timer = undefined; void drain(); }, 180);
+      coalescer.request({ immediate, running });
     };
-    reloadOnEntry.current = () => { stale = forceHistory = true; void drain(); };
+    reloadOnEntry.current = () => {
+      stale = forceHistory = true;
+      coalescer.noteStarted();
+      void drain();
+    };
     const change = (event: MessageEvent) => {
       lastFrame = Date.now();
       const value = JSON.parse(event.data) as State["sync"] & { reset?: boolean };
@@ -2173,43 +2317,72 @@ export function AgentDesktop() {
       if (scope.signal.aborted) return;
       reopenAttempt = 0;
       if (events.readyState === 2) reopenEventsNow();
-      if (document.visibilityState !== "hidden") refresh(true);
+      if (document.visibilityState !== "hidden") refresh(true, true);
     };
-    const focused = () => {
+    const checkForegroundMarkRead = () => {
       if (document.visibilityState === "hidden") return;
-      if (chatInViewRef.current && botId && loaded.current?.key === draftKey) markRead(botId, draftKey, conversation, loaded.current.messages);
-      if (stale) refresh();
+      if (chatInViewRef.current && botId && loaded.current?.key === draftKey) {
+        markRead(botId, draftKey, conversation, loaded.current.messages);
+      }
+    };
+    const checkConnectionHealth = (immediate: boolean) => {
+      if (document.visibilityState === "hidden") return;
       if (events.readyState === 2) {
         reopenAttempt = 0;
         reopenEventsNow();
-        refresh(true);
-      } else if (events.readyState !== 1) refresh(true);
-      else if (!foregroundProbe && Date.now() - lastFrame > 20_000) {
+        refresh(true, immediate);
+      } else if (events.readyState !== 1) {
+        refresh(true, immediate);
+      } else if (!foregroundProbe && Date.now() - lastFrame > 20_000) {
         // A suspended renderer may have a heartbeat waiting to be delivered when it becomes visible.
         foregroundProbe = setTimeout(() => {
           foregroundProbe = undefined;
-          if (document.visibilityState !== "hidden" && Date.now() - lastFrame > 20_000) refresh(true);
+          if (document.visibilityState !== "hidden" && Date.now() - lastFrame > 20_000) refresh(true, true);
         }, 1000);
       }
     };
+    const foregroundResume = () => {
+      if (document.visibilityState === "hidden") return;
+      checkForegroundMarkRead();
+      if (shouldRefreshOnForeground({
+        stale,
+        hasUnfinishedReply: hasUnfinishedReply.current,
+        streamDirty: isStreamDirty(draftKey),
+        eventSourceReadyState: events.readyState,
+      })) {
+        if (events.readyState === 2) {
+          reopenAttempt = 0;
+          reopenEventsNow();
+        }
+        refresh(hasUnfinishedReply.current || isStreamDirty(draftKey) || events.readyState !== 1, true);
+        return;
+      }
+      checkConnectionHealth(true);
+    };
+    const heartbeat = () => {
+      if (document.visibilityState === "hidden") return;
+      checkForegroundMarkRead();
+      if (stale) refresh();
+      checkConnectionHealth(false);
+    };
     const visibilityChanged = () => {
       if (document.visibilityState !== "visible") return;
-      if (stale || hasUnfinishedReply.current || isStreamDirty(draftKey)) refresh(true);
-      focused();
+      foregroundResume();
     };
     events = openEvents();
     window.addEventListener("nex-session-expired", expired);
     window.addEventListener("nex-session-rotated", rotated);
     window.addEventListener("online", onOnline);
-    window.addEventListener("focus", focused);
+    window.addEventListener("focus", foregroundResume);
     document.addEventListener("visibilitychange", visibilityChanged);
-    const interval = setInterval(focused, 25_000);
+    const interval = setInterval(heartbeat, 25_000);
     const returningToChat = chatVisible && leftChatVisibleRef.current;
     if (chatVisible) leftChatVisibleRef.current = false;
     if (chatVisible && draftKey && (isStreamDirty(draftKey) || botHasUnfinishedTaskRef.current || returningToChat)) {
       forceHistory = true;
     }
     stale = true;
+    coalescer.noteStarted();
     void drain();
     return () => {
       const stayingSameDraft = destination.current === draftKey;
@@ -2225,9 +2398,9 @@ export function AgentDesktop() {
       if (leavingChat && draftKey && hadActiveStream) markStreamDirty(draftKey);
       reloadOnEntry.current = undefined;
       clearReopen();
-      scope.abort(); clearTimeout(timer); clearTimeout(foregroundProbe); clearInterval(interval); events.close();
+      scope.abort(); coalescer.cancel(); clearTimeout(foregroundProbe); clearInterval(interval); events.close();
       window.removeEventListener("online", onOnline);
-      window.removeEventListener("focus", focused);
+      window.removeEventListener("focus", foregroundResume);
       window.removeEventListener("nex-session-expired", expired);
       window.removeEventListener("nex-session-rotated", rotated);
       document.removeEventListener("visibilitychange", visibilityChanged);
@@ -2276,6 +2449,11 @@ export function AgentDesktop() {
     if (latestEntry.current?.key !== draftKey || !chatVisible || historyTarget.current) latestEntry.current = undefined;
     if (!switched && latestEntry.current && !latestEntry.current.started) armChatEntry(botId, conversation, draftKey);
     if (switched) {
+      if (historyTarget.current && historyTarget.current.botId !== botId) {
+        historyTarget.current = undefined;
+        scrolledTarget.current = "";
+        setFocusedMessage("");
+      }
       const entry = historyTarget.current ? undefined : localHistory.current.get(draftKey);
       const cached = entry && historySync.current && sameDurableHistory(entry.sync, historySync.current) ? entry : undefined;
       loaded.current = cached; setOlderEnd(!!cached?.olderEnd);
@@ -2342,7 +2520,10 @@ export function AgentDesktop() {
     } else if (enteredView && streamDirty) {
       void reload(true).catch(() => {});
     }
-  }, [chatInView, chatStreamingActive, chatVisible, botId, conversation, draftKey, armChatEntry, reload, isStreamDirty, latestEntryRevision]);
+    if (enteredView && loaded.current?.key === draftKey && loaded.current.messages.length > 0 && unreadEntry.current?.state !== "pending") {
+      markRead(botId, draftKey, conversation, loaded.current.messages);
+    }
+  }, [chatInView, chatStreamingActive, chatVisible, botId, conversation, draftKey, armChatEntry, reload, isStreamDirty, latestEntryRevision, markRead]);
   useEffect(() => {
     if (page !== "library" || desktop || window.matchMedia("(min-width: 721px)").matches) return;
     // One opaque history entry for mobile browsers, never the book, query or source.
@@ -2435,15 +2616,44 @@ export function AgentDesktop() {
   const answerAsk: AskActions["answer"] = (text, card) => {
     if (!bot || busy) return;
     const target = botId;
+    if (historyTarget.current) { historyTarget.current = undefined; scrolledTarget.current = ""; setFocusedMessage(""); loaded.current = undefined; }
     stickToBottom.current = true;
     setSendingBotId(target);
+    const activeTopicRow = conversation ? topics.find((item) => item.conversationId === conversation) : undefined;
+    const previewText = !(activeTopicRow && isExternalGroupTopic(activeTopicRow)) ? buildOutgoingPreviewText(text) : "";
+    const previewAt = Date.now();
+    const currentBotRow = previewText ? botsRef.current.find((entry) => str(entry.id) === target) : undefined;
+    const previousPreview: BotPreviewSnapshot | undefined = currentBotRow ? {
+      last_message: currentBotRow.last_message,
+      last_message_kind: currentBotRow.last_message_kind,
+      last_message_at: currentBotRow.last_message_at,
+      last_message_is_knowledge_reminder: currentBotRow.last_message_is_knowledge_reminder,
+    } : undefined;
+    if (previewText) {
+      setState((current) => {
+        if (!current) return current;
+        const result = applyBotLastMessagePreview(current.bots, target, { content: previewText, kind: "message", createdAt: previewAt });
+        return result.bots === current.bots ? current : { ...current, bots: result.bots };
+      });
+    }
     void run(async () => {
       try {
         const result = await api<{ messageId?: string }>("agents/input", { botId: target, text, clientId: crypto.randomUUID(), attachments: [], ...card, ...(topicMode && conversation ? { conversationId: conversation } : {}) });
         if (state?.bots.find((b) => b.id === target)?.external_platform) setExternalWait({ botId: target, messageId: result.messageId, at: Date.now() });
         if (card?.askAction === "discuss" && destination.current === draftKey) composerRef.current?.focus({ preventScroll: true });
         pendingSend.current = { botId: target, acceptedAfter: serial.current };
-      } catch (error) { setSendingBotId((id) => id === target ? undefined : id); throw error; }
+      } catch (error) {
+        setSendingBotId((id) => id === target ? undefined : id);
+        if (previewText && previousPreview) {
+          const rollback = previousPreview;
+          setState((current) => {
+            if (!current) return current;
+            const restored = revertBotLastMessagePreview(current.bots, target, previewAt, previewText, rollback);
+            return restored === current.bots ? current : { ...current, bots: restored };
+          });
+        }
+        throw error;
+      }
     });
   };
   const connectAsk = (tool: string) => openSettings(/模型|model|api ?key/i.test(tool) ? "model" : /密钥|secret|token/i.test(tool) ? "secrets" : /设备|电脑|手机|device/i.test(tool) ? "devices" : "connectors");
@@ -2497,6 +2707,25 @@ export function AgentDesktop() {
       }));
     const outgoing = [content, fileLinks.join("\n")].filter(Boolean).join("\n\n");
     const optKey = `optimistic:${clientId}`;
+    const replyTopic = replyConversation ? topics.find((item) => item.conversationId === replyConversation) : undefined;
+    const previewText = !(replyTopic && isExternalGroupTopic(replyTopic))
+      ? buildOutgoingPreviewText(outgoing, optimisticMedia.map((item) => item.kind === "video" ? "video" : "image"))
+      : "";
+    const previewAt = Date.now();
+    const currentBotRow = previewText ? botsRef.current.find((entry) => str(entry.id) === target) : undefined;
+    const previousBotPreview: BotPreviewSnapshot | undefined = currentBotRow ? {
+      last_message: currentBotRow.last_message,
+      last_message_kind: currentBotRow.last_message_kind,
+      last_message_at: currentBotRow.last_message_at,
+      last_message_is_knowledge_reminder: currentBotRow.last_message_is_knowledge_reminder,
+    } : undefined;
+    if (previewText) {
+      setState((current) => {
+        if (!current) return current;
+        const result = applyBotLastMessagePreview(current.bots, target, { content: previewText, kind: "message", createdAt: previewAt });
+        return result.bots === current.bots ? current : { ...current, bots: result.bots };
+      });
+    }
     if (optimisticMedia.length) {
       setOptimisticMediaById((prev) => {
         const next = new Map(prev);
@@ -2523,6 +2752,14 @@ export function AgentDesktop() {
         pendingSend.current = undefined;
         setSendingBotId((id) => id === target ? undefined : id);
         setMessages((shown) => shown.filter((row) => row.id !== optKey));
+        if (previewText && previousBotPreview) {
+          const rollback = previousBotPreview;
+          setState((current) => {
+            if (!current) return current;
+            const restored = revertBotLastMessagePreview(current.bots, target, previewAt, previewText, rollback);
+            return restored === current.bots ? current : { ...current, bots: restored };
+          });
+        }
         if (optimisticMedia.length) {
           setOptimisticMediaById((prev) => {
             if (!prev.has(optKey)) return prev;
@@ -2589,6 +2826,7 @@ export function AgentDesktop() {
       : { botId: target, text: requestKey, id: crypto.randomUUID() };
     retries.current.set(retryKey, retryEntry);
     const clientId = retryEntry.id;
+    if (historyTarget.current) { historyTarget.current = undefined; scrolledTarget.current = ""; setFocusedMessage(""); loaded.current = undefined; }
     stickToBottom.current = true;
     setUnreadAnchor(undefined);
     setNewBelowCount(0);

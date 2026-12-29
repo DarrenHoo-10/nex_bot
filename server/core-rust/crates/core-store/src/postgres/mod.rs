@@ -4,9 +4,28 @@ mod outbox;
 pub mod probe_todos;
 pub mod probe_use;
 pub mod registration;
+mod retention;
 mod savepoint;
 pub mod site;
 pub use outbox::{Attempt, Decision, Outcome};
+pub use retention::{
+    DEFAULT_QUEUE_PRUNE_BATCH, DEFAULT_QUEUE_RETENTION_MS, MAX_QUEUE_PRUNE_BATCH, PruneReport,
+};
+
+/// Well-known commit notice topics.
+/// `STATE` is preserved exclusively for SSE state refreshes (`sync_push/events.rs`).
+/// Fine-grained queue topics let background jobs wake without `"state"` storms.
+pub mod topics {
+    pub const STATE: &str = "state";
+    pub const OUTBOX: &str = "outbox";
+    pub const CLI_TEAM: &str = "cli.team";
+    pub const CLI_QUEUE: &str = "cli.queue";
+    pub const CLI_REQUESTS: &str = "cli.requests";
+    pub const PUSH: &str = "push";
+    pub const FEISHU: &str = "feishu";
+    pub const WECOM: &str = "wecom";
+    pub const MEMORY: &str = "memory";
+}
 #[cfg(feature = "test-support")]
 pub mod fixture;
 
@@ -78,6 +97,7 @@ pub struct PgStore {
     boot: Uuid,
     generation: Arc<OnceCell<i64>>,
     notices: broadcast::Sender<Notice>,
+    topic_notices: broadcast::Sender<Notice>,
     apns_topic: Arc<OnceLock<String>>,
 }
 
@@ -107,6 +127,7 @@ pub struct Writer {
     effects: Vec<EffectKey>,
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
+    topic_notices: broadcast::Sender<Notice>,
     apns_topic: Option<String>,
     workflow: bool,
     forward_files: Option<Box<crate::domains::conversations::ForwardFiles>>,
@@ -224,6 +245,7 @@ impl PgStore {
             boot: Uuid::new_v4(),
             generation: Arc::default(),
             notices: broadcast::channel(256).0,
+            topic_notices: broadcast::channel(512).0,
             apns_topic: Arc::new(OnceLock::new()),
         })
     }
@@ -253,6 +275,7 @@ impl PgStore {
             boot: Uuid::new_v4(),
             generation: Arc::default(),
             notices: broadcast::channel(256).0,
+            topic_notices: broadcast::channel(512).0,
             apns_topic: Arc::new(OnceLock::new()),
         })
     }
@@ -301,6 +324,12 @@ impl PgStore {
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
         self.notices.subscribe()
+    }
+    /// Subscribe only to fine-grained commit topics (never flooded by `"state"`
+    /// SSE broadcasts). Used by background queue jobs to avoid thundering-herd
+    /// wakeups and broadcast lag from unrelated table commits.
+    pub fn subscribe_topics(&self) -> broadcast::Receiver<Notice> {
+        self.topic_notices.subscribe()
     }
     pub fn revoked(&self) -> CancellationToken {
         self.permit.revoked.child_token()
@@ -512,6 +541,7 @@ impl Store for PgStore {
             effects: Vec::new(),
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
+            topic_notices: self.topic_notices.clone(),
             apns_topic: self.apns_topic.get().cloned(),
             workflow: false,
             forward_files: None,

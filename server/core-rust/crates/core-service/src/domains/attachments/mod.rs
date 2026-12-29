@@ -74,6 +74,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &["attachments.archive"],
         run: |run| Box::pin(objects::sweep(run)),
     },
     jobs::Job {
@@ -81,6 +82,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &["attachments.objects", core_store::postgres::topics::OUTBOX],
         run: |run| Box::pin(objects::drain(run)),
     },
 ];

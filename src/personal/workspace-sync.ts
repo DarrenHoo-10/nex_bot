@@ -5,6 +5,8 @@ type Sync = State["sync"];
 export type HistoryWindow = {
   botId: string; key: string; messages: RecordRow[]; sync: Sync;
   olderEnd?: boolean; incomplete?: boolean; refreshFrom?: number;
+  /** True when this window reaches the conversation's latest message tail (no newer messages after it). */
+  atLatestTail?: boolean;
   /** Kept through a privacy update and not read again yet. */
   unverified?: boolean;
 };

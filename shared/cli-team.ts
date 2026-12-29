@@ -874,8 +874,8 @@ const ESCAPED_QUOTE_RE = /\\['"]/;
 const PURE_NEX_BIN_RE = /^(?:nex|nex\.cmd|nex\.exe)$/i;
 /** `nex secret` subcommands safe to auto-approve in ask mode. `run` is deliberately excluded because it executes an arbitrary child command. */
 export const CLI_SECRET_AUTO_APPROVE_SUBCOMMANDS = ["list", "show", "request", "reveal", "put", "rename", "delete"] as const;
-/** Read-only `nex todo` subcommands safe to auto-approve in ask mode. */
-export const CLI_TODO_AUTO_APPROVE_SUBCOMMANDS = ["list", "show"] as const;
+/** `nex todo` subcommands safe to auto-approve in ask mode (`delete` still prompts a Core approval card). */
+export const CLI_TODO_AUTO_APPROVE_SUBCOMMANDS = ["list", "show", "create", "update", "done", "delete"] as const;
 
 export interface ParsedPureNexCommand {
   bin: string;

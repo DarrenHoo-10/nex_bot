@@ -2313,6 +2313,8 @@ export class CliAgentTeamScheduler {
           "## 待办（`nex todo`）",
           "- 查看用户 NexBot 待办列表（默认返回未完成待办）：`nex todo list [关键词] [--status open|all|todo|running|review|done] [--owner me|<助手>] [--date YYYY-MM-DD|today|overdue|undated] [--limit N] [--json]`（MCP 工具：`nex_todo_list`）。",
           "- 查看单条待办完整详情、步骤、执行结果与操作记录：`nex todo show <id> [--json]`（MCP 工具：`nex_todo_show`）。",
+          "- 新建、更新与完成待办（默认放行）：`nex todo create --title <标题> [--description <描述>|--file <正文文件>] [--priority 高|普通|低] [--date YYYY-MM-DD|today|undated] [--owner me|<助手名或ID>] [--status todo|running|review|done] [--json]`、`nex todo update <id> [--title ...] [--description ...|--file ...] [--priority ...] [--date ...] [--owner ...] [--status ...] [--version <v>] [--json]`、`nex todo done <id> [--version <v>] [--json]`（MCP 工具：`nex_todo_create` / `nex_todo_update` / `nex_todo_done`）。",
+          "- 删除待办：`nex todo delete <id> [--version <v>] [--json]`（MCP 工具：`nex_todo_delete`；**会向用户弹 NexBot 审批卡**）。",
           "",
           "## 记忆（`nex find` / `nex memory`）",
           "- 查找与查看：`nex find <问题>`，按需用 `nex find --open <标识>` 看正文，`nex find --source <标识>` 核对原话（MCP：`nex_find` 的 query / open / source 三选一）。",

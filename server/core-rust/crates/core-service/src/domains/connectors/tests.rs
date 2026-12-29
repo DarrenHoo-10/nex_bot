@@ -704,6 +704,7 @@ async fn shutdown_between_partial_commit_and_scheduler_return_succeeds() {
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &[],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<Connectors>()?;

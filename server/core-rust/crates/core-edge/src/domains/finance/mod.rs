@@ -196,6 +196,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Edge,
     schedule: jobs::Schedule::Every(Duration::from_secs(30)),
     stop: jobs::Stop::Cancel,
+    wake_topics: &[],
     run: |r| {
         Box::pin(async move {
             loop {

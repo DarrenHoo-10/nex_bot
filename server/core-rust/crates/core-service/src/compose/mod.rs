@@ -462,6 +462,21 @@ async fn compose_checked(
     settings: Settings,
     shutdown: CancellationToken,
 ) -> Result<Application> {
+    compose_checked_with_concurrency(
+        store,
+        settings,
+        shutdown,
+        http::jobs::JobConcurrency::for_pool_size(16),
+    )
+    .await
+}
+
+async fn compose_checked_with_concurrency(
+    store: PgStore,
+    settings: Settings,
+    shutdown: CancellationToken,
+    job_concurrency: http::jobs::JobConcurrency,
+) -> Result<Application> {
     let Settings {
         protection,
         auth,
@@ -569,6 +584,7 @@ async fn compose_checked(
     });
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
+        .with_service(job_concurrency)
         .with_service(domains::identity::Publisher(links.auth.clone()))
         .with_service(domains::groups::Directory(|| {
             Box::<group_views::Directory>::default()
