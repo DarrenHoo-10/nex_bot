@@ -5,6 +5,7 @@ mod deletion;
 #[cfg(any(unix, test))]
 mod probe_speech;
 mod speech;
+mod unified;
 mod wecom;
 use crate::{
     domains::{
@@ -409,6 +410,9 @@ pub async fn start() -> io::Result<()> {
     }
     if !cfg!(any(feature = "local-compose", feature = "account-canary")) {
         return Err(io::Error::other("controller admission is not configured"));
+    }
+    if let Some(path) = std::env::var_os("CORE_EDGE_UNIFIED_CONFIG") {
+        return unified::start(path.into()).await;
     }
     let invalid = || io::Error::other("invalid edge startup configuration");
     let file = std::env::var_os("CORE_EDGE_CONFIG").ok_or_else(invalid)?;

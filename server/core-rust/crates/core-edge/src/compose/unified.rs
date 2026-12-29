@@ -1,0 +1,219 @@
+//! Explicit unified deployment. The public, W-return and admin listeners
+//! have distinct loopback addresses. No legacy RPC secret is provisioned.
+use super::*;
+use core_domain::site::account::{self, RouteMode};
+use core_store::Store;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnifiedSettings {
+    wid: Uuid,
+    cut_id: Uuid,
+    cut_epoch: u64,
+    core_id: String,
+    primary: Uuid,
+    workspace_epoch: u64,
+    origin: String,
+    listen: SocketAddr,
+    internal_listen: SocketAddr,
+    admin_listen: SocketAddr,
+    workspace: SocketAddr,
+    passthrough_node: SocketAddr,
+    issuer: Option<SocketAddr>,
+    protection: PathBuf,
+    g_to_w: PathBuf,
+    w_to_g: PathBuf,
+    admin_key: PathBuf,
+    bridge: PathBuf,
+    index: PathBuf,
+    root: PathBuf,
+}
+
+impl UnifiedSettings {
+    fn validate(&self) -> Result<()> {
+        let mut ports = HashSet::new();
+        let addresses = [
+            self.listen,
+            self.internal_listen,
+            self.admin_listen,
+            self.workspace,
+            self.passthrough_node,
+        ];
+        let local = admission::origin(&self.origin);
+        if self.wid.is_nil()
+            || self.cut_id.is_nil()
+            || self.wid == self.cut_id
+            || self.cut_epoch == 0
+            || self.workspace_epoch == 0
+            || self.core_id.trim().is_empty()
+            || !(local || self.origin == "https://bot.nexorai.com.cn")
+            || self.issuer.is_some() && !(local && cfg!(feature = "local-compose"))
+            || !addresses
+                .into_iter()
+                .chain(self.issuer)
+                .all(|a| admission::endpoint(a) && ports.insert(a))
+            || !matches!(account::route_mode()?, RouteMode::Plain | RouteMode::Canary)
+            || [
+                "CORE_EDGE_CONFIG",
+                "CORE_EDGE_INTERNAL_SOCKET",
+                "CORE_CANARY_WORKSPACE_KEY",
+                "CORE_CANARY_EMAIL_SHA256",
+            ]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some())
+        {
+            return Err(CoreError::Invalid);
+        }
+        Ok(())
+    }
+}
+
+async fn assemble(c: &UnifiedSettings, shutdown: CancellationToken) -> Result<(Application, Key)> {
+    c.validate()?;
+    let mut keys = Vec::new();
+    let (master, root) = admission::key(&c.root)?;
+    for path in [&c.g_to_w, &c.w_to_g, &c.admin_key, &c.bridge, &c.index] {
+        let (key, _) = admission::key(path)?;
+        if key.same_as(&master) || keys.iter().any(|k| key.same_as(k)) {
+            return Err(CoreError::Invalid);
+        }
+        keys.push(key);
+    }
+    let [incoming, outgoing, admin, bridge, index]: [Key; 5] =
+        keys.try_into().map_err(|_| CoreError::Invalid)?;
+    let proxy = identity::trust_proxy_from_env()?;
+    let secret = identity::user_service_secret_from_env()?;
+    let provider = match c.issuer {
+        Some(addr) => ProviderClient::loopback(addr, secret.as_deref().map(Vec::as_slice))?,
+        None => {
+            if !admission::origin(&c.origin) && (proxy.is_none() || secret.is_none()) {
+                return Err(CoreError::Forbidden);
+            }
+            ProviderClient::new(secret.as_deref().map(Vec::as_slice))?
+        }
+    };
+    let url = zeroize::Zeroizing::new(
+        std::env::var("CORE_EDGE_UNIFIED_DATABASE_URL").map_err(|_| CoreError::Invalid)?,
+    );
+    let parsed = url::Url::parse(&url).map_err(|_| CoreError::Invalid)?;
+    if !matches!(parsed.scheme(), "postgres" | "postgresql")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]"))
+        || parsed.username().is_empty()
+        || parsed.path().len() < 2
+    {
+        return Err(CoreError::Invalid);
+    }
+    let store = PgStore::connect(
+        &url,
+        16,
+        Permit {
+            wid: c.wid,
+            cut_id: c.cut_id,
+            cut_epoch: c.cut_epoch,
+            revoked: CancellationToken::new(),
+        },
+    )
+    .await?;
+    let call = Call {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        cancel: shutdown.child_token(),
+    };
+    let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
+    {
+        let mut tx = store.read(&job).await?;
+        tx.account_route_by_wid(c.primary).await?;
+        let p = tx.provider().await?;
+        if !p.connected
+            || p.base
+                != c.issuer
+                    .map(|a| format!("http://{a}"))
+                    .unwrap_or_else(|| core_domain::site::config::ISSUER.into())
+        {
+            return Err(CoreError::Forbidden);
+        }
+    }
+    let workspace = Endpoint::Loopback(c.workspace);
+    let epoch = c.workspace_epoch;
+    let network = Network::new(
+        c.primary,
+        epoch,
+        HashSet::new(),
+        Backend::new(workspace.clone(), incoming, 4096)?,
+        Backend::new(
+            Endpoint::Loopback(c.passthrough_node),
+            Key::new(&core_domain::domains::identity::random::<32>()?)?,
+            1,
+        )?,
+        outgoing,
+        &workspace_routes(),
+    )?;
+    let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
+    let bindings = Bindings {
+        devices: Arc::new(bridge::Bridge::new(
+            workspace.clone(),
+            bridge.clone(),
+            c.primary,
+            epoch,
+        )?),
+        events: Arc::new(bridge::Control),
+        legacy: Arc::new(network.accounts()),
+        index_key: index,
+        protection: protection.clone(),
+    };
+    let g = Arc::new(
+        Gateway::new(
+            store,
+            job,
+            network,
+            provider,
+            Vault::new(&*root, None)?,
+            (&c.core_id, &c.origin),
+            bindings,
+        )?
+        .with_passthrough(identity::PassthroughBackend::new(c.passthrough_node)?)?
+        .with_account_bridge(move |wid| {
+            Ok(Arc::new(bridge::Bridge::new(
+                workspace.clone(),
+                bridge.clone(),
+                wid,
+                epoch,
+            )?))
+        })
+        .ingress(&identity::local_hosts(c.listen), proxy, None)?,
+    );
+    let (public, internal) = g.install(shutdown);
+    let public = public.with_service(protection);
+    let internal = internal.with_service(Arc::new(Downloads::new(None)?));
+    Ok((Application { public, internal }, admin))
+}
+
+pub(super) async fn start(path: PathBuf) -> io::Result<()> {
+    let invalid = || io::Error::other("invalid unified edge configuration");
+    let c: UnifiedSettings =
+        serde_json::from_slice(&std::fs::read(path)?).map_err(|_| invalid())?;
+    let stop = CancellationToken::new();
+    let (app, key) = assemble(&c, stop.clone()).await.map_err(|_| invalid())?;
+    let gateway = app
+        .public
+        .service::<Arc<Gateway>>()
+        .map_err(|_| invalid())?;
+    let public = TcpListener::bind(c.listen).await?;
+    let internal = TcpListener::bind(c.internal_listen).await?;
+    let admin = TcpListener::bind(c.admin_listen).await?;
+    let servers = serve_pair(
+        stop.clone(),
+        http::serve_tcp(public, crate::router(app.public.clone()), stop.clone()),
+        serve_pair(
+            stop.clone(),
+            http::serve(
+                internal,
+                http::router(&[identity::INTERNAL_ROUTES], app.internal),
+                stop.clone(),
+            ),
+            http::serve(admin, gateway.admin_router(key), stop),
+        ),
+    );
+    http::supervise_with(&app.public, &[identity::JOBS], servers).await
+}

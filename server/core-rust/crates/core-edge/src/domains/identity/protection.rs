@@ -18,12 +18,19 @@ impl Gateway {
         tx.protect_changes(log, &format!("issue:{digest}"), changes.clone())
             .await?;
         if tx.commit().await.is_err()
-            && self
-                .read()
-                .await?
-                .primary(Some(digest), None)
-                .await?
-                .is_none()
+            && if self.network.unified {
+                self.read()
+                    .await?
+                    .lookup_account_session_by_digest(digest)
+                    .await?
+                    .is_none()
+            } else {
+                self.read()
+                    .await?
+                    .primary(Some(digest), None)
+                    .await?
+                    .is_none()
+            }
         {
             return Err(CoreError::Busy);
         }

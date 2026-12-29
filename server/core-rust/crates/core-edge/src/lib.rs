@@ -20,6 +20,11 @@ pub const OWNER: http::jobs::Owner = http::jobs::Owner::Edge;
 pub type PublicSecurity = fn(Router, &EdgeState) -> Router;
 
 pub fn router(state: EdgeState) -> Router {
+    if let Some(g) = state.optional_service::<std::sync::Arc<domains::identity::Gateway>>()
+        && g.is_unified()
+    {
+        return domains::identity::unified::router(g.as_ref().clone(), state);
+    }
     public_routes(
         &state,
         domains::REGISTRY,

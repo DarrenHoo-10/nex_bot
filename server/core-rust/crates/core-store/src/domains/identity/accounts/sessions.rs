@@ -51,6 +51,60 @@ pub struct ImportedAccountSession<'a> {
 }
 
 impl<M: Send> PgTx<M> {
+    pub async fn owns_login_transaction(&mut self, id: &str) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.login_transactions WHERE wid=$1 AND id=$2)",
+        )
+        .bind(self.unified_wid()?)
+        .bind(id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
+    pub async fn account_clients(&mut self, account: Uuid) -> Result<Vec<Client>> {
+        sqlx::query("SELECT id,client_name,client_instance_hash,last_seen_at,created_at,expires_at
+            FROM control.account_sessions WHERE wid=$1 AND account_wid=$2 AND client_name IS NOT NULL
+            AND revoked_at IS NULL AND expires_at>$3 ORDER BY created_at DESC")
+            .bind(self.unified_wid()?).bind(account).bind(now())
+            .fetch_all(self.connection()).await.map_err(db_error)?.into_iter().map(|r| Ok(Client {
+                session_id:r.try_get("id").map_err(db_error)?,
+                name:r.try_get("client_name").map_err(db_error)?,
+                client_instance_hash:r.try_get("client_instance_hash").map_err(db_error)?,
+                last_seen_at:r.try_get("last_seen_at").map_err(db_error)?,
+                created_at:r.try_get("created_at").map_err(db_error)?,
+                expires_at:r.try_get("expires_at").map_err(db_error)?,
+                revoked_at:None,
+            })).collect()
+    }
+
+    pub async fn account_session_facts(
+        &mut self,
+        account: Uuid,
+        session: &Session,
+    ) -> Result<Option<Facts>> {
+        let Some(live) = self.lookup_account_session_by_id(account, session).await? else {
+            return Ok(None);
+        };
+        if live.state != AccountRouteState::Active {
+            return Err(CoreError::Busy);
+        }
+        let (machine,internal) = sqlx::query_as("SELECT s.client_instance_hash,a.is_internal
+            FROM control.account_sessions s JOIN control.account_route a USING(wid,account_wid)
+            WHERE s.wid=$1 AND s.account_wid=$2 AND s.id=$3 AND s.version=$4 AND s.revoked_at IS NULL AND a.state='active'")
+            .bind(self.unified_wid()?).bind(account).bind(&session.id).bind(session.version as i64)
+            .fetch_one(self.connection()).await.map_err(db_error)?;
+        Ok(Some(Facts {
+            session: session.id.clone(),
+            version: session.version as i64,
+            expires: live.active.expires,
+            revoked: None,
+            name: live.active.name,
+            machine,
+            internal,
+        }))
+    }
+
     pub async fn lookup_account_session_by_digest(
         &mut self,
         digest_hex: &str,
