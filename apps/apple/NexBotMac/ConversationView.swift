@@ -128,90 +128,102 @@ struct ConversationView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private func conversationWithOverlays(_ conv: ConversationStore) -> some View {
+        conversationStack(conv)
+            .modifier(CollaborationHost(workspace: workspace, conversation: conv, presentation: collaboration))
+            .overlay { if dropTargeted { dropHighlight } }
+            .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
+            .overlay { if let videoPreview { ChatVideoViewer(preview: videoPreview) { self.videoPreview = nil } } }
+            .dropDestination(for: URL.self) { urls, _ in
+                guard openTopicID == nil, bot != nil, !conv.isSending, workspace.connection == .connected else { return false }
+                Task { await conv.addFiles(urls.filter(\.isFileURL)) }
+                return true
+            } isTargeted: { dropTargeted = $0 }
+    }
+
+    private func conversationWithStateTracking(_ conv: ConversationStore) -> some View {
+        conversationWithOverlays(conv)
+            .onChange(of: botID) {
+                messageSelection = nil
+                scrollPillVisible = false
+                computerPreviewTarget = nil
+                memoryNotice = nil
+                memoryDetail = nil
+                memoryBaseline = memorySignatures
+            }
+            .onChange(of: openTopicID) {
+                collaboration.close()
+                messageSelection = nil
+                scrollPillVisible = false
+            }
+            .onChange(of: modelBanner) { _, next in if next == nil { modelChooserOpen = false } }
+            .onChange(of: workspace.state == nil) { _, isNil in if isNil { computerPreviewTarget = nil } }
+            .onChange(of: memorySignatures, initial: true) { _, new in trackMemory(new) }
+            .onDisappear {
+                conv.isActive = false
+                if collaboration.target?.item.scope == .bot(botID) { collaboration.close() }
+            }
+    }
+
+    private func conversationWithReadTracking(_ conv: ConversationStore) -> some View {
+        conversationWithStateTracking(conv)
+            // Read receipts: only while this main chat is visible and the window is key.
+            .onChange(of: isMainChatActive, initial: true) { conv.isActive = isMainChatActive }
+            .onChange(of: workspace.selectedBotID) { _, selected in
+                if isMainChatActive, selected == botID {
+                    conv.isActive = true
+                    Task { await conv.markReadIfNeeded() }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                if isMainChatActive {
+                    conv.isActive = true
+                    Task { await conv.markReadIfNeeded() }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+                if isMainChatActive {
+                    conv.isActive = true
+                    Task { await conv.markReadIfNeeded() }
+                }
+            }
+            .onChange(of: conv.messages.last?.seq) { Task { await conv.markReadIfNeeded() } }
+    }
+
     var body: some View {
         let conv = conversation
-        conversationStack(conv)
-        .modifier(CollaborationHost(workspace: workspace, conversation: conv, presentation: collaboration))
-        .overlay { if dropTargeted { dropHighlight } }
-        .onChange(of: botID) {
-            messageSelection = nil
-            scrollPillVisible = false
-            computerPreviewTarget = nil
-            memoryNotice = nil
-            memoryDetail = nil
-            memoryBaseline = memorySignatures
-        }
-        .onChange(of: openTopicID) {
-            collaboration.close()
-            messageSelection = nil
-            scrollPillVisible = false
-        }
-        .onChange(of: modelBanner) { _, next in if next == nil { modelChooserOpen = false } }
-        .onChange(of: workspace.state == nil) { _, isNil in if isNil { computerPreviewTarget = nil } }
-        .overlay { if let imagePreview { ChatImageViewer(preview: imagePreview) { self.imagePreview = nil } } }
-        .overlay { if let videoPreview { ChatVideoViewer(preview: videoPreview) { self.videoPreview = nil } } }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard openTopicID == nil, bot != nil, !conv.isSending, workspace.connection == .connected else { return false }
-            Task { await conv.addFiles(urls.filter(\.isFileURL)) }
-            return true
-        } isTargeted: { dropTargeted = $0 }
-        // Read receipts: only while this main chat is visible and the window is key.
-        .onChange(of: isMainChatActive, initial: true) { conv.isActive = isMainChatActive }
-        .onChange(of: workspace.selectedBotID) { _, selected in
-            if isMainChatActive, selected == botID {
-                conv.isActive = true
-                Task { await conv.markReadIfNeeded() }
+        conversationWithReadTracking(conv)
+            .sheet(item: Bindable(AgentUI.shared).job) { JobDetailView(workspace: workspace, jobID: $0.id) }
+            .sheet(item: $memoryDetail) { target in
+                MemoryUpdateDetailView(
+                    workspace: workspace,
+                    notice: target,
+                    onClose: {
+                        if memoryNotice?.id == target.id { memoryNotice = nil }
+                        memoryDetail = nil
+                    },
+                    onEdit: { memory in
+                        if memoryNotice?.id == target.id { memoryNotice = nil }
+                        memoryDetail = nil
+                        AgentUI.shared.editMemory(botID: botID, existing: memory)
+                    }
+                )
+                .id("\(target.id)|\(target.fromVersion)|\(target.toVersion)")
+                .frame(minWidth: 520, idealWidth: 660, minHeight: 360, idealHeight: 520)
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if isMainChatActive {
-                conv.isActive = true
-                Task { await conv.markReadIfNeeded() }
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            if isMainChatActive {
-                conv.isActive = true
-                Task { await conv.markReadIfNeeded() }
-            }
-        }
-        .onChange(of: conv.messages.last?.seq) { Task { await conv.markReadIfNeeded() } }
-        .onChange(of: memorySignatures, initial: true) { _, new in trackMemory(new) }
-        .onDisappear {
-            conv.isActive = false
-            if collaboration.target?.item.scope == .bot(botID) { collaboration.close() }
-        }
-        .sheet(item: Bindable(AgentUI.shared).job) { JobDetailView(workspace: workspace, jobID: $0.id) }
-        .sheet(item: $memoryDetail) { target in
-            MemoryUpdateDetailView(
-                workspace: workspace,
-                notice: target,
-                onClose: {
-                    if memoryNotice?.id == target.id { memoryNotice = nil }
-                    memoryDetail = nil
-                },
-                onEdit: { memory in
-                    if memoryNotice?.id == target.id { memoryNotice = nil }
-                    memoryDetail = nil
-                    AgentUI.shared.editMemory(botID: botID, existing: memory)
+            .sheet(item: $computerPreviewTarget) { target in
+                ComputerPreviewMacViewer(
+                    workspace: workspace,
+                    taskID: target.taskID,
+                    deviceID: target.deviceID,
+                    deviceName: target.deviceName,
+                    devicePlatform: target.devicePlatform
+                ) {
+                    computerPreviewTarget = nil
                 }
-            )
-            .id("\(target.id)|\(target.fromVersion)|\(target.toVersion)")
-            .frame(minWidth: 520, idealWidth: 660, minHeight: 360, idealHeight: 520)
-        }
-        .sheet(item: $computerPreviewTarget) { target in
-            ComputerPreviewMacViewer(
-                workspace: workspace,
-                taskID: target.taskID,
-                deviceID: target.deviceID,
-                deviceName: target.deviceName,
-                devicePlatform: target.devicePlatform
-            ) {
-                computerPreviewTarget = nil
+                .id(target.id)
+                .frame(minWidth: 720, idealWidth: 980, minHeight: 480, idealHeight: 680)
             }
-            .id(target.id)
-            .frame(minWidth: 720, idealWidth: 980, minHeight: 480, idealHeight: 680)
-        }
     }
 
     private func trackMemory(_ new: [String: String]) {
