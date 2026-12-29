@@ -685,7 +685,6 @@ pub const PROXY_ROUTES: &[Route] = &[
     stream("/api/events"),
     stream("/api/cli-agents/stream"),
     stream("/api/computer/stream"),
-    stream("/api/dictation/stream"),
     stream("/dcp/v1/connect"),
     Route::new("/hooks/github/{monitor}", Timeout::Normal, || {
         any(routes::proxy)
@@ -737,7 +736,10 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                 return Ok(None);
             }
             tx.commit().await?;
-            if let Some((id, cipher)) = next {
+            let revoke = async {
+                let Some((id, cipher)) = next else {
+                    return Ok(());
+                };
                 let outcome = g.revoke_pending(&id, cipher, &run.stop).await;
                 store
                     .register_result(
@@ -749,13 +751,17 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                             outcome,
                         },
                     )
-                    .await?;
+                    .await
+            };
+            if g.is_unified() {
+                // W must not wait for the upstream provider, including when
+                // recovering a logout whose public request disconnected.
+                let (result, changes) = tokio::join!(revoke, dispatch_changes(&run));
+                result?;
+                return changes;
             }
+            revoke.await?;
             if run.stop.is_cancelled() {
-                return Ok(None);
-            }
-            if g.network.unified {
-                // A unified deployment never sends legacy grant/change RPCs.
                 return Ok(None);
             }
             if let Ok(checks) = run.state.service::<DeletionVerifier>() {
@@ -770,7 +776,7 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                 )
                 .await;
             }
-            dispatch_changes(run).await
+            dispatch_changes(&run).await
         })
     },
 }];
@@ -810,8 +816,25 @@ impl Gateway {
         })
     }
 }
-async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::Instant>> {
+async fn dispatch_changes(run: &http::jobs::Run) -> Result<Option<tokio::time::Instant>> {
     let g = run.state.service::<Arc<Gateway>>()?;
+    if g.is_unified() {
+        let mut tried = Vec::new();
+        for _ in 0..32 {
+            let call = Call {
+                cancel: run.stop.child_token(),
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            };
+            let Some(id) = g
+                .dispatch_account_change(&run.fence, None, &tried, &call)
+                .await?
+            else {
+                break;
+            };
+            tried.push(id);
+        }
+        return Ok(None);
+    }
     // A legacy backend hosts independent workspaces. A failed probe only
     // defers its own ordered queue, never the entire Node transport.
     let mut unavailable = Vec::new();
@@ -849,7 +872,11 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
             cancel: run.stop.child_token(),
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
         };
-        let result = if run.stop.is_cancelled() {
+        let result = if change.id.starts_with("account:") {
+            // A mode change must never send a multi-account reference to
+            // the single-owner sender's primary workspace.
+            Err(CoreError::MissingService)
+        } else if run.stop.is_cancelled() {
             Err(CoreError::Busy)
         } else {
             tokio::time::timeout_at(call.deadline, g.deliver_change(&change, &call))

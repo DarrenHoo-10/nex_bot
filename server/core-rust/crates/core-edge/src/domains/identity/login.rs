@@ -906,18 +906,24 @@ impl Gateway {
             None
         };
         if self.network.unified {
-            let mut tx = self.write(call).await?;
-            let latest = tx.provider().await?;
-            if latest.base != cfg.base || latest.version != cfg.version || !latest.connected {
-                return Err(error(409, "登录事务已失效，请重新登录"));
-            }
-            let route = tx
+            let route = self
+                .read()
+                .await?
                 .account_route_by_subject(&cfg.base, &u.subject)
                 .await?
                 .ok_or_else(|| error(409, "该账号暂未迁入新网关，请暂时使用邮箱密码登录"))?;
             unified::admit(route.state)?;
             let wid = route.account_wid;
             self.bindings.protection.check(&wid.to_string())?;
+            let device = self
+                .account_devices(wid)?
+                .login(request.instance, call)
+                .await?;
+            let mut tx = self.write(call).await?;
+            let latest = tx.provider().await?;
+            if latest.base != cfg.base || latest.version != cfg.version || !latest.connected {
+                return Err(error(409, "登录事务已失效，请重新登录"));
+            }
             request
                 .auth
                 .consume(&mut tx, &self.bindings.index_key)
@@ -926,7 +932,7 @@ impl Gateway {
             let digest = core_domain::site::account::unified_session_digest(&token)?;
             let id = Uuid::new_v4().to_string();
             let expires = u.expires_at.min(now() + MONTH);
-            tx.issue_account_session(
+            tx.issue_account_session_with_devices(
                 wid,
                 IssueAccountSession {
                     issuer: &cfg.base,
@@ -939,11 +945,17 @@ impl Gateway {
                     external_identity_id: &u.subject,
                     expires_at: expires,
                     client: Some(AccountClient {
-                        name: request.name,
+                        name: device
+                            .name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(request.name),
                         last_seen_at: now(),
                         client_instance_hash: request.instance,
                     }),
                 },
+                &device.online,
             )
             .await?;
             self.commit_login(tx, &digest).await?;

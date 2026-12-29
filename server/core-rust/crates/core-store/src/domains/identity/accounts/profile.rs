@@ -239,6 +239,8 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
+        self.queue_account_change(account_wid, "profile", &(p.version + 1).to_string())
+            .await?;
         self.account_profile_for(&user_id, is_local_owner, fallback_display, fallback_email)
             .await
     }

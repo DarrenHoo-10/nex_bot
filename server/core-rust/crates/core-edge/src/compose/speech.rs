@@ -35,7 +35,7 @@ struct BackendSpeech {
     target: RouteTarget,
     epoch: u64,
 }
-pub(super) fn gate(
+pub(crate) fn gate(
     origin: &str,
     endpoint: Endpoint,
     key: Key,
@@ -82,7 +82,14 @@ impl Proxy for BackendSpeech {
                 .primary_speech(ctx, headers, &self.permits)
                 .await?;
             let proof = self.key.sign(&envelope(
-                self.target,
+                if self.gateway.is_unified() {
+                    RouteTarget {
+                        wid: ctx.wid(),
+                        target: Target::Workspace,
+                    }
+                } else {
+                    self.target
+                },
                 self.epoch,
                 ctx.request_id(),
                 Some(session),

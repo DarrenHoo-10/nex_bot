@@ -3,8 +3,10 @@
 use super::{directory::valid_digest, *};
 use sqlx::{Row, postgres::PgRow};
 
+mod changes;
 pub mod cutover;
 mod profile;
+mod refresh;
 mod resources;
 mod sessions;
 pub use resources::ResolvedAccountResource;

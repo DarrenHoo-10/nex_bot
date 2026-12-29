@@ -4,7 +4,7 @@ mod channels;
 mod deletion;
 #[cfg(any(unix, test))]
 mod probe_speech;
-mod speech;
+pub(crate) mod speech;
 mod unified;
 mod wecom;
 use crate::{
