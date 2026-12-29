@@ -227,4 +227,12 @@ BEGIN
     EXECUTE format('REVOKE INSERT ON control.account_route,control.account_sessions FROM %I', p.login);
     EXECUTE format('GRANT SELECT ON control.account_route,control.account_sessions TO %I', p.login);
   END LOOP;
+  -- Backfill read/maintain grants on 1003/1004 control tables for existing
+  -- upgraded databases where site/setup/grants.sql already ran prior to 1003.
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'nex_controller') THEN
+    GRANT SELECT, MAINTAIN ON control.account_route, control.account_sessions, control.shared_principal TO nex_controller;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'nex_return_reader') THEN
+    GRANT SELECT ON control.account_route, control.account_sessions, control.shared_principal TO nex_return_reader;
+  END IF;
 END $$;
