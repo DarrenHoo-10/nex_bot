@@ -96,11 +96,11 @@ pub(super) const ENTRIES: &[Entry] = &[
     cli_local("cli.status", Task, Direct, handle_status),
     cli_remote("cli.list", Task, Direct, handle_list),
     cli_remote("cli.read", Task, Direct, read::handle),
-    cli_remote("cli.start", Task, Direct, handle_mutation),
-    cli_remote("cli.send", Task, Direct, handle_mutation),
+    cli_remote("cli.start", Task, ToolGate::Standard, handle_mutation),
+    cli_remote("cli.send", Task, ToolGate::Standard, handle_mutation),
     cli_remote("cli.review", Task, Direct, handle_mutation),
     cli_remote("cli.approve", Task, Direct, handle_mutation),
-    cli_remote("cli.interrupt", Task, Direct, handle_mutation),
+    cli_remote("cli.interrupt", Task, ToolGate::Standard, handle_mutation),
 ];
 
 fn handle_status<'a>(

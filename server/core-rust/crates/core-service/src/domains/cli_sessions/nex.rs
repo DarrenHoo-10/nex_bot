@@ -395,6 +395,7 @@ impl Hub {
 fn valid_tool(command: Command, tool: &str) -> bool {
     match (command.family(), command.wire_name()) {
         (Family::Secret, "put" | "delete") => tool == "nexbot:secret:confirm",
+        (Family::Todo, "delete") => tool == "nexbot:todo:confirm",
         (Family::Memory, "delete" | "forget") => tool == "nexbot:memory:confirm",
         (Family::Kb, "delete") => tool == "nexbot:kb:confirm",
         _ => false,

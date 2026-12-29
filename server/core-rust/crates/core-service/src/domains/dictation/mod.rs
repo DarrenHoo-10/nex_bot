@@ -38,6 +38,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(60)),
         stop: jobs::Stop::Cancel,
+        wake_topics: &[],
         run: |run| {
             Box::pin(async move {
                 let service = run.state.service::<Dictation>()?;
@@ -55,6 +56,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["dictation.recover"],
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;

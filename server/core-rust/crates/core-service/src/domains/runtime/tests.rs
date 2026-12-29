@@ -26,6 +26,7 @@ fn grants() -> Grants {
         ],
         phone: false,
         avatar: false,
+        standard: false,
     }
 }
 fn prompt() -> Prompt {
@@ -285,6 +286,7 @@ async fn seeded_driver(db: &Database, seed: &str) -> Driver {
     Driver {
         engine: Arc::new(Engine::new(supervisor, Arc::new(Fake))),
         sync: None,
+        vault: None,
         store,
         ctx,
         fence,
@@ -752,6 +754,7 @@ fn complete_prompts_match_legacy_runtime() {
             allowed: catalog::actions().unwrap().map(str::to_owned).collect(),
             avatar: true,
             phone: true,
+            standard: false,
         };
         p.kept = "保留说明".into();
         p.history = "历史".into();
@@ -1656,6 +1659,7 @@ mod wake;
 mod late_device;
 mod masking;
 mod media;
+mod stream_mask;
 
 mod batch;
 

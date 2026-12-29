@@ -26,6 +26,7 @@ async fn invalid_registry_or_grant_never_activates_the_store() {
         owner: crate::OWNER,
         schedule: Schedule::Due,
         stop: Stop::Cancel,
+        wake_topics: &[],
         run: |_| panic!("no job should run during failed startup"),
     }];
     core_store::postgres::fixture::isolated(|db| async move {
@@ -108,6 +109,7 @@ async fn retries_and_panics_are_local_and_preserve_recovery_order() {
             owner: crate::OWNER,
             schedule: Schedule::Every(Duration::from_secs(60)),
             stop: Stop::Cancel,
+            wake_topics: &[],
             run: |run| {
                 let probe = run.state.service::<Probe>().expect("probe");
                 let attempt = probe.count.fetch_add(1, Ordering::SeqCst);
@@ -134,6 +136,7 @@ async fn retries_and_panics_are_local_and_preserve_recovery_order() {
             owner: crate::OWNER,
             schedule: Schedule::Every(Duration::from_millis(100)),
             stop: Stop::Cancel,
+            wake_topics: &[],
             run: |run| {
                 Box::pin(async move {
                     run.state
@@ -189,6 +192,7 @@ async fn bounded_retry_and_log_throttling_are_independent() {
         owner: crate::OWNER,
         schedule: Schedule::Due,
         stop: Stop::Cancel,
+        wake_topics: &[],
         run: |_| Box::pin(async { Ok(None) }),
     };
     let mut retry = Retry::new();
@@ -216,6 +220,7 @@ async fn due_wakes_only_for_matching_commits_and_keeps_deadline() {
         owner: crate::OWNER,
         schedule: Schedule::Due,
         stop: Stop::Cancel,
+        wake_topics: &[],
         run: |run| {
             Box::pin(async move {
                 if matches!(run.phase, Phase::Tick) {
@@ -270,6 +275,7 @@ async fn error_and_http_failure_still_drain_all_siblings() {
             owner: crate::OWNER,
             schedule: Schedule::Due,
             stop: Stop::Drain(Duration::from_secs(1)),
+            wake_topics: &[],
             run: |run| {
                 Box::pin(async move {
                     run.state
@@ -287,6 +293,7 @@ async fn error_and_http_failure_still_drain_all_siblings() {
             owner: crate::OWNER,
             schedule: Schedule::Due,
             stop: Stop::Drain(Duration::from_secs(1)),
+            wake_topics: &[],
             run: |run| {
                 Box::pin(async move {
                     run.state
@@ -303,6 +310,7 @@ async fn error_and_http_failure_still_drain_all_siblings() {
             owner: crate::OWNER,
             schedule: Schedule::Due,
             stop: Stop::Drain(Duration::from_secs(5)),
+            wake_topics: &[],
             run: |run| {
                 Box::pin(async move {
                     let probe = run.state.service::<Probe>()?;
@@ -351,6 +359,7 @@ async fn busy_due_jobs_coalesce_wakes_without_resetting_backoff() {
         owner: crate::OWNER,
         schedule: Schedule::Due,
         stop: Stop::Cancel,
+        wake_topics: &[],
         run: |run| {
             Box::pin(async move {
                 let probe = run.state.service::<Probe>()?;
@@ -409,4 +418,322 @@ async fn busy_due_jobs_coalesce_wakes_without_resetting_backoff() {
     assert_eq!(reread - due, WAKE_RETRY);
     state.shutdown.cancel();
     assert!(matches!(set.join_next().await, Some(Ok(Ok(())))));
+}
+
+#[test]
+fn concurrency_for_pool_size_enforces_floor_and_half_budget() {
+    assert_eq!(JobConcurrency::for_pool_size(2).semaphore().available_permits(), 4);
+    assert_eq!(JobConcurrency::for_pool_size(8).semaphore().available_permits(), 4);
+    assert_eq!(JobConcurrency::for_pool_size(20).semaphore().available_permits(), 10);
+    assert_eq!(JobConcurrency::for_pool_size(64).semaphore().available_permits(), 32);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wake_topics_filter_ignores_state_and_wakes_on_explicit_topics() {
+    const JOBS: &[Job] = &[Job {
+        name: "push.send",
+        owner: crate::OWNER,
+        schedule: Schedule::Due,
+        stop: Stop::Cancel,
+        wake_topics: &["push.send", "push", "outbox"],
+        run: |run| {
+            Box::pin(async move {
+                if matches!(run.phase, Phase::Tick) {
+                    run.state
+                        .service::<Probe>()?
+                        .events
+                        .send((false, Instant::now()))
+                        .expect("tick");
+                }
+                Ok(Some(Instant::now() + Duration::from_secs(60)))
+            })
+        },
+    }];
+    let (state, _probe, mut rx) = fixture();
+    let (tx, _) = broadcast::channel(16);
+    let revoked = CancellationToken::new();
+    let mut set = launch(&state, JOBS, &revoked, Some(&tx));
+    let (_, start) = rx.recv().await.expect("initial tick");
+
+    for topic in ["state", "cli.team", "memory.due"] {
+        let _ = tx.send(Notice {
+            wid: WID,
+            topic,
+            cursor: Cursor(1),
+        });
+    }
+    assert!(timeout(Duration::from_secs(1), rx.recv()).await.is_err());
+
+    let _ = tx.send(Notice {
+        wid: WID,
+        topic: "push",
+        cursor: Cursor(2),
+    });
+    let (_, woke_push) = rx.recv().await.expect("wake on push");
+    assert_eq!(woke_push - start, Duration::from_secs(1));
+
+    assert!(timeout(Duration::from_secs(1), rx.recv()).await.is_err());
+    let _ = tx.send(Notice {
+        wid: WID,
+        topic: "outbox",
+        cursor: Cursor(3),
+    });
+    let (_, woke_outbox) = rx.recv().await.expect("wake on outbox");
+    assert_eq!(woke_outbox - woke_push, Duration::from_secs(1));
+
+    state.shutdown.cancel();
+    assert!(matches!(set.join_next().await, Some(Ok(Ok(())))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_due_job_backs_off_smoothly_and_resets_immediately_on_notice() {
+    const JOBS: &[Job] = &[Job {
+        name: "idle.worker",
+        owner: crate::OWNER,
+        schedule: Schedule::Due,
+        stop: Stop::Cancel,
+        wake_topics: &["idle.worker"],
+        run: |run| {
+            Box::pin(async move {
+                if matches!(run.phase, Phase::Tick) {
+                    run.state
+                        .service::<Probe>()?
+                        .events
+                        .send((false, Instant::now()))
+                        .expect("tick");
+                }
+                Ok(Some(Instant::now() + Duration::from_secs(5)))
+            })
+        },
+    }];
+    let (state, _probe, mut rx) = fixture();
+    let (tx, _) = broadcast::channel(8);
+    let revoked = CancellationToken::new();
+    let mut set = launch(&state, JOBS, &revoked, Some(&tx));
+
+    let (_, t0) = rx.recv().await.expect("t0");
+    let (_, t1) = rx.recv().await.expect("t1");
+    let (_, t2) = rx.recv().await.expect("t2");
+    let (_, t3) = rx.recv().await.expect("t3");
+    let (_, t4) = rx.recv().await.expect("t4");
+    let (_, t5) = rx.recv().await.expect("t5");
+    assert_eq!(t1 - t0, Duration::from_secs(5));
+    assert_eq!(t2 - t1, Duration::from_secs(10));
+    assert_eq!(t3 - t2, Duration::from_secs(20));
+    assert_eq!(t4 - t3, Duration::from_secs(40));
+    assert_eq!(t5 - t4, Duration::from_secs(80));
+
+    // Next idle timer would sleep MAX_IDLE_BACKOFF (90s), but a matching notice
+    // wakes immediately and resets the fallback interval back to 5s.
+    sleep(Duration::from_millis(500)).await;
+    let _ = tx.send(Notice {
+        wid: WID,
+        topic: "idle.worker",
+        cursor: Cursor(9),
+    });
+    let (_, t_woke) = rx.recv().await.expect("woke");
+    assert_eq!(t_woke - t5, Duration::from_millis(500));
+    let (_, t_after) = rx.recv().await.expect("reset");
+    assert_eq!(t_after - t_woke, Duration::from_secs(5));
+
+    state.shutdown.cancel();
+    assert!(matches!(set.join_next().await, Some(Ok(Ok(())))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrency_semaphore_bounds_parallel_ticks_and_unblocks_on_shutdown() {
+    struct Gate {
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        release: tokio::sync::Notify,
+    }
+    const JOBS: &[Job] = &[
+        Job {
+            name: "bounded.a",
+            owner: crate::OWNER,
+            schedule: Schedule::Every(Duration::from_secs(60)),
+            stop: Stop::Cancel,
+            wake_topics: &[],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    let gate = run.state.service::<Gate>()?;
+                    let cur = gate.active.fetch_add(1, Ordering::SeqCst) + 1;
+                    gate.peak.fetch_max(cur, Ordering::SeqCst);
+                    run.state
+                        .service::<Probe>()?
+                        .events
+                        .send((false, Instant::now()))
+                        .expect("entered");
+                    gate.release.notified().await;
+                    gate.active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(None)
+                })
+            },
+        },
+        Job {
+            name: "bounded.b",
+            owner: crate::OWNER,
+            schedule: Schedule::Every(Duration::from_secs(60)),
+            stop: Stop::Cancel,
+            wake_topics: &[],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    let gate = run.state.service::<Gate>()?;
+                    let cur = gate.active.fetch_add(1, Ordering::SeqCst) + 1;
+                    gate.peak.fetch_max(cur, Ordering::SeqCst);
+                    run.state
+                        .service::<Probe>()?
+                        .events
+                        .send((false, Instant::now()))
+                        .expect("entered");
+                    gate.release.notified().await;
+                    gate.active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(None)
+                })
+            },
+        },
+        Job {
+            name: "long.lived",
+            owner: crate::OWNER,
+            schedule: Schedule::LongLived(Duration::from_secs(1)),
+            stop: Stop::Cancel,
+            wake_topics: &[],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Tick) {
+                        run.state
+                            .service::<Probe>()?
+                            .other
+                            .fetch_add(1, Ordering::SeqCst);
+                        run.stop.cancelled().await;
+                    }
+                    Ok(None)
+                })
+            },
+        },
+    ];
+    let (base, probe, mut rx) = fixture();
+    let gate = Arc::new(Gate {
+        active: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+        release: tokio::sync::Notify::new(),
+    });
+    let limiter = JobConcurrency::new(Arc::new(tokio::sync::Semaphore::new(1)))
+        .with_acquire_timeout(Duration::from_millis(100));
+    let state = base.with_service_arc(gate.clone()).with_service(limiter);
+    let revoked = CancellationToken::new();
+    let mut set = launch(&state, JOBS, &revoked, None);
+
+    // First bounded job enters; long-lived job also runs without taking the 1 permit.
+    let _ = rx.recv().await.expect("first bounded");
+    assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err());
+    assert_eq!(gate.peak.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.other.load(Ordering::SeqCst), 1);
+
+    // Shutdown must unblock both the running job and the waiting sibling promptly.
+    state.shutdown.cancel();
+    gate.release.notify_waiters();
+    timeout(Duration::from_secs(2), async {
+        while let Some(res) = set.join_next().await {
+            assert!(matches!(res, Ok(Ok(()))));
+        }
+    })
+    .await
+    .expect("clean bounded shutdown");
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_due_never_blocks_bounded_sibling_and_exact_due_keeps_deadline() {
+    struct SyncGate {
+        dispatch_started: tokio::sync::Notify,
+        tool_done: tokio::sync::Notify,
+    }
+    const JOBS: &[Job] = &[
+        Job {
+            name: "runtime.dispatch.test",
+            owner: crate::OWNER,
+            schedule: Schedule::LongDue,
+            stop: Stop::Cancel,
+            wake_topics: &["runtime.dispatch.test"],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    let g = run.state.service::<SyncGate>()?;
+                    g.dispatch_started.notify_one();
+                    // Wait for sibling bounded tool job while active (must not deadlock on 1-permit limiter).
+                    g.tool_done.notified().await;
+                    run.state
+                        .service::<Probe>()?
+                        .other
+                        .fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Instant::now() + Duration::from_secs(60)))
+                })
+            },
+        },
+        Job {
+            name: "runtime.tools.test",
+            owner: crate::OWNER,
+            schedule: Schedule::Due,
+            stop: Stop::Cancel,
+            wake_topics: &["runtime.tools.test"],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    let g = run.state.service::<SyncGate>()?;
+                    g.dispatch_started.notified().await;
+                    g.tool_done.notify_one();
+                    Ok(Some(Instant::now() + Duration::from_secs(60)))
+                })
+            },
+        },
+        Job {
+            name: "routines.exact.test",
+            owner: crate::OWNER,
+            schedule: Schedule::ExactDue,
+            stop: Stop::Cancel,
+            wake_topics: &["routines.exact.test"],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    let probe = run.state.service::<Probe>()?;
+                    probe.events.send((false, Instant::now())).expect("event");
+                    Ok(Some(Instant::now() + Duration::from_secs(10)))
+                })
+            },
+        },
+    ];
+    let (base, probe, mut rx) = fixture();
+    let g = Arc::new(SyncGate {
+        dispatch_started: tokio::sync::Notify::new(),
+        tool_done: tokio::sync::Notify::new(),
+    });
+    let limiter = JobConcurrency::new(Arc::new(tokio::sync::Semaphore::new(1)));
+    let state = base.with_service_arc(g).with_service(limiter);
+    let revoked = CancellationToken::new();
+    let mut set = launch(&state, JOBS, &revoked, None);
+
+    // Three consecutive timer wake-ups on ExactDue must all stay at exactly +10s (never stretched).
+    let t1 = rx.recv().await.expect("tick1").1;
+    let t2 = rx.recv().await.expect("tick2").1;
+    let t3 = rx.recv().await.expect("tick3").1;
+    assert_eq!(t2.saturating_duration_since(t1), Duration::from_secs(10));
+    assert_eq!(t3.saturating_duration_since(t2), Duration::from_secs(10));
+    assert_eq!(probe.other.load(Ordering::SeqCst), 1);
+
+    state.shutdown.cancel();
+    while let Some(res) = set.join_next().await {
+        assert!(matches!(res, Ok(Ok(()))));
+    }
 }

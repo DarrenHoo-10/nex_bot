@@ -7,6 +7,7 @@ pub const JOBS: &[Job] = &[
         owner: Owner::Edge,
         schedule: Schedule::Due,
         stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[ROUTER, core_store::postgres::topics::FEISHU],
         run: |r| Box::pin(dispatch(r, Some(Target::Workspace))),
     },
     Job {
@@ -14,6 +15,7 @@ pub const JOBS: &[Job] = &[
         owner: Owner::Edge,
         schedule: Schedule::Due,
         stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[LEGACY, core_store::postgres::topics::FEISHU],
         run: |r| Box::pin(dispatch(r, Some(Target::Legacy))),
     },
     Job {
@@ -21,13 +23,15 @@ pub const JOBS: &[Job] = &[
         owner: Owner::Edge,
         schedule: Schedule::Due,
         stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[CARDS, core_store::postgres::topics::FEISHU],
         run: |r| Box::pin(dispatch(r, None)),
     },
     Job {
         name: "feishu.connection",
         owner: Owner::Edge,
-        schedule: Schedule::Due,
+        schedule: Schedule::LongLived(Duration::from_secs(1)),
         stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[],
         run: |r| Box::pin(connection(r)),
     },
 ];

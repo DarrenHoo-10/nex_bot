@@ -1,8 +1,13 @@
 use super::*;
 use core_domain::domains::conversations::invalid;
-use core_store::domains::{attachments::Blob, bots::PreparedAvatar};
-pub(super) const ENTRIES: &[Entry] = &[local("user.avatar", Task, ToolGate::Standard, run)];
-fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
+use core_store::domains::bots::PreparedAvatar;
+pub(super) const ENTRIES: &[Entry] = &[chat_image("user.avatar", ToolGate::Standard, run)];
+fn run<'a>(
+    w: &'a Workspace,
+    tx: &'a mut PgWrite,
+    c: ToolContext<'a>,
+    input: attachment::ImageInput<'a>,
+) -> Pending<'a, Option<Value>> {
     Box::pin(async move {
         let args = json!(c.operation.args);
         if args.get("on").is_some()
@@ -23,13 +28,10 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
             return Err(invalid("请在私聊中明确说明要修改头像"));
         }
         let (appearance, label) = if let Some(id) = file {
-            let Blob::Local(parts) = tx.attachment_blob(id).await? else {
-                return Err(missing("D14 object read"));
+            let row = tx.attachment(id).await?.ok_or(CoreError::Forbidden)?;
+            let Some(encoded) = input.read(tx, &row).await? else {
+                return Ok(None);
             };
-            let mut encoded = String::new();
-            for p in parts {
-                encoded.push_str(&w.cipher.decrypt(&p)?)
-            }
             let (_, bytes) = core_domain::domains::bots::avatar(&encoded)?;
             let (width, height) = ::image::ImageReader::new(std::io::Cursor::new(bytes))
                 .with_guessed_format()
@@ -63,6 +65,6 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
         if let Some(old) = old.filter(|id| Some(id.as_str()) != new) {
             tx.drop_avatar(&old, None).await?
         }
-        Ok(json!({"ok":true,"name":label}))
+        Ok(Some(json!({"ok":true,"name":label})))
     })
 }

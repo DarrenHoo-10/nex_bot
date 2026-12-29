@@ -150,11 +150,12 @@ async fn control(
     let epoch = env.cut_epoch;
     let list = request.method() == Method::GET && path == ADMIN && wid.is_nil() && epoch == 0;
     let activate = path == format!("{ADMIN}/{wid}/activate");
+    let provision = path == format!("{ADMIN}/{wid}/provision");
     if !list
         && (request.method() != Method::POST
             || wid.is_nil()
             || epoch == 0
-            || (!activate && path != format!("{ADMIN}/{wid}/deactivate")))
+            || (!activate && !provision && path != format!("{ADMIN}/{wid}/deactivate")))
     {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -191,13 +192,14 @@ async fn control(
     }
     // Complete an admitted mutation even if its HTTP client disconnects.
     tokio::spawn(async move {
-        if activate {
-            host.activate(config::Entry { wid, epoch }).await
+        if activate || provision {
+            host.activate_inner(config::Entry { wid, epoch }, provision)
+                .await
         } else {
             host.deactivate(wid, epoch).await
         }
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    Ok(Json(json!({"wid":wid,"epoch":epoch,"ready":activate})).into_response())
+    Ok(Json(json!({"wid":wid,"epoch":epoch,"ready":activate || provision})).into_response())
 }

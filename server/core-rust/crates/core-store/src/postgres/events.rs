@@ -196,9 +196,25 @@ impl PgWrite {
             check()?;
         }
         self.sql.commit().await.map_err(commit_error)?;
-        self.mode.topics.insert("state");
+        let has_effects = !self.mode.effects.is_empty();
+        self.mode.topics.insert(super::topics::STATE);
+        let mut emitted_outbox = false;
         for topic in self.mode.topics {
-            let _ = self.mode.notices.send(Notice { wid, topic, cursor });
+            let notice = Notice { wid, topic, cursor };
+            let _ = self.mode.notices.send(notice);
+            if topic != super::topics::STATE {
+                if topic == super::topics::OUTBOX {
+                    emitted_outbox = true;
+                }
+                let _ = self.mode.topic_notices.send(notice);
+            }
+        }
+        if has_effects && !emitted_outbox {
+            let _ = self.mode.topic_notices.send(Notice {
+                wid,
+                topic: super::topics::OUTBOX,
+                cursor,
+            });
         }
         Ok(Committed {
             wid,

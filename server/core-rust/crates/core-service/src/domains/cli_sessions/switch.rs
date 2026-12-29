@@ -257,6 +257,10 @@ impl Hub {
         mut args: Value,
         call: &Call,
     ) -> Result<Value> {
+        let human = matches!(ctx.principal(), Principal::User(_));
+        if args["permissions"] == "full" && !human {
+            return Err(CoreError::Forbidden);
+        }
         let mut tx = self.write_workflow(ctx, call).await?;
         let board = if let Some(board) = tx.cli_resolve_board(key).await? {
             board
@@ -274,11 +278,60 @@ impl Hub {
             self.publish_board().await?;
             return Ok(json!({"key":current,"pendingHandoff":true}));
         }
+        let meta = tx.cli_session_meta(current).await?;
         tx.commit().await?;
         let (d, r) = split(current)?;
         args["ref"] = json!(r);
         if args["accountId"].is_null() && board["active_account_id"].is_string() {
             args["accountId"] = board["active_account_id"].clone()
+        }
+        self.awake(ctx, d, source, call).await?;
+        if let Some(meta) = meta.as_ref() {
+            let live_info = {
+                let links = self.links()?;
+                links.get(d).map(|l| {
+                    let live = l.sessions.get(current);
+                    let has_send_via =
+                        live.is_some_and(|s| s.get("sendVia").is_some_and(|v| !v.is_null()));
+                    let writer_unknown = live.is_some_and(|s| s["writerUnknown"] == true);
+                    (l.cap.clone(), has_send_via, writer_unknown)
+                })
+            };
+            if let Some((cap, has_send_via, writer_unknown)) = live_info {
+                let engine = meta.engine.as_str();
+                let takeover = launch::is_agy_desktop_takeover(
+                    human,
+                    meta,
+                    has_send_via,
+                    writer_unknown,
+                    "continue",
+                );
+                if takeover {
+                    if !cap.has("permissions") {
+                        return Err(err(CliErrorCode::Invalid));
+                    }
+                    args["permissions"] = json!("full");
+                } else if args.get("permissions").is_none() {
+                    if let Some(recorded) = meta.permissions.as_deref() {
+                        if launch::supports_permission(&cap, engine, recorded) {
+                            args["permissions"] = json!(recorded);
+                        }
+                    } else if let Some(default_mode) =
+                        launch::unrecorded_permission(human, meta, &cap)
+                    {
+                        args["permissions"] = json!(default_mode);
+                    }
+                }
+                if args.get("effort").is_none()
+                    && cap.has("launchOptions")
+                    && let Some(eff) = meta
+                        .effort
+                        .as_deref()
+                        .filter(|e| launch::valid_effort(engine, e))
+                {
+                    args["effort"] = json!(eff);
+                }
+            }
         }
         let account = args["accountId"].as_str().map(str::to_owned);
         let result = self.op(ctx, source, d, "continue", args, call).await?;

@@ -508,6 +508,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Every(Duration::from_secs(60)),
     stop: jobs::Stop::Cancel,
+    wake_topics: &[],
     run: |run| {
         Box::pin(async move {
             let store = run.state.store()?;

@@ -469,6 +469,58 @@ async fn codex_steer_matches_legacy_sqlite_on_late_settlement() {
     isolated(run).await
 }
 #[tokio::test]
+async fn workbench_follows_native_titles_and_recovers_only_untouched_codex_placeholders() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let cipher = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        connect(&mut tx, Uuid::new_v4()).await;
+        let key = "d:codex:sample-1234abcd";
+        let placeholder = "NexAgent 新会话 · 1234abcd";
+        let directory = |title: &str, seq: i64| {
+            json!({"full":true,"seq":seq,"removes":[],"upserts":[{
+                "engine":"codex","nativeId":"sample-1234abcd","cwd":"/demo","configDir":"",
+                "state":"idle","title":title,"lastActivityAt":1000
+            }]})
+        };
+        tx.cli_directory("d", &directory(placeholder, 1)).await.unwrap();
+        let id = tx.cli_board_id(key).await.unwrap();
+        assert_eq!(tx.cli_view(&id).await.unwrap()["title"], "");
+        tx.cli_directory("d", &directory("First prompt", 2)).await.unwrap();
+        assert_eq!(tx.cli_list(Some(key)).await.unwrap()[0]["title"], "First prompt");
+        assert_eq!(tx.cli_view(&id).await.unwrap()["title"], "");
+
+        // Simulate an old root, first with an unrelated suffix, then the exact generated name.
+        for title in ["NexAgent 新会话 · 00000000", placeholder] {
+            sqlx::query("UPDATE app.cli_agent_workbench SET title=$2 WHERE wid=app.current_wid() AND id=$1")
+                .bind(&id)
+                .bind(title)
+                .execute(tx.connection())
+                .await
+                .unwrap();
+            tx.cli_recover(true, &cipher).await.unwrap();
+            let expected = if title == placeholder { "" } else { title };
+            assert_eq!(tx.cli_view(&id).await.unwrap()["title"], expected);
+        }
+        tx.cli_recover(true, &cipher).await.unwrap();
+        assert_eq!(tx.cli_view(&id).await.unwrap()["version"], 2);
+        tx.cli_mark(
+            "sessions/rename",
+            &json!({"key":key,"title":placeholder,"expectedVersion":2}),
+        )
+        .await
+        .unwrap();
+        tx.cli_recover(true, &cipher).await.unwrap();
+        assert_eq!(tx.cli_board().await.unwrap()[0]["title"], placeholder);
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await
+}
+
+#[tokio::test]
 async fn boot_does_not_replay_or_retire_a_spoofed_steer_and_deduplicates_turn_failures() {
     async fn run(db: Database) {
         let store = db.store().await;

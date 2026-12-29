@@ -286,7 +286,7 @@ export type SecretCallHandler = (
   command: string,
   args: Record<string, unknown>,
 ) => Promise<Awaited<ReturnType<TeamCallHandler>> & { undelivered?: () => void }>;
-/** Answers read-only `nex todo` queries from live NexBot-launched CLI sessions. */
+/** Answers `nex todo` RPCs from live NexBot-launched CLI/MCP sessions. */
 export type TodoCallHandler = (
   deviceId: string,
   ref: CliSessionRef,
@@ -926,7 +926,7 @@ export class CliAgentHub {
     for (const key of [...this.freshAutoContextKeys.keys()]) if (key.startsWith(deviceId + ":")) this.freshAutoContextKeys.delete(key);
     for (const key of [...this.startedCwds.keys()]) if (key.startsWith(deviceId + ":") && this.session(key)) this.startedCwds.delete(key);
     for (const row of this.store.all(
-      "SELECT id, session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending' AND (tool LIKE 'nexbot:memory:%' OR tool LIKE 'nexbot:kb:%')",
+      "SELECT id, session_key FROM cli_agent_requests WHERE substr(session_key,1,?)=? AND status='pending' AND (tool LIKE 'nexbot:memory:%' OR tool LIKE 'nexbot:kb:%' OR tool LIKE 'nexbot:todo:%')",
       deviceId.length + 1,
       deviceId + ":",
     )) {
@@ -1222,8 +1222,13 @@ export class CliAgentHub {
   }
 
   private sendTodoResult(deviceId: string, reply: Extract<CoreCliMessage, { type: "cli.todo.result" }>): boolean {
+    const validated = parseCoreCliMessage(reply);
+    const payload: Extract<CoreCliMessage, { type: "cli.todo.result" }> =
+      validated && validated.type === "cli.todo.result"
+        ? validated
+        : { type: "cli.todo.result", callId: reply.callId, ok: false, error: "待办返回数据超出协议限制，请缩小查询范围或分页查看" };
     try {
-      this.link.sendCli(deviceId, reply);
+      this.link.sendCli(deviceId, payload);
       return true;
     } catch {
       return false; // device link dropped
@@ -1245,6 +1250,11 @@ export class CliAgentHub {
       return;
     }
     const gen = this.linkGens.get(deviceId);
+    const sessionGen = this.sessionLiveGen(deviceId, message.ref);
+    if (gen === undefined || sessionGen === undefined) {
+      this.sendTodoResult(deviceId, { type: "cli.todo.result", callId: message.callId, ok: false, error: "只能在 NexBot 启动的活跃会话里使用待办命令" });
+      return;
+    }
     void handler(deviceId, message.ref, message.command, message.args)
       .catch((): Awaited<ReturnType<TodoCallHandler>> => ({
         ok: false,
@@ -1252,7 +1262,7 @@ export class CliAgentHub {
       }))
       .then((result) => {
         if (this.closed || !this.caps.has(deviceId) || this.linkGens.get(deviceId) !== gen) return;
-        if (!this.isLiveNexbotSession(deviceId, message.ref)) {
+        if (!this.isCallContextLive(deviceId, message.ref, gen, sessionGen)) {
           this.sendTodoResult(deviceId, { type: "cli.todo.result", callId: message.callId, ok: false, error: "会话已结束，拒绝返回待办结果" });
           return;
         }
@@ -1674,6 +1684,7 @@ export class CliAgentHub {
       this.freshAutoContextKeys.delete(key);
       this.closeCoreRequests(key, "gone", "nexbot:memory:");
       this.closeCoreRequests(key, "gone", "nexbot:kb:");
+      this.closeCoreRequests(key, "gone", "nexbot:todo:");
     }
     for (const key of removes) {
       this.lastTurns.delete(key);

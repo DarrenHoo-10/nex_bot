@@ -1,4 +1,4 @@
-export type NexTodoAutoApproveSubcommand = "list" | "show";
+export type NexTodoAutoApproveSubcommand = "list" | "show" | "create" | "update" | "done" | "delete";
 
 export type ParsedNexTodoArgs =
   | {

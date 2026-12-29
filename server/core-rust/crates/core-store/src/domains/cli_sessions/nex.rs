@@ -65,7 +65,10 @@ impl PgWrite {
         }
         if !matches!(
             card.tool,
-            "nexbot:secret:confirm" | "nexbot:memory:confirm" | "nexbot:kb:confirm"
+            "nexbot:secret:confirm"
+                | "nexbot:memory:confirm"
+                | "nexbot:kb:confirm"
+                | "nexbot:todo:confirm"
         ) {
             return Err(CoreError::Invalid);
         }
@@ -85,6 +88,7 @@ impl PgWrite {
         if n.rows_affected() != 1 {
             return Err(CoreError::Busy);
         }
+        self.notify_on_commit(crate::postgres::topics::CLI_REQUESTS);
         Ok(())
     }
     pub async fn cli_decide_nex_card(
@@ -127,14 +131,14 @@ impl PgWrite {
     pub async fn cli_close_nex_card(&mut self, id: &str, reason: &str) -> Result<bool> {
         let n=sqlx::query("UPDATE app.cli_agent_requests SET status=CASE WHEN $2='timeout' THEN 'expired' ELSE 'resolved' END,decided_by=$2
             WHERE wid=app.current_wid() AND id=$1 AND status='pending'
-            AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm')")
+            AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm','nexbot:todo:confirm')")
             .bind(id).bind(reason).execute(self.connection()).await.map_err(db_error)?;
         Ok(n.rows_affected() == 1)
     }
     /// The old process's oneshot waiters cannot survive a restart.
     pub async fn cli_reap_nex_cards(&mut self, boot: i64) -> Result<bool> {
         let n=sqlx::query("WITH orphan AS (SELECT id FROM app.cli_agent_requests WHERE wid=app.current_wid() AND status='pending'
-              AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm') AND created_at<$1
+              AND tool IN ('nexbot:secret:confirm','nexbot:memory:confirm','nexbot:kb:confirm','nexbot:todo:confirm') AND created_at<$1
               ORDER BY created_at,id LIMIT 100 FOR UPDATE SKIP LOCKED)
             UPDATE app.cli_agent_requests SET status='resolved',decided_by='gone'
               WHERE wid=app.current_wid() AND id IN (SELECT id FROM orphan)")

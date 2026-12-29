@@ -203,8 +203,20 @@ impl PgWrite {
         let s:Value=sqlx::query_scalar("SELECT to_jsonb(s) FROM app.cli_agent_sessions s WHERE wid=app.current_wid() AND key=$1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         if let Some(id)=sqlx::query_scalar("SELECT id FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND session_key=$1 AND deleted_at IS NULL ORDER BY updated_at DESC,legacy_seq DESC LIMIT 1 FOR UPDATE").bind(key).fetch_optional(self.connection()).await.map_err(db_error)?{return Ok(id)}
         let id = uid();
-        sqlx::query("INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,cwd,title,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$7)")
- .bind(&id).bind(key).bind(field(&s,"device_id")?).bind(field(&s,"engine")?).bind(field(&s,"cwd")?).bind(field(&s,"title")?).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        // A workbench title is a user override. Leave it empty so the native title can evolve.
+        sqlx::query(
+            "INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,cwd,created_at,updated_at)
+             VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$6)",
+        )
+        .bind(&id)
+        .bind(key)
+        .bind(field(&s, "device_id")?)
+        .bind(field(&s, "engine")?)
+        .bind(field(&s, "cwd")?)
+        .bind(now_ms())
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         Ok(id)
     }
     pub async fn cli_submit(
@@ -324,6 +336,7 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         self.cli_send_receipt(key, req, client)
             .await
             .map(|v| (v, true))

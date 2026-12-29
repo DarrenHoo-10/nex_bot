@@ -22,6 +22,19 @@ pub enum Owner {
 pub enum Schedule {
     Every(Duration),
     Due,
+    /// Deadline-driven job (e.g. scheduled routines, approval expiry) that wakes
+    /// early on matching commit notices and respects the exact returned `Instant`
+    /// without idle backoff stretching.
+    ExactDue,
+    /// Long-running turn/network job (e.g. LLM dispatch or auto-approval review)
+    /// that wakes early on notices and backs off when idle, without holding a
+    /// `JobConcurrency` DB-tick permit across its turn (preventing deadlock with
+    /// sibling tool/outbox jobs).
+    LongDue,
+    /// Long-lived supervisor loop (e.g. persistent socket/channel manager) that
+    /// stays alive until shutdown without holding a DB-tick concurrency permit
+    /// across its lifetime; restarts after the given cooldown on clean exit.
+    LongLived(Duration),
 }
 pub enum Stop {
     Cancel,
@@ -43,9 +56,76 @@ pub struct Job {
     pub owner: Owner,
     pub schedule: Schedule,
     pub stop: Stop,
+    /// Optional fine-grained commit notice topics that wake this job early.
+    /// Empty defaults to `[self.name]` and never matches `"state"`.
+    pub wake_topics: &'static [&'static str],
     /// Recover reconciles in-flight operations. Due jobs return the next
     /// wake-up time on each tick, including when their durable queue is empty.
     pub run: fn(Run) -> BoxFuture<'static, Result<Option<Instant>>>,
+}
+
+impl Job {
+    pub fn matches_topic(&self, topic: &str) -> bool {
+        if self.wake_topics.is_empty() {
+            topic == self.name && topic != core_store::postgres::topics::STATE
+        } else {
+            self.wake_topics.contains(&topic)
+        }
+    }
+
+    pub fn subscribes_state(&self) -> bool {
+        self.wake_topics
+            .contains(&core_store::postgres::topics::STATE)
+    }
+
+    pub fn uses_notices(&self) -> bool {
+        matches!(
+            self.schedule,
+            Schedule::Due | Schedule::ExactDue | Schedule::LongDue
+        ) || !self.wake_topics.is_empty()
+    }
+
+    pub fn uses_concurrency_limit(&self) -> bool {
+        !matches!(self.schedule, Schedule::LongLived(_) | Schedule::LongDue)
+    }
+
+    pub fn uses_idle_backoff(&self) -> bool {
+        matches!(self.schedule, Schedule::Due | Schedule::LongDue)
+    }
+}
+
+/// Shared bounded concurrency limiter for background job DB ticks across one
+/// or many workspaces (`MultiWorkspaceHost`), preserving shared `PgPool`
+/// capacity for foreground HTTP requests.
+#[derive(Clone)]
+pub struct JobConcurrency {
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    acquire_timeout: Duration,
+}
+
+impl JobConcurrency {
+    pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
+
+    pub fn new(permits: std::sync::Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            permits,
+            acquire_timeout: Self::DEFAULT_ACQUIRE_TIMEOUT,
+        }
+    }
+
+    pub fn for_pool_size(pool_max_connections: u32) -> Self {
+        let limit = (pool_max_connections / 2).max(4) as usize;
+        Self::new(std::sync::Arc::new(tokio::sync::Semaphore::new(limit)))
+    }
+
+    pub fn with_acquire_timeout(mut self, acquire_timeout: Duration) -> Self {
+        self.acquire_timeout = acquire_timeout;
+        self
+    }
+
+    pub fn semaphore(&self) -> &std::sync::Arc<tokio::sync::Semaphore> {
+        &self.permits
+    }
 }
 
 /// Keep the JoinSet in the controller and join it on shutdown. A job cannot
@@ -67,7 +147,8 @@ fn validate(jobs: impl Iterator<Item = &'static Job>) -> Result<Vec<&'static Job
         if job.owner != crate::OWNER
             || job.name.is_empty()
             || !names.insert(job.name)
-            || matches!(job.schedule,Schedule::Every(d) if d.is_zero())
+            || matches!(job.schedule, Schedule::Every(d) | Schedule::LongLived(d) if d.is_zero())
+            || job.wake_topics.iter().any(|topic| topic.is_empty())
         {
             return Err(CoreError::Invalid);
         }
@@ -181,6 +262,62 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 const LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// New work ends a long backoff early, but never adds to a busy database.
 const WAKE_RETRY: Duration = Duration::from_secs(2);
+/// Upper bound for idle workspace fallback polling on `Schedule::Due` jobs.
+/// Real work still wakes in milliseconds via matching commit notices.
+const MAX_IDLE_BACKOFF: Duration = Duration::from_secs(90);
+/// Delays at or below this threshold indicate immediate follow-up work and
+/// reset idle backoff.
+const BUSY_DELAY_THRESHOLD: Duration = Duration::from_millis(50);
+/// Tolerance when deciding whether a returned delay shrank because a real
+/// scheduled deadline is approaching.
+const IDLE_DELAY_JITTER: Duration = Duration::from_millis(250);
+
+struct IdleBackoff {
+    streak: u32,
+    last_base: Option<Duration>,
+}
+
+impl IdleBackoff {
+    fn new() -> Self {
+        Self {
+            streak: 0,
+            last_base: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.streak = 0;
+        self.last_base = None;
+    }
+
+    fn schedule(&mut self, now: Instant, next: Instant, woke_by_timer: bool) -> Instant {
+        let base = next.saturating_duration_since(now);
+        if base <= BUSY_DELAY_THRESHOLD {
+            self.reset();
+            return next;
+        }
+        if !woke_by_timer {
+            self.streak = 0;
+            self.last_base = Some(base);
+            return next;
+        }
+        if let Some(prev) = self.last_base
+            && base + IDLE_DELAY_JITTER < prev
+        {
+            self.streak = 0;
+            self.last_base = Some(base);
+            return next;
+        }
+        self.last_base = Some(base);
+        self.streak = self.streak.saturating_add(1).min(8);
+        if base >= MAX_IDLE_BACKOFF {
+            return next;
+        }
+        let mult = 1u32 << self.streak.min(7);
+        let stretched = base.saturating_mul(mult).min(MAX_IDLE_BACKOFF);
+        now + stretched
+    }
+}
 
 struct Retry {
     delay: Duration,
@@ -217,7 +354,7 @@ impl Retry {
 }
 
 // Never log a dynamic business message or the original panic payload.
-fn category(error: &CoreError) -> &'static str {
+pub(super) fn category(error: &CoreError) -> &'static str {
     match error {
         CoreError::Busy => "busy",
         CoreError::Timeout => "timeout",
@@ -274,11 +411,41 @@ async fn supervise(state: AppState, context: WorkspaceContext, job: &'static Job
             }
         }
     };
-    let notices = matches!(job.schedule, Schedule::Due).then(|| store.subscribe());
+    let notices = job.uses_notices().then(|| {
+        if job.subscribes_state() {
+            store.subscribe()
+        } else {
+            store.subscribe_topics()
+        }
+    });
     run_loop(state, context, fence, job, revoked, notices).await
 }
 
 type Notices = tokio::sync::broadcast::Receiver<core_store::postgres::Notice>;
+
+async fn acquire_job_permit(
+    state: &AppState,
+    job: &Job,
+    revoked: &CancellationToken,
+) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    if !job.uses_concurrency_limit() {
+        return Ok(None);
+    }
+    let Some(limiter) = state.optional_service::<JobConcurrency>() else {
+        return Ok(None);
+    };
+    let acquire = limiter.permits.clone().acquire_owned();
+    tokio::select! {
+        biased;
+        () = revoked.cancelled() => Err(CoreError::StaleFence),
+        () = state.shutdown.cancelled() => Ok(None),
+        result = timeout(limiter.acquire_timeout, acquire) => match result {
+            Ok(Ok(permit)) => Ok(Some(permit)),
+            Ok(Err(_)) => Err(CoreError::Busy),
+            Err(_) => Err(CoreError::Busy),
+        },
+    }
+}
 
 async fn run_loop(
     state: AppState,
@@ -292,6 +459,8 @@ async fn run_loop(
     use std::panic::AssertUnwindSafe;
     install_job_hook();
     let mut retry = Retry::new();
+    let mut idle = IdleBackoff::new();
+    let mut woke_by_timer = false;
     let mut recover = true;
     loop {
         if revoked.is_cancelled() {
@@ -300,9 +469,39 @@ async fn run_loop(
         if state.shutdown.is_cancelled() {
             return Ok(());
         }
-        // Subscribe before reading due work. Coalesce all notifications
-        // already covered by this tick, including a burst during backoff.
+        // Subscribe before acquiring the concurrency permit and reading due
+        // work so no matching commit notice is missed while queued.
         let wake = notices.as_ref().map(Notices::resubscribe);
+        let permit = match acquire_job_permit(&state, job, &revoked).await {
+            Ok(permit) => permit,
+            Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+            Err(error) => {
+                idle.reset();
+                woke_by_timer = false;
+                let delay = retry.failed(job, category(&error));
+                let earliest = Instant::now() + delay.min(WAKE_RETRY);
+                let due = Instant::now() + delay;
+                tokio::select! {
+                    biased;
+                    () = revoked.cancelled() => return Err(CoreError::StaleFence),
+                    () = state.shutdown.cancelled() => return Ok(()),
+                    () = tokio::time::sleep_until(due) => {},
+                    () = async {
+                        let _ = notified(wake, context.wid(), job).await;
+                        tokio::time::sleep_until(earliest).await;
+                    } => {},
+                }
+                continue;
+            }
+        };
+        if revoked.is_cancelled() {
+            drop(permit);
+            return Err(CoreError::StaleFence);
+        }
+        if state.shutdown.is_cancelled() {
+            drop(permit);
+            return Ok(());
+        }
         let run = Run {
             state: state.clone(),
             context: context.clone(),
@@ -312,6 +511,9 @@ async fn run_loop(
         };
         let attempt = IN_JOB.scope((), run_once(job, run, &revoked));
         let outcome = AssertUnwindSafe(attempt).catch_unwind().await;
+        // Release the concurrency permit immediately after the tick (even on
+        // unwind), before sleeping or waiting for notices.
+        drop(permit);
         let (result, panic) = match outcome {
             Ok(result) => (result, false),
             Err(_) => (Err(CoreError::Internal), true),
@@ -330,19 +532,30 @@ async fn run_loop(
         let (due, wait_for_notice, backoff) = match result {
             Ok(_) if recover => {
                 retry.delay = FIRST_RETRY;
+                idle.reset();
+                woke_by_timer = false;
                 recover = false;
                 continue;
             }
             Ok(Some(next)) => {
                 retry.delay = FIRST_RETRY;
-                (next, wake, false)
+                let due = if job.uses_idle_backoff() {
+                    idle.schedule(Instant::now(), next, woke_by_timer)
+                } else {
+                    next
+                };
+                (due, wake, false)
             }
-            Ok(None) => (
-                Instant::now() + retry.failed(job, "missing due time"),
-                None,
-                false,
-            ),
+            Ok(None) => {
+                idle.reset();
+                (
+                    Instant::now() + retry.failed(job, "missing due time"),
+                    None,
+                    false,
+                )
+            }
             Err(error) => {
+                idle.reset();
                 if panic {
                     recover = true;
                 }
@@ -356,14 +569,19 @@ async fn run_loop(
             biased;
             ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
             ()=state.shutdown.cancelled()=>return Ok(()),
-            ()=tokio::time::sleep_until(due)=>{},
+            ()=tokio::time::sleep_until(due)=>{
+                woke_by_timer = !backoff;
+            },
             ()=async {
-                let lagged = notified(wait_for_notice, context.wid(), job.name).await;
+                let lagged = notified(wait_for_notice, context.wid(), job).await;
                 if backoff || lagged {
                     // Keep a burst (including our own commits) to one early retry.
                     tokio::time::sleep_until(earliest).await;
                 }
-            }=>{},
+            }=>{
+                woke_by_timer = false;
+                idle.reset();
+            },
         }
     }
 }
@@ -384,19 +602,19 @@ async fn run_once(job: &Job, run: Run, revoked: &CancellationToken) -> Result<Op
             }
         },
         result=&mut work=>result.map(|next|match job.schedule {
-            Schedule::Every(period)=>Instant::now().checked_add(period),
-            Schedule::Due=>next,
+            Schedule::Every(period)|Schedule::LongLived(period)=>Instant::now().checked_add(period),
+            Schedule::Due|Schedule::ExactDue|Schedule::LongDue=>next,
         }),
     }
 }
 
 /// Returns true if notices were lost: the caller must read the database again.
-async fn notified(notices: Option<Notices>, wid: uuid::Uuid, topic: &'static str) -> bool {
+async fn notified(notices: Option<Notices>, wid: uuid::Uuid, job: &Job) -> bool {
     use tokio::sync::broadcast::error::RecvError;
     if let Some(mut rx) = notices {
         loop {
             match rx.recv().await {
-                Ok(n) if n.wid == wid && n.topic == topic => return false,
+                Ok(n) if n.wid == wid && job.matches_topic(n.topic) => return false,
                 Ok(_) => continue,
                 Err(RecvError::Lagged(_)) => return true,
                 Err(RecvError::Closed) => break,

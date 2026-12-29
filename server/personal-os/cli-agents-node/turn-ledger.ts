@@ -77,6 +77,10 @@ function finish(state: LedgerState, completed: TurnDigest[], ts: number, outcome
   state.openTurnId = undefined;
 }
 
+function isDigestReply(item: CliItem): item is Extract<CliItem, { kind: "assistant" }> {
+  return item.kind === "assistant" && item.replyPhase !== "commentary" && item.replyPhase !== "artifact";
+}
+
 function consumeItems(state: LedgerState, items: CliItem[], engine: CliEngine, completed: TurnDigest[], offset?: number) {
   for (const item of items) {
     if (engine === "codex" && isCodexFailureNotice(item)) {
@@ -111,7 +115,7 @@ function consumeItems(state: LedgerState, items: CliItem[], engine: CliEngine, c
         start(state, item.id, item.ts, offset ?? item.ts);
       }
       if (state.open && !state.open.prompt) state.open.prompt = clip(redactSecretsInText(requestText(item.text)), 200);
-    } else if (item.kind === "assistant" && state.open && item.replyPhase !== "commentary") {
+    } else if (state.open && isDigestReply(item)) {
       state.open.reply = [...redactSecretsInText(item.text)].slice(-400).join("");
     }
     if (state.open) state.lastTs = Math.max(state.lastTs, item.ts);
@@ -199,7 +203,7 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
     if (payload.type === "user_message" && !state.open.prompt) state.open.prompt = clip(redactSecretsInText(requestText(string(payload.message))), 200);
     const sameTurn = !state.openTurnId || !string(payload.turn_id) || string(payload.turn_id) === state.openTurnId;
     const final = payload.type === "task_complete" ? (sameTurn ? payload.last_agent_message : undefined)
-      : payload.type === "agent_message" ? payload.message : undefined;
+      : payload.type === "agent_message" && payload.delivery !== "async" ? payload.message : undefined;
     if (typeof final === "string" && final && payload.phase !== "commentary") state.open.reply = Array.from(redactSecretsInText(final).slice(-800)).slice(-400).join("");
   }
   consumeItems(state, items, engine, completed, offset);
@@ -228,7 +232,7 @@ export function consumeRecord(state: LedgerState, engine: CliEngine, input: unkn
     }
   }
   const message = object(row.message);
-  if (state.open && items.some(item => item.kind === "assistant" && item.replyPhase !== "commentary")) {
+  if (state.open && items.some(isDigestReply)) {
     // Item previews may clip the front of a long reply; the digest keeps its actual ending.
     const raw = engine === "claude" ? message.content : engine === "agy" ? row.content
       : payload.type === "item_completed" ? object(payload.item).text : payload.content;

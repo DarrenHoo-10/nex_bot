@@ -75,6 +75,127 @@ struct Ports {
     job: WorkspaceContext,
     link: Link,
     interaction: feishu_interaction::FeishuInteraction,
+    avatar_dirs: Vec<PathBuf>,
+}
+
+const MAX_PRESET_AVATAR_BYTES: u64 = 2 * 1024 * 1024;
+
+fn preset_avatar_filename(id: &str) -> Option<&'static str> {
+    match id {
+        "blue" => Some("plush-blue.png"),
+        "green" => Some("plush-green.png"),
+        "apricot" => Some("plush-apricot.png"),
+        "iris" => Some("plush-iris.png"),
+        "petal" => Some("plush-petal.png"),
+        "slate" => Some("plush-slate.png"),
+        _ => None,
+    }
+}
+
+fn validate_preset_filename(name: &str) -> Option<&'static str> {
+    match name {
+        "plush-blue.png" => Some("plush-blue.png"),
+        "plush-green.png" => Some("plush-green.png"),
+        "plush-apricot.png" => Some("plush-apricot.png"),
+        "plush-iris.png" => Some("plush-iris.png"),
+        "plush-petal.png" => Some("plush-petal.png"),
+        "plush-slate.png" => Some("plush-slate.png"),
+        _ => None,
+    }
+}
+
+fn default_plush(bot_id: &str, first_id: &str) -> &'static str {
+    const PLUSH: &[&str] = &["blue", "green", "apricot", "iris", "petal", "slate"];
+    if bot_id.is_empty() || bot_id == first_id {
+        return "blue";
+    }
+    let mut seed: u32 = 0;
+    for unit in bot_id.encode_utf16() {
+        seed = seed.wrapping_mul(31).wrapping_add(u32::from(unit));
+    }
+    PLUSH[(seed as usize) % PLUSH.len()]
+}
+
+fn resolve_preset_filename(
+    saved: Option<&str>,
+    bot_id: &str,
+    first_id: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(raw) = saved
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && let Ok(valid) = core_domain::domains::bots::appearance(&parsed)
+    {
+        return match (valid["kind"].as_str(), valid["id"].as_str()) {
+            (Some("plush"), Some(id)) => preset_avatar_filename(id),
+            // Custom images are handled before profile_asset; external bots have no preset PNG.
+            _ => None,
+        };
+    }
+    preset_avatar_filename(default_plush(bot_id, first_id.unwrap_or("")))
+}
+
+fn preset_avatar_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(dir) = std::env::var_os("NEX_FEISHU_AVATARS_DIR") {
+        push(PathBuf::from(dir));
+    }
+    for var in ["NEXBOT_UI_DIR", "CORE_UI_DIR"] {
+        if let Some(dir) = std::env::var_os(var) {
+            push(PathBuf::from(dir).join("feishu-avatars"));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        push(dir.join("feishu-avatars"));
+        push(dir.join("ui").join("feishu-avatars"));
+        if let Some(parent) = dir.parent() {
+            push(parent.join("ui").join("feishu-avatars"));
+            if let Some(grand) = parent.parent() {
+                push(grand.join("ui").join("feishu-avatars"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        push(cwd.join("dist").join("personal").join("feishu-avatars"));
+        push(cwd.join("ui").join("feishu-avatars"));
+        push(cwd.join("public").join("feishu-avatars"));
+    }
+    dirs
+}
+
+fn read_preset_avatar(dirs: &[PathBuf], filename: &str) -> Option<Vec<u8>> {
+    let safe_name = validate_preset_filename(filename)?;
+    for dir in dirs {
+        let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+            continue;
+        };
+        let candidate = canon_dir.join(safe_name);
+        let Ok(canon_file) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_dir) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canon_file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PRESET_AVATAR_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&canon_file) else {
+            continue;
+        };
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Some(bytes);
+        }
+    }
+    None
 }
 
 impl Channels for Ports {
@@ -114,10 +235,24 @@ impl Channels for Ports {
         })
     }
     fn profile_asset<'a>(&'a self, bot: &'a str) -> Reply<'a, Option<Vec<u8>>> {
-        // Custom images are handled by D19 before this optional bundle lookup.
+        // Custom images are handled by D19 before this optional built-in preset lookup.
         Box::pin(async move {
             self.profile(bot).await?;
-            Ok(None)
+            let (saved, first_id) = self
+                .store
+                .read(&self.job)
+                .await?
+                .push_bot_appearance(bot)
+                .await?;
+            let Some(filename) =
+                resolve_preset_filename(saved.as_deref(), bot, first_id.as_deref())
+            else {
+                return Ok(None);
+            };
+            let dirs = self.avatar_dirs.clone();
+            tokio::task::spawn_blocking(move || read_preset_avatar(&dirs, filename))
+                .await
+                .map_err(|_| CoreError::Internal)
         })
     }
     fn configured(&self) -> bool {
@@ -164,6 +299,7 @@ pub(super) fn install(
         workspace: workspace.clone(),
         link: link()?,
         interaction,
+        avatar_dirs: preset_avatar_dirs(),
     });
     let state = state.with_feishu(WorkspaceFeishu {
         wid,
@@ -176,4 +312,72 @@ pub(super) fn install(
     })?;
     let state = super::wecom::install(state, auth.clone(), keys.wecom, keys.wecom_vault)?;
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_avatar_whitelist_blocks_path_traversal_and_reads_valid_png() {
+        assert_eq!(
+            validate_preset_filename("plush-blue.png"),
+            Some("plush-blue.png")
+        );
+        for bad in [
+            "../plush-blue.png",
+            "plush-blue.png/..",
+            "feishu-avatars/plush-blue.png",
+            "custom-123.png",
+            "plush-red.png",
+            "",
+        ] {
+            assert_eq!(validate_preset_filename(bad), None, "{bad}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("nex-feishu-avatar-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = b"\x89PNG\r\n\x1a\nfake-png-body";
+        std::fs::write(dir.join("plush-blue.png"), png).unwrap();
+        std::fs::write(dir.join("plush-green.png"), b"not-a-png").unwrap();
+
+        assert_eq!(
+            read_preset_avatar(std::slice::from_ref(&dir), "plush-blue.png").as_deref(),
+            Some(png.as_slice())
+        );
+        assert_eq!(
+            read_preset_avatar(std::slice::from_ref(&dir), "plush-green.png"),
+            None
+        );
+        assert_eq!(
+            read_preset_avatar(std::slice::from_ref(&dir), "plush-apricot.png"),
+            None
+        );
+        assert_eq!(
+            read_preset_avatar(std::slice::from_ref(&dir), "../plush-blue.png"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_preset_filename_matches_appearance_and_earliest_bot_default() {
+        assert_eq!(
+            resolve_preset_filename(Some(r#"{"kind":"plush","id":"iris"}"#), "b2", Some("b1")),
+            Some("plush-iris.png")
+        );
+        assert_eq!(
+            resolve_preset_filename(
+                Some(r#"{"kind":"custom","id":"avatar_123456"}"#),
+                "b2",
+                Some("b1")
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_preset_filename(None, "b1", Some("b1")),
+            Some("plush-blue.png")
+        );
+        assert!(resolve_preset_filename(None, "b2", Some("b1")).is_some());
+    }
 }

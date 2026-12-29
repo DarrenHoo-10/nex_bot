@@ -42,6 +42,55 @@ pub struct RecordedReply {
     pub changed: bool,
     pub queue: Option<String>,
     pub card: Option<(String, String)>,
+    pub session_settings: Option<(String, CliSessionSettings)>,
+}
+
+async fn recorded_op_settings(
+    tx: &mut PgWrite,
+    op_id: &str,
+) -> Result<Option<(String, CliSessionSettings)>> {
+    let row: Option<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT op, session_key, args_json FROM app.cli_agent_ops
+         WHERE wid=app.current_wid() AND id=$1 AND status='succeeded'",
+    )
+    .bind(op_id)
+    .fetch_optional(tx.connection())
+    .await
+    .map_err(db_error)?;
+    let Some((op, Some(session_key), raw_args)) = row else {
+        return Ok(None);
+    };
+    let args: Value = serde_json::from_str(&raw_args).unwrap_or(Value::Null);
+    let (permissions, effort) = match op.as_str() {
+        "start" | "continue" => (
+            args["permissions"]
+                .as_str()
+                .and_then(normalize_permission_mode)
+                .map(str::to_owned),
+            args["effort"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        ),
+        "send" => (
+            None,
+            args["claudeSettings"]["effort"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        ),
+        _ => return Ok(None),
+    };
+    if permissions.is_none() && effort.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((
+        session_key,
+        CliSessionSettings {
+            permissions,
+            effort,
+        },
+    )))
 }
 
 impl Sealed for DeviceReply<'_> {}
@@ -72,6 +121,7 @@ impl Registration for DeviceReply<'_> {
             changed: false,
             queue: None,
             card: None,
+            session_settings: None,
         };
         if stored.as_deref() == Some(&digest) {
             let mut outcome = replay(accepted.ok_or(CoreError::Internal)?);
@@ -81,6 +131,9 @@ impl Registration for DeviceReply<'_> {
                 outcome.changed = true;
                 outcome.queue = queue;
                 outcome.card = tx.cli_reply_card(self.device, op).await?;
+                if before == "succeeded" {
+                    outcome.session_settings = recorded_op_settings(tx, op).await?;
+                }
             }
             return Ok(outcome);
         }
@@ -162,12 +215,18 @@ impl Registration for DeviceReply<'_> {
                 teams.team_receipt_ready(tx, &operation, &source).await?;
             }
         }
+        let session_settings = if changed && status == "succeeded" {
+            recorded_op_settings(tx, op).await?
+        } else {
+            None
+        };
         Ok(RecordedReply {
             valid,
             status,
             changed,
             queue,
             card,
+            session_settings,
         })
     }
 }

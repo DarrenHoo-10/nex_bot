@@ -134,7 +134,7 @@ impl PgWrite {
         owner(self.context())?;
         self.save_for(port, data, None, today).await
     }
-    pub(super) async fn save_for(
+    pub(in crate::domains) async fn save_for(
         &mut self,
         port: &dyn Hooks<PgWrite>,
         data: &Value,
@@ -240,7 +240,7 @@ impl PgWrite {
             .clone();
         self.act_for(port, data, today, &session).await
     }
-    pub(super) async fn act_for(
+    pub(in crate::domains) async fn act_for(
         &mut self,
         port: &dyn Hooks<PgWrite>,
         data: &Value,
@@ -409,5 +409,274 @@ impl PgWrite {
             self.todo_event(id, label, ended).await?
         }
         Ok(ids.len())
+    }
+
+    fn require_nex_caller(&self) -> Result<()> {
+        if !matches!(
+            self.context().principal(),
+            core_domain::access::Principal::Device(_) | core_domain::access::Principal::Job(_)
+        ) {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(())
+    }
+
+    async fn resolve_nex_owner(&mut self, raw: &str) -> Result<Option<String>> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(invalid("请选择可用的助手"));
+        }
+        if trimmed.eq_ignore_ascii_case("me") || trimmed == "我" {
+            return Ok(None);
+        }
+        let wid = self.context().wid();
+        if let Some(id) = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM app.bots WHERE wid=$1 AND id=$2 AND owner_user_id=$3 AND status='active' FOR SHARE",
+        )
+        .bind(wid)
+        .bind(trimmed)
+        .bind(OWNER)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        {
+            return Ok(Some(id));
+        }
+        let matches: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM app.bots WHERE wid=$1 AND owner_user_id=$2 AND status='active' AND lower(trim(name))=lower($3) ORDER BY id LIMIT 2 FOR SHARE",
+        )
+        .bind(wid)
+        .bind(OWNER)
+        .bind(trimmed)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        match matches.as_slice() {
+            [id] => Ok(Some(id.clone())),
+            [_, ..] => Err(invalid("找到多个同名助手，请改用助手 ID 指定 --owner")),
+            [] => Err(invalid("请选择可用的助手")),
+        }
+    }
+
+    pub async fn nex_todo_create(
+        &mut self,
+        id: &str,
+        input: &nex::CreateInput<'_>,
+        today: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        self.require_nex_caller()?;
+        let id_val = json!(id);
+        let id = text(&id_val, 100)?;
+        let now = self.todo_lock().await?;
+        let wid = self.context().wid();
+        if self.todo_row(id).await?.is_some() {
+            return Err(conflict("待办已变化，请刷新"));
+        }
+        let bot = self.resolve_nex_owner(input.owner).await?;
+        let (due_date, undated) = match &input.date {
+            None => (today, false),
+            Some(d) => d.resolve(today),
+        };
+        sqlx::query(
+            "INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,description,bot_id,due_date,undated,priority,status,steps_json,created_at,updated_at)
+             VALUES($1,$2,'personal',$3,$4,$5,$6,$7,$8,$9,$10,'[]',$11,$11)",
+        )
+        .bind(wid)
+        .bind(id)
+        .bind(OWNER)
+        .bind(input.title)
+        .bind(input.description)
+        .bind(bot.as_deref())
+        .bind(due_date)
+        .bind(undated)
+        .bind(input.priority)
+        .bind(input.status)
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.todo_event(id, "你添加了待办", now).await?;
+        self.audit_run("todo.save", "todo", id, json!({"actor": actor, "source": "cli"}))
+            .await?;
+        self.nex_todo_item(id, today).await
+    }
+
+    pub async fn nex_todo_update(
+        &mut self,
+        input: &nex::UpdateInput<'_>,
+        today: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        self.require_nex_caller()?;
+        let now = self.todo_lock().await?;
+        let wid = self.context().wid();
+        let row = self
+            .todo_row(input.id)
+            .await?
+            .ok_or_else(|| invalid(MISSING))?;
+        if row["owner_user_id"] != OWNER || !row["deleted_at"].is_null() {
+            return Err(invalid(MISSING));
+        }
+        if let Some(expected) = input.expected_version
+            && row["version"].as_i64() != Some(expected)
+        {
+            return Err(conflict("待办已在其他设备更新，请刷新后重试"));
+        }
+        if row["status"] == "running" && row["task_id"].is_string() {
+            return Err(conflict("请先停止执行，再编辑待办"));
+        }
+        let title = input
+            .title
+            .unwrap_or_else(|| row["title"].as_str().unwrap_or(""));
+        let description = input
+            .description
+            .unwrap_or_else(|| row["description"].as_str().unwrap_or(""));
+        let priority = input
+            .priority
+            .unwrap_or_else(|| row["priority"].as_str().unwrap_or("普通"));
+        let old_bot = row["bot_id"].as_str().map(str::to_owned);
+        let bot = match input.owner {
+            Some(raw) => self.resolve_nex_owner(raw).await?,
+            None => old_bot.clone(),
+        };
+        let owner_changed = bot != old_bot;
+        let (due_date, undated) = match &input.date {
+            Some(d) => d.resolve(today),
+            None => (
+                row["due_date"].as_str().unwrap_or(""),
+                row["undated"] == true,
+            ),
+        };
+        let old_status = row["status"].as_str().ok_or(CoreError::Internal)?;
+        let next_status = match input.status {
+            Some(s) => s,
+            None if owner_changed && matches!(old_status, "review" | "running") => "todo",
+            None => old_status,
+        };
+        let clear_task = owner_changed || next_status == "running";
+        sqlx::query(
+            "UPDATE app.todos SET title=$3,description=$4,bot_id=$5,due_date=$6,undated=$7,priority=$8,status=$9,
+               task_id=CASE WHEN $10 THEN NULL ELSE task_id END,
+               version=version+1,updated_at=$11
+             WHERE wid=$1 AND id=$2",
+        )
+        .bind(wid)
+        .bind(input.id)
+        .bind(title)
+        .bind(description)
+        .bind(bot.as_deref())
+        .bind(due_date)
+        .bind(undated)
+        .bind(priority)
+        .bind(next_status)
+        .bind(clear_task)
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        let label = if input.status_only() && next_status == "done" {
+            "你确认完成了待办"
+        } else if input.status_only() && old_status == "done" && next_status == "todo" {
+            "你重新打开了待办"
+        } else {
+            "你更新了待办"
+        };
+        self.todo_event(input.id, label, now).await?;
+        self.audit_run(
+            "todo.save",
+            "todo",
+            input.id,
+            json!({"actor": actor, "source": "cli"}),
+        )
+        .await?;
+        self.nex_todo_item(input.id, today).await
+    }
+
+    pub async fn nex_todo_done(
+        &mut self,
+        input: &nex::DoneInput<'_>,
+        today: &str,
+        actor: &str,
+    ) -> Result<(Value, bool)> {
+        self.require_nex_caller()?;
+        let now = self.todo_lock().await?;
+        let wid = self.context().wid();
+        let row = self
+            .todo_row(input.id)
+            .await?
+            .ok_or_else(|| invalid(MISSING))?;
+        if row["owner_user_id"] != OWNER || !row["deleted_at"].is_null() {
+            return Err(invalid(MISSING));
+        }
+        if let Some(expected) = input.expected_version
+            && row["version"].as_i64() != Some(expected)
+        {
+            return Err(conflict("待办已在其他设备更新，请刷新后重试"));
+        }
+        if row["status"] == "done" {
+            return Ok((self.nex_todo_item(input.id, today).await?, true));
+        }
+        if row["status"] == "running" && row["task_id"].is_string() {
+            return Err(conflict("请先停止执行"));
+        }
+        sqlx::query(
+            "UPDATE app.todos SET status='done',updated_at=$3,version=version+1 WHERE wid=$1 AND id=$2",
+        )
+        .bind(wid)
+        .bind(input.id)
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.todo_event(input.id, "你确认完成了待办", now).await?;
+        self.audit_run(
+            "todo.complete",
+            "todo",
+            input.id,
+            json!({"actor": actor, "source": "cli"}),
+        )
+        .await?;
+        Ok((self.nex_todo_item(input.id, today).await?, false))
+    }
+
+    pub async fn nex_todo_delete(
+        &mut self,
+        id: &str,
+        approved_version: i64,
+        actor: &str,
+    ) -> Result<String> {
+        self.require_nex_caller()?;
+        let now = self.todo_lock().await?;
+        let wid = self.context().wid();
+        let row = self.todo_row(id).await?.ok_or_else(|| invalid(MISSING))?;
+        if row["owner_user_id"] != OWNER || !row["deleted_at"].is_null() {
+            return Err(invalid(MISSING));
+        }
+        if row["version"].as_i64() != Some(approved_version) {
+            return Err(conflict("审批期间待办版本已发生变化，已中止删除，请重新发起确认"));
+        }
+        if row["status"] == "running" && row["task_id"].is_string() {
+            return Err(conflict("请先停止执行"));
+        }
+        let title = row["title"].as_str().unwrap_or("").to_owned();
+        sqlx::query(
+            "UPDATE app.todos SET deleted_at=$3,version=version+1 WHERE wid=$1 AND id=$2",
+        )
+        .bind(wid)
+        .bind(id)
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.notify_on_commit("todos");
+        self.audit_run(
+            "todo.delete",
+            "todo",
+            id,
+            json!({"actor": actor, "source": "cli"}),
+        )
+        .await?;
+        Ok(title)
     }
 }

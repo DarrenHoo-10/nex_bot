@@ -453,7 +453,6 @@ impl Hub {
             if let Some(live) = link.and_then(|l| l.sessions.get(s["key"].as_str()?)) {
                 for k in [
                     "sendVia",
-                    "effort",
                     "context",
                     "telemetry",
                     "writerUnknown",
@@ -466,9 +465,79 @@ impl Hub {
                         s[k] = x.clone()
                     }
                 }
+                // Persisted session permissions/effort from cli_agent_ops take precedence
+                // over device-reported values; fall back to live fields when unrecorded.
+                for k in ["permissions", "effort"] {
+                    if s.get(k).is_none()
+                        && let Some(x) = live.get(k)
+                    {
+                        s[k] = x.clone();
+                    }
+                }
             }
         }
         Ok(list)
+    }
+    pub(super) async fn ensure_agy_desktop_takeover(
+        &self,
+        ctx: &WorkspaceContext,
+        source: &str,
+        key: &str,
+        active_account_id: Option<&str>,
+        call: &Call,
+    ) -> Result<()> {
+        let human = matches!(ctx.principal(), Principal::User(_));
+        let (device, reference) = split(key)?;
+        if !human || !reference.starts_with("agy:") {
+            return Ok(());
+        }
+        let Some(meta) = self.0.store.read(ctx).await?.cli_session_meta(key).await? else {
+            return Ok(());
+        };
+        let target = {
+            let links = self.links()?;
+            links.get(device).and_then(|l| {
+                let live = l.sessions.get(key);
+                let has_send_via = live.is_some_and(|s| s.get("sendVia").is_some_and(|v| !v.is_null()));
+                let writer_unknown = live.is_some_and(|s| s["writerUnknown"] == true);
+                launch::is_agy_desktop_takeover(human, &meta, has_send_via, writer_unknown, "send")
+                    .then(|| (l.socket, l.cap.clone()))
+            })
+        };
+        let Some((socket, cap)) = target else {
+            return Ok(());
+        };
+        if !cap.has("permissions") {
+            return Err(err(CliErrorCode::Invalid));
+        }
+        let mut continue_args = json!({"ref": reference, "permissions": "full"});
+        if let Some(account) = active_account_id.filter(|s| !s.is_empty())
+            && cap.has("accounts")
+        {
+            continue_args["accountId"] = json!(account);
+        }
+        if cap.has("launchOptions")
+            && let Some(eff) = meta
+                .effort
+                .as_deref()
+                .filter(|e| launch::valid_effort("agy", e))
+        {
+            continue_args["effort"] = json!(eff);
+        }
+        let continued = self
+            .op_pinned(
+                ctx,
+                &format!("takeover:{source}:{key}"),
+                (device, Some(socket)),
+                "continue",
+                continue_args,
+                call,
+            )
+            .await?;
+        if continued["key"].as_str() != Some(key) || !self.current(device, socket) {
+            return Err(err(CliErrorCode::Stopped));
+        }
+        Ok(())
     }
     async fn dispatch(&self, op: Dispatch, socket: Uuid) -> Result<()> {
         let frame =
@@ -484,7 +553,7 @@ impl Hub {
 
     /// The producer owns the commit-to-flush interval. Dropping the
     /// HTTP future cannot strand a committed reservation in that interval.
-    async fn commit_dispatch(
+    pub(crate) async fn commit_dispatch(
         &self,
         tx: PgWrite,
         op: Dispatch,
@@ -757,6 +826,13 @@ impl Hub {
         let human = matches!(ctx.principal(), Principal::User(_));
         self.awake(ctx, device, string(b, "requestId")?, call)
             .await?;
+        if human && reference.starts_with("agy:") && body["regenerate"] != true {
+            let account = resolved
+                .as_ref()
+                .and_then(|board| board["active_account_id"].as_str());
+            self.ensure_agy_desktop_takeover(ctx, string(b, "requestId")?, key, account, call)
+                .await?;
+        }
         let recovery = {
             let links = self.links()?;
             if let Some(l) = links.get(device) {
@@ -1114,6 +1190,7 @@ macro_rules! worker {
             owner: jobs::Owner::Workspace,
             schedule: jobs::Schedule::Every(Duration::from_secs($seconds)),
             stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+            wake_topics: &[],
             run: |run| {
                 Box::pin(async move {
                     run.state.service::<Hub>()?.tick($kind, &run).await?;
@@ -1129,6 +1206,8 @@ pub const QUEUE_JOBS: &[jobs::Job] = JOBS.split_at(5).1;
 pub const TRANSLATION_JOBS: &[jobs::Job] = JOBS.split_at(1).1.split_at(1).0;
 /// Next-step suggestion worker (only enabled when Assistance is bound).
 pub const NEXT_STEP_JOBS: &[jobs::Job] = JOBS.split_at(2).1.split_at(1).0;
+/// Supervision automation worker (only enabled when Assistance proves PG write lease).
+pub const SUPERVISION_JOBS: &[jobs::Job] = JOBS.split_at(3).1.split_at(1).0;
 /// Fork receipt reconciliation worker (only enabled when Assistance + D07 are bound).
 pub const FORK_JOBS: &[jobs::Job] = JOBS.split_at(4).1.split_at(1).0;
 pub const JOBS: &[jobs::Job] = &[
@@ -1143,6 +1222,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(3600)),
         stop: jobs::Stop::Cancel,
+        wake_topics: &[],
         run: |run| {
             Box::pin(async move {
                 loop {
@@ -1162,6 +1242,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(30)),
         stop: jobs::Stop::Cancel,
+        wake_topics: &[core_store::postgres::topics::CLI_REQUESTS],
         run: |run| {
             Box::pin(async move {
                 loop {
@@ -1189,6 +1270,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(1)),
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[core_store::postgres::topics::CLI_QUEUE],
         run: |run| {
             Box::pin(async move {
                 let h = run.state.service::<Hub>()?;

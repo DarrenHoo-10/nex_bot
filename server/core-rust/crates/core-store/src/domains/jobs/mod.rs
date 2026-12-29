@@ -48,6 +48,27 @@ fn snapshot_query() -> String {
 }
 
 impl<M: Send> PgTx<M> {
+    /// The owner's main prompt never spans topic jobs. Use the same stage
+    /// and archive predicates as job.list without materializing private briefs.
+    pub(in crate::domains) async fn prompt_jobs(&mut self, bot: &str) -> Result<Vec<Value>> {
+        trusted(self.context())?;
+        let query = selection(
+            "AND j.bot_id=$2 AND NOT EXISTS(SELECT FROM app.agent_topic_children ch
+              WHERE (ch.wid,ch.conversation_id)=(j.wid,j.conversation_id))",
+            "SELECT jsonb_strip_nulls(jsonb_build_object('id',id,'title',title,'stage',stage,
+               'progress',nullif(progress,''),'question',CASE WHEN stage='question' THEN question END))
+             FROM jobs j WHERE NOT history AND NOT hidden AND title<>'[已遗忘]'
+               AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='tasks' AND h.id IN (j.task_id,j.origin_task_id))
+             ORDER BY created_at,legacy_seq",
+        );
+        sqlx::query_scalar(&query)
+            .bind(self.context().wid())
+            .bind(bot)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)
+    }
+
     async fn jobs(
         &mut self,
         port: &dyn Reader<Self>,

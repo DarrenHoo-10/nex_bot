@@ -1,11 +1,13 @@
-// NexAgent read-only `nex todo` Core service.
+// NexAgent `nex todo` Core service.
 // Bridges device-forwarded `cli.todo.call` RPCs from live NexBot-launched CLI
-// sessions to the user's workspace TodoModule (`list` / `show`). The same
-// channel answers `nex linux command` (`linux.command`): a one-time install
-// command that pairs a Linux server, which the session then runs over SSH.
-import { ITEM_TEXT_MAX } from "../../../shared/cli-agents.ts";
+// sessions to the user's workspace TodoModule (`list` / `show` / `create` /
+// `update` / `done` / `delete`). Delete requires explicit owner confirmation
+// via a NexBot approval card (`nexbot:todo:confirm`), matching `nex memory delete`
+// and `nex kb delete`. The same channel answers `nex linux command` (`linux.command`):
+// a one-time install command that pairs a Linux server, which the session then runs over SSH.
+import { cliKey, ITEM_TEXT_MAX, type CliSessionKey, type CliSessionRef } from "../../../shared/cli-agents.ts";
 import type { TodoItem, TodoStatus } from "../../../shared/personal-todos.ts";
-import type { CoreStore } from "../store.ts";
+import { now, type CoreStore } from "../store.ts";
 import { formatNativeChannelHint, resolveNativeChannelContext } from "../channel-tasks.ts";
 import { todayForTodos, type TodoModule } from "../todos.ts";
 import type { CliAgentHub, TodoCallHandler } from "./hub.ts";
@@ -16,7 +18,21 @@ const LIST_DESC_PREVIEW_MAX = 100;
 const LIST_RESULT_MAX = 1000;
 const SHOW_LOG_LIMIT = 20;
 
+const TODO_CONFIRM_PREFIX = "nexbot:todo:";
+const TODO_CONFIRM_TOOL = "nexbot:todo:confirm";
+const DEFAULT_WAIT_MS = 540_000;
+const CONFIRM_TTL_MS = 10 * 60_000;
+
+interface ConfirmWaiter {
+  deviceId: string;
+  sessionKey: CliSessionKey;
+  resolve: (allowed: boolean) => void;
+  timer: NodeJS.Timeout;
+}
+
 const VALID_STATUS_FILTERS = new Set(["open", "all", "todo", "running", "review", "done"]);
+const VALID_TODO_STATUSES = new Set<TodoStatus>(["todo", "running", "review", "done"]);
+const VALID_PRIORITIES = new Set(["高", "普通", "低"]);
 const STATUS_LABEL: Record<TodoStatus, string> = {
   todo: "待处理",
   running: "执行中",
@@ -63,6 +79,64 @@ function formatDateTag(item: TodoItem, overdue: boolean): string {
   return overdue ? `逾期 ${item.date}` : item.date;
 }
 
+function asStrictInt(value: unknown, fieldName: string): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const parsed = typeof value === "number" ? value : typeof value === "string" ? Number(value.trim()) : Number.NaN;
+  if (!Number.isSafeInteger(parsed)) throw new Error(`参数 ${fieldName} 必须为整数`);
+  return parsed;
+}
+
+function extractTodoId(args: Record<string, unknown>, usage: string): string {
+  const raw =
+    typeof args.todoId === "string" && args.todoId.trim()
+      ? args.todoId.trim()
+      : typeof args.id === "string" && args.id.trim()
+        ? args.id.trim()
+        : "";
+  if (!raw || raw.length > 100) {
+    throw new Error(usage);
+  }
+  return raw;
+}
+
+function parseDateInput(raw: unknown, today: string): { dueDate: string; undated: boolean } {
+  if (raw === null) return { dueDate: "", undated: true };
+  if (typeof raw !== "string") {
+    throw new Error("截止日期无效，请使用 YYYY-MM-DD、today 或 undated");
+  }
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "today") return { dueDate: today, undated: false };
+  if (lower === "undated") return { dueDate: "", undated: true };
+  if (isValidIsoDate(trimmed)) return { dueDate: trimmed, undated: false };
+  throw new Error("截止日期无效，请使用 YYYY-MM-DD、today 或 undated");
+}
+
+function parsePriorityInput(raw: unknown): string {
+  if (typeof raw !== "string" || !VALID_PRIORITIES.has(raw.trim())) {
+    throw new Error("优先级无效");
+  }
+  return raw.trim();
+}
+
+function parseStatusInput(raw: unknown): TodoStatus {
+  const normalized = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (!VALID_TODO_STATUSES.has(normalized as TodoStatus)) {
+    throw new Error("状态无效，可选：todo、running、review、done");
+  }
+  return normalized as TodoStatus;
+}
+
+function formatWriteSummary(verb: string, item: TodoItem, ownerName: string, overdue: boolean): string {
+  const lines = [
+    `${verb}：${item.title}`,
+    `ID：${item.id}  版本：v${item.version}`,
+    `状态：${STATUS_LABEL[item.status]}（${item.status}）  优先级：${item.priority}`,
+    `日期：${item.date ? `${item.date}${overdue ? "（已逾期）" : ""}` : "无日期"}  负责人：${ownerName}（${item.owner}）`,
+  ];
+  return clipText(lines.join("\n"), ITEM_TEXT_MAX);
+}
+
 function compareTodos(a: EnrichedTodo, b: EnrichedTodo): number {
   const aDone = a.item.status === "done";
   const bDone = b.item.status === "done";
@@ -86,23 +160,60 @@ function compareTodos(a: EnrichedTodo, b: EnrichedTodo): number {
 }
 
 export class CliTodoService {
+  private readonly confirmWaiters = new Map<string, ConfirmWaiter>();
   private readonly unsubCall: () => void;
+  private readonly unsubAnswer: () => void;
+  private readonly unsubDeviceOffline: () => void;
+  private readonly unsubRequestClosed: () => void;
   private readonly today: () => string;
   private readonly linuxCommand?: () => { command: string; expiresAt: number };
 
   constructor(
-    hub: CliAgentHub,
+    private readonly hub: CliAgentHub,
     private readonly store: CoreStore,
     private readonly todos: TodoModule,
     options: { today?: () => string; linuxCommand?: () => { command: string; expiresAt: number } } = {},
   ) {
     this.today = options.today ?? todayForTodos;
     this.linuxCommand = options.linuxCommand;
-    this.unsubCall = hub.onTodoCall((deviceId, ref, command, args) => this.handle(deviceId, ref, command, args));
+    this.unsubCall = this.hub.onTodoCall((deviceId, ref, command, args) => this.handle(deviceId, ref, command, args));
+    this.unsubAnswer = this.hub.onCoreAnswer(async (request, decision) => {
+      const waiter = this.confirmWaiters.get(request.id);
+      if (waiter) {
+        this.confirmWaiters.delete(request.id);
+        clearTimeout(waiter.timer);
+        waiter.resolve(decision === "allow");
+      }
+      return { outcome: "ok" as const };
+    }, TODO_CONFIRM_PREFIX);
+    this.unsubDeviceOffline = this.hub.onDeviceOffline((deviceId) => {
+      for (const [requestId, waiter] of this.confirmWaiters) {
+        if (waiter.deviceId !== deviceId) continue;
+        this.confirmWaiters.delete(requestId);
+        clearTimeout(waiter.timer);
+        waiter.resolve(false);
+      }
+    });
+    this.unsubRequestClosed = this.hub.onRequestClosed((requestId) => {
+      const waiter = this.confirmWaiters.get(requestId);
+      if (!waiter) return;
+      this.confirmWaiters.delete(requestId);
+      clearTimeout(waiter.timer);
+      waiter.resolve(false);
+    });
   }
 
   close(): void {
     this.unsubCall();
+    this.unsubAnswer();
+    this.unsubDeviceOffline();
+    this.unsubRequestClosed();
+    for (const [requestId, waiter] of this.confirmWaiters) {
+      clearTimeout(waiter.timer);
+      this.hub.closeCoreRequest(requestId, "gone");
+      waiter.resolve(false);
+    }
+    this.confirmWaiters.clear();
   }
 
   private botNameMap(): Map<string, string> {
@@ -115,13 +226,61 @@ export class CliTodoService {
     return map;
   }
 
+  private resolveOwnerInput(raw: unknown): string {
+    if (typeof raw !== "string" || !raw.trim()) {
+      throw new Error("请选择可用的助手");
+    }
+    const trimmed = raw.trim();
+    if (trimmed.toLowerCase() === "me" || trimmed === "我") return "me";
+    const byId = this.store.get(
+      "SELECT id FROM bots WHERE id=? AND workspace_id=? AND status='active'",
+      trimmed,
+      this.store.workspace,
+    );
+    if (byId) return String(byId.id);
+    const lower = trimmed.toLowerCase();
+    const matches = this.store
+      .all("SELECT id, name FROM bots WHERE workspace_id=? AND status='active'", this.store.workspace)
+      .filter((row) => typeof row.name === "string" && row.name.trim().toLowerCase() === lower);
+    if (matches.length === 1) return String(matches[0]!.id);
+    if (matches.length > 1) throw new Error("找到多个同名助手，请改用助手 ID 指定 --owner");
+    throw new Error("请选择可用的助手");
+  }
+
   private enrich(item: TodoItem, botNames: Map<string, string>, today: string): EnrichedTodo {
     const ownerName = item.owner === "me" ? "我" : (botNames.get(item.owner) ?? item.owner);
     const overdue = item.status !== "done" && Boolean(item.date) && item.date < today;
     return { item, ownerName, overdue };
   }
 
-  private handle: TodoCallHandler = async (_deviceId, _ref, command, args) => {
+  private async requestDeleteConfirmation(
+    deviceId: string,
+    sessionKey: CliSessionKey,
+    summary: string,
+    detail: string,
+  ): Promise<boolean> {
+    const requestId = this.hub.addCoreRequest(sessionKey, {
+      kind: "permission",
+      tool: TODO_CONFIRM_TOOL,
+      summary,
+      detail,
+      expiresAt: now() + CONFIRM_TTL_MS,
+    });
+    if (!requestId) throw new Error("无法发起删除确认卡片，请确认当前会话在线");
+    return await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.confirmWaiters.delete(requestId)) return;
+        this.hub.closeCoreRequest(requestId, "timeout");
+        resolve(false);
+      }, DEFAULT_WAIT_MS);
+      timer.unref?.();
+      this.confirmWaiters.set(requestId, { deviceId, sessionKey, resolve, timer });
+    });
+  }
+
+  private handle: TodoCallHandler = async (deviceId, ref, command, args) => {
+    const sessionKey = cliKey(deviceId, ref);
+    const actor = `cli-session:${sessionKey}`;
     try {
       switch (command) {
         case "list":
@@ -129,6 +288,14 @@ export class CliTodoService {
         case "show":
         case "get":
           return this.handleShow(args);
+        case "create":
+          return this.handleCreate(args, actor);
+        case "update":
+          return this.handleUpdate(args, actor);
+        case "done":
+          return this.handleDone(args, actor);
+        case "delete":
+          return await this.handleDelete(deviceId, ref, sessionKey, args, actor);
         case "linux.command": {
           if (!this.linuxCommand) return { ok: false, error: "Core 暂不支持接入 Linux 机器" };
           const pairing = this.linuxCommand();
@@ -325,16 +492,7 @@ export class CliTodoService {
   }
 
   private handleShow(args: Record<string, unknown>) {
-    const todoId =
-      typeof args.todoId === "string" && args.todoId.trim()
-        ? args.todoId.trim()
-        : typeof args.id === "string" && args.id.trim()
-          ? args.id.trim()
-          : "";
-    if (!todoId) {
-      return { ok: false, error: "缺少待办 ID，用法: nex todo show <id>" };
-    }
-
+    const todoId = extractTodoId(args, "缺少待办 ID，用法: nex todo show <id>");
     const item = this.todos.get(todoId);
     const today = this.today();
     const botNames = this.botNameMap();
@@ -391,6 +549,181 @@ export class CliTodoService {
           ...(sourceChannel ? { sourceChannel } : {}),
         },
       },
+    };
+  }
+
+  private handleCreate(args: Record<string, unknown>, actor: string) {
+    if (typeof args.title !== "string" || !args.title.trim()) {
+      return {
+        ok: false,
+        error: "缺少待办标题，用法: nex todo create --title <标题> [--description <描述>|--file <正文文件>] [--priority 高|普通|低] [--date <YYYY-MM-DD>|today|undated] [--owner me|<助手名或ID>] [--status todo|running|review|done]",
+      };
+    }
+    const today = this.today();
+    const description =
+      args.description === undefined || args.description === null
+        ? ""
+        : typeof args.description === "string"
+          ? args.description
+          : (() => {
+              throw new Error("请输入有效内容（长度超出限制或类型不正确）");
+            })();
+    const priority = args.priority === undefined ? "普通" : parsePriorityInput(args.priority);
+    const status = args.status === undefined ? "todo" : parseStatusInput(args.status);
+    const owner = args.owner === undefined ? "me" : this.resolveOwnerInput(args.owner);
+    const date = args.date === undefined ? { dueDate: today, undated: false } : parseDateInput(args.date, today);
+
+    const item = this.todos.createCli({
+      title: args.title,
+      description,
+      owner,
+      dueDate: date.dueDate,
+      undated: date.undated,
+      priority,
+      status,
+      actor,
+    });
+    const { ownerName, overdue } = this.enrich(item, this.botNameMap(), today);
+    return {
+      ok: true,
+      text: formatWriteSummary("已创建待办", item, ownerName, overdue),
+      data: {
+        today,
+        item: {
+          ...item,
+          ownerName,
+          overdue,
+        },
+      },
+    };
+  }
+
+  private handleUpdate(args: Record<string, unknown>, actor: string) {
+    const todoId = extractTodoId(
+      args,
+      "缺少待办 ID，用法: nex todo update <id> [--title <标题>] [--description <描述>|--file <正文文件>] [--priority 高|普通|低] [--date <YYYY-MM-DD>|today|undated] [--owner me|<助手名或ID>] [--status todo|running|review|done] [--version <v>]",
+    );
+    const hasChanges = ["title", "description", "priority", "date", "owner", "status"].some(
+      (key) => args[key] !== undefined,
+    );
+    if (!hasChanges) {
+      return {
+        ok: false,
+        error: "请至少指定一个要修改的字段（--title / --description / --file / --priority / --date / --owner / --status）",
+      };
+    }
+    const today = this.today();
+    const title =
+      args.title === undefined
+        ? undefined
+        : typeof args.title === "string"
+          ? args.title
+          : (() => {
+              throw new Error("请输入有效内容（长度超出限制或为空）");
+            })();
+    const description =
+      args.description === undefined
+        ? undefined
+        : args.description === null
+          ? ""
+          : typeof args.description === "string"
+            ? args.description
+            : (() => {
+                throw new Error("请输入有效内容（长度超出限制或类型不正确）");
+              })();
+    const priority = args.priority === undefined ? undefined : parsePriorityInput(args.priority);
+    const status = args.status === undefined ? undefined : parseStatusInput(args.status);
+    const owner = args.owner === undefined ? undefined : this.resolveOwnerInput(args.owner);
+    const date = args.date === undefined ? undefined : parseDateInput(args.date, today);
+    const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
+
+    const item = this.todos.updateCli({
+      id: todoId,
+      title,
+      description,
+      owner,
+      date,
+      priority,
+      status,
+      expectedVersion,
+      actor,
+    });
+    const { ownerName, overdue } = this.enrich(item, this.botNameMap(), today);
+    return {
+      ok: true,
+      text: formatWriteSummary("已更新待办", item, ownerName, overdue),
+      data: {
+        today,
+        item: {
+          ...item,
+          ownerName,
+          overdue,
+        },
+      },
+    };
+  }
+
+  private handleDone(args: Record<string, unknown>, actor: string) {
+    const todoId = extractTodoId(args, "缺少待办 ID，用法: nex todo done <id> [--version <v>]");
+    const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
+    const today = this.today();
+    const { item, alreadyDone } = this.todos.completeCli(todoId, expectedVersion, actor);
+    const { ownerName, overdue } = this.enrich(item, this.botNameMap(), today);
+    const text = alreadyDone
+      ? `待办已是已完成状态：${item.title}（${item.id}，v${item.version}）`
+      : `已完成待办：${item.title}（${item.id}，v${item.version}）`;
+    return {
+      ok: true,
+      text: clipText(text, ITEM_TEXT_MAX),
+      data: {
+        today,
+        alreadyDone,
+        item: {
+          ...item,
+          ownerName,
+          overdue,
+        },
+      },
+    };
+  }
+
+  private async handleDelete(
+    deviceId: string,
+    ref: CliSessionRef,
+    sessionKey: CliSessionKey,
+    args: Record<string, unknown>,
+    actor: string,
+  ) {
+    const todoId = extractTodoId(args, "缺少待办 ID，用法: nex todo delete <id> [--version <v>]");
+    const expectedVersion = asStrictInt(args.expectedVersion ?? args.version, "version");
+    const preview = this.todos.get(todoId);
+    if (expectedVersion !== undefined && expectedVersion !== preview.version) {
+      return { ok: false, error: "待办已在其他设备更新，请刷新后重试" };
+    }
+    if (preview.status === "running" && preview.taskId) {
+      return { ok: false, error: "请先停止执行" };
+    }
+    const today = this.today();
+    const { ownerName } = this.enrich(preview, this.botNameMap(), today);
+    const connGen = this.hub.linkGen(deviceId);
+    const sessionGen = this.hub.sessionLiveGen(deviceId, ref);
+    const approved = await this.requestDeleteConfirmation(
+      deviceId,
+      sessionKey,
+      `删除待办「${preview.title}」`,
+      `将删除待办 ${preview.id}（v${preview.version}，状态 ${STATUS_LABEL[preview.status]}，优先级 ${preview.priority}，日期 ${preview.date || "无日期"}，负责人 ${ownerName}）`,
+    );
+    if (!approved) {
+      return { ok: false, error: "用户拒绝或删除审批超时，未执行删除" };
+    }
+    if (!this.hub.isCallContextLive(deviceId, ref, connGen, sessionGen)) {
+      return { ok: false, error: "会话或设备连接已中断，已取消删除" };
+    }
+    const deleted = this.todos.deleteCli(todoId, expectedVersion ?? preview.version, actor);
+    return {
+      ok: true,
+      text: clipText(`已删除待办：${deleted.title}（${deleted.id}）`, ITEM_TEXT_MAX),
+      data: deleted,
     };
   }
 }

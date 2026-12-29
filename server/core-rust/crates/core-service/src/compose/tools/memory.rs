@@ -21,7 +21,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     },
     local("memory.core.update", Task, Direct, run),
     local("memory.topic", Task, Direct, run),
-    local("memory.delete", Task, Direct, run),
+    local("memory.delete", Task, ToolGate::Standard, run),
 ];
 
 use core_domain::domains::library::wiki::{fence, text, units};
@@ -314,7 +314,7 @@ fn normalize(name: &str, args: &Value) -> Result<Value> {
 // The tool counts UTF-16 units and returns complete lines. D26 search
 // chunks have different boundaries and must not be used for open(chunk).
 fn document(r: &Row, args: &Value) -> Result<Value> {
-    let mut out = json!({"id":r.id,"ref":r.reference(),"documentId":r.id,"title":r.title,
+    let mut out = json!({"id":r.id,"ref":r.reference(),"documentId":r.id,"source":"文档","title":r.title,
         "version":r.version,"scope":r.extra["scope"],"updatedAt":r.updated,
         "accessLevel":r.extra["accessLevel"]});
     let body = r.content.replace("\r\n", "\n").replace('\r', "\n");
@@ -588,6 +588,13 @@ async fn open(
             row.reference()
         } else {
             format!("memory:{}", row.id)
+        });
+        item["source"] = json!(match pool {
+            Pool::Episode => "对话档案",
+            Pool::Note => "笔记",
+            Pool::Memory => "助手记忆",
+            Pool::Document => "文档",
+            Pool::Message => return Err(CoreError::Invalid),
         });
         if pool == Pool::Memory {
             item["refs"] = row.extra["refs"]

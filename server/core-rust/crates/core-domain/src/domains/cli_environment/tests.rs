@@ -327,7 +327,11 @@ fn nex_wire_commands_match_device_and_typed_provider() {
             "secret",
             "list show request ack reveal material put rename delete",
         ),
-        (Family::Todo, "todo", "list show get linux.command"),
+        (
+            Family::Todo,
+            "todo",
+            "list show get create update done delete linux.command",
+        ),
         (
             Family::Memory,
             "memory",
@@ -357,6 +361,14 @@ fn nex_wire_commands_match_device_and_typed_provider() {
         Command::parse(Family::Todo, "get"),
         Some(Command::Todo(Todo::Show))
     );
+    assert!(Command::Todo(Todo::Delete).deletes_target());
+    assert!(!Command::Todo(Todo::Create).read_only());
+    assert!(!Command::Todo(Todo::Update).read_only());
+    assert!(!Command::Todo(Todo::Done).read_only());
+    assert!(!Command::Todo(Todo::Delete).read_only());
+    let del_frame = json!({"type":"cli.todo.call","ref":"pi:s","callId":"c","command":"delete","args":{"todoId":"t1"}});
+    let del_req = calls::Request::parse("a", &del_frame).unwrap();
+    assert_eq!(del_req.confirmation_tool(), Some("nexbot:todo:confirm"));
     for (family, name) in [
         (Family::Memory, "save"),
         (Family::Secret, "run"),

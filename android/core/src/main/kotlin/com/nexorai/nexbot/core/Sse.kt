@@ -19,6 +19,7 @@ sealed interface LiveFrame {
         val revision: Long? = null,
         val callRetention: CallRetention? = null,
         val removed: List<RemovedMessages>? = null,
+        val workspaceCoreId: String? = null,
     ) : LiveFrame
 
     /** The session behind this stream is gone; clear private state and re-pair. */
@@ -31,7 +32,17 @@ sealed interface LiveFrame {
 fun SseFrame.toLiveFrame(): LiveFrame = when (event) {
     "change" -> try {
         val value = CoreJson.decodeFromString(SyncEvent.serializer(), data)
-        LiveFrame.Change(value.cursor, value.privacyEpoch, value.coreId, value.bootId, value.reset, value.revision, value.callRetention, value.removed)
+        LiveFrame.Change(
+            cursor = value.cursor,
+            privacyEpoch = value.privacyEpoch,
+            coreId = value.coreId,
+            bootId = value.bootId,
+            reset = value.reset,
+            revision = value.revision,
+            callRetention = value.callRetention,
+            removed = value.removed,
+            workspaceCoreId = value.workspaceCoreId,
+        )
     } catch (_: Exception) {
         LiveFrame.Unknown(event, data)
     }

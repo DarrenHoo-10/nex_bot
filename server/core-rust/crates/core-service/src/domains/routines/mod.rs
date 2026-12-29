@@ -92,8 +92,9 @@ pub(crate) async fn next_batch(
 pub const JOBS: &[jobs::Job] = &[jobs::Job {
     name: DUE,
     owner: jobs::Owner::Workspace,
-    schedule: jobs::Schedule::Due,
+    schedule: jobs::Schedule::ExactDue,
     stop: jobs::Stop::Cancel,
+    wake_topics: &[DUE],
     run: |run| {
         Box::pin(async move {
             let svc = run.state.service::<Services>()?;

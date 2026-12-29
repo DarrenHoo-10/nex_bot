@@ -170,8 +170,12 @@ pub use composition::{ModelReceipt, ModelTarget, WorkspaceMemory};
 mod device;
 pub use agent::AgentScope;
 pub use cleanup::DedupeWindow;
+mod health;
 mod mirrors;
 mod project;
 pub use bridge::{
     LibraryBridge, LibraryGate, LibraryGrant, LibrarySnapshot, NoteIndexInput, PageVector,
+};
+pub use health::{
+    DEGRADED_MIN_CALLS, HEALTH_INTERVAL_MS, MemoryAlert, STEP_FAILURES, SUMMARY_MIN_CALLS,
 };

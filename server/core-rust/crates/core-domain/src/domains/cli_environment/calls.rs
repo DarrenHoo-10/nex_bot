@@ -82,7 +82,10 @@ commands! {
         List=>"list", Show=>"show", Request=>"request", Ack=>"ack",
         Reveal=>"reveal", Material=>"material", Put=>"put", Rename=>"rename", Delete=>"delete"
     },
-    Todo { List=>"list", Show=>"show", LinuxCommand=>"linux.command" },
+    Todo {
+        List=>"list", Show=>"show", Create=>"create", Update=>"update",
+        Done=>"done", Delete=>"delete", LinuxCommand=>"linux.command"
+    },
     Memory {
         Recall=>"recall", List=>"list", Show=>"show", Create=>"create", Update=>"update",
         Delete=>"delete", Forget=>"forget", Embed=>"embed", Status=>"status"
@@ -120,6 +123,7 @@ impl Command {
         matches!(
             self,
             Self::Secret(Secret::Delete)
+                | Self::Todo(Todo::Delete)
                 | Self::Memory(Memory::Delete | Memory::Forget)
                 | Self::Kb(Kb::Delete)
         )
@@ -331,6 +335,7 @@ impl<'a> Request<'a> {
                 None
             }
             Command::Secret(Secret::Put | Secret::Delete) => Some("nexbot:secret:confirm"),
+            Command::Todo(Todo::Delete) => Some("nexbot:todo:confirm"),
             Command::Memory(Memory::Delete | Memory::Forget) => Some("nexbot:memory:confirm"),
             Command::Kb(Kb::Delete) => Some("nexbot:kb:confirm"),
             _ => None,

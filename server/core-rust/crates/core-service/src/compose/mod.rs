@@ -86,7 +86,7 @@ pub struct Application {
     pub state: Arc<http::AppState>,
     pub router: axum::Router,
 }
-const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 28] {
+const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 29] {
     [
         if apple {
             domains::sync_push::JOBS
@@ -118,6 +118,7 @@ const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 28] {
         domains::cli_environment::JOBS,
         domains::cli_sessions::TRANSLATION_JOBS,
         domains::cli_sessions::NEXT_STEP_JOBS,
+        domains::cli_sessions::SUPERVISION_JOBS,
         domains::cli_sessions::FORK_JOBS,
         domains::cli_sessions::QUEUE_JOBS,
     ]
@@ -352,10 +353,9 @@ fn unavailable() -> http::UnavailableRoutes {
     ] {
         map.remove(&(Method::GET, path));
     }
-    // The Hub, device writer, file directory, translation and fork Assistance
-    // are bound before W starts. PUT /summary-settings stays disabled because
-    // session auto-summaries are retired. Automatic supervision (`cli.supervision`)
-    // remains unscheduled until a cross-backend exclusivity lease exists.
+    // The Hub, device writer, file directory, translation, supervision and fork
+    // Assistance are bound before W starts. PUT /summary-settings stays disabled
+    // because session auto-summaries are retired.
     for path in [
         "/api/cli-agents/translation-settings",
         "/api/cli-agents/translate",
@@ -461,6 +461,21 @@ async fn compose_checked(
     store: PgStore,
     settings: Settings,
     shutdown: CancellationToken,
+) -> Result<Application> {
+    compose_checked_with_concurrency(
+        store,
+        settings,
+        shutdown,
+        http::jobs::JobConcurrency::for_pool_size(16),
+    )
+    .await
+}
+
+async fn compose_checked_with_concurrency(
+    store: PgStore,
+    settings: Settings,
+    shutdown: CancellationToken,
+    job_concurrency: http::jobs::JobConcurrency,
 ) -> Result<Application> {
     let Settings {
         protection,
@@ -569,6 +584,7 @@ async fn compose_checked(
     });
     let state = state
         .with_service(http::jobs::Authorization(job.clone()))
+        .with_service(job_concurrency)
         .with_service(domains::identity::Publisher(links.auth.clone()))
         .with_service(domains::groups::Directory(|| {
             Box::<group_views::Directory>::default()

@@ -4,9 +4,28 @@ mod outbox;
 pub mod probe_todos;
 pub mod probe_use;
 pub mod registration;
+mod retention;
 mod savepoint;
 pub mod site;
 pub use outbox::{Attempt, Decision, Outcome};
+pub use retention::{
+    DEFAULT_QUEUE_PRUNE_BATCH, DEFAULT_QUEUE_RETENTION_MS, MAX_QUEUE_PRUNE_BATCH, PruneReport,
+};
+
+/// Well-known commit notice topics.
+/// `STATE` is preserved exclusively for SSE state refreshes (`sync_push/events.rs`).
+/// Fine-grained queue topics let background jobs wake without `"state"` storms.
+pub mod topics {
+    pub const STATE: &str = "state";
+    pub const OUTBOX: &str = "outbox";
+    pub const CLI_TEAM: &str = "cli.team";
+    pub const CLI_QUEUE: &str = "cli.queue";
+    pub const CLI_REQUESTS: &str = "cli.requests";
+    pub const PUSH: &str = "push";
+    pub const FEISHU: &str = "feishu";
+    pub const WECOM: &str = "wecom";
+    pub const MEMORY: &str = "memory";
+}
 #[cfg(feature = "test-support")]
 pub mod fixture;
 
@@ -78,6 +97,7 @@ pub struct PgStore {
     boot: Uuid,
     generation: Arc<OnceCell<i64>>,
     notices: broadcast::Sender<Notice>,
+    topic_notices: broadcast::Sender<Notice>,
     apns_topic: Arc<OnceLock<String>>,
 }
 
@@ -107,8 +127,10 @@ pub struct Writer {
     effects: Vec<EffectKey>,
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
+    topic_notices: broadcast::Sender<Notice>,
     apns_topic: Option<String>,
     workflow: bool,
+    forward_files: Option<Box<crate::domains::conversations::ForwardFiles>>,
     commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     started: Instant,
     items: Vec<savepoint::Item>,
@@ -142,6 +164,29 @@ pub fn db_error(error: sqlx::Error) -> CoreError {
 }
 fn number(n: u64) -> Result<i64> {
     n.try_into().map_err(|_| CoreError::Invalid)
+}
+
+// control.claim uses the same SQLSTATE for distinct lease failures. Only
+// log known literals before db_error collapses them into StaleFence.
+fn claim_error(error: sqlx::Error) -> CoreError {
+    if let Some(db) = error.as_database_error()
+        && let Some(reason) = claim_reason(db.code().as_deref(), db.message())
+    {
+        eprintln!("WARN: control.claim failed ({reason})");
+    }
+    db_error(error)
+}
+
+fn claim_reason(code: Option<&str>, message: &str) -> Option<&'static str> {
+    match (code?, message) {
+        ("P7001", "inactive") => Some("P7001 inactive"),
+        ("P7001", "occupied") => Some("P7001 occupied"),
+        ("P7001", "expired") => Some("P7001 expired"),
+        ("P7001", _) => Some("P7001 stale"),
+        ("57014", _) => Some("57014 query cancelled or timed out"),
+        ("55P03", _) => Some("55P03 lock unavailable"),
+        _ => None,
+    }
 }
 
 impl PgStore {
@@ -200,6 +245,7 @@ impl PgStore {
             boot: Uuid::new_v4(),
             generation: Arc::default(),
             notices: broadcast::channel(256).0,
+            topic_notices: broadcast::channel(512).0,
             apns_topic: Arc::new(OnceLock::new()),
         })
     }
@@ -229,6 +275,7 @@ impl PgStore {
             boot: Uuid::new_v4(),
             generation: Arc::default(),
             notices: broadcast::channel(256).0,
+            topic_notices: broadcast::channel(512).0,
             apns_topic: Arc::new(OnceLock::new()),
         })
     }
@@ -277,6 +324,12 @@ impl PgStore {
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
         self.notices.subscribe()
+    }
+    /// Subscribe only to fine-grained commit topics (never flooded by `"state"`
+    /// SSE broadcasts). Used by background queue jobs to avoid thundering-herd
+    /// wakeups and broadcast lag from unrelated table commits.
+    pub fn subscribe_topics(&self) -> broadcast::Receiver<Notice> {
+        self.topic_notices.subscribe()
     }
     pub fn revoked(&self) -> CancellationToken {
         self.permit.revoked.child_token()
@@ -383,7 +436,7 @@ impl PgStore {
                     .bind(self.boot)
                     .fetch_one(&mut *tx)
                     .await
-                    .map_err(db_error)?;
+                    .map_err(claim_error)?;
                 if !self.edge {
                     sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
                         .bind(self.permit.cut_id)
@@ -488,8 +541,10 @@ impl Store for PgStore {
             effects: Vec::new(),
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
+            topic_notices: self.topic_notices.clone(),
             apns_topic: self.apns_topic.get().cloned(),
             workflow: false,
+            forward_files: None,
             commit_checks: Vec::new(),
             started,
             items: Vec::new(),
@@ -509,6 +564,9 @@ impl Store for PgStore {
     }
 }
 impl PgWrite {
+    pub(crate) fn forward_files(&mut self) -> &mut crate::domains::conversations::ForwardFiles {
+        self.mode.forward_files.get_or_insert_with(Default::default)
+    }
     pub fn fence(&self) -> &WriteFence {
         &self.mode.fence
     }
@@ -572,6 +630,23 @@ impl PgWrite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_diagnostics_only_use_known_codes_and_reasons() {
+        assert_eq!(
+            claim_reason(Some("P7001"), "inactive"),
+            Some("P7001 inactive")
+        );
+        assert_eq!(
+            claim_reason(Some("P7001"), "occupied"),
+            Some("P7001 occupied")
+        );
+        assert_eq!(
+            claim_reason(Some("P7001"), "occupied\nprivate data"),
+            Some("P7001 stale")
+        );
+        assert_eq!(claim_reason(Some("unknown"), "private data"), None);
+    }
 
     #[test]
     fn pool_exhaustion_is_busy_but_pool_shutdown_is_not() {

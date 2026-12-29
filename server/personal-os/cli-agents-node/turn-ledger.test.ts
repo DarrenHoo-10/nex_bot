@@ -121,6 +121,20 @@ it.each(["codex","zcode"] as const)("replays a %s database source with an unchan
   } finally { ledger?.close(); await rm(dir,{recursive:true,force:true}); }
 });
 
+it("keeps Codex async questions out of the turn reply until the real answer", () => {
+  const state = emptyLedger();
+  const record = (payload: unknown, n: number) =>
+    consumeRecord(state, "codex", { type: "event_msg", payload, timestamp: `2026-11-20T12:00:0${n}Z` }, n);
+  record({ type: "task_started", turn_id: "t1" }, 0);
+  record({ type: "item_completed", item: { type: "AgentMessage", id: "call_q", phase: "final_answer",
+    delivery: "async", questions: [{ title: "Choose" }], text: "Choose" } }, 1);
+  expect(state.open?.reply).toBe("");
+  record({ type: "agent_message", delivery: "async", phase: "final_answer", message: "Choose" }, 2);
+  expect(state.open?.reply).toBe("");
+  record({ type: "item_completed", item: { type: "AgentMessage", id: "answer", phase: "final_answer", text: "Done" } }, 3);
+  expect(record({ type: "task_complete", turn_id: "t1" }, 4)).toMatchObject([{ outcome: "end", reply: "Done" }]);
+});
+
 it("records a Codex failure even when task_complete has no last_agent_message", () => {
   const state = emptyLedger();
   const record = (payload: unknown, n: number) =>

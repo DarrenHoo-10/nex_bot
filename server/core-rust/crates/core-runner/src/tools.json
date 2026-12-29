@@ -686,6 +686,10 @@
             {
               "type": "string",
               "const": "agy"
+            },
+            {
+              "type": "string",
+              "const": "pi"
             }
           ]
         },

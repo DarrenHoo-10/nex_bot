@@ -20,6 +20,24 @@ fn malformed() -> CoreError {
 }
 
 pub(super) async fn attach(g: &Gateway, check: &Check, response: Response) -> Result<Response> {
+    attach_scoped(g, None, check, response).await
+}
+
+pub(in crate::domains::identity) async fn attach_account(
+    g: &Gateway,
+    account_wid: uuid::Uuid,
+    check: &Check,
+    response: Response,
+) -> Result<Response> {
+    attach_scoped(g, Some(account_wid), check, response).await
+}
+
+async fn attach_scoped(
+    g: &Gateway,
+    account: Option<uuid::Uuid>,
+    check: &Check,
+    response: Response,
+) -> Result<Response> {
     let Check::Session { session, digest } = check else {
         return Ok(response);
     };
@@ -35,19 +53,41 @@ pub(super) async fn attach(g: &Gateway, check: &Check, response: Response) -> Re
         .await
         .map_err(|_| malformed())?;
     let profile = {
+        if let Some(wid) = account {
+            g.bindings.protection.check(&wid.to_string())?;
+        }
         g.bindings.protection.check(digest)?;
         let mut tx = g.read().await.map_err(|_| unavailable())?;
-        // primary() requires local-owner, an active membership, and the
-        // same session generation that was verified before dispatch.
-        let current = tx
-            .primary(None, Some(session))
-            .await
-            .map_err(|_| unavailable())?
-            .ok_or(CoreError::Unauthorized)?;
-        if current.digest != *digest {
-            return Err(CoreError::Unauthorized);
+        if let Some(wid) = account {
+            let live = tx
+                .lookup_account_session_by_id(wid, session)
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or(CoreError::Unauthorized)?;
+            super::super::unified::admit(live.state)?;
+            if live.active.digest != *digest {
+                return Err(CoreError::Unauthorized);
+            }
+            let upstream: core_wire::domains::identity::Upstream = g
+                .vault
+                .open(&live.active.cipher)
+                .map_err(|_| unavailable())?;
+            tx.account_profile(wid, &upstream.display_name, upstream.email.as_deref())
+                .await
+                .map_err(|_| unavailable())?
+        } else {
+            // primary() requires local-owner, an active membership, and the
+            // same session generation that was verified before dispatch.
+            let current = tx
+                .primary(None, Some(session))
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or(CoreError::Unauthorized)?;
+            if current.digest != *digest {
+                return Err(CoreError::Unauthorized);
+            }
+            tx.identity_profile().await.map_err(|_| unavailable())?
         }
-        tx.identity_profile().await.map_err(|_| unavailable())?
     };
     merge(parts, &bytes, json!(profile))
 }

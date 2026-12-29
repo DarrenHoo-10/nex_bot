@@ -1,20 +1,21 @@
 use super::*;
-use core_store::domains::attachments::Blob;
-pub(super) const ENTRIES: &[Entry] = &[local("sticker.save", Task, Direct, run)];
-fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending<'a, Value> {
+pub(super) const ENTRIES: &[Entry] = &[chat_image("sticker.save", Direct, run)];
+fn run<'a>(
+    _: &'a Workspace,
+    tx: &'a mut PgWrite,
+    c: ToolContext<'a>,
+    input: attachment::ImageInput<'a>,
+) -> Pending<'a, Option<Value>> {
     Box::pin(async move {
         let op = c.operation;
         let args = json!(op.args);
         let id = args["attachmentId"].as_str().ok_or(CoreError::Invalid)?;
-        tx.feishu_sticker_source(&op.task, id).await?;
-        let Blob::Local(parts) = tx.attachment_blob(id).await? else {
-            return Err(missing("D14 object read"));
+        let row = tx.feishu_sticker_source(&op.task, id).await?;
+        let Some(encoded) = input.read(tx, &row).await? else {
+            return Ok(None);
         };
-        let mut encoded = String::new();
-        for part in parts {
-            encoded.push_str(&w.cipher.decrypt(&part)?)
-        }
         tx.feishu_chat_sticker(&op.task, &op.call_id, &args, &encoded)
             .await
+            .map(Some)
     })
 }

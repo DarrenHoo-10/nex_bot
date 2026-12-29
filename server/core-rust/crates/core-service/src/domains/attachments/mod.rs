@@ -1,4 +1,6 @@
 mod media;
+#[cfg(feature = "site")]
+pub(crate) use media::compact;
 mod objects;
 pub mod oss;
 mod preview;
@@ -72,6 +74,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &["attachments.archive"],
         run: |run| Box::pin(objects::sweep(run)),
     },
     jobs::Job {
@@ -79,6 +82,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &["attachments.objects", core_store::postgres::topics::OUTBOX],
         run: |run| Box::pin(objects::drain(run)),
     },
 ];
@@ -158,7 +162,7 @@ fn denied() -> CoreError {
 /// Exact upper bound on the outer base64 ciphertext length produced by
 /// `WorkspaceCipher::encrypt(STANDARD.encode(raw))` for `raw.len() <= max_bytes`,
 /// clamped to `MAX_OBJECT`.
-fn ciphertext_bound(max_bytes: usize) -> usize {
+pub(crate) fn ciphertext_bound(max_bytes: usize) -> usize {
     let inner_b64 = (max_bytes as u128).div_ceil(3).saturating_mul(4);
     let frame = inner_b64.saturating_add(28);
     let outer_b64 = frame.div_ceil(3).saturating_mul(4);

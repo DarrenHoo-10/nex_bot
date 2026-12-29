@@ -5,20 +5,29 @@ use jobs::{Job, Owner, Phase, Run, Schedule, Stop};
 
 macro_rules! job {
     ($name:expr,$f:ident) => {
-        job!($name, $f, Stop::Cancel)
+        job!($name, $f, Stop::Cancel, &[$name])
     };
     ($name:expr,$f:ident,$stop:expr) => {
+        job!($name, $f, $stop, &[$name])
+    };
+    ($name:expr,$f:ident,$stop:expr,$topics:expr) => {
         Job {
             name: $name,
             owner: Owner::Workspace,
             schedule: Schedule::Due,
             stop: $stop,
+            wake_topics: $topics,
             run: |r| Box::pin($f(r)),
         }
     };
 }
 pub const JOBS: &[Job] = &[
-    job!(SEND, send, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
+    job!(
+        SEND,
+        send,
+        Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        &[SEND, core_store::postgres::topics::FEISHU]
+    ),
     job!(RECEIVE_JOB, inbound),
     job!(PUBLISH, publish),
     job!(
@@ -30,7 +39,14 @@ pub const JOBS: &[Job] = &[
     job!(PROFILE, profile, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
     job!("feishu.groups", groups),
     job!("feishu.approvals", approvals),
-    job!(PRIVATE, private, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
+    Job {
+        name: PRIVATE,
+        owner: Owner::Workspace,
+        schedule: Schedule::LongLived(Duration::from_secs(1)),
+        stop: Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[],
+        run: |r| Box::pin(private(r)),
+    },
 ];
 type Next = Result<Option<Instant>>;
 fn due(ms: i64) -> Next {

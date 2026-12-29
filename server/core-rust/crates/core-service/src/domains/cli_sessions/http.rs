@@ -549,14 +549,39 @@ impl Hub {
                     }
                     if let Some(fork) = b.get("forkFrom") {
                         let k = fork.as_str().ok_or(CoreError::Invalid)?;
-                        let (source, r) = split(k)?;
-                        if source != d || session_ref(r).is_none_or(|(e, _)| e != engine) {
+                        let (fork_device, r) = split(k)?;
+                        if fork_device != d || session_ref(r).is_none_or(|(e, _)| e != engine) {
                             return Err(CoreError::Invalid);
                         }
                         if self.sessions(ctx, Some(k)).await?.is_empty() {
                             return Err(CoreError::NotFound);
                         }
                         args["forkFrom"] = json!(r);
+                        if args.get("permissions").is_none() || args.get("effort").is_none() {
+                            let inherited =
+                                self.0.store.read(ctx).await?.cli_session_settings(k).await?;
+                            self.awake(ctx, d, &source, call).await?;
+                            let cap = self.links()?.get(d).map(|l| l.cap.clone());
+                            if let Some(cap) = cap {
+                                let human = matches!(ctx.principal(), Principal::User(_));
+                                if args.get("permissions").is_none()
+                                    && let Some(mode) = inherited.permissions.as_deref()
+                                    && (mode != "full" || human)
+                                    && launch::supports_permission(&cap, engine, mode)
+                                {
+                                    args["permissions"] = json!(mode);
+                                }
+                                if args.get("effort").is_none()
+                                    && cap.has("launchOptions")
+                                    && let Some(eff) = inherited
+                                        .effort
+                                        .as_deref()
+                                        .filter(|e| launch::valid_effort(engine, e))
+                                {
+                                    args["effort"] = json!(eff);
+                                }
+                            }
+                        }
                     }
                     if let Some(parent) = ["id", "workbenchId", "parentId"]
                         .into_iter()
@@ -624,6 +649,11 @@ impl Hub {
                         .iter()
                         .all(|k| b.get(k).is_none())
                 {
+                    if matches!(ctx.principal(), Principal::User(_)) && r.starts_with("agy:") {
+                        self.awake(ctx, d, &source, call).await?;
+                        self.ensure_agy_desktop_takeover(ctx, &source, &key, None, call)
+                            .await?;
+                    }
                     return self
                         .op(ctx, &source, d, "send", json!({"ref":r,"text":text}), call)
                         .await;
