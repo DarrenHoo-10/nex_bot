@@ -94,7 +94,7 @@ pub(super) fn load(path: &Path) -> Result<(MultiSettings, Arc<MultiWorkspaceHost
         ]
         .iter()
         .any(|v| std::env::var_os(v).is_some())
-        || !admission::deployment_origin(&cfg.origin)
+        || !(admission::origin(&cfg.origin) || cfg.origin == "https://bot.nexorai.com.cn")
         || cfg.core_id.trim().is_empty()
         || !endpoints.iter().copied().all(admission::endpoint)
         || endpoints
@@ -178,9 +178,20 @@ impl Directory {
         {
             return Err(CoreError::Invalid);
         }
-        let mode = match &m.forward_workspace_key {
+        let mut url = read(&dir.join("database_url"))?;
+        let len = url.trim_end_matches(['\r', '\n']).len();
+        url.truncate(len);
+        // control.principal pins session_user to ONE wid. A PgStore and its
+        // pool must be created per permit, never cloned from another slot.
+        let permit = Permit {
+            wid,
+            cut_id: m.cut_id,
+            cut_epoch: epoch,
+            revoked,
+        };
+        let store = match &m.forward_workspace_key {
             Some(key) => {
-                admission::validate_forward_workspace(
+                admission::validate_unified_workspace(
                     key,
                     &admission::ForwardWorkspaceConfig {
                         addr: self.listen,
@@ -194,33 +205,21 @@ impl Directory {
                         has_shared_feishu: false,
                     },
                 )?;
-                RouteMode::ForwardMigrated(key.clone())
-            }
-            None if cfg!(feature = "local-compose") && !cfg!(feature = "account-canary") => {
-                RouteMode::Plain
-            }
-            None => return Err(CoreError::Forbidden),
-        };
-        let mut url = read(&dir.join("database_url"))?;
-        let len = url.trim_end_matches(['\r', '\n']).len();
-        url.truncate(len);
-        // control.principal pins session_user to ONE wid. A PgStore and its
-        // pool must be created per permit, never cloned from another slot.
-        let permit = Permit {
-            wid,
-            cut_id: m.cut_id,
-            cut_epoch: epoch,
-            revoked,
-        };
-        let store =
-            admission::connect_scoped(url, permit, admission::Process::Workspace, mode).await?;
-        let store = match &m.forward_workspace_key {
-            Some(key) => {
-                store
+                admission::connect_unified_workspace(url, permit, key)
+                    .await?
                     .pin_forward_workspace(key, &m.workspace_core_id)
                     .await?
             }
-            None => store,
+            None if cfg!(feature = "local-compose") && !cfg!(feature = "account-canary") => {
+                admission::connect_scoped(
+                    url,
+                    permit,
+                    admission::Process::Workspace,
+                    RouteMode::Plain,
+                )
+                .await?
+            }
+            None => return Err(CoreError::Forbidden),
         };
         let settings = Settings {
             protection: core_store::domains::identity::protection::ProtectionLog::pending(
@@ -254,6 +253,6 @@ impl Directory {
             ),
             collector: domains::cli_environment::stats::Client::from_env()?,
         };
-        compose(store, settings, shutdown).await
+        compose_checked(store, settings, shutdown).await
     }
 }

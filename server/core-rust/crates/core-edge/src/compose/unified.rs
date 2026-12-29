@@ -121,19 +121,6 @@ async fn assemble(c: &UnifiedSettings, shutdown: CancellationToken) -> Result<(A
         cancel: shutdown.child_token(),
     };
     let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
-    {
-        let mut tx = store.read(&job).await?;
-        tx.account_route_by_wid(c.primary).await?;
-        let p = tx.provider().await?;
-        if !p.connected
-            || p.base
-                != c.issuer
-                    .map(|a| format!("http://{a}"))
-                    .unwrap_or_else(|| core_domain::site::config::ISSUER.into())
-        {
-            return Err(CoreError::Forbidden);
-        }
-    }
     let workspace = Endpoint::Loopback(c.workspace);
     let epoch = c.workspace_epoch;
     let network = Network::new(
@@ -194,11 +181,47 @@ pub(super) async fn start(path: PathBuf) -> io::Result<()> {
     let c: UnifiedSettings =
         serde_json::from_slice(&std::fs::read(path)?).map_err(|_| invalid())?;
     let stop = CancellationToken::new();
-    let (app, key) = assemble(&c, stop.clone()).await.map_err(|_| invalid())?;
+    let (app, key) = assemble(&c, stop.clone()).await.map_err(|e| {
+        eprintln!("unified edge assemble error: {e:?}");
+        invalid()
+    })?;
     let gateway = app
         .public
         .service::<Arc<Gateway>>()
         .map_err(|_| invalid())?;
+    let store = app.public.store().map_err(|_| invalid())?.clone();
+    let expected_issuer = c
+        .issuer
+        .map(|a| format!("http://{a}"))
+        .unwrap_or_else(|| core_domain::site::config::ISSUER.into());
+    let wid = c.wid;
+    let cut_epoch = c.cut_epoch;
+    let primary = c.primary;
+    let check_stop = stop.clone();
+    let admitted = async move {
+        let call = Call {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            cancel: check_stop,
+        };
+        let job = identity::job_context(wid, cut_epoch, &call)
+            .await
+            .map_err(|e| io::Error::other(format!("unified edge job context: {e:?}")))?;
+        let mut tx = store
+            .read(&job)
+            .await
+            .map_err(|e| io::Error::other(format!("unified edge read after claim: {e:?}")))?;
+        tx.account_route_by_wid(primary)
+            .await
+            .map_err(|e| io::Error::other(format!("unified edge account_route: {e:?}")))?;
+        let p = tx
+            .provider()
+            .await
+            .map_err(|e| io::Error::other(format!("unified edge provider: {e:?}")))?;
+        if !p.connected || p.base != expected_issuer {
+            return Err(io::Error::other("unified edge provider mismatch"));
+        }
+        Ok(())
+    };
     let public = TcpListener::bind(c.listen).await?;
     let internal = TcpListener::bind(c.internal_listen).await?;
     let admin = TcpListener::bind(c.admin_listen).await?;
@@ -215,5 +238,5 @@ pub(super) async fn start(path: PathBuf) -> io::Result<()> {
             http::serve(admin, gateway.admin_router(key), stop),
         ),
     );
-    http::supervise_with(&app.public, &[identity::JOBS], servers).await
+    http::supervise_checked(&app.public, &[identity::JOBS], admitted, servers).await
 }

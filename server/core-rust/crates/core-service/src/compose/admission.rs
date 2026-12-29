@@ -246,14 +246,12 @@ pub struct ForwardWorkspaceConfig<'a> {
     pub has_shared_feishu: bool,
 }
 
-fn validate_forward_workspace_inner(
-    canary: bool,
+fn validate_forward_workspace_fields(
     workspace_key: &str,
     cfg: &ForwardWorkspaceConfig<'_>,
-    get: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
-    validate_forward_env(canary, workspace_key, &get)?;
-    if !endpoint(cfg.addr)
+    if !core_domain::site::account::valid_workspace_key(workspace_key)
+        || !endpoint(cfg.addr)
         || !endpoint(cfg.edge_internal)
         || cfg.addr == cfg.edge_internal
         || is_reserved_non_forward_port(cfg.addr.port())
@@ -280,6 +278,16 @@ fn validate_forward_workspace_inner(
     Ok(())
 }
 
+fn validate_forward_workspace_inner(
+    canary: bool,
+    workspace_key: &str,
+    cfg: &ForwardWorkspaceConfig<'_>,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    validate_forward_env(canary, workspace_key, &get)?;
+    validate_forward_workspace_fields(workspace_key, cfg)
+}
+
 pub fn validate_forward_workspace(
     workspace_key: &str,
     cfg: &ForwardWorkspaceConfig<'_>,
@@ -290,6 +298,15 @@ pub fn validate_forward_workspace(
         cfg,
         |name| std::env::var(name).ok(),
     )
+}
+
+/// Multi-workspace host runs in unified Plain mode without a single-account
+/// CORE_FORWARD_WORKSPACE_KEY env var, while keeping every forward safety check.
+pub(super) fn validate_unified_workspace(
+    workspace_key: &str,
+    cfg: &ForwardWorkspaceConfig<'_>,
+) -> Result<()> {
+    validate_forward_workspace_fields(workspace_key, cfg)
 }
 
 fn canary_database_name(db: &str, strict_hex: bool) -> bool {
@@ -680,6 +697,28 @@ pub async fn connect(variable: &'static str, permit: Permit, process: Process) -
     let mode = core_domain::site::account::route_mode()?;
     let raw = Zeroizing::new(std::env::var(variable).map_err(|_| CoreError::Invalid)?);
     connect_scoped(raw, permit, process, mode).await
+}
+
+pub(super) async fn connect_unified_workspace(
+    raw: Zeroizing<String>,
+    permit: Permit,
+    workspace_key: &str,
+) -> Result<PgStore> {
+    let pg_env = std::env::vars_os().any(|(name, _)| {
+        name.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("PG")
+    });
+    validate_forward_url(&raw, pg_env, permit.cut_id, Process::Workspace)?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect(&raw)
+        .await
+        .map_err(|_| CoreError::Busy)?;
+    check_forward_role(&pool, &permit, Process::Workspace, workspace_key).await?;
+    pool.close().await;
+    PgStore::connect(&raw, pool_size(Process::Workspace, None), permit).await
 }
 
 pub(super) async fn connect_scoped(
