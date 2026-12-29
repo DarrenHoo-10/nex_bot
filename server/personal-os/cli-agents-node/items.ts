@@ -1008,7 +1008,10 @@ function stringList(value: unknown): string[] {
 
 function codexReply(item: Rec, id: string, ts: number, text: string): MappedRecord {
   const phase = norm(item.phase);
-  const replyPhase = phase === "commentary" ? "commentary" : phase === "finalanswer" ? "final" : undefined;
+  // Codex also labels asynchronously delivered questions as final_answer. Keep them
+  // in the conversation as non-terminal output, even after the real answer arrives.
+  const replyPhase = norm(item.delivery) === "async" ? "artifact"
+    : phase === "commentary" ? "commentary" : phase === "finalanswer" ? "final" : undefined;
   return { items: text.trim() ? [{ kind: "assistant", id, ts, text: itemText(text), ...(replyPhase && { replyPhase }) }] : [] };
 }
 

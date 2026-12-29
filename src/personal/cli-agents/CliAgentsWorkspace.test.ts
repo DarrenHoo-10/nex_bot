@@ -1792,6 +1792,31 @@ describe("session pane", () => {
     expect(fixture.sendMessage).toHaveBeenCalledTimes(1);
   });
 
+  it("resumes the Codex animation after an async question until the actual final reply", async () => {
+    const row = session({ engine: "codex", state: "running" }), key = row.key;
+    const startedAt = Date.now(), turnId = "current:started";
+    const page = { view: "conversation", epoch: 1, more: false };
+    const prompt = { ...userItem("prompt", startedAt, "开始"), turnId,
+      turnInfo: { state: "running", startedAt, hasDetails: true, revision: "r1", nativeComplete: false } };
+    const request = questionRequest({ key, tool: "request_user_input_async" });
+    const question = { ...assistantItem("call_q", startedAt + 1, request.summary), turnId, replyPhase: "artifact" };
+    fixture.fetchItems.mockResolvedValue({ ...page, items: [prompt, question] });
+    await mount({ devices: [regenerationDevice()], sessions: [row] }, key);
+    await act(async () => socket.open());
+    const indicator = () => transcript().querySelector('.na-working-dots[data-kind="codex-step"]');
+    await act(async () => socket.push({ type: "requests", key, requests: [request] }));
+    expect(indicator()).toBeNull();
+    await act(async () => {
+      socket.push({ type: "request.resolved", key, id: request.id, by: "nexbot" });
+      socket.push({ type: "items", key, ...page, items: [{ ...userItem("choice", startedAt + 2, "React"), turnId }] });
+    });
+    expect(transcript().textContent).toContain(request.summary);
+    expect(indicator()).not.toBeNull();
+    await act(async () => socket.push({ type: "items", key, ...page,
+      items: [{ ...assistantItem("done", startedAt + 3, "已完成"), turnId, replyPhase: "final" }] }));
+    expect(indicator()).toBeNull();
+  });
+
   it("replaces Codex output dots with an unselected startup choice and submits only on confirmation", async () => {
     const row = session({ engine: "codex" });
     fixture.sendMessage.mockResolvedValueOnce({ status: "sent", delivery: "unconfirmed", nativeQueued: true });
