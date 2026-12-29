@@ -108,7 +108,7 @@ impl UnifiedSettings {
                 .chain(self.issuer)
                 .chain(self.workspace_admin)
                 .all(|a| admission::endpoint(a) && ports.insert(a))
-            || !matches!(account::route_mode()?, RouteMode::Plain | RouteMode::Canary)
+            || !matches!(account::route_mode()?, RouteMode::Plain)
             || [
                 "CORE_EDGE_CONFIG",
                 "CORE_EDGE_INTERNAL_SOCKET",
@@ -327,6 +327,11 @@ async fn assemble(
 }
 
 pub(super) async fn start(path: PathBuf) -> io::Result<()> {
+    if cfg!(feature = "account-canary") {
+        return Err(io::Error::other(
+            "unified edge requires Plain mode (build with --features local-compose, without account-canary)",
+        ));
+    }
     let invalid = || io::Error::other("invalid unified edge configuration");
     let c: UnifiedSettings =
         serde_json::from_slice(&std::fs::read(&path)?).map_err(|_| invalid())?;
@@ -416,4 +421,25 @@ fn unified_settings_accept_legacy_and_standalone_files() {
     let standalone: UnifiedSettings = serde_json::from_value(config).unwrap();
     assert!(standalone.passthrough_node.is_none());
     assert_eq!(standalone.ui, Some(PathBuf::from("release/ui")));
+}
+
+#[test]
+fn unified_settings_validate_requires_plain_route_mode() {
+    use serde_json::json;
+
+    let settings: UnifiedSettings = serde_json::from_value(json!({
+        "wid": Uuid::new_v4(), "cut_id": Uuid::new_v4(), "primary": Uuid::new_v4(),
+        "cut_epoch": 1, "workspace_epoch": 1, "core_id": "fixture",
+        "origin": "https://bot.nexorai.com.cn", "listen": "127.0.0.1:26101",
+        "internal_listen": "127.0.0.1:26102", "admin_listen": "127.0.0.1:26104",
+        "workspace": "127.0.0.1:26103", "passthrough_node": "127.0.0.1:8799",
+        "protection": "log", "g_to_w": "incoming", "w_to_g": "outgoing",
+        "admin_key": "admin", "bridge": "bridge", "index": "index", "root": "root"
+    }))
+    .unwrap();
+    if cfg!(feature = "account-canary") {
+        assert!(settings.validate().is_err());
+    } else {
+        assert!(settings.validate().is_ok());
+    }
 }
