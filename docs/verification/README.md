@@ -2,6 +2,7 @@
 
 - [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)
 
+- [Rust Core 统一 Edge 透明透传网关、多 wid W 与无感切流部署验收（2026-12-29）](core-rust-unified-edge-20261229.md)
 - [Rust Core 单账号正向交接与邮箱登录验收（2026-12-29）](core-rust-forward-20261229.md)
 - [Core 发布验收 · 单账号正向迁移 Node 侧默认关闭底座（CDC 采集与冻结栅栏，2026-12-29）](core-591f0ed2-20261229.md)
 - [Core 发布验收 · 邀请制 Rust Core 灰度回环接管（Google/Apple 全自动分流，2026-12-28）](core-4e9ccba2-20261228.md)
