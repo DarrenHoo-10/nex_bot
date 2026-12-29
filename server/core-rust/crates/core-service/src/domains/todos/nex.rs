@@ -78,7 +78,7 @@ impl Commands for NexTodos {
                         .await
                 }
                 Command::Todo(Todo::Show) => {
-                    let id = todo_id(req.args, "缺少待办 ID，用法: nex todo show <id>")?;
+                    let id = todo_id(req.args, "缺少待办 ID，请传入要查看的待办编号")?;
                     let mut tx = self.store.read(ctx).await?;
                     let item = tx.nex_todo_item(id, &today).await?;
                     let channel = self.channel.source(&mut tx, id).await?;

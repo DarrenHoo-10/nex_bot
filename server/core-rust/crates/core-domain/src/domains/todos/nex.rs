@@ -394,7 +394,7 @@ impl<'a> CreateInput<'a> {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 invalid(
-                    "缺少待办标题，用法: nex todo create --title <标题> [--description <描述>|--file <正文文件>] [--priority 高|普通|低] [--date <YYYY-MM-DD>|today|undated] [--owner me|<助手名或ID>] [--status todo|running|review|done]",
+                    "缺少待办标题，请传入 --title",
                 )
             })?;
         if raw_title.encode_utf16().count() > 120 {
@@ -445,7 +445,7 @@ impl<'a> UpdateInput<'a> {
     pub fn parse(args: &'a Value) -> Result<Self> {
         let id = todo_id(
             args,
-            "缺少待办 ID，用法: nex todo update <id> [--title <标题>] [--description <描述>|--file <正文文件>] [--priority 高|普通|低] [--date <YYYY-MM-DD>|today|undated] [--owner me|<助手名或ID>] [--status todo|running|review|done] [--version <v>]",
+            "缺少待办 ID，请传入要更新的待办编号",
         )?;
         let title = args
             .get("title")
@@ -505,7 +505,7 @@ pub struct DoneInput<'a> {
 }
 impl<'a> DoneInput<'a> {
     pub fn parse(args: &'a Value) -> Result<Self> {
-        let id = todo_id(args, "缺少待办 ID，用法: nex todo done <id> [--version <v>]")?;
+        let id = todo_id(args, "缺少待办 ID，请传入要完成的待办编号")?;
         let expected_version = parse_version(args)?;
         Ok(Self {
             id,
@@ -521,7 +521,7 @@ impl<'a> DeleteInput<'a> {
     pub fn parse(args: &'a Value) -> Result<Self> {
         let id = todo_id(
             args,
-            "缺少待办 ID，用法: nex todo delete <id> [--version <v>]",
+            "缺少待办 ID，请传入要删除的待办编号",
         )?;
         let expected_version = parse_version(args)?;
         Ok(Self {
