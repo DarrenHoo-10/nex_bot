@@ -374,7 +374,7 @@ try {
   const port = Number(new URL(core.origin).port); await core.close();
   for (const session of provider.sessions.values()) session.active = false;
   core = await createPersonalApp({ dir: path.join(root, "core"), key, port, token: "synthetic-bootstrap", uiDir: path.resolve(process.argv.find(arg => arg.startsWith("--ui-dir="))?.slice(9) ?? "dist-personal/server/ui"), userServiceSecret: coreSecret, identity: { fixtureOrigin: provider.origin } });
-  const fourth = await launch(); await until(() => fourth.evaluate("!!document.querySelector('#connection')&&document.querySelector('#error').textContent.length>0"));
+  const fourth = await launch(); await until(async () => savedFiles().length === 0 && await fourth.evaluate("!!document.querySelector('body.ready #checking[hidden]') && !!document.querySelector('#connection:not([hidden])') && !document.querySelector('.workspace-brand')"));
   if (savedFiles().length > 0) throw new Error("Invalid resumed token retained"); await fourth.quit();
   for (const file of ["personal-os", "core.db", "memory"]) if (existsSync(path.join(profile, file))) throw new Error("Thin shell created backend state: " + file);
   cases.push("relogin-preserves-backend-data", "upstream-revocation-on-restart", "no-local-Agent-or-Core-database");

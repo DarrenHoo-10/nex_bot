@@ -46,8 +46,8 @@ struct ConversationView: View {
         Dictionary((workspace.state?.memories(botID: botID) ?? []).map { ($0.id, "\($0.version):\($0.row.string("updated_at") ?? "")") }, uniquingKeysWith: { a, _ in a })
     }
 
-    var body: some View {
-        let conv = conversation
+    @ViewBuilder
+    private func conversationStack(_ conv: ConversationStore) -> some View {
         VStack(spacing: 0) {
             header
             if let banner = modelBanner { noModelBanner(banner) }
@@ -79,48 +79,58 @@ struct ConversationView: View {
                     CollaborationDock(workspace: workspace, conversation: conv)
                         .frame(maxWidth: Theme.readingWidth).padding(.horizontal, 10)
                 }
-                VStack(spacing: 10) {
-                    if let task = activeComputerTask, let deviceID = task.computerDeviceId {
-                        let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "电脑"
-                        let devicePlatform = task.computerDevicePlatform ?? workspace.state?.devicePlatform(for: deviceID)
-                        let phrase = task.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
-                        ComputerPreviewEntryBar(
-                            deviceName: deviceName,
-                            subtitle: phrase.isEmpty ? "点按查看实时画面" : phrase
-                        ) {
-                            computerPreviewTarget = ComputerPreviewMacTarget(
-                                taskID: task.id,
-                                deviceID: deviceID,
-                                deviceName: deviceName,
-                                devicePlatform: devicePlatform
-                            )
-                        }
-                    }
-                    ForEach(pendingApprovals) { approval in
-                        let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
-                        ApprovalCard(
-                            workspace: workspace,
-                            approval: approval,
-                            jobTitle: jobTitle,
-                            isKeyboardPrimary: approval.id == pendingApprovals.first?.id,
-                            onDiscuss: {
-                                guard workspace.selectedBotID == botID, ui.page == .conversation, openTopicID == nil else { return }
-                                ui.composerFocusTick += 1
-                            }
-                        )
-                    }
-                    ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
-                    if messageSelection != nil {
-                        ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
-                    } else {
-                        Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 }, hideCompanions: scrollPillVisible)
-                    }
-                }
-                .frame(maxWidth: Theme.readingWidth)
-                .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 14)
-                .frame(maxWidth: .infinity)
+                conversationFooter(conv)
             }
         }
+    }
+
+    @ViewBuilder
+    private func conversationFooter(_ conv: ConversationStore) -> some View {
+        VStack(spacing: 10) {
+            if let task = activeComputerTask, let deviceID = task.computerDeviceId {
+                let deviceName = task.computerDeviceName ?? workspace.state?.deviceName(for: deviceID) ?? "电脑"
+                let devicePlatform = task.computerDevicePlatform ?? workspace.state?.devicePlatform(for: deviceID)
+                let phrase = task.phrase.trimmingCharacters(in: .whitespacesAndNewlines)
+                ComputerPreviewEntryBar(
+                    deviceName: deviceName,
+                    subtitle: phrase.isEmpty ? "点按查看实时画面" : phrase
+                ) {
+                    computerPreviewTarget = ComputerPreviewMacTarget(
+                        taskID: task.id,
+                        deviceID: deviceID,
+                        deviceName: deviceName,
+                        devicePlatform: devicePlatform
+                    )
+                }
+            }
+            ForEach(pendingApprovals) { approval in
+                let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
+                ApprovalCard(
+                    workspace: workspace,
+                    approval: approval,
+                    jobTitle: jobTitle,
+                    isKeyboardPrimary: approval.id == pendingApprovals.first?.id,
+                    onDiscuss: {
+                        guard workspace.selectedBotID == botID, ui.page == .conversation, openTopicID == nil else { return }
+                        ui.composerFocusTick += 1
+                    }
+                )
+            }
+            ForEach(workspace.state?.peersAwaitingApproval(for: botID) ?? [], id: \.self) { peerID in waitingLine(peerID) }
+            if messageSelection != nil {
+                ChatSelectionBar(workspace: workspace, botID: botID, selection: $messageSelection, onDelete: conv.hideDeletedMessages)
+            } else {
+                Composer(workspace: workspace, conversation: conv, bot: bot, onOpenImage: { imagePreview = $0 }, onOpenVideo: { videoPreview = $0 }, hideCompanions: scrollPillVisible)
+            }
+        }
+        .frame(maxWidth: Theme.readingWidth)
+        .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 14)
+        .frame(maxWidth: .infinity)
+    }
+
+    var body: some View {
+        let conv = conversation
+        conversationStack(conv)
         .modifier(CollaborationHost(workspace: workspace, conversation: conv, presentation: collaboration))
         .overlay { if dropTargeted { dropHighlight } }
         .onChange(of: botID) {
