@@ -1,6 +1,10 @@
-use super::{workspace::dependency, *};
+use super::*;
 use core_domain::domains::runtime::catalog;
 use core_domain::ports::Call;
+
+mod context;
+mod group;
+mod media;
 
 impl TaskModels<PgWrite> for Workspace {
     fn task_model<'a>(
@@ -49,39 +53,42 @@ impl Workspace {
         bot: &str,
         task: Option<&str>,
     ) -> Result<catalog::Prompt> {
-        let (profile,iso):(Value,String)=get!(tx,"SELECT jsonb_build_object('id',b.id,'name',b.name,'instructions',b.instructions),
+        use core_domain::domains::{bots::skills, runtime::source::Source};
+        let (name,instructions,version,iso):(String,String,i64,String)=get!(tx,
+            "SELECT b.name,b.instructions,b.version,
             to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
             FROM app.conversations c JOIN app.bots b ON (b.wid,b.id)=(c.wid,c.bot_id)
             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.status='open' AND b.id=$2 AND b.owner_user_id='local-owner' AND b.status='active'",
             conversation,bot).ok_or(CoreError::Forbidden)?;
-        use core_domain::domains::runtime::source::Source;
-        let caller = match task {
-            Some(id) => Some((id, tx.tool_caller(id).await?)),
-            None => None,
-        };
-        let public = caller.as_ref().is_some_and(|(_, c)| c.public);
-        let external = caller.as_ref().is_none_or(|(_, c)| {
-            c.channel.is_some()
-                || matches!(
-                    c.source,
-                    Source::ExternalBot
-                        | Source::ChannelOwner
-                        | Source::ChannelOther
-                        | Source::Unknown
-                        | Source::Finance
-                )
-        });
+        let scope = context::Audience::resolve(tx, conversation, bot, task).await?;
+        let caller = &scope.caller;
         let grants = self
-            .tool_grants(tx, bot, caller.as_ref().map(|(id, c)| (*id, c)))
+            .tool_grants(tx, bot, task.map(|id| (id, caller)))
             .await?;
-        let note:String=val!(tx,"SELECT coalesce(string_agg(n.text,E'\\n' ORDER BY n.seq),'') FROM app.conversation_note_items n WHERE n.conversation_id=$1 AND n.bot_id=$2 AND n.deleted_at IS NULL
-              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=n.task_id)",conversation,bot);
         let masks = tx.vault_masks(&self.vault).await?;
-        let private = !public && !external;
-        let connectors = if caller
-            .as_ref()
-            .is_some_and(|(_, c)| c.permits("connector.call"))
-        {
+        let profile = json!({"id":bot,"name":name,"instructions":instructions,"version":version});
+        let public = caller.public;
+        let external = scope.external();
+        let private = scope.owner();
+        let (group, discussion) = if caller.role == catalog::Origin::Group {
+            group::prompt(tx, &scope.task, bot, &masks).await?
+        } else {
+            (None, false)
+        };
+        let public_child = public && group.is_none() && caller.role == catalog::Origin::Group;
+        let isolated = group.is_some() || public_child || caller.source == Source::Unknown;
+        let (peers, peer_status) = if isolated {
+            (json!([]), json!({}))
+        } else {
+            context::directory(tx.bot_directory(private).await?, bot, &masks)
+        };
+        let devices = if private && grants.permits("device.inventory")? {
+            let devices = self.tools.prompt_devices(tx, grants.phone).await?;
+            masks.mask_deep(&Value::Array(devices)).0
+        } else {
+            json!([])
+        };
+        let connectors = if private && grants.permits("connector.call")? {
             match tx.assistant_connectors().await {
                 Ok(list) => masks.mask_deep(&Value::Array(list)).0,
                 Err(CoreError::Forbidden | CoreError::Unauthorized) => json!([]),
@@ -90,43 +97,75 @@ impl Workspace {
         } else {
             json!([])
         };
-        let (feishu_note, topic_volatile) = if let Some((task_id, c)) = &caller
-            && c.channel == Some("feishu")
+        let (mut topic_note, mut topic_volatile) = if !isolated && caller.channel == Some("feishu")
         {
-            self.feishu_prompt_context(tx, task_id, c.role, &masks)
+            self.feishu_prompt_context(tx, &scope.task, caller.role, &masks)
                 .await?
         } else {
             (String::new(), String::new())
         };
-        let mut topic_note = if private {
-            masks.redact(&note)
+        if !isolated && caller.topic.as_deref() == Some(conversation) {
+            let audience = if public || external {
+                "public"
+            } else {
+                "private"
+            };
+            topic_note.insert_str(0, &format!("\n当前位于话题会话（受众：{audience}）。"));
+            if private
+                || caller.source == Source::PublicTopic && caller.role == catalog::Origin::Owner
+            {
+                topic_volatile
+                    .push_str(&context::topic(tx, bot, conversation, audience, &masks).await?);
+            }
+        }
+        let memory = if isolated || !caller.permits("memory.find") {
+            String::new()
+        } else {
+            masks.redact(&tx.prompt_memory(bot, !private).await?)
+        };
+        let history = if isolated {
+            String::new()
+        } else {
+            scope.history(tx, bot, conversation, &masks).await?
+        };
+        let kept = if let Some(id) = task
+            && private
+        {
+            context::kept(tx, bot, id, &masks).await?
         } else {
             String::new()
         };
-        if !feishu_note.is_empty() {
-            topic_note.push_str(&feishu_note);
-        }
+        let skills = skills::CATALOG
+            .skills
+            .iter()
+            .cloned()
+            .map(|mut s| {
+                s["version"] = json!(1);
+                s["builtin"] = json!(true);
+                s
+            })
+            .collect();
         Ok(catalog::Prompt {
             grants,
             profile: masks.mask_deep(&profile).0,
-            peers: json!([]),
-            peer_status: json!({}),
-            devices: json!([]),
-            skills: json!([]),
+            peers,
+            peer_status,
+            devices,
+            skills: masks.mask_deep(&Value::Array(skills)).0,
             connectors,
-            memory: String::new(),
-            history: String::new(),
+            memory,
+            history,
             topic_note,
             topic_volatile,
             finance_evidence: String::new(),
             iso,
             zone: self.zone.clone(),
-            kept: String::new(),
+            kept,
             external,
             public,
-            group: None,
-            discussion: false,
-            public_child: false,
+            group,
+            discussion,
+            public_child,
         })
     }
 
@@ -506,13 +545,13 @@ impl Dependencies<PgWrite> for Workspace {
     }
     fn media<'a>(
         &'a self,
-        _: &'a Run,
-        _: &'a str,
-        _: u64,
-        _: u32,
-        _: &'a Call,
+        run: &'a Run,
+        reference: &'a str,
+        offset: u64,
+        limit: u32,
+        call: &'a Call,
     ) -> Pending<'a, (String, bool)> {
-        Box::pin(async { Err(dependency("D14 model media")) })
+        self.tools.model_media(run, reference, offset, limit, call)
     }
     fn context<'a>(
         &'a self,
@@ -522,21 +561,7 @@ impl Dependencies<PgWrite> for Workspace {
     ) -> Pending<'a, HandoverInfo> {
         Box::pin(async move {
             tx.assert_run(run).await?;
-            let items:Vec<(String,i64,String)>=rows!(tx,"SELECT id,updated_at,text FROM app.conversation_note_items n WHERE conversation_id=$1 AND bot_id=$2 AND deleted_at IS NULL
-            AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=n.task_id) ORDER BY seq",&run.conversation,&run.bot);
-            let text = items
-                .iter()
-                .map(|x| x.2.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            Ok(HandoverInfo {
-                working_note: (!text.is_empty())
-                    .then_some(tx.vault_redact(&self.vault, &text).await?),
-                job_reports: Vec::new(),
-                notes_snapshot: items.into_iter().map(|(k, v, _)| (k, v)).collect(),
-                gathered_at: now(),
-                entry_index: covered.to_vec(),
-            })
+            context::handover(tx, run, covered, &self.vault).await
         })
     }
     fn activate<'a>(

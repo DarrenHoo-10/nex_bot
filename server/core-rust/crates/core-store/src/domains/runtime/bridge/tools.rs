@@ -88,6 +88,19 @@ impl ToolGate {
     }
 }
 pub trait ToolBindings: Send + Sync {
+    fn model_media<'a>(
+        &'a self,
+        _run: &'a Run,
+        _reference: &'a str,
+        _offset: u64,
+        _limit: u32,
+        _call: &'a Call,
+    ) -> Pending<'a, (String, bool)> {
+        Box::pin(async { Err(CoreError::NotFound) })
+    }
+    fn prompt_devices<'a>(&'a self, _tx: &'a mut PgWrite, _phone: bool) -> Pending<'a, Vec<Value>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     /// Normalize the selector only. D27 resolves its type and current state.
     fn memory_target(&self, _action: &str, _args: &Value) -> Result<Value> {
         Err(CoreError::Forbidden)

@@ -5,6 +5,12 @@ use core_domain::legacy_digest::{canonical, hash};
 
 impl PgRead {
     pub async fn state_directory(&mut self) -> Result<Vec<Value>> {
+        self.bot_directory(false).await
+    }
+}
+
+impl<M: Send> PgTx<M> {
+    pub(in crate::domains) async fn bot_directory(&mut self, private: bool) -> Result<Vec<Value>> {
         let rows=sqlx::query_as::<_,(Value,bool)>(
             "SELECT jsonb_build_object('id',b.id,'name',b.name,
              'instructions',coalesce(nullif(e.intro,''),b.instructions),'version',b.version,
@@ -22,12 +28,35 @@ impl PgRead {
              FROM app.device_local_grants g JOIN app.devices d ON g.device_id=d.id
              WHERE d.owner_user_id='local-owner' AND d.workspace_id='personal' ORDER BY g.device_id,g.local_grant_id")
             .fetch_all(self.connection()).await.map_err(db_error)?;
-        // D27 user_topic_access is not present yet. Include every assistant
-        // in the digest, including those without any stewardship assignments.
+        // Only an owner's private prompt may name user topics. A bot-specific
+        // grant overrides the wildcard, including an explicit denial.
+        let assignments: std::collections::HashMap<String, Vec<String>> = if private {
+            sqlx::query_as::<_, (String, Vec<String>)>("SELECT b.id,array_agg(m.title ORDER BY t.legacy_seq)
+                FROM app.bots b JOIN app.assistant_topics t ON t.wid=b.wid
+                JOIN app.assistant_memories m ON (m.wid,m.id)=(t.wid,t.topic_id)
+                WHERE b.wid=app.current_wid() AND b.status='active' AND b.owner_user_id='local-owner'
+                  AND t.owner='user' AND t.parent_id IS NULL AND t.special IS NULL AND m.status='active'
+                  AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE (h.kind='memories' AND h.id=m.id)
+                    OR (h.kind='bots' AND h.id=m.bot_id))
+                  AND (SELECT role FROM app.user_topic_access u WHERE (u.wid,u.topic_id)=(t.wid,t.topic_id)
+                    AND u.principal IN ('*',b.id) ORDER BY (u.principal=b.id) DESC LIMIT 1)='steward'
+                GROUP BY b.id")
+                .fetch_all(self.connection()).await.map_err(db_error)?.into_iter().collect()
+        } else {
+            Default::default()
+        };
         let bots = rows.iter().map(|(b, _)| b).collect::<Vec<_>>();
         let duties = bots
             .iter()
-            .map(|b| json!([b["id"], []]))
+            .map(|b| {
+                json!([
+                    b["id"],
+                    assignments
+                        .get(b["id"].as_str().unwrap_or_default())
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                ])
+            })
             .collect::<Vec<_>>();
         let revision = hash(&canonical(
             &json!({"bots":bots,"grants":grants,"duties":duties}),
@@ -60,6 +89,9 @@ impl PgRead {
                 item["availability"] = json!("ready");
                 item["capabilities"] =
                     json!(["external_chat", "group", "memory", "kb", "todo", "cli"]);
+            }
+            if let Some(titles) = assignments.get(b["id"].as_str().unwrap_or_default()) {
+                item["responsibilities"] = json!(titles);
             }
             directory.push(item)
         }

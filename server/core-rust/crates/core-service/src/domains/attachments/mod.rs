@@ -1,4 +1,6 @@
 mod media;
+#[cfg(feature = "site")]
+pub(crate) use media::compact;
 mod objects;
 pub mod oss;
 mod preview;
