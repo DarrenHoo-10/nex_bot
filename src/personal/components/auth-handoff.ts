@@ -19,6 +19,15 @@ function visibleTarget(selector: string) {
     && rect.bottom > 0 && rect.top < innerHeight ? rect : null;
 }
 
+function stageTargetTransform(scene: HTMLElement, node: Element) {
+  const name = node.classList.contains("home-blue") ? "blue"
+    : node.classList.contains("home-green") ? "green"
+      : node.classList.contains("duo-enter") ? "enter"
+        : node.classList.contains("duo-command") ? "command"
+          : node.classList.contains("duo-prompt") ? "prompt" : undefined;
+  return name ? scene.style.getPropertyValue(`--${name}`).trim() || undefined : undefined;
+}
+
 /** Called during layout cleanup, before React removes the source dialog.
  * Carry only decoration across the commit, never a form or a credential. */
 export function leaveStage(scene: HTMLElement) {
@@ -31,22 +40,69 @@ export function leaveStage(scene: HTMLElement) {
   const screen = scene.parentElement!;
   const sky = getComputedStyle(screen).backgroundImage;
   const skyHeight = screen.clientHeight;
+  const panelY = screen.style.getPropertyValue("--duo-y").trim();
   const positions = Array.from(scene.children, node => getComputedStyle(node).transform);
   queueMicrotask(() => {
     if (scene.isConnected || document.hidden) return;
     const nickname = document.querySelector<HTMLElement>('.duo-scene[data-step="nickname"]');
     if (nickname && !fromNickname) {
       // The dialog and the signed-in main are different DOM roots.
-      Array.from(nickname.children).forEach((node, index) => {
-        const start = positions[index];
-        if (!start || start === "none") return;
-        node.animate([{ transform: start }, { transform: getComputedStyle(node).transform }], { duration: 460, easing: SPRING });
-        if (node.matches(".home-blue, .home-green")) {
-          node.querySelector(".home-plush")?.animate([
-            { translate: "0 0" }, { translate: "0 -16px", offset: .32 }, { translate: "0 0" },
-          ], { duration: 500 });
-        }
-      });
+      const targetScreen = nickname.parentElement;
+      if (targetScreen && panelY) {
+        const targetPanelWasReady = Boolean(targetScreen.style.getPropertyValue("--duo-y").trim());
+        const targetNodes = Array.from(nickname.children) as HTMLElement[];
+        const clearArrival = () => {
+          targetNodes.forEach(node => node.style.removeProperty("transform"));
+          targetScreen.classList.remove("duo-arrival");
+          targetScreen.style.removeProperty("background-image");
+        };
+        targetScreen.style.setProperty("--duo-y", panelY);
+        targetScreen.style.setProperty("background-image", sky);
+        targetScreen.classList.add("duo-arrival");
+        targetNodes.forEach((node, index) => {
+          const start = positions[index];
+          if (start && start !== "none") node.style.transform = start;
+        });
+        let frames = 0;
+        const settle = () => {
+          if (!targetScreen.isConnected || document.hidden) {
+            clearArrival();
+            return;
+          }
+          const finalPanelY = targetScreen.style.getPropertyValue("--duo-y").trim();
+          const targets = Array.from(nickname.children, node => stageTargetTransform(nickname, node));
+          const targetsReady = targets.every((value, index) => !positions[index] || positions[index] === "none" || value);
+          if ((!finalPanelY || !targetPanelWasReady && !targetsReady) && frames++ < 30) {
+            requestAnimationFrame(settle);
+            return;
+          }
+          // Land the real nodes on their CSS targets while transitions are disabled,
+          // then start the script animation from the captured source positions.
+          targetNodes.forEach(node => node.style.removeProperty("transform"));
+          void nickname.offsetWidth;
+          const motions = targetNodes.map((node, index) => {
+            const start = positions[index];
+            const target = targets[index];
+            if (!start || start === "none" || !target) return;
+            const motion = node.animate([{ transform: start }, { transform: target }], { duration: 460, easing: SPRING });
+            if (node.matches(".home-blue, .home-green")) {
+              node.querySelector(".home-plush")?.animate([
+                { translate: "0 0" }, { translate: "0 -16px", offset: .32 }, { translate: "0 0" },
+              ], { duration: 500 });
+            }
+            return motion.finished;
+          });
+          if (finalPanelY) {
+            targetScreen.classList.remove("duo-arrival");
+            targetScreen.style.setProperty("--duo-y", finalPanelY);
+          } else {
+            targetScreen.classList.remove("duo-arrival");
+            targetScreen.style.setProperty("--duo-y", panelY);
+          }
+          void Promise.allSettled(motions).then(() => targetScreen.style.removeProperty("background-image"));
+        };
+        requestAnimationFrame(settle);
+      }
       return;
     }
     const workspace = document.querySelector("[data-auth-workspace]");

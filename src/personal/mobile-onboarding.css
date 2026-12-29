@@ -89,6 +89,8 @@
   transform: translateY(var(--duo-y, 100%));
   box-shadow: 0 -4px 26px color-mix(in srgb, var(--duo-shadow) 40%, transparent);
 }
+.login-screen.duo-arrival:has(> .duo-scene)::before { transition: none !important; }
+.login-screen.duo-arrival > .duo-scene > * { transition: none !important; }
 .duo-scene + .login-card {
   z-index: 2;
   display: grid;
