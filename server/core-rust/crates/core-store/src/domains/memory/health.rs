@@ -241,9 +241,9 @@ impl<M: Send> PgTx<M> {
                     .map_err(db_error)?
                     .unwrap_or((0, String::new()));
 
-                    let states: HashMap<String, (i64, String, i64)> =
-                        sqlx::query_as::<_, (String, i64, String, i64)>(
-                            "SELECT project_key, covered_until, covered_turn, failures
+                    let states: HashMap<String, (i64, String, i64, i64)> =
+                        sqlx::query_as::<_, (String, i64, String, i64, i64)>(
+                            "SELECT project_key, covered_until, covered_turn, failures, coalesce(last_success, 0)::bigint
                          FROM app.matter_state
                          WHERE wid = app.current_wid()",
                         )
@@ -251,7 +251,9 @@ impl<M: Send> PgTx<M> {
                         .await
                         .map_err(db_error)?
                         .into_iter()
-                        .map(|(k, until, turn, failures)| (k, (until, turn, failures)))
+                        .map(|(k, until, turn, failures, last_success)| {
+                            (k, (until, turn, failures, last_success))
+                        })
                         .collect();
 
                     let mut failing = Vec::new();
@@ -262,7 +264,7 @@ impl<M: Send> PgTx<M> {
                         }
                     }
 
-                    let last_matter: i64 = sqlx::query_scalar(
+                    let last_matter_usage: i64 = sqlx::query_scalar(
                         "SELECT coalesce(max(created_at), 0)::bigint
                          FROM app.assistant_usage
                          WHERE wid = app.current_wid()
@@ -273,6 +275,8 @@ impl<M: Send> PgTx<M> {
                     .fetch_one(self.connection())
                     .await
                     .map_err(db_error)?;
+                    let last_matter_state = states.values().map(|s| s.3).max().unwrap_or(0);
+                    let last_matter = last_matter_usage.max(last_matter_state);
 
                     let mut stalled = Vec::new();
                     if at.saturating_sub(last_matter) >= 6 * HOUR_MS {
@@ -280,7 +284,7 @@ impl<M: Send> PgTx<M> {
                         for (key, list) in &folders {
                             let (covered_until, covered_turn) = states
                                 .get(key)
-                                .map(|(u, t, _)| (*u, t.as_str()))
+                                .map(|(u, t, _, _)| (*u, t.as_str()))
                                 .unwrap_or((fallback.0, fallback.1.as_str()));
                             let keys: Vec<&str> = list.iter().map(|r| r.0.as_str()).collect();
                             let waiting: bool = sqlx::query_scalar(
@@ -399,6 +403,51 @@ impl<M: Send> PgTx<M> {
 }
 
 impl PgWrite {
+    /// Persist a lightweight query-time `embed` or `rerank` outcome in
+    /// `app.assistant_usage` without taking `lock_workflow()`, aligned with
+    /// `memory_health_alerts`'s `purpose` + `task_id IS NOT NULL` query.
+    pub async fn record_recall_usage(
+        &mut self,
+        owner: &str,
+        bot: &str,
+        purpose: &str,
+        model: &str,
+        status: &str,
+        at: i64,
+    ) -> Result<()> {
+        self.check_owner(owner)?;
+        if !matches!(purpose, "embed" | "rerank") || !matches!(status, "succeeded" | "failed") {
+            return Err(CoreError::Invalid);
+        }
+        let bot_id = if bot.trim().is_empty() {
+            "workspace"
+        } else {
+            bot.trim()
+        };
+        let task_id = format!("recall:{}", self.context().request_id());
+        let boot = self.fence().owner_boot();
+        sqlx::query(
+            "INSERT INTO app.assistant_usage(
+               wid, id, bot_id, task_id, purpose, model, status,
+               reserved_tokens, input_tokens, output_tokens,
+               created_at, finished_at, owner_boot
+             )
+             VALUES(app.current_wid(), $1, $2, $3, $4, $5, $6, 0, 0, 0, $7, $7, $8)",
+        )
+        .bind(id())
+        .bind(bot_id)
+        .bind(task_id)
+        .bind(purpose)
+        .bind(model)
+        .bind(status)
+        .bind(at)
+        .bind(boot)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
     /// Run one MemoryHealth check cycle: inspect conditions, upsert newly raised
     /// alerts into `app.memory_alerts` with deduplicated Vault-redacted owner
     /// notice todos, and mark cleared alerts. Returns newly raised alert keys.
