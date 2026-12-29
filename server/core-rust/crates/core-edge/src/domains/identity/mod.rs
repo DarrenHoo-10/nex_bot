@@ -70,7 +70,9 @@ pub(crate) mod unified;
 pub use passthrough::PassthroughBackend;
 mod routes;
 mod routing;
+mod workspace_admin;
 pub use legacy::NodeAccounts;
+pub use workspace_admin::{WorkspaceAdminClient, WorkspaceSlotStatus};
 #[cfg(test)]
 mod tests;
 use auth::Resolved;
@@ -162,6 +164,7 @@ pub struct Gateway {
     ctx: WorkspaceContext,
     passthrough: Option<PassthroughBackend>,
     signup_admin: Option<login::SignupAdmin>,
+    workspace_admin: Option<WorkspaceAdminClient>,
     account_bridge: Option<Arc<dyn Fn(Uuid) -> Result<Arc<dyn Devices>> + Send + Sync>>,
     network: Network,
     provider: ProviderClient,
@@ -179,6 +182,10 @@ pub struct Gateway {
     choices: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 impl Gateway {
+    pub fn with_workspace_admin(mut self, admin: WorkspaceAdminClient) -> Self {
+        self.workspace_admin = Some(admin);
+        self
+    }
     pub fn with_account_bridge(
         mut self,
         f: impl Fn(Uuid) -> Result<Arc<dyn Devices>> + Send + Sync + 'static,
@@ -223,6 +230,7 @@ impl Gateway {
             ctx,
             passthrough: None,
             signup_admin: None,
+            workspace_admin: None,
             account_bridge: None,
             network,
             provider,
@@ -760,6 +768,19 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                 // recovering a logout whose public request disconnected.
                 let (result, changes) = tokio::join!(revoke, dispatch_changes(&run));
                 result?;
+                if !run.stop.is_cancelled()
+                    && let Ok(checks) = run.state.service::<DeletionVerifier>()
+                {
+                    let call = Call {
+                        cancel: run.stop.child_token(),
+                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                    };
+                    let _ = tokio::time::timeout_at(
+                        call.deadline,
+                        g.check_deletion(checks.0.as_ref(), &call),
+                    )
+                    .await;
+                }
                 return changes;
             }
             revoke.await?;

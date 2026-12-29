@@ -28,6 +28,7 @@ mod route_inventory;
 mod service_auth;
 mod speech;
 mod unified_cutover;
+mod unified_delete;
 mod unified_edge;
 #[cfg(feature = "site")]
 mod unified_signup;

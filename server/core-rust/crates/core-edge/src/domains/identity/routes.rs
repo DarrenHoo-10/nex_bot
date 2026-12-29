@@ -254,10 +254,48 @@ impl Gateway {
             }
             "/api/account/delete" if post => {
                 let data = LegacyJson::<Value>::from_request(req, &state).await?.value;
-                self.account_delete(wid, &s, u, &data).await?
+                self.account_delete(wid, &s, u, &data, client.ip, call)
+                    .await?
             }
             _ => return Err(CoreError::NotFound.into()),
         })
+    }
+
+    async fn abort_account_delete(&self, id: Uuid, wid: Uuid) {
+        let cleanup = Call {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        };
+        if let Ok(mut tx) = self.write(&cleanup).await
+            && tx
+                .abort_account_delete(id, wid, self.network.primary)
+                .await
+                .is_ok()
+        {
+            let _ = tx.commit().await;
+        }
+    }
+
+    async fn restore_rejected_account_delete(
+        &self,
+        id: Uuid,
+        wid: Uuid,
+        workspace_admin: &WorkspaceAdminClient,
+        fence: &core_domain::access::WriteFence,
+    ) {
+        let restore = Call {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+        if workspace_admin.activate(wid, &restore).await.is_ok()
+            && let Ok(mut tx) = self.store.write(&self.ctx, fence).await
+            && tx
+                .restore_account_after_rejected_delete(id, wid, self.network.primary)
+                .await
+                .is_ok()
+        {
+            let _ = tx.commit().await;
+        }
     }
 
     async fn account_delete(
@@ -266,6 +304,8 @@ impl Gateway {
         s: &Active,
         u: &Upstream,
         data: &Value,
+        ip: Option<IpAddr>,
+        call: &Call,
     ) -> Result<Response> {
         if data["confirm"] != "DELETE" {
             return Err(error(400, "请确认注销"));
@@ -290,16 +330,98 @@ impl Gateway {
         if !provider::scoped(&u.cookie) {
             return Err(error(403, "请重新登录后再注销账号"));
         }
-        if HeaderValue::from_str(&u.csrf).is_err() {
+        if HeaderValue::from_str(&u.csrf).is_err() || u.subject != s.subject {
             return Err(CoreError::Busy);
         }
-        // Full multi-account deletion requires hot-unloading the active W slot
-        // and reconciling unknown provider outcomes (Batch 3B). Never call
-        // provider.delete() before W slot teardown and reconciliation exist.
-        Err(error(
-            503,
-            "当前暂不支持在线注销已迁移账号，请联系管理员处理",
-        ))
+        let Some(workspace_admin) = self.workspace_admin.clone() else {
+            return Err(error(503, "暂时无法注销账号，请稍后重试"));
+        };
+        let _guard = self
+            .exchange_lock(&format!("delete:{wid}"))
+            .await
+            .try_lock_owned()
+            .map_err(|_| CoreError::Busy)?;
+        let id = Uuid::new_v4();
+        let mut tx = self.write(call).await?;
+        let fence = tx.fence().clone();
+        let streams = tx
+            .prepare_account_delete(
+                id,
+                wid,
+                self.network.primary,
+                &s.issuer,
+                &s.subject,
+                &s.session,
+            )
+            .await?;
+        if let Err(e) = tx.commit().await {
+            self.abort_account_delete(id, wid).await;
+            return Err(e);
+        }
+        self.speech.isolate(wid);
+        if let Some(node) = &self.passthrough {
+            node.disconnect_digests(streams.devices, streams.sessions);
+        }
+        if let Err(e) = call.check().and_then(|_| self.fault(13)) {
+            self.abort_account_delete(id, wid).await;
+            return Err(e);
+        }
+        if workspace_admin.deactivate(wid, call).await.is_err() {
+            self.abort_account_delete(id, wid).await;
+            return Err(error(503, "暂时无法注销账号，请稍后重试"));
+        }
+        if let Err(e) = call.check() {
+            let restore = Call {
+                cancel: tokio_util::sync::CancellationToken::new(),
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            };
+            if workspace_admin.activate(wid, &restore).await.is_ok() {
+                self.abort_account_delete(id, wid).await;
+            } else {
+                let _ = self.unsent(&id.to_string(), None).await;
+            }
+            return Err(e);
+        }
+        let (result, rejected) = self.provider.delete(u, ip).await;
+        // Once the provider has seen the request, client cancellation is
+        // not evidence of failure. Bound persistence and isolation separately.
+        let mut cleanup_streams = None;
+        let registered = async {
+            if result.is_ok() {
+                let mut tx = self.store.write(&self.ctx, &fence).await?;
+                let streams = tx
+                    .complete_account_delete(id, wid, self.network.primary, &s.issuer, &s.subject)
+                    .await?;
+                self.protected_commit_as(tx, &id.to_string()).await?;
+                cleanup_streams = Some(streams);
+                Ok(())
+            } else {
+                self.store
+                    .register_result(
+                        &self.ctx,
+                        &fence,
+                        &InteractiveReceipt {
+                            id: &id.to_string(),
+                            kind: "delete",
+                            state: if rejected { "failed" } else { "unknown" },
+                            ticket: None,
+                        },
+                    )
+                    .await
+            }
+        }
+        .await;
+        if !rejected {
+            self.speech.isolate(wid);
+            if let (Some(node), Some(streams)) = (&self.passthrough, cleanup_streams) {
+                node.disconnect_digests(streams.devices, streams.sessions);
+            }
+        } else if registered.is_ok() {
+            self.restore_rejected_account_delete(id, wid, &workspace_admin, &fence)
+                .await;
+        }
+        registered?;
+        set_cookie(reply(202, result?), CLEAR)
     }
     async fn revoke(
         &self,
@@ -449,6 +571,27 @@ impl Gateway {
             || self.read().await?.deletion_status(id, wid).await? != "unknown"
         {
             return Err(CoreError::Conflict);
+        }
+        if self.is_unified() {
+            if wid.is_nil() || wid == self.ctx.wid() || wid == self.network.primary {
+                return Err(CoreError::Forbidden);
+            }
+            self.bindings.protection.check(&wid.to_string())?;
+            let workspace_admin = self
+                .workspace_admin
+                .as_ref()
+                .ok_or(CoreError::MissingService)?;
+            call.check()?;
+            let sent = Call {
+                deadline: call.deadline,
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            workspace_admin.activate(wid, &sent).await?;
+            let mut tx = self.write(&sent).await?;
+            tx.release_account_isolation(id, wid, self.network.primary, evidence)
+                .await?;
+            tx.commit().await?;
+            return Ok(());
         }
         self.allow_legacy(wid).await?;
         self.bindings.protection.check(&wid.to_string())?;
