@@ -135,6 +135,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["approvals.expire"],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<Execution>()?;
@@ -150,6 +151,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[REVIEW, core_store::postgres::topics::OUTBOX],
         run: |run| Box::pin(run_reviews(run)),
     },
 ];

@@ -178,6 +178,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(3)),
         stop: jobs::Stop::Cancel,
+        wake_topics: &["wecom.collect", core_store::postgres::topics::WECOM],
         run: |run| {
             Box::pin(async move {
                 let db = run.state.store()?;
@@ -212,8 +213,9 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "wecom.channels",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(1)),
+        schedule: jobs::Schedule::LongLived(Duration::from_secs(1)),
         stop: jobs::Stop::Drain(CHANNEL_STOP),
+        wake_topics: &[],
         run: |run| Box::pin(supervise(run)),
     },
 ];

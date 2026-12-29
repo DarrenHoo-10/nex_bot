@@ -142,6 +142,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Cancel,
+    wake_topics: &[DRAIN],
     run: |run| {
         Box::pin(async move {
             let groups = run.state.service::<Groups>()?;

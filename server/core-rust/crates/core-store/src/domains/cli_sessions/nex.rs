@@ -85,6 +85,7 @@ impl PgWrite {
         if n.rows_affected() != 1 {
             return Err(CoreError::Busy);
         }
+        self.notify_on_commit(crate::postgres::topics::CLI_REQUESTS);
         Ok(())
     }
     pub async fn cli_decide_nex_card(

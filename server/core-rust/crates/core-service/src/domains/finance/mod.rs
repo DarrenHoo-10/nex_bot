@@ -77,6 +77,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(30)),
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[],
         run: |r| Box::pin(sync::reports(r)),
     },
     jobs::Job {
@@ -84,6 +85,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[],
         run: |r| Box::pin(sync::history(r)),
     },
 ];

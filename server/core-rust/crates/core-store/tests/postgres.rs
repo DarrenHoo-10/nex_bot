@@ -1412,4 +1412,126 @@ mod shared_pg {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn topic_channel_isolates_state_and_prunes_terminal_queue_rows_safely() {
+        isolated(|db| async move {
+            let store = db.store().await;
+            let ctx = workspace(db.wid, 1).0;
+            let fence = ctx.claim(&store, &call()).await.expect("claim");
+            db.seed(&store, &ctx, &fence, HEAD).await;
+
+            // 1. subscribe() keeps "state" for SSE; subscribe_topics() suppresses "state"
+            //    and emits fine-grained topics plus "outbox" when effects commit.
+            let mut sse = store.subscribe();
+            let mut jobs = store.subscribe_topics();
+            let mut tx = store.write(&ctx, &fence).await.expect("write");
+            tx.append_event(Change {
+                kind: "plain".into(),
+                created_ms: 1,
+            })
+            .await
+            .expect("append");
+            tx.commit().await.expect("commit plain");
+            assert_eq!(
+                sse.try_recv().expect("sse state").topic,
+                core_store::postgres::topics::STATE
+            );
+            assert!(jobs.try_recv().is_err());
+
+            let mut tx = store.write(&ctx, &fence).await.expect("write effect");
+            let key = EffectKey::new("test.queue", "e1", "send", 1).expect("key");
+            tx.enqueue(Effect {
+                wid: db.wid,
+                key: key.clone(),
+                kind: "test.queue".into(),
+                payload_ref: "p1".into(),
+                due_ms: 1_000,
+            })
+            .await
+            .expect("enqueue");
+            tx.notify_on_commit(core_store::postgres::topics::CLI_QUEUE);
+            tx.commit().await.expect("commit effect");
+            let mut sse_topics = Vec::new();
+            while let Ok(n) = sse.try_recv() {
+                sse_topics.push(n.topic);
+            }
+            assert!(sse_topics.contains(&core_store::postgres::topics::STATE));
+            assert!(sse_topics.contains(&core_store::postgres::topics::CLI_QUEUE));
+
+            let mut job_topics = Vec::new();
+            while let Ok(n) = jobs.try_recv() {
+                job_topics.push(n.topic);
+            }
+            assert!(!job_topics.contains(&core_store::postgres::topics::STATE));
+            assert!(job_topics.contains(&core_store::postgres::topics::CLI_QUEUE));
+            assert!(job_topics.contains(&core_store::postgres::topics::OUTBOX));
+
+            // 2. Bounded terminal retention prunes only expired terminal rows and
+            //    preserves active / recent / referenced rows.
+            let mut tx = store.write(&ctx, &fence).await.expect("seed terminal");
+            sqlx::query(
+                "UPDATE app.outbox SET state='cancelled', claim_until=NULL
+                 WHERE wid=$1 AND effect_key=$2",
+            )
+            .bind(db.wid)
+            .bind(key.as_str())
+            .execute(&db.admin)
+            .await
+            .expect("cancel old outbox");
+            let live_key = EffectKey::new("test.queue", "e2", "send", 1).expect("live key");
+            tx.enqueue(Effect {
+                wid: db.wid,
+                key: live_key.clone(),
+                kind: "test.queue".into(),
+                payload_ref: "p2".into(),
+                due_ms: 1_000,
+            })
+            .await
+            .expect("enqueue live");
+            sqlx::query(
+                "INSERT INTO app.outbox_events(wid,id,workspace_id,event_type,aggregate_id,aggregate_version,payload_json,status,available_at,created_at,delivered_at)
+                 VALUES($1,'ev-old','personal','t','a',1,'{}','delivered',1000,1000,1000),
+                       ($1,'ev-live','personal','t','a',1,'{}','pending',1000,1000,NULL)",
+            )
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .expect("seed outbox_events");
+            sqlx::query(
+                "INSERT INTO app.cli_agent_send_requests(wid,request_id,fingerprint,outbox_id,created_at)
+                 VALUES($1,'req-old','fp',NULL,1000),
+                       ($1,'req-fresh','fp',NULL,9000)",
+            )
+            .bind(db.wid)
+            .execute(&db.admin)
+            .await
+            .expect("seed send_requests");
+            tx.commit().await.expect("commit seed");
+
+            let mut tx = store.write(&ctx, &fence).await.expect("prune");
+            let report = tx
+                .prune_terminal_queue_rows(5_000, 100)
+                .await
+                .expect("prune ok");
+            tx.commit().await.expect("commit prune");
+            assert_eq!(report.outbox, 1);
+            assert_eq!(report.outbox_events, 1);
+            assert_eq!(report.send_requests, 1);
+            assert!(!report.more);
+
+            let remaining: (i64, i64, i64) = sqlx::query_as(
+                "SELECT
+                   (SELECT count(*) FROM app.outbox WHERE wid=$1),
+                   (SELECT count(*) FROM app.outbox_events WHERE wid=$1),
+                   (SELECT count(*) FROM app.cli_agent_send_requests WHERE wid=$1)",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .expect("remaining");
+            assert_eq!(remaining, (1, 1, 1));
+        })
+        .await;
+    }
 }

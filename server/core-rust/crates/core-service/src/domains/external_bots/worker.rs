@@ -7,6 +7,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &[SWEEP],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<External>()?;
@@ -30,6 +31,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["groups.external", core_store::postgres::topics::OUTBOX],
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
@@ -65,6 +67,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[WAKE, core_store::postgres::topics::OUTBOX],
         run: |run| {
             Box::pin(async move {
                 if run.stop.is_cancelled() {
@@ -104,6 +107,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[organizer::JOB],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<External>()?;

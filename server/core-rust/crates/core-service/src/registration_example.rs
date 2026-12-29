@@ -100,6 +100,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Every(Duration::from_secs(30)),
     stop: jobs::Stop::Cancel,
+    wake_topics: &[],
     run: |run| {
         Box::pin(async move {
             let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;

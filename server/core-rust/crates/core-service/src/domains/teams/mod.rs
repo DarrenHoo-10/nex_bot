@@ -202,6 +202,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+    wake_topics: &[TOPIC, core_store::postgres::topics::OUTBOX],
     run: |run| {
         Box::pin(async move {
             let sessions = run.state.service::<Teams>()?;

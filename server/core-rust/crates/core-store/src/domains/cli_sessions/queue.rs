@@ -324,6 +324,7 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         self.cli_send_receipt(key, req, client)
             .await
             .map(|v| (v, true))
