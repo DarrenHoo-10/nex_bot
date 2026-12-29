@@ -17,6 +17,7 @@ pub(crate) mod forward;
 pub(crate) mod mappings;
 mod preparation;
 mod receipts;
+pub(crate) mod shared;
 mod stock;
 use contract::{Action, Inputs, Request};
 use database::{Batch, Destination};

@@ -241,6 +241,11 @@ impl Extensions for Delivery {
                 facts.managed = session["managed"] == true;
                 facts.cwd = session["cwd"].as_str().unwrap_or_default().into();
                 facts.automation_paused = app.store()?.read(&ctx).await?.cli_paused().await?;
+                let hub = app.service::<Hub>()?;
+                hub.enrich_team_snapshot(&ctx, &call, &mut facts).await?;
+                if !hub.link_current(device, socket) {
+                    return Err(CoreError::Forbidden);
+                }
                 domains::teams::team_frame(&app, &ctx, &fence, &call, &facts).await
             } else {
                 let call = Call {

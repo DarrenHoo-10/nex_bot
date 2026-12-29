@@ -208,7 +208,7 @@ fn session() -> Value {
     json!({"engine":"pi","nativeId":"n","state":"idle","cwd":"/code/project/sub","liveIn":"background","sendVia":"rpc","configDir":"","title":"synthetic","lastActivityAt":5,"repoRoot":"/code/project"})
 }
 fn link(socket: Uuid) -> Link {
-    let mut l=Link{socket,round:None,installed:true,ready:true,cap:CliAgentsCapability::parse(&json!({"version":1,"terminal":{"name":"herdr-core","version":"1","ready":true},"engines":["pi"]})).unwrap(),tx:mpsc::channel(1).0,sessions:HashMap::new(),generations:HashMap::new(), review_generations:HashMap::new(),turns:HashMap::new()};
+    let mut l=Link{socket,round:None,installed:true,ready:true,cap:CliAgentsCapability::parse(&json!({"version":1,"terminal":{"name":"herdr-core","version":"1","ready":true},"engines":["pi"]})).unwrap(),meta:DeviceMeta::default(),tx:mpsc::channel(1).0,sessions:HashMap::new(),generations:HashMap::new(), review_generations:HashMap::new(),turns:HashMap::new()};
     l.observe(KEY, &session());
     l.sessions.insert(KEY.into(), session());
     l

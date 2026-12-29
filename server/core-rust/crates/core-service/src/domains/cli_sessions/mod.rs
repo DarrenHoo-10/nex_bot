@@ -174,6 +174,14 @@ pub(crate) struct LiveLink {
     pub installed: bool,
     pub cap: CliAgentsCapability,
 }
+#[derive(Clone, Default)]
+pub(super) struct DeviceMeta {
+    pub(super) name: String,
+    pub(super) platform: String,
+    pub(super) accounts: Vec<Value>,
+    pub(super) catalogs: HashMap<String, Value>,
+    pub(super) account_catalogs: HashMap<String, Value>,
+}
 #[derive(Clone)]
 struct Link {
     socket: Uuid,
@@ -181,6 +189,7 @@ struct Link {
     installed: bool,
     ready: bool,
     cap: CliAgentsCapability,
+    meta: DeviceMeta,
     tx: mpsc::Sender<Value>,
     sessions: HashMap<String, Value>,
     generations: HashMap<String, Uuid>,
@@ -336,6 +345,7 @@ impl Hub {
                 installed: true,
                 ready,
                 cap,
+                meta: DeviceMeta::default(),
                 tx,
                 sessions,
                 review_generations: generations.clone(),

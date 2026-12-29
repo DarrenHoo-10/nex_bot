@@ -416,6 +416,7 @@ fn baseline_capture_and_offline_verify_with_encrypted_forget_journal() {
             expected_kind: Some(BatchKind::Baseline),
             expected_prior: Some(None),
             expected_plan_digest: Some(&captured.plan.plan_digest),
+            source_scope: None,
         },
         |_, _, _| Ok(()),
     );
@@ -663,6 +664,7 @@ fn verify_rejects_binding_tamper_table_substitution_sidecar_cdc_and_identity_dri
                 expected_kind: None,
                 expected_prior: None,
                 expected_plan_digest: None,
+                source_scope: None,
             },
             |_, _, _| Ok(()),
         )
@@ -735,6 +737,7 @@ fn verify_rejects_binding_tamper_table_substitution_sidecar_cdc_and_identity_dri
                     expected_kind: Some(BatchKind::Incremental),
                     expected_prior: Some(Some(&base.checkpoint)),
                     expected_plan_digest: None,
+                    source_scope: None,
                 },
                 |_, _, _| Ok(()),
             )
@@ -785,6 +788,7 @@ fn verify_rejects_binding_tamper_table_substitution_sidecar_cdc_and_identity_dri
                     expected_kind: Some(BatchKind::Incremental),
                     expected_prior: Some(Some(&base.checkpoint)),
                     expected_plan_digest: None,
+                    source_scope: None,
                 },
                 |_, _, _| Ok(()),
             )
@@ -817,6 +821,7 @@ fn verify_rejects_binding_tamper_table_substitution_sidecar_cdc_and_identity_dri
                     expected_kind: Some(BatchKind::Baseline),
                     expected_prior: Some(None),
                     expected_plan_digest: None,
+                    source_scope: None,
                 },
                 |_, _, _| Ok(()),
             )
@@ -844,6 +849,7 @@ fn verify_rejects_binding_tamper_table_substitution_sidecar_cdc_and_identity_dri
                     expected_kind: None,
                     expected_prior: None,
                     expected_plan_digest: None,
+                    source_scope: None,
                 },
                 |_, _, _| Ok(()),
             )
@@ -851,4 +857,283 @@ fn verify_rejects_binding_tamper_table_substitution_sidecar_cdc_and_identity_dri
             Some(Failure::Permission)
         );
     }
+}
+
+fn rewrite_manifest_triggers(dir: &Path, core_triggers: usize) {
+    let manifest_path = dir.join(MANIFEST_FILENAME);
+    let plan_path = dir.join(BASELINE_PLAN_FILENAME);
+
+    let mut manifest: SnapshotManifest =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.core_file.stripped_cdc_triggers = core_triggers;
+    let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+    manifest_bytes.push(b'\n');
+    let manifest_sha = snapshot::sha256_bytes(&manifest_bytes);
+    write_private_file(&manifest_path, &manifest_bytes);
+
+    let mut plan: BaselinePlan = serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+    plan.manifest_sha256 = manifest_sha;
+    plan.plan_digest = plan.compute_digest().unwrap();
+    let mut plan_bytes = serde_json::to_vec_pretty(&plan).unwrap();
+    plan_bytes.push(b'\n');
+    write_private_file(&plan_path, &plan_bytes);
+}
+
+#[test]
+fn root_and_subaccount_core_cdc_triggers_require_exact_scope_counts() {
+    use crate::forward::{finalize::SourceScope, host_tables};
+
+    let catalog = Catalog::production().unwrap();
+    let root_expected = expected_core_cdc_triggers(&catalog, true).unwrap();
+    let child_expected = expected_core_cdc_triggers(&catalog, false).unwrap();
+    assert_eq!(root_expected - child_expected, 18);
+
+    // 1. Root workspace (with all 6 host tables) matches exact root_expected.
+    let root = TestDir::new("scope-triggers-root");
+    let ws = root.path().join("ws");
+    create_private_dir(&ws);
+    let workspace_key = test_workspace_key();
+    let binding = test_binding(&workspace_key);
+    let secrets = seed_production_workspace(&ws, &workspace_key, false);
+
+    let root_dest = root.path().join("snap-root");
+    let CaptureOutcome::Captured(root_cap) = capture(
+        &CaptureRequest {
+            workspace_dir: &ws,
+            destination: &root_dest,
+            binding: binding.clone(),
+            prior: None,
+            consume_options: ConsumeOptions::default(),
+            observed_at_ms: Some(1_700_000_000_100),
+        },
+        |_, _, _| Ok(()),
+    )
+    .unwrap() else {
+        panic!("expected root baseline");
+    };
+    assert_eq!(
+        root_cap.manifest.core_file.stripped_cdc_triggers,
+        root_expected
+    );
+    let verified_root = recover_for_scope(
+        &root_dest,
+        binding.clone(),
+        &secrets,
+        BatchKind::Baseline,
+        None,
+        &root_cap.checkpoint,
+        Some(&root_cap.plan.plan_digest),
+        SourceScope::Root,
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    verified_root.close().unwrap();
+
+    // Declaring a Root snapshot as SubAccount fails exact trigger check.
+    assert_eq!(
+        recover_for_scope(
+            &root_dest,
+            binding.clone(),
+            &secrets,
+            BatchKind::Baseline,
+            None,
+            &root_cap.checkpoint,
+            None,
+            SourceScope::SubAccount,
+            |_, _, _| Ok(()),
+        )
+        .err(),
+        Some(Failure::Integrity)
+    );
+
+    // Off-by-one (-1 and +1) on Root trigger count fails Integrity.
+    for bad in [root_expected - 1, root_expected + 1] {
+        rewrite_manifest_triggers(&root_dest, bad);
+        assert_eq!(
+            verify(
+                &VerifyRequest {
+                    snapshot_dir: &root_dest,
+                    binding: binding.clone(),
+                    secrets: &secrets,
+                    expected_checkpoint: Some(&root_cap.checkpoint),
+                    expected_kind: Some(BatchKind::Baseline),
+                    expected_prior: Some(None),
+                    expected_plan_digest: None,
+                    source_scope: Some(SourceScope::Root),
+                },
+                |_, _, _| Ok(()),
+            )
+            .err(),
+            Some(Failure::Integrity)
+        );
+    }
+
+    // 2. Sub-account workspace under account-workspaces/<key> omitting the 6 host tables.
+    let child_root = TestDir::new("scope-triggers-child");
+    let accounts_dir = child_root.path().join("account-workspaces");
+    create_private_dir(&accounts_dir);
+    let child_ws = accounts_dir.join(&workspace_key);
+    create_private_dir(&child_ws);
+    {
+        let core = Connection::open(child_ws.join("core.db")).unwrap();
+        core.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        create_catalog_tables(&core, &catalog, Source::Core);
+        for entry in catalog.entries(Source::Core) {
+            if host_tables::host_only(entry.table) {
+                core.execute_batch(&format!("DROP TABLE {};", quote_ident(entry.table)))
+                    .unwrap();
+            }
+        }
+        core.execute(
+            "INSERT INTO external_identities(id, user_id, protocol, issuer, subject, status, created_at)
+             VALUES('ext-1', 'u-1', 'oidc', ?1, ?2, 'active', 1)",
+            rusqlite::params![ISSUER, SUBJECT],
+        )
+        .unwrap();
+        core.execute(
+            "INSERT INTO identity_provider(id, type, base_url, display_name, external_identity_id, connected, version)
+             VALUES(1, 'oidc', ?1, 'Nex', 'ext-1', 1, 1)",
+            [ISSUER],
+        )
+        .unwrap();
+        install_cdc(&core, Source::Core, &workspace_key, GENERATION);
+        core.execute(
+            "INSERT INTO agent_bootstrap(id, completed_at) VALUES(1, 100)",
+            [],
+        )
+        .unwrap();
+        core.close().unwrap();
+
+        let runtime = Connection::open(child_ws.join("runtime.db")).unwrap();
+        runtime.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+        create_catalog_tables(&runtime, &catalog, Source::Runtime);
+        install_cdc(&runtime, Source::Runtime, &workspace_key, GENERATION);
+        runtime
+            .execute(
+                "INSERT INTO projections(id, entries) VALUES('p-1', '[]')",
+                [],
+            )
+            .unwrap();
+        runtime.close().unwrap();
+    }
+
+    let child_dest = child_root.path().join("snap-child");
+    let CaptureOutcome::Captured(child_cap) = capture(
+        &CaptureRequest {
+            workspace_dir: &child_ws,
+            destination: &child_dest,
+            binding: binding.clone(),
+            prior: None,
+            consume_options: ConsumeOptions::default(),
+            observed_at_ms: Some(1_700_000_000_200),
+        },
+        |_, _, _| Ok(()),
+    )
+    .unwrap() else {
+        panic!("expected child baseline");
+    };
+    assert_eq!(
+        child_cap.manifest.core_file.stripped_cdc_triggers,
+        child_expected
+    );
+
+    // Exact match passes under SubAccount and unscoped verification, fails under Root.
+    let verified_child = recover_for_scope(
+        &child_dest,
+        binding.clone(),
+        &secrets,
+        BatchKind::Baseline,
+        None,
+        &child_cap.checkpoint,
+        Some(&child_cap.plan.plan_digest),
+        SourceScope::SubAccount,
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    verified_child.close().unwrap();
+
+    let verified_unscoped = recover(
+        &child_dest,
+        binding.clone(),
+        &secrets,
+        BatchKind::Baseline,
+        None,
+        &child_cap.checkpoint,
+        Some(&child_cap.plan.plan_digest),
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    verified_unscoped.close().unwrap();
+
+    assert_eq!(
+        recover_for_scope(
+            &child_dest,
+            binding.clone(),
+            &secrets,
+            BatchKind::Baseline,
+            None,
+            &child_cap.checkpoint,
+            None,
+            SourceScope::Root,
+            |_, _, _| Ok(()),
+        )
+        .err(),
+        Some(Failure::Integrity)
+    );
+
+    // Off-by-one (-1 and +1) on SubAccount trigger count fails Integrity.
+    for bad in [child_expected - 1, child_expected + 1] {
+        rewrite_manifest_triggers(&child_dest, bad);
+        assert_eq!(
+            verify(
+                &VerifyRequest {
+                    snapshot_dir: &child_dest,
+                    binding: binding.clone(),
+                    secrets: &secrets,
+                    expected_checkpoint: Some(&child_cap.checkpoint),
+                    expected_kind: Some(BatchKind::Baseline),
+                    expected_prior: Some(None),
+                    expected_plan_digest: None,
+                    source_scope: Some(SourceScope::SubAccount),
+                },
+                |_, _, _| Ok(()),
+            )
+            .err(),
+            Some(Failure::Integrity)
+        );
+    }
+
+    // Restoring child_expected but injecting a row into a synthesized host table fails Integrity.
+    rewrite_manifest_triggers(&child_dest, child_expected);
+    {
+        let core = Connection::open_with_flags(
+            child_dest.join("core.db"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        core.execute(
+            "INSERT INTO deleted_subjects(issuer, subject, deleted_at) VALUES(?1, 'other', 1)",
+            [ISSUER],
+        )
+        .unwrap();
+        core.close().unwrap();
+    }
+    rewrite_manifest_and_plan_for_db(&child_dest, "core.db", |_| {});
+    assert_eq!(
+        verify(
+            &VerifyRequest {
+                snapshot_dir: &child_dest,
+                binding,
+                secrets: &secrets,
+                expected_checkpoint: Some(&child_cap.checkpoint),
+                expected_kind: Some(BatchKind::Baseline),
+                expected_prior: Some(None),
+                expected_plan_digest: None,
+                source_scope: Some(SourceScope::SubAccount),
+            },
+            |_, _, _| Ok(()),
+        )
+        .err(),
+        Some(Failure::Integrity)
+    );
 }

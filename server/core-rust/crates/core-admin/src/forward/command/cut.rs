@@ -283,7 +283,7 @@ pub(super) fn run(action: &str, path: &Path) -> Result<()> {
             .join("keys")
             .join(format!("{}.shadow", b.workspace_key())),
     )?;
-    let verified = baseline::recover(
+    let verified = baseline::recover_for_scope(
         &dir,
         b.shadow.clone(),
         &secrets,
@@ -291,6 +291,7 @@ pub(super) fn run(action: &str, path: &Path) -> Result<()> {
         None,
         &live,
         None,
+        scope,
         |_, _, _| verify_marker(&workspace, b),
     )?;
     let digest = verified.plan_digest().to_owned();

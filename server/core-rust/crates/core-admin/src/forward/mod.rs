@@ -19,6 +19,7 @@ mod shadow;
 mod target;
 pub mod unified_cutover;
 pub(crate) use command::COMMAND;
+pub(crate) use finalize::SourceScope;
 pub mod progress;
 pub mod reader;
 pub mod snapshot;
