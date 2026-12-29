@@ -199,12 +199,15 @@ impl PgWrite {
                 && self.cli_policy(&t.key).await?["decide"] == true
                 && self.cli_policy(&t.key).await?["triage"] == true
             {
-                sqlx::query("INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at)
+                let created = sqlx::query("INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at)
                     SELECT app.current_wid(),$1,$2,'question','nexbot:triage',$3,$4,'pending',$5,$6
                     WHERE EXISTS(SELECT FROM app.cli_agent_supervision_actions WHERE wid=app.current_wid() AND id=$1 AND status='pending')
                     ON CONFLICT DO NOTHING")
                     .bind(&t.source).bind(&t.key).bind(c.encrypt_json(&json!({"summary":v["summary"]}))?).bind(c.encrypt_json(&json!({"questions":questions}))?)
                     .bind(now).bind(now+86400000).execute(self.connection()).await.map_err(db_error)?;
+                if created.rows_affected() == 1 {
+                    self.notify_on_commit(crate::postgres::topics::CLI_REQUESTS);
+                }
             }
         }
         let status = match result {

@@ -51,6 +51,9 @@ impl PgWrite {
 
                 let created=sqlx::query("INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,options_json,status,created_at,expires_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,'pending',$7,$8) ON CONFLICT DO NOTHING")
  .bind(id).bind(key).bind(field(v,"kind")?).bind(field(v,"tool")?).bind(cipher.encrypt_json(&json!({"summary":field(v,"summary")?}))?).bind(cipher.encrypt_json(&extra)?).bind(now).bind(expires).execute(self.connection()).await.map_err(db_error)?;
+                if created.rows_affected() == 1 {
+                    self.notify_on_commit(crate::postgres::topics::CLI_REQUESTS);
+                }
                 return Ok((created.rows_affected() == 1).then_some(expires));
             }
             "cli.turns" => {

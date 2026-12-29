@@ -230,6 +230,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Edge,
     schedule: jobs::Schedule::Every(std::time::Duration::from_secs(15)),
     stop: jobs::Stop::Cancel,
+    wake_topics: &[],
     run: |run| {
         Box::pin(async move {
             let store = run.state.store()?;
@@ -336,6 +337,7 @@ jobs::Job {
     owner: jobs::Owner::Edge,
     schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Cancel,
+    wake_topics: &["wecom.legacy_bridge", core_store::postgres::topics::WECOM],
     run: |run| Box::pin(bridge::run_bridge_tick(run)),
 }];
 

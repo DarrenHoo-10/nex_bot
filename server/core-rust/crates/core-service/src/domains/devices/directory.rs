@@ -43,6 +43,7 @@ pub(super) const JOB: jobs::Job = jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+    wake_topics: &["devices.directory", core_store::postgres::topics::OUTBOX],
     run: |run| {
         Box::pin(async move {
             let g = run.state.service::<Gateway>()?;

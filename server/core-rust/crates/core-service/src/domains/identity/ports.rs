@@ -253,6 +253,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Cancel,
+    wake_topics: &["identity.callbacks"],
     run: |run| {
         Box::pin(async move {
             let store = run.state.store()?;

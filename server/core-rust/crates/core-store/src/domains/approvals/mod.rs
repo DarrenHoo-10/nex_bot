@@ -168,6 +168,7 @@ impl PgWrite {
             .bind(wid).bind(&id).bind(call).bind(hash).bind(policy).bind(now).bind(now+86400000).execute(self.connection()).await.map_err(db_error)?;
         self.notify_on_commit("approvals.expire");
         self.notify_on_commit("feishu.approvals");
+        self.notify_on_commit(crate::postgres::topics::WECOM);
         Ok(id)
     }
     pub async fn decide_approval(

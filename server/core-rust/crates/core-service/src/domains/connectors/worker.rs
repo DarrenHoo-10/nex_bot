@@ -8,6 +8,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &[TICK],
         run: |run| {
             Box::pin(async move {
                 let port = run.state.service::<Connectors>()?;
@@ -26,6 +27,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[WORK, core_store::postgres::topics::OUTBOX],
         run: |run| {
             Box::pin(async move {
                 if run.stop.is_cancelled() {

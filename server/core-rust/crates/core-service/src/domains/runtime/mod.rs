@@ -809,15 +809,17 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: DISPATCH,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[DISPATCH],
         run: |job| Box::pin(dispatch(job, false)),
     },
     jobs::Job {
         name: MAINTAIN,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[MAINTAIN],
         run: |job| Box::pin(dispatch(job, true)),
     },
     jobs::Job {
@@ -825,6 +827,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[TOOLS, core_store::postgres::topics::OUTBOX],
         run: |job| Box::pin(tools(job)),
     },
     jobs::Job {
@@ -832,6 +835,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["runtime.stop"],
         run: |job| {
             Box::pin(async move {
                 let driver = Driver::new(job).await?;
@@ -854,6 +858,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["runtime.prune"],
         run: |job| {
             Box::pin(async move {
                 let driver = Driver::new(job).await?;
@@ -862,6 +867,39 @@ pub const JOBS: &[jobs::Job] = &[
                 tx.commit().await?;
                 let delay = batch_delay(&[batch], Duration::from_secs(60));
                 Ok(Some(Instant::now() + delay))
+            })
+        },
+    },
+    jobs::Job {
+        name: "queue.prune",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::Every(Duration::from_secs(3600)),
+        stop: jobs::Stop::Cancel,
+        wake_topics: &[],
+        run: |job| {
+            Box::pin(async move {
+                if matches!(job.phase, jobs::Phase::Recover) {
+                    return Ok(None);
+                }
+                let store = job.state.store()?;
+                let cutoff_ms = now() - core_store::postgres::DEFAULT_QUEUE_RETENTION_MS;
+                for _ in 0..8 {
+                    if job.stop.is_cancelled() {
+                        break;
+                    }
+                    let mut tx = store.write(&job.context, &job.fence).await?;
+                    let pruned = tx
+                        .prune_terminal_queue_rows(
+                            cutoff_ms,
+                            core_store::postgres::DEFAULT_QUEUE_PRUNE_BATCH,
+                        )
+                        .await?;
+                    tx.commit().await?;
+                    if !pruned.more {
+                        break;
+                    }
+                }
+                Ok(None)
             })
         },
     },

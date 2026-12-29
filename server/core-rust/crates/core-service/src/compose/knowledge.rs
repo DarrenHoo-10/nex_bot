@@ -35,6 +35,7 @@ pub(super) const JOBS: &[Job] = &[Job {
     owner: Owner::Workspace,
     schedule: Schedule::Due,
     stop: Stop::Drain(http::DRAIN_TIMEOUT),
+    wake_topics: &[],
     run: |r| Box::pin(dispatch::pump(r)),
 }];
 

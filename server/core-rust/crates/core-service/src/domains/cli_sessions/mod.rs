@@ -1114,6 +1114,7 @@ macro_rules! worker {
             owner: jobs::Owner::Workspace,
             schedule: jobs::Schedule::Every(Duration::from_secs($seconds)),
             stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+            wake_topics: &[],
             run: |run| {
                 Box::pin(async move {
                     run.state.service::<Hub>()?.tick($kind, &run).await?;
@@ -1143,6 +1144,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(3600)),
         stop: jobs::Stop::Cancel,
+        wake_topics: &[],
         run: |run| {
             Box::pin(async move {
                 loop {
@@ -1162,6 +1164,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(30)),
         stop: jobs::Stop::Cancel,
+        wake_topics: &[core_store::postgres::topics::CLI_REQUESTS],
         run: |run| {
             Box::pin(async move {
                 loop {
@@ -1189,6 +1192,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(1)),
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+        wake_topics: &[core_store::postgres::topics::CLI_QUEUE],
         run: |run| {
             Box::pin(async move {
                 let h = run.state.service::<Hub>()?;

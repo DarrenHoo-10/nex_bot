@@ -296,6 +296,7 @@ impl PgWrite {
  .bind(&id).bind(req.device).bind(&key).bind(req.op).bind(meta.to_string()).bind(req.actor).bind(now).execute(self.connection()).await.map_err(db_error)?;
         sqlx::query("INSERT INTO app.cli_op_receipts(wid,source_key,fingerprint,op_id,socket,deadline) VALUES(app.current_wid(),$1,$2,$3,$4,$5)")
  .bind(req.source).bind(fp).bind(&id).bind(req.socket).bind(now+req.timeout).execute(self.connection()).await.map_err(db_error)?;
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
         if req.op == "stop_session"
             && !req.source.starts_with("switch:")
             && !req.source.starts_with("abandoned:")

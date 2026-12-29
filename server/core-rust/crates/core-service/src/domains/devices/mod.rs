@@ -93,6 +93,7 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Due,
         stop: jobs::Stop::Cancel,
+        wake_topics: &["devices.recover"],
         run: |run| {
             Box::pin(async move {
                 let g = run.state.service::<Gateway>()?;

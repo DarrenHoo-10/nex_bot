@@ -459,6 +459,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
     owner: jobs::Owner::Workspace,
     schedule: jobs::Schedule::Due,
     stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
+    wake_topics: &["cli_environment.receipts"],
     run: |run| {
         Box::pin(async move {
             let svc = run.state.service::<Services>()?;
