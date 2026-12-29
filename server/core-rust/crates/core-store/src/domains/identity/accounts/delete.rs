@@ -90,22 +90,129 @@ impl PgWrite {
         Ok(())
     }
 
-    /// Restore an account to `'active'` after the provider definitively
-    /// rejected deletion (`state='failed'`) AND the W slot has been brought
-    /// back online.
-    pub async fn restore_account_after_rejected_delete(
+    /// Persist a durable retryable restore intent after a rejected or aborted
+    /// deletion whose W slot was already deactivated. `identity.maintenance`
+    /// retries `workspace_admin.activate` until the old PG lease expires and
+    /// restores the route from `'draining'` back to `'active'`.
+    pub async fn queue_account_restore(
         &mut self,
         id: Uuid,
         account_wid: Uuid,
         primary: Uuid,
     ) -> Result<()> {
-        let _edge_wid = self.guard_deletable_account(account_wid, primary)?;
+        let edge_wid = self.guard_deletable_account(account_wid, primary)?;
         let Some(route) = self.locked_account(account_wid).await? else {
             return Ok(());
         };
-        if self.deletion_status(id, account_wid).await? != "failed" {
-            return Err(CoreError::Conflict);
+        if route.state != AccountRouteState::Draining
+            || self
+                .account_subject_deleted(&route.issuer, &route.subject)
+                .await?
+        {
+            return Ok(());
         }
+        self.require_available(account_wid).await?;
+        let at = now();
+        sqlx::query(
+            "INSERT INTO control.identity_effect
+               (wid, id, kind, ref, state, updated_at, due_ms)
+             VALUES ($1, $2, 'account_restore', $3, 'ready', $4, $4)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(edge_wid)
+        .bind(format!("account_restore:{id}"))
+        .bind(account_wid.to_string())
+        .bind(at)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        self.notify_on_commit("identity.maintenance");
+        Ok(())
+    }
+
+    /// Reserve one due account-restore retry for `identity.maintenance`.
+    /// Bumps `due_ms` by 2s while keeping `state='ready'` so a lease-expiry
+    /// wait (~15s) or process crash never leaves the account stuck in draining.
+    pub async fn next_account_restore(&mut self) -> Result<Option<(Uuid, Uuid)>> {
+        let edge_wid = self.unified_wid()?;
+        let at = now();
+        let row: Option<(String, String)> = sqlx::query_as(
+            "WITH picked AS (
+               SELECT id FROM control.identity_effect
+               WHERE wid=$1 AND kind='account_restore' AND state='ready'
+                 AND NOT paused AND due_ms<=$2
+               ORDER BY due_ms, queue_no LIMIT 1 FOR UPDATE SKIP LOCKED
+             )
+             UPDATE control.identity_effect e
+             SET attempts=e.attempts+1, updated_at=$2, due_ms=$2+2000
+             FROM picked
+             WHERE e.wid=$1 AND e.id=picked.id
+             RETURNING e.id, e.ref",
+        )
+        .bind(edge_wid)
+        .bind(at)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((effect_id, target)) = row else {
+            return Ok(None);
+        };
+        let parsed = effect_id
+            .strip_prefix("account_restore:")
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+            .zip(Uuid::parse_str(&target).ok());
+        let Some((id, account_wid)) = parsed else {
+            sqlx::query(
+                "UPDATE control.identity_effect SET paused=true, updated_at=$3
+                 WHERE wid=$1 AND id=$2",
+            )
+            .bind(edge_wid)
+            .bind(&effect_id)
+            .bind(at)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            return Ok(None);
+        };
+        let retire = match self.locked_account(account_wid).await? {
+            None => true,
+            Some(route) => {
+                route.state != AccountRouteState::Draining
+                    || self
+                        .account_subject_deleted(&route.issuer, &route.subject)
+                        .await?
+            }
+        };
+        if retire {
+            sqlx::query(
+                "UPDATE control.identity_effect
+                 SET state='done', resolution='already_settled', updated_at=$3
+                 WHERE wid=$1 AND id=$2 AND kind='account_restore' AND state='ready'",
+            )
+            .bind(edge_wid)
+            .bind(&effect_id)
+            .bind(at)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            return Ok(None);
+        }
+        Ok(Some((id, account_wid)))
+    }
+
+    /// Complete a pending account restore once W has been reactivated: flip
+    /// `account_route` from `'draining'` back to `'active'` and close the
+    /// durable `account_restore` effect.
+    pub async fn complete_account_restore(
+        &mut self,
+        id: Uuid,
+        account_wid: Uuid,
+        primary: Uuid,
+    ) -> Result<()> {
+        let edge_wid = self.guard_deletable_account(account_wid, primary)?;
+        let Some(route) = self.locked_account(account_wid).await? else {
+            return Ok(());
+        };
         self.require_available(account_wid).await?;
         if route.state == AccountRouteState::Draining
             && !self
@@ -115,6 +222,17 @@ impl PgWrite {
             self.set_account_route_state(account_wid, AccountRouteState::Active)
                 .await?;
         }
+        sqlx::query(
+            "UPDATE control.identity_effect
+             SET state='done', resolution='restored', updated_at=$3
+             WHERE wid=$1 AND id=$2 AND kind='account_restore' AND state='ready'",
+        )
+        .bind(edge_wid)
+        .bind(format!("account_restore:{id}"))
+        .bind(now())
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         Ok(())
     }
 
@@ -321,16 +439,18 @@ impl PgWrite {
         .await
         .map_err(db_error)?;
 
-        // Retire any pre-existing ready per-account W change deliveries so
-        // identity.maintenance does not spin forever against a deactivated slot.
+        // Retire any pre-existing ready per-account W change deliveries and
+        // pending restores so identity.maintenance does not spin against a stopped slot.
         sqlx::query(
             "UPDATE control.identity_effect
              SET state='done', resolution='target_deleted', paused=false, updated_at=$3
-             WHERE wid=$1 AND starts_with(id, $2) AND state='ready'",
+             WHERE wid=$1 AND state='ready'
+               AND (starts_with(id, $2) OR (kind='account_restore' AND ref=$4))",
         )
         .bind(edge_wid)
         .bind(format!("account:{account_wid}:"))
         .bind(at)
+        .bind(account_wid.to_string())
         .execute(self.connection())
         .await
         .map_err(db_error)?;
