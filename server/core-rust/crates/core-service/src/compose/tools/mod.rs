@@ -338,6 +338,28 @@ impl Registry {
     }
 }
 impl ToolBindings for Registry {
+    fn model_media<'a>(
+        &'a self,
+        run: &'a core_domain::domains::runtime::Run,
+        reference: &'a str,
+        offset: u64,
+        limit: u32,
+        call: &'a Call,
+    ) -> Pending<'a, (String, bool)> {
+        Box::pin(async move {
+            let svc = self.services.get().ok_or(CoreError::MissingService)?;
+            super::runtime::model_media(svc, run, reference, offset, limit, call).await
+        })
+    }
+
+    fn prompt_devices<'a>(&'a self, tx: &'a mut PgWrite, phone: bool) -> Pending<'a, Vec<Value>> {
+        Box::pin(async move {
+            let Some(devices) = self.devices.get() else {
+                return Ok(Vec::new());
+            };
+            super::runtime::prompt_devices(devices, tx, phone).await
+        })
+    }
     fn queue_approval<'a>(
         &'a self,
         w: &'a Workspace,
