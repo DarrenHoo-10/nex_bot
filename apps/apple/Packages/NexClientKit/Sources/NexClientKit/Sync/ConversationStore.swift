@@ -37,7 +37,12 @@ public final class ConversationStore {
     /// latest page. Older history, read receipts and "back to bottom" are off until ``WorkspaceStore/showLatest(botID:)``
     /// or a sent message ends the view.
     public internal(set) var focusedMessageID: String? {
-        didSet { cachedTimeline = nil }
+        didSet {
+            cachedTimeline = nil
+            if focusedMessageID == nil, oldValue != nil, isActive {
+                triggerMarkReadIfNeeded()
+            }
+        }
     }
     /// Earliest unread message captured when entering this conversation before read receipts advance.
     public private(set) var unreadAnchorID: String?
@@ -71,7 +76,11 @@ public final class ConversationStore {
         !isSending && !isUploadingAttachments && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !readyAttachments.isEmpty)
     }
     /// Set by the UI while this conversation is visible and the window/scene is active; enables read receipts.
-    public var isActive = false { didSet { if isActive && !oldValue { Task { await markReadIfNeeded() } } } }
+    public var isActive = false {
+        didSet {
+            if isActive && !oldValue { triggerMarkReadIfNeeded() }
+        }
+    }
 
     @ObservationIgnored let workspace: WorkspaceStore
     @ObservationIgnored var loadedSync: SyncIdentity?
@@ -542,7 +551,8 @@ public final class ConversationStore {
         let raw = ask?.text ?? override ?? draft
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = trimmed.isEmpty ? "" : (preserveWhitespace ? raw : trimmed)
-        let ids = plain ? [] : readyAttachments.map(\.id)
+        let submittedAttachments = plain ? [] : readyAttachments
+        let ids = submittedAttachments.map(\.id)
         guard (!trimmed.isEmpty || !ids.isEmpty), !isSending, plain || !isUploadingAttachments else { return false }
         if !plain, let job = replyJob { return await reply(to: job, text: text, override: override, submittedDraft: submittedDraft) }
         let receiptKey = ask.map { "ask:\($0.id):\($0.action.rawValue)" } ?? text
@@ -552,8 +562,19 @@ public final class ConversationStore {
         clearUnreadAnchor()
         sendRevision += 1
         isSending = true; sendError = nil; sendStatus = nil
+        let sentAt = workspace.now()
+        let sentAtMs = Int(sentAt.timeIntervalSince1970 * 1000)
+        let previewText: String
         if !text.isEmpty {
-            optimisticMessages.append(OptimisticMessage(id: clientID, text: text, createdAt: Date(), replyJobTitle: nil, sourceKey: "agent-input:\(botID):\(clientID)"))
+            previewText = String(text.prefix(180))
+        } else if !submittedAttachments.isEmpty {
+            previewText = submittedAttachments.allSatisfy(\.isVideo) ? "视频" : "图片"
+        } else {
+            previewText = ""
+        }
+        let previousPreview = previewText.isEmpty ? nil : workspace.applyOptimisticLastMessage(botID: botID, content: previewText, createdAtMs: sentAtMs)
+        if !text.isEmpty {
+            optimisticMessages.append(OptimisticMessage(id: clientID, text: text, createdAt: sentAt, replyJobTitle: nil, sourceKey: "agent-input:\(botID):\(clientID)"))
         }
         do {
             try await workspace.client.sendInput(bot: botID, text: text, clientID: clientID, attachments: ids, ask: ask)
@@ -580,6 +601,9 @@ public final class ConversationStore {
             return true
         } catch {
             optimisticMessages.removeAll { $0.id == clientID }
+            if let previousPreview {
+                workspace.revertOptimisticLastMessage(botID: botID, expectedContent: previewText, expectedCreatedAtMs: sentAtMs, previous: previousPreview)
+            }
             finishSending()
             let reported = workspace.report(error)
             sendStatus = reported.isDeliveryUncertain ? .uncertain(reported.message) : .notSent(reported.message)
@@ -655,16 +679,49 @@ public final class ConversationStore {
         catch { sendError = workspace.report(error).message }
     }
 
-    /// Posts the read position once per new last `seq`, only while ``isActive`` and selected.
-    public func markReadIfNeeded() async {
-        guard isActive, focusedMessageID == nil, workspace.selectedBotID == botID, let through = messages.last?.seq, through > readPosition else { return }
+    struct PendingMarkRead {
+        let through: Int
+        let previousReadPosition: Int
+        let generation: Int
+    }
+
+    /// Synchronously validates read gates, advances `readPosition`, and optimistically updates `workspace` unread state.
+    @discardableResult
+    func beginMarkReadIfNeeded(applyToState: Bool = true) -> PendingMarkRead? {
+        guard isActive, focusedMessageID == nil, workspace.selectedBotID == botID,
+              let through = messages.last?.seq, through > readPosition else { return nil }
+        let previous = readPosition
         readPosition = through
-        let gen = generation
-        do { try await workspace.client.markRead(bot: botID, seq: through) }
+        workspace.recordOptimisticMainRead(
+            botID: botID,
+            through: through,
+            historySeq: workspace.state?.historySeq,
+            messages: messages,
+            applyToState: applyToState
+        )
+        return PendingMarkRead(through: through, previousReadPosition: previous, generation: generation)
+    }
+
+    func finishMarkRead(_ pending: PendingMarkRead) async {
+        do { try await workspace.client.markRead(bot: botID, seq: pending.through) }
         catch {
-            if gen == generation, readPosition == through { readPosition = 0 }
+            if pending.generation == generation, readPosition == pending.through {
+                readPosition = pending.previousReadPosition
+            }
+            workspace.clearOptimisticMainRead(botID: botID, through: pending.through)
             workspace.report(error)
         }
+    }
+
+    func triggerMarkReadIfNeeded() {
+        guard let pending = beginMarkReadIfNeeded() else { return }
+        Task { await finishMarkRead(pending) }
+    }
+
+    /// Posts the read position once per new last `seq`, only while ``isActive`` and selected.
+    public func markReadIfNeeded() async {
+        guard let pending = beginMarkReadIfNeeded() else { return }
+        await finishMarkRead(pending)
     }
 }
 

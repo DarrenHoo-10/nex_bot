@@ -1048,6 +1048,65 @@ final class SyncTests: XCTestCase {
         XCTAssertTrue(conv.optimisticMessages[0].accepted)
     }
 
+    func testMarkReadOptimisticallyClearsMainUnreadAndRestoresOnFailure() async throws {
+        let core = StubCore()
+        nonisolated(unsafe) var failRead = false
+        core.handle { request in
+            switch request.path {
+            case "/api/state":
+                var snapshot = stateJSON(sync: syncJSON(cursor: 3), bots: ["b1"])
+                snapshot["bots"] = [[
+                    "id": "b1",
+                    "name": "助手",
+                    "unread_count": 3,
+                    "topic_unread_count": 1,
+                    "read_seq": 1,
+                ]]
+                snapshot["historySeq"] = 3
+                return .json(snapshot)
+            case "/api/agents/messages":
+                let rows = [1, 2, 3].map { message($0, role: "assistant", content: "消息 \($0)") }
+                return .json(["sync": syncJSON(cursor: 3), "messages": rows, "hasMore": false, "streaming": []])
+            case "/api/agents/read":
+                return failRead ? .json(["error": "read failed"], status: 500) : .json(["ok": true])
+            default:
+                return .json(["ok": true])
+            }
+        }
+        let store = makeStore(core)
+        store.select("b1")
+        let conv = store.conversation(for: "b1")
+        await store.refresh()
+        XCTAssertEqual(store.bot("b1")?.unreadCount, 3)
+        XCTAssertEqual(store.bot("b1")?.readSeq, 1)
+
+        // Becoming active immediately clears main unread optimistically while preserving topic unread.
+        failRead = true
+        conv.isActive = true
+        XCTAssertEqual(store.bot("b1")?.unreadCount, 1)
+        XCTAssertEqual(store.bot("b1")?.readSeq, 3)
+
+        // After the failed read finishes, the next authoritative state refresh restores server counts.
+        try await waitUntil { core.recorded("/api/agents/read").count == 1 }
+        try await Task.sleep(for: .milliseconds(30))
+        conv.isActive = false
+        await store.refresh()
+        XCTAssertEqual(store.bot("b1")?.unreadCount, 3)
+        XCTAssertEqual(store.bot("b1")?.readSeq, 1)
+
+        // Foreground resume retries markReadIfNeeded() even when isActive was already true after a transient failure.
+        conv.isActive = true
+        try await waitUntil { core.recorded("/api/agents/read").count == 2 }
+        try await Task.sleep(for: .milliseconds(30))
+        failRead = false
+        store.start()
+        store.handleForegroundResume(fromBackground: false)
+        XCTAssertEqual(store.bot("b1")?.unreadCount, 1)
+        XCTAssertEqual(store.bot("b1")?.readSeq, 3)
+        try await waitUntil { core.recorded("/api/agents/read").count >= 3 }
+        store.stop()
+    }
+
     func waitUntil(_ condition: @escaping @MainActor () -> Bool) async throws {
         for _ in 0..<200 { if condition() { return }; try await Task.sleep(for: .milliseconds(10)) }
         XCTFail("timeout")

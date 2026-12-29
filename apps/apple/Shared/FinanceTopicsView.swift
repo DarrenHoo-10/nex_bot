@@ -921,9 +921,21 @@ struct FinanceTopicsView: View {
             workspace.rememberTopicMessages(history, botID: botID, topicID: id, generation: feed.sync)
             if scenePhase == .active, let seq = messages.last?.seq, seq > (readSeq[id] ?? 0) {
                 let previous = readSeq[id]
+                let currentTopic = topics.first(where: { $0.id == id })
                 readSeq[id] = seq
+                if let idx = topics.firstIndex(where: { $0.id == id }), topics[idx].readSeq < seq {
+                    var row = topics[idx].row
+                    row["read_seq"] = .number(Double(seq))
+                    row["unread_count"] = .number(0)
+                    topics[idx] = FinanceTopic(row: row)
+                }
+                workspace.recordOptimisticTopicRead(botID: botID, conversationID: id, through: seq, topic: currentTopic)
                 do { try await workspace.client.readTopic(botID: botID, conversationID: id, seq: seq) }
-                catch { if readSeq[id] == seq { readSeq[id] = previous }; throw error }
+                catch {
+                    if readSeq[id] == seq { readSeq[id] = previous }
+                    workspace.clearOptimisticTopicRead(botID: botID, conversationID: id, through: seq)
+                    throw error
+                }
             }
         } catch is CancellationError { return }
         catch { if epoch == generation, id == selected { errorText = error.localizedDescription } }

@@ -147,6 +147,24 @@ struct ConversationView: View {
         } isTargeted: { dropTargeted = $0 }
         // Read receipts: only while this main chat is visible and the window is key.
         .onChange(of: isMainChatActive, initial: true) { conv.isActive = isMainChatActive }
+        .onChange(of: workspace.selectedBotID) { _, selected in
+            if isMainChatActive, selected == botID {
+                conv.isActive = true
+                Task { await conv.markReadIfNeeded() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if isMainChatActive {
+                conv.isActive = true
+                Task { await conv.markReadIfNeeded() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+            if isMainChatActive {
+                conv.isActive = true
+                Task { await conv.markReadIfNeeded() }
+            }
+        }
         .onChange(of: conv.messages.last?.seq) { Task { await conv.markReadIfNeeded() } }
         .onChange(of: memorySignatures, initial: true) { _, new in trackMemory(new) }
         .onDisappear {

@@ -143,6 +143,7 @@ private struct ConnectedWorkspace: View {
 
     private func handleScenePhaseChange(_ previous: ScenePhase, _ next: ScenePhase) {
         if next == .active {
+            workspace.handleForegroundResume(fromBackground: previous == .background)
             RemoteNotifications.shared.handleForegroundResume(fromBackground: previous == .background)
         }
         syncAgentStream(reconnect: previous == .background && next == .active)
