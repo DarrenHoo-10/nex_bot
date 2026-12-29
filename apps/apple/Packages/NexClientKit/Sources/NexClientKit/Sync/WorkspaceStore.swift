@@ -672,8 +672,8 @@ public final class WorkspaceStore {
     func leaveHistory(_ botID: String, reload: Bool = true) -> Bool {
         guard let conv = conversations[botID], conv.focusedMessageID != nil else { return false }
         serial += 1
-        conv.focusedMessageID = nil
         conv.reset()
+        conv.focusedMessageID = nil
         if reload, started, selectedBotID == botID { scheduleRefresh(after: 0) }
         return true
     }

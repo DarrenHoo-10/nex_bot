@@ -39,9 +39,6 @@ public final class ConversationStore {
     public internal(set) var focusedMessageID: String? {
         didSet {
             cachedTimeline = nil
-            if focusedMessageID == nil, oldValue != nil, isActive {
-                triggerMarkReadIfNeeded()
-            }
         }
     }
     /// Earliest unread message captured when entering this conversation before read receipts advance.
