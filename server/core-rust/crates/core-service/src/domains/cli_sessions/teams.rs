@@ -132,7 +132,31 @@ impl Hub {
         let mut devices = vec![];
         let mut sessions = json!({});
         for (device, link) in self.links()?.iter() {
-            devices.push(json!({"id":device,"online":true,"syncing":!link.ready,"generation":link.socket,"engines":link.cap.engines,"accountApi":link.cap.has("accounts")}));
+            let needs_upgrade = !link.cap.has("team") || !link.cap.has("permissions");
+            let name = if link.meta.name.is_empty() {
+                device.as_str()
+            } else {
+                link.meta.name.as_str()
+            };
+            let mut entry = json!({
+                "id": device,
+                "name": name,
+                "platform": link.meta.platform,
+                "status": "online",
+                "online": true,
+                "syncing": !link.ready,
+                "generation": link.socket,
+                "engines": link.cap.engines,
+                "team": link.cap.has("team"),
+                "accountApi": link.cap.has("accountApi") || link.cap.has("accounts"),
+                "catalogs": link.meta.catalogs,
+                "accounts": link.meta.accounts,
+                "accountCatalogs": link.meta.account_catalogs,
+            });
+            if needs_upgrade {
+                entry["needsUpgrade"] = json!(true);
+            }
+            devices.push(entry);
             for (key, s) in &link.sessions {
                 let mut v = s.clone();
                 v["turn"] = json!(link.turns.get(key).copied().unwrap_or(0));
@@ -145,6 +169,238 @@ impl Hub {
             }
         }
         Ok(json!({"devices":devices,"sessions":sessions}))
+    }
+
+    pub(super) async fn refresh_device_meta(&self, d: &str, socket: Uuid) {
+        let Ok(mut read) = self.0.store.read(&self.0.job).await else {
+            return;
+        };
+        let meta = if let Ok(g) = self.gateway() {
+            read.devices(&g.owner, Some(d))
+                .await
+                .ok()
+                .and_then(|mut list| list.pop())
+                .map(|dev| (dev.name, dev.platform))
+        } else {
+            None
+        };
+        let accounts = read.cli_accounts(d).await.ok();
+        drop(read);
+        if let Ok(mut links) = self.links()
+            && let Some(link) = links.get_mut(d).filter(|l| l.socket == socket)
+        {
+            if let Some((name, platform)) = meta {
+                link.meta.name = name;
+                link.meta.platform = platform;
+            }
+            if let Some(rows) = accounts {
+                link.meta.accounts = format_team_accounts(&rows);
+            }
+        }
+    }
+
+    pub(super) fn update_link_accounts(&self, device: &str, rows: &[Value]) {
+        let formatted = format_team_accounts(rows);
+        if let Ok(mut links) = self.links()
+            && let Some(link) = links.get_mut(device)
+        {
+            let ids: std::collections::HashSet<&str> =
+                formatted.iter().filter_map(|a| a["id"].as_str()).collect();
+            link.meta
+                .account_catalogs
+                .retain(|id, _| ids.contains(id.as_str()));
+            link.meta.accounts = formatted;
+        }
+    }
+
+    pub(super) fn cache_model_catalog(
+        &self,
+        device: &str,
+        socket: Uuid,
+        engine: &str,
+        account_id: Option<&str>,
+        result: &Value,
+    ) {
+        if !result.is_object() {
+            return;
+        }
+        if let Ok(mut links) = self.links()
+            && let Some(link) = links.get_mut(device).filter(|l| l.socket == socket)
+        {
+            if let Some(account_id) = account_id {
+                link.meta
+                    .account_catalogs
+                    .insert(account_id.to_owned(), result.clone());
+            } else {
+                link.meta.catalogs.insert(engine.to_owned(), result.clone());
+            }
+        }
+    }
+
+    /// Async enrichment for `cli.team.call` outside any DB write transaction:
+    /// refreshes `name`/`platform`/offline wakeable devices/`accounts` from a
+    /// short read tx, and fetches live `models` catalogs on demand for commands
+    /// that resolve or list models. Never holds `links` across `.await`.
+    pub(crate) async fn enrich_team_snapshot(
+        &self,
+        ctx: &WorkspaceContext,
+        call: &core_wire::domains::teams::TeamCall,
+        facts: &mut core_domain::domains::teams::Snapshot,
+    ) -> Result<()> {
+        let cmd = call.command.as_str();
+        if !matches!(
+            cmd,
+            "devices" | "wake" | "models" | "agents" | "start" | "decide"
+        ) {
+            return Ok(());
+        }
+        let online_ids: Vec<String> = facts
+            .devices
+            .iter()
+            .filter(|d| d["online"] == true)
+            .filter_map(|d| d["id"].as_str().map(str::to_owned))
+            .collect();
+        let need_accounts = matches!(cmd, "models" | "agents" | "start");
+        let (bound_devices, wake_map, accounts_map) = {
+            let mut read = self.0.store.read(ctx).await?;
+            let bound = if let Ok(g) = self.gateway() {
+                read.devices(&g.owner, None).await?
+            } else {
+                Vec::new()
+            };
+            let offline_ids: Vec<String> = bound
+                .iter()
+                .filter(|d| {
+                    d.status == "bound"
+                        && d.platform != "android"
+                        && !online_ids.iter().any(|id| id == &d.id)
+                })
+                .map(|d| d.id.clone())
+                .collect();
+            let wake = if !offline_ids.is_empty()
+                && matches!(cmd, "devices" | "wake" | "start" | "models" | "agents")
+                && let Ok(g) = self.gateway()
+            {
+                g.ports
+                    .wake
+                    .info(&mut read, &offline_ids)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+            let mut accounts_map = HashMap::new();
+            if need_accounts {
+                for dev_id in &online_ids {
+                    if let Ok(rows) = read.cli_accounts(dev_id).await {
+                        accounts_map.insert(dev_id.clone(), format_team_accounts(&rows));
+                    }
+                }
+            }
+            (bound, wake, accounts_map)
+        };
+        let bound_by_id: HashMap<&str, &core_store::domains::devices::Device> = bound_devices
+            .iter()
+            .filter(|d| d.status == "bound")
+            .map(|d| (d.id.as_str(), d))
+            .collect();
+        for d in &mut facts.devices {
+            let Some(dev_id) = d["id"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(row) = bound_by_id.get(dev_id.as_str()) {
+                d["name"] = json!(row.name);
+                d["platform"] = json!(row.platform);
+            }
+            if let Some(accounts) = accounts_map.get(&dev_id) {
+                d["accounts"] = json!(accounts);
+            }
+        }
+        if let Ok(mut links) = self.links() {
+            for (dev_id, link) in links.iter_mut() {
+                if let Some(row) = bound_by_id.get(dev_id.as_str()) {
+                    link.meta.name = row.name.clone();
+                    link.meta.platform = row.platform.clone();
+                }
+                if let Some(accounts) = accounts_map.get(dev_id) {
+                    link.meta.accounts = accounts.clone();
+                }
+            }
+        }
+        if matches!(cmd, "devices" | "wake" | "start" | "models" | "agents") {
+            for dev in bound_devices
+                .iter()
+                .filter(|d| d.status == "bound" && d.platform != "android")
+            {
+                if facts.devices.iter().any(|d| d["id"] == dev.id) {
+                    continue;
+                }
+                let wake = wake_map.get(&dev.id);
+                let wakeable = wake.is_some_and(|w| w.wakeable);
+                let mut row = json!({
+                    "id": dev.id,
+                    "name": dev.name,
+                    "platform": dev.platform,
+                    "status": if wakeable { "sleeping" } else { "offline" },
+                    "online": false,
+                    "syncing": false,
+                    "wakeable": wakeable,
+                    "engines": [],
+                });
+                if let Some(w) = wake {
+                    row["wakeState"] = json!(w.wake_state);
+                }
+                facts.devices.push(row);
+            }
+        }
+        let targets = model_fetch_targets(cmd, &call.args, facts);
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let fetches = targets
+            .into_iter()
+            .map(|(dev_id, engine, account_id)| async move {
+                let link_info = self.links().ok().and_then(|links| {
+                    let l = links.get(&dev_id)?;
+                    (l.ready && l.cap.has("models") && l.cap.engines.iter().any(|e| e == &engine))
+                        .then_some((l.socket, l.cap.has("accounts")))
+                });
+                let (socket, has_accounts) = link_info?;
+                let mut args = json!({"engine": engine});
+                if has_accounts && let Some(ref acc) = account_id {
+                    args["accountId"] = json!(acc);
+                }
+                let query_call = Call {
+                    cancel: self.0.store.revoked(),
+                    deadline: Instant::now() + Duration::from_secs(10),
+                };
+                let catalog = self
+                    .query_op(&dev_id, socket, "models", args, &query_call)
+                    .await
+                    .ok()?;
+                Some((dev_id, engine, account_id, catalog))
+            });
+        for item in futures_util::future::join_all(fetches)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            let (dev_id, engine, account_id, catalog) = item;
+            if let Some(d) = facts.devices.iter_mut().find(|d| d["id"] == dev_id) {
+                if let Some(acc) = account_id {
+                    if !d["accountCatalogs"].is_object() {
+                        d["accountCatalogs"] = json!({});
+                    }
+                    d["accountCatalogs"][acc] = catalog;
+                } else {
+                    if !d["catalogs"].is_object() {
+                        d["catalogs"] = json!({});
+                    }
+                    d["catalogs"][engine] = catalog;
+                }
+            }
+        }
+        Ok(())
     }
     pub(super) fn team_caller(
         &self,
@@ -495,4 +751,241 @@ impl Hub {
         }
         Ok(result)
     }
+}
+
+fn format_team_accounts(rows: &[Value]) -> Vec<Value> {
+    rows.iter()
+        .map(|row| {
+            let mut out = json!({
+                "id": row["id"],
+                "engine": row["engine"],
+                "name": row["name"],
+                "isDefault": row["isDefault"] == true,
+                "team": row["team"] == true,
+            });
+            if let Some(status) = row["status"].as_str() {
+                out["status"] = json!(status);
+            }
+            if let Some(api) = row.get("api").and_then(Value::as_object) {
+                if let Some(host) = api
+                    .get("baseUrl")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| reqwest::Url::parse(raw).ok())
+                    .and_then(|url| {
+                        let host = url.host_str()?;
+                        if host.is_empty() {
+                            return None;
+                        }
+                        Some(match url.port() {
+                            Some(port) => format!("{host}:{port}"),
+                            None => host.to_owned(),
+                        })
+                    })
+                {
+                    out["apiHost"] = json!(host);
+                }
+                if let Some(model) = api
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty())
+                {
+                    out["model"] = json!(model);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+fn resolve_online_device<'a>(
+    facts: &'a core_domain::domains::teams::Snapshot,
+    selector: Option<&Value>,
+) -> Option<&'a Value> {
+    let eligible =
+        |d: &&Value| d["online"] == true && d["syncing"] != true && d["needsUpgrade"] != true;
+    let Some(arg) = selector else {
+        return facts
+            .devices
+            .iter()
+            .find(|d| d["id"] == facts.device && eligible(d));
+    };
+    let value = arg.as_str()?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let chosen = if let Some(d) = facts.devices.iter().find(|d| d["id"] == value) {
+        d
+    } else {
+        let lower = value.to_lowercase();
+        let mut matches = facts.devices.iter().filter(|d| {
+            d["name"]
+                .as_str()
+                .is_some_and(|n| n.trim().to_lowercase() == lower)
+        });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        first
+    };
+    eligible(&chosen).then_some(chosen)
+}
+
+fn resolve_team_account_id(device: &Value, engine: &str, wanted: &str) -> Option<String> {
+    let wanted = wanted.trim();
+    if wanted.is_empty() || device["accountApi"] != true {
+        return None;
+    }
+    let all = device["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["engine"] == engine);
+    let lower = wanted.to_lowercase();
+    let item = all.clone().find(|a| a["id"] == wanted).or_else(|| {
+        all.filter(|a| {
+            a["name"]
+                .as_str()
+                .is_some_and(|n| n.to_lowercase() == lower)
+        })
+        .min_by_key(|a| !(a["team"] == true || a["isDefault"] == true))
+    })?;
+    (item["team"] == true || item["isDefault"] == true)
+        .then(|| item["id"].as_str().map(str::to_owned))
+        .flatten()
+}
+
+fn model_fetch_targets(
+    cmd: &str,
+    args: &Value,
+    facts: &core_domain::domains::teams::Snapshot,
+) -> Vec<(String, String, Option<String>)> {
+    let team_engines = core_domain::domains::teams::ENGINES;
+    let mut targets: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut push_target = |d: &Value, engine: &str, account: Option<String>| {
+        if !team_engines.contains(&engine) {
+            return;
+        }
+        let Some(dev_id) = d["id"].as_str() else {
+            return;
+        };
+        let has_engine = d["engines"]
+            .as_array()
+            .is_some_and(|es| es.iter().any(|e| e == engine));
+        if !has_engine {
+            return;
+        }
+        let key = (dev_id.to_owned(), engine.to_owned(), account);
+        if !targets.contains(&key) {
+            targets.push(key);
+        }
+    };
+    let engine_arg = args
+        .get("agent")
+        .or_else(|| args.get("engine"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let account_arg = args
+        .get("account")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    match cmd {
+        "models" => {
+            let Some(d) = resolve_online_device(facts, args.get("device")) else {
+                return targets;
+            };
+            if let Some(ref engine) = engine_arg {
+                let acc = resolve_team_account_id(d, engine, account_arg);
+                if !account_arg.is_empty() && acc.is_none() {
+                    return targets;
+                }
+                push_target(d, engine, acc);
+            } else if let Some(engines) = d["engines"].as_array() {
+                for engine in engines.iter().filter_map(Value::as_str) {
+                    push_target(d, engine, None);
+                }
+            }
+        }
+        "agents" => {
+            let Some(d) = resolve_online_device(facts, args.get("device")) else {
+                return targets;
+            };
+            if let Some(engines) = d["engines"].as_array() {
+                for engine in engines.iter().filter_map(Value::as_str) {
+                    push_target(d, engine, None);
+                }
+            }
+        }
+        "start" => {
+            let need_model = args
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let need_review = args
+                .get("reviewModel")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !need_model && !need_review {
+                return targets;
+            }
+            let review_engine = args
+                .get("review")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+            let by_worker = args.get("device").is_none()
+                && args
+                    .get("in")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| !m.is_empty() && !matches!(m, "here" | "worktree"));
+            let candidates: Vec<&Value> = if by_worker {
+                facts
+                    .devices
+                    .iter()
+                    .filter(|d| {
+                        d["online"] == true && d["syncing"] != true && d["needsUpgrade"] != true
+                    })
+                    .collect()
+            } else {
+                resolve_online_device(facts, args.get("device"))
+                    .into_iter()
+                    .collect()
+            };
+            for d in candidates {
+                if need_model && let Some(ref engine) = engine_arg {
+                    let acc = resolve_team_account_id(d, engine, account_arg);
+                    if account_arg.is_empty() || acc.is_some() {
+                        push_target(d, engine, acc);
+                    }
+                }
+                if need_review && let Some(ref engine) = review_engine {
+                    push_target(d, engine, None);
+                }
+            }
+        }
+        "decide" => {
+            let need_review = args["decision"] == "extend"
+                && args
+                    .get("reviewModel")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+            if need_review
+                && let Some(engine) = args
+                    .get("review")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+            {
+                for d in facts.devices.iter().filter(|d| {
+                    d["online"] == true && d["syncing"] != true && d["needsUpgrade"] != true
+                }) {
+                    push_target(d, &engine, None);
+                }
+            }
+        }
+        _ => {}
+    }
+    targets
 }

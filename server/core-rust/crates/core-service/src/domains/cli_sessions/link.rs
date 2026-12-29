@@ -160,6 +160,7 @@ impl Cli for Hub {
             installed: false,
             ready: false,
             cap,
+            meta: DeviceMeta::default(),
             tx,
             sessions: HashMap::new(),
             generations: HashMap::new(),
@@ -280,6 +281,7 @@ impl Hub {
         } else {
             return Ok(());
         }
+        self.refresh_device_meta(d, socket).await;
         if let Ok(devices) = self.devices(job).await {
             self.emit(json!({"type":"list.delta","upserts":[],"removes":[],"devices":devices}));
         }
@@ -497,10 +499,9 @@ impl Hub {
                     self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 }
                 if self.current(d, socket) {
-                    let mut delta = json!({"type":"list.delta","upserts":upserts,"removes":removes});
-                    if initial
-                        && let Ok(devices) = self.devices(job).await
-                    {
+                    let mut delta =
+                        json!({"type":"list.delta","upserts":upserts,"removes":removes});
+                    if initial && let Ok(devices) = self.devices(job).await {
                         delta["devices"] = json!(devices);
                     }
                     self.emit(delta);
@@ -1117,6 +1118,7 @@ impl Hub {
         tx.commit().await.unwrap();
         let mut link=Link{socket,round:None,installed:true,ready:true,
           cap:CliAgentsCapability::parse(&json!({"version":1,"terminal":{"name":"herdr-core","version":"1","ready":true},"engines":["codex"]})).unwrap(),
+          meta:DeviceMeta::default(),
           tx:mpsc::channel(1).0,sessions:HashMap::new(),generations:HashMap::new(),review_generations:HashMap::new(),turns:HashMap::new()};
         let key = "d:codex:desk";
         link.observe(key, &session);

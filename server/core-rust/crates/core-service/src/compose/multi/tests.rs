@@ -379,3 +379,272 @@ async fn supervisor_failure_closes_only_its_own_slot_and_root_drains_the_rest() 
     assert!(other.is_cancelled());
     assert!(h.slots.read().await.is_empty());
 }
+
+fn make_private_dir(path: &std::path::Path) {
+    std::fs::create_dir_all(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+fn write_private_file(path: &std::path::Path, content: &[u8]) {
+    std::fs::write(path, content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+#[test]
+fn validate_shared_workspace_url_accepts_valid_and_rejects_unsafe_urls() {
+    for good in [
+        "postgres://nex_shared:secret@127.0.0.1:5432/nexbot_shared",
+        "postgresql://nex_runtime:pw@[::1]:56435/shared_main",
+        "postgres://shared_app:pw@127.0.0.1:5432/shared-db_01",
+    ] {
+        assert!(
+            admission::validate_shared_workspace_url(good, false).is_ok(),
+            "{good}"
+        );
+        assert!(
+            admission::validate_shared_workspace_url(good, true).is_err(),
+            "pg_env must reject {good}"
+        );
+    }
+    for bad in [
+        "postgres://nex_edge:secret@127.0.0.1:5432/nexbot_shared",
+        "postgres://postgres:secret@127.0.0.1:5432/nexbot_shared",
+        "postgres://ws_import:secret@127.0.0.1:5432/nexbot_shared",
+        "postgres://ws_shadow:secret@127.0.0.1:5432/nexbot_shared",
+        "postgres://ws_admin:secret@127.0.0.1:5432/nexbot_shared",
+        "postgres://nex_shared:secret@192.0.2.1:5432/nexbot_shared",
+        "postgres://nex_shared:secret@localhost:5432/nexbot_shared",
+        "postgres://nex_shared:secret@127.0.0.1:0/nexbot_shared",
+        "postgres://nex_shared:secret@127.0.0.1/nexbot_shared",
+        "postgres://nex_shared:secret@127.0.0.1:5432/nexbot_shared?sslmode=disable",
+        "postgres://nex_shared:secret@127.0.0.1:5432/nexbot_shared#frag",
+        "postgres://nex_shared@127.0.0.1:5432/nexbot_shared",
+        "postgres://:secret@127.0.0.1:5432/nexbot_shared",
+        "http://nex_shared:secret@127.0.0.1:5432/nexbot_shared",
+        "postgres://nex_shared:secret@127.0.0.1:5432/",
+        "postgres://nex_shared:secret@127.0.0.1:5432/a/b",
+        "postgres://nex_shared:secret@127.0.0.1:5432/nexbot_shared\n",
+    ] {
+        assert!(
+            admission::validate_shared_workspace_url(bad, false).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn multi_settings_parses_shared_pool_and_state_file_and_rejects_invalid_values() {
+    let base = std::env::temp_dir().join(format!("multi-cfg-{}", Uuid::new_v4()));
+    let workspaces = base.join("workspaces");
+    make_private_dir(&base);
+    make_private_dir(&workspaces);
+    for (name, byte) in [
+        ("g_to_w", 11u8),
+        ("w_to_g", 12u8),
+        ("bridge", 13u8),
+        ("admin_key", 14u8),
+    ] {
+        write_private_file(&base.join(name), &[byte; 32]);
+    }
+    let shared_url = base.join("shared_database_url");
+    write_private_file(
+        &shared_url,
+        b"postgres://nex_shared:secret@127.0.0.1:5432/nexbot_shared\n",
+    );
+    let state_file = base.join("state.json");
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    write_private_file(
+        &state_file,
+        serde_json::json!({"workspaces":[{"wid":a,"epoch":3},{"wid":b,"epoch":1}]})
+            .to_string()
+            .as_bytes(),
+    );
+
+    let cfg_path = base.join("multi.json");
+    let base_cfg = || {
+        serde_json::json!({
+            "listen": "127.0.0.1:26201",
+            "admin_listen": "127.0.0.1:26202",
+            "edge_internal": "127.0.0.1:26203",
+            "core_id": "public-core",
+            "origin": "https://bot.nexorai.com.cn",
+            "g_to_w": base.join("g_to_w"),
+            "w_to_g": base.join("w_to_g"),
+            "bridge": base.join("bridge"),
+            "admin_key": base.join("admin_key"),
+            "workspaces_dir": workspaces,
+            "workspaces": [{"wid": a, "epoch": 1}],
+        })
+    };
+
+    // Legacy config without new optional fields still loads.
+    write_private_file(&cfg_path, base_cfg().to_string().as_bytes());
+    let (legacy_cfg, _) = config::load(&cfg_path).unwrap();
+    assert!(legacy_cfg.shared_database_url.is_none());
+    assert!(legacy_cfg.shared_pool_max_connections.is_none());
+    assert!(legacy_cfg.shared_pool_idle_timeout_secs.is_none());
+    assert!(legacy_cfg.state_file.is_none());
+
+    // Valid shared pool + state_file merges higher epoch from state_file.
+    let mut full = base_cfg();
+    full["shared_database_url"] = serde_json::json!(shared_url);
+    full["shared_pool_max_connections"] = serde_json::json!(16);
+    full["shared_pool_idle_timeout_secs"] = serde_json::json!(120);
+    full["state_file"] = serde_json::json!(state_file);
+    write_private_file(&cfg_path, full.to_string().as_bytes());
+    let (parsed, _) = config::load(&cfg_path).unwrap();
+    assert_eq!(
+        parsed.shared_database_url.as_deref(),
+        Some(shared_url.as_path())
+    );
+    assert_eq!(parsed.shared_pool_max_connections, Some(16));
+    assert_eq!(parsed.shared_pool_idle_timeout_secs, Some(120));
+    assert_eq!(parsed.state_file.as_deref(), Some(state_file.as_path()));
+    assert_eq!(
+        parsed.workspaces,
+        vec![
+            config::Entry { wid: a, epoch: 3 },
+            config::Entry { wid: b, epoch: 1 },
+        ]
+    );
+
+    // Reject out-of-range pool settings and unknown fields.
+    for (field, bad) in [
+        ("shared_pool_max_connections", serde_json::json!(0)),
+        ("shared_pool_max_connections", serde_json::json!(65)),
+        ("shared_pool_idle_timeout_secs", serde_json::json!(0)),
+        ("shared_pool_idle_timeout_secs", serde_json::json!(3601)),
+        ("unexpected_field", serde_json::json!(true)),
+    ] {
+        let mut invalid = full.clone();
+        invalid[field] = bad;
+        write_private_file(&cfg_path, invalid.to_string().as_bytes());
+        assert!(config::load(&cfg_path).is_err(), "{field}");
+    }
+
+    // Reject unsafe shared_database_url content.
+    let bad_url = base.join("bad_shared_url");
+    write_private_file(
+        &bad_url,
+        b"postgres://nex_edge:secret@127.0.0.1:5432/nexbot_shared\n",
+    );
+    let mut invalid = full.clone();
+    invalid["shared_database_url"] = serde_json::json!(bad_url);
+    write_private_file(&cfg_path, invalid.to_string().as_bytes());
+    assert!(config::load(&cfg_path).is_err());
+
+    // Reject malformed state_file entry (epoch == 0).
+    let bad_state = base.join("bad_state.json");
+    write_private_file(
+        &bad_state,
+        serde_json::json!({"workspaces":[{"wid":a,"epoch":0}]})
+            .to_string()
+            .as_bytes(),
+    );
+    let mut invalid = full;
+    invalid["state_file"] = serde_json::json!(bad_state);
+    write_private_file(&cfg_path, invalid.to_string().as_bytes());
+    assert!(config::load(&cfg_path).is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn state_file_persists_hot_activations_merges_higher_epoch_and_removes_on_deactivate() {
+    let base = std::env::temp_dir().join(format!("multi-state-{}", Uuid::new_v4()));
+    make_private_dir(&base);
+    let state_file = base.join("state.json");
+    assert!(config::load_state_file(&state_file).unwrap().is_empty());
+
+    let [a, b, c] = std::array::from_fn(|_| Uuid::new_v4());
+    let h1 = MultiWorkspaceHost::new_with_state(
+        Arc::new(Fixture::default()),
+        key(1),
+        key(2),
+        key(3),
+        Some((state_file.clone(), Vec::new())),
+    )
+    .unwrap();
+    assert_eq!(change(&h1, a, 1, "activate").await, 200);
+    assert_eq!(change(&h1, b, 2, "activate").await, 200);
+
+    let persisted = config::load_state_file(&state_file).unwrap();
+    assert_eq!(persisted.len(), 2);
+    assert!(persisted.contains(&config::Entry { wid: a, epoch: 1 }));
+    assert!(persisted.contains(&config::Entry { wid: b, epoch: 2 }));
+    // Ensure atomic write leaves no temporary files behind.
+    let leftovers: Vec<_> = std::fs::read_dir(&base)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(leftovers.is_empty());
+
+    // Shutdown preserves state_file for restart recovery.
+    h1.stop().await;
+    let after_stop = config::load_state_file(&state_file).unwrap();
+    assert_eq!(after_stop, persisted);
+
+    // Restart merge picks the larger epoch per wid from either source.
+    let merged_cfg_higher = config::merge_workspaces(
+        &[
+            config::Entry { wid: a, epoch: 3 },
+            config::Entry { wid: c, epoch: 1 },
+        ],
+        &after_stop,
+    );
+    assert_eq!(
+        merged_cfg_higher,
+        vec![
+            config::Entry { wid: a, epoch: 3 },
+            config::Entry { wid: c, epoch: 1 },
+            config::Entry { wid: b, epoch: 2 },
+        ]
+    );
+    let merged_state_higher = config::merge_workspaces(
+        &[
+            config::Entry { wid: b, epoch: 1 },
+            config::Entry { wid: c, epoch: 1 },
+        ],
+        &after_stop,
+    );
+    assert_eq!(
+        merged_state_higher,
+        vec![
+            config::Entry { wid: b, epoch: 2 },
+            config::Entry { wid: c, epoch: 1 },
+            config::Entry { wid: a, epoch: 1 },
+        ]
+    );
+
+    // Second host boots with persisted state, activates merged entries, then deactivates `b`.
+    let h2 = MultiWorkspaceHost::new_with_state(
+        Arc::new(Fixture::default()),
+        key(1),
+        key(2),
+        key(3),
+        Some((state_file.clone(), after_stop)),
+    )
+    .unwrap();
+    for entry in merged_cfg_higher {
+        assert_eq!(h2.activate(entry).await, Ok(()));
+    }
+    assert_eq!(change(&h2, b, 2, "deactivate").await, 200);
+    let final_persisted = config::load_state_file(&state_file).unwrap();
+    assert_eq!(final_persisted.len(), 2);
+    assert!(final_persisted.contains(&config::Entry { wid: a, epoch: 3 }));
+    assert!(final_persisted.contains(&config::Entry { wid: c, epoch: 1 }));
+    assert!(!final_persisted.iter().any(|e| e.wid == b));
+    h2.stop().await;
+
+    let _ = std::fs::remove_dir_all(&base);
+}

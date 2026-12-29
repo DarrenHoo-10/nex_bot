@@ -178,6 +178,44 @@ pub fn validate_forward_edge_ports(
     Ok(())
 }
 
+pub(super) fn has_pg_env() -> bool {
+    std::env::vars_os().any(|(name, _)| {
+        name.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("PG")
+    })
+}
+
+pub(super) fn validate_shared_workspace_url(raw: &str, pg_env: bool) -> Result<()> {
+    let url = reqwest::Url::parse(raw).map_err(|_| CoreError::Invalid)?;
+    let db = url.path().strip_prefix('/').ok_or(CoreError::Invalid)?;
+    let user = url.username();
+    if pg_env
+        || !matches!(url.scheme(), "postgres" | "postgresql")
+        || !url.host_str().is_some_and(loopback)
+        || url.port().is_none_or(|p| p == 0)
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || raw.chars().any(|c| c.is_control() || c == '\\')
+        || !raw.ends_with(url.path())
+        || db.is_empty()
+        || db.len() > 63
+        || !db
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || user.is_empty()
+        || url.password().is_none_or(str::is_empty)
+        || user == "postgres"
+        || user == "nex_edge"
+        || user.ends_with("_import")
+        || user.ends_with("_shadow")
+        || user.ends_with("_admin")
+    {
+        return Err(CoreError::Invalid);
+    }
+    Ok(())
+}
+
 fn validate_forward_url(raw: &str, pg_env: bool, cut_id: Uuid, process: Process) -> Result<()> {
     let url = reqwest::Url::parse(raw).map_err(|_| CoreError::Invalid)?;
     let db = url.path().strip_prefix('/').ok_or(CoreError::Invalid)?;
@@ -689,6 +727,56 @@ async fn check_forward_role(
                 return Err(CoreError::Forbidden);
             }
         }
+    }
+    tx.rollback().await.map_err(|_| CoreError::Internal)
+}
+
+pub(super) async fn check_shared_workspace_role(pool: &PgPool, permit: &Permit) -> Result<()> {
+    let mut tx = pool.begin().await.map_err(|_| CoreError::Busy)?;
+    sqlx::query("SET TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| CoreError::Internal)?;
+    let base_ok: bool = sqlx::query_scalar(
+        "SELECT current_user=session_user
+          AND NOT pg_is_in_recovery()
+          AND EXISTS(SELECT FROM pg_catalog.pg_roles r WHERE r.rolname=current_user AND NOT r.rolsuper AND NOT r.rolbypassrls)
+          AND control.allowed($1,ARRAY['runtime'::text])
+          AND NOT control.allowed($1,ARRAY['edge'::text])
+          AND NOT control.import_open($1)
+          AND NOT (CASE WHEN to_regclass('control.signup_slot') IS NOT NULL
+                   THEN has_table_privilege(current_user,to_regclass('control.signup_slot'),'SELECT')
+                   ELSE false END)
+          AND NOT (CASE WHEN to_regclass('control.forward_stream') IS NOT NULL
+                   THEN has_table_privilege(current_user,to_regclass('control.forward_stream'),'SELECT')
+                   ELSE false END)",
+    )
+    .bind(permit.wid)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| CoreError::Forbidden)?;
+    if !base_ok {
+        return Err(CoreError::Forbidden);
+    }
+    sqlx::query("SELECT set_config('app.wid',$1,true)")
+        .bind(permit.wid.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| CoreError::Internal)?;
+    let ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM app.sync_head WHERE wid=$1)
+          AND (SELECT count(*) FROM app.users WHERE wid=$1)=1
+          AND EXISTS(SELECT FROM app.users WHERE wid=$1 AND id='local-owner' AND status='active')
+          AND EXISTS(SELECT FROM app.memberships WHERE wid=$1 AND workspace_id='personal' AND user_id='local-owner' AND status='active')
+          AND NOT EXISTS(SELECT FROM app.feishu_shared_apps WHERE wid=$1)
+          AND NOT EXISTS(SELECT FROM app.stock_finance_bindings WHERE wid=$1)",
+    )
+    .bind(permit.wid)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| CoreError::Forbidden)?;
+    if !ok {
+        return Err(CoreError::Forbidden);
     }
     tx.rollback().await.map_err(|_| CoreError::Internal)
 }
