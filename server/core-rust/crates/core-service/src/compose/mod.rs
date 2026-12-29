@@ -1,4 +1,4 @@
-//! One workspace per process. There is no default account or implicit job grant.
+//! One isolated application per workspace. No default account or implicit job grant.
 mod adapters;
 mod attachments;
 mod auto_approval;
@@ -6,6 +6,7 @@ mod channels;
 mod connectors;
 #[cfg(test)]
 mod legacy_approval_tests;
+mod multi;
 pub use channels::{ChannelKeys, Shared};
 pub mod admission;
 mod knowledge;
@@ -677,6 +678,9 @@ pub async fn start() -> io::Result<()> {
     }
     if !cfg!(any(feature = "local-compose", feature = "account-canary")) {
         return Err(io::Error::other("controller admission is not configured"));
+    }
+    if let Some(path) = std::env::var_os("CORE_SERVICE_MULTI_CONFIG") {
+        return multi::start(path.into()).await;
     }
     let invalid = || io::Error::other("invalid workspace startup configuration");
     let mode = core_domain::site::account::route_mode().map_err(|_| invalid())?;

@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::sync::Mutex;
 
 mod clients;
-const PATH: &str = "/internal/compose/identity";
+pub(super) const PATH: &str = "/internal/compose/identity";
 struct Channel {
     app: http::AppState,
     job: WorkspaceContext,
