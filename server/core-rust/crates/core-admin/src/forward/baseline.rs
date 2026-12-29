@@ -96,6 +96,7 @@ pub(crate) fn map_reader_error(err: ReaderError) -> Failure {
 /// Maps a `catalog::CatalogError` to the shared `wire::Failure` vocabulary.
 pub(crate) fn map_catalog_error(err: &CatalogError) -> Failure {
     match err {
+        CatalogError::Busy => Failure::Busy,
         CatalogError::SourceQuery => Failure::Source,
         CatalogError::SchemaRejected(_)
         | CatalogError::InvalidCatalog(_)

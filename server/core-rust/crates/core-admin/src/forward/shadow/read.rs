@@ -1,7 +1,7 @@
 //! Strictly read-only shadow snapshot reader for offline verification.
 
 use super::{MAX_BLOCK_BYTES, MAX_BLOCKS, MAX_TOTAL_BYTES, View, map_sqlx_error, progress, wire};
-use crate::forward::{Checkpoint, progress::BatchKind};
+use crate::forward::{Checkpoint, diag, progress::BatchKind};
 use futures_util::TryStreamExt;
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -130,12 +130,38 @@ pub(super) struct RawReceipt {
     pub committed_at_ms: i64,
 }
 
+fn map_shadow_err(op: &'static str, table: Option<&str>, err: sqlx::Error) -> wire::Failure {
+    let sqlstate = err
+        .as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned());
+    let failure = map_sqlx_error(err);
+    diag::emit(diag::Diagnostic {
+        stage: "shadow.read",
+        failure,
+        anomaly: None,
+        kind: None,
+        op: Some(op),
+        table,
+        sqlstate: sqlstate.as_deref(),
+        detail: if sqlstate.is_some() {
+            Some("pg_error")
+        } else {
+            Some("shadow_query_failed")
+        },
+    });
+    failure
+}
+
 pub(super) async fn read(pool: &PgPool, binding: &wire::Binding) -> wire::Result<View> {
     if !binding.valid() {
         return Err(wire::Failure::Binding);
     }
 
-    let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| map_shadow_err("BEGIN", None, e))?;
     configure_read_tx(&mut tx, binding.target_wid).await?;
     verify_shadow_guard(&mut tx, binding).await?;
 
@@ -147,7 +173,9 @@ pub(super) async fn read(pool: &PgPool, binding: &wire::Binding) -> wire::Result
     let blocks = load_blocks(&mut tx, binding.target_wid, expected_blocks).await?;
     verify_blocks_for_batch(&batch, &blocks, expected_blocks)?;
 
-    tx.commit().await.map_err(map_sqlx_error)?;
+    tx.commit()
+        .await
+        .map_err(|e| map_shadow_err("COMMIT", None, e))?;
     Ok(View {
         batch,
         proof,
@@ -183,7 +211,7 @@ async fn verify_shadow_guard(
     let schema_ready: bool = sqlx::query_scalar(SHADOW_SCHEMA_SQL)
         .fetch_one(&mut **tx)
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(|e| map_shadow_err("SELECT", Some("control.forward_stream"), e))?;
     if !schema_ready {
         return Err(wire::Failure::Schema);
     }
@@ -192,8 +220,18 @@ async fn verify_shadow_guard(
         .bind(binding.target_wid)
         .fetch_one(&mut **tx)
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(|e| map_shadow_err("SELECT", Some("control.principal"), e))?;
     if !role_ok {
+        diag::emit(diag::Diagnostic {
+            stage: "shadow.read",
+            failure: wire::Failure::Permission,
+            anomaly: None,
+            kind: None,
+            op: Some("VERIFY"),
+            table: Some("control.principal"),
+            sqlstate: None,
+            detail: Some("shadow_role_guard_failed"),
+        });
         return Err(wire::Failure::Permission);
     }
 
@@ -206,8 +244,18 @@ async fn verify_shadow_guard(
             .bind(binding.cut_epoch)
             .fetch_one(&mut **tx)
             .await
-            .map_err(map_sqlx_error)?;
+            .map_err(|e| map_shadow_err("SELECT", Some("control.forward_stream"), e))?;
     if !bound {
+        diag::emit(diag::Diagnostic {
+            stage: "shadow.read",
+            failure: wire::Failure::Binding,
+            anomaly: None,
+            kind: None,
+            op: Some("VERIFY"),
+            table: Some("control.forward_stream"),
+            sqlstate: None,
+            detail: Some("shadow_forward_bound_failed"),
+        });
         return Err(wire::Failure::Binding);
     }
     Ok(())
