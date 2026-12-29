@@ -3,6 +3,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent,
 import { looksLikeEmail } from "../../shared/user-profile";
 import { httpErrorText, userErrorText } from "../lib/http-errors";
 import { api, desktop } from "./api";
+import { useAuthStep } from "./components/DuoAuthStage";
 import { BrandMark } from "./components/BrandMark";
 import { privacyPolicyUrl, termsOfServiceUrl } from "./privacy-url";
 import { PasswordField, RegistrationForm } from "./RegistrationForm";
@@ -284,6 +285,7 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
   const [errorField, setErrorField] = useState<"" | "email" | "password">("");
   const [linkEmail, setLinkEmail] = useState("");
   const [linkPassword, setLinkPassword] = useState("");
+  const mobile = useAuthStep(step === "link" ? "bind" : "newid", !!busy);
   const linkEmailId = useId();
   const linkEmailInput = useRef<HTMLInputElement>(null);
   const linkPasswordInput = useRef<HTMLInputElement>(null);
@@ -345,7 +347,7 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
         return;
       }
       submittedPassword = linkPassword;
-      setLinkPassword("");
+      if (!mobile) setLinkPassword("");
     }
     setBusy(choice); setError(""); setErrorField("");
     abortInFlight();
@@ -373,6 +375,7 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
         cancel(serverErrorText(e, status, fallback));
         return;
       }
+      if (mobile) setLinkPassword("");
       if (choice === "link" && status === 400) {
         setError(serverErrorText(e, status, "原邮箱或密码不正确，请重新输入"));
         setErrorField("password");
@@ -419,14 +422,15 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
                 name="email"
                 type="email"
                 required
-                autoFocus
+                autoFocus={!mobile}
                 autoComplete="username"
                 maxLength={254}
-                disabled={!!busy}
+                disabled={!mobile && !!busy}
                 aria-invalid={errorField === "email" || undefined}
                 placeholder="输入原账号邮箱"
                 value={linkEmail}
                 onChange={(event) => {
+                  if (busy) return;
                   setLinkEmail(event.target.value);
                   if (error) { setError(""); setErrorField(""); }
                 }}
@@ -434,6 +438,7 @@ function ChooseAccount({ transaction, phone, finish, cancel }: {
             </div>
           </div>
           <PasswordField
+            mobile={mobile}
             label="原账号密码"
             name="password"
             placeholder="输入原账号密码"
@@ -556,8 +561,12 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
     ? selectedMethod
     : (methods?.[0] ?? "password");
 
+  const mobile = useAuthStep(choice || !methods ? null : waiting ? "waiting"
+    : step === "email-login" ? "password" : step === "email-register" ? "register"
+    : activeMethod === "sms" ? "phone" : methods?.length === 1 && activeMethod === "password" ? "email" : "entry", !!busy);
+
   useEffect(() => {
-    if (!methods || waiting || choice || step !== "entry") return;
+    if (mobile || !methods || waiting || choice || step !== "entry") return;
     const target = activeMethod === "password" ? emailInput.current : activeMethod === "sms" ? phoneInput.current : null;
     if (!target) return;
     const modal = target.closest("dialog");
@@ -565,7 +574,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
     const focused = document.activeElement;
     if (focused && modal?.contains(focused) && focused !== modal && !focused.classList.contains("home-close")) return;
     target.focus({ preventScroll: true });
-  }, [methods, activeMethod, step, waiting, choice]);
+  }, [mobile, methods, activeMethod, step, waiting, choice]);
 
   const errorLine = error ? <p className="login-error" role="alert">{error}</p> : null;
   if (!methods) {
@@ -659,7 +668,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
       return;
     }
     const submitted = password;
-    setPassword("");
+    if (!mobile) setPassword("");
     setBusy("login"); setError("");
     const controller = beginRequest();
     void (async () => {
@@ -675,7 +684,10 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
         passwordInput.current?.focus();
       } finally {
         if (requestController.current === controller) requestController.current = null;
-        if (mountedRef.current && !controller.signal.aborted) setBusy("");
+        if (mountedRef.current && !controller.signal.aborted) {
+          if (mobile) setPassword("");
+          setBusy("");
+        }
       }
     })();
   }
@@ -815,8 +827,8 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
     return (
       <>
         <div className="login-card-header">
-          <BrandMark size={36} />
-          <h1>{PROVIDER_NAMES[provider]} 授权</h1>
+          {!mobile && <BrandMark size={36} />}
+          <h1>{mobile && <ProviderMark provider={provider}/>}{PROVIDER_NAMES[provider]} 授权</h1>
         </div>
         <div className="login-waiting">
           <span className="spin" aria-hidden="true" />
@@ -844,7 +856,8 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
         {loginNotice && <p className="login-notice" role="status">{loginNotice}</p>}
         <form className="login-form" noValidate onSubmit={submitPassword}>
           <PasswordField
-            autoFocus
+            mobile={mobile}
+            autoFocus={!mobile}
             disabled={!!busy}
             inputRef={passwordInput}
             value={password}
@@ -872,6 +885,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
         <div className="login-card-header"><h1>创建账号</h1></div>
         <div className="login-identity-pill"><Mail size={17} aria-hidden="true" /><span>{email}</span></div>
         <RegistrationForm
+          mobile={mobile}
           email={email}
           initialResendAt={registerResendAt}
           disabled={!!busy}
@@ -893,11 +907,28 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
     );
   }
 
+  const phoneStep = mobile && activeMethod === "sms" && methods.includes("password");
+  const alternatives = methods.filter(method => method !== activeMethod || method.startsWith("browser:"));
+  function chooseMobile(method: LoginMethod) {
+    setError("");
+    setEmailError(false);
+    if (method === "browser:google" || method === "browser:apple") {
+      void startBrowser(method === "browser:google" ? "google" : "apple");
+    } else {
+      setSelectedMethod(method);
+    }
+  }
+
   return (
     <>
+      {phoneStep && <div className="login-top-nav">
+        <button type="button" className="login-back" disabled={!!busy} onClick={() => chooseMobile("password")}>
+          <ChevronLeft size={16} aria-hidden="true" />返回
+        </button>
+      </div>}
       <div className="login-card-header"><BrandMark size={38} /><h1>登录或注册 NexBot</h1></div>
       <div className="login-stack">
-        <MethodDropdown
+        {!mobile && <MethodDropdown
           methods={methods}
           selected={activeMethod}
           disabled={!!busy}
@@ -912,9 +943,9 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
               });
             }
           }}
-        />
+        />}
         {activeMethod === "password" && (
-          <form className="login-form" noValidate onSubmit={submitEmailContinue}>
+          <form key="email" className="login-form" noValidate onSubmit={submitEmailContinue}>
             <div className="field">
               <label className="field-label" htmlFor={emailId}>邮箱</label>
               <div className={emailError ? "input-box is-error" : "input-box"}>
@@ -926,11 +957,12 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
                   required
                   maxLength={254}
                   autoComplete="username"
-                  disabled={!!busy}
+                  disabled={!mobile && !!busy}
                   aria-invalid={emailError || undefined}
                   placeholder="输入邮箱地址"
                   value={email}
                   onChange={(event) => {
+                    if (busy) return;
                     setEmail(event.target.value);
                     if (emailError) setEmailError(false);
                     if (error) setError("");
@@ -939,11 +971,11 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
               </div>
             </div>
             {errorLine}
-            <button className="primary" disabled={!!busy}>{busy === "continue" ? "正在继续…" : "继续"}</button>
+            <button className="primary" disabled={!!busy}>{busy === "continue" || (mobile && busy === "browser") ? "正在继续…" : "继续"}</button>
           </form>
         )}
         {activeMethod === "sms" && (
-          <form className="login-form" noValidate onSubmit={submitSms}>
+          <form key="phone" className="login-form" noValidate onSubmit={submitSms}>
             <div className="field">
               <label className="field-label" htmlFor={phoneId}>手机号</label>
               <div className="login-phone">
@@ -951,7 +983,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
                 <input
                   ref={phoneInput}
                   id={phoneId}
-                  disabled={!!busy}
+                  disabled={!mobile && !!busy}
                   name="phone"
                   type="tel"
                   inputMode="tel"
@@ -961,6 +993,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
                   placeholder="输入手机号"
                   value={phone}
                   onChange={(event) => {
+                    if (busy) return;
                     const value = event.target.value.replace(/^\+86\s*/, "");
                     setPhone(value);
                     if (sent && value.trim() !== sent.phone) { setSent(undefined); setCode(""); }
@@ -982,6 +1015,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
                   placeholder="输入 6 位验证码"
                   value={code}
                   onChange={(event) => {
+                    if (busy) return;
                     setCode(event.target.value.replace(/[^0-9]/g, "").slice(0, 6));
                     if (error) setError("");
                   }}
@@ -995,7 +1029,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
             <button className="primary" disabled={!!busy}>{busy === "login" ? "正在登录…" : "继续"}</button>
           </form>
         )}
-        {activeMethod === "browser:google" && (
+        {!mobile && activeMethod === "browser:google" && (
           <>
             {errorLine}
             <button type="button" className="login-provider is-google" disabled={!!busy} onClick={() => void startBrowser("google")}>
@@ -1003,7 +1037,7 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
             </button>
           </>
         )}
-        {activeMethod === "browser:apple" && (
+        {!mobile && activeMethod === "browser:apple" && (
           <>
             {errorLine}
             <button type="button" className="login-provider is-apple" disabled={!!busy} onClick={() => void startBrowser("apple")}>
@@ -1011,6 +1045,17 @@ export function LoginMethods({ passwordOnly, error, setError, finish }: {
             </button>
           </>
         )}
+        {mobile && activeMethod.startsWith("browser:") && (busy === "browser"
+          ? <p className="login-checking" role="status">正在继续…</p> : errorLine)}
+        {mobile && !phoneStep && alternatives.length > 0 && <div className="duo-methods">
+          <span>登录方式</span>
+          <div>
+            {alternatives.map(method => <button type="button" key={method} data-method={method}
+              disabled={!!busy} onClick={() => chooseMobile(method)}>
+              <MethodIcon method={method}/>{METHOD_LABELS[method]}
+            </button>)}
+          </div>
+        </div>}
       </div>
       <LegalFooter onError={setError} />
     </>

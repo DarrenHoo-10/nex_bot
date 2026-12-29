@@ -1,0 +1,349 @@
+/* Unlayered overrides for the phone stage only. Desktop clients never mount it. */
+.home-auth.duo-dialog {
+  inset: var(--duo-offset, 0) 0 auto;
+  width: 100%;
+  height: var(--duo-height, 100dvh);
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  overflow: hidden;
+  animation: none;
+}
+.duo-dialog::backdrop { backdrop-filter: none; }
+.duo-dialog .home-close {
+  top: max(6px, env(safe-area-inset-top));
+  right: max(10px, env(safe-area-inset-right));
+  width: 44px;
+  height: 44px;
+  color: var(--home-muted);
+  z-index: 3;
+}
+.login-screen:has(> .duo-scene) {
+  --duo-sky: #f1f5fe;
+  --duo-horizon: #dce9fc;
+  --duo-shadow: #1e3b7738;
+  --duo-side: 24px;
+  --duo-control: 48px;
+  --duo-gap: 13px;
+  --duo-spring: cubic-bezier(.22, 1.08, .36, 1);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-end;
+  min-height: 0;
+  height: var(--duo-height, 100dvh);
+  overflow: hidden;
+  padding: 0;
+  background: linear-gradient(178deg, var(--duo-sky) 16%, var(--duo-horizon) 92%);
+}
+:root[data-dark="1"] .login-screen:has(> .duo-scene) {
+  --duo-sky: #12192b;
+  --duo-horizon: #1c2c50;
+  --duo-shadow: #0306168f;
+  --login-card: #161618;
+  --login-secondary: #222226;
+  --login-blue: #3b6ced;
+}
+.duo-scene {
+  position: relative;
+  isolation: isolate;
+  flex: 1 0 0;
+  padding-top: max(16px, env(safe-area-inset-top));
+  min-height: max(60px, env(safe-area-inset-top) + 44px);
+  user-select: none;
+  pointer-events: none;
+  overflow: visible;
+}
+.duo-scene img { display: block; height: auto; }
+.duo-scene > * { position: absolute; left: 0; top: 0; translate: -50% -50%; }
+.duo-scene > .home-blue { width: 160px; transform: var(--blue); transform-origin: center; z-index: 5; --gaze: 2% 10%; }
+.duo-scene > .home-green { width: 152px; transform: var(--green); transform-origin: center; z-index: 4; --gaze: -9% 10%; }
+.duo-scene:is([data-step="phone"], [data-step="waiting"]) .home-green { z-index: 6; }
+.duo-scene .duo-enter { width: 200px; transform: var(--enter); z-index: 3; }
+.duo-enter img { display: block; width: 100%; }
+.duo-enter::before, .duo-enter::after {
+  content: "";
+  position: absolute;
+  inset: 82% 8% -10%;
+  background: radial-gradient(ellipse, var(--duo-shadow), transparent 72%);
+  transform: rotate(-5deg);
+  z-index: -1;
+}
+.duo-enter::after { inset: 7% 30% 71% 24%; z-index: 1; }
+.duo-command { width: 56px; transform: var(--command); }
+.duo-prompt { width: 64px; transform: var(--prompt); }
+.duo-scene > img { filter: drop-shadow(0 10px 12px #10285429); }
+:root[data-dark="1"] .duo-scene > img { filter: brightness(.92) drop-shadow(0 12px 16px #0008); }
+:root[data-dark="1"] .duo-enter img { filter: brightness(.92); }
+
+.login-screen:has(> .duo-scene)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: 28px 28px 0 0;
+  background: var(--login-card);
+  transform: translateY(var(--duo-y, 100%));
+  box-shadow: 0 -4px 26px color-mix(in srgb, var(--duo-shadow) 40%, transparent);
+}
+.duo-scene + .login-card {
+  z-index: 2;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-content: start;
+  align-items: center;
+  gap: 0;
+  flex: 0 1 auto;
+  width: 100%;
+  min-height: 38%;
+  padding: 24px max(var(--duo-side), env(safe-area-inset-right)) max(22px, env(safe-area-inset-bottom)) max(var(--duo-side), env(safe-area-inset-left));
+  border: 0;
+  border-radius: 28px 28px 0 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  overflow-wrap: anywhere;
+}
+.duo-scene + .login-card > *, .duo-scene + .login-card > .login-choice > * { grid-column: 1 / -1; min-width: 0; }
+.duo-scene + .login-card .login-choice { display: contents; }
+.duo-scene + .login-card .login-top-nav { grid-area: 1 / 1; margin: -4px 8px 6px -4px; }
+.duo-scene + .login-card .login-back { min-height: 44px; padding: 0 8px 0 0; font-size: 14px; }
+.duo-scene + .login-card .login-identity-pill {
+  grid-area: 1 / 2;
+  justify-self: end;
+  max-width: min(100%, 220px);
+  margin: 0 0 10px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  gap: 6px;
+}
+.duo-scene + .login-card .login-identity-pill span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.duo-scene + .login-card .login-identity-pill svg { width: 14px; height: 14px; }
+.duo-scene + .login-card .nex-brand-mark { display: none; }
+.duo-scene + .login-card h1 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  margin: 0 0 18px;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -.024em;
+  line-height: 1.25;
+}
+.duo-scene + .login-card h1 svg { width: 21px; height: 21px; }
+.duo-scene + .login-card :is(.login-stack, .login-form) { gap: var(--duo-gap); }
+.duo-scene + .login-card :is(.login-subtle-copy, .login-notice, .login-checking) { margin: 0 0 18px; }
+.duo-scene + .login-card :is(.input-box, .login-password, .login-code, .login-phone) {
+  min-height: var(--duo-control);
+  height: auto;
+  background: var(--login-secondary);
+  border: none;
+  box-shadow: none;
+}
+.duo-scene + .login-card :is(.input-box, .login-password, .login-code, .login-phone):focus-within {
+  background: var(--login-card);
+  box-shadow: inset 0 0 0 1.5px var(--login-blue), 0 0 0 3px var(--login-ring);
+}
+.duo-scene + .login-card .field .is-error {
+  background: var(--login-card);
+  box-shadow: inset 0 0 0 1.5px var(--login-danger);
+}
+.duo-scene + .login-card input:not([type="hidden"]) {
+  min-height: var(--duo-control);
+  height: auto;
+  font-size: 16px;
+  line-height: 1.4;
+  outline: none;
+}
+.duo-scene + .login-card .login-reveal { width: 44px; min-height: 44px; }
+.duo-scene + .login-card .login-code button {
+  min-height: 44px;
+  max-width: 50%;
+  white-space: normal;
+  border: 0;
+  padding: 0 12px 0 4px;
+}
+.duo-scene + .login-card :is(.primary, .login-secondary-btn), .duo-methods button {
+  height: auto;
+  min-height: var(--duo-control);
+  border: 0;
+  font-size: 15px;
+  border-radius: 12px;
+}
+.duo-scene + .login-card .primary:disabled { opacity: .8; }
+.duo-scene + .login-card .login-secondary-btn, .duo-methods button {
+  background: var(--login-secondary);
+  color: var(--login-ink);
+}
+.duo-methods { text-align: center; color: var(--login-muted); font-size: 12px; }
+.duo-methods > div { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 8px; margin-top: 10px; }
+.duo-methods button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 6px;
+  min-height: 46px;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.duo-methods svg { width: 17px; height: 17px; flex: none; }
+.duo-scene + .login-card .login-card-footer { margin: 4px 0 -8px; }
+.duo-scene + .login-card .login-card-footer :is(a, button) { display: inline-grid; align-items: center; min-height: 44px; font-weight: 500; }
+.duo-scene + .login-card .login-logout-link { font-size: 14px; text-decoration: none; }
+.duo-scene + .login-card .login-waiting {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 14px 10px;
+  padding: 0;
+  text-align: start;
+}
+.duo-scene + .login-card .login-waiting::before { content: ""; grid-area: 1 / 1 / 2 / 3; align-self: stretch; border-radius: 12px; background: var(--login-secondary); }
+.duo-scene + .login-card .spin { grid-area: 1 / 1; width: 18px; height: 18px; margin-left: 14px; }
+.duo-scene + .login-card .login-waiting p { grid-area: 1 / 2; padding: 14px 12px 14px 0; }
+.duo-scene + .login-card .login-waiting .login-secondary-btn { grid-column: 1 / -1; }
+@media (max-width: 350px) {
+  .login-screen:has(> .duo-scene) { --duo-side: 16px; }
+  .duo-scene + .login-card { padding-block: 18px max(16px, env(safe-area-inset-bottom)); }
+  .duo-methods button { gap: 4px; font-size: 12.5px; }
+}
+
+main.login-screen:has(> .duo-scene) { position: fixed; inset: var(--duo-offset, 0) 0 auto; }
+.duo-scene[data-compact] { max-height: 45%; }
+.duo-scene[data-compact] > :is(img, .duo-enter) { opacity: 0; animation: none; }
+.duo-scene[data-compact] + .login-card { min-height: 55%; padding-block: 16px 12px; }
+.duo-scene[data-compact][data-step="register"] + .login-card,
+.duo-scene[data-short] + .login-card {
+  --duo-gap: 8px;
+  --duo-control: 44px;
+  padding-block: 12px 10px;
+}
+.duo-scene[data-compact][data-step="register"] + .login-card :is(.login-code-hint, .login-card-footer),
+.duo-scene[data-short] + .login-card :is(.login-code-hint, .login-card-footer:has(a)) { display: none; }
+.duo-scene[data-compact] + .login-card .login-top-nav { margin-block: -6px -4px; }
+.duo-scene[data-compact] + .login-card .login-identity-pill { margin-bottom: 0; }
+.duo-scene[data-compact] + .login-card h1 { font-size: 19px; margin-bottom: 8px; }
+.duo-scene[data-compact] + .login-card .field { gap: 4px; }
+.duo-scene[data-short] + .login-card { padding-block: 6px; --duo-gap: 6px; }
+.duo-scene[data-short]:is([data-step="register"], [data-step="phone"], [data-step="bind"]) + .login-card .field-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.duo-scene[data-short] + .login-card .login-error { padding-block: 4px; }
+.duo-scene + .login-card[aria-busy] .primary::before {
+  content: "";
+  width: 16px;
+  height: 16px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: login-spin .7s linear infinite;
+}
+
+/* One clock for the sheet and all five pieces of artwork. */
+.duo-skip { position: absolute; inset: 0; z-index: 2; background: transparent; border: 0; }
+.duo-scene[data-launch] { max-height: none; }
+.duo-scene[data-launch] + .login-card { position: absolute; visibility: hidden; }
+.duo-scene[data-launch] .home-green { opacity: 0; }
+.duo-scene .duo-wordmark { left: 50%; top: 65%; font-size: 22px; font-weight: 600; opacity: 0; }
+.duo-scene[data-launch] .duo-wordmark { opacity: 1; }
+.duo-scene .home-plush { animation: none; }
+.duo-scene[data-step="waiting"] .home-blue { --gaze: 13% -10%; }
+.duo-scene[data-step="waiting"] .home-green { --gaze: 12% -12%; }
+.duo-scene:is([data-step="newid"], [data-step="bind"]) .home-blue { --gaze: 15% -3%; }
+.duo-scene:is([data-step="newid"], [data-step="bind"]) .home-green { --gaze: -15% 4%; }
+.duo-scene:has(+ .login-card input[type="password"]:focus) .home-blue { --gaze: 14% -15%; rotate: -6deg; }
+.duo-scene:has(+ .login-card input[type="password"]:focus) .home-green { --gaze: -10% -10%; }
+.duo-scene:has(+ .login-card .login-error) .home-blue { --gaze: 0% 14%; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .login-screen:has(> .duo-scene)::before { transition: transform 460ms cubic-bezier(.16, 1, .3, 1); }
+  .duo-scene > * { transition: transform 460ms var(--duo-spring), opacity 240ms ease-out, rotate 220ms ease-out; }
+  .duo-scene .home-face img { transition: translate 220ms cubic-bezier(.23, 1, .32, 1); }
+  .duo-scene .home-green .home-plush { animation: home-bob 4.7s ease-in-out infinite; }
+  .duo-scene[data-launch] .home-blue .home-plush { animation: duo-hop .9s var(--duo-spring); }
+  .duo-scene[data-step="waiting"] .home-green .home-plush { animation: duo-watch 3.4s ease-in-out infinite; }
+  .duo-scene[data-launch] .home-green .home-plush,
+  .duo-scene[data-launch] .home-green .home-face img,
+  .duo-scene[data-step="waiting"] .home-green .home-face img,
+  .duo-scene:has(+ [aria-busy]) .home-face img { animation: none; }
+  .duo-scene:has(+ [aria-busy]) .home-plush { animation: duo-ready 1.35s ease-in-out infinite; }
+  .duo-scene:has(+ [aria-busy]) .home-green .home-plush { animation-duration: 1.65s; }
+  .duo-scene:has(+ .login-card .login-error) .home-blue .home-plush { animation: duo-no .52s ease-out; }
+  .duo-scene:has(+ .login-card .login-error) .home-blue .home-face img { scale: 1 .72; }
+  .duo-scene + .login-card .is-error { animation: duo-shake .34s ease-out; }
+}
+@keyframes duo-hop {
+  0% { transform: translateY(18px) scale(1.04, .92); }
+  38% { transform: translateY(-22px) rotate(-5deg); }
+  68% { transform: translateY(3px) scale(1.05, .94); }
+}
+@keyframes duo-ready { 50% { transform: translateY(-5%) scale(1.025) rotate(2deg); } }
+@keyframes duo-watch {
+  28% { transform: translate(6%, -9%) rotate(9deg); }
+  69% { transform: translate(-4%, -4%) rotate(-6deg); }
+}
+@keyframes duo-no {
+  20%, 65% { transform: rotate(-7deg); }
+  43%, 80% { transform: rotate(5deg); }
+}
+@keyframes duo-shake {
+  15%, 45% { transform: translateX(-5px); }
+  30%, 60% { transform: translateX(4px); }
+  75% { transform: translateX(-2px); }
+}
+.login-screen[data-paused]:has(> .duo-scene) *, .login-screen[data-paused]:has(> .duo-scene) *::before {
+  animation-play-state: paused !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .duo-scene *, .duo-scene + .login-card *, .duo-scene + .login-card *::before {
+    transition: none !important;
+    animation: none !important;
+  }
+  .duo-scene .home-blue { rotate: none !important; }
+}
+.duo-scene.duo-departure {
+  position: fixed;
+  z-index: 999;
+  max-height: none;
+  overflow: visible;
+}
+.duo-scene.duo-departure * { animation: none; transition: none; }
+.duo-departure::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--duo-backdrop) top / 100% var(--duo-backdrop-height) no-repeat;
+  mask-image: linear-gradient(black calc(100% - 28px), transparent);
+  animation: duo-sky-exit 240ms ease-in forwards;
+}
+/* Keep text behind the two full-size actors until the 200ms jump gives way to flight. */
+@keyframes duo-sky-exit {
+  0%, 65% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+/* Keep all three fields and submit visible on short phones with the IME up. */
+.duo-scene[data-short][data-step="register"] + .login-card {
+  padding-block: 6px;
+  --duo-gap: 6px;
+}
+.duo-scene[data-short][data-step="register"] + .login-card:has(.login-error) .login-identity-pill { display: none; }
+.duo-scene[data-short][data-step="register"] + .login-card:has(.login-error) .login-card-header {
+  grid-area: 1 / 2;
+  justify-self: end;
+}
+.duo-scene[data-short][data-step="register"] + .login-card:has(.login-error) h1 { margin-bottom: 0; }
+.duo-scene[data-short]:has(+ .login-card .login-error) { min-height: max(44px, env(safe-area-inset-top) + 40px); }

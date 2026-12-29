@@ -16,6 +16,8 @@ import greenEyes from "../assets/home-green-eyes.webp";
 import botPortrait from "../assets/home-bot.webp";
 import agentPortrait from "../assets/home-agent.webp";
 
+export const COMPANION_KEYS = { enterLight, commandKey, promptKey };
+
 function followPointer(art: HTMLElement) {
   const area = art.closest("section");
   if (!area) return;
@@ -56,12 +58,12 @@ function layersReady(art: HTMLElement) {
   return [...art.querySelectorAll("img")].every(img => img.complete && img.naturalWidth);
 }
 
-function Plush({ agent = false, portrait = false }: { agent?: boolean; portrait?: boolean }) {
+export function Plush({ agent = false, portrait = false, compact = false }: { agent?: boolean; portrait?: boolean; compact?: boolean }) {
   const size = agent ? "(max-width: 767px) min(39vw, 196px), min(24vw, 360px)"
     : "(max-width: 767px) min(51.4vw, 258px), min(31.6vw, 474px)";
   return <span className="home-plush">
     <img src={agent ? green : blue} srcSet={agent ? `${greenSmall} 380w, ${green} 760w` : `${blueSmall} 500w, ${blue} 1000w`}
-      sizes={portrait ? "(max-width: 767px) min(35vw, 212px), min(18vw, 272px)" : size}
+      sizes={compact ? "160px" : portrait ? "(max-width: 767px) min(35vw, 212px), min(18vw, 272px)" : size}
       fetchPriority={portrait ? "auto" : "high"} loading={portrait ? "lazy" : "eager"}
       width={agent ? 760 : 1000} height={agent ? 720 : 1000} alt=""/>
     <span className="home-face"><img src={agent ? greenEyes : blueEyes}
