@@ -26,6 +26,10 @@ struct UnifiedSettings {
     internal_listen: SocketAddr,
     admin_listen: SocketAddr,
     workspace: SocketAddr,
+    #[serde(default)]
+    workspace_admin: Option<SocketAddr>,
+    #[serde(default)]
+    workspace_admin_key: Option<PathBuf>,
     passthrough_node: SocketAddr,
     issuer: Option<SocketAddr>,
     protection: PathBuf,
@@ -81,9 +85,11 @@ impl UnifiedSettings {
             || self.core_id.trim().is_empty()
             || !(local || self.origin == "https://bot.nexorai.com.cn")
             || self.issuer.is_some() && !(local && cfg!(feature = "local-compose"))
+            || self.workspace_admin.is_some() != self.workspace_admin_key.is_some()
             || !addresses
                 .into_iter()
                 .chain(self.issuer)
+                .chain(self.workspace_admin)
                 .all(|a| admission::endpoint(a) && ports.insert(a))
             || !matches!(account::route_mode()?, RouteMode::Plain | RouteMode::Canary)
             || [
@@ -120,6 +126,25 @@ async fn assemble(
     }
     let [incoming, outgoing, admin, bridge, index]: [Key; 5] =
         keys.try_into().map_err(|_| CoreError::Invalid)?;
+    let workspace_admin = match (c.workspace_admin, &c.workspace_admin_key) {
+        (Some(addr), Some(key_path)) => {
+            let (ws_admin_key, _) = admission::key(key_path)?;
+            if ws_admin_key.same_as(&master)
+                || [&incoming, &outgoing, &admin, &bridge, &index]
+                    .iter()
+                    .any(|k| ws_admin_key.same_as(k))
+            {
+                return Err(CoreError::Invalid);
+            }
+            Some(identity::WorkspaceAdminClient::new(
+                addr,
+                ws_admin_key,
+                c.workspace_epoch,
+            )?)
+        }
+        (None, None) => None,
+        _ => return Err(CoreError::Invalid),
+    };
     let proxy = identity::trust_proxy_from_env()?;
     let secret = identity::user_service_secret_from_env()?;
     let provider = match c.issuer {
@@ -175,6 +200,8 @@ async fn assemble(
         outgoing.clone(),
         &workspace_routes(),
     )?;
+    let verifier = deletion::open(&c.protection, c.cut_id)
+        .inspect_err(|_| eprintln!("D02 cannot open protected deletion receipts"))?;
     let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
     let link = Arc::new(bridge::Bridge::new(
         workspace.clone(),
@@ -190,32 +217,34 @@ async fn assemble(
         protection: protection.clone(),
     };
     let account_endpoint = workspace.clone();
-    let g = Arc::new(
-        Gateway::new(
-            store,
-            job,
-            network,
-            provider,
-            Vault::new(&*root, None)?,
-            (&c.core_id, &c.origin),
-            bindings,
-        )?
-        .with_wecom_cutover(cutover.is_some())
-        .with_passthrough(identity::PassthroughBackend::new(c.passthrough_node)?)?
-        .with_account_bridge(move |wid| {
-            Ok(Arc::new(bridge::Bridge::new(
-                account_endpoint.clone(),
-                bridge.clone(),
-                wid,
-                epoch,
-            )?))
-        })
-        .ingress(
-            &identity::local_hosts(c.listen),
-            proxy,
-            oss.upload_origin().as_deref(),
-        )?,
-    );
+    let mut gateway = Gateway::new(
+        store,
+        job,
+        network,
+        provider,
+        Vault::new(&*root, None)?,
+        (&c.core_id, &c.origin),
+        bindings,
+    )?
+    .with_wecom_cutover(cutover.is_some())
+    .with_passthrough(identity::PassthroughBackend::new(c.passthrough_node)?)?
+    .with_account_bridge(move |wid| {
+        Ok(Arc::new(bridge::Bridge::new(
+            account_endpoint.clone(),
+            bridge.clone(),
+            wid,
+            epoch,
+        )?))
+    })
+    .ingress(
+        &identity::local_hosts(c.listen),
+        proxy,
+        oss.upload_origin().as_deref(),
+    )?;
+    if let Some(ws_admin) = workspace_admin {
+        gateway = gateway.with_workspace_admin(ws_admin);
+    }
+    let g = Arc::new(gateway);
     let speech = speech::gate(
         &c.origin,
         workspace.clone(),
@@ -232,7 +261,10 @@ async fn assemble(
         epoch,
         [&incoming, &outgoing],
     )?;
-    let public = public.with_service(protection).with_service(speech);
+    let public = public
+        .with_service(protection)
+        .with_service(verifier)
+        .with_service(speech);
     // Recover an explicitly pinned inventory without installing the legacy
     // RPC bridge. Unified G has no G-to-Node signing key or legacy roster.
     let public = match cutover {

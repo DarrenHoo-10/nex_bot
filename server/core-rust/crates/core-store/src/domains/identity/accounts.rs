@@ -5,10 +5,12 @@ use sqlx::{Row, postgres::PgRow};
 
 mod changes;
 pub mod cutover;
+mod delete;
 mod profile;
 mod refresh;
 mod resources;
 mod sessions;
+pub use delete::*;
 pub use resources::ResolvedAccountResource;
 pub use sessions::*;
 
