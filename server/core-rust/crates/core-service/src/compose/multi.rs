@@ -52,11 +52,15 @@ impl WorkspaceSlot {
         !self.state.shutdown.is_cancelled() && self.drain.strong_count() != 0
     }
 
-    async fn stop(self) -> ControlResult {
+    async fn stop(self, allow_failed: bool) -> ControlResult {
         self.state.shutdown.cancel();
         let mut task = self.supervisor;
         match timeout(STOP_LIMIT, task.join_next()).await {
             Ok(Some(Ok(Ok(())))) => Ok(()),
+            Ok(Some(Ok(Err(_)))) | Ok(None) if allow_failed => {
+                eprintln!("WARN: W {} cleared previously failed supervisor", self.wid);
+                Ok(())
+            }
             result => {
                 if result.is_err() {
                     task.shutdown().await;
@@ -108,17 +112,20 @@ impl MultiWorkspaceHost {
         let previous = {
             let mut slots = self.slots.write().await;
             if let Some(slot) = slots.get(&wid) {
-                if slot.epoch != epoch {
-                    return Err(StatusCode::CONFLICT);
-                }
                 if slot.ready() {
+                    if slot.epoch != epoch {
+                        return Err(StatusCode::CONFLICT);
+                    }
                     return Ok(());
+                }
+                if slot.epoch > epoch {
+                    return Err(StatusCode::CONFLICT);
                 }
             }
             slots.remove(&wid)
         };
         if let Some(previous) = previous {
-            previous.stop().await?;
+            previous.stop(true).await?;
         }
         tokio::select! {
             biased;
@@ -191,15 +198,18 @@ impl MultiWorkspaceHost {
 
     async fn deactivate(&self, wid: Uuid, epoch: u64) -> ControlResult {
         let _change = self.changes.lock().await;
-        let slot = {
+        let removed = {
             let mut slots = self.slots.write().await;
             if slots.get(&wid).is_some_and(|s| s.epoch != epoch) {
                 return Err(StatusCode::CONFLICT);
             }
-            slots.remove(&wid)
+            slots.remove(&wid).map(|slot| {
+                let was_ready = slot.ready();
+                (slot, was_ready)
+            })
         };
-        if let Some(slot) = slot {
-            slot.stop().await?;
+        if let Some((slot, was_ready)) = removed {
+            slot.stop(!was_ready).await?;
         }
         Ok(())
     }
@@ -208,7 +218,11 @@ impl MultiWorkspaceHost {
         self.shutdown.cancel();
         let _change = self.changes.lock().await;
         let slots = std::mem::take(&mut *self.slots.write().await);
-        join_all(slots.into_values().map(WorkspaceSlot::stop)).await;
+        join_all(slots.into_values().map(|slot| {
+            let was_ready = slot.ready();
+            slot.stop(!was_ready)
+        }))
+        .await;
     }
 }
 
