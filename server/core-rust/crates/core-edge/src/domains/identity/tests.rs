@@ -29,6 +29,7 @@ mod service_auth;
 mod speech;
 mod unified_cutover;
 mod unified_edge;
+mod unified_public_assets;
 struct Dependencies;
 impl Devices for Dependencies {
     fn list<'a>(&'a self, _: &'a [Client], _: &'a str, _: &'a Call) -> Pending<'a, Value> {
@@ -723,7 +724,11 @@ async fn fixture_full(
     .unwrap();
     if unified {
         g = g
-            .with_passthrough(PassthroughBackend::new(node).unwrap())
+            .with_unified(
+                node_router
+                    .as_ref()
+                    .map(|_| PassthroughBackend::new(node).unwrap()),
+            )
             .unwrap()
             .with_account_bridge(|wid| Ok(Arc::new(AccountDevices(wid))));
     }
@@ -910,12 +915,17 @@ async fn fixture_full(
             Json(json!({"node":true}))
         }),
     );
-    let servers = vec![
+    let mut servers = vec![
         serve(issuer, server),
         serve(edge, private.clone()),
         serve(w, workspace_router.unwrap_or_else(|| workspace.clone())),
-        serve(n, node_router.unwrap_or_else(|| old.fallback(csp::content))),
     ];
+    if !unified || node_router.is_some() {
+        servers.push(serve(
+            n,
+            node_router.unwrap_or_else(|| old.fallback(csp::content)),
+        ));
+    }
     Fixture {
         auth,
         counts,
