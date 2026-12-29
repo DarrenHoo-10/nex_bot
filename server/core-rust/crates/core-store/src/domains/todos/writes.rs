@@ -134,7 +134,7 @@ impl PgWrite {
         owner(self.context())?;
         self.save_for(port, data, None, today).await
     }
-    pub(super) async fn save_for(
+    pub(in crate::domains) async fn save_for(
         &mut self,
         port: &dyn Hooks<PgWrite>,
         data: &Value,
@@ -240,7 +240,7 @@ impl PgWrite {
             .clone();
         self.act_for(port, data, today, &session).await
     }
-    pub(super) async fn act_for(
+    pub(in crate::domains) async fn act_for(
         &mut self,
         port: &dyn Hooks<PgWrite>,
         data: &Value,

@@ -354,7 +354,7 @@ impl Retry {
 }
 
 // Never log a dynamic business message or the original panic payload.
-fn category(error: &CoreError) -> &'static str {
+pub(super) fn category(error: &CoreError) -> &'static str {
     match error {
         CoreError::Busy => "busy",
         CoreError::Timeout => "timeout",

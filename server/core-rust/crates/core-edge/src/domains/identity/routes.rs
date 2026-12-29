@@ -21,6 +21,26 @@ fn set_cookie(mut r: Response, value: &str) -> Result<Response> {
     );
     Ok(r)
 }
+
+fn account_summary(
+    profile: core_wire::domains::identity::Profile,
+    device_name: Option<&str>,
+) -> Value {
+    let mut account = json!({
+        "displayName": profile.nickname,
+        "nickname": profile.nickname,
+        "nicknameIsCustom": profile.is_custom,
+        "nicknameVersion": profile.version,
+        "nicknameQuota": profile.quota,
+        "protocol": "native-v1",
+        "deviceName": device_name,
+        "needsNickname": profile.needs_nickname,
+    });
+    if let Some(suggestion) = profile.suggested_nickname {
+        account["suggestedNickname"] = json!(suggestion);
+    }
+    account
+}
 impl Gateway {
     fn cookie(
         &self,
@@ -43,7 +63,7 @@ impl Gateway {
     pub(super) fn logged_in(&self, login: Login, origin: &str) -> Result<Response> {
         self.cookie(reply(200, &login), &login.token, login.expires_at, origin)
     }
-    async fn status(
+    pub(super) async fn status(
         &self,
         identity: bool,
         active: Option<Active>,
@@ -74,11 +94,7 @@ impl Gateway {
                 json!(!signup && !self.is_forward_migrated() && !p.connected && bootstrap);
             if let Some(s) = active {
                 let profile = self.read().await?.identity_profile().await?;
-                out["account"] = json!({"displayName":profile.nickname,"nickname":profile.nickname,"nicknameIsCustom":profile.is_custom,"nicknameVersion":profile.version,"nicknameQuota":profile.quota,"protocol":"native-v1","deviceName":s.name});
-                out["account"]["needsNickname"] = json!(profile.needs_nickname);
-                if let Some(suggestion) = profile.suggested_nickname {
-                    out["account"]["suggestedNickname"] = json!(suggestion);
-                }
+                out["account"] = account_summary(profile, s.name.as_deref());
                 out["sessionId"] = json!(s.session.id);
                 out["expiresAt"] = json!(s.expires);
             }
@@ -94,6 +110,7 @@ impl Gateway {
         call: &Call,
     ) -> Result<Response> {
         let mut tx = self.write(call).await?;
+        tx.lock_account_session(wid, caller).await?;
         let live = tx
             .lookup_account_session_by_id(wid, caller)
             .await?
@@ -119,23 +136,44 @@ impl Gateway {
         req: Request,
         call: &Call,
     ) -> ResultResponse {
+        let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
         let origin = req
             .extensions()
             .get::<crate::domains::public_assets::RequestOrigin>()
             .map_or(&self.origin, |v| &v.0)
             .clone();
+        let client = ClientRequest {
+            ip: peer.ip,
+            origin: &origin,
+        };
         let post = req.method() == "POST";
         let get = req.method() == "GET";
-        let path = req.uri().path();
+        let path = req.uri().path().to_owned();
+        let path = path.as_str();
         Ok(match path {
             "/api/auth/status" | "/api/session" if get => {
                 let p = self.configuration().await?;
+                let profile = self
+                    .read()
+                    .await?
+                    .account_profile(wid, &u.display_name, u.email.as_deref())
+                    .await?;
+                let account = account_summary(profile, s.name.as_deref());
                 reply(
                     200,
-                    json!({"authenticated":true,"sessionId":s.session.id,"expiresAt":s.expires,
-                    "mode":"connected","loginRequired":true,"initialized":true,"version":1,"coreId":self.core_id,
-                    "canInitialize":false,"provider":{"type":"nex-user","name":p.name,"baseUrl":p.base},
-                    "account":{"displayName":u.display_name,"nickname":u.display_name,"protocol":"native-v1","deviceName":s.name}}),
+                    json!({
+                        "authenticated": true,
+                        "sessionId": s.session.id,
+                        "expiresAt": s.expires,
+                        "mode": "connected",
+                        "loginRequired": true,
+                        "initialized": true,
+                        "version": 1,
+                        "coreId": self.core_id,
+                        "canInitialize": false,
+                        "provider": {"type": "nex-user", "name": p.name, "baseUrl": p.base},
+                        "account": account,
+                    }),
                 )
             }
             "/api/session" if post => {
@@ -157,6 +195,28 @@ impl Gateway {
                     &origin,
                 )?
             }
+            "/api/user/profile" if get => reply(
+                200,
+                self.read()
+                    .await?
+                    .account_profile(wid, &u.display_name, u.email.as_deref())
+                    .await?,
+            ),
+            "/api/user/nickname" if post => {
+                let data = LegacyJson::<Value>::from_request(req, &state).await?.value;
+                let mut tx = self.write(call).await?;
+                let profile = tx
+                    .account_rename(
+                        wid,
+                        &s.session,
+                        &data["nickname"],
+                        &u.display_name,
+                        u.email.as_deref(),
+                    )
+                    .await?;
+                tx.commit().await?;
+                reply(200, profile)
+            }
             "/api/clients" | "/api/auth/sessions" | "/api/auth/sessions/list" if get => {
                 let clients = self.read().await?.account_clients(wid).await?;
                 let devices = self
@@ -167,6 +227,9 @@ impl Gateway {
                     200,
                     json!({"sessions":clients,"currentSessionId":s.session.id,"maxSessions":10,"devices":devices}),
                 )
+            }
+            "/api/clients/invite" if post => {
+                return Err(error(410, "请在其他设备使用同一账号登录").into());
             }
             "/api/clients/revoke" | "/api/auth/sessions/revoke" if post => {
                 let data = LegacyJson::<Value>::from_request(req, &state).await?;
@@ -179,24 +242,219 @@ impl Gateway {
                 )
                 .await?
             }
-            "/api/auth/refresh" if post => {
-                // T1 has no account-scoped rotation receipt. Never put a
-                // multi-account credential into the singleton receipt journal.
-                self.logged_in(
-                    Login {
-                        token: auth::credential(req.headers())?.into(),
-                        session_id: s.session.id,
-                        expires_at: s.expires,
-                        protocol: "native-v1".into(),
-                        core_id: self.core_id.clone(),
-                        version: 1,
-                        needs_nickname: false,
-                    },
-                    &origin,
-                )?
+            "/api/auth/refresh" if post => self.refresh_account(wid, &s, u, &origin, call).await?,
+            "/api/account/methods"
+            | "/api/account/link/start"
+            | "/api/account/link/poll"
+            | "/api/account/link/confirm"
+                if post =>
+            {
+                let data = LegacyJson::<Value>::from_request(req, &state).await?.value;
+                self.account(path, &data, &s, u, client, call).await?
+            }
+            "/api/account/delete" if post => {
+                let data = LegacyJson::<Value>::from_request(req, &state).await?.value;
+                self.account_delete(wid, &s, u, &data, client.ip, call)
+                    .await?
             }
             _ => return Err(CoreError::NotFound.into()),
         })
+    }
+
+    async fn abort_account_delete(&self, id: Uuid, wid: Uuid) {
+        let cleanup = Call {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+        };
+        if let Ok(mut tx) = self.write(&cleanup).await
+            && tx
+                .abort_account_delete(id, wid, self.network.primary)
+                .await
+                .is_ok()
+        {
+            let _ = tx.commit().await;
+        }
+    }
+
+    async fn restore_rejected_account_delete(
+        &self,
+        id: Uuid,
+        wid: Uuid,
+        workspace_admin: &WorkspaceAdminClient,
+        fence: &core_domain::access::WriteFence,
+    ) {
+        // Persist a durable retryable restore intent BEFORE trying immediate
+        // activation: W's previous PG lease may still be active (~15s), in
+        // which case `identity.maintenance` retries until activation succeeds.
+        if let Ok(mut tx) = self.store.write(&self.ctx, fence).await
+            && tx
+                .queue_account_restore(id, wid, self.network.primary)
+                .await
+                .is_ok()
+        {
+            let _ = tx.commit().await;
+        }
+        let restore = Call {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        };
+        if workspace_admin.activate(wid, &restore).await.is_ok()
+            && let Ok(mut tx) = self.store.write(&self.ctx, fence).await
+            && tx
+                .complete_account_restore(id, wid, self.network.primary)
+                .await
+                .is_ok()
+        {
+            let _ = tx.commit().await;
+        }
+    }
+
+    /// Retry one due durable account restore queued after a rejected or
+    /// cancelled deletion whose W slot had already been deactivated.
+    pub(super) async fn process_account_restore(&self, call: &Call) -> Result<bool> {
+        let Some(workspace_admin) = self.workspace_admin.clone() else {
+            return Ok(false);
+        };
+        let mut tx = self.write(call).await?;
+        let fence = tx.fence().clone();
+        let next = tx.next_account_restore().await?;
+        tx.commit().await?;
+        let Some((id, wid)) = next else {
+            return Ok(false);
+        };
+        let Ok(_guard) = self
+            .exchange_lock(&format!("delete:{wid}"))
+            .await
+            .try_lock_owned()
+        else {
+            return Ok(false);
+        };
+        workspace_admin.activate(wid, call).await?;
+        let mut tx = self.store.write(&self.ctx, &fence).await?;
+        tx.complete_account_restore(id, wid, self.network.primary)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn account_delete(
+        &self,
+        wid: Uuid,
+        s: &Active,
+        u: &Upstream,
+        data: &Value,
+        ip: Option<IpAddr>,
+        call: &Call,
+    ) -> Result<Response> {
+        if data["confirm"] != "DELETE" {
+            return Err(error(400, "请确认注销"));
+        }
+        if !self.provider.attested() {
+            return Err(error(503, "暂时无法注销账号，请稍后重试"));
+        }
+        if s.issuer != self.provider.base {
+            return Err(CoreError::Forbidden);
+        }
+        if wid == self.network.primary {
+            return Err(error(403, "这是这台 NexBot 的主账号，不能在这里注销"));
+        }
+        if self
+            .read()
+            .await?
+            .account_subject_deleted(&s.issuer, &s.subject)
+            .await?
+        {
+            return Err(error(410, "该账号已注销，请重新注册"));
+        }
+        if !provider::scoped(&u.cookie) {
+            return Err(error(403, "请重新登录后再注销账号"));
+        }
+        if HeaderValue::from_str(&u.csrf).is_err() || u.subject != s.subject {
+            return Err(CoreError::Busy);
+        }
+        let Some(workspace_admin) = self.workspace_admin.clone() else {
+            return Err(error(503, "暂时无法注销账号，请稍后重试"));
+        };
+        let _guard = self
+            .exchange_lock(&format!("delete:{wid}"))
+            .await
+            .try_lock_owned()
+            .map_err(|_| CoreError::Busy)?;
+        let id = Uuid::new_v4();
+        let mut tx = self.write(call).await?;
+        let fence = tx.fence().clone();
+        let streams = tx
+            .prepare_account_delete(
+                id,
+                wid,
+                self.network.primary,
+                &s.issuer,
+                &s.subject,
+                &s.session,
+            )
+            .await?;
+        if let Err(e) = tx.commit().await {
+            self.abort_account_delete(id, wid).await;
+            return Err(e);
+        }
+        self.speech.isolate(wid);
+        if let Some(node) = &self.passthrough {
+            node.disconnect_digests(streams.devices, streams.sessions);
+        }
+        if let Err(e) = call.check().and_then(|_| self.fault(13)) {
+            self.abort_account_delete(id, wid).await;
+            return Err(e);
+        }
+        if workspace_admin.deactivate(wid, call).await.is_err() {
+            self.abort_account_delete(id, wid).await;
+            return Err(error(503, "暂时无法注销账号，请稍后重试"));
+        }
+        if let Err(e) = call.check() {
+            let _ = self.unsent(&id.to_string(), None).await;
+            self.restore_rejected_account_delete(id, wid, &workspace_admin, &fence)
+                .await;
+            return Err(e);
+        }
+        let (result, rejected) = self.provider.delete(u, ip).await;
+        // Once the provider has seen the request, client cancellation is
+        // not evidence of failure. Bound persistence and isolation separately.
+        let mut cleanup_streams = None;
+        let registered = async {
+            if result.is_ok() {
+                let mut tx = self.store.write(&self.ctx, &fence).await?;
+                let streams = tx
+                    .complete_account_delete(id, wid, self.network.primary, &s.issuer, &s.subject)
+                    .await?;
+                self.protected_commit_as(tx, &id.to_string()).await?;
+                cleanup_streams = Some(streams);
+                Ok(())
+            } else {
+                self.store
+                    .register_result(
+                        &self.ctx,
+                        &fence,
+                        &InteractiveReceipt {
+                            id: &id.to_string(),
+                            kind: "delete",
+                            state: if rejected { "failed" } else { "unknown" },
+                            ticket: None,
+                        },
+                    )
+                    .await
+            }
+        }
+        .await;
+        if !rejected {
+            self.speech.isolate(wid);
+            if let (Some(node), Some(streams)) = (&self.passthrough, cleanup_streams) {
+                node.disconnect_digests(streams.devices, streams.sessions);
+            }
+        } else if registered.is_ok() {
+            self.restore_rejected_account_delete(id, wid, &workspace_admin, &fence)
+                .await;
+        }
+        registered?;
+        set_cookie(reply(202, result?), CLEAR)
     }
     async fn revoke(
         &self,
@@ -346,6 +604,27 @@ impl Gateway {
             || self.read().await?.deletion_status(id, wid).await? != "unknown"
         {
             return Err(CoreError::Conflict);
+        }
+        if self.is_unified() {
+            if wid.is_nil() || wid == self.ctx.wid() || wid == self.network.primary {
+                return Err(CoreError::Forbidden);
+            }
+            self.bindings.protection.check(&wid.to_string())?;
+            let workspace_admin = self
+                .workspace_admin
+                .as_ref()
+                .ok_or(CoreError::MissingService)?;
+            call.check()?;
+            let sent = Call {
+                deadline: call.deadline,
+                cancel: tokio_util::sync::CancellationToken::new(),
+            };
+            workspace_admin.activate(wid, &sent).await?;
+            let mut tx = self.write(&sent).await?;
+            tx.release_account_isolation(id, wid, self.network.primary, evidence)
+                .await?;
+            tx.commit().await?;
+            return Ok(());
         }
         self.allow_legacy(wid).await?;
         self.bindings.protection.check(&wid.to_string())?;

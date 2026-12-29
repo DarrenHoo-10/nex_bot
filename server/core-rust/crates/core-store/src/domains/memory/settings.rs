@@ -131,6 +131,28 @@ impl<M: Send> PgTx<M> {
         Ok(v)
     }
     pub async fn memory_core(&mut self, owner: &str, bot: &str) -> Result<Value> {
+        self.core_for_audience(owner, bot, false).await
+    }
+
+    pub(in crate::domains) async fn prompt_memory(
+        &mut self,
+        bot: &str,
+        public: bool,
+    ) -> Result<String> {
+        let disabled: bool = val!(self, "SELECT EXISTS(
+            SELECT FROM app.assistant_memory_settings a WHERE a.bot_id=$1 AND a.version>0 AND
+            (a.enabled<>1 OR NOT EXISTS(SELECT FROM app.workspace_memory_settings w WHERE w.enabled=1)))", bot);
+        if disabled {
+            return Ok("长期记忆已关闭；连续对话和原文历史检索仍可使用。".into());
+        }
+        if !self.memory_tool_search_allowed(bot).await? {
+            return Ok("长期记忆检索已禁用".into());
+        }
+        let core = self.core_for_audience("local-owner", bot, public).await?;
+        Ok(string(&core, "rendered").to_owned())
+    }
+
+    async fn core_for_audience(&mut self, owner: &str, bot: &str, public: bool) -> Result<Value> {
         self.memory_bot(owner, bot).await?;
         let mut entries = vec![];
         let mut about = Vec::new();
@@ -141,6 +163,9 @@ impl<M: Send> PgTx<M> {
             let mut v = raw.unwrap_or_else(
                 || json!({"version":0,"updatedAt":0,"content":{"about":[],"topics":[]}}),
             );
+            if public {
+                v["content"]["about"] = json!([]);
+            }
             for line in v["content"]["about"]
                 .as_array()
                 .into_iter()
@@ -152,6 +177,11 @@ impl<M: Send> PgTx<M> {
             let mut visible = Vec::new();
             for t in v["content"]["topics"].as_array().into_iter().flatten() {
                 let reference = string(t, "ref");
+                // Only memories backed by verified public sources may carry
+                // a core line outside the owner's chat. Never include free text.
+                if public && !reference.starts_with("memory:") {
+                    continue;
+                }
                 if !reference.is_empty() {
                     let Some((kind, id)) = reference.split_once(':') else {
                         continue;
@@ -159,7 +189,7 @@ impl<M: Send> PgTx<M> {
                     let reader = Reader {
                         owner,
                         bot,
-                        public: false,
+                        public,
                         search_allowed: true,
                     };
                     let ids = [id.to_owned()];
@@ -169,6 +199,7 @@ impl<M: Send> PgTx<M> {
                         ..Default::default()
                     };
                     let pools: &[Pool] = match kind {
+                        "memory" if public => &[Pool::Memory],
                         "episode" => &[Pool::Episode],
                         "memory" => &[Pool::Document, Pool::Memory],
                         _ => &[],
@@ -213,7 +244,12 @@ impl<M: Send> PgTx<M> {
             .into(),
         ];
         lines.extend(about);
-        let rendered = super::editor::render_core(lines, topics, self.residents(owner, bot).await?);
+        let residents = if public {
+            Vec::new()
+        } else {
+            self.residents(owner, bot).await?
+        };
+        let rendered = super::editor::render_core(lines, topics, residents);
         Ok(
             json!({"bot":entries[0],"workspace":entries[1],"limit":1500,"rendered":rendered,"tokens":tokens(&rendered)}),
         )

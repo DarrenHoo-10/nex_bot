@@ -51,6 +51,19 @@ pub struct ImportedAccountSession<'a> {
 }
 
 impl<M: Send> PgTx<M> {
+    pub async fn list_account_session_digests(&mut self, account: Uuid) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT token_hash FROM control.account_sessions
+             WHERE wid=$1 AND account_wid=$2 AND revoked_at IS NULL AND expires_at>$3",
+        )
+        .bind(self.unified_wid()?)
+        .bind(account)
+        .bind(now())
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     pub async fn owns_login_transaction(&mut self, id: &str) -> Result<bool> {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM control.login_transactions WHERE wid=$1 AND id=$2)",
@@ -172,12 +185,23 @@ impl PgWrite {
         account_wid: Uuid,
         issue: IssueAccountSession<'_>,
     ) -> Result<()> {
+        self.issue_account_session_with_devices(account_wid, issue, &Default::default())
+            .await
+    }
+
+    pub async fn issue_account_session_with_devices(
+        &mut self,
+        account_wid: Uuid,
+        issue: IssueAccountSession<'_>,
+        online: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
         let at = now();
         if issue.expires_at <= at || issue.upstream.expires_at <= at {
             return Err(CoreError::Unauthorized);
         }
         let reference = format!("identity-session:{}", issue.session_id);
         let cipher = issue.vault.seal(issue.upstream)?;
+        let instance = issue.client.as_ref().and_then(|c| c.client_instance_hash);
         self.insert_account_session(
             account_wid,
             ImportedAccountSession {
@@ -201,7 +225,63 @@ impl PgWrite {
             },
             Some(issue.upstream.is_internal),
         )
-        .await
+        .await?;
+        // insert_account_session holds the account route lock. Count after
+        // the insert, so concurrent issuances cannot each take the last slot.
+        self.limit_account_clients(
+            account_wid,
+            issue.session_id,
+            instance,
+            online,
+            issue.upstream,
+            issue.vault,
+        )
+        .await?;
+        self.queue_account_change(account_wid, "login", issue.session_id)
+            .await
+    }
+
+    // Caller holds the account route lock. As in single-owner mode, replace
+    // the same machine on login, then evict offline clients before online ones.
+    pub(super) async fn limit_account_clients(
+        &mut self,
+        account: Uuid,
+        current: &str,
+        instance: Option<&str>,
+        online: &std::collections::BTreeSet<String>,
+        upstream: &Upstream,
+        vault: &Vault,
+    ) -> Result<()> {
+        let mut clients = self.account_clients(account).await?;
+        let slots = if clients.iter().any(|c| c.session_id == current) {
+            9
+        } else {
+            10
+        };
+        clients.retain(|c| c.session_id != current);
+        clients.sort_by_key(|c| {
+            (
+                online.contains(&c.session_id),
+                c.last_seen_at,
+                c.created_at,
+                c.session_id.clone(),
+            )
+        });
+        let (replaced, rest): (Vec<_>, Vec<_>) = clients
+            .into_iter()
+            .partition(|c| instance.is_some() && c.client_instance_hash.as_deref() == instance);
+        let excess = rest.len().saturating_sub(slots);
+        for old in replaced.into_iter().chain(rest.into_iter().take(excess)) {
+            self.revoke_account_session_except(
+                account,
+                &old.session_id,
+                true,
+                vault,
+                Some(&upstream.cookie),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub async fn import_account_session(
@@ -287,6 +367,42 @@ impl PgWrite {
         Ok(())
     }
 
+    pub async fn rename_account_client(
+        &mut self,
+        account_wid: Uuid,
+        session_id: &str,
+        machine: Option<&str>,
+        name: &str,
+    ) -> Result<()> {
+        if session_id.is_empty() || name.trim().is_empty() || name.encode_utf16().count() > 100 {
+            return Err(CoreError::Invalid);
+        }
+        let changed = sqlx::query(
+            "UPDATE control.account_sessions s SET client_name=$5
+             FROM control.account_route a
+             WHERE s.wid=$1 AND s.account_wid=$2 AND s.id=$3
+               AND a.wid=s.wid AND a.account_wid=s.account_wid AND a.state='active'
+               AND ($4::text IS NULL OR s.client_instance_hash=$4)
+               AND s.client_name IS NOT NULL AND s.revoked_at IS NULL AND s.expires_at>$6
+               AND NOT EXISTS(SELECT FROM control.revocation v WHERE v.wid=s.wid
+                 AND v.kind='session' AND v.digest=decode(s.token_hash,'hex'))",
+        )
+        .bind(self.unified_wid()?)
+        .bind(account_wid)
+        .bind(session_id)
+        .bind(machine)
+        .bind(name)
+        .bind(now())
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(CoreError::NotFound);
+        }
+        Ok(())
+    }
+
     pub async fn touch_account_session_seen(
         &mut self,
         account_wid: Uuid,
@@ -341,6 +457,18 @@ impl PgWrite {
         client_only: bool,
         vault: &Vault,
     ) -> Result<()> {
+        self.revoke_account_session_except(account_wid, session_id, client_only, vault, None)
+            .await
+    }
+
+    async fn revoke_account_session_except(
+        &mut self,
+        account_wid: Uuid,
+        session_id: &str,
+        client_only: bool,
+        vault: &Vault,
+        keep_cookie: Option<&str>,
+    ) -> Result<()> {
         let wid = self.unified_wid()?;
         let row = sqlx::query(
             "SELECT s.revoked_at,s.token_hash,s.version,s.ciphertext,s.protocol,a.subject
@@ -358,7 +486,22 @@ impl PgWrite {
         }
         let digest: &str = row.try_get("token_hash").map_err(db_error)?;
         let version = row.try_get::<i64, _>("version").map_err(db_error)? as u64;
-        self.discard_refresh(digest, version).await?;
+        let pending: Option<String> = sqlx::query_scalar(
+            "DELETE FROM control.refresh_receipt
+             WHERE wid=$1 AND target_wid=$2 AND session_id=$3 AND version=$4 AND previous=$5
+             RETURNING replacement",
+        )
+        .bind(wid)
+        .bind(account_wid)
+        .bind(session_id)
+        .bind(version as i64)
+        .bind(digest)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if let Some(replacement) = pending {
+            self.block_credential(&replacement, version + 1).await?;
+        }
         self.block_credential(digest, version).await?;
         let at = now();
         sqlx::query(
@@ -372,6 +515,8 @@ impl PgWrite {
         .execute(self.connection())
         .await
         .map_err(db_error)?;
+        self.queue_account_change(account_wid, "revoked", session_id)
+            .await?;
 
         // Reuse the existing one-shot upstream revocation worker. A damaged
         // cookie must never prevent the local revocation from committing.
@@ -380,6 +525,7 @@ impl PgWrite {
                 .try_get::<Option<&str>, _>("ciphertext")
                 .map_err(db_error)?
             && let Ok(upstream) = vault.open::<Upstream>(cipher)
+            && keep_cookie != Some(upstream.cookie.as_str())
             && upstream.subject == row.try_get::<&str, _>("subject").map_err(db_error)?
             && upstream.expires_at > at
         {

@@ -50,7 +50,10 @@ impl LibraryBridge {
         if ids.len() > 128 {
             return Err(CoreError::TooLarge);
         }
-        let acl = page_visibility(matches!(tx.context().principal(), Principal::Device(_)));
+        let acl = page_visibility(matches!(
+            tx.context().principal(),
+            Principal::Device(_) | Principal::ExternalBot(_)
+        ));
         let sql = format!(
             "SELECT v.ref_id,v.content_hash,v.vector
            FROM app.memory_vectors v JOIN app.memory_documents d ON d.wid=v.wid AND d.id=v.ref_id
@@ -90,7 +93,10 @@ impl LibraryBridge {
         tx.lock_workflow().await?;
         let owner = self.authorize(tx).await?;
         tx.check_owner(&owner)?;
-        let device = matches!(tx.context().principal(), Principal::Device(_));
+        let device = matches!(
+            tx.context().principal(),
+            Principal::Device(_) | Principal::ExternalBot(_)
+        );
         let visibility = page_visibility(device);
         if !whole_book {
             let parent = tx.lock_page_books(&owner, id, None).await?;

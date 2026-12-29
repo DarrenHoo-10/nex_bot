@@ -185,22 +185,32 @@ impl PgRead {
            JOIN app.runtime_input_deliveries d ON d.input_id=i.id
            WHERE i.task_id=$1 AND i.status='accepted' AND d.status='pending' AND i.input_seq>$2 ORDER BY i.input_seq",
               task,number(after)?);
-        rows.into_iter()
-            .map(|(event_id, n, kind, request_hash, text)| {
-                Ok(Input {
-                    event_id,
-                    seq: n.try_into().map_err(|_| CoreError::Invalid)?,
-                    request_hash,
-                    delivery: match kind.as_str() {
-                        "start" => Delivery::Prompt,
-                        "steer" => Delivery::Steer,
-                        "supplement" => Delivery::Supplement,
-                        _ => return Err(CoreError::Invalid),
-                    },
-                    content: vec![Content::Text { text }],
-                })
-            })
-            .collect()
+        let mut inputs = Vec::with_capacity(rows.len());
+        for (event_id, n, kind, request_hash, text) in rows {
+            let has_links = text.contains("/api/attachments/");
+            let mut content = vec![Content::Text { text }];
+            if has_links {
+                content.extend(
+                    self.input_images(run, &event_id)
+                        .await?
+                        .into_iter()
+                        .map(Content::Media),
+                );
+            }
+            inputs.push(Input {
+                event_id,
+                seq: n.try_into().map_err(|_| CoreError::Invalid)?,
+                request_hash,
+                delivery: match kind.as_str() {
+                    "start" => Delivery::Prompt,
+                    "steer" => Delivery::Steer,
+                    "supplement" => Delivery::Supplement,
+                    _ => return Err(CoreError::Invalid),
+                },
+                content,
+            });
+        }
+        Ok(inputs)
     }
     pub async fn run_alive(&mut self, run: &Run) -> Result<bool> {
         let valid:bool=val!(self,"SELECT EXISTS(SELECT FROM app.run_lease l WHERE run_id=$1 AND generation=$2

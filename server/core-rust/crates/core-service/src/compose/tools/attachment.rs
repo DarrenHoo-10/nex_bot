@@ -1,11 +1,171 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use core_domain::domains::attachments as files;
-use core_store::Store;
+use core_store::{Store, domains::attachments::Blob};
 
 const MAX_READ_CHARS: usize = 80_000;
+const MAX_CHAT_IMAGE: usize = 10 * 1024 * 1024;
 
 pub(super) const ENTRIES: &[Entry] = &[stateful("attachment.read", Task, Direct, prepare)];
+
+pub enum ImageInput<'a> {
+    Local(Option<&'a domains::attachments::Files>),
+    Downloaded {
+        row: &'a files::Record,
+        key: &'a str,
+        digest: &'a str,
+        encoded: String,
+    },
+}
+
+impl ImageInput<'_> {
+    /// Called after the tool-specific source checks. Only an authorized
+    /// remote attachment may defer the operation to the outbound lane.
+    pub(super) async fn read(
+        self,
+        tx: &mut PgWrite,
+        row: &files::Record,
+    ) -> Result<Option<String>> {
+        self.resolve(row, tx.attachment_blob(&row.file.id).await?)
+            .await
+    }
+
+    async fn resolve(self, row: &files::Record, blob: Blob) -> Result<Option<String>> {
+        match (self, blob) {
+            (Self::Local(_), Blob::Remote { .. }) => Ok(None),
+            (Self::Local(files), blob @ Blob::Local(_)) => files
+                .ok_or(CoreError::MissingService)?
+                .read_blob_base64(&row.file.id, blob, MAX_CHAT_IMAGE, Some(row.file.size))
+                .await
+                .map(Some),
+            (
+                Self::Downloaded {
+                    row: old,
+                    key,
+                    digest,
+                    encoded,
+                },
+                Blob::Remote {
+                    key: current,
+                    digest: hash,
+                },
+            ) if old.file == row.file
+                && old.message == row.message
+                && old.session == row.session
+                && key == current
+                && digest == hash =>
+            {
+                Ok(Some(encoded))
+            }
+            _ => Err(CoreError::Forbidden),
+        }
+    }
+}
+
+pub(super) async fn prepare_image(
+    svc: &Services,
+    w: &Workspace,
+    tx: &mut PgWrite,
+    op: &Operation,
+    run: ChatImage,
+) -> Result<Outbound> {
+    use core_domain::domains::runtime::ToolRecheck;
+    use core_store::{
+        WriteTx, domains::runtime::ToolReceipt, postgres::registration::Registration,
+    };
+
+    let id = op
+        .args
+        .get("attachmentId")
+        .and_then(Value::as_str)
+        .ok_or(CoreError::Invalid)?
+        .to_owned();
+    let row = tx.attachment(&id).await?.ok_or(CoreError::Forbidden)?;
+    let Blob::Remote { key, digest } = tx.attachment_blob(&id).await? else {
+        return Err(CoreError::Conflict);
+    };
+    let attempt = tx.chat_image_attempt(op).await?;
+    let fence = tx.fence().clone();
+    let svc = svc.clone();
+    let w = w.clone();
+    let version = op.version;
+    let hash = op.hash.clone();
+    Ok(Box::new(move |call| {
+        Box::pin(async move {
+            call.check()?;
+            let call_id = &attempt.payload_ref;
+            let blob = Blob::Remote {
+                key: key.clone(),
+                digest: digest.clone(),
+            };
+            let prepared = async {
+                let encoded = svc
+                    .files
+                    .read_blob_base64(&id, blob, MAX_CHAT_IMAGE, Some(row.file.size))
+                    .await?;
+                call.check()?;
+                let mut tx = svc.store.write(&svc.job, &fence).await?;
+                tx.lock_workflow().await?;
+                let op = tx.operation(call_id).await?;
+                if op.version != version || op.hash != hash {
+                    return Err(CoreError::Forbidden);
+                }
+                w.recheck(&mut tx, &op).await?;
+                if !matches!(
+                    tx.check_group_tool(&w.bridge(), &op.task, &op.action, &json!(op.args))
+                        .await?,
+                    core_store::domains::groups::ToolPermission::Allowed
+                ) {
+                    return Err(CoreError::Forbidden);
+                }
+                let (bot, conversation, session) = tx.feishu_task_chat(&op.task).await?;
+                let caller = tx.tool_caller(&op.task).await?;
+                let private = caller.source.owner()
+                    && !session.is_empty()
+                    && tx.projected_version(&session).await?.is_some();
+                let context = ToolContext {
+                    operation: &op,
+                    bot,
+                    conversation,
+                    session,
+                    private,
+                    source: caller.source,
+                    public: caller.public,
+                    channel: caller.channel,
+                };
+                let input = ImageInput::Downloaded {
+                    row: &row,
+                    key: &key,
+                    digest: &digest,
+                    encoded,
+                };
+                let result = run(&w, &mut tx, context, input)
+                    .await?
+                    .ok_or(CoreError::Conflict)?;
+                let dispatch = delivered(call_id.clone(), result);
+                // The driver registers this same observation after dispatch.
+                // Its exact replay is idempotent, including after a lost ACK.
+                ToolReceipt {
+                    attempt: &attempt,
+                    operation: &op,
+                    result: &dispatch,
+                    mask: &w,
+                }
+                .record(&mut tx)
+                .await?;
+                Ok((tx, dispatch))
+            }
+            .await;
+            let (tx, dispatch) = match prepared {
+                Ok(pair) => pair,
+                Err(e) => return Ok(failed(call_id.clone(), e)),
+            };
+            call.check()?;
+            tx.commit().await?;
+            Ok(dispatch)
+        })
+    }))
+}
 
 /// Authorizes the attachment in the locked transaction, then decrypts local or
 /// OSS bytes outside the transaction and re-authorizes + vault-redacts before returning.
@@ -193,6 +353,50 @@ mod tests {
         },
     };
     use core_wire::internal::{RouteTarget, Target};
+
+    #[tokio::test]
+    async fn remote_chat_image_is_deferred_and_bound_to_the_original_source() {
+        let row = |message: &str| Record {
+            file: core_wire::domains::attachments::File {
+                id: "file".into(),
+                bot_id: "bot".into(),
+                name: "a.png".into(),
+                mime: "image/png".into(),
+                size: 3,
+            },
+            session: "session".into(),
+            message: Some(message.into()),
+        };
+        let source = row("original");
+        let remote = |digest: &str| Blob::Remote {
+            key: "object".into(),
+            digest: digest.into(),
+        };
+        let downloaded = || ImageInput::Downloaded {
+            row: &source,
+            key: "object",
+            digest: "digest",
+            encoded: "YWJj".into(),
+        };
+        assert_eq!(
+            ImageInput::Local(None)
+                .resolve(&source, remote("digest"))
+                .await,
+            Ok(None)
+        );
+        assert_eq!(
+            downloaded().resolve(&source, remote("digest")).await,
+            Ok(Some("YWJj".into()))
+        );
+        assert_eq!(
+            downloaded().resolve(&source, remote("changed")).await,
+            Err(CoreError::Forbidden)
+        );
+        assert_eq!(
+            downloaded().resolve(&row("other"), remote("digest")).await,
+            Err(CoreError::Forbidden)
+        );
+    }
 
     fn test_node() -> PathBuf {
         let name = if cfg!(windows) { "node.exe" } else { "node" };

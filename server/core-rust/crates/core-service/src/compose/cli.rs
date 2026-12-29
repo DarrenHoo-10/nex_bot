@@ -50,12 +50,14 @@ pub(super) fn install(
     hub.bind_nex_scope(Arc::new(Scope))?;
     let cipher = state.service::<core_domain::legacy_crypto::WorkspaceCipher>()?;
     let chat = state.service::<domains::conversations::Links>()?.0.clone();
+    let workspace = state.service::<Arc<core_store::domains::runtime::bridge::Workspace>>()?;
     hub.bind_assistance(Arc::new(super::summary::translation::CliAssistance::new(
         state.store()?.clone(),
         job,
         cipher.clone(),
         network,
         chat,
+        &workspace.workspace_core,
     )))?;
     let audit = Arc::new(domains::runtime::Audit);
     let turns = core_store::domains::cli_sessions::OrganizerTurns::new(cipher);

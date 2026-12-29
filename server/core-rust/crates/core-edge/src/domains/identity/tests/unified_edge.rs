@@ -9,15 +9,21 @@ use tokio_tungstenite::{
 };
 
 fn node() -> Router {
+    let echo = get(|socket: WebSocketUpgrade| async move {
+        socket.on_upgrade(|mut ws| async move {
+            while let Some(Ok(msg)) = ws.recv().await {
+                if ws.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        })
+    });
     Router::new()
         .route("/api/events",get(||async{([("content-type","text/event-stream")],"data: node\n\n")}))
-        .route("/dcp/v1/connect",get(|socket:WebSocketUpgrade|async move{
-            socket.on_upgrade(|mut ws| async move{
-                while let Some(Ok(msg))=ws.recv().await{
-                    if ws.send(msg).await.is_err(){break}
-                }
-            })
-        }))
+        .route("/dcp/v1/connect",echo.clone())
+        .route("/api/cli-agents/stream",echo.clone())
+        .route("/api/computer/stream",echo.clone())
+        .route("/api/dictation/stream",echo)
         .fallback(|req:Request|async move{
             let (parts,body)=req.into_parts();
             let h=parts.headers;
@@ -30,7 +36,7 @@ fn node() -> Router {
         })
 }
 
-async fn setup(db: &Database, mock: Option<Router>) -> (Fixture, Uuid) {
+pub(super) async fn setup(db: &Database, mock: Option<Router>) -> (Fixture, Uuid) {
     let f = fixture_full(
         db,
         Arc::new(Dependencies),
@@ -115,6 +121,288 @@ async fn login_as(f: &Fixture, email: &str) -> Value {
     )
     .await
     .1
+}
+
+async fn issue(g: &Gateway, wid: Uuid, id: &str, token: &str, seen: i64) {
+    let primary = wid == g.network.primary;
+    let user = Upstream {
+        cookie: format!("nexbot_{}", if primary { "1" } else { "4" }.repeat(64)),
+        csrf: "csrf".into(),
+        display_name: "test".into(),
+        email: None,
+        subject: if primary { "one" } else { "new" }.into(),
+        expires_at: now() + MONTH * 2,
+        is_internal: false,
+    };
+    let mut tx = g.write(&call()).await.unwrap();
+    tx.issue_account_session(
+        wid,
+        IssueAccountSession {
+            issuer: &g.provider.base,
+            upstream: &user,
+            vault: &g.vault,
+            session_id: id,
+            token_hash: &hash(token),
+            workspace_id: "personal",
+            user_id: "local-owner",
+            external_identity_id: &user.subject,
+            expires_at: now() + 600_000,
+            client: Some(AccountClient {
+                name: "browser",
+                last_seen_at: seen,
+                client_instance_hash: None,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    g.commit_login(tx, &hash(token)).await.unwrap();
+}
+
+#[tokio::test]
+async fn account_refresh_retries_promotes_once_and_logout_cancels_pending_delivery() {
+    isolated(|db| async move {
+        let (f, other) = setup(&db, Some(workspace())).await;
+        let primary = f.g.network.primary;
+        issue(&f.g, primary, "same:id", "primary", now()).await;
+        issue(&f.g, other, "same:id", "other", now()).await;
+        let refresh = |token| req("/api/auth/refresh", token, Some(json!({})));
+        let (headers, first) = run(&f.public, refresh("other"), 200).await;
+        let replacement = first["token"].as_str().unwrap();
+        assert_eq!(replacement.len(), 43);
+        assert!(
+            headers["set-cookie"]
+                .to_str()
+                .unwrap()
+                .contains(replacement)
+        );
+        assert!(first["expiresAt"].as_i64().unwrap() > now() + MONTH / 2);
+        assert_eq!(run(&f.public, refresh("other"), 200).await.1, first);
+        let open = || req("/api/thing/42", replacement, None);
+        control(&f.g, other, "drain").await;
+        run(&f.public, open(), 503).await;
+        control(&f.g, other, "activate").await;
+        let (a, b) = tokio::join!(run(&f.public, open(), 200), run(&f.public, open(), 200));
+        for (_, response) in [a, b] {
+            assert_eq!(response["wid"], json!(other));
+        }
+        run(&f.public, refresh("other"), 401).await;
+        let mut read = f.g.read().await.unwrap();
+        for (token, wid, version) in [("primary", primary, 1), (replacement, other, 2)] {
+            let s = read
+                .lookup_account_session_by_digest(&hash(token))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(s.account_wid, wid);
+            assert_eq!(s.active.session.version, version);
+        }
+        assert!(read.revoked_digest(&hash("other")).await.unwrap());
+        drop(read);
+        let (_, pending) = run(&f.public, refresh(replacement), 200).await;
+        run(
+            &f.public,
+            req("/api/auth/logout", replacement, Some(json!({}))),
+            200,
+        )
+        .await;
+        run(
+            &f.public,
+            req("/api/thing/42", pending["token"].as_str().unwrap(), None),
+            401,
+        )
+        .await;
+        let (id, state): (String, String) = sqlx::query_as(
+            "SELECT id,state FROM control.identity_effect WHERE kind='revoked' AND ref='same:id'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(id.starts_with(&format!("account:{other}:")));
+        assert_eq!(state, "done"); // no maintenance tick required
+        assert_eq!(
+            run(&f.public, req("/api/thing/42", "primary", None), 200)
+                .await
+                .1["wid"],
+            json!(primary)
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn login_caps_each_account_and_revokes_the_oldest_client() {
+    isolated(|db| async move {
+        let (f, other) = setup(&db, Some(workspace())).await;
+        issue(&f.g, f.g.network.primary, "c0", "primary", 1).await;
+        for i in 0..11 {
+            let id = format!("c{i}");
+            issue(&f.g, other, &id, &id, i + 1).await;
+        }
+        let mut read = f.g.read().await.unwrap();
+        let clients = read.account_clients(other).await.unwrap();
+        assert_eq!(clients.len(), 10);
+        assert!(clients.iter().all(|c| c.session_id != "c0"));
+        assert!(read.revoked_digest(&hash("c0")).await.unwrap());
+        assert_eq!(
+            read.account_clients(f.g.network.primary)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(read);
+        delivery::edge_tick(&f, false).await;
+        assert_eq!(f.counts.logout.load(SeqCst), 0); // retained upstream cookie
+    })
+    .await
+}
+
+#[tokio::test]
+async fn browser_disconnect_is_scoped_by_namespace_and_account() {
+    isolated(|db| async move {
+        let (mut f, other) = setup(&db, Some(workspace())).await;
+        let (listener, addr) = socket().await;
+        f.servers.push(serve(listener, f.public.clone()));
+        let mut streams = Vec::new();
+        for path in [
+            "/api/cli-agents/stream",
+            "/api/computer/stream",
+            "/dcp/v1/connect",
+        ] {
+            let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+            if path == "/dcp/v1/connect" {
+                request
+                    .headers_mut()
+                    .insert("authorization", "Bearer browser".parse().unwrap());
+            } else {
+                request
+                    .headers_mut()
+                    .insert("cookie", "nex=browser".parse().unwrap());
+            }
+            streams.push(connect_async(request).await.unwrap().0);
+        }
+        issue(&f.g, other, "old", "browser", now()).await;
+        assert_eq!(
+            control(&f.g, f.g.network.primary, "disconnect-ws").await["disconnectedWs"],
+            0
+        );
+        assert_eq!(
+            control(&f.g, other, "disconnect-ws").await["disconnectedWs"],
+            2
+        );
+        let mut device = streams.pop().unwrap();
+        for mut ws in streams {
+            assert!(!matches!(
+                tokio::time::timeout(Duration::from_secs(3), ws.next())
+                    .await
+                    .unwrap(),
+                Some(Ok(Message::Text(_)))
+            ));
+        }
+        let message = Message::Text("alive".into());
+        device.send(message.clone()).await.unwrap();
+        assert_eq!(device.next().await.unwrap().unwrap(), message);
+    })
+    .await
+}
+
+#[cfg(feature = "site")]
+#[tokio::test]
+async fn dictation_targets_the_session_workspace_and_shares_the_node_budget() {
+    use core_wire::domains::dictation::PATH;
+    use tokio_tungstenite::tungstenite::Error;
+    isolated(|db| async move {
+        let w = Router::new().route(
+            PATH,
+            get(|h: HeaderMap, socket: WebSocketUpgrade| async move {
+                let proof = Proof::decode(
+                    h[ENVELOPE].to_str().unwrap(),
+                    h[SIGNATURE].to_str().unwrap(),
+                )
+                .unwrap();
+                let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
+                key(1)
+                    .verify(
+                        proof.signed(),
+                        &env,
+                        RouteTarget {
+                            wid: env.wid,
+                            target: Target::Workspace,
+                        },
+                        1,
+                        PATH,
+                    )
+                    .unwrap();
+                assert!(!h.contains_key("authorization") && !h.contains_key("cookie"));
+                assert_eq!(env.session_id.as_deref(), Some("shared"));
+                socket.on_upgrade(move |mut ws| async move {
+                    ws.send(axum::extract::ws::Message::Text(env.wid.to_string().into()))
+                        .await
+                        .unwrap();
+                    let _ = ws.recv().await;
+                })
+            }),
+        );
+        let (mut f, other) = setup(&db, Some(w)).await;
+        let (listener, addr) = socket().await;
+        f.servers.push(serve(listener, f.public.clone()));
+        let primary = f.g.network.primary;
+        issue(&f.g, primary, "shared", "first", now()).await;
+        issue(&f.g, other, "shared", "second", now()).await;
+        let connect = |token: &str, origin: bool| {
+            let mut r = format!("ws://{addr}{PATH}").into_client_request().unwrap();
+            r.headers_mut()
+                .insert("host", "example.org".parse().unwrap());
+            r.headers_mut()
+                .insert("cookie", format!("nex={token}").parse().unwrap());
+            if origin {
+                r.headers_mut()
+                    .insert("origin", "https://example.org".parse().unwrap());
+            }
+            connect_async(r)
+        };
+        assert!(matches!(connect("second",false).await,Err(Error::Http(r)) if r.status()==403));
+        let mut held = Vec::new();
+        for (token, wid) in [("first", primary), ("second", other), ("second", other)] {
+            let (mut ws, _) = connect(token, true).await.unwrap();
+            assert_eq!(
+                ws.next().await.unwrap().unwrap(),
+                Message::text(wid.to_string())
+            );
+            held.push(ws);
+        }
+        assert!(matches!(connect("second",true).await,Err(Error::Http(r)) if r.status()==429));
+        for _ in 0..5 {
+            held.push(connect("node", true).await.unwrap().0);
+        }
+        assert!(matches!(connect("first",true).await,Err(Error::Http(r)) if r.status()==429));
+        issue(&f.g, other, "migrated", "node", now()).await;
+        assert_eq!(control(&f.g, other, "activate").await["disconnectedWs"], 5);
+        let (_, rotated) = run(
+            &f.public,
+            req("/api/auth/refresh", "second", Some(json!({}))),
+            200,
+        )
+        .await;
+        let next = rotated["token"].as_str().unwrap();
+        run(&f.public, req("/api/auth/status", next, None), 200).await;
+        run(
+            &f.public,
+            req("/api/auth/logout", next, Some(json!({}))),
+            200,
+        )
+        .await;
+        for ws in &mut held[1..3] {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(msg.into_text().unwrap().contains("unauthorized"));
+        }
+    })
+    .await
 }
 
 #[tokio::test]
@@ -476,6 +764,237 @@ async fn all_resource_namespaces_precede_session_lookup() {
             assert_eq!(body["wid"], json!(other), "{kind}");
             assert_eq!(body["kind"], kind);
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unified_account_routes_state_profile_status_and_install_script() {
+    isolated(|db| async move {
+        let (f, other) = setup(&db, Some(workspace())).await;
+        let primary_login = login_as(&f, "dev@example.org").await;
+        let other_login = login_as(&f, "new@example.org").await;
+        let primary_token = primary_login["token"].as_str().unwrap();
+        let other_token = other_login["token"].as_str().unwrap();
+
+        // 1. /api/client/linux/install.sh (GET & HEAD) passes through to Node even with a migrated cookie.
+        let (_, install_get) = run(
+            &f.public,
+            req("/api/client/linux/install.sh", primary_token, None),
+            200,
+        )
+        .await;
+        assert_eq!(install_get["node"], true);
+        let head_req = HttpRequest::builder()
+            .method("HEAD")
+            .uri("/api/client/linux/install.sh")
+            .header("cookie", format!("nex={other_token}"))
+            .header("host", "example.org")
+            .body(Body::empty())
+            .unwrap();
+        run(&f.public, head_req, 200).await;
+
+        // 2. /api/client/login and /api/clients/invite return 410 matching Standard Edge.
+        for token in ["", primary_token, other_token] {
+            let (_, body) = run(
+                &f.public,
+                req("/api/client/login", token, Some(json!({"code":"x"}))),
+                410,
+            )
+            .await;
+            assert_eq!(body["error"], "请使用 NexorAI 账号登录");
+        }
+        for token in [primary_token, other_token] {
+            let (_, body) = run(
+                &f.public,
+                req("/api/clients/invite", token, Some(json!({}))),
+                410,
+            )
+            .await;
+            assert_eq!(body["error"], "请在其他设备使用同一账号登录");
+        }
+
+        // 3. Per-account profile, nickname rename, quota isolation, /api/auth/status, /api/session, and /api/state userProfile.
+        let (_, p0) = run(
+            &f.public,
+            req("/api/user/profile", primary_token, None),
+            200,
+        )
+        .await;
+        let (_, o0) = run(&f.public, req("/api/user/profile", other_token, None), 200).await;
+        assert_eq!(p0["isCustom"], false);
+        assert_eq!(o0["isCustom"], false);
+
+        let (_, p1) = run(
+            &f.public,
+            req(
+                "/api/user/nickname",
+                primary_token,
+                Some(json!({"nickname": "主号新昵称"})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(p1["nickname"], "主号新昵称");
+        assert_eq!(p1["isCustom"], true);
+        assert_eq!(p1["quota"]["used"], 1);
+
+        let (_, o1) = run(
+            &f.public,
+            req(
+                "/api/user/nickname",
+                other_token,
+                Some(json!({"nickname": "副号新昵称"})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(o1["nickname"], "副号新昵称");
+        assert_eq!(o1["isCustom"], true);
+        assert_eq!(o1["quota"]["used"], 1);
+
+        let (_, p_after) = run(
+            &f.public,
+            req("/api/user/profile", primary_token, None),
+            200,
+        )
+        .await;
+        let (_, o_after) = run(&f.public, req("/api/user/profile", other_token, None), 200).await;
+        assert_eq!(p_after["nickname"], "主号新昵称");
+        assert_eq!(p_after["quota"]["used"], 1);
+        assert_eq!(o_after["nickname"], "副号新昵称");
+        assert_eq!(o_after["quota"]["used"], 1);
+
+        for path in ["/api/auth/status", "/api/session"] {
+            let (_, st_p) = run(&f.public, req(path, primary_token, None), 200).await;
+            assert_eq!(st_p["account"]["nickname"], "主号新昵称");
+            assert_eq!(st_p["account"]["nicknameIsCustom"], true);
+            assert_eq!(st_p["account"]["nicknameVersion"], p_after["version"]);
+            assert_eq!(st_p["account"]["nicknameQuota"]["used"], 1);
+            assert_eq!(st_p["account"]["needsNickname"], false);
+
+            let (_, st_o) = run(&f.public, req(path, other_token, None), 200).await;
+            assert_eq!(st_o["account"]["nickname"], "副号新昵称");
+            assert_eq!(st_o["account"]["nicknameIsCustom"], true);
+            assert_eq!(st_o["account"]["nicknameVersion"], o_after["version"]);
+            assert_eq!(st_o["account"]["nicknameQuota"]["used"], 1);
+            assert_eq!(st_o["account"]["needsNickname"], false);
+        }
+
+        let (_, state_p) = run(&f.public, req("/api/state", primary_token, None), 200).await;
+        assert_eq!(state_p["wid"], json!(f.g.network.primary));
+        assert_eq!(state_p["userProfile"]["nickname"], "主号新昵称");
+        assert_eq!(state_p["userProfile"]["isCustom"], true);
+
+        let (_, state_o) = run(&f.public, req("/api/state", other_token, None), 200).await;
+        assert_eq!(state_o["wid"], json!(other));
+        assert_eq!(state_o["userProfile"]["nickname"], "副号新昵称");
+        assert_eq!(state_o["userProfile"]["isCustom"], true);
+
+        // 4. /api/account/methods & /api/account/link/{start,poll,confirm} with cross-account ticket isolation.
+        let (_, methods) = run(
+            &f.public,
+            req("/api/account/methods", other_token, Some(json!({}))),
+            200,
+        )
+        .await;
+        assert_eq!(methods["canBind"], true);
+
+        let (_, started_primary) = run(
+            &f.public,
+            req(
+                "/api/account/link/start",
+                primary_token,
+                Some(json!({"provider":"google","password":"secret"})),
+            ),
+            200,
+        )
+        .await;
+        let ticket_primary = started_primary["ticket"].as_str().unwrap();
+
+        let (_, started_other) = run(
+            &f.public,
+            req(
+                "/api/account/link/start",
+                other_token,
+                Some(json!({"provider":"google","password":"secret"})),
+            ),
+            200,
+        )
+        .await;
+        let ticket_other = started_other["ticket"].as_str().unwrap();
+        assert_ne!(ticket_primary, ticket_other);
+
+        let (_, polled) = run(
+            &f.public,
+            req(
+                "/api/account/link/poll",
+                other_token,
+                Some(json!({"ticket": ticket_other})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(polled["status"], "pending");
+
+        // Primary cannot confirm other's link ticket.
+        run(
+            &f.public,
+            req(
+                "/api/account/link/confirm",
+                primary_token,
+                Some(json!({"ticket": ticket_other})),
+            ),
+            410,
+        )
+        .await;
+
+        let (_, confirmed) = run(
+            &f.public,
+            req(
+                "/api/account/link/confirm",
+                other_token,
+                Some(json!({"ticket": ticket_other})),
+            ),
+            200,
+        )
+        .await;
+        assert_eq!(confirmed["status"], "linked");
+
+        // 5. /api/account/delete: bad confirm -> 400; primary -> 403; non-primary -> 503 (never 403 primary or 404).
+        run(
+            &f.public,
+            req(
+                "/api/account/delete",
+                primary_token,
+                Some(json!({"confirm":"NO"})),
+            ),
+            400,
+        )
+        .await;
+        let (_, del_primary) = run(
+            &f.public,
+            req(
+                "/api/account/delete",
+                primary_token,
+                Some(json!({"confirm":"DELETE"})),
+            ),
+            403,
+        )
+        .await;
+        assert!(del_primary["error"].as_str().unwrap().contains("主账号"));
+
+        let (_, del_other) = run(
+            &f.public,
+            req(
+                "/api/account/delete",
+                other_token,
+                Some(json!({"confirm":"DELETE"})),
+            ),
+            503,
+        )
+        .await;
+        assert!(!del_other["error"].as_str().unwrap().contains("主账号"));
     })
     .await;
 }

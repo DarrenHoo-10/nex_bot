@@ -229,7 +229,11 @@ pub(super) fn install(
     let ports = state.service::<Arc<core_store::domains::runtime::bridge::Workspace>>()?;
     ports
         .devices
-        .set(Arc::new(Live(Arc::downgrade(&state.service()?))))
+        .set(Arc::new(Live {
+            gateway: Arc::downgrade(&state.service()?),
+            protection: state.service()?,
+            files: Arc::downgrade(&state.service()?),
+        }))
         .map_err(|_| CoreError::Conflict)?;
     let groups = state.service::<domains::groups::Groups>()?;
     let mut bound = ports.bridge();
@@ -244,10 +248,26 @@ pub(super) fn install(
     }))
 }
 
-struct Live(std::sync::Weak<domains::devices::Gateway>);
+struct Live {
+    gateway: std::sync::Weak<domains::devices::Gateway>,
+    protection: Arc<core_store::domains::identity::protection::ProtectionLog>,
+    files: std::sync::Weak<domains::attachments::Files>,
+}
 impl core_store::domains::runtime::bridge::LiveDevices for Live {
+    fn protection(&self) -> &core_store::domains::identity::protection::ProtectionLog {
+        &self.protection
+    }
+    fn object_key(&self, id: &str) -> Result<Option<String>> {
+        self.files
+            .upgrade()
+            .ok_or(CoreError::MissingService)?
+            .objects
+            .as_ref()
+            .map(|o| o.key(id))
+            .transpose()
+    }
     fn status(&self, id: &str, socket: Uuid) -> Result<(bool, serde_json::Value)> {
-        self.0
+        self.gateway
             .upgrade()
             .ok_or(CoreError::Busy)?
             .external_status(id, socket)

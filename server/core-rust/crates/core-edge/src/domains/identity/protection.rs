@@ -5,7 +5,34 @@ pub use core_store::domains::identity::protection::ProtectionLog;
 use core_store::domains::identity::protection::{Action, Protection};
 
 impl Gateway {
-    pub(super) async fn commit_login(&self, mut tx: PgWrite, digest: &str) -> Result<()> {
+    async fn account_revocations(
+        &self,
+        tx: &mut PgWrite,
+        changes: &[Protection],
+    ) -> Result<(Vec<String>, Vec<(Uuid, String)>)> {
+        if !self.is_unified() || changes.is_empty() {
+            return Ok(Default::default());
+        }
+        // Speech can outlive a refresh. Match local subscriptions by W and
+        // session ID even when the digest that opened the stream has rotated.
+        Ok(tx
+            .new_account_revocations()
+            .await?
+            .into_iter()
+            .map(|(event, account, session)| (event, (account, session)))
+            .unzip())
+    }
+
+    pub(super) async fn commit_login(&self, tx: PgWrite, digest: &str) -> Result<()> {
+        self.commit_replacement(tx, digest, None).await
+    }
+
+    pub(super) async fn commit_replacement(
+        &self,
+        mut tx: PgWrite,
+        digest: &str,
+        staged: Option<&str>,
+    ) -> Result<()> {
         let log = &self.bindings.protection;
         let mut changes = Vec::new();
         for (kind, key, version) in tx.protections().await? {
@@ -15,10 +42,21 @@ impl Gateway {
             changes.push(Protection::new(Action::SessionReplacement, key, version));
         }
         self.fault(10)?;
-        tx.protect_changes(log, &format!("issue:{digest}"), changes.clone())
+        let fence = tx.fence().clone();
+        let (wake, sessions) = self.account_revocations(&mut tx, &changes).await?;
+        let operation = if staged.is_some() { "stage" } else { "issue" };
+        tx.protect_changes(log, &format!("{operation}:{digest}"), changes.clone())
             .await?;
         if tx.commit().await.is_err()
-            && if self.network.unified {
+            && if let Some(previous) = staged {
+                // The old digest was already live before this transaction.
+                // Only its exact replacement proves that evictions committed.
+                self.read()
+                    .await?
+                    .refresh_receipt(previous, false)
+                    .await?
+                    .is_none_or(|r| r.replacement != digest)
+            } else if self.network.unified {
                 self.read()
                     .await?
                     .lookup_account_session_by_digest(digest)
@@ -37,6 +75,10 @@ impl Gateway {
         for change in changes {
             log.confirm_replacement(&change.object)?;
         }
+        if !sessions.is_empty() {
+            self.speech.revoke(&[], &sessions);
+        }
+        self.wake_revocations(&fence, wake).await;
         Ok(())
     }
     pub(super) async fn protected_commit(&self, tx: PgWrite) -> Result<()> {
@@ -60,13 +102,22 @@ impl Gateway {
                 Ok(Protection::new(action, object, version))
             })
             .collect::<Result<Vec<_>>>()?;
-        let sessions = self.speech.revocations(&mut tx, &changes).await?;
+        let fence = tx.fence().clone();
+        let (wake, sessions) = if self.is_unified() {
+            self.account_revocations(&mut tx, &changes).await?
+        } else {
+            (
+                Vec::new(),
+                self.speech.revocations(&mut tx, &changes).await?,
+            )
+        };
         tx.protect_changes(log, operation, changes.clone()).await?;
         // The durable denial applies even if the commit acknowledgement
         // is lost. Close both legs without waiting for Node delivery.
         self.speech.revoke(&changes, &sessions);
         self.fault(11)?;
         tx.commit().await?;
+        self.wake_revocations(&fence, wake).await;
         self.fault(12)
     }
 }

@@ -33,6 +33,18 @@ pub(crate) fn check_service_body(ctx: &WorkspaceContext, raw: &[u8]) -> Result<(
     Ok(())
 }
 
+/// The SQL context for service calls is G's. Only the verified principal
+/// identifies the sending workspace.
+pub(crate) fn service_target(ctx: &WorkspaceContext, role: &str) -> Result<Uuid> {
+    let core_domain::access::Principal::Callback(peer) = ctx.principal() else {
+        return Err(CoreError::Forbidden);
+    };
+    peer.split_once(':')
+        .filter(|(name, _)| *name == role)
+        .and_then(|(_, id)| Uuid::parse_str(id).ok())
+        .ok_or(CoreError::Forbidden)
+}
+
 mod resolution;
 pub use resolution::{DeletionChecks, DeletionReceipt, DeletionVerifier};
 mod directory;
@@ -58,7 +70,9 @@ pub(crate) mod unified;
 pub use passthrough::PassthroughBackend;
 mod routes;
 mod routing;
+mod workspace_admin;
 pub use legacy::NodeAccounts;
+pub use workspace_admin::{WorkspaceAdminClient, WorkspaceSlotStatus};
 #[cfg(test)]
 mod tests;
 use auth::Resolved;
@@ -149,6 +163,8 @@ pub struct Gateway {
     store: PgStore,
     ctx: WorkspaceContext,
     passthrough: Option<PassthroughBackend>,
+    signup_admin: Option<login::SignupAdmin>,
+    workspace_admin: Option<WorkspaceAdminClient>,
     account_bridge: Option<Arc<dyn Fn(Uuid) -> Result<Arc<dyn Devices>> + Send + Sync>>,
     network: Network,
     provider: ProviderClient,
@@ -166,6 +182,10 @@ pub struct Gateway {
     choices: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 impl Gateway {
+    pub fn with_workspace_admin(mut self, admin: WorkspaceAdminClient) -> Self {
+        self.workspace_admin = Some(admin);
+        self
+    }
     pub fn with_account_bridge(
         mut self,
         f: impl Fn(Uuid) -> Result<Arc<dyn Devices>> + Send + Sync + 'static,
@@ -176,6 +196,9 @@ impl Gateway {
     fn account_devices(&self, wid: Uuid) -> Result<Arc<dyn Devices>> {
         match &self.account_bridge {
             Some(f) => f(wid),
+            None if self.network.unified && wid != self.network.primary => {
+                Err(CoreError::MissingService)
+            }
             None => Ok(self.bindings.devices.clone()),
         }
     }
@@ -206,6 +229,8 @@ impl Gateway {
             store,
             ctx,
             passthrough: None,
+            signup_admin: None,
+            workspace_admin: None,
             account_bridge: None,
             network,
             provider,
@@ -424,7 +449,11 @@ impl Gateway {
         target: core_wire::internal::RouteTarget,
         epoch: u64,
     ) -> bool {
-        epoch == self.network.epoch && target == self.network.main()
+        epoch == self.network.epoch
+            && target.target == core_wire::internal::Target::Workspace
+            && !target.wid.is_nil()
+            && target.wid != self.ctx.wid()
+            && (self.network.unified || target.wid == self.network.primary)
     }
     /// Configure the single trusted proxy header and local listen addresses
     /// at startup. Without this opt-in forwarded IPs carry no authority.
@@ -666,7 +695,6 @@ pub const PROXY_ROUTES: &[Route] = &[
     stream("/api/events"),
     stream("/api/cli-agents/stream"),
     stream("/api/computer/stream"),
-    stream("/api/dictation/stream"),
     stream("/dcp/v1/connect"),
     Route::new("/hooks/github/{monitor}", Timeout::Normal, || {
         any(routes::proxy)
@@ -719,7 +747,10 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                 return Ok(None);
             }
             tx.commit().await?;
-            if let Some((id, cipher)) = next {
+            let revoke = async {
+                let Some((id, cipher)) = next else {
+                    return Ok(());
+                };
                 let outcome = g.revoke_pending(&id, cipher, &run.stop).await;
                 store
                     .register_result(
@@ -731,13 +762,39 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                             outcome,
                         },
                     )
-                    .await?;
+                    .await
+            };
+            if g.is_unified() {
+                // W must not wait for the upstream provider, including when
+                // recovering a logout whose public request disconnected.
+                let (result, changes) = tokio::join!(revoke, dispatch_changes(&run));
+                result?;
+                if !run.stop.is_cancelled() {
+                    let call = Call {
+                        cancel: run.stop.child_token(),
+                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                    };
+                    let _ =
+                        tokio::time::timeout_at(call.deadline, g.process_account_restore(&call))
+                            .await;
+                }
+                if !run.stop.is_cancelled()
+                    && let Ok(checks) = run.state.service::<DeletionVerifier>()
+                {
+                    let call = Call {
+                        cancel: run.stop.child_token(),
+                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(3),
+                    };
+                    let _ = tokio::time::timeout_at(
+                        call.deadline,
+                        g.check_deletion(checks.0.as_ref(), &call),
+                    )
+                    .await;
+                }
+                return changes;
             }
+            revoke.await?;
             if run.stop.is_cancelled() {
-                return Ok(None);
-            }
-            if g.network.unified {
-                // A unified deployment never sends legacy grant/change RPCs.
                 return Ok(None);
             }
             if let Ok(checks) = run.state.service::<DeletionVerifier>() {
@@ -752,7 +809,7 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                 )
                 .await;
             }
-            dispatch_changes(run).await
+            dispatch_changes(&run).await
         })
     },
 }];
@@ -792,8 +849,25 @@ impl Gateway {
         })
     }
 }
-async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::Instant>> {
+async fn dispatch_changes(run: &http::jobs::Run) -> Result<Option<tokio::time::Instant>> {
     let g = run.state.service::<Arc<Gateway>>()?;
+    if g.is_unified() {
+        let mut tried = Vec::new();
+        for _ in 0..32 {
+            let call = Call {
+                cancel: run.stop.child_token(),
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            };
+            let Some(id) = g
+                .dispatch_account_change(&run.fence, None, &tried, &call)
+                .await?
+            else {
+                break;
+            };
+            tried.push(id);
+        }
+        return Ok(None);
+    }
     // A legacy backend hosts independent workspaces. A failed probe only
     // defers its own ordered queue, never the entire Node transport.
     let mut unavailable = Vec::new();
@@ -831,7 +905,11 @@ async fn dispatch_changes(run: http::jobs::Run) -> Result<Option<tokio::time::In
             cancel: run.stop.child_token(),
             deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
         };
-        let result = if run.stop.is_cancelled() {
+        let result = if change.id.starts_with("account:") {
+            // A mode change must never send a multi-account reference to
+            // the single-owner sender's primary workspace.
+            Err(CoreError::MissingService)
+        } else if run.stop.is_cancelled() {
             Err(CoreError::Busy)
         } else {
             tokio::time::timeout_at(call.deadline, g.deliver_change(&change, &call))

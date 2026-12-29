@@ -49,7 +49,7 @@ impl LibraryGate for Gate {
         match ctx.principal() {
             Principal::User(id) if id == OWNER && ctx.session().is_some() => {}
             Principal::Job(name) if name == "workspace" => {}
-            Principal::Device(id) if !id.is_empty() => {}
+            Principal::Device(id) | Principal::ExternalBot(id) if !id.is_empty() => {}
             _ => return Err(CoreError::Forbidden),
         }
         Ok(LibraryGrant {

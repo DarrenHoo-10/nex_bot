@@ -114,6 +114,19 @@ pub struct PreparedUpload {
     ciphertext: String,
 }
 impl PreparedUpload {
+    pub(in crate::domains) fn forwarded(
+        name: String,
+        mime: String,
+        size: i64,
+        ciphertext: String,
+    ) -> Self {
+        Self {
+            name,
+            mime,
+            size,
+            ciphertext,
+        }
+    }
     pub fn prepare(svc: &Services<'_>, data: &Value) -> Result<Self> {
         let file = upload(data, |b| svc.port.mime(b))?;
         Ok(Self {
@@ -176,7 +189,7 @@ impl PgWrite {
         self.insert_group_file(group, session, PreparedUpload::prepare(svc, data)?, now)
             .await
     }
-    async fn insert_group_file(
+    pub(in crate::domains) async fn insert_group_file(
         &mut self,
         group: &str,
         session: &str,

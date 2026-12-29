@@ -27,6 +27,7 @@ use uuid::Uuid;
 mod agent;
 mod background;
 mod client;
+mod health;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -345,7 +346,7 @@ async fn write(
     }))
 }
 
-async fn lookup(
+pub(crate) async fn lookup(
     store: &PgStore,
     ctx: &WorkspaceContext,
     fence: Option<&WriteFence>,

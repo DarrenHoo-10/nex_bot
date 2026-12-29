@@ -12,8 +12,9 @@ use core_store::domains::cli_sessions::State as TaskState;
 /// D15 supplies model availability, spending limits and completions. D07
 /// creates topics. Receipt lookups must never re-execute the original request.
 pub trait Assistance: Send + Sync {
-    /// Cutover coordinator grants only after Node supervision is drained and
-    /// holds rollback until this attempt has exited. A missing grant fails closed.
+    /// Proves this workspace process holds the active exclusive PG single-writer
+    /// lease (`RUST_ACTIVE`, unrevoked) and serializes automatic supervision
+    /// attempts. Default fails closed when no exclusive lease port is wired.
     fn automation_lease<'a>(
         &'a self,
         _: &'a WorkspaceContext,

@@ -188,6 +188,9 @@ impl Providers {
     pub fn ranked(&self) -> bool {
         self.rerank.is_some()
     }
+    pub fn rerank_model(&self) -> Option<&str> {
+        self.rerank.as_ref().map(|e| e.model.as_str())
+    }
     pub async fn load(tx: &mut PgRead, owner: &str, config: &Config) -> Result<Self> {
         Self::configured(tx, owner, &config.cipher, config.allow_local).await
     }

@@ -54,7 +54,10 @@ impl LibraryBridge {
         let owner = self.authorize(tx).await?;
         tx.check_owner(&owner)?;
         // This stream authorizes pruning. A device's partial view is not a complete catalog.
-        if matches!(tx.context().principal(), Principal::Device(_)) {
+        if matches!(
+            tx.context().principal(),
+            Principal::Device(_) | Principal::ExternalBot(_)
+        ) {
             return Err(CoreError::Forbidden);
         }
         let sql = if notes {
@@ -90,7 +93,10 @@ impl LibraryBridge {
         if allowed.is_empty() || query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        let acl = page_visibility(matches!(tx.context().principal(), Principal::Device(_)));
+        let acl = page_visibility(matches!(
+            tx.context().principal(),
+            Principal::Device(_) | Principal::ExternalBot(_)
+        ));
         let grams = read::posting_keys(Some(query));
         let mut sql = format!(
             "SELECT d.id,d.title,c.content FROM app.memory_documents d
