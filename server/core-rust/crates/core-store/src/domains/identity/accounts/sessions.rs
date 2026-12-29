@@ -287,6 +287,42 @@ impl PgWrite {
         Ok(())
     }
 
+    pub async fn rename_account_client(
+        &mut self,
+        account_wid: Uuid,
+        session_id: &str,
+        machine: Option<&str>,
+        name: &str,
+    ) -> Result<()> {
+        if session_id.is_empty() || name.trim().is_empty() || name.encode_utf16().count() > 100 {
+            return Err(CoreError::Invalid);
+        }
+        let changed = sqlx::query(
+            "UPDATE control.account_sessions s SET client_name=$5
+             FROM control.account_route a
+             WHERE s.wid=$1 AND s.account_wid=$2 AND s.id=$3
+               AND a.wid=s.wid AND a.account_wid=s.account_wid AND a.state='active'
+               AND ($4::text IS NULL OR s.client_instance_hash=$4)
+               AND s.client_name IS NOT NULL AND s.revoked_at IS NULL AND s.expires_at>$6
+               AND NOT EXISTS(SELECT FROM control.revocation v WHERE v.wid=s.wid
+                 AND v.kind='session' AND v.digest=decode(s.token_hash,'hex'))",
+        )
+        .bind(self.unified_wid()?)
+        .bind(account_wid)
+        .bind(session_id)
+        .bind(machine)
+        .bind(name)
+        .bind(now())
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?
+        .rows_affected();
+        if changed != 1 {
+            return Err(CoreError::NotFound);
+        }
+        Ok(())
+    }
+
     pub async fn touch_account_session_seen(
         &mut self,
         account_wid: Uuid,

@@ -108,6 +108,28 @@ impl<M: Send> PgTx<M> {
             .transpose()
     }
 
+    /// A retained route is useful for administration even after deletion.
+    /// Only a live subject may act on the W-to-G return listener.
+    pub async fn account_return_route(
+        &mut self,
+        account_wid: Uuid,
+    ) -> Result<Option<AccountRoute>> {
+        sqlx::query(
+            "SELECT a.* FROM control.account_route a WHERE a.wid=$1 AND a.account_wid=$2
+               AND NOT EXISTS(SELECT FROM control.deleted_subjects d
+                 WHERE d.wid=a.wid AND d.issuer=a.issuer AND d.subject=a.subject)
+               AND NOT EXISTS(SELECT FROM control.identity i
+                 WHERE i.wid=a.wid AND i.issuer=a.issuer AND i.subject=a.subject AND i.revoked_at IS NOT NULL)",
+        )
+        .bind(self.unified_wid()?)
+        .bind(account_wid)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .map(account)
+        .transpose()
+    }
+
     pub async fn account_routes_by_email_sha256(
         &mut self,
         email_sha256: &str,
@@ -131,6 +153,49 @@ impl<M: Send> PgTx<M> {
 }
 
 impl PgWrite {
+    /// Native unified edges have no legacy inventory. Participant and connector
+    /// fences still need a cut parent. Never replace existing registrations or
+    /// extend the roster of a cut that was pinned to a legacy manifest.
+    pub async fn ensure_native_wecom_participant(&mut self, target: Uuid) -> Result<()> {
+        let wid = self.unified_wid()?;
+        let route = self
+            .account_return_route(target)
+            .await?
+            .ok_or(CoreError::Forbidden)?;
+        if route.state != AccountRouteState::Active {
+            return Err(CoreError::Forbidden);
+        }
+        if self.wecom_has_participant(target).await? {
+            return Ok(());
+        }
+        let cut = self.fence().cut_id();
+        let epoch = self.fence().cut_epoch() as i64;
+        sqlx::query(
+            "INSERT INTO control.wecom_cutover(wid,cut_id,cut_epoch,fingerprint)
+             VALUES($1,$2,$3,'unified-native-v1') ON CONFLICT DO NOTHING",
+        )
+        .bind(wid)
+        .bind(cut)
+        .bind(epoch)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        let native: bool = sqlx::query_scalar(
+            "SELECT fingerprint='unified-native-v1' FROM control.wecom_cutover
+             WHERE wid=$1 AND cut_id=$2 AND cut_epoch=$3",
+        )
+        .bind(wid)
+        .bind(cut)
+        .bind(epoch)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !native {
+            return Err(CoreError::InputMismatch);
+        }
+        self.wecom_enroll_empty(target).await
+    }
+
     /// Retries preserve the epoch. A subject cannot be rebound to another W.
     pub async fn upsert_account_route(
         &mut self,

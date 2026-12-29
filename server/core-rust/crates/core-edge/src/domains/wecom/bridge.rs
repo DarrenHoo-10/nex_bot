@@ -764,7 +764,7 @@ pub(super) async fn run_bridge_tick(run: jobs::Run) -> Result<Option<Instant>> {
         return Ok(Some(Instant::now() + PENDING_WAIT));
     }
 
-    let Ok(bridge) = run.state.service::<NodeWecomBridge>() else {
+    let Some(bridge) = run.state.optional_service::<NodeWecomBridge>() else {
         return Ok(Some(Instant::now() + DISABLED_WAIT));
     };
     let Ok(gateway) = run.state.service::<Arc<Gateway>>() else {

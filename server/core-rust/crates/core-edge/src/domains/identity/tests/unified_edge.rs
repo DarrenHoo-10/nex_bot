@@ -30,7 +30,7 @@ fn node() -> Router {
         })
 }
 
-async fn setup(db: &Database, mock: Option<Router>) -> (Fixture, Uuid) {
+pub(super) async fn setup(db: &Database, mock: Option<Router>) -> (Fixture, Uuid) {
     let f = fixture_full(
         db,
         Arc::new(Dependencies),

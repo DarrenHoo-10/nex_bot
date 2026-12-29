@@ -1,8 +1,16 @@
 //! Explicit unified deployment. The public, W-return and admin listeners
 //! have distinct loopback addresses. No legacy RPC secret is provisioned.
 use super::*;
+use crate::domains::{shared_feishu, sync_push, wecom as wecom_domain};
 use core_domain::site::account::{self, RouteMode};
 use core_store::Store;
+
+const INTERNAL: &[&[http::Route]] = &[
+    identity::INTERNAL_ROUTES,
+    sync_push::INTERNAL_ROUTES,
+    wecom_domain::INTERNAL_ROUTES,
+    shared_feishu::INTERNAL_ROUTES,
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,9 +35,34 @@ struct UnifiedSettings {
     bridge: PathBuf,
     index: PathBuf,
     root: PathBuf,
+    wecom_inventory: Option<PathBuf>,
+    wecom_inventory_sha256: Option<String>,
+    /// Frozen roster alongside primary, independent of the inventory file.
+    #[serde(default)]
+    wecom_additional_accounts: HashSet<Uuid>,
 }
 
 impl UnifiedSettings {
+    fn cutover(&self, path: &std::path::Path) -> Result<Option<wecom_domain::Cutover>> {
+        use crate::composition::wecom::{CutoverSpec, load_required};
+        match (&self.wecom_inventory, &self.wecom_inventory_sha256) {
+            (None, None) if self.wecom_additional_accounts.is_empty() => Ok(None),
+            (Some(inventory), Some(sha256)) => load_required(CutoverSpec {
+                wid: self.wid,
+                cut_id: self.cut_id,
+                cut_epoch: self.cut_epoch,
+                primary: self.primary,
+                legacy: &self.wecom_additional_accounts,
+                config_dir: path.parent().ok_or(CoreError::Invalid)?,
+                inventory,
+                sha256,
+                owner_ref: &self.root,
+            })
+            .map(Some),
+            _ => Err(CoreError::Invalid),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         let mut ports = HashSet::new();
         let addresses = [
@@ -68,8 +101,14 @@ impl UnifiedSettings {
     }
 }
 
-async fn assemble(c: &UnifiedSettings, shutdown: CancellationToken) -> Result<(Application, Key)> {
+async fn assemble(
+    c: &UnifiedSettings,
+    path: &std::path::Path,
+    shutdown: CancellationToken,
+) -> Result<(Application, Key)> {
     c.validate()?;
+    let cutover = c.cutover(path)?;
+    let oss = OssConfig::from_env()?;
     let mut keys = Vec::new();
     let (master, root) = admission::key(&c.root)?;
     for path in [&c.g_to_w, &c.w_to_g, &c.admin_key, &c.bridge, &c.index] {
@@ -127,13 +166,13 @@ async fn assemble(c: &UnifiedSettings, shutdown: CancellationToken) -> Result<(A
         c.primary,
         epoch,
         HashSet::new(),
-        Backend::new(workspace.clone(), incoming, 4096)?,
+        Backend::new(workspace.clone(), incoming.clone(), 4096)?,
         Backend::new(
             Endpoint::Loopback(c.passthrough_node),
             Key::new(&core_domain::domains::identity::random::<32>()?)?,
             1,
         )?,
-        outgoing,
+        outgoing.clone(),
         &workspace_routes(),
     )?;
     let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
@@ -149,6 +188,7 @@ async fn assemble(c: &UnifiedSettings, shutdown: CancellationToken) -> Result<(A
         index_key: index,
         protection: protection.clone(),
     };
+    let account_endpoint = workspace.clone();
     let g = Arc::new(
         Gateway::new(
             store,
@@ -159,29 +199,47 @@ async fn assemble(c: &UnifiedSettings, shutdown: CancellationToken) -> Result<(A
             (&c.core_id, &c.origin),
             bindings,
         )?
+        .with_wecom_cutover(cutover.is_some())
         .with_passthrough(identity::PassthroughBackend::new(c.passthrough_node)?)?
         .with_account_bridge(move |wid| {
             Ok(Arc::new(bridge::Bridge::new(
-                workspace.clone(),
+                account_endpoint.clone(),
                 bridge.clone(),
                 wid,
                 epoch,
             )?))
         })
-        .ingress(&identity::local_hosts(c.listen), proxy, None)?,
+        .ingress(
+            &identity::local_hosts(c.listen),
+            proxy,
+            oss.upload_origin().as_deref(),
+        )?,
     );
-    let (public, internal) = g.install(shutdown);
+    let (public, internal) = channels::install(
+        g,
+        shutdown,
+        &workspace,
+        c.primary,
+        epoch,
+        [&incoming, &outgoing],
+    )?;
     let public = public.with_service(protection);
-    let internal = internal.with_service(Arc::new(Downloads::new(None)?));
+    // Recover an explicitly pinned inventory without installing the legacy
+    // RPC bridge. Unified G has no G-to-Node signing key or legacy roster.
+    let public = match cutover {
+        Some(cutover) => public.with_service(cutover),
+        None => public,
+    };
+    let internal = internal.with_service(Arc::new(Downloads::new(oss.mirror)?));
     Ok((Application { public, internal }, admin))
 }
 
 pub(super) async fn start(path: PathBuf) -> io::Result<()> {
     let invalid = || io::Error::other("invalid unified edge configuration");
     let c: UnifiedSettings =
-        serde_json::from_slice(&std::fs::read(path)?).map_err(|_| invalid())?;
+        serde_json::from_slice(&std::fs::read(&path)?).map_err(|_| invalid())?;
     let stop = CancellationToken::new();
-    let (app, key) = assemble(&c, stop.clone()).await.map_err(|e| {
+    let (app, key) = assemble(&c, &path, stop.clone()).await.map_err(|e| {
         eprintln!("unified edge assemble error: {e:?}");
         invalid()
     })?;
@@ -230,13 +288,9 @@ pub(super) async fn start(path: PathBuf) -> io::Result<()> {
         http::serve_tcp(public, crate::router(app.public.clone()), stop.clone()),
         serve_pair(
             stop.clone(),
-            http::serve(
-                internal,
-                http::router(&[identity::INTERNAL_ROUTES], app.internal),
-                stop.clone(),
-            ),
+            http::serve(internal, http::router(INTERNAL, app.internal), stop.clone()),
             http::serve(admin, gateway.admin_router(key), stop),
         ),
     );
-    http::supervise_checked(&app.public, &[identity::JOBS], admitted, servers).await
+    http::supervise_checked(&app.public, EDGE_JOBS, admitted, servers).await
 }

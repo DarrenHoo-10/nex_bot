@@ -106,38 +106,36 @@ impl AuxiliaryPort for DeviceDirectory {
                 return Err(CoreError::Forbidden);
             }
             let mut tx = g.write(call).await?;
-            if !g.network.unified {
-                tx.lock_owner().await?;
-            }
             let owner = ctx.session().ok_or(CoreError::Forbidden)?;
-            if g.network.unified {
+            let account = g.network.unified.then_some(ctx.wid());
+            let active = if let Some(wid) = account {
                 let live = tx
-                    .lookup_account_session_by_id(ctx.wid(), owner)
+                    .lookup_account_session_by_id(wid, owner)
                     .await?
                     .ok_or(CoreError::Unauthorized)?;
                 unified::admit(live.state)?;
-                g.bindings.protection.check(&live.active.digest)?;
-                if let Auxiliary::Revoke { session } = op {
-                    tx.revoke_account_session(ctx.wid(), &session, true, &g.vault)
-                        .await?;
-                    g.protected_commit(tx).await?;
-                    return Ok(json!({"ok":true}));
-                }
-                return Err(CoreError::Forbidden);
-            }
-            let active = tx
-                .primary(None, Some(owner))
-                .await?
-                .ok_or(CoreError::Unauthorized)?;
+                live.active
+            } else {
+                tx.lock_owner().await?;
+                tx.primary(None, Some(owner))
+                    .await?
+                    .ok_or(CoreError::Unauthorized)?
+            };
             g.bindings.protection.check(&active.digest)?;
             match op {
                 Auxiliary::Offline => {
-                    let clients = tx.identity_clients().await?;
+                    let clients = match account {
+                        Some(wid) => tx.account_clients(wid).await?,
+                        None => tx.identity_clients().await?,
+                    };
                     // Managed cards include instance matching, unbound clients
                     // and their 90-second presence window. Release the owner
                     // lock before calling the signed workspace bridge.
                     drop(tx);
-                    let cards = g.bindings.devices.list(&clients, &owner.id, call).await?;
+                    let cards = g
+                        .account_devices(ctx.wid())?
+                        .list(&clients, &owner.id, call)
+                        .await?;
                     let offline = cards
                         .as_array()
                         .ok_or(CoreError::Busy)?
@@ -157,13 +155,24 @@ impl AuxiliaryPort for DeviceDirectory {
                     machine,
                     name,
                 } => {
-                    tx.rename_device_session(session.as_deref(), machine.as_deref(), &name)
-                        .await?;
+                    if let Some(wid) = account {
+                        let id = session.as_deref().ok_or(CoreError::Invalid)?;
+                        tx.rename_account_client(wid, id, machine.as_deref(), &name)
+                            .await?;
+                    } else {
+                        tx.rename_device_session(session.as_deref(), machine.as_deref(), &name)
+                            .await?;
+                    }
                     tx.commit().await?;
                     Ok(json!({"name":name}))
                 }
                 Auxiliary::Revoke { session } => {
-                    tx.revoke_session(&session, true, None, &g.vault).await?;
+                    if let Some(wid) = account {
+                        tx.revoke_account_session(wid, &session, true, &g.vault)
+                            .await?;
+                    } else {
+                        tx.revoke_session(&session, true, None, &g.vault).await?;
+                    }
                     g.protected_commit(tx).await?;
                     Ok(json!({"ok":true}))
                 }

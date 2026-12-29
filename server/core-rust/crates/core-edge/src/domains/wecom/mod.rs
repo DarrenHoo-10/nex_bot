@@ -3,9 +3,11 @@ mod bridge;
 pub use bridge::NodeWecomBridge;
 use crate::http::{ApiError, AppState, LegacyJson, Required, Route, Timeout, jobs, legacy};
 use axum::{extract::State, response::Response, routing::post};
+#[cfg(test)]
+use core_domain::access::Principal;
 use core_domain::{
     CoreError,
-    access::{Principal, WorkspaceContext},
+    access::WorkspaceContext,
     domains::wecom::{Inventory, text},
     ports::Call,
 };
@@ -176,15 +178,20 @@ async fn registry(
     input: LegacyJson<Value>,
 ) -> Result<Response, ApiError> {
     super::identity::check_service_body(&ctx, &input.raw)?;
-    let Principal::Callback(peer) = ctx.principal() else {
-        return Err(CoreError::Forbidden.into());
-    };
-    let target = peer
-        .strip_prefix("wecom:")
-        .and_then(|v| uuid::Uuid::parse_str(v).ok())
-        .ok_or(CoreError::Forbidden)?;
+    let target = super::identity::service_target(&ctx, "wecom")?;
     if let Ok(readiness) = state.service::<WecomReadiness>() {
         readiness.check()?;
+        if !readiness.is_required()
+            && state
+                .service::<Arc<super::identity::Gateway>>()?
+                .is_unified()
+        {
+            let db = state.store()?;
+            let fence = ctx.claim(db, &call).await?;
+            let mut tx = db.write(&ctx, &fence).await?;
+            tx.ensure_native_wecom_participant(target).await?;
+            tx.commit().await?;
+        }
     } else if state.service::<Cutover>().is_ok() {
         return Err(CoreError::Busy.into());
     }
@@ -235,7 +242,7 @@ pub const JOBS: &[jobs::Job] = &[jobs::Job {
             let store = run.state.store()?;
             let readiness = run.state.service::<WecomReadiness>().ok();
             if matches!(run.phase, jobs::Phase::Recover) {
-                if let Ok(bootstrap) = run.state.service::<Cutover>() {
+                if let Some(bootstrap) = run.state.optional_service::<Cutover>() {
                     if readiness.as_ref().is_some_and(|r| r.is_failed()) {
                         return Err(CoreError::InputMismatch);
                     }

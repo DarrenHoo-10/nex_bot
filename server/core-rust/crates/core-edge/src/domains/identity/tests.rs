@@ -43,6 +43,36 @@ impl Devices for Dependencies {
         })
     }
 }
+struct AccountDevices(Uuid);
+impl Devices for AccountDevices {
+    fn list<'a>(
+        &'a self,
+        clients: &'a [Client],
+        current: &'a str,
+        _: &'a Call,
+    ) -> Pending<'a, Value> {
+        Box::pin(async move {
+            let mut cards = vec![
+                json!({"deviceId":self.0, "online":false, "isCurrent":false}),
+                json!({"deviceId":"host", "online":false, "isCurrent":false, "isHost":true}),
+                json!({"deviceId":"sleeping", "online":false, "isCurrent":false, "wakeable":true}),
+            ];
+            cards.extend(clients.iter().map(|c| {
+                json!({
+                    "sessionId":c.session_id, "online":false, "isCurrent":c.session_id == current
+                })
+            }));
+            Ok(Value::Array(cards))
+        })
+    }
+    fn login<'a>(
+        &'a self,
+        instance: Option<&'a str>,
+        call: &'a Call,
+    ) -> Pending<'a, DeviceSnapshot> {
+        Dependencies.login(instance, call)
+    }
+}
 impl LegacyAccounts for Dependencies {
     fn prepare_refresh<'a>(
         &'a self,
@@ -690,7 +720,8 @@ async fn fixture_full(
     if unified {
         g = g
             .with_passthrough(PassthroughBackend::new(node).unwrap())
-            .unwrap();
+            .unwrap()
+            .with_account_bridge(|wid| Ok(Arc::new(AccountDevices(wid))));
     }
     g.phone_enabled = phone_enabled;
     let g = Arc::new(g);

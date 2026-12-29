@@ -33,6 +33,18 @@ pub(crate) fn check_service_body(ctx: &WorkspaceContext, raw: &[u8]) -> Result<(
     Ok(())
 }
 
+/// The SQL context for service calls is G's. Only the verified principal
+/// identifies the sending workspace.
+pub(crate) fn service_target(ctx: &WorkspaceContext, role: &str) -> Result<Uuid> {
+    let core_domain::access::Principal::Callback(peer) = ctx.principal() else {
+        return Err(CoreError::Forbidden);
+    };
+    peer.split_once(':')
+        .filter(|(name, _)| *name == role)
+        .and_then(|(_, id)| Uuid::parse_str(id).ok())
+        .ok_or(CoreError::Forbidden)
+}
+
 mod resolution;
 pub use resolution::{DeletionChecks, DeletionReceipt, DeletionVerifier};
 mod directory;
@@ -176,6 +188,9 @@ impl Gateway {
     fn account_devices(&self, wid: Uuid) -> Result<Arc<dyn Devices>> {
         match &self.account_bridge {
             Some(f) => f(wid),
+            None if self.network.unified && wid != self.network.primary => {
+                Err(CoreError::MissingService)
+            }
             None => Ok(self.bindings.devices.clone()),
         }
     }
@@ -424,7 +439,11 @@ impl Gateway {
         target: core_wire::internal::RouteTarget,
         epoch: u64,
     ) -> bool {
-        epoch == self.network.epoch && target == self.network.main()
+        epoch == self.network.epoch
+            && target.target == core_wire::internal::Target::Workspace
+            && !target.wid.is_nil()
+            && target.wid != self.ctx.wid()
+            && (self.network.unified || target.wid == self.network.primary)
     }
     /// Configure the single trusted proxy header and local listen addresses
     /// at startup. Without this opt-in forwarded IPs carry no authority.
