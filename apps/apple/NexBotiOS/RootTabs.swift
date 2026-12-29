@@ -54,6 +54,7 @@ struct PhoneWorkspaceSwitch: View {
                 Group {
                     if let current {
                         workspace.avatar(of: current, size: iconSize, animated: false)
+                            .authTarget(.chat)
                     } else {
                         PlushTabIcon(agent: tab == .agent, size: iconSize, active: selected)
                             .scaleEffect(selected || inChat ? 1 : 0.92)

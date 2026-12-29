@@ -60,7 +60,12 @@ extension PlushAvatar {
     #endif
 
     nonisolated private static func decode(_ name: String, small: Bool) -> CGImage? {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: "companions/plush"),
+        #if os(iOS)
+        let folder = name.hasPrefix("home-") ? nil : "companions/plush"
+        #else
+        let folder = "companions/plush"
+        #endif
+        guard let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: folder),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         // Motion sheets pack eight cels across, so the thumbnail limit applies to the entire row.
         let maxPixels = name.hasPrefix("motion-") ? (small ? 768 : 1536) : (small ? 144 : 512)
@@ -139,6 +144,9 @@ struct PlushAvatarBody: View {
     let avatar: PlushAvatar, state: CompanionState, size: CGFloat, animated: Bool
     var onKey = false
     var launchMotion = false
+    #if os(iOS)
+    var authMood: PlushMotion.AuthMood?
+    #endif
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var started = Date()
@@ -187,7 +195,7 @@ struct PlushAvatarBody: View {
             timelineArtwork
         }
         #else
-        if !onKey, let loop = PhonePlushLoop(avatar: avatar, motion: launchMotion ? .launch : .state(state), size: size) {
+        if !onKey, authMood == nil, let loop = PhonePlushLoop(avatar: avatar, motion: launchMotion ? .launch : .state(state), size: size) {
             loop.allowsHitTesting(false)
         } else {
             timelineArtwork
@@ -198,7 +206,15 @@ struct PlushAvatarBody: View {
     private var timelineArtwork: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 30)) { context in
             let elapsed = context.date.timeIntervalSince(started)
+            #if os(iOS)
+            if let authMood {
+                artwork(.auth(authMood, avatar: avatar, state: state, elapsed: elapsed))
+            } else {
+                artwork(launchMotion ? .launch(elapsed: elapsed) : .sample(state: state, elapsed: elapsed, small: small))
+            }
+            #else
             artwork(launchMotion ? .launch(elapsed: elapsed) : .sample(state: state, elapsed: elapsed, small: small))
+            #endif
         }
     }
 
@@ -266,6 +282,9 @@ struct LaunchSurface<Content: View>: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        AuthStageView(model: model, starting: starting, content: content)
+        #else
         let showMascot = starting
         ZStack {
             content().allowsHitTesting(!showMascot).accessibilityHidden(showMascot)
@@ -278,5 +297,6 @@ struct LaunchSurface<Content: View>: View {
                     .ignoresSafeArea()
             }
         }
+        #endif
     }
 }
