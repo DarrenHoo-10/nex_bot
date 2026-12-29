@@ -21,7 +21,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     },
     local("memory.core.update", Task, Direct, run),
     local("memory.topic", Task, Direct, run),
-    local("memory.delete", Task, Direct, run),
+    local("memory.delete", Task, ToolGate::Standard, run),
 ];
 
 use core_domain::domains::library::wiki::{fence, text, units};

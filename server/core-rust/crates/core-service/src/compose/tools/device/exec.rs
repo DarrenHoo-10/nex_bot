@@ -769,14 +769,14 @@ mod tests {
                 )
                 .await;
 
-            // Standard mode must gate device.exec behind owner approval.
+            // Standard mode must gate non-ordinary device.exec behind owner approval.
             let (call_id, reply) = h
                 .propose_exec(
                     &db,
                     json!({
                         "action": "device.exec",
                         "deviceId": dev_id,
-                        "command": "echo synthetic",
+                        "command": "python run.py",
                         "secretEnv": {"MY_TOKEN": format!("{secret_id}.token")},
                     }),
                 )
@@ -821,7 +821,7 @@ mod tests {
                 let cmd = recv_json(&mut ws).await;
                 assert_eq!(cmd["type"], "call");
                 assert_eq!(cmd["callId"], call_id);
-                assert_eq!(cmd["args"]["command"], "echo synthetic");
+                assert_eq!(cmd["args"]["command"], "python run.py");
                 assert_eq!(cmd["secretMaterial"]["env"]["MY_TOKEN"], secret_plain);
                 let body = json!({
                     "exitCode": 0,
