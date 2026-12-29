@@ -396,6 +396,9 @@ impl http::RequestAuth for PublicAuth {
                 {
                     return Err(CoreError::Forbidden);
                 }
+                if g.is_unified() {
+                    return g.authorize_dictation(p, call).await;
+                }
             }
             let resolved = g
                 .resolve_token(credential(&p.headers)?, false, call)

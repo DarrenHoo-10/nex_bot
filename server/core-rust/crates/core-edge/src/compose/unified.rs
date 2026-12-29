@@ -176,14 +176,15 @@ async fn assemble(
         &workspace_routes(),
     )?;
     let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
+    let link = Arc::new(bridge::Bridge::new(
+        workspace.clone(),
+        bridge.clone(),
+        c.primary,
+        epoch,
+    )?);
     let bindings = Bindings {
-        devices: Arc::new(bridge::Bridge::new(
-            workspace.clone(),
-            bridge.clone(),
-            c.primary,
-            epoch,
-        )?),
-        events: Arc::new(bridge::Control),
+        devices: link.clone(),
+        events: link,
         legacy: Arc::new(network.accounts()),
         index_key: index,
         protection: protection.clone(),
@@ -215,6 +216,14 @@ async fn assemble(
             oss.upload_origin().as_deref(),
         )?,
     );
+    let speech = speech::gate(
+        &c.origin,
+        workspace.clone(),
+        incoming.clone(),
+        c.primary,
+        epoch,
+        g.clone(),
+    )?;
     let (public, internal) = channels::install(
         g,
         shutdown,
@@ -223,7 +232,7 @@ async fn assemble(
         epoch,
         [&incoming, &outgoing],
     )?;
-    let public = public.with_service(protection);
+    let public = public.with_service(protection).with_service(speech);
     // Recover an explicitly pinned inventory without installing the legacy
     // RPC bridge. Unified G has no G-to-Node signing key or legacy roster.
     let public = match cutover {

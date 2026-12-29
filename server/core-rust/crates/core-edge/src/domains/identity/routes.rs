@@ -110,6 +110,7 @@ impl Gateway {
         call: &Call,
     ) -> Result<Response> {
         let mut tx = self.write(call).await?;
+        tx.lock_account_session(wid, caller).await?;
         let live = tx
             .lookup_account_session_by_id(wid, caller)
             .await?
@@ -241,22 +242,7 @@ impl Gateway {
                 )
                 .await?
             }
-            "/api/auth/refresh" if post => {
-                // T1 has no account-scoped rotation receipt. Never put a
-                // multi-account credential into the singleton receipt journal.
-                self.logged_in(
-                    Login {
-                        token: auth::credential(req.headers())?.into(),
-                        session_id: s.session.id,
-                        expires_at: s.expires,
-                        protocol: "native-v1".into(),
-                        core_id: self.core_id.clone(),
-                        version: 1,
-                        needs_nickname: false,
-                    },
-                    &origin,
-                )?
-            }
+            "/api/auth/refresh" if post => self.refresh_account(wid, &s, u, &origin, call).await?,
             "/api/account/methods"
             | "/api/account/link/start"
             | "/api/account/link/poll"

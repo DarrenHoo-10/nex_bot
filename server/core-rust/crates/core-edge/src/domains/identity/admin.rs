@@ -90,14 +90,17 @@ impl Gateway {
                 .ok_or(CoreError::NotFound)?,
             _ => return Err(CoreError::NotFound),
         };
-        let digests = if op == "drain" {
-            Vec::new()
+        let (devices, sessions) = if op == "drain" {
+            (Vec::new(), Vec::new())
         } else {
-            tx.list_account_resource_digests(wid, "device").await?
+            (
+                tx.list_account_resource_digests(wid, "device").await?,
+                tx.list_account_session_digests(wid).await?,
+            )
         };
         tx.commit().await?;
         let mut out = summary(&route);
-        out["disconnectedWs"] = json!(node.disconnect_digests(&digests));
+        out["disconnectedWs"] = json!(node.disconnect_digests(devices, sessions));
         Ok(reply(200, out))
     }
 }

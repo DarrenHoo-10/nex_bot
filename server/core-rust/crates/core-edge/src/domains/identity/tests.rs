@@ -693,7 +693,11 @@ async fn fixture_full(
     )
     .unwrap();
 
-    let events = Arc::new(network.changes(Arc::new(Dependencies)));
+    let events: Arc<dyn IdentityChanges> = if unified {
+        receiver.clone()
+    } else {
+        Arc::new(network.changes(Arc::new(Dependencies)))
+    };
     let legacy_accounts: Arc<dyn LegacyAccounts> = if node_router.is_some() {
         Arc::new(network.accounts())
     } else {
@@ -726,6 +730,22 @@ async fn fixture_full(
     g.phone_enabled = phone_enabled;
     let g = Arc::new(g);
     let (a, b) = g.clone().install(CancellationToken::new());
+    #[cfg(feature = "site")]
+    let a = if unified {
+        a.with_service(
+            crate::compose::speech::gate(
+                &g.origin,
+                Endpoint::Loopback(workspace_addr),
+                key(1),
+                primary,
+                1,
+                g.clone(),
+            )
+            .unwrap(),
+        )
+    } else {
+        a
+    };
     let assets = crate::domains::public_assets::Assets::new(
         None,
         "https://example.org",

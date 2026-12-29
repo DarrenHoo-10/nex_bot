@@ -1,12 +1,20 @@
 //! Unmodified Node speaks HTTP/1.1, never the private G -> N protocol.
 use super::*;
+use crate::domains::dictation;
 use axum::http::{Uri, Version};
+use core_domain::domains::dictation::{GLOBAL_LIMIT, HANDSHAKE, Permit};
+use core_domain::site::account::unified_session_digest;
 use core_wire::domains::identity::{ENVELOPE, SIGNATURE};
 use std::{net::SocketAddr, sync::Mutex as SyncMutex};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-type Streams = Arc<SyncMutex<HashMap<String, HashMap<Uuid, CancellationToken>>>>;
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum StreamKey {
+    Device(String),
+    Session(String),
+}
+type Streams = Arc<SyncMutex<HashMap<StreamKey, HashMap<Uuid, CancellationToken>>>>;
 
 pub struct PassthroughBackend {
     address: SocketAddr,
@@ -16,7 +24,7 @@ pub struct PassthroughBackend {
 
 struct Registration {
     streams: Streams,
-    digest: String,
+    digest: StreamKey,
     id: Uuid,
 }
 impl Drop for Registration {
@@ -35,6 +43,7 @@ impl Drop for Registration {
 pub(super) struct Relay {
     cancel: CancellationToken,
     _registration: Option<Arc<Registration>>,
+    _speech: Option<Arc<Permit>>,
 }
 impl Relay {
     pub async fn cancelled(&self) {
@@ -58,8 +67,12 @@ impl PassthroughBackend {
     pub(super) fn prepare(&self, req: &Request, shutdown: &CancellationToken) -> Relay {
         let cancel = shutdown.child_token();
         let registration = if proxy::is_ws(req.headers()) {
-            auth::credential(req.headers()).ok().map(|credential| {
-                let digest = hash(credential);
+            auth::credential(req.headers()).ok().and_then(|credential| {
+                let digest = if req.uri().path() == "/dcp/v1/connect" {
+                    StreamKey::Device(hash(credential))
+                } else {
+                    StreamKey::Session(unified_session_digest(credential).ok()?)
+                };
                 let id = Uuid::new_v4();
                 self.streams
                     .lock()
@@ -67,11 +80,11 @@ impl PassthroughBackend {
                     .entry(digest.clone())
                     .or_default()
                     .insert(id, cancel.clone());
-                Arc::new(Registration {
+                Some(Arc::new(Registration {
                     streams: self.streams.clone(),
                     digest,
                     id,
-                })
+                }))
             })
         } else {
             None
@@ -79,14 +92,19 @@ impl PassthroughBackend {
         Relay {
             cancel,
             _registration: registration,
+            _speech: None,
         }
     }
 
-    pub fn disconnect_digests(&self, digests: &[String]) -> usize {
+    pub(super) fn disconnect_digests(&self, devices: Vec<String>, sessions: Vec<String>) -> usize {
         let mut table = self.streams.lock().unwrap_or_else(|e| e.into_inner());
         let mut count = 0;
-        for digest in digests {
-            if let Some(group) = table.remove(digest) {
+        for digest in devices
+            .into_iter()
+            .map(StreamKey::Device)
+            .chain(sessions.into_iter().map(StreamKey::Session))
+        {
+            if let Some(group) = table.remove(&digest) {
                 count += group.len();
                 for token in group.into_values() {
                     token.cancel()
@@ -96,7 +114,12 @@ impl PassthroughBackend {
         count
     }
 
-    pub(super) async fn forward(&self, mut req: Request, relay: Relay) -> Result<Response> {
+    pub(super) async fn forward(
+        &self,
+        mut req: Request,
+        mut relay: Relay,
+        state: &http::AppState,
+    ) -> Result<Response> {
         let permit = self
             .limit
             .clone()
@@ -105,6 +128,18 @@ impl PassthroughBackend {
         let upgrade = proxy::is_ws(req.headers());
         if req.method() == "CONNECT" || (upgrade && req.method() != "GET") {
             return Err(CoreError::Forbidden);
+        }
+        let speech = upgrade && req.uri().path() == core_wire::domains::dictation::PATH;
+        if speech {
+            // N still authenticates its own users and enforces its per-account
+            // limit. Count this transparent relay in the same global pool as W.
+            let gate = state.service::<dictation::Gate>()?;
+            dictation::check_origin(gate.proxy.as_ref(), req.headers())?;
+            let ticket = gate
+                .permits
+                .acquire(Uuid::nil(), "node", Uuid::new_v4(), GLOBAL_LIMIT)?;
+            ticket.activate()?;
+            relay._speech = Some(Arc::new(ticket));
         }
         let uri = req
             .uri()
@@ -133,6 +168,7 @@ impl PassthroughBackend {
         tokio::select! {
             biased;
             _=cancel.cancelled()=>Err(CoreError::Busy),
+            _=tokio::time::sleep(HANDSHAKE), if speech=>Err(CoreError::Busy),
             result=proxy::send(stream,req,permit)=>result
         }
     }

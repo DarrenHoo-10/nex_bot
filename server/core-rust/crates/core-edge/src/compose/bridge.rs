@@ -1,5 +1,5 @@
-//! Identity projections always use the bound primary. Missing W is a
-//! service error, never an empty set of connected clients.
+//! Body-bound identity control channel. A missing W is a service error,
+//! never an empty set of connected clients.
 use super::*;
 use core_domain::domains::identity::{
     self, Change, DeviceSnapshot, Devices, IdentityChanges, Pending,
@@ -49,10 +49,13 @@ impl Bridge {
         })
     }
     async fn send(&self, data: Value, call: &Call) -> Result<Value> {
+        self.send_to(self.target, data, call).await
+    }
+    async fn send_to(&self, target: RouteTarget, data: Value, call: &Call) -> Result<Value> {
         call.check()?;
         let body = data.to_string();
         let request = identity::envelope(
-            self.target,
+            target,
             self.epoch,
             Uuid::new_v4(),
             None,
@@ -99,6 +102,36 @@ impl Bridge {
             ()=call.cancel.cancelled()=>Err(CoreError::Busy),
             result=tokio::time::timeout_at(call.deadline,send)=>result.map_err(|_|CoreError::Timeout)?,
         }
+    }
+}
+impl IdentityChanges for Bridge {
+    fn deliver<'a>(&'a self, change: &'a Change, call: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async move {
+            let (wid, event) = change
+                .id
+                .strip_prefix("account:")
+                .and_then(|key| key.split_once(':'))
+                .ok_or(CoreError::Invalid)?;
+            let wid = Uuid::parse_str(wid).map_err(|_| CoreError::Invalid)?;
+            if wid.is_nil()
+                || Uuid::parse_str(event).is_err()
+                || !matches!(
+                    change.kind.as_str(),
+                    "login" | "profile" | "rotated" | "revoked"
+                )
+            {
+                return Err(CoreError::Invalid);
+            }
+            let ack = self.send_to(
+                RouteTarget { wid, target: Target::Workspace },
+                json!({"type":"change","id":change.id,"kind":change.kind,"reference":change.reference}),
+                call
+            ).await?;
+            if ack["receipt"] != change.id {
+                return Err(CoreError::Busy);
+            }
+            Ok(())
+        })
     }
 }
 impl Devices for Bridge {
@@ -148,4 +181,67 @@ impl IdentityChanges for Control {
     fn deliver<'a>(&'a self, _: &'a Change, _: &'a Call) -> Pending<'a, ()> {
         Box::pin(async { Err(CoreError::MissingService) })
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn account_change_signs_the_target_and_requires_its_receipt() {
+    use axum::{Json, Router, body::Bytes, http::HeaderMap, routing::post};
+    use core_wire::internal::RouteEnvelope;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let account = Uuid::new_v4();
+    let key = Key::new(&[6; 32]).unwrap();
+    let link = Bridge::new(Endpoint::Loopback(address), key.clone(), Uuid::new_v4(), 3).unwrap();
+    let router = Router::new().route(
+        PATH,
+        post(move |headers: HeaderMap, bytes: Bytes| {
+            let key = key.clone();
+            async move {
+                let proof = identity::Proof::decode(
+                    headers[ENVELOPE].to_str().unwrap(),
+                    headers[SIGNATURE].to_str().unwrap(),
+                )
+                .unwrap();
+                let env: RouteEnvelope = serde_json::from_slice(proof.signed().raw).unwrap();
+                key.verify(
+                    proof.signed(),
+                    &env,
+                    RouteTarget {
+                        wid: account,
+                        target: Target::Workspace,
+                    },
+                    3,
+                    &format!("{PATH}#{}", identity::hex(&identity::sha(&bytes))),
+                )
+                .unwrap();
+                assert_eq!(env.route, format!("POST {PATH}"));
+                assert!(env.session_id.is_none() && env.session_version.is_none());
+                let data: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(data["type"], "change");
+                assert_eq!(data["reference"], "same:id");
+                if data["kind"] == "revoked" {
+                    Json(json!({"receipt":data["id"]}))
+                } else {
+                    Json(json!({"receipt":"wrong"}))
+                }
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut change = Change {
+        id: format!("account:{account}:{}", Uuid::new_v4()),
+        kind: "revoked".into(),
+        reference: "same:id".into(),
+        facts: None,
+        session_version: None,
+        instance: None,
+    };
+    let call = core_store::postgres::fixture::call();
+    link.deliver(&change, &call).await.unwrap();
+    change.kind = "rotated".into();
+    assert_eq!(link.deliver(&change, &call).await, Err(CoreError::Busy));
+    change.id = "rotated:same:id".into();
+    assert_eq!(link.deliver(&change, &call).await, Err(CoreError::Invalid));
+    server.abort();
 }
