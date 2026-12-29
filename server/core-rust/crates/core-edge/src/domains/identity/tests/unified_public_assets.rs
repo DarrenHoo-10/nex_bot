@@ -237,6 +237,55 @@ async fn standalone_serves_ui_and_handles_session_and_resource_misses() {
 }
 
 #[tokio::test]
+async fn standalone_admin_lists_and_manages_accounts_without_node() {
+    use core_wire::internal::{RouteTarget, Target};
+
+    isolated(|db| async move {
+        let f = gateway(&db, None).await;
+        assert!(f.g.passthrough.is_none());
+        let admin = f.g.admin_router(key(8));
+        let base = "/internal/admin/accounts";
+        let signed = |method: &str, path: &str, wid: Uuid| {
+            let env = envelope(
+                RouteTarget {
+                    wid,
+                    target: Target::Workspace,
+                },
+                if wid.is_nil() { 0 } else { f.g.ctx.cut_epoch() },
+                Uuid::new_v4(),
+                None,
+                format!("{method} {path}"),
+                path,
+            )
+            .unwrap();
+            let (raw, signature) = key(8).sign(&env).unwrap().encode();
+            HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header(ENVELOPE, raw)
+                .header(SIGNATURE, signature)
+                .body(Body::empty())
+                .unwrap()
+        };
+        run(&admin, read(base, ""), 401).await;
+        let (_, list) = run(&admin, signed("GET", base, Uuid::nil()), 200).await;
+        let wid = f.g.network.primary;
+        assert_eq!(list["accounts"][0]["accountWid"], json!(wid));
+        for (action, state) in [
+            ("drain", "draining"),
+            ("activate", "active"),
+            ("disconnect-ws", "active"),
+        ] {
+            let path = format!("{base}/{wid}/{action}");
+            let (_, result) = run(&admin, signed("POST", &path, wid), 200).await;
+            assert_eq!(result["state"], state);
+            assert_eq!(result["disconnectedWs"], 0);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn standalone_without_ui_keeps_public_endpoints() {
     isolated(|db| async move {
         let mut f = gateway(&db, None).await;
