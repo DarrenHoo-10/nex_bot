@@ -1,7 +1,15 @@
 package com.nexorai.nexbot.ui
 
 import android.webkit.WebView
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -16,6 +24,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -84,22 +93,56 @@ fun NexBotRoot(repository: Repository) {
     val root by rootFlow.collectAsStateWithLifecycle(initialValue = initial)
     NexTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            when (root.phase) {
-                Repository.Phase.Starting -> {
-                    StartingScreen(error = root.startingError, onRetry = repository::retry)
-                    if (root.connection != null) WarmWebView()
+            val stage = remember(repository) { DuoStageState() }
+            val ready = root.phase == Repository.Phase.Ready
+            var stageVisible by remember(repository) { mutableStateOf(!ready) }
+            val starting = root.phase == Repository.Phase.Starting
+            LaunchedEffect(ready) {
+                if (!ready) {
+                    stageVisible = true
+                    stage.handingOff = true
+                    stage.landing = null
                 }
-                Repository.Phase.Login -> LoginRoute(repository)
-                Repository.Phase.Ready -> {
-                    val workspaceState = remember(root) {
-                        Repository.UiState(
-                            phase = root.phase,
-                            connection = root.connection,
-                            selectedBotId = root.selectedBotId,
-                            pendingNavigation = root.pendingNavigation,
-                        )
+            }
+            var showingLaunch by rememberSaveable {
+                val state = repository.state.value
+                mutableStateOf(!ready && !state.hasPendingCleanupRetry && state.choiceProvider == null &&
+                    state.browserLogin == null && state.error == null)
+            }
+            LaunchedEffect(ready, root.startingError) {
+                if (!ready && root.startingError == null && showingLaunch) delay(900)
+                showingLaunch = false
+            }
+            val intro = showingLaunch && animationsAllowed() && root.startingError == null
+            CompositionLocalProvider(LocalDuoStage provides stage, LocalDuoIntro provides intro) {
+                Box(Modifier.fillMaxSize()) {
+                    if (ready) {
+                        val workspaceState = remember(root) {
+                            Repository.UiState(
+                                phase = root.phase,
+                                connection = root.connection,
+                                selectedBotId = root.selectedBotId,
+                                pendingNavigation = root.pendingNavigation,
+                            )
+                        }
+                        WorkspaceScreen(workspaceState, repository)
+                    } else if (starting) {
+                        SideEffect { stage.scene = null }
+                        if (root.connection != null) WarmWebView()
                     }
-                    WorkspaceScreen(workspaceState, repository)
+                    // The same five layers remain mounted while the WebView starts underneath.
+                    if (stageVisible) DuoBackdrop(stage, ready) { stageVisible = false }
+                    // Start loading the server's methods even before the introduction has finished.
+                    if (root.phase == Repository.Phase.Login) LoginRoute(repository)
+                    when {
+                        ready -> Unit
+                        root.startingError != null -> StartingError(root.startingError.orEmpty(), repository::retry)
+                        intro || starting -> Box(
+                            Modifier.fillMaxSize().semantics { contentDescription = "NexBot 正在启动" }
+                                .clickable(enabled = intro, role = Role.Button, onClickLabel = "继续") { showingLaunch = false },
+                        )
+                        else -> Unit
+                    }
                 }
             }
         }
@@ -166,23 +209,19 @@ private fun WarmWebView() {
 }
 
 @Composable
-private fun StartingScreen(error: String?, onRetry: () -> Unit) {
+private fun StartingError(error: String, onRetry: () -> Unit) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp),
-        verticalArrangement = Arrangement.Center,
+        modifier = Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 36.dp),
+        verticalArrangement = Arrangement.Bottom,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        if (error == null) {
-            LaunchMascot()
-        } else {
-            Text(
-                error,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(16.dp))
-            NexButton("重试", onClick = onRetry)
-        }
+        Text(
+            error,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(16.dp))
+        NexButton("重试", onClick = onRetry)
     }
 }
