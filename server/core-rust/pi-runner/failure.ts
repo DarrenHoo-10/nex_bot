@@ -1,4 +1,4 @@
-import { PublicNetGuardError } from "../../personal-os/net-guard.ts";
+import { PublicNetGuardError } from "./net-guard.ts";
 import { Refusal } from "./protocol.ts";
 
 export type Reason = "context_overflow" | "compaction_failed" | "service_busy" | "endpoint_not_found"
