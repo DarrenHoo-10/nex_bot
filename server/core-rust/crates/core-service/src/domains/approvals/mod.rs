@@ -133,7 +133,7 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: "approvals.expire",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::ExactDue,
         stop: jobs::Stop::Cancel,
         wake_topics: &["approvals.expire"],
         run: |run| {
@@ -149,7 +149,7 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: REVIEW,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         wake_topics: &[REVIEW, core_store::postgres::topics::OUTBOX],
         run: |run| Box::pin(run_reviews(run)),

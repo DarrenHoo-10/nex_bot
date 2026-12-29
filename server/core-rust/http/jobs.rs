@@ -22,6 +22,15 @@ pub enum Owner {
 pub enum Schedule {
     Every(Duration),
     Due,
+    /// Deadline-driven job (e.g. scheduled routines, approval expiry) that wakes
+    /// early on matching commit notices and respects the exact returned `Instant`
+    /// without idle backoff stretching.
+    ExactDue,
+    /// Long-running turn/network job (e.g. LLM dispatch or auto-approval review)
+    /// that wakes early on notices and backs off when idle, without holding a
+    /// `JobConcurrency` DB-tick permit across its turn (preventing deadlock with
+    /// sibling tool/outbox jobs).
+    LongDue,
     /// Long-lived supervisor loop (e.g. persistent socket/channel manager) that
     /// stays alive until shutdown without holding a DB-tick concurrency permit
     /// across its lifetime; restarts after the given cooldown on clean exit.
@@ -70,11 +79,18 @@ impl Job {
     }
 
     pub fn uses_notices(&self) -> bool {
-        matches!(self.schedule, Schedule::Due) || !self.wake_topics.is_empty()
+        matches!(
+            self.schedule,
+            Schedule::Due | Schedule::ExactDue | Schedule::LongDue
+        ) || !self.wake_topics.is_empty()
     }
 
     pub fn uses_concurrency_limit(&self) -> bool {
-        !matches!(self.schedule, Schedule::LongLived(_))
+        !matches!(self.schedule, Schedule::LongLived(_) | Schedule::LongDue)
+    }
+
+    pub fn uses_idle_backoff(&self) -> bool {
+        matches!(self.schedule, Schedule::Due | Schedule::LongDue)
     }
 }
 
@@ -523,7 +539,7 @@ async fn run_loop(
             }
             Ok(Some(next)) => {
                 retry.delay = FIRST_RETRY;
-                let due = if matches!(job.schedule, Schedule::Due) {
+                let due = if job.uses_idle_backoff() {
                     idle.schedule(Instant::now(), next, woke_by_timer)
                 } else {
                     next
@@ -587,7 +603,7 @@ async fn run_once(job: &Job, run: Run, revoked: &CancellationToken) -> Result<Op
         },
         result=&mut work=>result.map(|next|match job.schedule {
             Schedule::Every(period)|Schedule::LongLived(period)=>Instant::now().checked_add(period),
-            Schedule::Due=>next,
+            Schedule::Due|Schedule::ExactDue|Schedule::LongDue=>next,
         }),
     }
 }

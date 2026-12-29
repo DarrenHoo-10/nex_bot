@@ -809,7 +809,7 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: DISPATCH,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         wake_topics: &[DISPATCH],
         run: |job| Box::pin(dispatch(job, false)),
@@ -817,7 +817,7 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: MAINTAIN,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         wake_topics: &[MAINTAIN],
         run: |job| Box::pin(dispatch(job, true)),

@@ -647,3 +647,93 @@ async fn concurrency_semaphore_bounds_parallel_ticks_and_unblocks_on_shutdown() 
     .await
     .expect("clean bounded shutdown");
 }
+
+#[tokio::test(start_paused = true)]
+async fn long_due_never_blocks_bounded_sibling_and_exact_due_keeps_deadline() {
+    struct SyncGate {
+        dispatch_started: tokio::sync::Notify,
+        tool_done: tokio::sync::Notify,
+    }
+    const JOBS: &[Job] = &[
+        Job {
+            name: "runtime.dispatch.test",
+            owner: crate::OWNER,
+            schedule: Schedule::LongDue,
+            stop: Stop::Cancel,
+            wake_topics: &["runtime.dispatch.test"],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    let g = run.state.service::<SyncGate>()?;
+                    g.dispatch_started.notify_one();
+                    // Wait for sibling bounded tool job while active (must not deadlock on 1-permit limiter).
+                    g.tool_done.notified().await;
+                    run.state
+                        .service::<Probe>()?
+                        .other
+                        .fetch_add(1, Ordering::SeqCst);
+                    Ok(Some(Instant::now() + Duration::from_secs(60)))
+                })
+            },
+        },
+        Job {
+            name: "runtime.tools.test",
+            owner: crate::OWNER,
+            schedule: Schedule::Due,
+            stop: Stop::Cancel,
+            wake_topics: &["runtime.tools.test"],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    let g = run.state.service::<SyncGate>()?;
+                    g.dispatch_started.notified().await;
+                    g.tool_done.notify_one();
+                    Ok(Some(Instant::now() + Duration::from_secs(60)))
+                })
+            },
+        },
+        Job {
+            name: "routines.exact.test",
+            owner: crate::OWNER,
+            schedule: Schedule::ExactDue,
+            stop: Stop::Cancel,
+            wake_topics: &["routines.exact.test"],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    let probe = run.state.service::<Probe>()?;
+                    probe.events.send((false, Instant::now())).expect("event");
+                    Ok(Some(Instant::now() + Duration::from_secs(10)))
+                })
+            },
+        },
+    ];
+    let (base, probe, mut rx) = fixture();
+    let g = Arc::new(SyncGate {
+        dispatch_started: tokio::sync::Notify::new(),
+        tool_done: tokio::sync::Notify::new(),
+    });
+    let limiter = JobConcurrency::new(Arc::new(tokio::sync::Semaphore::new(1)));
+    let state = base.with_service_arc(g).with_service(limiter);
+    let revoked = CancellationToken::new();
+    let mut set = launch(&state, JOBS, &revoked, None);
+
+    // Three consecutive timer wake-ups on ExactDue must all stay at exactly +10s (never stretched).
+    let t1 = rx.recv().await.expect("tick1").1;
+    let t2 = rx.recv().await.expect("tick2").1;
+    let t3 = rx.recv().await.expect("tick3").1;
+    assert_eq!(t2.saturating_duration_since(t1), Duration::from_secs(10));
+    assert_eq!(t3.saturating_duration_since(t2), Duration::from_secs(10));
+    assert_eq!(probe.other.load(Ordering::SeqCst), 1);
+
+    state.shutdown.cancel();
+    while let Some(res) = set.join_next().await {
+        assert!(matches!(res, Ok(Ok(()))));
+    }
+}
