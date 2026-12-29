@@ -68,6 +68,18 @@ pub(super) fn host_only(name: &str) -> bool {
     HOST_TABLES.iter().any(|(table, _)| *table == name)
 }
 
+pub(super) fn host_tables_empty(conn: &Connection) -> rusqlite::Result<bool> {
+    for (name, _) in HOST_TABLES {
+        if conn
+            .prepare(&format!("SELECT 1 FROM main.{name} LIMIT 1"))?
+            .exists([])?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn complete_child_copy(copy: &Connection) -> rusqlite::Result<()> {
     for (name, fields) in HOST_TABLES {
         copy.execute_batch(&format!(

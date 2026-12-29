@@ -35,6 +35,10 @@ trait Factory: Send + Sync {
             Application::run(&state, async { Ok(()) }, server).await
         })
     }
+
+    fn close(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 struct WorkspaceSlot {
@@ -72,9 +76,56 @@ impl WorkspaceSlot {
     }
 }
 
+struct StateStore {
+    path: PathBuf,
+    entries: std::collections::BTreeMap<Uuid, u64>,
+}
+
+impl StateStore {
+    fn new(path: PathBuf, initial: Vec<config::Entry>) -> Self {
+        let mut entries: std::collections::BTreeMap<Uuid, u64> = std::collections::BTreeMap::new();
+        for entry in initial {
+            entries
+                .entry(entry.wid)
+                .and_modify(|epoch| *epoch = (*epoch).max(entry.epoch))
+                .or_insert(entry.epoch);
+        }
+        Self { path, entries }
+    }
+
+    fn snapshot(&self) -> Vec<config::Entry> {
+        self.entries
+            .iter()
+            .map(|(&wid, &epoch)| config::Entry { wid, epoch })
+            .collect()
+    }
+
+    async fn flush(&self, wid: Uuid) {
+        let path = self.path.clone();
+        let entries = self.snapshot();
+        match tokio::task::spawn_blocking(move || config::write_state_file(&path, &entries)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!(
+                    "WARN: W {wid} failed to persist state file {}: {err}",
+                    self.path.display()
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "WARN: W {wid} state file persistence task failed ({}): {err}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
 struct MultiWorkspaceHost {
     slots: RwLock<HashMap<Uuid, WorkspaceSlot>>,
-    changes: Mutex<()>,
+    // Lifecycle changes and optional state_file persistence share one lock so
+    // disk snapshots always match serialized activate/deactivate order.
+    changes: Mutex<Option<StateStore>>,
     shutdown: CancellationToken,
     factory: Arc<dyn Factory>,
     incoming: Key,
@@ -84,13 +135,24 @@ struct MultiWorkspaceHost {
 }
 
 impl MultiWorkspaceHost {
+    #[cfg(any(test, feature = "compose-fixtures"))]
     fn new(factory: Arc<dyn Factory>, incoming: Key, bridge: Key, admin: Key) -> Result<Arc<Self>> {
+        Self::new_with_state(factory, incoming, bridge, admin, None)
+    }
+
+    fn new_with_state(
+        factory: Arc<dyn Factory>,
+        incoming: Key,
+        bridge: Key,
+        admin: Key,
+        state_file: Option<(PathBuf, Vec<config::Entry>)>,
+    ) -> Result<Arc<Self>> {
         if incoming.same_as(&bridge) || incoming.same_as(&admin) || bridge.same_as(&admin) {
             return Err(CoreError::Invalid);
         }
         Ok(Arc::new(Self {
             slots: Default::default(),
-            changes: Default::default(),
+            changes: Mutex::new(state_file.map(|(path, entries)| StateStore::new(path, entries))),
             shutdown: CancellationToken::new(),
             factory,
             incoming,
@@ -101,7 +163,7 @@ impl MultiWorkspaceHost {
     }
 
     async fn activate(&self, entry: config::Entry) -> ControlResult {
-        let _change = self.changes.lock().await;
+        let mut state_store = self.changes.lock().await;
         let config::Entry { wid, epoch } = entry;
         if self.shutdown.is_cancelled() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -116,6 +178,13 @@ impl MultiWorkspaceHost {
                     if slot.epoch != epoch {
                         return Err(StatusCode::CONFLICT);
                     }
+                    drop(slots);
+                    if let Some(store) = state_store.as_mut()
+                        && store.entries.get(&wid) != Some(&epoch)
+                    {
+                        store.entries.insert(wid, epoch);
+                        store.flush(wid).await;
+                    }
                     return Ok(());
                 }
                 if slot.epoch > epoch {
@@ -129,10 +198,17 @@ impl MultiWorkspaceHost {
         }
         tokio::select! {
             biased;
-            () = self.shutdown.cancelled() => Err(StatusCode::SERVICE_UNAVAILABLE),
+            () = self.shutdown.cancelled() => return Err(StatusCode::SERVICE_UNAVAILABLE),
             result = timeout(START_LIMIT, self.install(entry)) =>
-                result.unwrap_or(Err(StatusCode::GATEWAY_TIMEOUT)),
+                result.unwrap_or(Err(StatusCode::GATEWAY_TIMEOUT))?,
+        };
+        if let Some(store) = state_store.as_mut()
+            && (store.entries.get(&wid) != Some(&epoch) || !store.path.exists())
+        {
+            store.entries.insert(wid, epoch);
+            store.flush(wid).await;
         }
+        Ok(())
     }
 
     async fn install(&self, entry: config::Entry) -> ControlResult {
@@ -197,7 +273,7 @@ impl MultiWorkspaceHost {
     }
 
     async fn deactivate(&self, wid: Uuid, epoch: u64) -> ControlResult {
-        let _change = self.changes.lock().await;
+        let mut state_store = self.changes.lock().await;
         let removed = {
             let mut slots = self.slots.write().await;
             if slots.get(&wid).is_some_and(|s| s.epoch != epoch) {
@@ -208,8 +284,15 @@ impl MultiWorkspaceHost {
                 (slot, was_ready)
             })
         };
+        let was_removed = removed.is_some();
         if let Some((slot, was_ready)) = removed {
             slot.stop(!was_ready).await?;
+        }
+        if let Some(store) = state_store.as_mut()
+            && (was_removed || store.entries.get(&wid) == Some(&epoch))
+            && store.entries.remove(&wid).is_some()
+        {
+            store.flush(wid).await;
         }
         Ok(())
     }
@@ -223,6 +306,7 @@ impl MultiWorkspaceHost {
             slot.stop(!was_ready)
         }))
         .await;
+        self.factory.close().await;
     }
 }
 

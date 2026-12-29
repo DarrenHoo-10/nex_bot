@@ -171,6 +171,7 @@ async fn connected(db: &Database, seed: &str) -> (Hub, Uuid) {
         installed: true,
         ready: true,
         cap,
+        meta: DeviceMeta::default(),
         tx: mpsc::channel(1).0,
         sessions: HashMap::new(),
         generations: HashMap::new(),
@@ -509,4 +510,93 @@ async fn replacement_during_collection_cannot_deliver_a_new_turn_or_transfer_to_
         let mut tx=h.write_workflow(job,&call()).await.unwrap();
         assert!(!tx.team_finish_result(&Inputs,&next,"verified",None).await.unwrap());
     }).await;
+}
+
+#[tokio::test]
+async fn team_snapshot_includes_device_status_name_platform_catalogs_and_accounts() {
+    isolated(|db| async move {
+        let (h, socket) = setup(&db, RUN).await;
+        let job = &h.0.job;
+        {
+            let mut links = h.links().unwrap();
+            let link = links.get_mut("d").unwrap();
+            link.meta.name = "Win PC".into();
+            link.meta.platform = "windows".into();
+            link.cap.features = Some(vec![
+                "team".into(),
+                "permissions".into(),
+                "models".into(),
+                "accounts".into(),
+                "accountApi".into(),
+            ]);
+        }
+        h.update_link_accounts(
+            "d",
+            &[json!({
+                "id": "acc-1",
+                "engine": "pi",
+                "name": "Work",
+                "isDefault": true,
+                "team": true,
+                "status": "ok",
+                "api": {
+                    "baseUrl": "https://api.example.com:8443/v1",
+                    "model": "pi-pro"
+                }
+            })],
+        );
+        h.cache_model_catalog(
+            "d",
+            socket,
+            "pi",
+            None,
+            &json!({
+                "models": [{"id": "pi-1", "label": "Pi One", "efforts": ["low", "high"]}],
+                "current": "pi-1"
+            }),
+        );
+        h.cache_model_catalog(
+            "d",
+            socket,
+            "pi",
+            Some("acc-1"),
+            &json!({
+                "models": [{"id": "pi-pro", "label": "Pi Pro"}],
+                "current": "pi-pro"
+            }),
+        );
+
+        let snap = h.team_snapshot(job).unwrap();
+        let dev = snap["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == "d")
+            .unwrap();
+        assert_eq!(dev["status"], "online");
+        assert_eq!(dev["online"], true);
+        assert_eq!(dev["syncing"], false);
+        assert_eq!(dev["name"], "Win PC");
+        assert_eq!(dev["platform"], "windows");
+        assert_eq!(dev["accountApi"], true);
+        assert!(dev["needsUpgrade"].is_null());
+        assert_eq!(dev["catalogs"]["pi"]["models"][0]["id"], "pi-1");
+        assert_eq!(dev["catalogs"]["pi"]["current"], "pi-1");
+        assert_eq!(dev["accounts"][0]["id"], "acc-1");
+        assert_eq!(dev["accounts"][0]["apiHost"], "api.example.com:8443");
+        assert_eq!(dev["accounts"][0]["model"], "pi-pro");
+        assert_eq!(dev["accountCatalogs"]["acc-1"]["models"][0]["id"], "pi-pro");
+
+        let binding_snap = TeamSessions::snapshot(&h, job).unwrap();
+        assert_eq!(binding_snap.devices.len(), 1);
+        assert_eq!(binding_snap.devices[0]["status"], "online");
+        assert_eq!(binding_snap.devices[0]["platform"], "windows");
+        assert_eq!(binding_snap.devices[0]["name"], "Win PC");
+
+        // Missing permissions feature marks the online device as needing upgrade.
+        h.links().unwrap().get_mut("d").unwrap().cap.features = Some(vec!["team".into()]);
+        let upgraded = h.team_snapshot(job).unwrap();
+        assert_eq!(upgraded["devices"][0]["needsUpgrade"], true);
+    })
+    .await;
 }

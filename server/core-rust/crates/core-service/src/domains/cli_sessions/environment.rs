@@ -78,6 +78,11 @@ impl contract::Executor for Hub {
     }
     fn publish(&self, wid: Uuid, device: &str, event: Value) {
         if wid == self.0.job.wid() && event["deviceId"].as_str().is_none_or(|d| d == device) {
+            if event["type"] == "cli.accounts"
+                && let Some(rows) = event["accounts"].as_array()
+            {
+                self.update_link_accounts(device, rows);
+            }
             self.emit(event);
         }
     }
