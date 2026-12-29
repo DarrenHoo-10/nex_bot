@@ -17,6 +17,7 @@ pub struct Database {
     pub import: PgPool,
     pub permit: Permit,
     options: PgConnectOptions,
+    extra_roles: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 pub fn call() -> Call {
@@ -68,8 +69,49 @@ impl Database {
         .await
         .expect("fresh_edge")
     }
+    pub fn track_role(&self, name: impl Into<String>) {
+        self.extra_roles
+            .lock()
+            .expect("extra_roles lock")
+            .push(name.into());
+    }
     pub(crate) async fn role_pool(&self, wid: Uuid, name: &str, purpose: &str) -> PgPool {
+        self.track_role(name);
         as_role(&self.admin, self.options.clone(), wid, name, purpose).await
+    }
+    pub async fn shared_role_pool(
+        &self,
+        wids: &[Uuid],
+        name: &str,
+        max_connections: u32,
+    ) -> PgPool {
+        self.track_role(name);
+        self.admin
+            .execute(format!("CREATE ROLE {name} NOLOGIN NOSUPERUSER NOBYPASSRLS").as_str())
+            .await
+            .expect("create shared role");
+        for &wid in wids {
+            sqlx::query("SELECT control.provision_shared($1,$2::text::name)")
+                .bind(wid)
+                .bind(name)
+                .execute(&self.admin)
+                .await
+                .expect("provision shared");
+        }
+        self.pool_for_role(name, max_connections)
+    }
+    pub fn pool_for_role(&self, name: &str, max_connections: u32) -> PgPool {
+        let sql = format!("SET SESSION AUTHORIZATION {name}");
+        PgPoolOptions::new()
+            .max_connections(max_connections)
+            .after_connect(move |conn, _| {
+                let sql = sql.clone();
+                Box::pin(async move {
+                    conn.execute(sql.as_str()).await?;
+                    Ok(())
+                })
+            })
+            .connect_lazy_with(self.options.clone())
     }
     pub async fn phase(&self, value: &str) {
         sqlx::query("UPDATE control.authority SET phase=$1,owner_boot=NULL WHERE wid=$2")
@@ -215,6 +257,8 @@ async fn isolated_sources<F: Future<Output = ()> + Send + 'static>(
         second.clone(),
         edge.clone(),
     ];
+    let extra_roles: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let scenario_extra_roles = extra_roles.clone();
     let scenario = async move {
         let admin = PgPoolOptions::new()
             .max_connections(3)
@@ -286,6 +330,7 @@ async fn isolated_sources<F: Future<Output = ()> + Send + 'static>(
             edge,
             other,
             options: opts,
+            extra_roles: scenario_extra_roles,
         })
         .await
     };
@@ -293,7 +338,11 @@ async fn isolated_sources<F: Future<Output = ()> + Send + 'static>(
     root.execute(format!("DROP DATABASE {name} WITH (FORCE)").as_str())
         .await
         .expect("drop only fixture");
-    for role in roles {
+    let extra = extra_roles
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for role in roles.into_iter().chain(extra) {
         root.execute(format!("DROP ROLE IF EXISTS {role}").as_str())
             .await
             .expect("drop fixture role");

@@ -91,8 +91,11 @@ mod pg {
             let a = destination(&db).await;
             let b = destination(&db).await;
             let allowed: bool = sqlx::query_scalar(
-                "SELECT has_table_privilege('control.account_sessions','INSERT')
+                "SELECT has_table_privilege('control.account_sessions','SELECT')
+                AND NOT has_table_privilege('control.account_sessions','INSERT')
                 AND NOT has_table_privilege('control.account_sessions','UPDATE')
+                AND has_table_privilege('control.account_route','SELECT')
+                AND NOT has_table_privilege('control.account_route','INSERT')
                 AND NOT has_table_privilege('control.account_route','DELETE')",
             )
             .fetch_one(&db.import)

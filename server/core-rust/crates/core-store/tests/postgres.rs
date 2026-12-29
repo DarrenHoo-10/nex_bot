@@ -917,3 +917,499 @@ async fn legacy_sequence_is_shared_and_cursor_writers_lock_before_allocating() {
     }
     isolated(scenario).await;
 }
+
+mod shared_pg {
+    use super::*;
+    use core_store::postgres::{Permit, PgStore};
+    use tokio_util::sync::CancellationToken;
+
+    async fn create_active_workspace(db: &Database, legacy_key: &str, cut_id: Uuid) -> Uuid {
+        let wid = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO control.workspace(wid,legacy_key,legacy_core_id,public_core_id)
+             VALUES ($1,$2,'personal','public')",
+        )
+        .bind(wid)
+        .bind(legacy_key)
+        .execute(&db.admin)
+        .await
+        .expect("workspace");
+        sqlx::query(
+            "INSERT INTO control.authority(wid,cut_id,phase,cut_epoch)
+             VALUES ($1,$2,'RUST_ACTIVE',1)",
+        )
+        .bind(wid)
+        .bind(cut_id)
+        .execute(&db.admin)
+        .await
+        .expect("authority");
+        wid
+    }
+
+    fn permit(wid: Uuid, cut_id: Uuid) -> Permit {
+        Permit {
+            wid,
+            cut_id,
+            cut_epoch: 1,
+            revoked: CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_pool_isolates_two_workspaces_and_supports_concurrent_rw() {
+        isolated(|db| async move {
+            let cut_a = Uuid::new_v4();
+            let cut_b = Uuid::new_v4();
+            let key_a = "a".repeat(64);
+            let key_b = "b".repeat(64);
+            let wid_a = create_active_workspace(&db, &key_a, cut_a).await;
+            let wid_b = create_active_workspace(&db, &key_b, cut_b).await;
+
+            let shared_role = format!("shared_rt_{}", Uuid::new_v4().simple());
+            let pool = db.shared_role_pool(&[wid_a, wid_b], &shared_role, 2).await;
+
+            // Verify minimal & equivalent privileges for the shared runtime login.
+            let privs_ok: bool = sqlx::query_scalar(
+                "SELECT has_function_privilege(current_user,'app.session_metadata(text,jsonb)','EXECUTE')
+                  AND has_function_privilege(current_user,'app.library_retire_matters(uuid,text[],boolean)','EXECUTE')
+                  AND has_function_privilege(current_user,'app.library_automatic_content(uuid,text)','EXECUTE')
+                  AND has_function_privilege(current_user,'app.chat_group_execution(text)','EXECUTE')
+                  AND has_function_privilege(current_user,'control.protection_frozen(uuid)','EXECUTE')
+                  AND has_function_privilege(current_user,'app.stock_origin_live(uuid,uuid,uuid,bigint)','EXECUTE')
+                  AND has_function_privilege(current_user,'control.reconcile_effect(text,uuid,text,text,text,text)','EXECUTE')
+                  AND NOT has_table_privilege(current_user,'control.account_route','SELECT')
+                  AND NOT has_table_privilege(current_user,'control.account_sessions','SELECT')
+                  AND NOT has_table_privilege(current_user,'control.identity','SELECT')
+                  AND NOT has_table_privilege(current_user,'control.route','SELECT')
+                  AND NOT has_table_privilege(current_user,'control.authority','SELECT')
+                  AND NOT has_table_privilege(current_user,'control.principal','SELECT')
+                  AND NOT has_table_privilege(current_user,'control.shared_principal','SELECT')",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("check privileges");
+            assert!(privs_ok);
+
+            let store_a = PgStore::from_shared_pool(pool.clone(), permit(wid_a, cut_a))
+                .await
+                .expect("store_a");
+            let store_b = PgStore::from_shared_pool(pool.clone(), permit(wid_b, cut_b))
+                .await
+                .expect("store_b");
+
+            let ctx_a = workspace(wid_a, 1).0;
+            let ctx_b = workspace(wid_b, 1).0;
+            let fence_a = ctx_a.claim(&store_a, &call()).await.expect("claim a");
+            let fence_b = ctx_b.claim(&store_b, &call()).await.expect("claim b");
+            assert_ne!(fence_a.owner_boot(), fence_b.owner_boot());
+
+            store_a.renew(&ctx_a, &fence_a).await.expect("renew a");
+            store_b.renew(&ctx_b, &fence_b).await.expect("renew b");
+
+            let seed_owner = "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active');
+                INSERT INTO app.memberships(wid,workspace_id,user_id,status) VALUES(app.current_wid(),'personal','local-owner','active');";
+            db.seed(&store_a, &ctx_a, &fence_a, seed_owner).await;
+            db.seed(&store_b, &ctx_b, &fence_b, seed_owner).await;
+
+            // pin_shared_workspace accepts a shared DB whose name does not match nexbot_<cut_id>.
+            let store_a = store_a
+                .pin_shared_workspace(&key_a, "ws-core-a")
+                .await
+                .expect("pin shared a");
+            let store_b = store_b
+                .pin_shared_workspace(&key_b, "ws-core-b")
+                .await
+                .expect("pin shared b");
+
+            // Concurrent writes and reads across two workspaces sharing the same PgPool.
+            let write_a = async {
+                for i in 0..8 {
+                    let mut tx = store_a.write(&ctx_a, &fence_a).await.expect("write a");
+                    tx.append_event(Change {
+                        kind: format!("a-{i}"),
+                        created_ms: i + 1,
+                    })
+                    .await
+                    .expect("event a");
+                    tx.commit().await.expect("commit a");
+                }
+                db.seed(
+                    &store_a,
+                    &ctx_a,
+                    &fence_a,
+                    "INSERT INTO app.user_preferences(wid,key,value_json,updated_at)
+                     VALUES(app.current_wid(),'only_a','{\"owner\":\"a\"}',1)",
+                )
+                .await;
+            };
+            let write_b = async {
+                for i in 0..8 {
+                    let mut tx = store_b.write(&ctx_b, &fence_b).await.expect("write b");
+                    tx.append_event(Change {
+                        kind: format!("b-{i}"),
+                        created_ms: i + 1,
+                    })
+                    .await
+                    .expect("event b");
+                    tx.commit().await.expect("commit b");
+                }
+                db.seed(
+                    &store_b,
+                    &ctx_b,
+                    &fence_b,
+                    "INSERT INTO app.user_preferences(wid,key,value_json,updated_at)
+                     VALUES(app.current_wid(),'only_b','{\"owner\":\"b\"}',2)",
+                )
+                .await;
+            };
+            tokio::join!(write_a, write_b);
+
+            // Cross-workspace API calls are rejected.
+            assert!(matches!(
+                store_a.read(&ctx_b).await,
+                Err(CoreError::Forbidden)
+            ));
+            assert!(matches!(
+                store_a.write(&ctx_a, &fence_b).await,
+                Err(CoreError::Forbidden)
+            ));
+
+            // Prove strict RLS isolation even when reusing the exact same PG connection.
+            let single = db.pool_for_role(&shared_role, 1);
+            let mut tx1 = single.begin().await.expect("tx1");
+            sqlx::query("SELECT set_config('app.wid',$1,true)")
+                .bind(wid_a.to_string())
+                .execute(&mut *tx1)
+                .await
+                .expect("wid a");
+            let pid1: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *tx1)
+                .await
+                .expect("pid1");
+            let keys_a: Vec<String> =
+                sqlx::query_scalar("SELECT key FROM app.user_preferences ORDER BY key")
+                    .fetch_all(&mut *tx1)
+                    .await
+                    .expect("keys a");
+            assert_eq!(keys_a, ["only_a"]);
+            tx1.rollback().await.expect("rb1");
+
+            let mut tx2 = single.begin().await.expect("tx2");
+            sqlx::query("SELECT set_config('app.wid',$1,true)")
+                .bind(wid_b.to_string())
+                .execute(&mut *tx2)
+                .await
+                .expect("wid b");
+            let pid2: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *tx2)
+                .await
+                .expect("pid2");
+            assert_eq!(pid1, pid2, "reused the exact same backend connection");
+            let keys_b: Vec<String> =
+                sqlx::query_scalar("SELECT key FROM app.user_preferences ORDER BY key")
+                    .fetch_all(&mut *tx2)
+                    .await
+                    .expect("keys b");
+            assert_eq!(keys_b, ["only_b"]);
+            tx2.rollback().await.expect("rb2");
+
+            // A fresh transaction without app.wid sees zero rows.
+            let leaked: i64 = sqlx::query_scalar("SELECT count(*) FROM app.user_preferences")
+                .fetch_one(&single)
+                .await
+                .expect("no leak");
+            assert_eq!(leaked, 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn revoking_or_freezing_one_shared_workspace_does_not_affect_sibling() {
+        isolated(|db| async move {
+            let cut_a = Uuid::new_v4();
+            let cut_b = Uuid::new_v4();
+            let wid_a = create_active_workspace(&db, &"c".repeat(64), cut_a).await;
+            let wid_b = create_active_workspace(&db, &"d".repeat(64), cut_b).await;
+
+            let shared_role = format!("shared_iso_{}", Uuid::new_v4().simple());
+            let pool = db.shared_role_pool(&[wid_a, wid_b], &shared_role, 2).await;
+
+            let store_a = PgStore::from_shared_pool(pool.clone(), permit(wid_a, cut_a))
+                .await
+                .expect("store_a");
+            let store_b = PgStore::from_shared_pool(pool.clone(), permit(wid_b, cut_b))
+                .await
+                .expect("store_b");
+
+            let ctx_a = workspace(wid_a, 1).0;
+            let ctx_b = workspace(wid_b, 1).0;
+            let fence_a = ctx_a.claim(&store_a, &call()).await.expect("claim a");
+            let fence_b = ctx_b.claim(&store_b, &call()).await.expect("claim b");
+            db.seed(&store_a, &ctx_a, &fence_a, HEAD).await;
+            db.seed(&store_b, &ctx_b, &fence_b, HEAD).await;
+
+            // Local revocation of wid_a leaves wid_b completely healthy.
+            store_a.revoke();
+            assert!(matches!(
+                store_a.read(&ctx_a).await,
+                Err(CoreError::StaleFence)
+            ));
+            assert!(matches!(
+                store_a.write(&ctx_a, &fence_a).await,
+                Err(CoreError::StaleFence)
+            ));
+
+            store_b.renew(&ctx_b, &fence_b).await.expect("renew b");
+            let mut tx_b = store_b.write(&ctx_b, &fence_b).await.expect("write b");
+            tx_b.append_event(Change {
+                kind: "still_alive".into(),
+                created_ms: 1,
+            })
+            .await
+            .expect("append b");
+            assert_eq!(tx_b.commit().await.expect("commit b").cursor, Cursor(1));
+
+            // Server-side freeze of wid_a leaves wid_b completely healthy.
+            sqlx::query("SELECT control.freeze($1,$2,1)")
+                .bind(wid_a)
+                .bind(cut_a)
+                .execute(&db.admin)
+                .await
+                .expect("freeze a");
+            let store_a2 = PgStore::from_shared_pool(pool.clone(), permit(wid_a, cut_a))
+                .await
+                .expect("store_a2");
+            assert!(matches!(
+                ctx_a.claim(&store_a2, &call()).await,
+                Err(CoreError::StaleFence)
+            ));
+
+            store_b
+                .renew(&ctx_b, &fence_b)
+                .await
+                .expect("renew b after freeze a");
+            assert_eq!(
+                store_b.read(&ctx_b).await.expect("read b").cursor().await,
+                Ok(Cursor(1))
+            );
+            let mut tx_b2 = store_b
+                .write(&ctx_b, &fence_b)
+                .await
+                .expect("write b after freeze a");
+            tx_b2
+                .append_event(Change {
+                    kind: "after_freeze".into(),
+                    created_ms: 2,
+                })
+                .await
+                .expect("append b2");
+            assert_eq!(tx_b2.commit().await.expect("commit b2").cursor, Cursor(2));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn from_shared_pool_rejects_unprovisioned_and_edge_scopes() {
+        isolated(|db| async move {
+            let cut_a = Uuid::new_v4();
+            let cut_c = Uuid::new_v4();
+            let cut_e = Uuid::new_v4();
+            let wid_a = create_active_workspace(&db, &"e".repeat(64), cut_a).await;
+            let wid_c = create_active_workspace(&db, &"f".repeat(64), cut_c).await;
+            let wid_edge = create_active_workspace(&db, "edge", cut_e).await;
+
+            let shared_role = format!("shared_deny_{}", Uuid::new_v4().simple());
+            let pool = db.shared_role_pool(&[wid_a], &shared_role, 2).await;
+
+            // Nil wid or cut_id -> Invalid.
+            assert!(matches!(
+                PgStore::from_shared_pool(pool.clone(), permit(Uuid::nil(), cut_a)).await,
+                Err(CoreError::Invalid)
+            ));
+            assert!(matches!(
+                PgStore::from_shared_pool(pool.clone(), permit(wid_a, Uuid::nil())).await,
+                Err(CoreError::Invalid)
+            ));
+
+            // Unprovisioned workspace wid_c -> Forbidden.
+            assert!(matches!(
+                PgStore::from_shared_pool(pool.clone(), permit(wid_c, cut_c)).await,
+                Err(CoreError::Forbidden)
+            ));
+
+            // Edge workspace on shared pool -> Forbidden.
+            assert!(matches!(
+                PgStore::from_shared_pool(pool.clone(), permit(wid_edge, cut_e)).await,
+                Err(CoreError::Forbidden)
+            ));
+
+            // Edge login role on its own edge wid -> Forbidden (must never be accepted as shared runtime).
+            assert!(matches!(
+                PgStore::from_shared_pool(db.edge.clone(), db.permit.clone()).await,
+                Err(CoreError::Forbidden)
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn provision_shared_guards_mutual_exclusion_privileges_and_unprovision() {
+        isolated(|db| async move {
+            let cut_a = Uuid::new_v4();
+            let cut_b = Uuid::new_v4();
+            let cut_e = Uuid::new_v4();
+            let wid_a = create_active_workspace(&db, &"1".repeat(64), cut_a).await;
+            let wid_b = create_active_workspace(&db, &"2".repeat(64), cut_b).await;
+            let wid_edge = create_active_workspace(&db, "edge", cut_e).await;
+
+            let shared_role = format!("shared_guard_{}", Uuid::new_v4().simple());
+            db.admin
+                .execute("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA app, control FROM PUBLIC")
+                .await
+                .expect("revoke public function execute");
+            let pool = db.shared_role_pool(&[wid_a, wid_b], &shared_role, 2).await;
+
+            // Verify hardened runtime function execute grants survive PUBLIC revocation.
+            let mem_priv_ok: bool = sqlx::query_scalar(
+                "SELECT has_function_privilege($1, 'app.memory_privacy_required(uuid,text)', 'EXECUTE')",
+            )
+            .bind(&shared_role)
+            .fetch_one(&db.admin)
+            .await
+            .expect("memory_privacy_required grant");
+            assert!(mem_priv_ok);
+
+            // Idempotent re-provisioning of the same (wid, login_role).
+            sqlx::query("SELECT control.provision_shared($1,$2::text::name)")
+                .bind(wid_a)
+                .bind(&shared_role)
+                .execute(&db.admin)
+                .await
+                .expect("idempotent provision_shared");
+
+            // Rejects edge workspace.
+            let err = sqlx::query("SELECT control.provision_shared($1,$2::text::name)")
+                .bind(wid_edge)
+                .bind(&shared_role)
+                .execute(&db.admin)
+                .await
+                .expect_err("edge workspace rejected");
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("42501")
+            );
+
+            // Rejects privileged role (BYPASSRLS).
+            let priv_role = format!("shared_priv_{}", Uuid::new_v4().simple());
+            db.track_role(&priv_role);
+            db.admin
+                .execute(format!("CREATE ROLE {priv_role} NOLOGIN NOSUPERUSER BYPASSRLS").as_str())
+                .await
+                .expect("create priv role");
+            let err = sqlx::query("SELECT control.provision_shared($1,$2::text::name)")
+                .bind(wid_a)
+                .bind(&priv_role)
+                .execute(&db.admin)
+                .await
+                .expect_err("bypassrls role rejected");
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("42501")
+            );
+
+            // Rejects login already bound in control.principal.
+            let existing_runtime: String = sqlx::query_scalar("SELECT session_user::text")
+                .fetch_one(&db.runtime)
+                .await
+                .expect("runtime login");
+            let err = sqlx::query("SELECT control.provision_shared($1,$2::text::name)")
+                .bind(wid_a)
+                .bind(&existing_runtime)
+                .execute(&db.admin)
+                .await
+                .expect_err("principal login rejected by provision_shared");
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("42501")
+            );
+
+            // Reverse mutual exclusion: control.provision rejects login in control.shared_principal.
+            let err = sqlx::query("SELECT control.provision($1,$2::text::name,'edge')")
+                .bind(wid_edge)
+                .bind(&shared_role)
+                .execute(&db.admin)
+                .await
+                .expect_err("shared login rejected by control.provision");
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("42501")
+            );
+
+            // unprovision_shared revokes wid_a immediately without affecting wid_b.
+            sqlx::query("SELECT control.unprovision_shared($1,$2::text::name)")
+                .bind(wid_a)
+                .bind(&shared_role)
+                .execute(&db.admin)
+                .await
+                .expect("unprovision wid_a");
+
+            let allowed_a: bool = sqlx::query_scalar("SELECT control.allowed($1,ARRAY['runtime'])")
+                .bind(wid_a)
+                .fetch_one(&pool)
+                .await
+                .expect("allowed a");
+            let allowed_b: bool = sqlx::query_scalar("SELECT control.allowed($1,ARRAY['runtime'])")
+                .bind(wid_b)
+                .fetch_one(&pool)
+                .await
+                .expect("allowed b");
+            assert!(!allowed_a);
+            assert!(allowed_b);
+            assert!(matches!(
+                PgStore::from_shared_pool(pool.clone(), permit(wid_a, cut_a)).await,
+                Err(CoreError::Forbidden)
+            ));
+            PgStore::from_shared_pool(pool.clone(), permit(wid_b, cut_b))
+                .await
+                .expect("wid_b still allowed");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn account_grants_after_1004_gives_import_select_only() {
+        isolated(|db| async move {
+            let import_ok: bool = sqlx::query_scalar(
+                "SELECT has_table_privilege('control.account_route','SELECT')
+                  AND NOT has_table_privilege('control.account_route','INSERT')
+                  AND NOT has_table_privilege('control.account_route','UPDATE')
+                  AND NOT has_table_privilege('control.account_route','DELETE')
+                  AND has_table_privilege('control.account_sessions','SELECT')
+                  AND NOT has_table_privilege('control.account_sessions','INSERT')
+                  AND NOT has_table_privilege('control.account_sessions','UPDATE')
+                  AND NOT has_table_privilege('control.account_sessions','DELETE')",
+            )
+            .fetch_one(&db.import)
+            .await
+            .expect("import privileges");
+            assert!(import_ok);
+
+            let edge_ok: bool = sqlx::query_scalar(
+                "SELECT has_table_privilege('control.account_route','SELECT')
+                  AND has_table_privilege('control.account_route','INSERT')
+                  AND has_table_privilege('control.account_route','UPDATE')
+                  AND has_table_privilege('control.account_route','DELETE')
+                  AND has_table_privilege('control.account_sessions','SELECT')
+                  AND has_table_privilege('control.account_sessions','INSERT')
+                  AND has_table_privilege('control.account_sessions','UPDATE')
+                  AND has_table_privilege('control.account_sessions','DELETE')",
+            )
+            .fetch_one(&db.edge)
+            .await
+            .expect("edge privileges");
+            assert!(edge_ok);
+        })
+        .await;
+    }
+}

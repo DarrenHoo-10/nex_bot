@@ -33,9 +33,9 @@ pub(crate) use capture::{CaptureOutcome, CaptureRequest, capture, read_observed_
 #[cfg(test)]
 use plan::DirtyTableSummary;
 pub(crate) use plan::{BASELINE_PLAN_FILENAME, BaselinePlan, ChangePlan};
-pub(crate) use verify::recover;
 #[cfg(test)]
-use verify::{VerifyRequest, verify};
+use verify::{VerifyRequest, expected_core_cdc_triggers, verify};
+pub(crate) use verify::{recover, recover_for_scope};
 
 /// Builds the exact CDC-captured business table allowlist from the forward catalog.
 pub(crate) fn known_tables_from_catalog(catalog: &Catalog) -> KnownTables {

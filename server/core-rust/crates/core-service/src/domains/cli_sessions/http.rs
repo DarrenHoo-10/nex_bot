@@ -199,16 +199,22 @@ impl Hub {
         } else {
             g.ports.wake.info(&mut read, &ids).await?
         };
-        let links = self.links()?;
+        drop(read);
+        let mut links = self.links()?;
         let mut views = vec![];
         for d in devices.into_iter().filter(|d| d.status == "bound") {
-            let l = links.get(&d.id);
-            let mut v =
-                json!({"id":d.id,"name":d.name,"online":l.is_some(),"cliAgents":l.map(|l|&l.cap)});
-            if l.is_none() && wake.get(&d.id).is_some_and(|w| w.wakeable) {
-                v["wakeable"] = json!(true)
+            let l = links.get_mut(&d.id);
+            if let Some(l) = l {
+                l.meta.name = d.name.clone();
+                l.meta.platform = d.platform.clone();
+                views.push(json!({"id":d.id,"name":d.name,"online":true,"cliAgents":&l.cap}));
+            } else {
+                let mut v = json!({"id":d.id,"name":d.name,"online":false,"cliAgents":Value::Null});
+                if wake.get(&d.id).is_some_and(|w| w.wakeable) {
+                    v["wakeable"] = json!(true)
+                }
+                views.push(v);
             }
-            views.push(v)
         }
         Ok(views)
     }

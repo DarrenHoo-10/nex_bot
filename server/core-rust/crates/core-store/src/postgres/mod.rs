@@ -158,6 +158,52 @@ impl PgStore {
         Self::from_pool(pool, permit).await
     }
 
+    pub async fn connect_shared_pool(
+        url: &str,
+        max_connections: u32,
+        idle_timeout: Duration,
+    ) -> Result<PgPool> {
+        if max_connections == 0 || idle_timeout.is_zero() {
+            return Err(CoreError::Invalid);
+        }
+        PgPoolOptions::new()
+            .max_connections(max_connections)
+            .min_connections(0)
+            .idle_timeout(Some(idle_timeout))
+            .acquire_timeout(Duration::from_secs(2))
+            .connect(url)
+            .await
+            .map_err(db_error)
+    }
+
+    pub async fn from_shared_pool(pool: PgPool, permit: Permit) -> Result<Self> {
+        if permit.wid.is_nil() || permit.cut_id.is_nil() {
+            return Err(CoreError::Invalid);
+        }
+        let permitted: bool = sqlx::query_scalar(
+            "SELECT control.allowed($1,ARRAY['runtime']) AND NOT control.allowed($1,ARRAY['edge'])",
+        )
+        .bind(permit.wid)
+        .fetch_one(&pool)
+        .await
+        .map_err(db_error)?;
+        if !permitted {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(Self {
+            pool,
+            edge: false,
+            permit,
+            site_owner: None,
+            signup_slot: None,
+            forward_owner: None,
+            boot: Uuid::new_v4(),
+            generation: Arc::default(),
+            notices: broadcast::channel(256).0,
+            apns_topic: Arc::new(OnceLock::new()),
+        })
+    }
+
     pub(crate) async fn from_pool(pool: PgPool, permit: Permit) -> Result<Self> {
         let permitted: bool =
             sqlx::query_scalar("SELECT control.allowed($1,ARRAY['runtime','edge','shadow'])")
@@ -531,6 +577,22 @@ mod tests {
     fn pool_exhaustion_is_busy_but_pool_shutdown_is_not() {
         assert_eq!(db_error(sqlx::Error::PoolTimedOut), CoreError::Busy);
         assert_eq!(db_error(sqlx::Error::PoolClosed), CoreError::Internal);
+    }
+
+    #[tokio::test]
+    async fn connect_shared_pool_rejects_zero_limits() {
+        assert_eq!(
+            PgStore::connect_shared_pool("postgres://localhost/test", 0, Duration::from_secs(30))
+                .await
+                .unwrap_err(),
+            CoreError::Invalid
+        );
+        assert_eq!(
+            PgStore::connect_shared_pool("postgres://localhost/test", 4, Duration::ZERO)
+                .await
+                .unwrap_err(),
+            CoreError::Invalid
+        );
     }
 
     #[cfg(feature = "test-support")]

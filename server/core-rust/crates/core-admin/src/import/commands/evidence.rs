@@ -111,6 +111,38 @@ impl<'a> Progress<'a> {
                 .transpose()?,
         })
     }
+
+    /// Primary-only progress tracker for shared multi-workspace PostgreSQL
+    /// imports where `edge` is already live and Stock finance rows are
+    /// verified absent in both source SQLite and `app.stock_import_origin`.
+    pub(super) fn new_shared_primary(
+        req: &'a Request,
+        layout: &'a Layout,
+        inputs: &'a Inputs,
+    ) -> Result<Self> {
+        let mapped = layout.targets()?.len() as u64;
+        if mapped == 0 {
+            return Err(Error::Mapping);
+        }
+        let count = layout.all_targets()?.len() as u64;
+        let n = layout.core.len() + layout.companion.len();
+        Ok(Self {
+            mapped,
+            req,
+            inputs,
+            action: Action::Primary,
+            layout,
+            count,
+            scanned: vec![0; n],
+            times: vec![0; n],
+            last: Instant::now(),
+            saved: None,
+            approvals: None,
+            seal_pins: None,
+            stock: None,
+            sessions: None,
+        })
+    }
     pub(super) async fn verify_approvals(
         &mut self,
         conn: &mut sqlx::PgConnection,
