@@ -238,6 +238,7 @@ fn build_directory(
         at,
         key,
         counts,
+        skip_orphan_images: false,
     };
     index.collect(&db, primary, "W")?;
     for account in legacy {
@@ -272,6 +273,7 @@ pub(crate) fn unified_index(
         at,
         key,
         counts: &mut Counts::default(),
+        skip_orphan_images: true,
     }
     .collect(db, account, "W")?;
     Ok(stage)
@@ -283,6 +285,7 @@ struct Index<'a> {
     at: i64,
     key: &'a Key,
     counts: &'a mut Counts,
+    skip_orphan_images: bool,
 }
 pub(crate) fn decode(s: &str) -> Result<Vec<u8>> {
     if s.len() != 64 || !s.is_ascii() {
@@ -296,12 +299,24 @@ pub(crate) fn decode(s: &str) -> Result<Vec<u8>> {
 
 impl Index<'_> {
     fn collect(&mut self, db: &Connection, account: &Frozen<'_>, target: &str) -> Result<()> {
-        let mut owner=db.prepare("SELECT e.subject,e.id FROM identity_provider p
+        let has_deleted_subjects = db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deleted_subjects'")?
+            .exists([])?;
+        let owner_sql = if has_deleted_subjects {
+            "SELECT e.subject,e.id FROM identity_provider p
             JOIN external_identities e ON e.id=p.external_identity_id JOIN workspaces w ON w.owner_user_id=e.user_id
             JOIN memberships m ON m.workspace_id=w.id AND m.user_id=e.user_id JOIN users u ON u.id=e.user_id
             WHERE p.connected=1 AND p.base_url=e.issuer AND e.issuer=? AND e.status='active' AND e.revoked_at IS NULL
             AND u.status='active' AND m.status='active' AND w.status='active' AND u.id='local-owner' AND w.id='personal'
-            AND NOT EXISTS(SELECT 1 FROM deleted_subjects WHERE issuer=e.issuer AND subject=e.subject)")?;
+            AND NOT EXISTS(SELECT 1 FROM deleted_subjects WHERE issuer=e.issuer AND subject=e.subject)"
+        } else {
+            "SELECT e.subject,e.id FROM identity_provider p
+            JOIN external_identities e ON e.id=p.external_identity_id JOIN workspaces w ON w.owner_user_id=e.user_id
+            JOIN memberships m ON m.workspace_id=w.id AND m.user_id=e.user_id JOIN users u ON u.id=e.user_id
+            WHERE p.connected=1 AND p.base_url=e.issuer AND e.issuer=? AND e.status='active' AND e.revoked_at IS NULL
+            AND u.status='active' AND m.status='active' AND w.status='active' AND u.id='local-owner' AND w.id='personal'"
+        };
+        let mut owner = db.prepare(owner_sql)?;
         let mut owners = owner.query_map([self.issuer], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
@@ -346,13 +361,18 @@ impl Index<'_> {
         // The old Linux pairing codes and connector OAuth attempts are held
         // in process memory. Only external bot codes persist in SQLite.
         let mut resources=db.prepare("SELECT 'device',c.access_hash,d.id,d.version,c.access_expires_at
-            FROM device_credentials c JOIN devices d ON d.id=c.device_id WHERE ?3='W' AND d.status='bound' AND c.status='active' AND c.access_expires_at>?1
+            FROM device_credentials c JOIN devices d ON d.id=c.device_id
+            WHERE ?3='W' AND d.status='bound' AND d.revoked_at IS NULL AND c.status='active' AND c.access_expires_at>?1
             UNION ALL SELECT 'ext',e.token_hash,e.bot_id,1,253402300799000 FROM external_bots e JOIN bots b ON b.id=e.bot_id WHERE b.status='active'
             UNION ALL SELECT 'signal',e.signal_key_hash,e.bot_id,1,253402300799000 FROM external_bots e JOIN bots b ON b.id=e.bot_id WHERE b.status='active' AND e.signal_key_hash IS NOT NULL
             UNION ALL SELECT 'github',id,'github.hook:'||id,1,253402300799000 FROM personal_connector_monitors WHERE enabled=1
             UNION ALL SELECT 'ext_pair',code_hash,'ext_pair',1,expires_at FROM external_bot_pairing_codes WHERE status='pending' AND expires_at>?1
             UNION ALL SELECT 'cli_image',i.id,
-                CASE WHEN d.workspace_id='personal' AND d.owner_user_id='local-owner' AND length(trim(d.id))>0 THEN 1 ELSE 0 END,
+                CASE
+                    WHEN d.id IS NULL THEN 2
+                    WHEN d.workspace_id='personal' AND d.owner_user_id='local-owner' AND length(trim(d.id))>0 THEN 1
+                    ELSE 0
+                END,
                 1,?2
             FROM cli_agent_images i LEFT JOIN devices d ON d.id=i.device_id WHERE i.published=1
             ORDER BY 1,2")?;
@@ -363,10 +383,14 @@ impl Index<'_> {
             let kind = row.get::<_, String>(0)?;
             let raw = row.get::<_, String>(1)?;
             let (digest, principal) = if kind == "cli_image" {
+                let device_state = row.get::<_, i64>(2)?;
+                if device_state == 2 && self.skip_orphan_images {
+                    continue;
+                }
                 // Only an original in the frozen account is routable. A
                 // history locator or in-memory site is never a file ID.
                 let id = Uuid::parse_str(&raw).map_err(|_| Error::Invalid)?;
-                if id.is_nil() || id.to_string() != raw || row.get::<_, i64>(2)? != 1 {
+                if id.is_nil() || id.to_string() != raw || device_state != 1 {
                     return Err(Error::Integrity);
                 }
                 let digest = hash(&raw);
@@ -524,4 +548,160 @@ pub(crate) fn verify_session_routes(
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
+}
+
+#[cfg(test)]
+mod deleted_subjects_tests {
+    use super::*;
+
+    fn seed_subaccount_core(with_deleted_subjects: bool) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE users(id TEXT PRIMARY KEY,display_name TEXT,status TEXT,created_at INTEGER,version INTEGER,nickname TEXT,email TEXT);
+             CREATE TABLE workspaces(id TEXT PRIMARY KEY,core_id TEXT,singleton INTEGER,owner_user_id TEXT,name TEXT,status TEXT,created_at INTEGER,version INTEGER);
+             CREATE TABLE memberships(workspace_id TEXT,user_id TEXT,status TEXT,created_at INTEGER,version INTEGER,PRIMARY KEY(workspace_id,user_id));
+             CREATE TABLE external_identities(id TEXT PRIMARY KEY,user_id TEXT,protocol TEXT,issuer TEXT,subject TEXT,status TEXT,created_at INTEGER,revoked_at INTEGER);
+             CREATE TABLE identity_provider(id INTEGER PRIMARY KEY,type TEXT,base_url TEXT,display_name TEXT,external_identity_id TEXT,connected INTEGER,version INTEGER);
+             CREATE TABLE devices(id TEXT PRIMARY KEY,status TEXT,version INTEGER,workspace_id TEXT,owner_user_id TEXT,revoked_at INTEGER);
+             CREATE TABLE device_credentials(device_id TEXT PRIMARY KEY,status TEXT,access_expires_at INTEGER,access_hash TEXT);
+             CREATE TABLE bots(id TEXT PRIMARY KEY,status TEXT);
+             CREATE TABLE external_bots(bot_id TEXT PRIMARY KEY,token_hash TEXT,signal_key_hash TEXT);
+             CREATE TABLE personal_connector_monitors(id TEXT PRIMARY KEY,enabled INTEGER NOT NULL);
+             CREATE TABLE external_bot_pairing_codes(code_hash TEXT PRIMARY KEY,status TEXT,expires_at INTEGER);
+             CREATE TABLE cli_agent_images(id TEXT PRIMARY KEY,device_id TEXT NOT NULL,published INTEGER NOT NULL);
+             INSERT INTO users VALUES('local-owner','Owner','active',1,1,NULL,NULL);
+             INSERT INTO workspaces VALUES('personal','core-1',1,'local-owner','Personal','active',1,1);
+             INSERT INTO memberships VALUES('personal','local-owner','active',1,1);
+             INSERT INTO external_identities VALUES('ext-1','local-owner','native-v1','https://issuer.test','sub-1','active',1,NULL);
+             INSERT INTO identity_provider VALUES(1,'nex-user','https://issuer.test','Nex','ext-1',1,1);",
+        )
+        .unwrap();
+        if with_deleted_subjects {
+            db.execute_batch(
+                "CREATE TABLE deleted_subjects(issuer TEXT NOT NULL,subject TEXT NOT NULL,deleted_at INTEGER NOT NULL,PRIMARY KEY(issuer,subject));",
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    #[test]
+    fn subaccount_without_deleted_subjects_table_extracts_owner() {
+        let db = seed_subaccount_core(false);
+        let issuer = "https://issuer.test";
+        let account_hash = hash(&serde_json::to_string(&(issuer, "sub-1")).unwrap());
+        let wid = Uuid::new_v4();
+        let account = Frozen {
+            path: Path::new("unused"),
+            target: wid,
+            account: &account_hash,
+        };
+        let key = Key::new(&[9u8; 32]).unwrap();
+        let stage = unified_index(&db, &account, issuer, 1_700_000_000_000, &key).unwrap();
+        let (stored_issuer, stored_subject, stored_wid): (String, String, String) = stage
+            .query_row(
+                "SELECT issuer, subject, target_wid FROM accounts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored_issuer, issuer);
+        assert_eq!(stored_subject, "sub-1");
+        assert_eq!(stored_wid, wid.to_string());
+    }
+
+    #[test]
+    fn deleted_subjects_table_still_rejects_deleted_owner() {
+        let db = seed_subaccount_core(true);
+        let issuer = "https://issuer.test";
+        let account_hash = hash(&serde_json::to_string(&(issuer, "sub-1")).unwrap());
+        let wid = Uuid::new_v4();
+        let account = Frozen {
+            path: Path::new("unused"),
+            target: wid,
+            account: &account_hash,
+        };
+        let key = Key::new(&[9u8; 32]).unwrap();
+
+        // Present but empty deleted_subjects allows extraction.
+        let stage = unified_index(&db, &account, issuer, 1_700_000_000_000, &key).unwrap();
+        let subject: String = stage
+            .query_row("SELECT subject FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(subject, "sub-1");
+
+        // Matching deleted_subjects entry is strictly rejected.
+        db.execute(
+            "INSERT INTO deleted_subjects(issuer, subject, deleted_at) VALUES(?1, 'sub-1', 42)",
+            [issuer],
+        )
+        .unwrap();
+        assert_eq!(
+            unified_index(&db, &account, issuer, 1_700_000_000_000, &key).err(),
+            Some(Error::Integrity)
+        );
+    }
+
+    #[test]
+    fn revoked_bound_device_is_excluded_and_unified_index_skips_orphan_cli_images() {
+        let db = seed_subaccount_core(false);
+        let issuer = "https://issuer.test";
+        let account_hash = hash(&serde_json::to_string(&(issuer, "sub-1")).unwrap());
+        let wid = Uuid::new_v4();
+        let account = Frozen {
+            path: Path::new("unused"),
+            target: wid,
+            account: &account_hash,
+        };
+        let key = Key::new(&[9u8; 32]).unwrap();
+        let at = 1_700_000_000_000i64;
+        let active_hash = hash("active-device-token");
+        let revoked_hash = hash("revoked-device-token");
+        let valid_image = Uuid::new_v4().to_string();
+        let orphan_image = Uuid::new_v4().to_string();
+
+        db.execute_batch(&format!(
+            "INSERT INTO devices VALUES
+                ('dev-ok', 'bound', 2, 'personal', 'local-owner', NULL),
+                ('dev-revoked', 'bound', 2, 'personal', 'local-owner', 1699999999000);
+             INSERT INTO device_credentials VALUES
+                ('dev-ok', 'active', 4102444800000, '{active_hash}'),
+                ('dev-revoked', 'active', 4102444800000, '{revoked_hash}');
+             INSERT INTO cli_agent_images VALUES
+                ('{valid_image}', 'dev-ok', 1),
+                ('{orphan_image}', 'deleted-device', 1);"
+        ))
+        .unwrap();
+
+        let stage = unified_index(&db, &account, issuer, at, &key).unwrap();
+        let devices: Vec<String> = stage
+            .prepare("SELECT principal FROM resources WHERE kind='device' ORDER BY principal")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(devices, vec!["dev-ok".to_owned()]);
+
+        let images: Vec<String> = stage
+            .prepare("SELECT principal FROM resources WHERE kind='cli_image' ORDER BY principal")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(images, vec![format!("cli_image:{}", hash(&valid_image))]);
+
+        // A published image referencing an existing foreign-owned device is still rejected.
+        let foreign_image = Uuid::new_v4().to_string();
+        db.execute_batch(&format!(
+            "INSERT INTO devices VALUES('dev-foreign', 'bound', 1, 'other-ws', 'local-owner', NULL);
+             INSERT INTO cli_agent_images VALUES('{foreign_image}', 'dev-foreign', 1);"
+        ))
+        .unwrap();
+        assert_eq!(
+            unified_index(&db, &account, issuer, at, &key).err(),
+            Some(Error::Integrity)
+        );
+    }
 }

@@ -135,8 +135,13 @@ impl Driver {
         batch: &Batch,
         digest: Option<&str>,
     ) -> Result<Vec<wire::Block>> {
+        let scope = if self.account(&batch.binding)?.primary {
+            crate::forward::finalize::SourceScope::Root
+        } else {
+            crate::forward::finalize::SourceScope::SubAccount
+        };
         let (secrets, key) = self.keys(&batch.binding)?;
-        let verified = baseline::recover(
+        let verified = baseline::recover_for_scope(
             dir,
             batch.binding.clone(),
             &secrets,
@@ -144,6 +149,7 @@ impl Driver {
             batch.base.as_ref(),
             &batch.checkpoint,
             digest,
+            scope,
             |core, _, _| baseline::verify_workspace_identity(core, &batch.binding.workspace_key),
         )?;
         let dirty = batch.base.as_ref().map(|_| {

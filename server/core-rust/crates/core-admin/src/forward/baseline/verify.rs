@@ -11,6 +11,7 @@ use super::{
     super::{
         Checkpoint, Source,
         catalog::{self, Catalog, CdcTablesPolicy},
+        finalize::SourceScope,
         progress::{self, BatchKind, SourceObservation},
         snapshot::{self, PinnedFile, SnapshotManifest},
         wire::{self, Binding, Failure},
@@ -53,6 +54,11 @@ pub(crate) struct VerifyRequest<'a> {
     /// Optional saved `plan_digest` (64 lowercase hex) to prevent replacing
     /// `baseline.json` or its bound changed-table list during recovery.
     pub expected_plan_digest: Option<&'a str>,
+    /// Optional source workspace scope (`Root` includes the 6 host tables;
+    /// `SubAccount` omits them before `complete_child_copy`). When `None`,
+    /// accepts either exact scope count (and requires all 6 host tables to be
+    /// empty when matching the sub-account count).
+    pub source_scope: Option<SourceScope>,
 }
 
 /// Verified offline snapshot package holding immutable read-transaction-pinned
@@ -237,7 +243,14 @@ pub(crate) fn verify(
     let manifest_sha256 = snapshot::sha256_bytes(&manifest_bytes);
     let NamedManifest(manifest) =
         serde_json::from_slice(&manifest_bytes).map_err(|_| Failure::Integrity)?;
-    validate_manifest(&manifest, &req.binding, journal_in_dir, &catalog)?;
+    let child_core_triggers = expected_core_cdc_triggers(&catalog, false)?;
+    validate_manifest(
+        &manifest,
+        &req.binding,
+        journal_in_dir,
+        &catalog,
+        req.source_scope,
+    )?;
 
     let plan_bytes = read_bounded_bytes(&plan_pin, MAX_PLAN_BYTES)?;
     let NamedPlan(plan) = serde_json::from_slice(&plan_bytes).map_err(|_| Failure::Integrity)?;
@@ -299,6 +312,11 @@ pub(crate) fn verify(
         .map_err(|_| Failure::Integrity)?;
 
     verify_offline_database(&core, Source::Core, &catalog)?;
+    if manifest.core_file.stripped_cdc_triggers == child_core_triggers
+        && !super::super::host_tables::host_tables_empty(&core).map_err(|_| Failure::Integrity)?
+    {
+        return Err(Failure::Integrity);
+    }
     verify_offline_database(&runtime, Source::Runtime, &catalog)?;
     verify_workspace_identity(&core, &req.binding.workspace_key)?;
     check_privacy_tables(&core, manifest.forget_journal.present)?;
@@ -351,6 +369,35 @@ pub(crate) fn recover(
         expected_kind: Some(expected_kind),
         expected_prior: Some(expected_prior),
         expected_plan_digest,
+        source_scope: None,
+    };
+    verify(&req, check)
+}
+
+/// Scope-bound variant of [`recover`] that enforces the exact CDC trigger
+/// count for `SourceScope::Root` (with host tables) vs `SourceScope::SubAccount`
+/// (without host tables).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recover_for_scope(
+    snapshot_dir: &Path,
+    binding: Binding,
+    secrets: &Secrets,
+    expected_kind: BatchKind,
+    expected_prior: Option<&Checkpoint>,
+    expected_checkpoint: &Checkpoint,
+    expected_plan_digest: Option<&str>,
+    source_scope: SourceScope,
+    check: impl FnOnce(&Connection, &Connection, &Checkpoint) -> wire::Result<()>,
+) -> wire::Result<VerifiedSnapshot> {
+    let req = VerifyRequest {
+        snapshot_dir,
+        binding,
+        secrets,
+        expected_checkpoint: Some(expected_checkpoint),
+        expected_kind: Some(expected_kind),
+        expected_prior: Some(expected_prior),
+        expected_plan_digest,
+        source_scope: Some(source_scope),
     };
     verify(&req, check)
 }
@@ -458,11 +505,25 @@ fn read_bounded_bytes(pin: &PinnedFile, limit: u64) -> wire::Result<Vec<u8>> {
     Ok(out)
 }
 
+pub(crate) fn expected_core_cdc_triggers(
+    catalog: &Catalog,
+    includes_host_tables: bool,
+) -> wire::Result<usize> {
+    catalog
+        .cdc_captured_tables(Source::Core)
+        .into_iter()
+        .filter(|table| includes_host_tables || !super::super::host_tables::host_only(table))
+        .count()
+        .checked_mul(3)
+        .ok_or(Failure::Integrity)
+}
+
 fn validate_manifest(
     manifest: &SnapshotManifest,
     binding: &Binding,
     journal_in_dir: bool,
     catalog: &Catalog,
+    source_scope: Option<SourceScope>,
 ) -> wire::Result<()> {
     if manifest.version != snapshot::MANIFEST_VERSION
         || manifest.kind != snapshot::MANIFEST_KIND
@@ -478,11 +539,18 @@ fn validate_manifest(
         return Err(Failure::Binding);
     }
     let expected_stripped = [catalog::CDC_EVENTS_TABLE, catalog::CDC_META_TABLE];
-    let expected_core_triggers = catalog
-        .cdc_captured_tables(Source::Core)
-        .len()
-        .checked_mul(3)
-        .ok_or(Failure::Integrity)?;
+    let root_core_triggers = expected_core_cdc_triggers(catalog, true)?;
+    let child_core_triggers = expected_core_cdc_triggers(catalog, false)?;
+    let core_triggers_match = match source_scope {
+        Some(SourceScope::Root) => manifest.core_file.stripped_cdc_triggers == root_core_triggers,
+        Some(SourceScope::SubAccount) => {
+            manifest.core_file.stripped_cdc_triggers == child_core_triggers
+        }
+        None => {
+            manifest.core_file.stripped_cdc_triggers == root_core_triggers
+                || manifest.core_file.stripped_cdc_triggers == child_core_triggers
+        }
+    };
     let expected_runtime_triggers = catalog
         .cdc_captured_tables(Source::Runtime)
         .len()
@@ -506,7 +574,7 @@ fn validate_manifest(
             .iter()
             .map(String::as_str)
             .ne(expected_stripped)
-        || manifest.core_file.stripped_cdc_triggers != expected_core_triggers
+        || !core_triggers_match
         || manifest.runtime_file.stripped_cdc_triggers != expected_runtime_triggers
     {
         return Err(Failure::Integrity);
