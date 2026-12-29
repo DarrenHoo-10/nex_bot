@@ -1,8 +1,12 @@
 // AGY's public stdio ACP transport. Authentication and settings stay with the
 // user's CLI profile. The client never forwards raw subprocess diagnostics.
+// Supports both direct child spawning (tests/fallback) and detached proxy
+// hosting (`StdioProxyClient`) so running AGY turns survive NexBot hot-updates.
 import { StringDecoder } from "node:string_decoder";
 import { killCliTree, spawnCli } from "../../procs.ts";
 import { agyRecord, agyString, type AgyRecord } from "./agy-native.ts";
+import type { ProxiedProcess, StdioProxyClient } from "./stdio-proxy.ts";
+import type { StdioProxyProcSummary } from "./stdio-proxy-protocol.ts";
 
 type RpcId = string | number;
 type Inbound = (method: string, params: AgyRecord, id: RpcId | undefined) => void;
@@ -22,38 +26,202 @@ export class AgyAcpError extends Error {
   }
 }
 
+export interface AgyProxiedSpawnOptions {
+  executable: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  profileArgs?: string[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface AgyProxiedAttachState {
+  nextRpcId?: number;
+  capabilities?: AgyRecord;
+}
+
+interface InternalProxiedInit {
+  kind: "proxied";
+  proxy: StdioProxyClient;
+  summary?: StdioProxyProcSummary;
+  proc?: ProxiedProcess;
+  initialId: number;
+  capabilities: AgyRecord;
+}
+
 export class AgyAcp {
-  private readonly child: ReturnType<typeof spawnCli>;
+  private readonly child?: ReturnType<typeof spawnCli>;
+  private proc?: ProxiedProcess;
+  private readonly proxyClient?: StdioProxyClient;
+  private readonly attachSummary?: StdioProxyProcSummary;
   private readonly decoder = new StringDecoder("utf8");
   private readonly pending = new Map<number, Pending>();
   private readonly exited: Promise<void>;
+  private resolveExited?: () => void;
   private buffer = "";
   private id = 0;
   private stopped: Promise<void> | undefined;
   private closed = false;
+  private detachedForHandoff = false;
   capabilities: AgyRecord = {};
 
   constructor(
-    executable: string,
+    executable: string | InternalProxiedInit,
     cwd: string,
     env: NodeJS.ProcessEnv,
     private readonly inbound: Inbound,
     private readonly disconnected: () => void,
     profileArgs: string[] = [],
   ) {
+    if (typeof executable !== "string") {
+      this.proxyClient = executable.proxy;
+      this.proc = executable.proc;
+      this.attachSummary = executable.summary;
+      this.id = executable.initialId;
+      this.capabilities = { ...executable.capabilities };
+      this.exited = new Promise((resolve) => { this.resolveExited = resolve; });
+      return;
+    }
     this.child = spawnCli(executable, ["acp", ...profileArgs], {
       cwd, env: { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, stdio: ["pipe", "pipe", "pipe"],
     });
     this.child.stderr.resume();
     this.child.stdout.on("data", (chunk: Buffer) => this.receive(this.decoder.write(chunk)));
     this.child.on("error", () => this.fail("无法启动 Antigravity CLI"));
-    this.exited = new Promise((resolve) => this.child.once("close", () => {
+    this.exited = new Promise((resolve) => this.child!.once("close", () => {
       this.fail("Antigravity CLI 已断开");
       resolve();
     }));
   }
 
-  get pid(): number | undefined { return this.child.pid; }
+  static async spawnProxied(
+    proxy: StdioProxyClient,
+    options: AgyProxiedSpawnOptions,
+    inbound: Inbound,
+    disconnected: () => void,
+  ): Promise<AgyAcp> {
+    const instance = new AgyAcp(
+      { kind: "proxied", proxy, initialId: 0, capabilities: {} },
+      options.cwd,
+      options.env,
+      inbound,
+      disconnected,
+    );
+    const env: Record<string, string | undefined> = {
+      ...options.env,
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    };
+    const proc = await proxy.spawn(
+      {
+        engine: "agy",
+        command: options.executable,
+        args: ["acp", ...(options.profileArgs ?? [])],
+        cwd: options.cwd,
+        env,
+        metadata: options.metadata,
+      },
+      instance.proxiedCallbacks(),
+    );
+    instance.proc = proc;
+    return instance;
+  }
+
+  /**
+   * Creates an AgyAcp bound to an existing proxied process without starting replay yet.
+   * Call `reattachPrompt(rpcId)` for any in-flight prompts, then `await startAttach()`.
+   */
+  static createAttached(
+    proxy: StdioProxyClient,
+    summary: StdioProxyProcSummary,
+    state: AgyProxiedAttachState,
+    inbound: Inbound,
+    disconnected: () => void,
+  ): AgyAcp {
+    return new AgyAcp(
+      {
+        kind: "proxied",
+        proxy,
+        summary,
+        initialId: typeof state.nextRpcId === "number" && Number.isFinite(state.nextRpcId) ? state.nextRpcId : 0,
+        capabilities: state.capabilities ? { ...state.capabilities } : {},
+      },
+      "",
+      {},
+      inbound,
+      disconnected,
+    );
+  }
+
+  async startAttach(): Promise<void> {
+    if (!this.proxyClient || !this.attachSummary || this.proc) return;
+    try {
+      this.proc = await this.proxyClient.attach(this.attachSummary, this.proxiedCallbacks());
+    } catch (error) {
+      this.proc = undefined;
+      throw error;
+    }
+  }
+
+  private proxiedCallbacks() {
+    let lastSeq = this.attachSummary?.lastAckSeq ?? 0;
+    return {
+      onBound: (proc: ProxiedProcess) => {
+        this.proc = proc;
+      },
+      onLine: (line: string, seq: number) => {
+        if (seq > lastSeq) lastSeq = seq;
+        if (this.closed) return;
+        const trimmed = line.trim();
+        if (trimmed.startsWith("{")) this.message(trimmed);
+        this.proc?.ack(seq);
+      },
+      onExit: () => {
+        this.proc?.ack(lastSeq, true);
+        this.fail("Antigravity CLI 已断开");
+        this.resolveExited?.();
+      },
+      onTransportClosed: () => {
+        if (this.detachedForHandoff) return;
+        this.fail("Antigravity CLI 已断开");
+        this.resolveExited?.();
+      },
+    };
+  }
+
+  get pid(): number | undefined {
+    if (this.proc) return this.proc.pid ?? undefined;
+    if (this.attachSummary?.pid) return this.attachSummary.pid;
+    return this.child?.pid;
+  }
+
+  get isProxied(): boolean {
+    return Boolean(this.proxyClient);
+  }
+
+  get procId(): string | undefined {
+    return this.proc?.procId ?? this.attachSummary?.id;
+  }
+
+  get nextRpcId(): number {
+    return this.id;
+  }
+
+  async updateMetadata(metadata: Record<string, unknown>): Promise<void> {
+    if (this.closed || !this.proc) return;
+    await this.proc.updateMetadata(metadata).catch(() => {});
+  }
+
+  /** Re-registers an in-flight `session/prompt` RPC id before `startAttach()` replays buffered events. */
+  reattachPrompt(rpcId: number): Promise<AgyRecord> {
+    if (rpcId > this.id) this.id = rpcId;
+    return new Promise<AgyRecord>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(rpcId);
+        reject(new AgyAcpError(undefined, "Antigravity CLI 响应超时"));
+      }, PROMPT_IDLE);
+      timer.unref();
+      this.pending.set(rpcId, { resolve, reject, timer, isPrompt: true });
+    });
+  }
 
   async initialize(): Promise<void> {
     const response = await this.request("initialize", {
@@ -65,7 +233,7 @@ export class AgyAcp {
     this.capabilities = agyRecord(response.agentCapabilities);
   }
 
-  call(method: string, params: AgyRecord, timeout = 8000): { written: Promise<void>; result: Promise<AgyRecord> } {
+  call(method: string, params: AgyRecord, timeout = 8000): { id: number; written: Promise<void>; result: Promise<AgyRecord> } {
     const id = ++this.id;
     const result = new Promise<AgyRecord>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -82,7 +250,7 @@ export class AgyAcp {
     // Both promises may reject before the caller can await the other one.
     void written.catch(() => {});
     void result.catch(() => {});
-    return { written, result };
+    return { id, written, result };
   }
 
   async request(method: string, params: AgyRecord, timeout?: number): Promise<AgyRecord> {
@@ -107,6 +275,20 @@ export class AgyAcp {
     return this.write({ jsonrpc: "2.0", id, error: { code, message: "Unsupported ACP request" } });
   }
 
+  /** Detaches controller without terminating the proxied `agy acp` process (for hot-update handoff). */
+  async detach(): Promise<void> {
+    if (!this.proxyClient) {
+      await this.close();
+      return;
+    }
+    this.detachedForHandoff = true;
+    this.closed = true;
+    for (const pending of this.pending.values()) clearTimeout(pending.timer);
+    this.pending.clear();
+    if (this.proc) await this.proc.detach();
+    this.resolveExited?.();
+  }
+
   close(): Promise<void> {
     this.stopped ??= this.stop();
     return this.stopped;
@@ -114,6 +296,13 @@ export class AgyAcp {
 
   private async stop(): Promise<void> {
     this.fail("Antigravity CLI 已断开");
+    if (this.proc) {
+      const exited = await this.proc.kill(750);
+      this.resolveExited?.();
+      if (!exited) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
+      return;
+    }
+    if (!this.child) return;
     this.child.stdin.end();
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([this.exited, new Promise<void>((resolve) => {
@@ -126,8 +315,15 @@ export class AgyAcp {
 
   private write(message: AgyRecord): Promise<void> {
     if (this.closed) return Promise.reject(new AgyAcpError(undefined, "Antigravity CLI 已断开"));
+    if (this.proc) {
+      return this.proc.writeLine(JSON.stringify(message)).catch(() => {
+        throw new AgyAcpError(undefined, "写入 Antigravity CLI 的结果未知");
+      });
+    }
+    if (!this.child) return Promise.reject(new AgyAcpError(undefined, "Antigravity CLI 已断开"));
+    const child = this.child;
     return new Promise((resolve, reject) => {
-      this.child.stdin.write(JSON.stringify(message) + "\n", (error) => {
+      child.stdin.write(JSON.stringify(message) + "\n", (error) => {
         if (error) reject(new AgyAcpError(undefined, "写入 Antigravity CLI 的结果未知"));
         else resolve();
       });

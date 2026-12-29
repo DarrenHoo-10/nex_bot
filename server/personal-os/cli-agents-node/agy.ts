@@ -29,6 +29,7 @@ import { AccountConfigError, HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVa
 import { AGY_MODELS_TIMEOUT_MS, agyIsolationEnv, readAgyTokenFile, remainingTimeoutMs, sameAgyDirIdentity, withAgyIsolatedHome, type AgyVerifiedDirIdentity } from "./agy-profile.ts";
 import { normalizeFsKey } from "./codex-shadow-home.ts";
 import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
+import type { StdioProxyClient } from "./stdio-proxy.ts";
 
 const IDLE_MS = 5 * 60_000;
 /** Collaboration workers wait for the lead's next message (review fixes, rechecks); a cold resume costs a backend boot. */
@@ -82,6 +83,8 @@ interface AgyOptions {
   /** Crash-recovery provenance hooks for owned AGY child processes (S2.07). */
   onProcessSpawned?: (pid: number) => void;
   onProcessExited?: (pid: number) => void;
+  /** Optional detached STDIO-RPC proxy (or getter) so running AGY turns survive hot-updates. */
+  stdioProxy?: StdioProxyClient | (() => StdioProxyClient | undefined);
 }
 
 interface Session {
@@ -121,6 +124,7 @@ interface Turn {
   items: CliItem[];
   calls: Map<string, Extract<CliItem, { kind: "tool" }>>;
   lastText?: Extract<CliItem, { kind: "assistant" | "thinking" }>;
+  promptIds: number[];
 }
 
 interface Request {
@@ -404,6 +408,183 @@ export class AgyRuntime {
   get pendingRequestCount(): number { return this.requests.size; }
 
   hasManagedSession(id: string): boolean { return this.sessions.has(id); }
+
+  private getStdioProxy(): StdioProxyClient | undefined {
+    const p = this.options.stdioProxy;
+    return typeof p === "function" ? p() : p;
+  }
+
+  /** True when this AGY session is backed by a live detached proxy and has no open local approval card. */
+  canSurviveHandoff(id: string): boolean {
+    if (this.disposed || !this.getStdioProxy()?.isConnected()) return false;
+    const session = this.sessions.get(id);
+    if (!session || !session.id || !session.acp?.isProxied || session.closing) return false;
+    if ([...this.requests.values()].some((r) => r.session === session)) return false;
+    return true;
+  }
+
+  private proxyMetadataFor(session: Session): Record<string, unknown> {
+    const active = session.active;
+    return {
+      sessionId: session.id,
+      dir: session.dir,
+      ...(session.builtIn !== undefined ? { builtIn: session.builtIn } : {}),
+      ...(session.accountId ? { accountId: session.accountId } : {}),
+      cwd: session.cwd,
+      settings: session.settings,
+      isWorker: session.isWorker,
+      title: session.title,
+      ...(session.model ? { model: session.model } : {}),
+      capabilities: session.acp?.capabilities ?? {},
+      nextRpcId: session.acp?.nextRpcId ?? 0,
+      allowed: [...session.allowed],
+      count: session.count,
+      activeTurn: active ? {
+        baseUnit: active.baseUnit,
+        nextSlot: active.nextSlot,
+        startedAt: active.startedAt,
+        stopping: active.stopping,
+        waiting: active.waiting,
+        promptIds: [...active.promptIds],
+        items: active.items,
+        callIds: [...active.calls.entries()].map(([callId, item]) => [callId, item.id]),
+      } : null,
+    };
+  }
+
+  private syncProxyMetadata(session: Session): Promise<void> {
+    if (!session.acp?.isProxied || !session.id) return Promise.resolve();
+    return session.acp.updateMetadata(this.proxyMetadataFor(session));
+  }
+
+  /**
+   * Detaches all proxied AGY processes without terminating them so running turns
+   * continue seamlessly across a NexBot Client hot-update. Any non-proxied child
+   * processes are still closed normally.
+   */
+  async detachForHandoff(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    const proxied = [...this.sessions.values()].filter((s) => s.acp?.isProxied);
+    await Promise.allSettled(proxied.map((s) => this.syncProxyMetadata(s)));
+    for (const session of this.sessions.values()) {
+      clearTimeout(session.idle);
+      clearTimeout(session.active?.cancelTimer);
+    }
+    for (const request of Array.from(this.requests.values())) {
+      this.finishRequest(request, "gone", request.cancel);
+    }
+    this.unsent.clear();
+    const procs = [...this.processes];
+    this.processes.clear();
+    this.sessions.clear();
+    await Promise.allSettled(procs.map((acp) => (acp.isProxied ? acp.detach() : acp.close())));
+  }
+
+  /** Reclaims live (or recently exited with unread output) proxied AGY sessions after daemon boot. */
+  async reclaim(): Promise<void> {
+    const proxy = this.getStdioProxy();
+    if (this.disposed || !proxy?.isConnected()) return;
+    const list = await proxy.list("agy").catch(() => []);
+    let reclaimedAny = false;
+    for (const summary of list) {
+      const meta = agyRecord(summary.metadata);
+      const sessionId = agyString(meta.sessionId);
+      if (!isAgyId(sessionId) || this.sessions.has(sessionId)) {
+        if (!sessionId && !summary.exited) {
+          // Orphaned process that never completed session/new before crash: clean up.
+          void proxy.killProc(summary.id, 500).catch(() => {});
+        }
+        continue;
+      }
+      const cwd = agyString(meta.cwd) || this.options.dir;
+      const dir = agyString(meta.dir) || this.options.dir;
+      const builtIn = typeof meta.builtIn === "boolean" ? meta.builtIn : undefined;
+      const accountId = agyString(meta.accountId) || undefined;
+      const settings = agyRecord(meta.settings) as CliLaunchOptions;
+      const isWorker = meta.isWorker === true;
+      const session = this.session(sessionId, cwd, settings, dir, isWorker, builtIn, accountId);
+      session.title = agyString(meta.title);
+      session.model = agyString(meta.model) || undefined;
+      session.count = typeof meta.count === "number" && Number.isFinite(meta.count) ? meta.count : 0;
+      if (Array.isArray(meta.allowed)) {
+        for (const entry of meta.allowed) if (typeof entry === "string") session.allowed.add(entry);
+      }
+
+      const acp = AgyAcp.createAttached(
+        proxy,
+        summary,
+        {
+          nextRpcId: typeof meta.nextRpcId === "number" ? meta.nextRpcId : 0,
+          capabilities: agyRecord(meta.capabilities),
+        },
+        (method, params, request) => this.onRpc(session, acp, method, params, request),
+        () => this.disconnected(session, acp),
+      );
+      this.processes.add(acp);
+      session.acp = acp;
+
+      const activeMeta = meta.activeTurn && typeof meta.activeTurn === "object" ? agyRecord(meta.activeTurn) : null;
+      if (activeMeta) {
+        const rawItems = Array.isArray(activeMeta.items) ? (activeMeta.items as CliItem[]) : [];
+        const calls = new Map<string, Extract<CliItem, { kind: "tool" }>>();
+        const toolById = new Map<string, Extract<CliItem, { kind: "tool" }>>();
+        let lastText: Turn["lastText"];
+        for (const item of rawItems) {
+          if (item.kind === "tool") toolById.set(item.id, item);
+          if (item.kind === "assistant" || item.kind === "thinking") lastText = item;
+          else lastText = undefined;
+        }
+        if (Array.isArray(activeMeta.callIds)) {
+          for (const pair of activeMeta.callIds) {
+            if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
+              const found = toolById.get(pair[1]);
+              if (found) calls.set(pair[0], found);
+            }
+          }
+        }
+        const promptIds = Array.isArray(activeMeta.promptIds)
+          ? activeMeta.promptIds.filter((v): v is number => typeof v === "number" && Number.isInteger(v) && v > 0)
+          : [];
+        const turn: Turn = {
+          baseUnit: typeof activeMeta.baseUnit === "number" ? activeMeta.baseUnit : -1,
+          nextSlot: typeof activeMeta.nextSlot === "number" ? activeMeta.nextSlot : rawItems.length,
+          startedAt: typeof activeMeta.startedAt === "number" ? activeMeta.startedAt : Date.now(),
+          waiting: promptIds.length || (typeof activeMeta.waiting === "number" ? activeMeta.waiting : 0),
+          stopping: activeMeta.stopping === true,
+          completed: false,
+          version: 1,
+          items: [...rawItems],
+          calls,
+          lastText,
+          promptIds: [...promptIds],
+        };
+        session.active = turn;
+        session.tails.push(turn);
+        for (const rpcId of promptIds) {
+          const resultPromise = acp.reattachPrompt(rpcId);
+          void resultPromise.then(
+            (result) => this.promptSettled(session, turn, result, undefined, rpcId),
+            (error) => this.promptSettled(session, turn, {}, error, rpcId),
+          );
+        }
+      }
+
+      this.sessions.set(sessionId, session);
+      try {
+        await acp.startAttach();
+        if (!session.active) this.armIdle(session);
+        reclaimedAny = true;
+      } catch {
+        this.processes.delete(acp);
+        this.sessions.delete(sessionId);
+      }
+    }
+    if (reclaimedAny) {
+      this.enable();
+      this.options.changed();
+    }
+  }
 
   /** Live OS PIDs of NexBot-managed AGY ACP child processes (device-only). */
   ownedPids(): ReadonlySet<number> {
@@ -1023,18 +1204,27 @@ export class AgyRuntime {
       let initialCommands: AgyRecord | undefined;
       let acp: AgyAcp;
       try {
-        acp = new AgyAcp(executable, session.cwd, this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...teamEnv }, isolated),
-          (method, params, request) => {
-            if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
-              initialCommands = params;
-            } else this.onRpc(session, acp, method, params, request);
-          },
-          () => this.disconnected(session, acp), this.profileArgs(launchDir, isolated));
+        const acpEnv = this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...teamEnv }, isolated);
+        const args = this.profileArgs(launchDir, isolated);
+        const onInbound = (method: string, params: AgyRecord, request: string | number | undefined) => {
+          if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
+            initialCommands = params;
+          } else this.onRpc(session, acp, method, params, request);
+        };
+        const onDisc = () => this.disconnected(session, acp);
+        const proxyClient = this.getStdioProxy();
+        acp = proxyClient
+          ? await AgyAcp.spawnProxied(
+              proxyClient,
+              { executable, cwd: session.cwd, env: acpEnv, profileArgs: args, metadata: this.proxyMetadataFor(session) },
+              onInbound,
+              onDisc,
+            )
+          : new AgyAcp(executable, session.cwd, acpEnv, onInbound, onDisc, args);
       } catch (error) {
         throw operationError(error);
       }
       this.processes.add(acp);
-      if (acp.pid) this.options.onProcessSpawned?.(acp.pid);
       session.acp = acp;
       const abortIfDisposed = () => {
         if (!this.disposed) return;
@@ -1071,6 +1261,7 @@ export class AgyRuntime {
         }
         await this.configure(session, acp, session.settings, response, !resume);
         abortIfDisposed();
+        void this.syncProxyMetadata(session);
         return acp;
       } catch (error) {
         await this.retire(session);
@@ -1199,7 +1390,7 @@ export class AgyRuntime {
       const baseUnit = (await agyLastStep(session.dir, id)) ?? -1;
       if (replacement && !bound()) throw new AgyError("turn_changed", "目标轮次已经结束");
       if (session.active) throw new AgyError("busy", "当前轮次还在运行");
-      turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), waiting: 0, stopping: false, completed: false, version: 0, items: [], calls: new Map() };
+      turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), waiting: 0, stopping: false, completed: false, version: 0, items: [], calls: new Map(), promptIds: [] };
       session.active = turn;
       session.tails.push(turn);
       if (session.tails.length > MAX_RECENT_TURNS) session.tails.shift();
@@ -1215,9 +1406,11 @@ export class AgyRuntime {
     active.version++;
     active.waiting++;
     const call = acp.prompt({ sessionId: id, prompt: content.prompt });
+    active.promptIds.push(call.id);
+    void this.syncProxyMetadata(session);
     void call.result.then(
-      (result) => this.promptSettled(session, active, result),
-      (error) => this.promptSettled(session, active, {}, error),
+      (result) => this.promptSettled(session, active, result, undefined, call.id),
+      (error) => this.promptSettled(session, active, {}, error, call.id),
     );
     this.options.changed();
     try { await call.written; } catch { throw new AgyError("unknown", "写入 Antigravity CLI 的结果未知"); }
@@ -1252,8 +1445,12 @@ export class AgyRuntime {
     return { outcome: "delivered" };
   }
 
-  private promptSettled(session: Session, turn: Turn, response: AgyRecord, error?: unknown): void {
+  private promptSettled(session: Session, turn: Turn, response: AgyRecord, error?: unknown, rpcId?: number): void {
     if (session.active !== turn) return;
+    if (rpcId !== undefined) {
+      const idx = turn.promptIds.indexOf(rpcId);
+      if (idx >= 0) turn.promptIds.splice(idx, 1);
+    }
     turn.waiting--;
     if (error) turn.error = safeError(error);
     if (response.stopReason === "cancelled") {
@@ -1278,6 +1475,7 @@ export class AgyRuntime {
     turn.endedAt = Date.now();
     session.active = undefined;
     session.at = turn.endedAt;
+    void this.syncProxyMetadata(session);
     this.armIdle(session);
     this.options.changed();
     this.options.ended(session.id, session.count, turn.stopping ? "interrupted" : turn.error ? "error" : "end", turn.error);
