@@ -1,6 +1,7 @@
 //! Cross-domain reads use the transaction that authorized the operation.
 //! Do not open another pool or obtain credentials from an input payload.
 use super::*;
+mod forward;
 use core_domain::{
     domains::{
         conversations::{BotModel, Change, Hooks},
@@ -23,14 +24,6 @@ pub struct Workspace {
     pub vault: Arc<VaultKey>,
     pub zone: String,
     pub allowed_private_model_hosts: Vec<String>,
-}
-
-pub(super) fn dependency(name: &'static str) -> CoreError {
-    CoreError::Legacy {
-        status: 503,
-        message: format!("{name} 服务不可用").into(),
-        code: Some("domain_unavailable"),
-    }
 }
 
 impl Workspace {
@@ -243,24 +236,24 @@ impl Hooks<PgRead, PgWrite> for Workspace {
             })
         })
     }
-    fn export_group<'a>(&'a self, _: &'a mut PgRead, _: &'a Selection) -> Pending<'a, Value> {
-        Box::pin(async { Err(dependency("D13 group export")) })
+    fn export_group<'a>(&'a self, tx: &'a mut PgRead, s: &'a Selection) -> Pending<'a, Value> {
+        Box::pin(self.group_export(tx, s))
     }
     fn groups<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a Selection,
+        tx: &'a mut PgWrite,
+        action: &'a str,
+        s: &'a Selection,
     ) -> Pending<'a, Value> {
-        Box::pin(async { Err(dependency("D13 group forward")) })
+        Box::pin(self.group_action(tx, action, s))
     }
     fn copy_files<'a>(
         &'a self,
-        _: &'a mut PgWrite,
-        _: &'a str,
-        _: &'a mut [(String, String)],
+        tx: &'a mut PgWrite,
+        bot: &'a str,
+        entries: &'a mut [(String, String)],
     ) -> Pending<'a, ()> {
-        Box::pin(async { Err(dependency("D14 forward attachments")) })
+        Box::pin(self.forward_chat_files(tx, bot, entries))
     }
 }
 

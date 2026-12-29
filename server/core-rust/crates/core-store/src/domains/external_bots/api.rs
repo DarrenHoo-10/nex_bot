@@ -314,6 +314,13 @@ impl<M: Send> PgTx<M> {
         object: &str,
         mut response: Response,
     ) -> Result<Response> {
+        if op == Start
+            && let Response::Json(v) = &response
+        {
+            let key = v["key"].as_str().ok_or(CoreError::Forbidden)?;
+            let hidden = self.cli_exclusions(port, Session).await?;
+            self.scope_external(Session, key, &Value::Null, &hidden)?;
+        }
         let excluded = self.cli_exclusions(port, op).await?;
         if matches!(op, Session | SendCli | Interrupt) {
             self.scope_external(op, object, &Value::Null, &excluded)?;
@@ -324,7 +331,13 @@ impl<M: Send> PgTx<M> {
             return Err(CoreError::Forbidden);
         }
         if let Response::Json(ref mut v) = response {
-            if matches!(op, Memory | EditMemory) && !memory_visible(v) {
+            if matches!(op, Memory | EditMemory)
+                && !memory_visible(if op == EditMemory {
+                    v.get("item").unwrap_or(v)
+                } else {
+                    v
+                })
+            {
                 return Err(error(
                     403,
                     if op == EditMemory {

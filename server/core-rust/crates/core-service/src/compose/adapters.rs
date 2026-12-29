@@ -368,7 +368,13 @@ impl bots::Links<PgWrite> for Links {
                     ("bot.approval", json!({"mode":mode}))
                 }
                 bots::Update::Created { external } => {
-                    tx.lock_inbox(bot).await?;
+                    // create_bot already anchored the inbox. Pair callbacks
+                    // have no owner session and cannot lock arbitrary inboxes.
+                    if !external
+                        || !matches!(tx.context().principal(), Principal::Callback(name) if name=="external.pair")
+                    {
+                        tx.lock_inbox(bot).await?;
+                    }
                     ("bot.create", json!({"external":external}))
                 }
                 bots::Update::Bootstrap => {

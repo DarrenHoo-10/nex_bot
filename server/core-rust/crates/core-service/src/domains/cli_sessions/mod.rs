@@ -474,7 +474,7 @@ impl Hub {
 
     /// The producer owns the commit-to-flush interval. Dropping the
     /// HTTP future cannot strand a committed reservation in that interval.
-    async fn commit_dispatch(
+    pub(crate) async fn commit_dispatch(
         &self,
         tx: PgWrite,
         op: Dispatch,

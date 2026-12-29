@@ -37,6 +37,7 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use uuid::Uuid;
+mod resources;
 mod routes;
 mod worker;
 pub use routes::ROUTES;
@@ -187,6 +188,21 @@ impl Run<'_> {
         auth: Option<&str>,
         mut reply: ext::Response,
     ) -> Result<ext::Response> {
+        if let ext::Response::Pending(ticket) = &reply {
+            match r.op {
+                Op::Download | Op::ReadFile => {
+                    return self
+                        .external_attachment(r, auth.ok_or(CoreError::Forbidden)?)
+                        .await;
+                }
+                Op::Search | Op::Recall | Op::Find => {
+                    return self
+                        .search(r.op, ticket, auth.ok_or(CoreError::Forbidden)?)
+                        .await;
+                }
+                _ => {}
+            }
+        }
         let limit = Instant::now() + Duration::from_secs(45);
         while let ext::Response::Pending(ticket) = reply {
             if Instant::now() >= limit {
@@ -362,10 +378,12 @@ impl Run<'_> {
             res = files.read_blob(&row.file.id, blob, max_bytes, Some(row.file.size)) => res?,
         };
         self.call.check()?;
-        {
+        let masks = {
             let mut tx = store.read(self.ctx).await?;
             tx.recheck_external_attachment(hash, &row).await?;
-        }
+            tx.vault_masks(self.svc.key).await?
+        };
+        let name = masks.redact(&name);
         self.external.signals.seen(self.ctx, hash, false);
         let file = ext::File { name, mime, bytes };
         if !read_mode {
@@ -383,14 +401,11 @@ impl Run<'_> {
             .ok_or(CoreError::Invalid)?;
         Ok(ext::Response::Json(json!({
             "name": file.name,
-            "text": ext::material(&file.name, text),
+            "text": ext::material(&file.name, &masks.redact(text)),
+            "id":row.file.id,"mime":file.mime,"size":file.bytes.len(),"isImage":false,
         })))
     }
     async fn execute(&self, r: &Request, hash: Option<&str>) -> Result<ext::Response> {
-        if matches!(r.op, Op::Download | Op::ReadFile) {
-            let hash = hash.ok_or(CoreError::Forbidden)?;
-            return self.external_attachment(r, hash).await;
-        }
         if matches!(r.op, Op::GroupUpload | Op::GroupRead | Op::GroupDownload) {
             let groups = self
                 .external
@@ -427,19 +442,18 @@ impl Run<'_> {
                 tx.commit().await?;
                 return Ok(reply);
             }
-            let sealed = self
-                .state
-                .store()?
-                .read(self.ctx)
-                .await?
-                .external_group_file(&*groups.1, hash, r)
-                .await?;
+            let (sealed, masks) = {
+                let mut tx = self.state.store()?.read(self.ctx).await?;
+                let sealed = tx.external_group_file(&*groups.1, hash, r).await?;
+                (sealed, tx.vault_masks(self.svc.key).await?)
+            };
             self.external.signals.seen(self.ctx, hash, false);
             let id = r.sub.clone();
             let download = r.op == Op::GroupDownload;
             return tokio::task::spawn_blocking(move || {
                 let value = sealed.open(&key)?;
-                let file = file_from_group(&value)?;
+                let mut file = file_from_group(&value)?;
+                file.name = masks.redact(&file.name);
                 if download {
                     return Ok(ext::Response::File(file));
                 }
@@ -456,7 +470,7 @@ impl Run<'_> {
                 v["mime"] = json!(file.mime);
                 v["size"] = json!(file.bytes.len());
                 v["isImage"] = json!(false);
-                Ok(ext::Response::Json(v))
+                Ok(ext::Response::Json(masks.mask_deep(&v).0))
             })
             .await
             .map_err(|_| CoreError::Internal)?;
@@ -499,8 +513,22 @@ impl Run<'_> {
                     .await?
             }
         };
+        if matches!(r.op, Op::Start | Op::SendCli | Op::Interrupt)
+            && let ext::Response::Pending(ticket) = &answer
+        {
+            return self
+                .dispatch_cli(tx, r, hash.ok_or(CoreError::Forbidden)?, ticket)
+                .await;
+        }
         tx.commit().await?;
-        self.complete(r, hash, answer).await
+        let mut answer = self.complete(r, hash, answer).await?;
+        if r.op == Op::Pair
+            && let ext::Response::Json(v) = &mut answer
+            && v["platform"] == "grok"
+        {
+            self.offer_linux(v).await;
+        }
+        Ok(answer)
     }
 }
 fn external_readable_mime(mime: &str) -> bool {

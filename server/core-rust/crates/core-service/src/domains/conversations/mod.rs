@@ -167,13 +167,48 @@ async fn write(
     State(state): State<AppState>,
     Required(ctx): Required<WorkspaceContext>,
     Required(fence): Required<WriteFence>,
+    Required(call): Required<core_domain::ports::Call>,
     uri: Uri,
     data: LegacyJson<Value>,
 ) -> std::result::Result<Response, ApiError> {
     user(&ctx)?;
     let session = &ctx.session().ok_or(CoreError::Unauthorized)?.id;
     let data = data.value;
+    let mut remote = Vec::new();
+    let mut snapshot = None;
+    if uri.path() == "/api/agents/messages/forward" && data["groupId"].is_null() {
+        owner_only(&ctx, "无权操作聊天记录")?;
+        let selection =
+            serde_json::from_value(data.clone()).map_err(|_| invalid("请选择 1 至 500 条消息"))?;
+        let descriptors = state
+            .store()?
+            .read(&ctx)
+            .await?
+            .forward_objects(selection)
+            .await?;
+        if let Some(mut batch) = descriptors {
+            let files = state.service::<crate::domains::attachments::Files>()?;
+            for (id, key, digest, size) in std::mem::take(&mut batch.objects) {
+                call.check()?;
+                let limit = crate::domains::attachments::ciphertext_bound(size);
+                let ciphertext = tokio::select! {
+                    _=call.cancel.cancelled()=>return Err(CoreError::Busy.into()),
+                    _=tokio::time::sleep_until(call.deadline)=>return Err(CoreError::Timeout.into()),
+                    result=files.read_object_limited(&id,&key,&digest,limit)=>result?,
+                };
+                remote.push((id, key, digest, ciphertext));
+            }
+            files.auth.recheck(&ctx, &call).await?;
+            snapshot = Some(batch);
+        }
+    }
     let mut tx = state.store()?.write(&ctx, &fence).await?;
+    if let Some(batch) = snapshot {
+        tx.recheck_forward(batch).await?;
+    }
+    for (id, key, digest, ciphertext) in remote {
+        tx.stage_forward_object(id, key, digest, ciphertext)?;
+    }
     tx.lock_workflow().await?;
     let bot = || required(&data, "botId", 100);
     let conv = || required(&data, "conversationId", 100);

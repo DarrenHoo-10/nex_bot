@@ -109,6 +109,7 @@ pub struct Writer {
     notices: broadcast::Sender<Notice>,
     apns_topic: Option<String>,
     workflow: bool,
+    forward_files: Option<Box<crate::domains::conversations::ForwardFiles>>,
     commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     started: Instant,
     items: Vec<savepoint::Item>,
@@ -467,6 +468,7 @@ impl Store for PgStore {
             notices: self.notices.clone(),
             apns_topic: self.apns_topic.get().cloned(),
             workflow: false,
+            forward_files: None,
             commit_checks: Vec::new(),
             started,
             items: Vec::new(),
@@ -486,6 +488,9 @@ impl Store for PgStore {
     }
 }
 impl PgWrite {
+    pub(crate) fn forward_files(&mut self) -> &mut crate::domains::conversations::ForwardFiles {
+        self.mode.forward_files.get_or_insert_with(Default::default)
+    }
     pub fn fence(&self) -> &WriteFence {
         &self.mode.fence
     }

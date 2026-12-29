@@ -142,9 +142,6 @@ impl Workspace {
         args: &Value,
     ) -> Result<Value> {
         let op = c.operation;
-        if args.get("topic").is_some() {
-            return Err(workspace::dependency("D27 topic delegation"));
-        }
         let target = bots::text(&args["botId"], 100)?;
         let message = bots::text(&args["message"], 16000)?;
         let message = tx.vault_redact(&self.vault, message).await?;
@@ -158,6 +155,9 @@ impl Workspace {
             return Err(invalid("委派深度超限或形成循环"));
         }
         if external {
+            if args.get("topic").is_some() {
+                return Err(invalid("外部助手不能接收私有主题委派"));
+            }
             return tx
                 .delegate_external(
                     &crate::domains::external_bots::Services {
@@ -202,6 +202,13 @@ impl Workspace {
             &op.call_id
         ) {
             return Err(CoreError::Forbidden);
+        }
+        if let Some(topic) = args.get("topic") {
+            if c.public || !tx.memory_local_request(&op.task).await? {
+                return Err(CoreError::Forbidden);
+            }
+            tx.note_topic_delegation(&op.task, &op.call_id, target, bots::text(topic, 200)?)
+                .await?;
         }
         let (creator, _, _) = self.profile_row(tx, &c.bot).await?;
         let (conv, child) = bridge
