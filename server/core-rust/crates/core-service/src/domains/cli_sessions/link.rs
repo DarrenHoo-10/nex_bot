@@ -485,6 +485,11 @@ impl Hub {
                                 fields.insert(name.into(), v.clone());
                             }
                         }
+                        for name in ["permissions", "effort"] {
+                            if let Some(v) = extra.get(name) {
+                                fields.insert(name.into(), v.clone());
+                            }
+                        }
                         s["key"] = json!(k);
                         s["deviceId"] = json!(d);
                         s["online"] = json!(true);
@@ -578,6 +583,7 @@ impl Hub {
                     changed,
                     queue: key,
                     card,
+                    session_settings,
                 } = self
                     .0
                     .store
@@ -627,6 +633,45 @@ impl Hub {
                     let _ = self.publish_queue(&key).await;
                 }
                 if valid && changed && matches!(status.as_str(), "succeeded" | "failed") {
+                    if status == "succeeded"
+                        && let Some((target_key, settings)) = session_settings
+                    {
+                        let updated = {
+                            let mut links = self.links()?;
+                            links
+                                .get_mut(d)
+                                .filter(|l| l.socket == socket)
+                                .and_then(|l| {
+                                    let mut next = l.sessions.get(&target_key)?.clone();
+                                    let mut dirty = false;
+                                    if let Some(mode) = settings.permissions {
+                                        if next.get("permissions").and_then(Value::as_str)
+                                            != Some(mode.as_str())
+                                        {
+                                            next["permissions"] = json!(mode);
+                                            dirty = true;
+                                        }
+                                    }
+                                    if let Some(eff) = settings.effort {
+                                        if next.get("effort").and_then(Value::as_str)
+                                            != Some(eff.as_str())
+                                        {
+                                            next["effort"] = json!(eff);
+                                            dirty = true;
+                                        }
+                                    }
+                                    if !dirty {
+                                        return None;
+                                    }
+                                    l.observe(&target_key, &next);
+                                    l.sessions.insert(target_key, next.clone());
+                                    Some(next)
+                                })
+                        };
+                        if let Some(view) = updated {
+                            self.emit(json!({"type":"list.delta","upserts":[view],"removes":[]}));
+                        }
+                    }
                     self.emit(json!({"type":"settled","opId":v["opId"]}));
                 }
             }
