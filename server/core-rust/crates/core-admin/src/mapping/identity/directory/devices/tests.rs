@@ -163,6 +163,7 @@ fn stage(db: &Connection, stage: &Connection) -> Result<Counts> {
         at: AT,
         key: &key,
         counts: &mut counts,
+        skip_orphan_images: false,
     };
     index.collect(
         db,
@@ -191,6 +192,7 @@ fn frozen_phone_must_have_its_own_imported_session_in_the_same_account() {
         at: AT,
         key: &key,
         counts: &mut counts,
+        skip_orphan_images: false,
     };
     out.execute("DELETE FROM routes WHERE kind='device'", [])
         .unwrap();

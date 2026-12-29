@@ -4,6 +4,7 @@ pub use forward::unified_cutover;
 pub mod import;
 pub mod mapping;
 pub mod probes;
+pub(crate) mod shared_import;
 mod site;
 pub mod switch;
 
@@ -23,6 +24,7 @@ pub fn commands() -> impl Iterator<Item = &'static Command> {
         .chain(std::iter::once(&site::COMMAND))
         .chain(std::iter::once(&forward::COMMAND))
         .chain(std::iter::once(&unified_cutover::COMMAND))
+        .chain(std::iter::once(&shared_import::COMMAND))
         .chain(mapping::identity::COMMANDS)
         .chain(mapping::devices::COMMANDS)
 }
