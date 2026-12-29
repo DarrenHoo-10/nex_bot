@@ -162,6 +162,7 @@ data class SyncEvent(
     val revision: Long? = null,
     val callRetention: CallRetention? = null,
     val removed: List<RemovedMessages>? = null,
+    val workspaceCoreId: String? = null,
 )
 
 @Serializable

@@ -421,6 +421,31 @@ describe("codex: v2 item_completed", () => {
     expect(reasoning.items).toEqual([{ kind: "thinking", id: "i3", ts: MS, text: "step one\nstep two" }]);
   });
 
+  it("keeps a Codex async question visible without ending the turn or hiding subsequent progress", () => {
+    const question = { type: "AgentMessage", id: "call_q", phase: "final_answer", delivery: "async",
+      questions: [{ title: "Which platform?", options: ["Mobile", "Desktop"] }], content: [{ type: "Text", text: "Which platform?" }] };
+    const records = [
+      line("event_msg", { type: "task_started", turn_id: "turn1" }),
+      completed({ type: "UserMessage", id: "prompt", content: [{ type: "text", text: "Check the app" }] }),
+      completed(question),
+      completed({ type: "UserMessage", id: "choice", content: [{ type: "text", text: "Mobile" }] }),
+      completed({ type: "AgentMessage", id: "progress", phase: "commentary", text: "Checking the app" }),
+    ];
+    const items = records.flatMap(record => codex(record, v2()).items);
+    const [live] = projectConversation(items, true);
+    expect(live.items[0].turnInfo).toMatchObject({ state: "running", nativeComplete: false });
+    expect(live.items.map(item => item.id)).toEqual(["prompt", "call_q", "choice", "progress"]);
+    expect(live.items[1]).toMatchObject({ kind: "assistant", text: "Which platform?", replyPhase: "artifact" });
+    expect(live.items.some(item => item.kind === "assistant" && item.replyPhase === "final")).toBe(false);
+
+    const answer = completed({ type: "AgentMessage", id: "answer", phase: "final_answer", text: "Done" });
+    const end = line("event_msg", { type: "task_complete", turn_id: "turn1" });
+    const [closed] = projectConversation([...items, ...codex(answer, v2()).items, ...codex(end, v2()).items], true);
+    expect(closed.items[0].turnInfo).toMatchObject({ state: "ended", nativeComplete: true });
+    expect(closed.items.map(item => item.id)).toEqual(["prompt", "call_q", "choice", "answer"]);
+    expect(closed.items.at(-1)).toMatchObject({ replyPhase: "final", text: "Done" });
+  });
+
   it("maps CommandExecution, McpToolCall, FileChange, ImageView and Extension to tools with completed/failed status", () => {
     const cmd = codex(completed({ type: "CommandExecution", id: "c1", command: ["bash", "-lc", "ls"], status: "completed", aggregated_output: "out", exit_code: 0 }), v2());
     expect(cmd.items[0]).toMatchObject({ kind: "tool", id: "c1", name: "shell", input: "bash -lc ls", status: "ok", output: "out" });
