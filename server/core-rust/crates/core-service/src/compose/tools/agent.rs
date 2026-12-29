@@ -13,8 +13,8 @@ fn run<'a>(w: &'a Workspace, tx: &'a mut PgWrite, c: ToolContext<'a>) -> Pending
         match op.action.as_str() {
             "agent.directory" => tx.peer_directory(&c.bot).await,
             "agent.delegate" => w.delegate_peer(tx, &c, &args).await,
-            // Keep the catalog name reserved so old proposals cannot be
-            // reinterpreted as a generic agent action.
+            // Retired Stock report subscriptions must never fall through
+            // to a generic agent action when replaying old proposals.
             "agent.feishuDelivery" => Err(CoreError::Forbidden),
             _ => w.peer_tool(tx, &c, &args).await,
         }
