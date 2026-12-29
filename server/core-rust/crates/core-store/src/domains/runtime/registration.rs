@@ -1,0 +1,207 @@
+//! Only register observations here. Dispatch, model permits and recovery
+//! are separate transactions and must never run in the retry loop.
+use super::*;
+use crate::postgres::registration::{Registration, sealed};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiptSource {
+    Worker,
+    Device,
+}
+
+pub struct ToolReceipt<'a> {
+    pub attempt: &'a Attempt,
+    pub operation: &'a Operation,
+    pub result: &'a Dispatch,
+    pub mask: &'a dyn ToolResultMask<PgWrite>,
+}
+
+impl sealed::Sealed for ToolReceipt<'_> {}
+impl Registration for ToolReceipt<'_> {
+    type Output = ();
+    async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+        tx.record_tool(self.attempt, self.operation, self.result, self.mask)
+            .await
+    }
+}
+
+pub struct UsageReceipt<'a> {
+    pub run: &'a Run,
+    pub usage: &'a Usage,
+}
+
+impl sealed::Sealed for UsageReceipt<'_> {}
+impl Registration for UsageReceipt<'_> {
+    type Output = i64;
+    async fn record(&self, tx: &mut PgWrite) -> Result<i64> {
+        tx.record_usage(self.run, self.usage).await
+    }
+}
+
+impl PgWrite {
+    pub(super) async fn record_tool(
+        &mut self,
+        attempt: &Attempt,
+        op: &Operation,
+        result: &Dispatch,
+        mask: &dyn ToolResultMask<PgWrite>,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        if attempt.kind != TOOLS
+            || attempt.payload_ref != op.call_id
+            || matches!(result, Dispatch::Delivered(value) if value.call_id!=op.call_id)
+        {
+            return Err(CoreError::Conflict);
+        }
+        // D04 can have settled a large result before this worker returns.
+        // Compute a worker digest only if it is needed for its own receipt.
+        let digest = || {
+            // Compare the full observation, even when different raw results
+            // would be redacted to the same public text. Persist only a digest.
+            let observation = match result {
+                Dispatch::Delivered(value) => json!(["delivered", value]),
+                Dispatch::NotExecuted => json!(["not_executed"]),
+                Dispatch::Unknown => json!(["unknown"]),
+            };
+            hash(
+                &json!([
+                    attempt.key.as_str(),
+                    op.call_id,
+                    op.version,
+                    op.hash,
+                    op.args,
+                    observation
+                ])
+                .to_string(),
+            )
+        };
+        if let Some((run, through, digest)) = self.check_tool_receipt(attempt, op, digest).await? {
+            self.write_tool_outcome(attempt, op, result, mask).await?;
+            self.save_tool_receipt(attempt, &run, through, &digest, ReceiptSource::Worker)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn check_tool_receipt(
+        &mut self,
+        attempt: &Attempt,
+        op: &Operation,
+        digest: impl FnOnce() -> String,
+    ) -> Result<Option<(String, i64, String)>> {
+        // An explicit NotExecuted may have returned the outbox to ready
+        // and cleared its attempt. In that state allow only a proven replay.
+        let (run,sending,device_settled): (String,bool,bool)=get!(self,"SELECT c.delivery_run,o.state='sending',
+          c.target_kind='device' AND c.status IN ('succeeded','failed') AND o.state='sent'
+            AND o.receipt_ref IS NOT DISTINCT FROM c.id AND c.version-1=$10 AND c.arguments_json::jsonb=$11
+          FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key
+          WHERE c.id=$1 AND c.task_id=$2 AND c.argument_hash=$3 AND c.tool_name=$4 AND c.target_id=$5
+            AND o.effect_key=$6 AND o.kind=$7 AND o.payload_ref=c.id AND c.delivery_run IS NOT NULL
+            AND ((o.attempt_id=$8 AND o.claim_epoch=$9) OR (o.state='ready' AND o.attempt_id IS NULL))
+          FOR UPDATE OF c,o",&op.call_id,&op.task,&op.hash,&op.action,&op.target,attempt.key.as_str(),TOOLS,
+          attempt.attempt_id,number(self.fence().epoch())?,op.version,json!(op.args)).ok_or(CoreError::StaleFence)?;
+        let request = attempt.attempt_id.to_string();
+        let prior: Option<(String, bool)> = get!(
+            self,
+            "SELECT digest,device_receipt FROM app.runtime_receipt
+            WHERE run_id=$1 AND kind='tool' AND request_id=$2",
+            &run,
+            &request
+        );
+        if let Some((saved, from_device)) = prior {
+            // D04 has already persisted and acknowledged this attempt. The
+            // worker's later transport outcome (including timeout) adds no fact.
+            if from_device && device_settled {
+                return Ok(None);
+            }
+            return if !from_device && saved == digest() {
+                Ok(None)
+            } else {
+                Err(CoreError::InputMismatch)
+            };
+        }
+        if !sending {
+            return Err(CoreError::StaleFence);
+        }
+        let (through,): (i64,) = get!(
+            self,
+            "SELECT l.through FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
+            JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation
+            WHERE c.id=$1 AND c.version=$2 AND c.status='executing' AND t.status='running'
+            AND l.owner_epoch=$3 AND l.run_id=$4 AND c.arguments_json::jsonb=$5 FOR UPDATE OF t,l",
+            &op.call_id,
+            op.version,
+            number(self.fence().epoch())?,
+            &run,
+            json!(op.args)
+        )
+        .ok_or(CoreError::StaleFence)?;
+        Ok(Some((run, through, digest())))
+    }
+
+    pub(super) async fn save_tool_receipt(
+        &mut self,
+        attempt: &Attempt,
+        run: &str,
+        through: i64,
+        digest: &str,
+        source: ReceiptSource,
+    ) -> Result<()> {
+        self.audit_run(
+            "tool.receipt",
+            "tool_call",
+            &attempt.payload_ref,
+            json!({"attempt":attempt.attempt_id}),
+        )
+        .await?;
+        exec!(
+            self,
+            "INSERT INTO app.runtime_receipt(wid,run_id,request_id,through,digest,kind,device_receipt)
+              VALUES(app.current_wid(),$1,$2,$3,$4,'tool',$5)",
+            run,
+            attempt.attempt_id.to_string(),
+            through,
+            digest,
+            source == ReceiptSource::Device
+        );
+        Ok(())
+    }
+
+    pub(super) async fn record_usage(&mut self, run: &Run, u: &Usage) -> Result<i64> {
+        let through = self.assert_run(run).await?;
+        let digest = hash(&serde_json::to_string(u).map_err(|_| CoreError::Invalid)?);
+        let prior: Option<(String, i64)> = get!(
+            self,
+            "SELECT digest,through FROM app.runtime_receipt
+            WHERE run_id=$1 AND kind='usage' AND request_id=$2",
+            &run.id,
+            &u.invoke_id
+        );
+        if let Some((saved, original)) = prior {
+            return if digest == saved {
+                Ok(original)
+            } else {
+                Err(CoreError::InputMismatch)
+            };
+        }
+        let status = match u.status {
+            ModelStatus::Succeeded => "succeeded",
+            ModelStatus::Failed => "failed",
+            ModelStatus::Cancelled => "cancelled",
+        };
+        if exec!(self,"UPDATE app.model_invocations SET input_tokens=$3,output_tokens=$4,cache_read=$5,cache_write=$6,status=$7,usage_known=1,finished_at=$8
+          WHERE run_id=$1 AND id=$2 AND purpose=$9 AND status='in_flight'",
+          &run.id,&u.invoke_id,number(u.input_tokens)?,number(u.output_tokens)?,number(u.cache_read)?,number(u.cache_write)?,status,now(),if u.purpose==Purpose::Answer{"answer"}else{"compact"})!=1{
+            return Err(CoreError::Conflict)
+        }
+        exec!(
+            self,
+            "INSERT INTO app.runtime_receipt VALUES(app.current_wid(),$1,$2,$3,$4,'usage')",
+            &run.id,
+            &u.invoke_id,
+            through,
+            digest
+        );
+        Ok(through)
+    }
+}

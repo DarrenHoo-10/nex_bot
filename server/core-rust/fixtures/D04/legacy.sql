@@ -1,0 +1,14 @@
+CREATE TABLE devices(id TEXT,workspace_id TEXT,owner_user_id TEXT,name TEXT,platform TEXT,protocol_version TEXT,status TEXT,capabilities_json TEXT,last_seen_at INTEGER,created_at INTEGER,revoked_at INTEGER,version INTEGER,session_id TEXT,machine_id TEXT, PRIMARY KEY(id));
+INSERT INTO devices VALUES('dev','w','u','node','linux','dcp/1','bound','[]',NULL,10,NULL,1,NULL,NULL);
+CREATE TABLE device_credentials(id TEXT,device_id TEXT,family_id TEXT,generation INTEGER,access_hash TEXT,refresh_hash TEXT,status TEXT,issued_at INTEGER,access_expires_at INTEGER,refresh_idle_expires_at INTEGER,family_expires_at INTEGER, PRIMARY KEY(id));
+INSERT INTO device_credentials VALUES('cred','dev','f',1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','active',11,111,111,112);
+CREATE TABLE device_enrollments(id TEXT,poll_secret_hash TEXT,verification_code_hash TEXT,registration_json TEXT,status TEXT,workspace_id TEXT,owner_user_id TEXT,approved_by_session_id TEXT,device_id TEXT,created_at INTEGER,expires_at INTEGER,version INTEGER, PRIMARY KEY(id));
+INSERT INTO device_enrollments VALUES('en','cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc','dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd','{}','pending','w','u',NULL,NULL,10,111,1);
+CREATE TABLE device_local_grants(device_id TEXT,local_grant_id TEXT,workspace_id TEXT,owner_user_id TEXT,policy_version INTEGER,scope_json TEXT,status TEXT,reported_at INTEGER, PRIMARY KEY(device_id,local_grant_id));
+INSERT INTO device_local_grants VALUES('dev','shared','w','u',1,'{}','active',11);
+CREATE TABLE device_grants(id TEXT,workspace_id TEXT,owner_user_id TEXT,bot_id TEXT,device_id TEXT,local_grant_id TEXT,local_policy_version INTEGER,scope_json TEXT,status TEXT,created_at INTEGER,expires_at INTEGER,version INTEGER, PRIMARY KEY(id));
+INSERT INTO device_grants VALUES('g','w','u','bot','dev','shared',1,'{}','active',10,111,1);
+CREATE TABLE device_calls(id TEXT,workspace_id TEXT,owner_user_id TEXT,bot_id TEXT,target_kind TEXT,device_id TEXT,grant_id TEXT,local_grant_id TEXT,grant_version INTEGER,local_policy_version INTEGER,status TEXT,delivery_count INTEGER,lease_seq INTEGER,lease_issued_at INTEGER,lease_expires_at INTEGER,deadline_at INTEGER,result_hash TEXT,result_json TEXT,received_at INTEGER,created_at INTEGER,version INTEGER,result_in_tool INTEGER,wire_hash TEXT, PRIMARY KEY(id));
+INSERT INTO device_calls VALUES('op','w','u','bot','device','dev','g','shared',1,1,'unknown',1,1,NULL,NULL,111,NULL,NULL,NULL,10,1,0,NULL);
+CREATE TABLE device_resource_leases(device_id TEXT,resource TEXT,task_id TEXT,acquired_at INTEGER, PRIMARY KEY(device_id,resource));
+INSERT INTO device_resource_leases VALUES('dev','screen','t',10);

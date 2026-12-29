@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>cn.nexorai.nexbot-core</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/Shared/nexbot-local/node/bin/node</string>
+    <string>/Users/Shared/nexbot-local/node/core/service.js</string>
+    <string>start</string>
+    <string>--data-dir=/Users/Shared/nexbot-local/source</string>
+    <string>--host=127.0.0.1</string>
+    <string>--port=8799</string>
+    <string>--headless</string>
+    <string>--account-workspaces</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>/dev/null</string>
+  <key>StandardErrorPath</key><string>/dev/null</string>
+</dict>
+</plist>

@@ -1,0 +1,33 @@
+#!/bin/sh
+# Initial install only, before the private dispatcher has been published.
+set -eu
+umask 077
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+usage() {
+    echo 'usage: core-site install --plan | --apply' >&2
+    exit 20
+}
+[ "$#" -eq 2 ] || usage
+[ "$1" = install ] || usage
+case "$2" in --plan|--apply) ;; *) usage ;; esac
+base=/Users/Shared/nexbot-drill
+[ "$0" = "$base/current/ops/setup/drill/core-site" ] || exit 20
+for dir in "$base" "$base/current/ops" "$base/current/ops/setup" "$base/current/ops/setup/drill"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || exit 20
+    case "$(stat -f '%u:%Lp' "$dir")" in 0:700|0:711|0:755) ;; *) exit 20 ;; esac
+done
+[ "$(stat -f '%u:%Lp' "$base")" = 0:700 ] || exit 20
+[ -f "$0" ] && [ ! -L "$0" ] && [ "$(stat -f '%u:%Lp' "$0")" = 0:700 ] || exit 20
+for dir in "$base/current" "$base/current/bin" "$base/current/migrations"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] && [ "$(stat -f '%u:%Lp' "$dir")" = 0:755 ] || exit 20
+done
+for f in "$base/current/bin/core-admin" "$base/current/bin/core-edge" "$base/current/bin/core-service"; do
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$(stat -f '%u:%Lp' "$f")" = 0:755 ] || exit 20
+done
+if [ -e "$base/ops/core-site" ] || [ -L "$base/ops/core-site" ]; then
+    [ ! -L "$base/ops" ] && [ ! -L "$base/ops/core-site" ] &&
+        [ "$(stat -f '%u:%Lp' "$base/ops/core-site")" = 0:700 ] || exit 20
+    exec "$base/ops/core-site" "$@"
+fi
+exec "$base/current/bin/core-admin" site "$@"
