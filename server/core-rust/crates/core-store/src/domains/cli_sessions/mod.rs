@@ -38,7 +38,99 @@ const HISTORY_PAGE: &str = "SELECT body,epoch FROM app.cli_agent_items
  (SELECT seq,ts,legacy_seq FROM app.cli_agent_items WHERE wid=app.current_wid() AND session_key=$1 AND item_id=$2))
  ORDER BY seq DESC,ts DESC,legacy_seq DESC LIMIT 41";
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliSessionSettings {
+    pub permissions: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CliSessionMeta {
+    pub engine: String,
+    pub state: String,
+    pub live_in: Option<String>,
+    pub config_dir: String,
+    pub permissions: Option<String>,
+    pub effort: Option<String>,
+}
+
+pub fn normalize_permission_mode(raw: &str) -> Option<&'static str> {
+    match raw {
+        "auto" | "ask" => Some("ask"),
+        "full" => Some("full"),
+        "readonly" => Some("readonly"),
+        "edits" => Some("edits"),
+        "plan" => Some("plan"),
+        _ => None,
+    }
+}
+
 impl<M> PgTx<M> {
+    pub async fn cli_session_settings(&mut self, key: &str) -> Result<CliSessionSettings> {
+        let permissions: Option<String> = sqlx::query_scalar(
+            "SELECT CASE args_json::jsonb->>'permissions'
+                WHEN 'auto' THEN 'ask'
+                ELSE args_json::jsonb->>'permissions'
+             END
+             FROM app.cli_agent_ops
+             WHERE wid=app.current_wid() AND session_key=$1 AND status='succeeded'
+               AND op IN ('start','continue')
+               AND args_json::jsonb->>'permissions' IN ('auto','ask','full','readonly','edits','plan')
+             ORDER BY coalesce(finished_at, created_at) DESC, legacy_seq DESC
+             LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let effort: Option<String> = sqlx::query_scalar(
+            "SELECT CASE op
+                WHEN 'send' THEN args_json::jsonb->'claudeSettings'->>'effort'
+                ELSE args_json::jsonb->>'effort'
+             END
+             FROM app.cli_agent_ops
+             WHERE wid=app.current_wid() AND session_key=$1 AND status='succeeded'
+               AND (
+                 (op IN ('start','continue') AND NULLIF(args_json::jsonb->>'effort', '') IS NOT NULL)
+                 OR (op='send' AND NULLIF(args_json::jsonb->'claudeSettings'->>'effort', '') IS NOT NULL)
+               )
+             ORDER BY coalesce(finished_at, created_at) DESC, legacy_seq DESC
+             LIMIT 1",
+        )
+        .bind(key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(CliSessionSettings {
+            permissions,
+            effort,
+        })
+    }
+
+    pub async fn cli_session_meta(&mut self, key: &str) -> Result<Option<CliSessionMeta>> {
+        let row: Option<(String, String, Option<String>, String)> = sqlx::query_as(
+            "SELECT engine, state, live_in, config_dir
+             FROM app.cli_agent_sessions
+             WHERE wid=app.current_wid() AND key=$1",
+        )
+        .bind(key)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((engine, state, live_in, config_dir)) = row else {
+            return Ok(None);
+        };
+        let settings = self.cli_session_settings(key).await?;
+        Ok(Some(CliSessionMeta {
+            engine,
+            state,
+            live_in,
+            config_dir,
+            permissions: settings.permissions,
+            effort: settings.effort,
+        }))
+    }
+
     pub async fn cli_unknown(
         &mut self,
         device: &str,
@@ -57,10 +149,35 @@ impl<M> PgTx<M> {
             .map_err(db_error)
     }
     pub async fn cli_list(&mut self, key: Option<&str>) -> Result<Vec<Value>> {
-        sqlx::query_scalar("SELECT jsonb_strip_nulls(jsonb_build_object(
- 'key',s.key,'deviceId',device_id,'engine',engine,'nativeId',native_id,'configDir',config_dir,'cwd',cwd,'title',title,'gitBranch',git_branch,'state',state,'waitingFor',waiting_for,'liveIn',live_in,'terminal',terminal,'model',model,'cliVersion',cli_version,'lastActivityAt',last_activity_at,'hidden',hidden=1,'createdAt',coalesce(created_at,first_seen_at),'sortOrder',sort_order,'accountId',account_id,'repoRoot',repo_root))
- FROM app.cli_agent_sessions s WHERE wid=app.current_wid() AND ($1::text IS NULL OR key=$1)
- ORDER BY last_activity_at DESC,key LIMIT 5000")
+        sqlx::query_scalar("WITH perms AS (
+ SELECT DISTINCT ON (session_key) session_key,
+  CASE args_json::jsonb->>'permissions' WHEN 'auto' THEN 'ask' ELSE args_json::jsonb->>'permissions' END AS permissions
+ FROM app.cli_agent_ops
+ WHERE wid=app.current_wid() AND status='succeeded' AND session_key IS NOT NULL
+  AND ($1::text IS NULL OR session_key=$1)
+  AND op IN ('start','continue')
+  AND args_json::jsonb->>'permissions' IN ('auto','ask','full','readonly','edits','plan')
+ ORDER BY session_key, coalesce(finished_at, created_at) DESC, legacy_seq DESC
+),
+efforts AS (
+ SELECT DISTINCT ON (session_key) session_key,
+  CASE op WHEN 'send' THEN args_json::jsonb->'claudeSettings'->>'effort' ELSE args_json::jsonb->>'effort' END AS effort
+ FROM app.cli_agent_ops
+ WHERE wid=app.current_wid() AND status='succeeded' AND session_key IS NOT NULL
+  AND ($1::text IS NULL OR session_key=$1)
+  AND (
+   (op IN ('start','continue') AND NULLIF(args_json::jsonb->>'effort', '') IS NOT NULL)
+   OR (op='send' AND NULLIF(args_json::jsonb->'claudeSettings'->>'effort', '') IS NOT NULL)
+  )
+ ORDER BY session_key, coalesce(finished_at, created_at) DESC, legacy_seq DESC
+)
+SELECT jsonb_strip_nulls(jsonb_build_object(
+ 'key',s.key,'deviceId',s.device_id,'engine',s.engine,'nativeId',s.native_id,'configDir',s.config_dir,'cwd',s.cwd,'title',s.title,'gitBranch',s.git_branch,'state',s.state,'waitingFor',s.waiting_for,'liveIn',s.live_in,'terminal',s.terminal,'model',s.model,'cliVersion',s.cli_version,'lastActivityAt',s.last_activity_at,'hidden',s.hidden=1,'createdAt',coalesce(s.created_at,s.first_seen_at),'sortOrder',s.sort_order,'accountId',s.account_id,'repoRoot',s.repo_root,'permissions',p.permissions,'effort',e.effort))
+ FROM app.cli_agent_sessions s
+ LEFT JOIN perms p ON p.session_key=s.key
+ LEFT JOIN efforts e ON e.session_key=s.key
+ WHERE s.wid=app.current_wid() AND ($1::text IS NULL OR s.key=$1)
+ ORDER BY s.last_activity_at DESC,s.key LIMIT 5000")
  .bind(key).fetch_all(self.connection()).await.map_err(db_error)
     }
     pub async fn cli_page(

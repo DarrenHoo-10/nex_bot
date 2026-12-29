@@ -157,8 +157,7 @@ impl PgWrite {
             return Err(device_busy());
         }
         let current = field(&b, "session_key")?.to_owned();
-        let permissions:Option<String>=sqlx::query_scalar("SELECT args_json::jsonb->>'permissions' FROM app.cli_agent_ops WHERE wid=app.current_wid() AND session_key=$1 AND status='succeeded' AND op IN ('start','continue') ORDER BY created_at DESC,legacy_seq DESC LIMIT 1")
-            .bind(&current).fetch_optional(self.connection()).await.map_err(db_error)?.flatten();
+        let permissions = self.cli_session_settings(&current).await?.permissions;
         let pending = if b["pending_handoff_json"].is_string() {
             let p = handoff::pending(&b, c)?;
             let state = if let Some(op) = p["resumeOpId"].as_str().or_else(|| {
