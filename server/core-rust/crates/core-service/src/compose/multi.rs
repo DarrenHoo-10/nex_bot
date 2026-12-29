@@ -226,6 +226,36 @@ impl MultiWorkspaceHost {
     }
 }
 
+/// Exercise the production lifecycle, dispatch and signed admin routers with
+/// test applications that supply their own auth and database fixtures.
+#[cfg(feature = "compose-fixtures")]
+pub fn fixture_routers(
+    incoming: Key,
+    bridge: Key,
+    admin: Key,
+    prepare: impl Fn(Uuid, u64, CancellationToken) -> Result<Application> + Send + Sync + 'static,
+) -> Result<(Router, Router)> {
+    struct Fixture<F>(F);
+    impl<F> Factory for Fixture<F>
+    where
+        F: Fn(Uuid, u64, CancellationToken) -> Result<Application> + Send + Sync,
+    {
+        fn prepare(
+            &self,
+            entry: config::Entry,
+            _: CancellationToken,
+            shutdown: CancellationToken,
+        ) -> BoxFuture<'_, Result<Application>> {
+            Box::pin(async move { (self.0)(entry.wid, entry.epoch, shutdown) })
+        }
+        fn run(&self, _: Arc<http::AppState>, server: Server) -> Server {
+            server
+        }
+    }
+    let host = MultiWorkspaceHost::new(Arc::new(Fixture(prepare)), incoming, bridge, admin)?;
+    Ok((host.business_router(), host.admin_router()))
+}
+
 pub(super) async fn start(path: PathBuf) -> io::Result<()> {
     let (settings, host) = config::load(&path)
         .map_err(|_| io::Error::other("invalid multi-workspace configuration"))?;

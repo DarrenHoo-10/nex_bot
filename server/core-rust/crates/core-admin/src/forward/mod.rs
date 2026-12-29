@@ -17,6 +17,7 @@ mod routing;
 mod schedule;
 mod shadow;
 mod target;
+pub mod unified_cutover;
 pub(crate) use command::COMMAND;
 pub mod progress;
 pub mod reader;

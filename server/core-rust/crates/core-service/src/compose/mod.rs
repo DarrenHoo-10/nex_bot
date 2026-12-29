@@ -8,6 +8,8 @@ mod connectors;
 mod legacy_approval_tests;
 mod multi;
 pub use channels::{ChannelKeys, Shared};
+#[cfg(feature = "compose-fixtures")]
+pub use multi::fixture_routers;
 pub mod admission;
 mod knowledge;
 mod legacy;
