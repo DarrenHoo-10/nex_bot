@@ -18,6 +18,7 @@ struct Fixture {
     release: CancellationToken,
     fail: Uuid,
     crash: Uuid,
+    crash_epoch: u64,
     crash_now: CancellationToken,
 }
 
@@ -75,11 +76,12 @@ impl Factory for Fixture {
     }
 
     fn run(&self, state: Arc<http::AppState>, server: Server) -> Server {
-        let wid = state.service::<config::Entry>().unwrap().wid;
+        let entry = *state.service::<config::Entry>().unwrap();
+        let wid = entry.wid;
         let release = self.release.clone();
         let started = self.started.clone();
         let crash_now = self.crash_now.clone();
-        let (slow, fail, crash) = (self.slow, self.fail, self.crash);
+        let (slow, fail, crash, crash_epoch) = (self.slow, self.fail, self.crash, self.crash_epoch);
         Box::pin(async move {
             if wid == fail {
                 return Err(io::Error::other("recovery failed"));
@@ -88,8 +90,9 @@ impl Factory for Fixture {
                 started.cancel();
                 release.cancelled().await;
             }
+            let should_crash = wid == crash && (crash_epoch == 0 || entry.epoch == crash_epoch);
             tokio::select! {
-                () = crash_now.cancelled(), if wid == crash => Err(io::Error::other("lease lost")),
+                () = crash_now.cancelled(), if should_crash => Err(io::Error::other("lease lost")),
                 result = server => result,
             }
         })
@@ -341,6 +344,7 @@ async fn supervisor_failure_closes_only_its_own_slot_and_root_drains_the_rest() 
     let b = Uuid::new_v4();
     let fixture = Arc::new(Fixture {
         crash: b,
+        crash_epoch: 1,
         ..Default::default()
     });
     let h = host(fixture.clone());
@@ -356,6 +360,21 @@ async fn supervisor_failure_closes_only_its_own_slot_and_root_drains_the_rest() 
     assert_eq!(request(&h, b).await.status(), 503);
     check(&h, a).await;
     assert!(!h.shutdown.is_cancelled());
+    // Deactivating a crashed slot cleans up cleanly with 200.
+    assert_eq!(change(&h, b, 1, "deactivate").await, 200);
+    // Re-activating crashed epoch 1 and bumping straight to epoch 2 both recover on first try.
+    assert_eq!(change(&h, b, 1, "activate").await, 200);
+    let stopping2 = h.slots.read().await[&b].state.shutdown.clone();
+    timeout(Duration::from_secs(3), stopping2.cancelled())
+        .await
+        .unwrap();
+    assert_eq!(change(&h, b, 2, "activate").await, 200);
+    let recovered = h
+        .business_router()
+        .oneshot(signed(&h.incoming, b, 2, Method::GET, "/ping"))
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), 200);
     h.stop().await;
     assert!(other.is_cancelled());
     assert!(h.slots.read().await.is_empty());
