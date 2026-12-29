@@ -1,0 +1,688 @@
+//! Authoritative read queries for D03 APNs alerts and Live Activity payloads.
+use crate::{
+    ReadTx,
+    postgres::{PgTx, db_error},
+};
+use core_domain::Result;
+use sqlx::Row;
+
+pub struct PushAlertDevice {
+    pub cli_enabled: bool,
+    pub reply_all: bool,
+    pub reply_bots: Vec<String>,
+    pub muted_bots: Vec<String>,
+}
+
+pub struct PushApprovalAlert {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub tool_name: String,
+}
+
+pub struct PushReplyAlert {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub content: String,
+    pub kind: String,
+    pub source_key: String,
+    pub job_state: Option<String>,
+    pub job_summary: Option<String>,
+    pub job_question: Option<String>,
+    pub job_title: Option<String>,
+    pub routine_name: Option<String>,
+    pub task_status: Option<String>,
+}
+
+pub struct PushCliCard {
+    pub session_key: String,
+    pub kind: String,
+    pub tool: String,
+    pub summary_enc: String,
+    pub options_enc: Option<String>,
+    pub session_title: Option<String>,
+    pub device_id: String,
+    pub device_name: Option<String>,
+}
+
+pub struct PushCliAttention {
+    pub session_title: Option<String>,
+    pub device_id: String,
+    pub state: String,
+    pub online: bool,
+    pub device_name: Option<String>,
+    pub seen_at: i64,
+    pub turn_ended_at: i64,
+    pub turn_reason: Option<String>,
+    pub turn_error: Option<String>,
+    pub preview_enc: Option<String>,
+}
+
+pub struct PushActivityDevice {
+    pub bot_enabled: bool,
+    pub cli_enabled: bool,
+    pub appearance: String,
+}
+
+pub struct PushActivityApproval {
+    pub id: String,
+    pub created_at: i64,
+    pub bot_id: String,
+    pub tool_name: String,
+    pub bot_name: String,
+    pub job_id: Option<String>,
+    pub job_title: Option<String>,
+    pub routine_name: Option<String>,
+}
+
+pub struct PushActivityJob {
+    pub job_id: String,
+    pub bot_id: String,
+    pub job_title: String,
+    pub bot_name: String,
+    pub task_status: String,
+    pub started_at: i64,
+    pub activity_at: i64,
+}
+
+pub struct PushActivityJobReport {
+    pub job_id: String,
+    pub bot_id: String,
+    pub job_title: String,
+    pub bot_name: String,
+    pub state: String,
+    pub summary: String,
+    pub question: Option<String>,
+    pub message_id: String,
+    pub reported_at: i64,
+}
+
+pub struct PushActivityRoutineReport {
+    pub message_id: String,
+    pub bot_name: String,
+    pub routine_name: Option<String>,
+    pub task_status: Option<String>,
+    pub bot_id: String,
+    pub kind: String,
+    pub content: String,
+    pub reported_at: i64,
+}
+
+pub struct PushActivityCli {
+    pub key: String,
+    pub title: Option<String>,
+    pub state: String,
+    pub last_activity: i64,
+    pub att_phase: Option<String>,
+    pub phase_since: Option<i64>,
+    pub seen_at: i64,
+    pub turn_ended_at: i64,
+    pub turn_reason: Option<String>,
+    pub turn_error: Option<String>,
+    pub has_req: bool,
+    pub has_any_req: bool,
+    pub has_decide: bool,
+}
+
+impl<M: Send> PgTx<M> {
+    pub async fn push_alert_device(
+        &mut self,
+        version: uuid::Uuid,
+        digest: &str,
+        session: &str,
+        at: i64,
+    ) -> Result<Option<PushAlertDevice>> {
+        let wid = self.context().wid();
+        let row: Option<(bool, bool, Vec<String>, Vec<String>)> = sqlx::query_as(
+            "SELECT cli_enabled, reply_all_bots, reply_bot_ids, muted_bot_ids
+             FROM app.apns_devices
+             WHERE wid=$1 AND binding=$2 AND token_hash=$3 AND session_id=$4
+               AND alerts_enabled AND retry_after<=$5",
+        )
+        .bind(wid)
+        .bind(version)
+        .bind(digest)
+        .bind(session)
+        .bind(at)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(row.map(
+            |(cli_enabled, reply_all, reply_bots, muted_bots)| PushAlertDevice {
+                cli_enabled,
+                reply_all,
+                reply_bots,
+                muted_bots,
+            },
+        ))
+    }
+
+    pub async fn push_approval_alert(
+        &mut self,
+        approval_id: &str,
+        at: i64,
+    ) -> Result<Option<PushApprovalAlert>> {
+        let wid = self.context().wid();
+        let row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT b.id, b.name, t.tool_name
+             FROM app.approvals a
+             JOIN app.tool_calls t ON (t.wid,t.id)=(a.wid,a.tool_call_id)
+             JOIN app.tasks tk ON (tk.wid,tk.id)=(t.wid,t.task_id)
+             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
+             WHERE a.wid=$1 AND a.id=$2 AND a.status='pending' AND a.expires_at>$3
+               AND tk.ended_at IS NULL AND b.status='active'
+               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=t.conversation_id)
+               AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE g.wid=t.wid AND g.task_id=t.task_id AND g.execution=1)
+               AND NOT EXISTS(SELECT FROM app.approval_reviews ar WHERE ar.wid=a.wid AND ar.source='NexBot' AND ar.request_id=a.id AND ar.deadline>$3)",
+        )
+        .bind(wid)
+        .bind(approval_id)
+        .bind(at)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(row.map(|(bot_id, bot_name, tool_name)| PushApprovalAlert {
+            bot_id,
+            bot_name,
+            tool_name,
+        }))
+    }
+
+    pub async fn push_reply_alert(&mut self, message_id: &str) -> Result<Option<PushReplyAlert>> {
+        let wid = self.context().wid();
+        let row = sqlx::query(
+            "SELECT m.id, m.bot_id, b.name, m.content, m.kind, m.source_key,
+                    r.state AS job_state, r.summary AS job_summary, r.question AS job_question,
+                    j.title AS job_title, o.name AS routine_name, t.status AS task_status
+             FROM app.chat_visible m
+             JOIN app.bots b ON b.wid=$1 AND b.id=m.bot_id
+             JOIN app.inbox i ON i.wid=$1 AND i.bot_id=m.bot_id
+             LEFT JOIN app.agent_topics p ON p.wid=$1 AND p.conversation_id=m.conversation_id
+             LEFT JOIN app.agent_job_reports r ON r.wid=$1 AND m.source_key LIKE 'job-report:%'
+               AND r.id=substr(m.source_key, length('job-report:') + 1)
+             LEFT JOIN app.agent_jobs j ON j.wid=$1 AND j.id=r.job_id
+             LEFT JOIN app.routine_occurrences o ON o.wid=$1 AND o.task_id=m.task_id
+             LEFT JOIN app.tasks t ON t.wid=$1 AND t.id=m.task_id
+             WHERE m.id=$2 AND b.status='active'
+               AND m.seq > coalesce(p.read_seq, i.read_seq)
+               AND m.content <> '[已遗忘]' AND trim(m.content) <> ''
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=m.task_id)
+               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=m.conversation_id)
+               AND (
+                 (m.source_key LIKE 'knowledge-reminder:%' AND m.role='system' AND m.task_id IS NULL AND m.conversation_id IS NULL) OR
+                 (m.source_key LIKE 'answer:%' AND m.role='assistant') OR
+                 ((m.source_key LIKE 'job-report:%' OR (m.source_key LIKE 'routine-report:%' AND coalesce(t.status,'')<>'cancelled'))
+                  AND (m.role='assistant' OR (m.role='system' AND m.kind='error')))
+               )
+             ORDER BY m.seq DESC LIMIT 1",
+        )
+        .bind(wid)
+        .bind(message_id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(PushReplyAlert {
+            bot_id: row.try_get("bot_id").map_err(db_error)?,
+            bot_name: row.try_get("name").map_err(db_error)?,
+            content: row.try_get("content").map_err(db_error)?,
+            kind: row.try_get("kind").map_err(db_error)?,
+            source_key: row.try_get("source_key").map_err(db_error)?,
+            job_state: row.try_get("job_state").map_err(db_error)?,
+            job_summary: row.try_get("job_summary").map_err(db_error)?,
+            job_question: row.try_get("job_question").map_err(db_error)?,
+            job_title: row.try_get("job_title").map_err(db_error)?,
+            routine_name: row.try_get("routine_name").map_err(db_error)?,
+            task_status: row.try_get("task_status").map_err(db_error)?,
+        }))
+    }
+
+    pub async fn push_cli_card(&mut self, card_id: &str, at: i64) -> Result<Option<PushCliCard>> {
+        let wid = self.context().wid();
+        let row = sqlx::query(
+            "SELECT r.session_key, r.kind, r.tool, r.summary_json, r.options_json,
+                    s.title, s.device_id, d.name AS device_name
+             FROM app.cli_agent_requests r
+             JOIN app.cli_agent_sessions s ON (s.wid,s.key)=(r.wid,r.session_key)
+             JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status='bound'
+             JOIN app.cli_links l ON (l.wid,l.device_id,l.socket)=(d.wid,d.id,d.connection)
+             WHERE r.wid=$1 AND r.id=$2 AND r.status='pending' AND NOT r.team_held
+               AND r.expires_at>$3 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
+               AND NOT EXISTS(SELECT FROM app.approval_reviews ar WHERE ar.wid=r.wid AND ar.source<>'NexBot' AND ar.request_id=r.id AND ar.deadline>$3)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
+                 WHERE w.wid=s.wid AND w.session_key=s.key
+                   AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments seg
+                 JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(seg.wid,seg.workbench_id)
+                 WHERE seg.wid=s.wid AND seg.session_key=s.key AND w.session_key IS DISTINCT FROM s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_ops o
+                 WHERE o.wid=s.wid AND o.session_key=s.key AND o.op='start' AND o.status='succeeded'
+                   AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
+                        OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
+               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
+                 AND bd.status IN ('running','reviewing','needs_user'))",
+        )
+        .bind(wid)
+        .bind(card_id)
+        .bind(at)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(PushCliCard {
+            session_key: row.try_get("session_key").map_err(db_error)?,
+            kind: row.try_get("kind").map_err(db_error)?,
+            tool: row.try_get("tool").map_err(db_error)?,
+            summary_enc: row.try_get("summary_json").map_err(db_error)?,
+            options_enc: row.try_get("options_json").map_err(db_error)?,
+            session_title: row.try_get("title").map_err(db_error)?,
+            device_id: row.try_get("device_id").map_err(db_error)?,
+            device_name: row.try_get("device_name").map_err(db_error)?,
+        }))
+    }
+
+    pub async fn push_cli_attention(
+        &mut self,
+        key: &str,
+        since: i64,
+    ) -> Result<Option<PushCliAttention>> {
+        let wid = self.context().wid();
+        let row = sqlx::query(
+            "SELECT s.title, s.device_id, s.state, d.name AS device_name,
+                    EXISTS(SELECT FROM app.devices x
+                      JOIN app.cli_links l ON (l.wid,l.device_id,l.socket)=(x.wid,x.id,x.connection)
+                      WHERE x.wid=s.wid AND x.id=s.device_id AND x.status='bound') AS online,
+                    a.seen_at, a.turn_ended_at, a.turn_reason, a.turn_error,
+                    p.preview
+             FROM app.cli_agent_sessions s
+             LEFT JOIN app.devices d ON (d.wid,d.id)=(s.wid,s.device_id) AND d.status<>'revoked'
+             LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key)=(s.wid,s.key)
+             LEFT JOIN app.cli_mobile_pending p ON (p.wid,p.session_key)=(s.wid,s.key)
+             WHERE s.wid=$1 AND s.key=$2 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
+                 WHERE w.wid=s.wid AND w.session_key=s.key
+                   AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments seg
+                 JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(seg.wid,seg.workbench_id)
+                 WHERE seg.wid=s.wid AND seg.session_key=s.key AND w.session_key IS DISTINCT FROM s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_ops o
+                 WHERE o.wid=s.wid AND o.session_key=s.key AND o.op='start' AND o.status='succeeded'
+                   AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
+                        OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
+               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
+                 AND (bd.status IN ('running','reviewing','needs_user')
+                      OR (bd.created_at<=$3 AND bd.updated_at>=$3)))",
+        )
+        .bind(wid)
+        .bind(key)
+        .bind(since)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(PushCliAttention {
+            session_title: row.try_get("title").map_err(db_error)?,
+            device_id: row.try_get("device_id").map_err(db_error)?,
+            state: row.try_get("state").map_err(db_error)?,
+            online: row.try_get("online").map_err(db_error)?,
+            device_name: row.try_get("device_name").map_err(db_error)?,
+            seen_at: row
+                .try_get::<Option<i64>, _>("seen_at")
+                .map_err(db_error)?
+                .unwrap_or(0),
+            turn_ended_at: row
+                .try_get::<Option<i64>, _>("turn_ended_at")
+                .map_err(db_error)?
+                .unwrap_or(0),
+            turn_reason: row.try_get("turn_reason").map_err(db_error)?,
+            turn_error: row.try_get("turn_error").map_err(db_error)?,
+            preview_enc: row.try_get("preview").map_err(db_error)?,
+        }))
+    }
+
+    pub async fn push_cli_has_decide(
+        &mut self,
+        key: &str,
+        decision_id: Option<&str>,
+    ) -> Result<bool> {
+        let wid = self.context().wid();
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                SELECT FROM app.cli_team_reviews g
+                JOIN app.cli_team_runs r ON (r.wid,r.id)=(g.wid,g.run_id)
+                WHERE g.wid=$1 AND r.lead_key=$2 AND r.status IN ('active','paused')
+                  AND g.phase='needs_decision' AND ($3::text IS NULL OR g.decision_id=$3)
+            )",
+        )
+        .bind(wid)
+        .bind(key)
+        .bind(decision_id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
+    pub async fn push_cli_has_any_pending_request(&mut self, key: &str, at: i64) -> Result<bool> {
+        let wid = self.context().wid();
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM app.cli_agent_requests
+              WHERE wid=$1 AND session_key=$2 AND status='pending' AND expires_at>$3)",
+        )
+        .bind(wid)
+        .bind(key)
+        .bind(at)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
+    pub async fn push_activity_device(
+        &mut self,
+        version: uuid::Uuid,
+        digest: &str,
+        session: &str,
+        seq: Option<i64>,
+    ) -> Result<Option<PushActivityDevice>> {
+        let wid = self.context().wid();
+        let row: Option<(bool, bool, String)> = sqlx::query_as(
+            "SELECT activity_bot_enabled, activity_cli_enabled, appearance
+             FROM app.apns_devices
+             WHERE wid=$1 AND binding=$2 AND activity_hash=$3 AND session_id=$4
+               AND activity_token IS NOT NULL AND (activity_bot_enabled OR activity_cli_enabled)
+               AND ($5::bigint IS NULL OR activity_seq=$5)",
+        )
+        .bind(wid)
+        .bind(version)
+        .bind(digest)
+        .bind(session)
+        .bind(seq)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(row.map(
+            |(bot_enabled, cli_enabled, appearance)| PushActivityDevice {
+                bot_enabled,
+                cli_enabled,
+                appearance,
+            },
+        ))
+    }
+
+    pub async fn push_activity_approvals(&mut self, at: i64) -> Result<Vec<PushActivityApproval>> {
+        let wid = self.context().wid();
+        let rows = sqlx::query(
+            "SELECT a.id, a.created_at, t.bot_id, t.tool_name, b.name AS bot_name,
+                    j.id AS job_id, j.title AS job_title, o.name AS routine_name
+             FROM app.approvals a
+             JOIN app.tool_calls t ON (t.wid,t.id)=(a.wid,a.tool_call_id)
+             JOIN app.tasks tk ON (tk.wid,tk.id)=(t.wid,t.task_id)
+             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
+             LEFT JOIN app.agent_jobs j ON j.wid=t.wid AND j.conversation_id=t.conversation_id AND j.stopped_at IS NULL
+             LEFT JOIN app.routine_occurrences o ON o.wid=t.wid AND o.task_id=t.task_id
+             WHERE a.wid=$1 AND a.status='pending' AND a.expires_at>$2 AND tk.ended_at IS NULL
+               AND b.status='active'
+               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=t.conversation_id)
+               AND NOT EXISTS(SELECT FROM app.group_task_origins g WHERE g.wid=t.wid AND g.task_id=t.task_id AND g.execution=1)
+               AND NOT EXISTS(SELECT FROM app.approval_reviews ar WHERE ar.wid=a.wid AND ar.source='NexBot' AND ar.request_id=a.id AND ar.deadline>$2)
+             ORDER BY a.created_at DESC, a.legacy_seq DESC",
+        )
+        .bind(wid)
+        .bind(at)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(PushActivityApproval {
+                    id: row.try_get("id").map_err(db_error)?,
+                    created_at: row.try_get("created_at").map_err(db_error)?,
+                    bot_id: row.try_get("bot_id").map_err(db_error)?,
+                    tool_name: row.try_get("tool_name").map_err(db_error)?,
+                    bot_name: row.try_get("bot_name").map_err(db_error)?,
+                    job_id: row.try_get("job_id").map_err(db_error)?,
+                    job_title: row.try_get("job_title").map_err(db_error)?,
+                    routine_name: row.try_get("routine_name").map_err(db_error)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn push_activity_jobs(&mut self) -> Result<Vec<PushActivityJob>> {
+        let wid = self.context().wid();
+        let rows = sqlx::query(
+            "SELECT j.id AS job_id, j.bot_id, j.title AS job_title, b.name AS bot_name,
+                    t.status AS task_status, t.created_at AS started_at,
+                    greatest(j.created_at, coalesce(j.progress_at, 0), coalesce(t.created_at, 0)) AS activity_at
+             FROM app.agent_jobs j
+             JOIN app.bots b ON (b.wid,b.id)=(j.wid,j.bot_id)
+             JOIN LATERAL (
+               SELECT q.id, q.status, q.created_at, q.ended_at
+               FROM app.tasks q WHERE q.wid=j.wid AND q.conversation_id=j.conversation_id
+               ORDER BY q.created_at DESC, q.id DESC LIMIT 1
+             ) t ON true
+             WHERE j.wid=$1 AND b.status='active' AND j.stopped_at IS NULL
+               AND t.ended_at IS NULL AND t.status<>'cancelled'
+               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=j.conversation_id)
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=j.wid AND f.task_id=t.id)
+             ORDER BY t.created_at DESC, j.legacy_seq DESC",
+        )
+        .bind(wid)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(PushActivityJob {
+                    job_id: row.try_get("job_id").map_err(db_error)?,
+                    bot_id: row.try_get("bot_id").map_err(db_error)?,
+                    job_title: row.try_get("job_title").map_err(db_error)?,
+                    bot_name: row.try_get("bot_name").map_err(db_error)?,
+                    task_status: row.try_get("task_status").map_err(db_error)?,
+                    started_at: row.try_get("started_at").map_err(db_error)?,
+                    activity_at: row.try_get("activity_at").map_err(db_error)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn push_activity_job_reports(
+        &mut self,
+        alert_since: i64,
+    ) -> Result<Vec<PushActivityJobReport>> {
+        let wid = self.context().wid();
+        let rows = sqlx::query(
+            "SELECT j.id AS job_id, j.bot_id, j.title AS job_title, b.name AS bot_name,
+                    r.state AS report_state, r.summary, r.question,
+                    m.id AS message_id, m.created_at AS reported_at
+             FROM app.agent_jobs j
+             JOIN app.bots b ON (b.wid,b.id)=(j.wid,j.bot_id)
+             JOIN LATERAL (
+               SELECT q.id, q.task_id, q.state, q.summary, q.question, q.message_id
+               FROM app.agent_job_reports q WHERE q.wid=j.wid AND q.job_id=j.id
+               ORDER BY q.created_at DESC, q.legacy_seq DESC LIMIT 1
+             ) r ON true
+             JOIN app.chat_visible m ON m.id=r.message_id
+             JOIN app.inbox i ON i.wid=j.wid AND i.bot_id=m.bot_id
+             LEFT JOIN app.agent_topics p ON p.wid=j.wid AND p.conversation_id=m.conversation_id
+             LEFT JOIN app.job_archive_state a ON a.wid=j.wid AND a.job_id=j.id AND a.task_id=r.task_id
+             WHERE j.wid=$1 AND b.status='active' AND j.stopped_at IS NULL
+               AND a.archived_at IS NULL
+               AND m.content<>'[已遗忘]' AND m.seq > coalesce(p.read_seq, i.read_seq)
+               AND m.created_at >= $2
+               AND (r.state IN ('ready','question','blocked','failed') OR (r.state='dropped' AND j.todo_id IS NOT NULL))
+               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=j.conversation_id)
+               AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=m.conversation_id)
+               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=j.wid AND f.task_id=r.task_id)
+             ORDER BY m.created_at DESC, m.rowid DESC",
+        )
+        .bind(wid)
+        .bind(alert_since)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(PushActivityJobReport {
+                    job_id: row.try_get("job_id").map_err(db_error)?,
+                    bot_id: row.try_get("bot_id").map_err(db_error)?,
+                    job_title: row.try_get("job_title").map_err(db_error)?,
+                    bot_name: row.try_get("bot_name").map_err(db_error)?,
+                    state: row.try_get("report_state").map_err(db_error)?,
+                    summary: row.try_get("summary").map_err(db_error)?,
+                    question: row.try_get("question").map_err(db_error)?,
+                    message_id: row.try_get("message_id").map_err(db_error)?,
+                    reported_at: row.try_get("reported_at").map_err(db_error)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn push_activity_routine_reports(
+        &mut self,
+        alert_since: i64,
+        done_since: i64,
+    ) -> Result<Vec<PushActivityRoutineReport>> {
+        let wid = self.context().wid();
+        let rows = sqlx::query(
+            "WITH ranked AS (
+               SELECT m.id AS message_id, b.name AS bot_name, o.name AS routine_name, t.status AS task_status,
+                      ROW_NUMBER() OVER (PARTITION BY o.routine_id, CASE WHEN o.routine_id IS NULL THEN m.id END
+                                         ORDER BY m.created_at DESC, m.rowid DESC) AS position
+               FROM app.chat_visible m
+               JOIN app.bots b ON b.wid=$1 AND b.id=m.bot_id
+               JOIN app.inbox i ON i.wid=$1 AND i.bot_id=m.bot_id
+               LEFT JOIN app.agent_topics p ON p.wid=$1 AND p.conversation_id=m.conversation_id
+               LEFT JOIN app.tasks t ON t.wid=$1 AND t.id=m.task_id
+               LEFT JOIN app.routine_occurrences o ON o.wid=$1 AND o.task_id=m.task_id
+               WHERE b.status='active' AND m.source_key LIKE 'routine-report:%'
+                 AND (m.role='assistant' OR (m.role='system' AND m.kind='error'))
+                 AND coalesce(t.status,'')<>'cancelled'
+                 AND m.content<>'[已遗忘]' AND m.seq > coalesce(p.read_seq, i.read_seq)
+                 AND m.created_at >= CASE WHEN m.kind='error' OR t.status='failed' THEN $2 ELSE $3 END
+                 AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=m.conversation_id)
+                 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=$1 AND f.task_id=m.task_id)
+             )
+             SELECT r.message_id, r.bot_name, r.routine_name, r.task_status,
+                    m.bot_id, m.kind, m.content, m.created_at
+             FROM ranked r
+             JOIN app.chat_visible m ON m.id=r.message_id
+             WHERE r.position=1",
+        )
+        .bind(wid)
+        .bind(alert_since)
+        .bind(done_since)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(PushActivityRoutineReport {
+                    message_id: row.try_get("message_id").map_err(db_error)?,
+                    bot_name: row.try_get("bot_name").map_err(db_error)?,
+                    routine_name: row.try_get("routine_name").map_err(db_error)?,
+                    task_status: row.try_get("task_status").map_err(db_error)?,
+                    bot_id: row.try_get("bot_id").map_err(db_error)?,
+                    kind: row.try_get("kind").map_err(db_error)?,
+                    content: row.try_get("content").map_err(db_error)?,
+                    reported_at: row.try_get("created_at").map_err(db_error)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn push_activity_cli(&mut self, at: i64) -> Result<Vec<PushActivityCli>> {
+        let wid = self.context().wid();
+        let rows = sqlx::query(
+            "SELECT s.key, s.title, s.state, s.last_activity_at,
+                    a.phase AS att_phase, a.phase_since, a.seen_at, a.turn_ended_at, a.turn_reason, a.turn_error,
+                    EXISTS(SELECT FROM app.cli_agent_requests q
+                      WHERE q.wid=s.wid AND q.session_key=s.key AND q.status='pending' AND NOT q.team_held AND q.expires_at>$2
+                        AND NOT EXISTS(SELECT FROM app.approval_reviews ar WHERE ar.wid=q.wid AND ar.source<>'NexBot' AND ar.request_id=q.id AND ar.deadline>$2)) AS has_req,
+                    EXISTS(SELECT FROM app.cli_agent_requests q
+                      WHERE q.wid=s.wid AND q.session_key=s.key AND q.status='pending' AND q.expires_at>$2) AS has_any_req,
+                    EXISTS(SELECT FROM app.cli_team_reviews g JOIN app.cli_team_runs tr ON (tr.wid,tr.id)=(g.wid,g.run_id)
+                      WHERE g.wid=s.wid AND tr.lead_key=s.key AND tr.status IN ('active','paused') AND g.phase='needs_decision') AS has_decide
+             FROM app.cli_agent_sessions s
+             LEFT JOIN app.cli_session_attention a ON (a.wid,a.session_key)=(s.wid,s.key)
+             WHERE s.wid=$1 AND s.hidden=0 AND s.state<>'stopped' AND NOT s.derived
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench w
+                 WHERE w.wid=s.wid AND w.session_key=s.key
+                   AND (w.archived=1 OR w.deleted_at IS NOT NULL OR w.kind<>'main' OR w.parent_id IS NOT NULL))
+               AND NOT EXISTS(SELECT FROM app.cli_agent_workbench_segments seg
+                 JOIN app.cli_agent_workbench w ON (w.wid,w.id)=(seg.wid,seg.workbench_id)
+                 WHERE seg.wid=s.wid AND seg.session_key=s.key AND w.session_key IS DISTINCT FROM s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_team_workers tw WHERE tw.wid=s.wid AND tw.session_key=s.key)
+               AND NOT EXISTS(SELECT FROM app.cli_agent_ops o
+                 WHERE o.wid=s.wid AND o.session_key=s.key AND o.op='start' AND o.status='succeeded'
+                   AND (o.created_by LIKE 'team:%' OR o.created_by LIKE 'bot:%'
+                        OR (o.args_json IS JSON AND o.args_json::jsonb->>'forkFrom' IS NOT NULL)))
+               AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches bd WHERE bd.wid=s.wid AND bd.session_key=s.key
+                 AND bd.status IN ('running','reviewing','needs_user'))
+             ORDER BY s.last_activity_at DESC, s.key
+             LIMIT 200",
+        )
+        .bind(wid)
+        .bind(at)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(PushActivityCli {
+                    key: row.try_get("key").map_err(db_error)?,
+                    title: row.try_get("title").map_err(db_error)?,
+                    state: row.try_get("state").map_err(db_error)?,
+                    last_activity: row.try_get("last_activity_at").map_err(db_error)?,
+                    att_phase: row.try_get("att_phase").map_err(db_error)?,
+                    phase_since: row.try_get("phase_since").map_err(db_error)?,
+                    seen_at: row
+                        .try_get::<Option<i64>, _>("seen_at")
+                        .map_err(db_error)?
+                        .unwrap_or(0),
+                    turn_ended_at: row
+                        .try_get::<Option<i64>, _>("turn_ended_at")
+                        .map_err(db_error)?
+                        .unwrap_or(0),
+                    turn_reason: row.try_get("turn_reason").map_err(db_error)?,
+                    turn_error: row.try_get("turn_error").map_err(db_error)?,
+                    has_req: row.try_get("has_req").map_err(db_error)?,
+                    has_any_req: row.try_get("has_any_req").map_err(db_error)?,
+                    has_decide: row.try_get("has_decide").map_err(db_error)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn push_bot_appearance(
+        &mut self,
+        bot_id: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let wid = self.context().wid();
+        let saved: Option<String> = sqlx::query_scalar(
+            "SELECT appearance_json FROM app.bot_appearance WHERE wid=$1 AND bot_id=$2",
+        )
+        .bind(wid)
+        .bind(bot_id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if saved.is_some() {
+            return Ok((saved, None));
+        }
+        let first_id: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM app.bots WHERE wid=$1 ORDER BY created_at, id LIMIT 1",
+        )
+        .bind(wid)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok((None, first_id))
+    }
+}

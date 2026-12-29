@@ -1,0 +1,44 @@
+[package]
+name = "core-admin"
+default-run = "core-admin"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+core-domain = { path = "../core-domain" }
+core-wire = { path = "../core-wire" }
+core-store = { path = "../core-store" }
+rusqlite = { workspace = true, features = ["functions"] }
+tokio.workspace = true
+reqwest = { version = "0.12", default-features = false }
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+ring.workspace = true
+same-file = "1.0.6"
+unicode-normalization = "=0.1.26"
+base64.workspace = true
+uuid.workspace = true
+
+zeroize.workspace = true
+time = { workspace = true, features = ["formatting","parsing"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "=0.1.11"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+hyper = { version = "=1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", features = ["tokio"] }
+http-body-util.workspace = true
+nix = { version = "=0.32.0", features = ["fs", "user", "signal", "process"] }
+
+[dev-dependencies]
+tokio-util.workspace = true
+axum.workspace = true
+core-store = { path = "../core-store", features = ["test-support"] }
