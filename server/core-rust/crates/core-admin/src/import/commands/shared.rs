@@ -692,6 +692,26 @@ pub(crate) async fn verify_shared_import_role_from_controller(
     required_targets.push("control.import_chunk".to_owned());
     required_targets.push("control.import_watermark".to_owned());
 
+    // Exact set of control.* tables granted INSERT by `control.provision(..., 'import')`
+    // (mirrors `database::verify_control_role` + `role_check.sql`). Every other
+    // control.* table (workspace, authority, principal, shared_principal,
+    // account_route, account_sessions, lease, import_batch, etc.) MUST reject INSERT.
+    let registry = Registry::registered()?;
+    let mut allowed_control_inserts: Vec<String> =
+        registry.public.all_targets()?.into_iter().collect();
+    allowed_control_inserts.extend(
+        [
+            "control.identity_nonce",
+            "control.identity_effect",
+            "control.revocation",
+            "control.shared_receipt",
+            "control.edge_head",
+            "control.import_chunk",
+            "control.import_watermark",
+        ]
+        .map(String::from),
+    );
+
     let role_ok: bool = sqlx::query_scalar(
         "WITH objects AS MATERIALIZED (
             SELECT c.oid, c.relkind, n.nspname
@@ -712,6 +732,9 @@ pub(crate) async fn verify_shared_import_role_from_controller(
                 'app.current_wid()'::regprocedure,
                 'app.importing(uuid)'::regprocedure
             ]) AS oid
+        ),
+        allowed_control_targets AS (
+            SELECT t::regclass::oid AS oid FROM unnest($5::text[]) t
         ),
         actor AS (
             SELECT r.oid, r.rolname
@@ -779,7 +802,18 @@ pub(crate) async fn verify_shared_import_role_from_controller(
                    OR (o.relkind IN ('r','p','v','f','m') AND (
                         has_table_privilege(a.oid, o.oid, 'UPDATE,DELETE,TRUNCATE,TRIGGER')
                         OR has_any_column_privilege(a.oid, o.oid, 'UPDATE')
+                        OR (
+                            o.nspname <> 'app'
+                            AND o.oid NOT IN (SELECT oid FROM allowed_control_targets)
+                            AND has_any_column_privilege(a.oid, o.oid, 'INSERT')
+                        )
                       ))
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_proc p
+                WHERE p.pronamespace = 'control'::regnamespace
+                  AND has_function_privilege(a.oid, p.oid, 'EXECUTE')
+                  AND p.oid NOT IN (SELECT oid FROM required_functions)
               )
               AND (
                 pg_catalog.to_regclass('control.account_route') IS NULL
@@ -795,6 +829,7 @@ pub(crate) async fn verify_shared_import_role_from_controller(
     .bind(role)
     .bind(&required_targets)
     .bind(expect_login_active)
+    .bind(&allowed_control_inserts)
     .fetch_one(&mut *conn)
     .await?;
 
@@ -802,12 +837,14 @@ pub(crate) async fn verify_shared_import_role_from_controller(
         return Err(Error::Database);
     }
 
-    // After sealing (verify / activate), confirm the import role has no active
-    // write window (no loading batch and `control.import_open(app_wid)` is false).
+    // After sealing (verify / activate), confirm from the controller's own
+    // read-only catalog/table grants (controller does NOT have EXECUTE on
+    // `control.import_open`) that `app_wid` has a sealed batch and no active
+    // `loading` batch.
     if !expect_login_active {
         let import_still_open: bool = sqlx::query_scalar(
-            "SELECT control.import_open($1)
-                OR EXISTS(SELECT 1 FROM control.import_batch WHERE wid = $1 AND state = 'loading')",
+            "SELECT EXISTS(SELECT 1 FROM control.import_batch WHERE wid = $1 AND state = 'loading')
+                OR NOT EXISTS(SELECT 1 FROM control.import_batch WHERE wid = $1 AND state = 'sealed')",
         )
         .bind(app_wid)
         .fetch_one(&mut *conn)

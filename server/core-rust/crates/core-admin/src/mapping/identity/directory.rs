@@ -360,9 +360,18 @@ impl Index<'_> {
         }
         // The old Linux pairing codes and connector OAuth attempts are held
         // in process memory. Only external bot codes persist in SQLite.
-        let mut resources=db.prepare("SELECT 'device',c.access_hash,d.id,d.version,c.access_expires_at
+        let has_device_revoked_at: bool = db
+            .prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name='revoked_at'")?
+            .exists([])?;
+        let device_revoked_filter = if has_device_revoked_at {
+            " AND d.revoked_at IS NULL"
+        } else {
+            ""
+        };
+        let resources_sql = format!(
+            "SELECT 'device',c.access_hash,d.id,d.version,c.access_expires_at
             FROM device_credentials c JOIN devices d ON d.id=c.device_id
-            WHERE ?3='W' AND d.status='bound' AND d.revoked_at IS NULL AND c.status='active' AND c.access_expires_at>?1
+            WHERE ?3='W' AND d.status='bound'{device_revoked_filter} AND c.status='active' AND c.access_expires_at>?1
             UNION ALL SELECT 'ext',e.token_hash,e.bot_id,1,253402300799000 FROM external_bots e JOIN bots b ON b.id=e.bot_id WHERE b.status='active'
             UNION ALL SELECT 'signal',e.signal_key_hash,e.bot_id,1,253402300799000 FROM external_bots e JOIN bots b ON b.id=e.bot_id WHERE b.status='active' AND e.signal_key_hash IS NOT NULL
             UNION ALL SELECT 'github',id,'github.hook:'||id,1,253402300799000 FROM personal_connector_monitors WHERE enabled=1
@@ -375,7 +384,9 @@ impl Index<'_> {
                 END,
                 1,?2
             FROM cli_agent_images i LEFT JOIN devices d ON d.id=i.device_id WHERE i.published=1
-            ORDER BY 1,2")?;
+            ORDER BY 1,2"
+        );
+        let mut resources = db.prepare(&resources_sql)?;
         // Tickets can be reissued for old images. A single frozen base time
         // makes the projection reproducible even when collecting on restart.
         let mut rows = resources.query(params![self.at, image_deadline(self.at)?, target])?;
