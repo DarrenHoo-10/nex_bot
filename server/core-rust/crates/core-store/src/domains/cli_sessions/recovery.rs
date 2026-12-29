@@ -281,6 +281,21 @@ impl PgWrite {
         let more_bridges = self.cli_recover_bridge(c).await?;
         let now = now_ms();
         if restart {
+            // Older roots copied the temporary Codex name before the first prompt arrived.
+            // A rename bumps version, even when the user deliberately chose the same text.
+            sqlx::query(
+                "UPDATE app.cli_agent_workbench w SET title='',version=w.version+1,updated_at=$1
+                 FROM app.cli_agent_sessions s
+                 WHERE w.wid=app.current_wid() AND s.wid=w.wid AND s.key=w.session_key
+                   AND w.kind='main' AND w.parent_id IS NULL AND w.deleted_at IS NULL
+                   AND w.version=1 AND w.updated_at=w.created_at
+                   AND w.engine='codex' AND s.engine='codex'
+                   AND w.title='NexAgent 新会话 · ' || right(s.native_id,8)",
+            )
+            .bind(now)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
             sqlx::query("UPDATE app.cli_agent_queue_state q SET paused=0,pause_reason=NULL,updated_at=$1
             WHERE q.wid=app.current_wid() AND paused=1 AND (pause_reason='switching' OR (pause_reason IN ('uncertain','uncertain_retained','stopped','failed')
             AND NOT EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=q.wid AND o.workbench_id=q.workbench_id AND (status IN ('pending','claimed') OR (status='failed' AND seq<>0 AND q.pause_reason='failed')))))")
