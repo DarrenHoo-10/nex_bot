@@ -153,7 +153,46 @@ pub(crate) struct ActiveAdmission {
     pub boundaries: VerificationBoundaries,
 }
 
+// Imported read receipts can still need a device lookup. Bind the lookup to the
+// frozen team, mail, delivery request and original device operation, never to age.
+type ReceiptLookup = (String, String, String, String, String, String, i64);
+
+fn verify_receipt_lookups(
+    unsettled: i64,
+    lookups: Vec<ReceiptLookup>,
+    frozen: &BTreeSet<ReceiptLookup>,
+) -> Result<()> {
+    let distinct: BTreeSet<_> = lookups.into_iter().collect();
+    if usize::try_from(unsettled).ok() != Some(distinct.len()) || !distinct.is_subset(frozen) {
+        return Err(Failure::Conflict);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_distinct_frozen_read_receipts_can_remain_unsettled() {
+    let receipt = |op: &str| -> ReceiptLookup {
+        (
+            "run".into(),
+            "worker".into(),
+            "mail".into(),
+            "outbox".into(),
+            "request".into(),
+            op.into(),
+            1234,
+        )
+    };
+    let frozen = BTreeSet::from([receipt("original")]);
+    let check = |n, rows| verify_receipt_lookups(n, rows, &frozen);
+    assert!(check(1, vec![receipt("original")]).is_ok());
+    assert!(check(1, vec![receipt("another")]).is_err());
+    assert!(check(2, vec![receipt("original")]).is_err());
+    assert!(check(2, vec![receipt("original"), receipt("original")]).is_err());
+    assert!(check(1, vec![]).is_err());
+}
+
 pub(super) struct VerifiedSnapshot {
+    receipt_lookups: BTreeSet<ReceiptLookup>,
     pub subject: String,
     pub snapshot_manifest_sha256: String,
     pub attachment_manifest_sha256: String,
@@ -408,6 +447,36 @@ pub(crate) fn verify_frozen_snapshot_readonly(
         }
     }
 
+    let mut receipt_lookups = BTreeSet::new();
+    if sqlite_has_table(&db, "cli_team_mail")? {
+        let mut stmt = db
+            .prepare(
+                "SELECT m.run_id, w.id, m.id, a.id, a.request_id, a.op_id, m.read_at
+                 FROM main.cli_team_mail m
+                 JOIN main.cli_team_workers w ON w.run_id=m.run_id AND m.recipient='worker:'||w.id
+                 JOIN main.cli_agent_outbox a ON a.id=m.outbox_id AND a.request_id=m.delivery_request_id
+                    AND a.workbench_id=w.workbench_id AND a.session_key=w.session_key
+                 WHERE m.status='read' AND m.read_at IS NOT NULL AND m.hold_reason='uncertain'
+                    AND w.status='stopped' AND a.status='uncertain' AND length(a.op_id)>0",
+            )
+            .map_err(|_| Failure::Source)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .map_err(|_| Failure::Source)?;
+        for row in rows {
+            receipt_lookups.insert(row.map_err(|_| Failure::Source)?);
+        }
+    }
     let mut attachment_rows: Vec<(String, String, String)> = Vec::new();
     if sqlite_has_table(&db, "attachment_objects")? {
         let mut stmt = db
@@ -441,6 +510,7 @@ pub(crate) fn verify_frozen_snapshot_readonly(
 
     let attachment_manifest_sha256 = hash_attachment_rows(&attachment_rows)?;
     Ok(VerifiedSnapshot {
+        receipt_lookups,
         subject,
         snapshot_manifest_sha256: sha256_hex(&manifest_bytes),
         attachment_manifest_sha256,
@@ -612,6 +682,7 @@ pub(super) async fn probe_business_pg_readonly(
     handover_summary: &HandoverSummary,
     sealed: &crate::forward::finalize::MaterializedEvidence,
     rust_lease: &RustLeaseProof,
+    frozen_lookups: &BTreeSet<ReceiptLookup>,
     shadow_database_oid: i64,
     shadow_database_name: &str,
     now_ms: i64,
@@ -866,8 +937,31 @@ pub(super) async fn probe_business_pg_readonly(
     if stock_rows != 0 || auto_summary_rows != 0 {
         return Err(Failure::Permission);
     }
-    if unsettled_tasks != 0 || unsettled_outbox != 0 {
+    if unsettled_tasks != 0 {
         return Err(Failure::Conflict);
+    }
+    if unsettled_outbox != 0 {
+        // team_stage only probes the old receipt for lookup_only mail. Any live
+        // delivery, retry or unmatched unknown still blocks the entire cut.
+        let lookups = sqlx::query_as::<_, ReceiptLookup>(
+            "SELECT m.run_id, w.id, m.id, a.id, a.request_id, a.op_id, m.read_at
+             FROM app.outbox o JOIN app.cli_team_effects e USING (wid,effect_key)
+             JOIN app.cli_team_mail m ON m.wid=e.wid AND m.id=e.mail_id AND m.run_id=e.run_id
+             JOIN app.cli_team_workers w ON w.wid=e.wid AND w.id=e.worker_id AND w.run_id=e.run_id
+                AND m.recipient='worker:'||w.id
+             JOIN app.cli_agent_outbox a ON a.wid=e.wid AND a.id=m.outbox_id
+                AND a.request_id=m.delivery_request_id AND a.request_id=o.payload_ref
+                AND a.workbench_id=w.workbench_id AND a.session_key=w.session_key
+             WHERE o.wid=$1 AND o.kind='cli.team' AND o.state='unknown' AND o.attempts=1
+                AND e.operation='send' AND e.lookup_only AND e.retry_device IS NULL
+                AND m.status='read' AND m.read_at IS NOT NULL AND m.hold_reason='uncertain'
+                AND w.status='stopped' AND a.status='uncertain' AND length(a.op_id)>0",
+        )
+        .bind(binding.business_app_wid)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        verify_receipt_lookups(unsettled_outbox, lookups, frozen_lookups)?;
     }
 
     // 7. Compute deterministic local attachment metadata digest for SQLite <-> PG parity.
@@ -1125,6 +1219,7 @@ async fn assemble_verified_admission_input(
         bundle.handover_summary,
         bundle.sealed,
         &lease,
+        &snap.receipt_lookups,
         bundle.shadow_database_oid,
         bundle.shadow_database_name,
         now_ms,
