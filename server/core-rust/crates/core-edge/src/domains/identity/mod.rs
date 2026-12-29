@@ -49,8 +49,13 @@ mod limits;
 mod login;
 mod uploads;
 use uploads::UPLOADS;
+#[cfg(any(test, feature = "site"))]
+mod admin;
 mod exchange;
+mod passthrough;
 mod proxy;
+pub(crate) mod unified;
+pub use passthrough::PassthroughBackend;
 mod routes;
 mod routing;
 pub use legacy::NodeAccounts;
@@ -143,6 +148,8 @@ pub struct Gateway {
     exchanged: Mutex<HashMap<String, login::Exchanged>>,
     store: PgStore,
     ctx: WorkspaceContext,
+    passthrough: Option<PassthroughBackend>,
+    account_bridge: Option<Arc<dyn Fn(Uuid) -> Result<Arc<dyn Devices>> + Send + Sync>>,
     network: Network,
     provider: ProviderClient,
     phone_enabled: bool,
@@ -159,6 +166,19 @@ pub struct Gateway {
     choices: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 impl Gateway {
+    pub fn with_account_bridge(
+        mut self,
+        f: impl Fn(Uuid) -> Result<Arc<dyn Devices>> + Send + Sync + 'static,
+    ) -> Self {
+        self.account_bridge = Some(Arc::new(f));
+        self
+    }
+    fn account_devices(&self, wid: Uuid) -> Result<Arc<dyn Devices>> {
+        match &self.account_bridge {
+            Some(f) => f(wid),
+            None => Ok(self.bindings.devices.clone()),
+        }
+    }
     pub fn new(
         store: PgStore,
         ctx: WorkspaceContext,
@@ -185,6 +205,8 @@ impl Gateway {
             fault: Default::default(),
             store,
             ctx,
+            passthrough: None,
+            account_bridge: None,
             network,
             provider,
             phone_enabled: std::env::var("NEXBOT_ENABLE_PHONE_LOGIN").as_deref() == Ok("1"),
@@ -711,6 +733,10 @@ pub const JOBS: &[http::jobs::Job] = &[http::jobs::Job {
                     .await?;
             }
             if run.stop.is_cancelled() {
+                return Ok(None);
+            }
+            if g.network.unified {
+                // A unified deployment never sends legacy grant/change RPCs.
                 return Ok(None);
             }
             if let Ok(checks) = run.state.service::<DeletionVerifier>() {

@@ -38,7 +38,8 @@ pub fn is_forward_edge_port(port: u16) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RouteMode {
-    /// Standard build without `account-canary` feature.
+    /// Standard build and unified Edge. Historical labels are credential
+    /// bytes in this mode and must be included in the lookup digest.
     Plain,
     /// Legacy single-account canary (`nxc1_`, `NXC1-`, `0<ts>`, UUID v8).
     Canary,
@@ -128,6 +129,19 @@ pub fn signup_slot() -> Result<Option<String>> {
         RouteMode::SignupSlot(slot) => Ok(Some(slot)),
         RouteMode::Plain | RouteMode::Canary | RouteMode::ForwardMigrated(_) => Ok(None),
     }
+}
+
+/// Unified G issues a full 256-bit token even in a canary-capable binary.
+pub fn unified_session_token() -> Result<String> {
+    crate::domains::identity::token()
+}
+
+/// Resolve the exact presented bytes, including any historical routing label.
+pub fn unified_session_digest(token: &str) -> Result<String> {
+    if token.is_empty() || token.encode_utf16().count() > 200 {
+        return Err(CoreError::Unauthorized);
+    }
+    Ok(hex(&sha(token.as_bytes())))
 }
 
 pub fn routed_for_mode(value: String, mode: &RouteMode) -> Result<String> {

@@ -410,7 +410,7 @@ fn no_parent_dir(path: &Path) -> bool {
             .any(|component| matches!(component, Component::ParentDir))
 }
 
-fn check_private_entry(path: &Path, expect_dir: bool) -> Result<()> {
+pub(super) fn check_private_entry(path: &Path, expect_dir: bool) -> Result<()> {
     let meta = path.symlink_metadata().map_err(|_| CoreError::Invalid)?;
     if meta.file_type().is_symlink()
         || (expect_dir && !meta.is_dir())
@@ -677,9 +677,18 @@ async fn check_forward_role(
 }
 
 pub async fn connect(variable: &'static str, permit: Permit, process: Process) -> Result<PgStore> {
-    use core_domain::site::account::RouteMode;
     let mode = core_domain::site::account::route_mode()?;
     let raw = Zeroizing::new(std::env::var(variable).map_err(|_| CoreError::Invalid)?);
+    connect_scoped(raw, permit, process, mode).await
+}
+
+pub(super) async fn connect_scoped(
+    raw: Zeroizing<String>,
+    permit: Permit,
+    process: Process,
+    mode: core_domain::site::account::RouteMode,
+) -> Result<PgStore> {
+    use core_domain::site::account::RouteMode;
     let pg_env = std::env::vars_os().any(|(name, _)| {
         name.to_string_lossy()
             .to_ascii_uppercase()
@@ -736,8 +745,7 @@ pub async fn connect(variable: &'static str, permit: Permit, process: Process) -
     }
 }
 
-/// Open once and check the exact file descriptor supplying both uses.
-pub fn key(path: &Path) -> Result<(Key, Zeroizing<[u8; 32]>)> {
+pub(super) fn open_private(path: &Path) -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -750,9 +758,9 @@ pub fn key(path: &Path) -> Result<(Key, Zeroizing<[u8; 32]>)> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let mut f = options.open(path).map_err(|_| CoreError::Invalid)?;
+    let f = options.open(path).map_err(|_| CoreError::Invalid)?;
     let meta = f.metadata().map_err(|_| CoreError::Invalid)?;
-    if !meta.is_file() || meta.is_symlink() || meta.len() != 32 {
+    if !meta.is_file() || meta.is_symlink() {
         return Err(CoreError::Invalid);
     }
     #[cfg(unix)]
@@ -761,6 +769,15 @@ pub fn key(path: &Path) -> Result<(Key, Zeroizing<[u8; 32]>)> {
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(CoreError::Invalid);
         }
+    }
+    Ok(f)
+}
+
+/// Open once and check the exact file descriptor supplying both uses.
+pub fn key(path: &Path) -> Result<(Key, Zeroizing<[u8; 32]>)> {
+    let mut f = open_private(path)?;
+    if f.metadata().map_err(|_| CoreError::Invalid)?.len() != 32 {
+        return Err(CoreError::Invalid);
     }
     let mut bytes = Zeroizing::new([0u8; 32]);
     f.read_exact(&mut *bytes).map_err(|_| CoreError::Invalid)?;
