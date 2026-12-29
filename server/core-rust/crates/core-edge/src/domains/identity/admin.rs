@@ -34,7 +34,9 @@ impl Gateway {
         body: &[u8],
         call: &Call,
     ) -> Result<Response> {
-        let node = self.passthrough.as_ref().ok_or(CoreError::Forbidden)?;
+        if !self.is_unified() {
+            return Err(CoreError::Forbidden);
+        }
         let projection = if matches!(op, "stage" | "import") {
             let sealed = std::str::from_utf8(body).map_err(|_| CoreError::Invalid)?;
             let p = self.vault.open::<cutover::Projection>(sealed)?;
@@ -90,14 +92,21 @@ impl Gateway {
                 .ok_or(CoreError::NotFound)?,
             _ => return Err(CoreError::NotFound),
         };
-        let digests = if op == "drain" {
-            Vec::new()
+        let (devices, sessions) = if op == "drain" || self.passthrough.is_none() {
+            (Vec::new(), Vec::new())
         } else {
-            tx.list_account_resource_digests(wid, "device").await?
+            (
+                tx.list_account_resource_digests(wid, "device").await?,
+                tx.list_account_session_digests(wid).await?,
+            )
         };
         tx.commit().await?;
         let mut out = summary(&route);
-        out["disconnectedWs"] = json!(node.disconnect_digests(&digests));
+        let disconnected = self
+            .passthrough
+            .as_ref()
+            .map_or(0, |node| node.disconnect_digests(devices, sessions));
+        out["disconnectedWs"] = json!(disconnected);
         Ok(reply(200, out))
     }
 }

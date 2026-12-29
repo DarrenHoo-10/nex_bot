@@ -41,9 +41,13 @@ pub async fn supervise_checked(
     };
     let now = config.now;
     let start = now();
-    if store.activate().await.is_err() {
+    if let Err(error) = store.activate().await {
         store.revoke();
         state.shutdown.cancel();
+        eprintln!(
+            "ERROR: workspace lease activation failed ({})",
+            super::jobs::category(&error)
+        );
         return Err(io::Error::other("workspace lease unavailable"));
     }
     // Listeners are bound, the whole registry was validated, and this

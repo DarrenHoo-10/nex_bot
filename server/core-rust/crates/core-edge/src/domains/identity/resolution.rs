@@ -89,6 +89,28 @@ impl Gateway {
             .await
             .try_lock_owned()
             .map_err(|_| CoreError::Busy)?;
+        if self.is_unified() {
+            if wid.is_nil() || wid == self.ctx.wid() || wid == self.network.primary {
+                return Err(CoreError::Forbidden);
+            }
+            let mut tx = self.write(call).await?;
+            let streams = tx
+                .confirm_account_deleted(id, wid, self.network.primary, evidence)
+                .await?;
+            self.protected_commit_as(tx, &id.to_string()).await?;
+            self.speech.isolate(wid);
+            if let Some(node) = &self.passthrough {
+                node.disconnect_digests(streams.devices, streams.sessions);
+            }
+            if let Some(workspace_admin) = &self.workspace_admin {
+                let stop = Call {
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                };
+                let _ = workspace_admin.deactivate(wid, &stop).await;
+            }
+            return Ok(());
+        }
         self.allow_legacy(wid).await?;
         let mut tx = self.write(call).await?;
         let fence = tx.fence().clone();

@@ -200,7 +200,7 @@ impl Values {
 }
 
 mod masks;
-pub use masks::{MaskKeep, Masks, StreamMasker};
+pub use masks::{MaskKeep, Masks, OwnedStreamMasker, StreamMasker};
 
 pub fn merge(form: &Value, input: &Value, previous: Option<(&Value, &Values)>) -> Result<Values> {
     let fields = fields(form)?;

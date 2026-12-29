@@ -19,6 +19,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_CONCURRENCY: usize = 8;
 const BREAKER_THRESHOLD: u32 = 3;
 const BREAKER_COOLDOWN: Duration = Duration::from_secs(30);
+const TRANSLATION_MAX_CONCURRENCY: usize = 3;
+const TRANSLATION_BREAKER_THRESHOLD: u32 = 11;
+const TRANSLATION_BREAKER_COOLDOWN: Duration = Duration::from_secs(3600);
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const SUM_TOLERANCE: f64 = 0.1;
 const EPSILON: f64 = 1e-9;
@@ -32,10 +35,22 @@ struct Account {
 #[derive(Default)]
 struct Breaker {
     failures: u32,
-    resume_at: Option<Instant>,
+    resume_at: Option<(Instant, i64)>,
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 pub(super) struct FeishuInteraction {
+    account: Option<Arc<Account>>,
+    slots: Arc<Semaphore>,
+    breaker: Arc<Mutex<Breaker>>,
+}
+
+pub(super) struct TranslationJev {
     account: Option<Arc<Account>>,
     slots: Arc<Semaphore>,
     breaker: Arc<Mutex<Breaker>>,
@@ -94,7 +109,7 @@ impl FeishuInteraction {
 
     fn cooling_down(&self) -> bool {
         let guard = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
-        guard.resume_at.is_some_and(|at| Instant::now() < at)
+        guard.resume_at.is_some_and(|(at, _)| Instant::now() < at)
     }
 
     fn record_outcome(&self, ok: bool) {
@@ -106,9 +121,92 @@ impl FeishuInteraction {
             guard.failures = guard.failures.saturating_add(1);
             if guard.failures >= BREAKER_THRESHOLD {
                 guard.failures = 0;
-                guard.resume_at = Some(Instant::now() + BREAKER_COOLDOWN);
+                let ms = i64::try_from(BREAKER_COOLDOWN.as_millis()).unwrap_or(30_000);
+                guard.resume_at = Some((
+                    Instant::now() + BREAKER_COOLDOWN,
+                    now_epoch_ms().saturating_add(ms),
+                ));
             }
         }
+    }
+}
+
+impl TranslationJev {
+    pub(super) fn from_env(workspace_core: &str) -> Self {
+        let account = resolve_translation_env_account(workspace_core);
+        Self {
+            account,
+            slots: Arc::new(Semaphore::new(TRANSLATION_MAX_CONCURRENCY)),
+            breaker: Arc::new(Mutex::new(Breaker::default())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_account(key: &str, base_url: &str) -> Self {
+        let account = build_account(key.to_owned(), Some(base_url), None);
+        Self {
+            account,
+            slots: Arc::new(Semaphore::new(TRANSLATION_MAX_CONCURRENCY)),
+            breaker: Arc::new(Mutex::new(Breaker::default())),
+        }
+    }
+
+    pub(super) fn configured(&self) -> bool {
+        self.account.is_some()
+    }
+
+    pub(super) fn resume_at_ms(&self) -> i64 {
+        let guard = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.resume_at {
+            Some((at, ms)) if Instant::now() < at => ms,
+            _ => 0,
+        }
+    }
+
+    pub(super) async fn ask(
+        &self,
+        input: &Value,
+        timeout: Duration,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Value {
+        let Some(account) = &self.account else {
+            return json!({"ok": false, "reason": "no_key"});
+        };
+        if cancel.is_cancelled() {
+            return json!({"ok": false, "reason": "cancelled"});
+        }
+        if self.resume_at_ms() > 0 {
+            return json!({"ok": false, "reason": "overloaded"});
+        }
+        let Ok(_permit) = self.slots.try_acquire() else {
+            return json!({"ok": false, "reason": "overloaded"});
+        };
+        let Some(wire_body) = build_wire_body(input) else {
+            return json!({"ok": false, "reason": "misconfigured"});
+        };
+        let clamped = timeout.clamp(Duration::from_millis(50), Duration::from_secs(30));
+        let questions = &input["questions"];
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => json!({"ok": false, "reason": "cancelled"}),
+            res = tokio::time::timeout(
+                clamped,
+                send_once(account, wire_body, false, questions),
+            ) => res.unwrap_or_else(|_| json!({"ok": false, "reason": "timeout"})),
+        };
+        if outcome["ok"] != true && outcome["reason"] != "cancelled" {
+            let mut guard = self.breaker.lock().unwrap_or_else(|e| e.into_inner());
+            guard.failures = guard.failures.saturating_add(1);
+            if guard.failures >= TRANSLATION_BREAKER_THRESHOLD {
+                guard.failures = 0;
+                let ms =
+                    i64::try_from(TRANSLATION_BREAKER_COOLDOWN.as_millis()).unwrap_or(3_600_000);
+                guard.resume_at = Some((
+                    Instant::now() + TRANSLATION_BREAKER_COOLDOWN,
+                    now_epoch_ms().saturating_add(ms),
+                ));
+            }
+        }
+        outcome
     }
 }
 
@@ -144,6 +242,39 @@ fn resolve_env_account(public_core: &str, workspace_core: &str) -> Option<Arc<Ac
     let proxy =
         env_trimmed("TYPESAFE_JEV_PROXY").or_else(|| env_trimmed("NEX_TRANSLATION_JEV_PROXY"));
     build_account(key, base.as_deref(), proxy.as_deref())
+}
+
+fn resolve_translation_account_from(
+    workspace_core: &str,
+    allowed_core: Option<&str>,
+    primary_key: Option<String>,
+    base_url: Option<&str>,
+    proxy: Option<&str>,
+) -> Option<Arc<Account>> {
+    if workspace_core.is_empty() {
+        return None;
+    }
+    if allowed_core != Some(workspace_core) {
+        return None;
+    }
+    // Match `decisions.ts`: private CLI transcripts require primary TYPESAFE_API_KEY,
+    // never OMB_JEV_API_KEY.
+    let key = primary_key?;
+    build_account(key, base_url, proxy)
+}
+
+fn resolve_translation_env_account(workspace_core: &str) -> Option<Arc<Account>> {
+    let allowed = env_trimmed("NEX_TRANSLATION_JEV_CORE_ID");
+    let key = env_trimmed("TYPESAFE_API_KEY");
+    let base = env_trimmed("TYPESAFE_JEV_BASE_URL");
+    let proxy = env_trimmed("NEX_TRANSLATION_JEV_PROXY");
+    resolve_translation_account_from(
+        workspace_core,
+        allowed.as_deref(),
+        key,
+        base.as_deref(),
+        proxy.as_deref(),
+    )
 }
 
 fn jev_endpoint(base_url: Option<&str>) -> Option<Url> {
@@ -1444,5 +1575,59 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn translation_jev_account_requires_matching_core_id_and_primary_key() {
+        assert!(
+            resolve_translation_account_from(
+                "core-a",
+                None,
+                Some("SYNTHETIC_KEY".into()),
+                Some("http://127.0.0.1:9999"),
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_translation_account_from(
+                "core-a",
+                Some("core-b"),
+                Some("SYNTHETIC_KEY".into()),
+                Some("http://127.0.0.1:9999"),
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_translation_account_from(
+                "core-a",
+                Some("core-a"),
+                None,
+                Some("http://127.0.0.1:9999"),
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_translation_account_from(
+                "",
+                Some(""),
+                Some("SYNTHETIC_KEY".into()),
+                Some("http://127.0.0.1:9999"),
+                None,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_translation_account_from(
+                "core-a",
+                Some("core-a"),
+                Some("SYNTHETIC_KEY".into()),
+                Some("http://127.0.0.1:9999"),
+                None,
+            )
+            .is_some()
+        );
     }
 }

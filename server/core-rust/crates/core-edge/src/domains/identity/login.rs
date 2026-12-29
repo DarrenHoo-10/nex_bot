@@ -20,6 +20,59 @@ pub(super) struct Exchanged {
     saved: Option<(String, String)>,
 }
 pub(super) const MAX_EXCHANGES: usize = 1000;
+
+pub(super) struct SignupAdmin {
+    backend: Backend,
+    runtime_login: String,
+}
+
+impl SignupAdmin {
+    async fn activate(&self, wid: Uuid, epoch: u64, call: &Call) -> Result<()> {
+        use axum::body::{Body, to_bytes};
+        use core_wire::{
+            domains::identity::{ENVELOPE, SIGNATURE},
+            internal::{RouteTarget, Target},
+        };
+        call.check()?;
+        let path = format!("/internal/admin/workspaces/{wid}/provision");
+        let env = envelope(
+            RouteTarget {
+                target: Target::Workspace,
+                wid,
+            },
+            epoch,
+            Uuid::new_v4(),
+            None,
+            format!("POST {path}"),
+            &path,
+        )?;
+        let (raw, sig) = self.backend.key.sign(&env)?.encode();
+        let request = axum::http::Request::post(path)
+            .header(header::HOST, "localhost")
+            .header(ENVELOPE, raw)
+            .header(SIGNATURE, sig)
+            .body(Body::empty())
+            .map_err(|_| CoreError::Internal)?;
+        let send = async {
+            let response = self.backend.send(request).await?;
+            if response.status() != 200 {
+                return Err(CoreError::Busy);
+            }
+            let bytes = to_bytes(response.into_body(), 1024)
+                .await
+                .map_err(|_| CoreError::Busy)?;
+            let ack: Value = serde_json::from_slice(&bytes).map_err(|_| CoreError::Busy)?;
+            if ack != json!({"wid":wid,"epoch":epoch,"ready":true}) {
+                return Err(CoreError::Busy);
+            }
+            Ok(())
+        };
+        tokio::select! {
+            () = call.cancel.cancelled() => Err(CoreError::Busy),
+            result = tokio::time::timeout_at(call.deadline,send) => result.map_err(|_| CoreError::Busy)?,
+        }
+    }
+}
 fn transient(e: &CoreError) -> bool {
     matches!(
         e,
@@ -167,6 +220,79 @@ fn selection(data: &Value, p: &PendingLogin, unified: bool) -> Result<Value> {
     }
 }
 impl Gateway {
+    #[cfg(any(test, feature = "site"))]
+    pub(crate) fn with_signup_admin(mut self, config: Option<(Backend, String)>) -> Self {
+        self.signup_admin = config.map(|(backend, runtime_login)| SignupAdmin {
+            backend,
+            runtime_login,
+        });
+        self
+    }
+
+    async fn unified_signup_route(
+        &self,
+        cfg: &Provider,
+        request: &Issuance<'_>,
+        u: &Upstream,
+        call: &Call,
+    ) -> Result<AccountRoute> {
+        // A choice must have passed exchange, status and response-digest
+        // verification. Never infer registration from a login method, a
+        // user-supplied flag, or an unknown email or subject.
+        let registering = match &request.auth {
+            Authorization::Registration(..) => true,
+            Authorization::Challenge(p, _) => {
+                p.kind == "account_choice"
+                    && p.secret.purpose == "login"
+                    && request.new_account.is_some()
+            }
+        };
+        let found = self
+            .read()
+            .await?
+            .account_route_by_subject(&cfg.base, &u.subject)
+            .await?;
+        let route = match (found, &self.signup_admin) {
+            (Some(route), _) => route,
+            (None, Some(admin)) if registering => {
+                let mail = request
+                    .verified_email
+                    .or(u.email.as_deref())
+                    .filter(|s| email(s))
+                    .map(|s| hash(&normalize_email_ascii(s)));
+                let mut tx = self.write(call).await?;
+                let route = tx
+                    .provision_unified_signup(UnifiedSignup {
+                        provider: cfg,
+                        subject: &u.subject,
+                        email_sha256: mail.as_deref(),
+                        display_name: &u.display_name,
+                        runtime_login: &admin.runtime_login,
+                        workspace_epoch: self.network.epoch,
+                    })
+                    .await?;
+                tx.commit().await?;
+                route
+            }
+            _ => return Err(error(409, "该账号暂未迁入新网关，请暂时使用邮箱密码登录")),
+        };
+        unified::admit(route.state)?;
+        self.bindings
+            .protection
+            .check(&route.account_wid.to_string())?;
+        // A retry may be a password login after the provider already
+        // registered the account. Only the durable pending flag permits it.
+        if route.signup_pending {
+            self.signup_admin
+                .as_ref()
+                .ok_or(CoreError::Busy)?
+                .activate(route.account_wid, self.network.epoch, call)
+                .await
+                .map_err(|_| CoreError::Busy)?;
+        }
+        Ok(route)
+    }
+
     async fn open(
         &self,
         kind: &str,
@@ -728,7 +854,19 @@ impl Gateway {
         let result = self
             .issue(request, &u, bootstrap, call)
             .await
-            .and_then(|login| self.logged_in(login, origin));
+            .and_then(|login| {
+                if self.network.unified && login.needs_nickname {
+                    // Login skips this registration-only field on the wire.
+                    let mut body = json!(&login);
+                    body["needsNickname"] = json!(true);
+                    let mut response = self.logged_in(login, origin)?;
+                    *response.body_mut() = reply(200, body).into_body();
+                    response.headers_mut().remove(header::CONTENT_LENGTH);
+                    Ok(response)
+                } else {
+                    self.logged_in(login, origin)
+                }
+            });
         if !grant_reserved && result.as_ref().is_err_and(|e| !retry_issuance(e)) {
             let _ =
                 tokio::time::timeout(std::time::Duration::from_secs(5), self.provider.revoke(&u))
@@ -785,6 +923,15 @@ impl Gateway {
         let result = async {
             if let Some(e) = invalid {
                 return Err(e);
+            }
+            if self.network.unified
+                && self.signup_admin.is_some()
+                && upstream
+                    .email
+                    .as_deref()
+                    .is_some_and(|s| normalize_email_ascii(s) != normalize_email_ascii(mail))
+            {
+                return Err(CoreError::Forbidden);
             }
             if let Some(expected_email) = signup
                 && !verified_email
@@ -906,18 +1053,27 @@ impl Gateway {
             None
         };
         if self.network.unified {
+            let route = self
+                .unified_signup_route(&cfg, &request, u, call)
+                .await
+                .map_err(|e| if transient(&e) { CoreError::Busy } else { e })?;
+            let wid = route.account_wid;
+            let device = self
+                .account_devices(wid)?
+                .login(request.instance, call)
+                .await
+                .map_err(|e| {
+                    if route.signup_pending {
+                        CoreError::Busy
+                    } else {
+                        e
+                    }
+                })?;
             let mut tx = self.write(call).await?;
             let latest = tx.provider().await?;
             if latest.base != cfg.base || latest.version != cfg.version || !latest.connected {
                 return Err(error(409, "登录事务已失效，请重新登录"));
             }
-            let route = tx
-                .account_route_by_subject(&cfg.base, &u.subject)
-                .await?
-                .ok_or_else(|| error(409, "该账号暂未迁入新网关，请暂时使用邮箱密码登录"))?;
-            unified::admit(route.state)?;
-            let wid = route.account_wid;
-            self.bindings.protection.check(&wid.to_string())?;
             request
                 .auth
                 .consume(&mut tx, &self.bindings.index_key)
@@ -926,7 +1082,7 @@ impl Gateway {
             let digest = core_domain::site::account::unified_session_digest(&token)?;
             let id = Uuid::new_v4().to_string();
             let expires = u.expires_at.min(now() + MONTH);
-            tx.issue_account_session(
+            tx.issue_account_session_with_devices(
                 wid,
                 IssueAccountSession {
                     issuer: &cfg.base,
@@ -939,17 +1095,24 @@ impl Gateway {
                     external_identity_id: &u.subject,
                     expires_at: expires,
                     client: Some(AccountClient {
-                        name: request.name,
+                        name: device
+                            .name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(request.name),
                         last_seen_at: now(),
                         client_instance_hash: request.instance,
                     }),
                 },
+                &device.online,
             )
             .await?;
+            let needs_nickname = route.signup_pending && tx.finish_unified_signup(wid).await?;
             self.commit_login(tx, &digest).await?;
             self.remember(&format!("{wid}:{digest}"), 1).await;
             return Ok(Login {
-                needs_nickname: false,
+                needs_nickname,
                 token,
                 session_id: id,
                 expires_at: expires,

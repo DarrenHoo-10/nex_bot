@@ -504,7 +504,7 @@ impl Services {
             .flat_map(|b| b.pages.iter().map(move |p| search::stamp(b, p)))
             .collect())
     }
-    async fn search(
+    pub(crate) async fn search(
         &self,
         state: &AppState,
         ctx: &WorkspaceContext,

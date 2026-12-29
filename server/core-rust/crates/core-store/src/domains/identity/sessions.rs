@@ -421,6 +421,11 @@ impl PgWrite {
                    WHERE wid=$1 AND revoked_at IS NOT NULL AND xmin=pg_current_xact_id()::text::xid
                    UNION ALL SELECT 'deleted',i.target_wid::text,i.version FROM control.deleted_subjects d
                    JOIN control.identity i USING(wid,issuer,subject)
+                   WHERE d.wid=$1 AND d.xmin=pg_current_xact_id()::text::xid
+                   UNION ALL SELECT 'isolate',account_wid::text,route_epoch FROM control.account_route
+                   WHERE wid=$1 AND state='disabled' AND xmin=pg_current_xact_id()::text::xid
+                   UNION ALL SELECT 'deleted',a.account_wid::text,a.route_epoch FROM control.deleted_subjects d
+                   JOIN control.account_route a USING(wid,issuer,subject)
                    WHERE d.wid=$1 AND d.xmin=pg_current_xact_id()::text::xid";
         sqlx::query_as(sql)
             .bind(self.context().wid())

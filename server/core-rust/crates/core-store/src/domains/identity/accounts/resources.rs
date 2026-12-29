@@ -47,6 +47,51 @@ impl<M: Send> PgTx<M> {
         .transpose()
     }
 
+    /// Distinguish revoked or deleted Rust-managed resources from credentials
+    /// that were never migrated, so unified routing denies them locally rather
+    /// than forwarding to Node passthrough.
+    pub async fn is_account_resource_revoked(
+        &mut self,
+        kind: &str,
+        digest_hex: &str,
+    ) -> Result<bool> {
+        if !valid_digest(digest_hex) {
+            return Err(CoreError::Invalid);
+        }
+        sqlx::query_scalar(
+            "SELECT
+               EXISTS(
+                 SELECT FROM control.revocation v
+                 WHERE v.wid=$1 AND v.kind=$2 AND v.digest=decode($3,'hex')
+               )
+               OR EXISTS(
+                 SELECT FROM control.route r
+                 JOIN control.resource_route l USING(wid,kind,digest)
+                 JOIN control.account_route a ON a.wid=r.wid AND a.account_wid=r.target_wid
+                 WHERE r.wid=$1 AND r.kind=$2 AND r.digest=decode($3,'hex') AND r.target='W'
+                   AND (
+                     r.revoked_at IS NOT NULL
+                     OR a.state='disabled'
+                     OR EXISTS(
+                       SELECT FROM control.deleted_subjects d
+                       WHERE d.wid=a.wid AND d.issuer=a.issuer AND d.subject=a.subject
+                     )
+                     OR EXISTS(
+                       SELECT FROM control.identity i
+                       WHERE i.wid=a.wid AND i.issuer=a.issuer AND i.subject=a.subject
+                         AND i.revoked_at IS NOT NULL
+                     )
+                   )
+               )",
+        )
+        .bind(self.unified_wid()?)
+        .bind(kind)
+        .bind(digest_hex)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
     /// Inventory for disconnecting pre-cutover streams. Include even expired
     /// and revoked bindings: a socket might predate that change.
     pub async fn list_account_resource_digests(

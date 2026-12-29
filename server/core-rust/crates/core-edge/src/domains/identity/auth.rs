@@ -79,6 +79,18 @@ pub(super) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
     None
 }
 impl Gateway {
+    pub(crate) fn admit_return_account(&self, route: Option<AccountRoute>) -> Result<AccountRoute> {
+        let route = route.ok_or(CoreError::Forbidden)?;
+        unified::admit(route.state)?;
+        if route.issuer != self.provider.base {
+            return Err(CoreError::Forbidden);
+        }
+        self.bindings
+            .protection
+            .check(&route.account_wid.to_string())?;
+        Ok(route)
+    }
+
     pub async fn write(&self, call: &Call) -> Result<PgWrite> {
         let f = self.ctx.claim(&self.store, call).await?;
         self.store.write(&self.ctx, &f).await
@@ -384,6 +396,9 @@ impl http::RequestAuth for PublicAuth {
                 {
                     return Err(CoreError::Forbidden);
                 }
+                if g.is_unified() {
+                    return g.authorize_dictation(p, call).await;
+                }
             }
             let resolved = g
                 .resolve_token(credential(&p.headers)?, false, call)
@@ -514,16 +529,7 @@ impl GrantVerifier for InternalAuth {
             .return_key
             .verify(v.signed, e, dest, g.network.epoch, path)?;
         if let Some(wid) = account {
-            if service.is_some() {
-                return Err(CoreError::Forbidden);
-            }
-            let route = g
-                .read()
-                .await?
-                .account_route_by_wid(wid)
-                .await?
-                .ok_or(CoreError::Forbidden)?;
-            unified::admit(route.state)?;
+            g.admit_return_account(g.read().await?.account_return_route(wid).await?)?;
         }
         let salt = e.nonce.split_once('.').ok_or(CoreError::Busy)?.0;
         let tag = salt.split_once('~').map(|(_, t)| t);
@@ -550,7 +556,9 @@ impl GrantVerifier for InternalAuth {
             let principal = if let Some(role) = service {
                 // Consuming a nonce must never implicitly activate a cold
                 // edge for a read-only push check or registry lookup.
-                drop(g.read().await?);
+                if account.is_none() {
+                    drop(g.read().await?);
+                }
                 let peer = format!("{role}:{}", dest.wid);
                 if role == "push" {
                     caps.insert(peer.clone());
@@ -609,14 +617,28 @@ pub(super) async fn collector_owner(
 ) -> ResultResponse {
     check_service_body(&ctx, &input.raw)?;
     let g = state.service::<Arc<Gateway>>()?;
-    let primary = g.network.main().wid;
-    if ctx.principal() != &Principal::Callback(format!("collector:{primary}"))
-        || input.value != json!({"target":primary})
-    {
+    let target = service_target(&ctx, "collector")?;
+    if input.value != json!({"target":target}) {
         return Err(CoreError::Forbidden.into());
     }
     // The identity rows belong to G. Never use the W wid as a G SQL scope.
-    let binding = state.store()?.read(&ctx).await?.cli_stats_binding().await?;
+    let mut tx = state.store()?.read(&ctx).await?;
+    if g.network.unified {
+        let route = g.admit_return_account(tx.account_return_route(target).await?)?;
+        let provider = tx.provider().await?;
+        // The unified projection contains only the owner subject. Profile
+        // data belongs to W, never borrow the singleton owner's display name.
+        let owner =
+            (provider.connected && provider.base == route.issuer).then_some(CollectorOwner {
+                subject: route.subject,
+                display: None,
+            });
+        return Ok(reply(200, json!({"owner":owner})));
+    }
+    if target != g.network.primary {
+        return Err(CoreError::Forbidden.into());
+    }
+    let binding = tx.cli_stats_binding().await?;
     let owner = match binding {
         Some(b) if b.wid == ctx.wid() && b.workspace == "personal" && b.user == "local-owner" => {
             Some(CollectorOwner {

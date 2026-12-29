@@ -44,7 +44,7 @@ pub struct FrozenResource {
 }
 
 impl PgWrite {
-    async fn locked_account(&mut self, account: Uuid) -> Result<Option<AccountRoute>> {
+    pub(super) async fn locked_account(&mut self, account: Uuid) -> Result<Option<AccountRoute>> {
         sqlx::query(
             "SELECT * FROM control.account_route WHERE wid=$1 AND account_wid=$2 FOR UPDATE",
         )
@@ -174,6 +174,9 @@ impl PgWrite {
             return Err(CoreError::Conflict);
         }
         for sql in [
+            "DELETE FROM control.refresh_receipt r WHERE wid=$1 AND target_wid=$2
+                 AND EXISTS(SELECT FROM control.account_sessions s WHERE s.wid=r.wid AND s.account_wid=r.target_wid
+                   AND s.id=r.session_id AND s.token_hash=r.previous AND s.version=r.version)",
             "DELETE FROM control.route r WHERE wid=$1 AND target_wid=$2 AND target='W'
                 AND EXISTS(SELECT FROM control.resource_route l WHERE (l.wid,l.kind,l.digest)=(r.wid,r.kind,r.digest))",
             "DELETE FROM control.account_sessions WHERE wid=$1 AND account_wid=$2",

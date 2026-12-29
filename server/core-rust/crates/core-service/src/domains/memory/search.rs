@@ -1,6 +1,16 @@
 use super::*;
-use std::collections::BTreeMap;
-use tokio::time::{Instant, timeout_at};
+use std::{collections::BTreeMap, sync::OnceLock};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout_at},
+};
+
+const MAX_INFLIGHT_RECALL_USAGE: usize = 16;
+
+fn recall_usage_limiter() -> &'static Arc<Semaphore> {
+    static LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    LIMITER.get_or_init(|| Arc::new(Semaphore::new(MAX_INFLIGHT_RECALL_USAGE)))
+}
 
 pub struct Hit {
     pub row: Row,
@@ -395,8 +405,8 @@ impl Search<'_> {
         let clipped = String::from_utf16_lossy(&utf[utf.len().saturating_sub(2000)..]);
         let mut vector = None;
         let safe = validate_content("", q).is_ok();
-        if safe && self.providers.model().is_some() {
-            match timeout_at(
+        if safe && let Some((model, _)) = self.providers.model() {
+            let status = match timeout_at(
                 start + Duration::from_secs(2),
                 self.providers.embed(std::slice::from_ref(&clipped)),
             )
@@ -405,9 +415,14 @@ impl Search<'_> {
                 Ok(Ok(Some(mut vectors))) => {
                     vector = vectors.pop();
                     out.vector = vector.is_some();
+                    if out.vector { "succeeded" } else { "failed" }
                 }
-                _ => out.degraded.push("embedding"),
-            }
+                _ => {
+                    out.degraded.push("embedding");
+                    "failed"
+                }
+            };
+            self.record_recall_usage("embed", model, status);
         }
         let mut groups = vec![];
         let mut members = Vec::new();
@@ -487,7 +502,11 @@ impl Search<'_> {
         .await
         .map_err(|_| CoreError::Internal)?;
         let mut scores = None;
-        if safe && self.providers.ranked() && !out.hits.is_empty() && Instant::now() < deadline {
+        if safe
+            && let Some(model) = self.providers.rerank_model()
+            && !out.hits.is_empty()
+            && Instant::now() < deadline
+        {
             self.refresh(&mut out.hits, filter).await?;
             let docs: Vec<_> = out
                 .hits
@@ -501,19 +520,56 @@ impl Search<'_> {
                 })
                 .collect();
             if docs.iter().any(|s| !s.is_empty()) {
-                match timeout_at(deadline, self.providers.rerank(&clipped, &docs)).await {
-                    Ok(Ok(Some(v))) => {
-                        scores = Some(v);
-                        out.reranked = true;
-                    }
-                    _ => out.degraded.push("rerank"),
-                }
+                let status =
+                    match timeout_at(deadline, self.providers.rerank(&clipped, &docs)).await {
+                        Ok(Ok(Some(v))) => {
+                            scores = Some(v);
+                            out.reranked = true;
+                            "succeeded"
+                        }
+                        _ => {
+                            out.degraded.push("rerank");
+                            "failed"
+                        }
+                    };
+                self.record_recall_usage("rerank", model, status);
             }
         }
         complete(&mut out.hits, scores);
         self.refresh(&mut out.hits, filter).await?;
         out.hits.truncate(limit);
         Ok(out)
+    }
+
+    fn record_recall_usage(&self, purpose: &'static str, model: &str, status: &'static str) {
+        let Ok(permit) = recall_usage_limiter().clone().try_acquire_owned() else {
+            return;
+        };
+        let store = self.store.clone();
+        let ctx = self.ctx.clone();
+        let bot = self.reader.bot.to_owned();
+        let model = model.to_owned();
+        let at = now();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let call = core_domain::ports::Call {
+                deadline: Instant::now() + Duration::from_secs(2),
+                cancel: store.revoked(),
+            };
+            let Ok(fence) = ctx.claim(&store, &call).await else {
+                return;
+            };
+            let Ok(mut tx) = store.write(&ctx, &fence).await else {
+                return;
+            };
+            if tx
+                .record_recall_usage(OWNER, &bot, purpose, &model, status, at)
+                .await
+                .is_ok()
+            {
+                let _ = tx.commit().await;
+            }
+        });
     }
     pub async fn embed(&self, fence: &WriteFence, pool: Pool, limit: usize) -> Result<Value> {
         let prepared = self.prepare_embeddings(pool, limit).await?;

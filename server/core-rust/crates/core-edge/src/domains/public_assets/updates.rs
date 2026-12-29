@@ -169,6 +169,17 @@ impl Mirror {
             key: hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, secret),
         })
     }
+    /// Browser POSTs use the public regional endpoint even when the server
+    /// talks to OSS over an internal network.
+    pub(crate) fn direct_upload_origin(&self) -> Option<String> {
+        let endpoint = self
+            .origin
+            .strip_prefix(&format!("https://{}.", self.bucket))?;
+        matches_pattern(r"^oss-[a-z]{2}-[a-z0-9-]+\.aliyuncs\.com$", endpoint).then(|| {
+            self.origin
+                .replace("-internal.aliyuncs.com", ".aliyuncs.com")
+        })
+    }
     fn signature(&self, key: &str, date: &str) -> String {
         let material = format!("GET\n\n\n{date}\n/{}/{key}", self.bucket);
         STANDARD.encode(hmac::sign(&self.key, material.as_bytes()))

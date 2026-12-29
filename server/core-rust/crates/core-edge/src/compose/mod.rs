@@ -4,7 +4,7 @@ mod channels;
 mod deletion;
 #[cfg(any(unix, test))]
 mod probe_speech;
-mod speech;
+pub(crate) mod speech;
 mod unified;
 mod wecom;
 use crate::{
@@ -281,6 +281,38 @@ struct Checked {
     wecom_cutover: Option<crate::domains::wecom::Cutover>,
     primary_mode: Option<Box<dyn Fn() -> Result<core_domain::site::Mode> + Send + Sync>>,
 }
+// Release downloads may use OSS independently of attachment storage.
+struct OssConfig {
+    mirror: Option<Mirror>,
+    attachments: bool,
+}
+impl OssConfig {
+    fn from_env() -> Result<Self> {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        let endpoint = var("OSS_ENDPOINT");
+        let bucket = var("OSS_BUCKET");
+        let id = var("OSS_ACCESS_KEY_ID");
+        let secret = zeroize::Zeroizing::new(var("OSS_ACCESS_KEY_SECRET"));
+        let mirror =
+            if endpoint.is_empty() || bucket.is_empty() || id.is_empty() || secret.is_empty() {
+                None
+            } else {
+                Some(Mirror::new(&endpoint, &bucket, &id, secret.as_bytes())?)
+            };
+        Ok(Self {
+            mirror,
+            attachments: var("NEX_ATTACHMENT_STORAGE") == "oss",
+        })
+    }
+
+    fn upload_origin(&self) -> Option<String> {
+        self.mirror
+            .as_ref()
+            .filter(|_| self.attachments)?
+            .direct_upload_origin()
+    }
+}
+
 async fn compose_checked(
     store: PgStore,
     c: Checked,
@@ -324,6 +356,7 @@ async fn compose_checked(
     let verifier = deletion::open(&c.protection, c.cut_id)
         .inspect_err(|_| eprintln!("D02 cannot open protected deletion receipts"))?;
     let protection = ProtectionLog::pending(&c.protection, c.cut_id, c.wid, true)?;
+    let oss = OssConfig::from_env()?;
     let gateway = Arc::new(
         Gateway::new(
             store,
@@ -345,7 +378,7 @@ async fn compose_checked(
         } else {
             crate::domains::wecom::WecomReadiness::disabled()
         })
-        .ingress(local, trust_proxy, None)?,
+        .ingress(local, trust_proxy, oss.upload_origin().as_deref())?,
     );
     let speech = speech::gate(
         &c.origin,
@@ -363,29 +396,12 @@ async fn compose_checked(
         c.workspace_epoch,
         [&keys[0], &keys[1]],
     )?;
-    let var = |name: &str| std::env::var(name).unwrap_or_default();
-    let release = [
-        var("OSS_ENDPOINT"),
-        var("OSS_BUCKET"),
-        var("OSS_ACCESS_KEY_ID"),
-        var("OSS_ACCESS_KEY_SECRET"),
-    ];
-    let mirror = if release.iter().all(|s| !s.is_empty()) {
-        Some(Mirror::new(
-            &release[0],
-            &release[1],
-            &release[2],
-            release[3].as_bytes(),
-        )?)
-    } else {
-        None
-    };
     let assets = Assets::new(
         c.ui.as_deref(),
         &c.origin,
-        var("NEX_ATTACHMENT_STORAGE") == "oss",
+        oss.attachments,
         true,
-        Downloads::new(mirror)?,
+        Downloads::new(oss.mirror)?,
     )?;
     let internal = internal.with_service(assets.downloads.clone());
     let public = public
@@ -526,6 +542,33 @@ async fn serve_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_upload_only_allows_the_public_regional_bucket_when_enabled() {
+        for endpoint in [
+            "oss-cn-demo.aliyuncs.com",
+            "https://sample.oss-cn-demo-internal.aliyuncs.com/",
+        ] {
+            let mut config = OssConfig {
+                mirror: Some(Mirror::new(endpoint, "sample", "id", b"fixture").unwrap()),
+                attachments: false,
+            };
+            assert!(config.upload_origin().is_none());
+            config.attachments = true;
+            assert_eq!(
+                config.upload_origin().as_deref(),
+                Some("https://sample.oss-cn-demo.aliyuncs.com")
+            );
+        }
+        let config = OssConfig {
+            mirror: Some(
+                Mirror::new("oss-accelerate.aliyuncs.com", "sample", "id", b"fixture").unwrap(),
+            ),
+            attachments: true,
+        };
+        assert!(config.upload_origin().is_none());
+    }
+
     #[test]
     fn missing_gateway_names_the_service_before_serving() {
         let state = http::AppState::locked(CancellationToken::new());

@@ -10,6 +10,42 @@ pub const DELETE: &str = "attachment.delete";
 pub fn object_effect(kind: &str, key: &str) -> Result<EffectKey> {
     EffectKey::new(kind, &hash(key), "oss", 0)
 }
+impl PgWrite {
+    /// Pin the D08 attempt before leaving the transaction for an OSS read.
+    /// The image write and ToolReceipt must settle this exact attempt together.
+    pub async fn chat_image_attempt(
+        &mut self,
+        op: &core_domain::domains::runtime::Operation,
+    ) -> Result<Attempt> {
+        use core_domain::domains::runtime::TOOLS;
+        self.lock_workflow().await?;
+        let (key, attempt_id): (String, uuid::Uuid) = sqlx::query_as(
+            "SELECT o.effect_key,o.attempt_id FROM app.tool_calls c
+             JOIN app.outbox o ON (o.wid,o.effect_key,o.payload_ref)=(c.wid,c.effect_key,c.id)
+             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.task_id=$2 AND c.version=$3
+               AND c.argument_hash=$4 AND c.tool_name=$5 AND c.tool_name IN ('sticker.save','user.avatar')
+               AND c.status='executing' AND o.kind=$6 AND o.state='sending' AND o.claim_epoch=$7
+               AND o.attempt_id IS NOT NULL AND o.claim_until>clock_timestamp()",
+        )
+        .bind(&op.call_id)
+        .bind(&op.task)
+        .bind(op.version)
+        .bind(&op.hash)
+        .bind(&op.action)
+        .bind(TOOLS)
+        .bind(self.fence().epoch() as i64)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        .ok_or(CoreError::Forbidden)?;
+        Ok(Attempt {
+            key: EffectKey::from_stored(&key)?,
+            attempt_id,
+            kind: TOOLS.into(),
+            payload_ref: op.call_id.clone(),
+        })
+    }
+}
 impl<M: Send> PgTx<M> {
     pub async fn object_referenced(&mut self, key: &str) -> Result<bool> {
         let w = self.context().wid();

@@ -367,8 +367,10 @@ async fn an_inactive_store_cannot_be_treated_as_an_ordinary_login() {
 fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
     for registry in [JOBS, APPLE_JOBS, FINANCE_JOBS, BOTH_JOBS] {
         for name in [
+            "memory.health",
             "cli.translation",
             "cli.next_step",
+            "cli.supervision",
             "cli.fork",
             "cli.queue",
             "cli.attention",
@@ -385,7 +387,7 @@ fn cli_queue_is_registered_once_and_live_posts_have_no_placeholder() {
                 "{name}"
             );
         }
-        for unscheduled in ["cli.summary", "cli.supervision"] {
+        for unscheduled in ["cli.summary"] {
             assert_eq!(
                 registry
                     .iter()

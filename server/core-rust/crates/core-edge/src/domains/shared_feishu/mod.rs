@@ -7,7 +7,7 @@ use axum::{extract::State, http::HeaderMap, response::Response, routing::post};
 use core_domain::{
     CoreError,
     domains::{
-        identity::now,
+        identity::{Proof, now},
         shared_feishu::{Link, verify},
     },
     ports::Call,
@@ -15,6 +15,7 @@ use core_domain::{
 use core_store::WriteTx;
 use core_wire::{
     domains::shared_feishu::{Packet, REGISTER_SCAN, ScanRoute},
+    internal::{RouteEnvelope, RouteTarget, Target},
     public::LegacyResponse,
 };
 use serde_json::json;
@@ -31,8 +32,8 @@ pub const INTERNAL_ROUTES: &[Route] =
             .body_limit(8192),
     ];
 
-/// Only the primary W can issue a D19 scan. Store a digest and a short
-/// routing lifetime. The URL stays in W and is rechecked there on every GET.
+/// Store a digest and a short routing lifetime. The URL stays in the
+/// signing workspace and is rechecked there on every GET.
 async fn register_scan(
     State(state): State<AppState>,
     Required(call): Required<Call>,
@@ -45,16 +46,23 @@ async fn register_scan(
     let cfg = state.service::<Arc<Shared>>()?;
     let link = &cfg.link;
     let gateway = state.service::<Arc<Gateway>>()?;
-    if !gateway.accepts_scan(link.target, link.epoch) {
+    // A packet uses its own body-bound proof, not the service headers.
+    // Use the untrusted wid only to select the expected target for verify.
+    let target = if gateway.is_unified() {
+        let proof = Proof::decode(&packet.envelope, &packet.signature)?;
+        let env: RouteEnvelope =
+            serde_json::from_slice(proof.signed().raw).map_err(|_| CoreError::Unauthorized)?;
+        RouteTarget {
+            wid: env.wid,
+            target: Target::Workspace,
+        }
+    } else {
+        link.target
+    };
+    let (env, r) = verify::<ScanRoute>(&link.inbound, target, link.epoch, REGISTER_SCAN, &packet)?;
+    if !gateway.accepts_scan(target, env.cut_epoch) || env.request_id.is_nil() {
         return Err(CoreError::Forbidden.into());
     }
-    let (env, r) = verify::<ScanRoute>(
-        &link.inbound,
-        link.target,
-        link.epoch,
-        REGISTER_SCAN,
-        &packet,
-    )?;
     // Tolerate a small W/G clock difference without extending the
     // lifetime of the route beyond fifteen minutes on this gateway.
     let limit = now() + 900_000;
@@ -68,12 +76,15 @@ async fn register_scan(
         return Err(CoreError::Invalid.into());
     }
     let mut tx = gateway.write(&call).await?;
+    if gateway.is_unified() {
+        gateway.admit_return_account(tx.account_return_route(env.wid).await?)?;
+    }
     tx.consume_nonce(&env.nonce, env.deadline).await?;
     tx.register_resource(
         "feishu_scan",
         &r.digest,
         &core_store::domains::identity::Resource {
-            destination: link.target,
+            destination: target,
             version: 1,
             principal: "feishu_scan".into(),
         },

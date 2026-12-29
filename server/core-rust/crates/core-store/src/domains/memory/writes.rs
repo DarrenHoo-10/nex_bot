@@ -300,6 +300,29 @@ impl PgWrite {
         self.write_scoped_note(owner, action, data, cli, erasers, None)
             .await
     }
+    pub(in crate::domains) async fn external_note_write(
+        &mut self,
+        bot: &str,
+        create: bool,
+        data: &Value,
+    ) -> Result<Value> {
+        if !matches!(self.context().principal(), Principal::ExternalBot(id) if id == bot)
+            || data["sourceKind"] != "external_bot"
+            || data["sourceRef"] != format!("ext-bot:{bot}")
+        {
+            return Err(CoreError::Forbidden);
+        }
+        self.lock_workflow().await?;
+        self.write_scoped_note(
+            "local-owner",
+            if create { "create" } else { "update" },
+            data,
+            true,
+            None,
+            Some(&format!("bot:{bot}")),
+        )
+        .await
+    }
     pub async fn device_note_write(
         &mut self,
         action: &str,
@@ -373,6 +396,12 @@ impl PgWrite {
         } else {
             opt!(self,"SELECT to_jsonb(n)-'wid' FROM app.workspace_memories n WHERE id=$1 AND owner_user_id=$2 AND workspace_id='personal' AND (status='active' OR ($4 AND status='superseded')) AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='workspaceMemories') AND (NOT $3 OR scope<>'bot') FOR UPDATE",&key,owner,cli,cli && matches!(action,"delete"|"forget")).ok_or(error("记忆不存在或已删除"))?
         };
+        if !create
+            && matches!(self.context().principal(), Principal::ExternalBot(_))
+            && previous["sensitivity"] != "normal"
+        {
+            return Err(CoreError::Forbidden);
+        }
         let version = previous["version"].as_i64().unwrap_or(0);
         if !create
             && data

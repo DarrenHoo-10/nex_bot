@@ -104,7 +104,7 @@ impl Media<'_> {
         builder.body(body).map_err(|_| CoreError::Internal)
     }
 }
-fn compact(bytes: Vec<u8>) -> Result<Vec<u8>> {
+pub(crate) fn compact(bytes: Vec<u8>) -> Result<Vec<u8>> {
     let invalid = || bad("图片尺寸过大或格式无效");
     if bytes.len() > 32 * MB {
         return Err(invalid());
