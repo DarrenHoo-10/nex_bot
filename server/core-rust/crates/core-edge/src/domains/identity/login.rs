@@ -144,8 +144,8 @@ fn unique_query(uri: &Uri, key: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned());
     values.next().filter(|_| values.next().is_none())
 }
-fn selection(data: &Value, p: &PendingLogin) -> Result<Value> {
-    if cfg!(feature = "account-canary") {
+fn selection(data: &Value, p: &PendingLogin, unified: bool) -> Result<Value> {
+    if !unified && cfg!(feature = "account-canary") {
         return Err(CoreError::Forbidden);
     }
     let choice = p
@@ -176,7 +176,11 @@ impl Gateway {
         ip: Option<IpAddr>,
         call: &Call,
     ) -> Result<Value> {
-        let binding = core_domain::site::account::routed(token()?);
+        let binding = if self.network.unified {
+            token()?
+        } else {
+            core_domain::site::account::routed(token()?)
+        };
         let p = PendingLogin {
             configuration_valid: true,
             id: Uuid::new_v4().to_string(),
@@ -194,7 +198,9 @@ impl Gateway {
         };
         let mut tx = self.write(call).await?;
         if let Source::Previous(id) = source {
-            tx.lock_owner().await?;
+            if !self.network.unified {
+                tx.lock_owner().await?;
+            }
             tx.consume_login(&id).await?;
         }
         tx.open_login(&p, &self.vault, &hash(&limits::ip_key(ip)))
@@ -274,7 +280,11 @@ impl Gateway {
                 if self.provider.offers().await[name] != true {
                     return Err(error(503, "该登录方式暂未开放"));
                 }
-                let state = core_domain::site::account::routed(token()?);
+                let state = if self.network.unified {
+                    token()?
+                } else {
+                    core_domain::site::account::routed(token()?)
+                };
                 let verifier = token()?;
                 let redirect = format!("{}/api/auth/callback", client.origin);
                 secret.account = name.into();
@@ -355,7 +365,11 @@ impl Gateway {
                 info
             }
             _ => {
-                let account = text(&data["account"], 254)?;
+                let account = if self.network.unified && data["account"].is_null() {
+                    text(&data["email"], 254)?
+                } else {
+                    text(&data["account"], 254)?
+                };
                 if let Some(expected_email) = self.signup_email_sha256() {
                     if !email_matches_sha256(account, expected_email) {
                         return Err(CoreError::Forbidden);
@@ -377,7 +391,7 @@ impl Gateway {
         ip: Option<IpAddr>,
         call: &Call,
     ) -> Result<Response> {
-        if cfg!(feature = "account-canary") {
+        if !self.network.unified && cfg!(feature = "account-canary") {
             return Err(CoreError::Forbidden);
         }
         let expected = if p.secret.method.as_deref() == Some("sms") {
@@ -415,7 +429,7 @@ impl Gateway {
         verified: &Verified,
         call: &Call,
     ) -> Result<()> {
-        if !cfg!(feature = "account-canary") {
+        if self.network.unified || !cfg!(feature = "account-canary") {
             return Ok(());
         }
         let failure = if let Some(expected_email) = self.signup_email_sha256() {
@@ -891,6 +905,59 @@ impl Gateway {
             }
             None
         };
+        if self.network.unified {
+            let mut tx = self.write(call).await?;
+            let latest = tx.provider().await?;
+            if latest.base != cfg.base || latest.version != cfg.version || !latest.connected {
+                return Err(error(409, "登录事务已失效，请重新登录"));
+            }
+            let route = tx
+                .account_route_by_subject(&cfg.base, &u.subject)
+                .await?
+                .ok_or_else(|| error(409, "该账号暂未迁入新网关，请暂时使用邮箱密码登录"))?;
+            unified::admit(route.state)?;
+            let wid = route.account_wid;
+            self.bindings.protection.check(&wid.to_string())?;
+            request
+                .auth
+                .consume(&mut tx, &self.bindings.index_key)
+                .await?;
+            let token = core_domain::site::account::unified_session_token()?;
+            let digest = core_domain::site::account::unified_session_digest(&token)?;
+            let id = Uuid::new_v4().to_string();
+            let expires = u.expires_at.min(now() + MONTH);
+            tx.issue_account_session(
+                wid,
+                IssueAccountSession {
+                    issuer: &cfg.base,
+                    upstream: u,
+                    vault: &self.vault,
+                    session_id: &id,
+                    token_hash: &digest,
+                    workspace_id: "personal",
+                    user_id: "local-owner",
+                    external_identity_id: &u.subject,
+                    expires_at: expires,
+                    client: Some(AccountClient {
+                        name: request.name,
+                        last_seen_at: now(),
+                        client_instance_hash: request.instance,
+                    }),
+                },
+            )
+            .await?;
+            self.commit_login(tx, &digest).await?;
+            self.remember(&format!("{wid}:{digest}"), 1).await;
+            return Ok(Login {
+                needs_nickname: false,
+                token,
+                session_id: id,
+                expires_at: expires,
+                core_id: self.core_id.clone(),
+                protocol: "native-v1".into(),
+                version: 1,
+            });
+        }
         let primary = self.network.primary;
         let mut binding_signup: Option<&str> = None;
         let target = if let Some((expected_email, state)) = signup {
@@ -1297,7 +1364,7 @@ impl Gateway {
                     json!({"email":p.secret.account,"password":password(&data["password"])?}),
                 ),
                 "apple_id_token" => (APPLE, apple(&data, &p)?),
-                "account_choice" => (CHOICE, selection(&data, &p)?),
+                "account_choice" => (CHOICE, selection(&data, &p, self.network.unified)?),
                 "sms_otp" => (
                     SMS_LOGIN,
                     json!({"phone":p.secret.account,"code":pin(&data)?}),
@@ -1462,7 +1529,9 @@ impl Gateway {
         p.secret = self.vault.open(&secret)?;
         self.fault(15)?;
         let mut tx = self.write(call).await?;
-        tx.lock_owner().await?;
+        if !self.network.unified {
+            tx.lock_owner().await?;
+        }
         tx.hold_login(p, &self.vault).await?;
         tx.confirm_login_exchange(&effect, &p.id, route).await?;
         // Treat a lost COMMIT reply as uncertain. Check the exact exchange
@@ -1500,7 +1569,13 @@ impl Gateway {
         let mut app = binding && get("app").as_deref() == Some("1");
         let mut ok = false;
         if !binding
-            && let Some(state) = unique_query(uri, "state").filter(|s| valid_callback_state(s))
+            && let Some(state) = unique_query(uri, "state").filter(|s| {
+                if self.network.unified {
+                    word(s, 43, 43)
+                } else {
+                    valid_callback_state(s)
+                }
+            })
         {
             let key = hash(&state);
             let active = flight(&self.callbacks, &key).await;
@@ -1702,7 +1777,7 @@ mod canary_unit_tests {
                 }),
             },
         };
-        let register = selection(&json!({"choice":"register"}), &pending);
+        let register = selection(&json!({"choice":"register"}), &pending, false);
         if cfg!(feature = "account-canary") {
             assert_eq!(register, Err(CoreError::Forbidden));
         } else {

@@ -81,7 +81,9 @@ impl Backend {
         }
     }
 }
-async fn bounded_connect<T>(work: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+pub(super) async fn bounded_connect<T>(
+    work: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
     tokio::time::timeout(std::time::Duration::from_secs(3), work)
         .await
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
@@ -115,7 +117,9 @@ impl HttpBody for Forward {
         self.body.size_hint()
     }
 }
-async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+pub(super) async fn send<
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+>(
     stream: S,
     mut req: Request,
     permit: OwnedSemaphorePermit,
@@ -129,6 +133,7 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
     .map_err(|_| CoreError::Busy)?;
     let lifetime = req.extensions_mut().remove::<Lifetime>();
     let down = req.extensions_mut().remove::<hyper::upgrade::OnUpgrade>();
+    let passthrough = req.extensions_mut().remove::<passthrough::Relay>();
     let idle = lifetime.clone();
     let driver = Driver {
         task: tokio::spawn(async move {
@@ -147,7 +152,9 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
         .map_err(|_| CoreError::Busy)?;
     if response.status() == 101 {
         let downstream = down.ok_or(CoreError::Forbidden)?;
-        let watch = lifetime.ok_or(CoreError::Forbidden)?;
+        if lifetime.is_none() && passthrough.is_none() {
+            return Err(CoreError::Forbidden);
+        }
         if !is_ws(response.headers()) {
             return Err(CoreError::Forbidden);
         }
@@ -156,7 +163,11 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
             .await
             .map_err(|_| CoreError::Busy)?;
         let (mut parts, _) = response.into_parts();
-        strip(&mut parts.headers);
+        if passthrough.is_some() {
+            strip_hop(&mut parts.headers);
+        } else {
+            strip(&mut parts.headers);
+        }
         ws_headers(&mut parts.headers);
         tokio::spawn(async move {
             let _hold = driver;
@@ -171,12 +182,20 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + '
                     _=tokio::io::copy(&mut backend_in,&mut client_out)=>{},
                 }
             };
-            tokio::select! {_=watch.expired()=>{},_=relay=>{}}
+            if let Some(watch) = lifetime {
+                tokio::select! {_=watch.expired()=>{},_=relay=>{}}
+            } else if let Some(watch) = passthrough {
+                tokio::select! {_=watch.cancelled()=>{},_=relay=>{}}
+            }
         });
         return Ok(Response::from_parts(parts, Body::empty()));
     }
     let (mut parts, body) = response.into_parts();
-    strip(&mut parts.headers);
+    if passthrough.is_some() {
+        strip_hop(&mut parts.headers);
+    } else {
+        strip(&mut parts.headers);
+    }
     if parts
         .headers
         .get("content-type")
@@ -204,11 +223,11 @@ pub(super) fn is_ws(h: &HeaderMap) -> bool {
             .flat_map(|v| v.split(','))
             .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
 }
-fn ws_headers(h: &mut HeaderMap) {
+pub(super) fn ws_headers(h: &mut HeaderMap) {
     h.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     h.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
 }
-fn strip(h: &mut HeaderMap) {
+pub(super) fn strip_hop(h: &mut HeaderMap) {
     let hop = h
         .get_all(header::CONNECTION)
         .iter()
@@ -241,6 +260,13 @@ fn strip(h: &mut HeaderMap) {
         "trailer",
         "transfer-encoding",
         "upgrade",
+    ] {
+        h.remove(n);
+    }
+}
+fn strip(h: &mut HeaderMap) {
+    strip_hop(h);
+    for n in [
         "x-request-id",
         "native-bearer",
         "x-native-bearer",
@@ -366,6 +392,7 @@ pub struct Network {
     pub node: Backend,
     pub return_key: Key,
     templates: Templates,
+    pub(super) unified: bool,
     primary_mode: Option<Box<dyn Fn() -> Result<core_domain::site::Mode> + Send + Sync>>,
 }
 impl Network {
@@ -403,6 +430,7 @@ impl Network {
             node,
             return_key,
             templates,
+            unified: false,
             primary_mode: None,
         })
     }
@@ -474,8 +502,10 @@ impl Network {
         let template = self.templates.resolve(&parts.method, path);
 
         let backend = match target.target {
-            Target::Workspace if target.wid == self.primary => self.primary_service()?,
-            Target::Legacy if self.is_legacy(target.wid) => &self.node,
+            Target::Workspace if self.unified || target.wid == self.primary => {
+                self.primary_service()?
+            }
+            Target::Legacy if !self.unified && self.is_legacy(target.wid) => &self.node,
             _ => return Err(CoreError::Forbidden),
         };
         let session = match check {

@@ -82,7 +82,7 @@ fn valid_forward_routed_43(value: &str, mode: &core_domain::site::account::Route
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
 }
-fn classify_for_mode(
+pub(super) fn classify_for_mode(
     r: &Request,
     mode: &core_domain::site::account::RouteMode,
 ) -> Result<Option<(&'static str, String)>> {
@@ -231,14 +231,12 @@ impl Lifetime {
                     Check::Session { session, digest } => {
                         self.gateway.bindings.protection.check(digest)?;
                         if self.destination.target == Target::Workspace {
-                            let live = self
-                                .gateway
-                                .read()
-                                .await?
-                                .primary(None, Some(session))
-                                .await?
-                                .ok_or(CoreError::Unauthorized)?;
-                            self.gateway.verify_user(live, false, &call).await?;
+                            let account =
+                                self.gateway.network.unified.then_some(self.destination.wid);
+                            let live = self.gateway.live_session(account, session).await?;
+                            self.gateway
+                                .verify_scoped(account, live, false, &call)
+                                .await?;
                         } else {
                             let bytes = unhex(digest)?;
                             let live = self
@@ -373,6 +371,19 @@ impl Gateway {
         Ok(hash(value))
     }
     pub(super) async fn lookup_resource(&self, kind: &str, digest: &str) -> Result<Resource> {
+        if self.network.unified {
+            let resolved = self
+                .read()
+                .await?
+                .lookup_account_resource(kind, digest)
+                .await?
+                .ok_or(CoreError::Unauthorized)?;
+            unified::admit(resolved.state)?;
+            self.bindings
+                .protection
+                .check(&resolved.account_wid.to_string())?;
+            return Ok(resolved.resource);
+        }
         let r = self.read().await?.resource_route(kind, digest).await?;
         let d = r.destination;
         if d.target == Target::Legacy {
@@ -383,7 +394,11 @@ impl Gateway {
         self.bindings.protection.check(&d.wid.to_string())?;
         Ok(r)
     }
-    pub(super) async fn resource_principal(&self, nonce: &str) -> Result<Principal> {
+    pub(super) async fn resource_principal(
+        &self,
+        dest: RouteTarget,
+        nonce: &str,
+    ) -> Result<Principal> {
         let salt = nonce.split_once('.').ok_or(CoreError::Unauthorized)?.0;
         let mut fields = salt.split('~').skip(1);
         let kind = fields.next().ok_or(CoreError::Unauthorized)?;
@@ -396,7 +411,7 @@ impl Gateway {
             return Err(CoreError::Unauthorized);
         }
         let r = self.lookup_resource(kind, digest).await?;
-        if r.destination != self.network.main() || r.version != version {
+        if r.destination != dest || r.version != version {
             return Err(CoreError::Unauthorized);
         }
         Ok(match kind {
@@ -412,6 +427,9 @@ impl Gateway {
         id: Uuid,
         call: &Call,
     ) -> ResultResponse {
+        if self.network.unified {
+            return self.route_account(state, req, id, call).await;
+        }
         if let Ok(token) = auth::selected(req.headers()) {
             auth::reject_stock(token)?;
         }

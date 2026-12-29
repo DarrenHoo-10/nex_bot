@@ -126,12 +126,43 @@ impl Gateway {
             *v == version && (0..60_000).contains(&(now() - t)) && m.elapsed().as_secs() < 60
         })
     }
+    pub(super) async fn live_session(
+        &self,
+        account: Option<Uuid>,
+        session: &Session,
+    ) -> Result<Active> {
+        let mut tx = self.read().await?;
+        if let Some(wid) = account {
+            let live = tx
+                .lookup_account_session_by_id(wid, session)
+                .await?
+                .ok_or(CoreError::Unauthorized)?;
+            unified::admit(live.state)?;
+            return Ok(live.active);
+        }
+        tx.primary(None, Some(session))
+            .await?
+            .ok_or(CoreError::Unauthorized)
+    }
     pub(super) async fn verify_user(
         &self,
         s: Active,
         fresh: bool,
         call: &Call,
     ) -> Result<Resolved> {
+        self.verify_scoped(None, s, fresh, call).await
+    }
+
+    pub(super) async fn verify_scoped(
+        &self,
+        account: Option<Uuid>,
+        s: Active,
+        fresh: bool,
+        call: &Call,
+    ) -> Result<Resolved> {
+        let scope = account.map(|wid| format!("{wid}:{}", s.digest));
+        let cache_id = scope.as_deref().unwrap_or(&s.session.id);
+        self.bindings.protection.check(&s.digest)?;
         if s.issuer != self.provider.base {
             return Err(CoreError::Busy);
         }
@@ -145,14 +176,14 @@ impl Gateway {
         let id = &s.session.id;
         // Only the remote check is cached. The database predicate, including
         // revocation, is mandatory on every request and again at W admission.
-        let cached = !fresh && self.cached(id, s.session.version).await;
+        let cached = !fresh && self.cached(cache_id, s.session.version).await;
         let mut seen = s.name.as_ref().is_some_and(|s| !s.is_empty())
             && s.last_seen.is_some_and(|t| t < now() - 60_000);
         if !cached {
-            let key = format!("{}:{}", id, s.session.version);
+            let key = format!("{}:{}", cache_id, s.session.version);
             let cell = flight(&self.checking, &key).await;
             cell.get_or_init(|| async {
-                if !fresh && self.cached(id, s.session.version).await {
+                if !fresh && self.cached(cache_id, s.session.version).await {
                     return Ok(());
                 }
                 let verified = self.provider.status(&upstream).await;
@@ -160,8 +191,14 @@ impl Gateway {
                     Ok(u) if u.subject == upstream.subject => u,
                     Err(CoreError::Identity { status: 401, .. }) => {
                         let mut tx = self.write(call).await?;
-                        tx.lock_owner().await?;
-                        if tx.primary(None, Some(&s.session)).await?.is_some() {
+                        if account.is_none() {
+                            tx.lock_owner().await?;
+                        }
+                        if let Some(wid) = account {
+                            tx.revoke_account_session(wid, id, false, &self.vault)
+                                .await?;
+                            self.protected_commit(tx).await?;
+                        } else if tx.primary(None, Some(&s.session)).await?.is_some() {
                             tx.revoke_session(id, false, None, &self.vault).await?;
                             self.protected_commit(tx).await?;
                         }
@@ -170,12 +207,21 @@ impl Gateway {
                     _ => return Err(CoreError::Busy),
                 };
                 let mut tx = self.write(call).await?;
-                tx.checked_session(&s.session, user.is_internal).await?;
+                if let Some(wid) = account {
+                    tx.mark_account_session_checked(wid, &s.session, user.is_internal)
+                        .await?;
+                } else {
+                    tx.checked_session(&s.session, user.is_internal).await?;
+                }
                 if seen {
-                    tx.seen(id).await?;
+                    if let Some(wid) = account {
+                        tx.touch_account_session_seen(wid, id).await?;
+                    } else {
+                        tx.seen(id).await?;
+                    }
                 }
                 tx.commit().await?;
-                self.remember(id, s.session.version).await;
+                self.remember(cache_id, s.session.version).await;
                 Ok(())
             })
             .await
@@ -184,16 +230,15 @@ impl Gateway {
         }
         if seen {
             let mut tx = self.write(call).await?;
-            tx.seen(id).await?;
+            if let Some(wid) = account {
+                tx.touch_account_session_seen(wid, id).await?;
+            } else {
+                tx.seen(id).await?;
+            }
             tx.commit().await?;
         }
         if !cached || seen {
-            let live = self
-                .read()
-                .await?
-                .primary(None, Some(&s.session))
-                .await?
-                .ok_or(CoreError::Unauthorized)?;
+            let live = self.live_session(account, &s.session).await?;
             self.bindings.protection.check(&live.digest)?;
             return Ok(Resolved::Main(live, Box::new(upstream)));
         }
@@ -219,6 +264,22 @@ impl Directory for Gateway {
                 .destination);
         }
         self.bindings.protection.check(&hex(&c.digest))?;
+        if self.network.unified {
+            let resolved = self
+                .read()
+                .await?
+                .lookup_account_session_by_digest(&hex(&c.digest))
+                .await?
+                .ok_or(CoreError::Unauthorized)?;
+            unified::admit(resolved.state)?;
+            self.bindings
+                .protection
+                .check(&resolved.account_wid.to_string())?;
+            return Ok(RouteTarget {
+                wid: resolved.account_wid,
+                target: Target::Workspace,
+            });
+        }
         match self.lookup_session(&c.digest, call).await? {
             (Some(_), None) => Ok(self.network.main()),
             (None, Some(l)) => {
@@ -442,12 +503,28 @@ impl GrantVerifier for InternalAuth {
     async fn verify(&self, v: Verification<'_>, call: &Call) -> Result<Grant> {
         let g = &self.0;
         let e = v.envelope;
-        let dest = g.network.main();
+        let account = g.network.unified.then_some(e.wid);
+        let dest = RouteTarget {
+            wid: account.unwrap_or(g.network.primary),
+            target: Target::Workspace,
+        };
         let path = e.route.strip_prefix("POST ").ok_or(CoreError::Busy)?;
         let service = edge_service(path)?;
         g.network
             .return_key
             .verify(v.signed, e, dest, g.network.epoch, path)?;
+        if let Some(wid) = account {
+            if service.is_some() {
+                return Err(CoreError::Forbidden);
+            }
+            let route = g
+                .read()
+                .await?
+                .account_route_by_wid(wid)
+                .await?
+                .ok_or(CoreError::Forbidden)?;
+            unified::admit(route.state)?;
+        }
         let salt = e.nonce.split_once('.').ok_or(CoreError::Busy)?.0;
         let tag = salt.split_once('~').map(|(_, t)| t);
         let mut caps = BTreeSet::new();
@@ -485,7 +562,7 @@ impl GrantVerifier for InternalAuth {
                 let body = body_digest(tag, "changes")?;
                 Principal::Callback(format!("identity.changes:{body}"))
             } else {
-                g.resource_principal(&e.nonce).await?
+                g.resource_principal(dest, &e.nonce).await?
             };
             let mut tx = g.write(call).await?;
             tx.consume_nonce(&e.nonce, e.deadline).await?;
@@ -499,12 +576,13 @@ impl GrantVerifier for InternalAuth {
         // An obsolete version must not burn the nonce for a valid proof.
         // Validate locally first. Only one caller may pass the subsequent
         // atomic insert and contact the provider.
-        let live = g
-            .read()
-            .await?
-            .primary(None, Some(&session))
-            .await?
-            .ok_or_else(expired)?;
+        let live = g.live_session(account, &session).await.map_err(|e| {
+            if e == CoreError::Unauthorized {
+                expired()
+            } else {
+                e
+            }
+        })?;
         g.bindings
             .protection
             .check(&live.digest)
@@ -512,7 +590,7 @@ impl GrantVerifier for InternalAuth {
         let mut tx = g.write(call).await?;
         tx.consume_nonce(&e.nonce, e.deadline).await?;
         tx.commit().await?;
-        g.verify_user(live, false, call)
+        g.verify_scoped(account, live, false, call)
             .await
             .map_err(confirmed_failure)?;
         Ok(v.grant(
@@ -559,13 +637,14 @@ pub(super) async fn check(
     Ok(match ctx.principal() {
         Principal::User(owner) => {
             let s = ctx.session().ok_or(CoreError::Busy)?;
-            let f = app
-                .service::<Arc<Gateway>>()?
-                .read()
-                .await?
-                .session_facts(&s.id)
-                .await?
-                .ok_or(CoreError::Busy)?;
+            let gateway = app.service::<Arc<Gateway>>()?;
+            let mut tx = gateway.read().await?;
+            let f = if gateway.network.unified {
+                tx.account_session_facts(ctx.wid(), s).await?
+            } else {
+                tx.session_facts(&s.id).await?
+            }
+            .ok_or(CoreError::Busy)?;
             if f.version as u64 != s.version || f.revoked.is_some() || f.expires <= now() {
                 return Err(CoreError::Busy.into());
             }

@@ -85,6 +85,119 @@ impl Gateway {
         }
         Ok(reply(200, out))
     }
+    pub(super) async fn account_logout(
+        &self,
+        wid: Uuid,
+        caller: &Session,
+        id: &str,
+        client_only: bool,
+        call: &Call,
+    ) -> Result<Response> {
+        let mut tx = self.write(call).await?;
+        let live = tx
+            .lookup_account_session_by_id(wid, caller)
+            .await?
+            .ok_or(CoreError::Unauthorized)?;
+        unified::admit(live.state)?;
+        tx.revoke_account_session(wid, id, client_only, &self.vault)
+            .await?;
+        self.protected_commit(tx).await?;
+        let r = reply(200, json!({"ok":true}));
+        if client_only {
+            Ok(r)
+        } else {
+            set_cookie(r, CLEAR)
+        }
+    }
+
+    pub(super) async fn account_request(
+        &self,
+        state: http::AppState,
+        wid: Uuid,
+        s: Active,
+        u: &Upstream,
+        req: Request,
+        call: &Call,
+    ) -> ResultResponse {
+        let origin = req
+            .extensions()
+            .get::<crate::domains::public_assets::RequestOrigin>()
+            .map_or(&self.origin, |v| &v.0)
+            .clone();
+        let post = req.method() == "POST";
+        let get = req.method() == "GET";
+        let path = req.uri().path();
+        Ok(match path {
+            "/api/auth/status" | "/api/session" if get => {
+                let p = self.configuration().await?;
+                reply(
+                    200,
+                    json!({"authenticated":true,"sessionId":s.session.id,"expiresAt":s.expires,
+                    "mode":"connected","loginRequired":true,"initialized":true,"version":1,"coreId":self.core_id,
+                    "canInitialize":false,"provider":{"type":"nex-user","name":p.name,"baseUrl":p.base},
+                    "account":{"displayName":u.display_name,"nickname":u.display_name,"protocol":"native-v1","deviceName":s.name}}),
+                )
+            }
+            "/api/session" if post => {
+                let data = LegacyJson::<Value>::from_request(req, &state).await?;
+                let token = data.value["token"]
+                    .as_str()
+                    .ok_or(CoreError::Unauthorized)?;
+                if hash(token) != s.digest {
+                    return Err(CoreError::Unauthorized.into());
+                }
+                self.cookie(
+                    reply(
+                        200,
+                        json!({"authenticated":true,"protocol":"native-v1","sessionId":s.session.id,
+                    "coreId":self.core_id,"expiresAt":s.expires}),
+                    ),
+                    token,
+                    s.expires,
+                    &origin,
+                )?
+            }
+            "/api/clients" | "/api/auth/sessions" | "/api/auth/sessions/list" if get => {
+                let clients = self.read().await?.account_clients(wid).await?;
+                let devices = self
+                    .account_devices(wid)?
+                    .list(&clients, &s.session.id, call)
+                    .await?;
+                reply(
+                    200,
+                    json!({"sessions":clients,"currentSessionId":s.session.id,"maxSessions":10,"devices":devices}),
+                )
+            }
+            "/api/clients/revoke" | "/api/auth/sessions/revoke" if post => {
+                let data = LegacyJson::<Value>::from_request(req, &state).await?;
+                self.account_logout(
+                    wid,
+                    &s.session,
+                    text(&data.value["sessionId"], 100)?,
+                    true,
+                    call,
+                )
+                .await?
+            }
+            "/api/auth/refresh" if post => {
+                // T1 has no account-scoped rotation receipt. Never put a
+                // multi-account credential into the singleton receipt journal.
+                self.logged_in(
+                    Login {
+                        token: auth::credential(req.headers())?.into(),
+                        session_id: s.session.id,
+                        expires_at: s.expires,
+                        protocol: "native-v1".into(),
+                        core_id: self.core_id.clone(),
+                        version: 1,
+                        needs_nickname: false,
+                    },
+                    &origin,
+                )?
+            }
+            _ => return Err(CoreError::NotFound.into()),
+        })
+    }
     async fn revoke(
         &self,
         caller: &Session,
@@ -564,10 +677,19 @@ impl Gateway {
         if data["autoLogin"] != true {
             return Ok(reply(201, json!({"status":"registered"})));
         }
-        if let Ok(login) = self
+        let result = self
             .auto_login(data, &mail, password, config.version, client, call)
-            .await
+            .await;
+        if self.network.unified
+            && let Err(
+                e @ (CoreError::Identity { status: 409, .. }
+                | CoreError::Forbidden
+                | CoreError::Busy),
+            ) = result
         {
+            return Err(e);
+        }
+        if let Ok(login) = result {
             let mut response = json!(login);
             response["status"] = json!("registered");
             if login.needs_nickname {
@@ -616,7 +738,10 @@ pub(super) async fn handle(
     let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
     let ip = peer.ip;
     let path = req.uri().path().to_string();
-    let path = path.as_str();
+    let path = match path.as_str() {
+        "/api/auth/verify" | "/api/auth/continue" if g.network.unified => "/api/auth/respond",
+        path => path,
+    };
     let origin = req
         .extensions()
         .get::<crate::domains::public_assets::RequestOrigin>()
@@ -632,7 +757,8 @@ pub(super) async fn handle(
         auth::reject_stock(token)?;
     }
     let mut bootstrap = None;
-    if g.signup_email_sha256().is_none()
+    if !g.network.unified
+        && g.signup_email_sha256().is_none()
         && !g.is_forward_migrated()
         && peer.loopback
         && matches!(

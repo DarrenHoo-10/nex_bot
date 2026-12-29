@@ -246,14 +246,12 @@ pub struct ForwardWorkspaceConfig<'a> {
     pub has_shared_feishu: bool,
 }
 
-fn validate_forward_workspace_inner(
-    canary: bool,
+fn validate_forward_workspace_fields(
     workspace_key: &str,
     cfg: &ForwardWorkspaceConfig<'_>,
-    get: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
-    validate_forward_env(canary, workspace_key, &get)?;
-    if !endpoint(cfg.addr)
+    if !core_domain::site::account::valid_workspace_key(workspace_key)
+        || !endpoint(cfg.addr)
         || !endpoint(cfg.edge_internal)
         || cfg.addr == cfg.edge_internal
         || is_reserved_non_forward_port(cfg.addr.port())
@@ -280,6 +278,16 @@ fn validate_forward_workspace_inner(
     Ok(())
 }
 
+fn validate_forward_workspace_inner(
+    canary: bool,
+    workspace_key: &str,
+    cfg: &ForwardWorkspaceConfig<'_>,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    validate_forward_env(canary, workspace_key, &get)?;
+    validate_forward_workspace_fields(workspace_key, cfg)
+}
+
 pub fn validate_forward_workspace(
     workspace_key: &str,
     cfg: &ForwardWorkspaceConfig<'_>,
@@ -290,6 +298,15 @@ pub fn validate_forward_workspace(
         cfg,
         |name| std::env::var(name).ok(),
     )
+}
+
+/// Multi-workspace host runs in unified Plain mode without a single-account
+/// CORE_FORWARD_WORKSPACE_KEY env var, while keeping every forward safety check.
+pub(super) fn validate_unified_workspace(
+    workspace_key: &str,
+    cfg: &ForwardWorkspaceConfig<'_>,
+) -> Result<()> {
+    validate_forward_workspace_fields(workspace_key, cfg)
 }
 
 fn canary_database_name(db: &str, strict_hex: bool) -> bool {
@@ -410,7 +427,7 @@ fn no_parent_dir(path: &Path) -> bool {
             .any(|component| matches!(component, Component::ParentDir))
 }
 
-fn check_private_entry(path: &Path, expect_dir: bool) -> Result<()> {
+pub(super) fn check_private_entry(path: &Path, expect_dir: bool) -> Result<()> {
     let meta = path.symlink_metadata().map_err(|_| CoreError::Invalid)?;
     if meta.file_type().is_symlink()
         || (expect_dir && !meta.is_dir())
@@ -677,9 +694,40 @@ async fn check_forward_role(
 }
 
 pub async fn connect(variable: &'static str, permit: Permit, process: Process) -> Result<PgStore> {
-    use core_domain::site::account::RouteMode;
     let mode = core_domain::site::account::route_mode()?;
     let raw = Zeroizing::new(std::env::var(variable).map_err(|_| CoreError::Invalid)?);
+    connect_scoped(raw, permit, process, mode).await
+}
+
+pub(super) async fn connect_unified_workspace(
+    raw: Zeroizing<String>,
+    permit: Permit,
+    workspace_key: &str,
+) -> Result<PgStore> {
+    let pg_env = std::env::vars_os().any(|(name, _)| {
+        name.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("PG")
+    });
+    validate_forward_url(&raw, pg_env, permit.cut_id, Process::Workspace)?;
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect(&raw)
+        .await
+        .map_err(|_| CoreError::Busy)?;
+    check_forward_role(&pool, &permit, Process::Workspace, workspace_key).await?;
+    pool.close().await;
+    PgStore::connect(&raw, pool_size(Process::Workspace, None), permit).await
+}
+
+pub(super) async fn connect_scoped(
+    raw: Zeroizing<String>,
+    permit: Permit,
+    process: Process,
+    mode: core_domain::site::account::RouteMode,
+) -> Result<PgStore> {
+    use core_domain::site::account::RouteMode;
     let pg_env = std::env::vars_os().any(|(name, _)| {
         name.to_string_lossy()
             .to_ascii_uppercase()
@@ -736,8 +784,7 @@ pub async fn connect(variable: &'static str, permit: Permit, process: Process) -
     }
 }
 
-/// Open once and check the exact file descriptor supplying both uses.
-pub fn key(path: &Path) -> Result<(Key, Zeroizing<[u8; 32]>)> {
+pub(super) fn open_private(path: &Path) -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -750,9 +797,9 @@ pub fn key(path: &Path) -> Result<(Key, Zeroizing<[u8; 32]>)> {
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    let mut f = options.open(path).map_err(|_| CoreError::Invalid)?;
+    let f = options.open(path).map_err(|_| CoreError::Invalid)?;
     let meta = f.metadata().map_err(|_| CoreError::Invalid)?;
-    if !meta.is_file() || meta.is_symlink() || meta.len() != 32 {
+    if !meta.is_file() || meta.is_symlink() {
         return Err(CoreError::Invalid);
     }
     #[cfg(unix)]
@@ -761,6 +808,15 @@ pub fn key(path: &Path) -> Result<(Key, Zeroizing<[u8; 32]>)> {
         if meta.permissions().mode() & 0o077 != 0 {
             return Err(CoreError::Invalid);
         }
+    }
+    Ok(f)
+}
+
+/// Open once and check the exact file descriptor supplying both uses.
+pub fn key(path: &Path) -> Result<(Key, Zeroizing<[u8; 32]>)> {
+    let mut f = open_private(path)?;
+    if f.metadata().map_err(|_| CoreError::Invalid)?.len() != 32 {
+        return Err(CoreError::Invalid);
     }
     let mut bytes = Zeroizing::new([0u8; 32]);
     f.read_exact(&mut *bytes).map_err(|_| CoreError::Invalid)?;
