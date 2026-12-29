@@ -1,6 +1,7 @@
 //! Select ownership before applying G's per-route body limits or rewriting
 //! headers. Only an explicit directory miss is eligible for Node.
 use super::*;
+use crate::domains::public_assets;
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -54,9 +55,19 @@ struct Destination {
     refresh: Option<Arc<Receipt>>,
 }
 enum Decision {
-    Node,
     Login,
     Workspace(Destination),
+    Fallback(Miss),
+}
+
+// During migration these requests belong to Node. Once the directory is
+// authoritative, let the local handler render its normal response instead.
+#[derive(Clone)]
+enum Miss {
+    Local,
+    Session,
+    Resource(&'static str),
+    Invalid(CoreError),
 }
 
 pub(crate) fn router(g: Arc<Gateway>, state: http::AppState) -> Router {
@@ -94,8 +105,35 @@ pub(crate) fn router(g: Arc<Gateway>, state: http::AppState) -> Router {
         ],
         &state,
     );
-    let app = http::with_request_ids(security::layer(app, &state));
-    app.layer(middleware::from_fn_with_state((g, state), dispatch))
+    let secure = |app| http::with_request_ids(security::layer(app, &state));
+    let standalone = g.passthrough.is_none();
+    let native = standalone
+        || state
+            .optional_service::<public_assets::Assets>()
+            .is_some_and(|a| a.root.is_some());
+    let select = middleware::from_fn_with_state((g, state.clone()), dispatch);
+    if !native {
+        return secure(app).layer(select);
+    }
+
+    // Match public endpoints before the account wildcard, and files only
+    // after it. Neither a public 404 nor an asset read consults the directory.
+    let public = http::routes(&[public_assets::ROUTES], &state)
+        .method_not_allowed_fallback(http::missing)
+        .route("/internal", any(http::missing))
+        .route("/internal/", any(http::missing))
+        .route("/internal/{*path}", any(http::missing));
+    let files = http::routes(&[public_assets::STATIC_ROUTES], &state);
+    let app = app
+        .route("/api", any(http::missing))
+        .route("/api/", any(http::missing));
+    // Only a transparent relay needs the original, unmodified headers.
+    let accounts = if standalone {
+        secure(app.layer(select))
+    } else {
+        secure(app).layer(select)
+    };
+    secure(public).fallback_service(accounts.fallback_service(secure(files)))
 }
 
 async fn dispatch(
@@ -103,27 +141,42 @@ async fn dispatch(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let Some(node) = &g.passthrough else {
-        return http::errors::api(CoreError::Busy);
-    };
-    let relay = node.prepare(&req, &state.shutdown);
-    let selected = tokio::time::timeout(Duration::from_secs(30), g.select_account(&mut req)).await;
-    let mut response = match selected {
-        Ok(Ok(Decision::Node)) => {
+    let relay = g
+        .passthrough
+        .as_ref()
+        .map(|node| (node, node.prepare(&req, &state.shutdown)));
+    let selected = tokio::time::timeout(Duration::from_secs(30), g.select_account(&mut req))
+        .await
+        .unwrap_or(Err(CoreError::Timeout));
+    let mut response = match (selected, relay) {
+        (Ok(Decision::Fallback(_)), Some((node, relay))) => {
             return node
                 .forward(req, relay, &state)
                 .await
                 .unwrap_or_else(http::errors::api);
         }
-        Ok(Ok(decision)) => {
+        (Ok(Decision::Fallback(Miss::Session)) | Err(CoreError::Unauthorized), None) => {
+            if is_status(&req) {
+                req.extensions_mut().insert(Miss::Session);
+                next.run(req).await
+            } else {
+                http::errors::api(CoreError::Unauthorized)
+            }
+        }
+        (Ok(decision), relay) => {
             drop(relay);
-            if let Decision::Workspace(dest) = decision {
-                req.extensions_mut().insert(dest);
+            match decision {
+                Decision::Workspace(dest) => {
+                    req.extensions_mut().insert(dest);
+                }
+                Decision::Fallback(miss) => {
+                    req.extensions_mut().insert(miss);
+                }
+                Decision::Login => {}
             }
             next.run(req).await
         }
-        Ok(Err(e)) => http::errors::api(e),
-        Err(_) => http::errors::api(CoreError::Timeout),
+        (Err(e), _) => http::errors::api(e),
     };
     if response.status() == 503 {
         response
@@ -132,6 +185,10 @@ async fn dispatch(
             .or_insert(HeaderValue::from_static("3"));
     }
     response
+}
+
+fn is_status(req: &Request) -> bool {
+    req.method() == Method::GET && req.uri().path() == "/api/auth/status"
 }
 
 async fn inspect(req: &mut Request) -> Result<Value> {
@@ -362,7 +419,10 @@ impl Gateway {
     pub(crate) fn is_unified(&self) -> bool {
         self.network.unified
     }
-    pub fn with_passthrough(mut self, backend: PassthroughBackend) -> Result<Self> {
+    pub fn with_passthrough(self, backend: PassthroughBackend) -> Result<Self> {
+        self.with_unified(Some(backend))
+    }
+    pub(crate) fn with_unified(mut self, backend: Option<PassthroughBackend>) -> Result<Self> {
         if self.store.is_forward_migrated()
             || self.store.signup_email_sha256().is_some()
             || !self.network.legacy.is_empty()
@@ -370,7 +430,7 @@ impl Gateway {
             return Err(CoreError::Forbidden);
         }
         self.network.unified = true;
-        self.passthrough = Some(backend);
+        self.passthrough = backend;
         Ok(self)
     }
     async fn select_account(&self, req: &mut Request) -> Result<Decision> {
@@ -395,7 +455,7 @@ impl Gateway {
                 if path != "/api/auth/start" {
                     let id = data["transactionId"].as_str().unwrap_or_default().trim();
                     if id.is_empty() || !self.read().await?.owns_login_transaction(id).await? {
-                        return Ok(Decision::Node);
+                        return Ok(Decision::Fallback(Miss::Local));
                     }
                 } else if !matches!(data["method"].as_str(), Some("browser" | "apple" | "sms")) {
                     let mail = normalize_email_ascii(
@@ -410,7 +470,7 @@ impl Gateway {
                         .account_routes_by_email_sha256(&hash(&mail))
                         .await?;
                     if matches.is_empty() {
-                        return Ok(Decision::Node);
+                        return Ok(Decision::Fallback(Miss::Local));
                     }
                     if matches.len() == 1 {
                         admit(matches[0].state)?
@@ -419,20 +479,24 @@ impl Gateway {
             }
             return Ok(Decision::Login);
         }
-        if !path.starts_with("/api/")
-            && !path.starts_with("/hooks/github/")
-            && !path.starts_with("/feishu/s/")
-            && path != "/dcp/v1/connect"
-            || matches!(
-                path,
-                "/api/client/update" | "/api/client/downloads" | "/api/client/linux/install.sh"
-            )
-            || path.starts_with("/api/client/installer/")
+        if self.passthrough.is_some()
+            && (!path.starts_with("/api/")
+                && !path.starts_with("/hooks/github/")
+                && !path.starts_with("/feishu/s/")
+                && path != "/dcp/v1/connect"
+                || matches!(
+                    path,
+                    "/api/client/update" | "/api/client/downloads" | "/api/client/linux/install.sh"
+                )
+                || path.starts_with("/api/client/installer/"))
         {
-            return Ok(Decision::Node);
+            return Ok(Decision::Fallback(Miss::Local));
         }
         let resource = if post && matches!(path, "/api/devices/claim" | "/api/ext/v1/pair") {
             let data = inspect(req).await?;
+            if self.passthrough.is_none() && !data.is_object() {
+                return Ok(Decision::Fallback(Miss::Invalid(CoreError::MalformedBody)));
+            }
             Some((
                 if path == "/api/devices/claim" {
                     "device_pair"
@@ -442,16 +506,19 @@ impl Gateway {
                 data["code"].as_str().unwrap_or_default().to_owned(),
             ))
         } else if let Some(token) = path.strip_prefix("/feishu/s/") {
+            if self.passthrough.is_none() && !matches!(*req.method(), Method::GET | Method::HEAD) {
+                return Ok(Decision::Fallback(Miss::Resource("feishu_scan")));
+            }
             Some(("feishu_scan", token.to_owned()))
         } else {
             match routing::classify_for_mode(req, &RouteMode::Plain) {
                 Ok(found) => found,
-                Err(_) => return Ok(Decision::Node),
+                Err(e) => return Ok(Decision::Fallback(Miss::Invalid(e))),
             }
         };
         if let Some((kind, value)) = resource {
             let Ok(digest) = self.resource_digest(kind, &value) else {
-                return Ok(Decision::Node);
+                return Ok(Decision::Fallback(Miss::Resource(kind)));
             };
             let Some(found) = self
                 .read()
@@ -459,7 +526,7 @@ impl Gateway {
                 .lookup_account_resource(kind, &digest)
                 .await?
             else {
-                return Ok(Decision::Node);
+                return Ok(Decision::Fallback(Miss::Resource(kind)));
             };
             admit(found.state)?;
             self.bindings
@@ -484,10 +551,10 @@ impl Gateway {
             .as_deref()
             .or_else(|| auth::credential(req.headers()).ok())
         else {
-            return Ok(Decision::Node);
+            return Ok(Decision::Fallback(Miss::Session));
         };
         let Ok(digest) = unified_session_digest(token) else {
-            return Ok(Decision::Node);
+            return Ok(Decision::Fallback(Miss::Session));
         };
         self.bindings.protection.check(&digest)?;
         // One repeatable-read snapshot: a concurrent activation cannot leave
@@ -504,7 +571,7 @@ impl Gateway {
                 next.version = next.version.checked_add(1).ok_or(CoreError::Invalid)?;
                 (receipt.target, next, Some(Arc::new(receipt)))
             } else {
-                return Ok(Decision::Node);
+                return Ok(Decision::Fallback(Miss::Session));
             };
         self.bindings.protection.check(&wid.to_string())?;
         let target = RouteTarget {
@@ -525,6 +592,32 @@ impl Gateway {
         id: Uuid,
         call: &Call,
     ) -> ResultResponse {
+        if req.method() == Method::POST
+            && matches!(req.uri().path(), "/api/devices/claim" | "/api/ext/v1/pair")
+        {
+            if req
+                .headers()
+                .get_all("sec-fetch-site")
+                .iter()
+                .any(|v| v.as_bytes().eq_ignore_ascii_case(b"cross-site"))
+            {
+                return Err(CoreError::Forbidden.into());
+            }
+            let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
+            self.budgets
+                .login
+                .take(limits::ip_key(peer.ip), "登录尝试过多，请稍后重试")
+                .await?;
+        }
+        if let Some(miss) = req.extensions_mut().remove::<Miss>() {
+            return match miss {
+                Miss::Session if is_status(&req) => Ok(self.status(false, None, false).await?),
+                Miss::Session => Err(CoreError::Unauthorized.into()),
+                Miss::Resource(kind) => routing::unknown(kind, req.method()),
+                Miss::Invalid(e) => Err(e.into()),
+                Miss::Local => Err(CoreError::NotFound.into()),
+            };
+        }
         let Destination {
             target,
             check,
@@ -540,7 +633,7 @@ impl Gateway {
             let account = Some(target.wid);
             let is_account = path.starts_with("/api/account/");
             let is_delete = path == "/api/account/delete";
-            let is_status = path == "/api/auth/status" && method == Method::GET;
+            let is_status = is_status(&req);
             let logout =
                 matches!(path, "/api/auth/logout" | "/api/client/logout") && method == Method::POST;
             let active = match self.live_session(account, session).await {
@@ -635,20 +728,6 @@ impl Gateway {
                     .account_request(state, target.wid, s, &u, req, call)
                     .await;
             }
-        } else if matches!(path, "/api/devices/claim" | "/api/ext/v1/pair") {
-            if req
-                .headers()
-                .get_all("sec-fetch-site")
-                .iter()
-                .any(|v| v.as_bytes().eq_ignore_ascii_case(b"cross-site"))
-            {
-                return Err(CoreError::Forbidden.into());
-            }
-            let peer = req.extensions().get::<Peer>().copied().unwrap_or_default();
-            self.budgets
-                .login
-                .take(limits::ip_key(peer.ip), "登录尝试过多，请稍后重试")
-                .await?;
         }
         if let Some(connection) = req.extensions().get::<http::StreamContext>().cloned() {
             req.extensions_mut().insert(Lifetime {

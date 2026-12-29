@@ -32,7 +32,7 @@ fn expired_scan(method: &Method) -> Response {
     )
         .into_response()
 }
-fn unknown(kind: &str, method: &Method) -> ResultResponse {
+pub(super) fn unknown(kind: &str, method: &Method) -> ResultResponse {
     match kind {
         "github" | "site" | "cli_image" => Err(CoreError::NotFound.into()),
         "feishu_scan" => Ok(expired_scan(method)),

@@ -34,7 +34,10 @@ struct UnifiedSettings {
     shared_runtime_login: Option<String>,
     #[serde(default)]
     auto_provision_signup: bool,
-    passthrough_node: SocketAddr,
+    /// Omit once every account is in the Rust directory.
+    passthrough_node: Option<SocketAddr>,
+    /// A built UI also moves public downloads to G during migration.
+    ui: Option<PathBuf>,
     issuer: Option<SocketAddr>,
     protection: PathBuf,
     g_to_w: PathBuf,
@@ -78,7 +81,6 @@ impl UnifiedSettings {
             self.internal_listen,
             self.admin_listen,
             self.workspace,
-            self.passthrough_node,
         ];
         let local = admission::origin(&self.origin);
         if self.wid.is_nil()
@@ -102,6 +104,7 @@ impl UnifiedSettings {
             || self.workspace_admin.is_some() != self.workspace_admin_key.is_some()
             || !addresses
                 .into_iter()
+                .chain(self.passthrough_node)
                 .chain(self.issuer)
                 .chain(self.workspace_admin)
                 .all(|a| admission::endpoint(a) && ports.insert(a))
@@ -217,13 +220,22 @@ async fn assemble(
     let job = identity::job_context(c.wid, c.cut_epoch, &call).await?;
     let workspace = Endpoint::Loopback(c.workspace);
     let epoch = c.workspace_epoch;
+    let passthrough = c
+        .passthrough_node
+        .map(identity::PassthroughBackend::new)
+        .transpose()?;
+    // Network still requires a legacy RPC slot. Unified G has no legacy
+    // roster or RPC key, and port zero is never a live Node endpoint.
+    let legacy = c
+        .passthrough_node
+        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
     let network = Network::new(
         c.primary,
         epoch,
         HashSet::new(),
         Backend::new(workspace.clone(), incoming.clone(), 4096)?,
         Backend::new(
-            Endpoint::Loopback(c.passthrough_node),
+            Endpoint::Loopback(legacy),
             Key::new(&core_domain::domains::identity::random::<32>()?)?,
             1,
         )?,
@@ -257,7 +269,7 @@ async fn assemble(
         bindings,
     )?
     .with_wecom_cutover(cutover.is_some())
-    .with_passthrough(identity::PassthroughBackend::new(c.passthrough_node)?)?
+    .with_unified(passthrough)?
     .with_signup_admin(signup_admin)
     .with_account_bridge(move |wid| {
         Ok(Arc::new(bridge::Bridge::new(
@@ -302,7 +314,15 @@ async fn assemble(
         Some(cutover) => public.with_service(cutover),
         None => public,
     };
-    let internal = internal.with_service(Arc::new(Downloads::new(oss.mirror)?));
+    let assets = Assets::new(
+        c.ui.as_deref(),
+        &c.origin,
+        oss.attachments,
+        true,
+        Downloads::new(oss.mirror)?,
+    )?;
+    let internal = internal.with_service(assets.downloads.clone());
+    let public = public.with_service(assets);
     Ok((Application { public, internal }, admin))
 }
 
@@ -365,4 +385,35 @@ pub(super) async fn start(path: PathBuf) -> io::Result<()> {
         ),
     );
     http::supervise_checked(&app.public, EDGE_JOBS, admitted, servers).await
+}
+
+#[test]
+fn unified_settings_accept_legacy_and_standalone_files() {
+    use serde_json::json;
+
+    let mut config = json!({
+        "wid": Uuid::new_v4(), "cut_id": Uuid::new_v4(), "primary": Uuid::new_v4(),
+        "cut_epoch": 1, "workspace_epoch": 1, "core_id": "fixture",
+        "origin": "http://127.0.0.1:8800", "listen": "127.0.0.1:8800",
+        "internal_listen": "127.0.0.1:8801", "admin_listen": "127.0.0.1:8802",
+        "workspace": "127.0.0.1:8803", "passthrough_node": "127.0.0.1:8799",
+        "protection": "log", "g_to_w": "incoming", "w_to_g": "outgoing",
+        "admin_key": "admin", "bridge": "bridge", "index": "index", "root": "root"
+    });
+    let legacy: UnifiedSettings = serde_json::from_value(config.clone()).unwrap();
+    assert_eq!(
+        legacy.passthrough_node,
+        Some("127.0.0.1:8799".parse().unwrap())
+    );
+    assert!(legacy.ui.is_none());
+
+    config.as_object_mut().unwrap().remove("passthrough_node");
+    let api: UnifiedSettings = serde_json::from_value(config.clone()).unwrap();
+    assert!(api.passthrough_node.is_none() && api.ui.is_none());
+
+    config["passthrough_node"] = json!(null);
+    config["ui"] = json!("release/ui");
+    let standalone: UnifiedSettings = serde_json::from_value(config).unwrap();
+    assert!(standalone.passthrough_node.is_none());
+    assert_eq!(standalone.ui, Some(PathBuf::from("release/ui")));
 }
