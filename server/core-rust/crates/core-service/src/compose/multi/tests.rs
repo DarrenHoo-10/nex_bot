@@ -362,19 +362,27 @@ async fn supervisor_failure_closes_only_its_own_slot_and_root_drains_the_rest() 
     assert!(!h.shutdown.is_cancelled());
     // Deactivating a crashed slot cleans up cleanly with 200.
     assert_eq!(change(&h, b, 1, "deactivate").await, 200);
-    // Re-activating crashed epoch 1 and bumping straight to epoch 2 both recover on first try.
-    assert_eq!(change(&h, b, 1, "activate").await, 200);
-    let stopping2 = h.slots.read().await[&b].state.shutdown.clone();
+    // Re-crashing on a fresh fixture and bumping straight to epoch 2 recovers on first try.
+    let fixture2 = Arc::new(Fixture {
+        crash: b,
+        crash_epoch: 1,
+        ..Default::default()
+    });
+    let h2 = host(fixture2.clone());
+    assert_eq!(change(&h2, b, 1, "activate").await, 200);
+    let stopping2 = h2.slots.read().await[&b].state.shutdown.clone();
+    fixture2.crash_now.cancel();
     timeout(Duration::from_secs(3), stopping2.cancelled())
         .await
         .unwrap();
-    assert_eq!(change(&h, b, 2, "activate").await, 200);
-    let recovered = h
+    assert_eq!(change(&h2, b, 2, "activate").await, 200);
+    let recovered = h2
         .business_router()
-        .oneshot(signed(&h.incoming, b, 2, Method::GET, "/ping"))
+        .oneshot(signed(&h2.incoming, b, 2, Method::GET, "/ping"))
         .await
         .unwrap();
     assert_eq!(recovered.status(), 200);
+    h2.stop().await;
     h.stop().await;
     assert!(other.is_cancelled());
     assert!(h.slots.read().await.is_empty());
@@ -442,7 +450,8 @@ fn validate_shared_workspace_url_accepts_valid_and_rejects_unsafe_urls() {
 
 #[test]
 fn multi_settings_parses_shared_pool_and_state_file_and_rejects_invalid_values() {
-    let base = std::env::temp_dir().join(format!("multi-cfg-{}", Uuid::new_v4()));
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let base = temp.join(format!("multi-cfg-{}", Uuid::new_v4()));
     let workspaces = base.join("workspaces");
     make_private_dir(&base);
     make_private_dir(&workspaces);
@@ -560,7 +569,8 @@ fn multi_settings_parses_shared_pool_and_state_file_and_rejects_invalid_values()
 
 #[tokio::test]
 async fn state_file_persists_hot_activations_merges_higher_epoch_and_removes_on_deactivate() {
-    let base = std::env::temp_dir().join(format!("multi-state-{}", Uuid::new_v4()));
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let base = temp.join(format!("multi-state-{}", Uuid::new_v4()));
     make_private_dir(&base);
     let state_file = base.join("state.json");
     assert!(config::load_state_file(&state_file).unwrap().is_empty());
