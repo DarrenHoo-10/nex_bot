@@ -636,4 +636,226 @@ export class TodoModule {
     this.agents.runtime.changed();
     return action === "delete" ? { deleted: true } : this.get(todoId);
   }
+  createCli(input: {
+    id?: string;
+    title: string;
+    description: string;
+    owner: string;
+    dueDate: string;
+    undated: boolean;
+    priority: string;
+    status: TodoStatus;
+    actor: string;
+  }): TodoItem {
+    const todoId = input.id ? text(input.id, 100) : randomUUID();
+    const title = text(input.title, 120);
+    const description = optionalText(input.description, 4000);
+    const priority = text(input.priority, 10);
+    if (!["高", "普通", "低"].includes(priority)) throw new Error("优先级无效");
+    if (!["todo", "running", "review", "done"].includes(input.status)) {
+      throw new Error("状态无效，可选：todo、running、review、done");
+    }
+    const owner = text(input.owner, 100);
+    if (
+      owner !== "me" &&
+      !this.store.get(
+        "SELECT id FROM bots WHERE id=? AND workspace_id=? AND status='active'",
+        owner,
+        this.store.workspace,
+      )
+    ) {
+      throw new Error("请选择可用的助手");
+    }
+    const dueDate = input.undated ? "" : text(input.dueDate, 10);
+    if (
+      !input.undated &&
+      (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) ||
+        Number(dueDate.slice(0, 4)) < 1900 ||
+        new Date(`${dueDate}T12:00:00Z`).toISOString().slice(0, 10) !== dueDate)
+    ) {
+      throw new Error("截止日期无效，请使用 YYYY-MM-DD、today 或 undated");
+    }
+    const bot = owner === "me" ? null : owner;
+    const ts = now();
+    this.store.transaction(() => {
+      if (this.store.get("SELECT id FROM todos WHERE id=?", todoId)) {
+        throw new TodoConflict("待办已变化，请刷新");
+      }
+      this.store.insert("todos", {
+        id: todoId,
+        ...this.store.scope(),
+        title,
+        description,
+        bot_id: bot,
+        due_date: dueDate,
+        undated: input.undated ? 1 : 0,
+        priority,
+        status: input.status,
+        steps_json: "[]",
+        created_at: ts,
+        updated_at: ts,
+      });
+      this.event(todoId, "你添加了待办");
+      this.store.audit("todo.save", "todo", todoId, { actor: input.actor, source: "cli" });
+    });
+    this.agents.runtime.changed();
+    return this.get(todoId);
+  }
+  updateCli(input: {
+    id: string;
+    title?: string;
+    description?: string;
+    owner?: string;
+    date?: { dueDate: string; undated: boolean };
+    priority?: string;
+    status?: TodoStatus;
+    expectedVersion?: number;
+    actor: string;
+  }): TodoItem {
+    const todoId = text(input.id, 100);
+    const nextTitle = input.title !== undefined ? text(input.title, 120) : undefined;
+    const nextDescription = input.description !== undefined ? optionalText(input.description, 4000) : undefined;
+    const nextPriority = input.priority !== undefined ? text(input.priority, 10) : undefined;
+    if (nextPriority !== undefined && !["高", "普通", "低"].includes(nextPriority)) {
+      throw new Error("优先级无效");
+    }
+    if (input.status !== undefined && !["todo", "running", "review", "done"].includes(input.status)) {
+      throw new Error("状态无效，可选：todo、running、review、done");
+    }
+    const nextOwner = input.owner !== undefined ? text(input.owner, 100) : undefined;
+    if (
+      nextOwner !== undefined &&
+      nextOwner !== "me" &&
+      !this.store.get(
+        "SELECT id FROM bots WHERE id=? AND workspace_id=? AND status='active'",
+        nextOwner,
+        this.store.workspace,
+      )
+    ) {
+      throw new Error("请选择可用的助手");
+    }
+    if (input.date && !input.date.undated) {
+      const d = text(input.date.dueDate, 10);
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(d) ||
+        Number(d.slice(0, 4)) < 1900 ||
+        new Date(`${d}T12:00:00Z`).toISOString().slice(0, 10) !== d
+      ) {
+        throw new Error("截止日期无效，请使用 YYYY-MM-DD、today 或 undated");
+      }
+    }
+    this.store.transaction(() => {
+      const row = this.row(todoId);
+      if (input.expectedVersion !== undefined && row.version !== input.expectedVersion) {
+        throw new TodoConflict("待办已在其他设备更新，请刷新后重试");
+      }
+      if (row.status === "running" && row.task_id) {
+        throw new TodoConflict("请先停止执行，再编辑待办");
+      }
+      const title = nextTitle ?? String(row.title);
+      const description = nextDescription ?? String(row.description);
+      const priority = nextPriority ?? String(row.priority);
+      const oldBot = row.bot_id ? String(row.bot_id) : null;
+      const bot = nextOwner !== undefined ? (nextOwner === "me" ? null : nextOwner) : oldBot;
+      const ownerChanged = bot !== oldBot;
+      const dueDate = input.date ? (input.date.undated ? "" : input.date.dueDate) : String(row.due_date);
+      const undated = input.date ? (input.date.undated ? 1 : 0) : Number(row.undated);
+      const oldStatus = String(row.status) as TodoStatus;
+      const nextStatus: TodoStatus =
+        input.status ??
+        (ownerChanged && (oldStatus === "review" || oldStatus === "running") ? "todo" : oldStatus);
+      const clearTask = ownerChanged || nextStatus === "running";
+      this.store.run(
+        "UPDATE todos SET title=?,description=?,bot_id=?,due_date=?,undated=?,priority=?,status=?,task_id=CASE WHEN ? THEN NULL ELSE task_id END,version=version+1,updated_at=? WHERE id=?",
+        title,
+        description,
+        bot,
+        dueDate,
+        undated,
+        priority,
+        nextStatus,
+        clearTask ? 1 : 0,
+        now(),
+        todoId,
+      );
+      const statusOnly =
+        input.status !== undefined &&
+        nextTitle === undefined &&
+        nextDescription === undefined &&
+        nextOwner === undefined &&
+        input.date === undefined &&
+        nextPriority === undefined;
+      const label =
+        statusOnly && nextStatus === "done"
+          ? "你确认完成了待办"
+          : statusOnly && oldStatus === "done" && nextStatus === "todo"
+            ? "你重新打开了待办"
+            : "你更新了待办";
+      this.event(todoId, label);
+      this.store.audit("todo.save", "todo", todoId, { actor: input.actor, source: "cli" });
+    });
+    this.agents.runtime.changed();
+    return this.get(todoId);
+  }
+  completeCli(
+    todoId: string,
+    expectedVersion: number | undefined,
+    actor: string,
+  ): { item: TodoItem; alreadyDone: boolean } {
+    const id = text(todoId, 100);
+    let alreadyDone = false;
+    let unchangedItem: TodoItem | null = null;
+    this.store.transaction(() => {
+      const row = this.row(id);
+      if (expectedVersion !== undefined && row.version !== expectedVersion) {
+        throw new TodoConflict("待办已在其他设备更新，请刷新后重试");
+      }
+      if (row.status === "done") {
+        alreadyDone = true;
+        unchangedItem = this.view(row);
+        return;
+      }
+      if (row.status === "running" && row.task_id) {
+        throw new TodoConflict("请先停止执行");
+      }
+      this.store.run(
+        "UPDATE todos SET status='done',updated_at=?,version=version+1 WHERE id=?",
+        now(),
+        id,
+      );
+      this.event(id, "你确认完成了待办");
+      this.store.audit("todo.complete", "todo", id, { actor, source: "cli" });
+    });
+    if (alreadyDone && unchangedItem) {
+      return { item: unchangedItem, alreadyDone: true };
+    }
+    this.agents.runtime.changed();
+    return { item: this.get(id), alreadyDone: false };
+  }
+  deleteCli(
+    todoId: string,
+    approvedVersion: number,
+    actor: string,
+  ): { deleted: true; id: string; title: string } {
+    const id = text(todoId, 100);
+    let title = "";
+    this.store.transaction(() => {
+      const row = this.row(id);
+      if (row.version !== approvedVersion) {
+        throw new TodoConflict("审批期间待办版本已发生变化，已中止删除，请重新发起确认");
+      }
+      if (row.status === "running" && row.task_id) {
+        throw new TodoConflict("请先停止执行");
+      }
+      title = String(row.title);
+      this.store.run(
+        "UPDATE todos SET deleted_at=?,version=version+1 WHERE id=?",
+        now(),
+        id,
+      );
+      this.store.audit("todo.delete", "todo", id, { actor, source: "cli" });
+    });
+    this.agents.runtime.changed();
+    return { deleted: true, id, title };
+  }
 }

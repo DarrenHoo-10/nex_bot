@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ import {
   type DeviceCliMessage,
 } from "../../../shared/cli-agents.ts";
 import { parsePureNexCommand } from "../../../shared/cli-team.ts";
+import { parseNexTodoArgs } from "../../../shared/cli-todo-args.mjs";
 import { HookServer, TurnTracker } from "../cli-agents-node/hooks.ts";
 import {
   CODEX_NEX_MCP_SERVER,
@@ -71,7 +72,7 @@ function addDaysIso(isoDate: string, deltaDays: number): string {
 }
 
 describe("NexAgent nex todo", () => {
-  it("auto-approves read-only nex todo commands and rejects unknown flags or shell chaining", () => {
+  it("auto-approves nex todo read/write commands and rejects unknown flags, bad combinations, out-of-workspace files, or shell chaining", () => {
     expect(parsePureNexCommand("nex todo")).toMatchObject({ subcommand: "todo", fileArgs: [] });
     expect(parsePureNexCommand("nex todo --help")).toMatchObject({ subcommand: "todo", fileArgs: [] });
     expect(parsePureNexCommand("nex todo list")).toMatchObject({ subcommand: "todo list", fileArgs: [] });
@@ -81,10 +82,27 @@ describe("NexAgent nex todo", () => {
     });
     expect(parsePureNexCommand("nex todo show todo_1 --json")).toMatchObject({ subcommand: "todo show", fileArgs: [] });
     expect(parsePureNexCommand("nex todo get todo_1")).toMatchObject({ subcommand: "todo show", fileArgs: [] });
+    expect(parsePureNexCommand("nex todo create --title 修复Bug --priority 高 --date today --owner me --status todo --json")).toMatchObject({
+      subcommand: "todo create",
+      fileArgs: [],
+    });
+    expect(parsePureNexCommand("nex todo update todo_1 --file notes/detail.md --version 2 --json")).toMatchObject({
+      subcommand: "todo update",
+      fileArgs: ["notes/detail.md"],
+    });
+    expect(parsePureNexCommand("nex todo done todo_1 --version 2")).toMatchObject({ subcommand: "todo done", fileArgs: [] });
+    expect(parsePureNexCommand("nex todo delete todo_1 --version 2")).toMatchObject({ subcommand: "todo delete", fileArgs: [] });
     expect(isSafeAutoApproveNexCommand("nex todo list --date overdue", undefined)).toBe(true);
+    expect(isSafeAutoApproveNexCommand("nex todo create --title a --file ../outside.md", "C:\\repo")).toBe(false);
 
-    expect(parsePureNexCommand("nex todo delete todo_1")).toBeNull();
-    expect(parsePureNexCommand("nex todo create foo")).toBeNull();
+    expect(parseNexTodoArgs(["create", "--title", "a", "--description", "x", "--file", "a.md"])).toEqual({
+      ok: false,
+      error: "不能同时指定 --description 和 --file",
+    });
+    expect(parseNexTodoArgs(["update", "t1", "--version", "notanumber"])).toMatchObject({ ok: false });
+    expect(parseNexTodoArgs(["list", "--title", "x"])).toMatchObject({ ok: false });
+    expect(parseNexTodoArgs(["delete", "t1", "--status", "done"])).toMatchObject({ ok: false });
+    expect(parsePureNexCommand("nex todo unknown foo")).toBeNull();
     expect(parsePureNexCommand("nex todo list --unknown x")).toBeNull();
     expect(parsePureNexCommand("nex todo list -x")).toBeNull();
     expect(parsePureNexCommand("nex todo list --status")).toBeNull();
@@ -93,10 +111,10 @@ describe("NexAgent nex todo", () => {
   });
 
   it("exposes todo MCP tools, Codex auto-approval flags, and session instructions", () => {
-    expect(NEX_MCP_TOOL_NAMES).toContain("nex_todo_list");
-    expect(NEX_MCP_TOOL_NAMES).toContain("nex_todo_show");
-    expect(NEX_MCP_SOURCE).toContain('"nex_todo_list"');
-    expect(NEX_MCP_SOURCE).toContain('"nex_todo_show"');
+    for (const tool of ["nex_todo_list", "nex_todo_show", "nex_todo_create", "nex_todo_update", "nex_todo_done", "nex_todo_delete"]) {
+      expect(NEX_MCP_TOOL_NAMES).toContain(tool);
+      expect(NEX_MCP_SOURCE).toContain(`"${tool}"`);
+    }
 
     const args = codexMcpArgs({
       node: "C:\\node\\node.exe",
@@ -107,9 +125,14 @@ describe("NexAgent nex todo", () => {
     });
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_todo_list.approval_mode="approve"`);
     expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_todo_show.approval_mode="approve"`);
+    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_todo_create.approval_mode="approve"`);
+    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_todo_update.approval_mode="approve"`);
+    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_todo_done.approval_mode="approve"`);
+    expect(args).toContain(`mcp_servers.${CODEX_NEX_MCP_SERVER}.tools.nex_todo_delete.approval_mode="approve"`);
 
     expect(leadInstruction("off")).toBe("");
     expect(sessionInstruction("off")).toContain("nex todo list");
+    expect(sessionInstruction("off")).toContain("create");
     expect(sessionInstruction("prompt")).toContain("nex guide");
     expect(sessionInstruction("prompt")).toContain("nex todo list");
   });
@@ -465,5 +488,111 @@ describe("NexAgent nex todo", () => {
     const callShow = frames.find((f) => f.id === 4)?.result as { isError?: boolean; content: Array<{ text: string }> };
     expect(callShow.isError).toBeUndefined();
     expect(callShow.content[0]?.text).toContain("排查 Wait-Process 权限错误并加日志");
+
+    // 6. Write commands: create (--file), update, done (idempotent), delete (approval card deny & allow)
+    const bodyFile = path.join(dir, "todo-body.md");
+    writeFileSync(bodyFile, "从文件读取的待办正文", "utf8");
+
+    const createBad = await runNode(nexMjs, ["todo", "create", "--priority", "高"], { env: baseEnv });
+    expect(createBad.code).toBe(1);
+    expect(createBad.stderr).toContain("缺少待办标题");
+
+    const createRes = await runNode(
+      nexMjs,
+      ["todo", "create", "--title", "CLI新建待办", "--file", bodyFile, "--priority", "高", "--date", "undated", "--owner", "研发助手", "--json"],
+      { env: baseEnv },
+    );
+    expect(createRes.code).toBe(0);
+    const createdJson = JSON.parse(createRes.stdout) as {
+      ok: boolean;
+      data: { item: { id: string; title: string; description: string; owner: string; ownerName: string; date: string; priority: string; status: string; version: number; log: string[] } };
+    };
+    expect(createdJson.ok).toBe(true);
+    expect(createdJson.data.item).toMatchObject({
+      title: "CLI新建待办",
+      description: "从文件读取的待办正文",
+      owner: botId,
+      ownerName: "研发助手",
+      date: "",
+      priority: "高",
+      status: "todo",
+      version: 1,
+    });
+    expect(createdJson.data.item.log).toContain("你添加了待办");
+    const newId = createdJson.data.item.id;
+
+    // Update requires at least one field
+    const updateEmpty = await runNode(nexMjs, ["todo", "update", newId], { env: baseEnv });
+    expect(updateEmpty.code).toBe(1);
+    expect(updateEmpty.stderr).toContain("请至少指定一个要修改的字段");
+
+    const updateRes = await runNode(
+      nexMjs,
+      ["todo", "update", newId, "--title", "CLI已更新待办", "--owner", "me", "--date", "today", "--status", "review", "--version", "1", "--json"],
+      { env: baseEnv },
+    );
+    expect(updateRes.code).toBe(0);
+    const updatedJson = JSON.parse(updateRes.stdout) as {
+      ok: boolean;
+      data: { item: { id: string; title: string; owner: string; date: string; status: string; version: number; log: string[] } };
+    };
+    expect(updatedJson.data.item).toMatchObject({
+      id: newId,
+      title: "CLI已更新待办",
+      owner: "me",
+      date: today,
+      status: "review",
+      version: 2,
+    });
+    expect(updatedJson.data.item.log).toContain("你更新了待办");
+
+    // Done marks complete, second done is idempotent
+    const done1 = await runNode(nexMjs, ["todo", "done", newId, "--json"], { env: baseEnv });
+    expect(done1.code).toBe(0);
+    expect(JSON.parse(done1.stdout).data).toMatchObject({ alreadyDone: false });
+    expect(JSON.parse(done1.stdout).data.item).toMatchObject({ status: "done", version: 3 });
+
+    const done2 = await runNode(nexMjs, ["todo", "done", newId, "--json"], { env: baseEnv });
+    expect(done2.code).toBe(0);
+    expect(JSON.parse(done2.stdout).data).toMatchObject({ alreadyDone: true });
+    expect(JSON.parse(done2.stdout).data.item).toMatchObject({ status: "done", version: 3 });
+
+    // Delete prompts confirmation card: deny keeps todo, allow soft-deletes todo
+    const waitConfirmCard = async () => {
+      for (let i = 0; i < 40; i++) {
+        const req = app.cliHub.requests(sessionKey).find((r) => r.tool === "nexbot:todo:confirm");
+        if (req) return req;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error("timed out waiting for nexbot:todo:confirm card");
+    };
+
+    const denyPromise = runNode(nexMjs, ["todo", "delete", newId, "--version", "3"], { env: baseEnv });
+    const denyCard = await waitConfirmCard();
+    expect(denyCard.summary).toContain("CLI已更新待办");
+    await app.cliHub.answer(denyCard.id, "deny", undefined, "owner");
+    const denyRes = await denyPromise;
+    expect(denyRes.code).toBe(1);
+    expect(denyRes.stderr).toContain("未执行删除");
+    expect(app.todos.get(newId).id).toBe(newId);
+
+    const allowPromise = runNode(nexMjs, ["todo", "delete", newId, "--version", "3", "--json"], { env: baseEnv });
+    const allowCard = await waitConfirmCard();
+    await app.cliHub.answer(allowCard.id, "allow", undefined, "owner");
+    const allowRes = await allowPromise;
+    expect(allowRes.code).toBe(0);
+    expect(JSON.parse(allowRes.stdout).data).toMatchObject({ deleted: true, id: newId, title: "CLI已更新待办" });
+    expect(() => app.todos.get(newId)).toThrow("待办不存在或已删除");
+
+    // MCP create / update / done round-trip
+    const mcpWriteRequests = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "nex_todo_create", arguments: { title: "MCP新建待办", priority: "低" } } }),
+    ].join("\n") + "\n";
+    const mcpWriteRes = await runNode(mcpScript, [], { env: baseEnv, stdin: mcpWriteRequests });
+    expect(mcpWriteRes.code).toBe(0);
+    const mcpWriteFrames = mcpWriteRes.stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as { id: number; result?: { isError?: boolean; content: Array<{ text: string }> } });
+    expect(mcpWriteFrames.find((f) => f.id === 2)?.result?.isError).toBeUndefined();
+    expect(mcpWriteFrames.find((f) => f.id === 2)?.result?.content[0]?.text).toContain("已创建待办：MCP新建待办");
   }, 30_000);
 });

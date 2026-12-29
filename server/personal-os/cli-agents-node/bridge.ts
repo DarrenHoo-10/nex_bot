@@ -3650,11 +3650,12 @@ export class CliAgentBridge {
       return Promise.resolve({ ok: false, error: "当前电脑未连接到 Core", data: { retryable: true }, ...(requestId ? { requestId } : {}) });
     }
     const callId = randomUUID();
+    const timeoutMs = command === "delete" ? 550_000 : 60_000;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         if (!this.pendingTodoCalls.delete(callId)) return;
         resolve({ ok: false, ...(requestId ? { requestId } : {}), error: "待办请求响应超时" });
-      }, 60_000);
+      }, timeoutMs);
       timer.unref?.();
       this.pendingTodoCalls.set(callId, { resolve, timer });
       const sent = this.sendJson({ type: "cli.todo.call", callId, ...(requestId ? { requestId } : {}), ref, command, args });

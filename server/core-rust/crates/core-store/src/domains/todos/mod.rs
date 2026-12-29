@@ -126,6 +126,9 @@ impl crate::postgres::PgRead {
         }
         Ok(nex::list(f, today, stats, items))
     }
+}
+
+impl<M: Send> PgTx<M> {
     pub async fn nex_todo_item(&mut self, id: &str, today: &str) -> Result<Value> {
         let mut item = self.todo_view(id, today).await?;
         let owner = item["owner"].as_str().ok_or(CoreError::Internal)?;
