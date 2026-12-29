@@ -140,8 +140,12 @@ public struct PermissionContent: Sendable {
             if clipped || (usesSummary && summaryLimit) || json.map(Self.reachedLimit) == true {
                 incomplete = true
             }
-            let visible = [command, raw].compactMap { $0 } + notes + fields + grants + operations
-                + diffs.map(\.path)
+            var visible: [String] = [command, raw].compactMap { $0 }
+            visible.append(contentsOf: notes)
+            visible.append(contentsOf: fields)
+            visible.append(contentsOf: grants)
+            visible.append(contentsOf: operations)
+            visible.append(contentsOf: diffs.map(\.path))
             if !title.isEmpty && !visible.contains(where: { $0.contains(title) }) {
                 notes.insert(title, at: 0)
             }
