@@ -42,6 +42,8 @@ mod actions;
 mod evidence;
 mod fork;
 mod forward;
+pub(crate) use forward::ForwardFiles;
+pub use forward::ForwardSnapshot;
 mod history;
 mod input;
 mod privacy;

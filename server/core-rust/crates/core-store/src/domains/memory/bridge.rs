@@ -70,13 +70,15 @@ impl LibraryBridge {
         }
         match &principal {
             Principal::User(user) if user == &grant.owner && session.is_some() => Ok(grant.owner),
-            Principal::Job(_) | Principal::Device(_) if grant.owner == "local-owner" => {
+            Principal::Job(_) | Principal::Device(_) | Principal::ExternalBot(_)
+                if grant.owner == "local-owner" =>
+            {
                 Ok(grant.owner)
             }
             _ => Err(CoreError::Forbidden),
         }
     }
-    async fn load<M: Send>(
+    pub(in crate::domains) async fn load<M: Send>(
         &self,
         tx: &mut PgTx<M>,
         lock: bool,
@@ -103,7 +105,10 @@ impl LibraryBridge {
             return Err(CoreError::Forbidden);
         }
         tx.check_owner(&owner)?;
-        let device = matches!(tx.context().principal(), Principal::Device(_));
+        let device = matches!(
+            tx.context().principal(),
+            Principal::Device(_) | Principal::ExternalBot(_)
+        );
         let mut result = Snapshot {
             workspace: "personal".into(),
             owner_user_id: owner.clone(),
@@ -402,7 +407,10 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
         Box::pin(async move {
             let owner = self.authorize(tx).await?;
             tx.check_owner(&owner)?;
-            let acl = page_visibility(matches!(tx.context().principal(), Principal::Device(_)));
+            let acl = page_visibility(matches!(
+                tx.context().principal(),
+                Principal::Device(_) | Principal::ExternalBot(_)
+            ));
             let sql=format!("SELECT v.content FROM app.memory_documents d JOIN app.matter_pages p
                 ON p.wid=d.wid AND p.document_id=d.id JOIN app.memory_document_versions v ON
                 v.wid=d.wid AND v.document_id=d.id AND v.version=p.auto_version
@@ -799,7 +807,10 @@ impl LibraryBridge {
         actor: &str,
         at: i64,
     ) -> Result<()> {
-        let device = matches!(tx.context().principal(), Principal::Device(_));
+        let device = matches!(
+            tx.context().principal(),
+            Principal::Device(_) | Principal::ExternalBot(_)
+        );
         let (page, previous) = match &change {
             Change::Put {
                 book,

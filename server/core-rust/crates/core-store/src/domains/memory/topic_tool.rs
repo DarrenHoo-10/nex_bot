@@ -662,3 +662,57 @@ fn same_rights(a: &Value, b: &Value) -> Result<()> {
     }
     Ok(())
 }
+
+impl PgWrite {
+    /// Resolve against the recipient's live evidence. Never return the
+    /// contents of the blocked topic to the delegating bot.
+    pub(in crate::domains) async fn note_topic_delegation(
+        &mut self,
+        task: &str,
+        call: &str,
+        target: &str,
+        topic: &str,
+    ) -> Result<()> {
+        self.lock_workflow().await?;
+        self.check_manager("local-owner")?;
+        let reader = Reader {
+            owner: "local-owner",
+            bot: target,
+            public: false,
+            search_allowed: true,
+        };
+        let topics = self.topic_catalog(&reader).await?;
+        let denied = || error("主题不存在或无法委派给该助手");
+        let mut row = resolve(&topics, topic).map_err(|_| denied())?;
+        let leaf = string(row, "id");
+        let mut seen = std::collections::HashSet::new();
+        while let Some(parent) = row["parent"].as_str() {
+            if !seen.insert(parent) {
+                return Err(denied());
+            }
+            row = topics
+                .iter()
+                .find(|r| r["id"] == parent)
+                .ok_or_else(denied)?;
+        }
+        if row["owner"] != "user" {
+            return Err(denied());
+        }
+        let root = string(row, "id");
+        let steward:Option<String>=opt!(self,"SELECT b.id FROM app.bots b
+          JOIN LATERAL (SELECT u.role,u.updated_at FROM app.user_topic_access u WHERE u.wid=b.wid AND u.topic_id=$1
+                AND u.principal IN ('*',b.id) ORDER BY (u.principal=b.id) DESC LIMIT 1) a ON a.role='steward'
+          WHERE b.wid=app.current_wid() AND b.owner_user_id='local-owner' AND b.status='active'
+            AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(b.wid,b.id))
+          ORDER BY (b.id=(SELECT maintainer FROM app.assistant_topics WHERE topic_id IN ($1,$2) AND maintainer IS NOT NULL
+             ORDER BY (topic_id=$2) DESC LIMIT 1)) DESC NULLS LAST,a.updated_at DESC,b.id LIMIT 1",root,leaf);
+        if steward.as_deref() != Some(target) {
+            return Err(denied());
+        }
+        if exec!(self,"INSERT INTO app.topic_delegations(wid,task_id,topic_id,target_bot_id,call_id,created_at)
+            VALUES(app.current_wid(),$1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",task,root,target,call,now())!=1{
+            return Err(error("本任务已委派过此主题"));
+        }
+        Ok(())
+    }
+}

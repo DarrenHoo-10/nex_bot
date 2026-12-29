@@ -49,7 +49,11 @@ impl LibraryBridge {
             ) => return Ok(None),
             other => other?,
         };
-        if matches!(tx.context().principal(), Principal::Device(_)) || id.is_empty() {
+        if matches!(
+            tx.context().principal(),
+            Principal::Device(_) | Principal::ExternalBot(_)
+        ) || id.is_empty()
+        {
             return Ok(None);
         }
         let sql = format!(

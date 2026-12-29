@@ -1,5 +1,23 @@
 use super::*;
 
+use std::collections::HashMap;
+
+// A write transaction owns all staged copies. The D07 publisher binds
+// only server-allocated IDs, never IDs parsed out of forwarded Markdown.
+pub struct ForwardSnapshot {
+    pub objects: Vec<(String, String, String, usize)>,
+    pub(crate) client: String,
+    pub(crate) bot: String,
+    pub(crate) messages: Vec<String>,
+    pub(crate) files: Vec<(String, core_wire::domains::attachments::File)>,
+}
+
+#[derive(Default)]
+pub(crate) struct ForwardFiles {
+    pub objects: HashMap<String, (String, String, String)>,
+    pub bindings: HashMap<String, Vec<String>>,
+}
+
 const BATCH: usize = 64;
 const MAX_BYTES: i64 = 4_000_000;
 
@@ -83,7 +101,24 @@ impl PgWrite {
         };
         exec!(self,"INSERT INTO app.chat_copies(wid,original,copy)
             SELECT app.current_wid(),original,copy FROM unnest($1::text[],$2::text[]) AS p(original,copy)",
-            originals,linked);
+            &originals,&linked);
+        let mut bindings = std::mem::take(&mut self.forward_files().bindings);
+        if !bindings.is_empty() {
+            let session = self
+                .context()
+                .session()
+                .ok_or(CoreError::Unauthorized)?
+                .id
+                .clone();
+            for (source, message) in originals.iter().zip(linked) {
+                if let Some(ids) = bindings.remove(source) {
+                    self.bind_attachments(&ids, bot, &session, &message).await?;
+                }
+            }
+            if !bindings.is_empty() {
+                return Err(CoreError::Conflict);
+            }
+        }
         Ok(())
     }
 }

@@ -346,7 +346,7 @@ async fn write(
     }))
 }
 
-async fn lookup(
+pub(crate) async fn lookup(
     store: &PgStore,
     ctx: &WorkspaceContext,
     fence: Option<&WriteFence>,

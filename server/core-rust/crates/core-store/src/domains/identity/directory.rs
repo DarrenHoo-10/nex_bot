@@ -274,12 +274,35 @@ impl PgWrite {
         .await?;
         Ok(true)
     }
+    /// G owns the pairing index key. W publishes a code hash, just like
+    /// DevicePair. Never persist an unkeyed short-code digest in control.route.
+    pub async fn apply_indexed_callback(
+        &mut self,
+        target: Uuid,
+        r: &CallbackRoute,
+        index: &Key,
+    ) -> Result<()> {
+        if r.kind != "ext_pair" {
+            return self.apply_callback(target, r).await;
+        }
+        if !valid_digest(&r.digest)
+            || r.principal != "external.pair"
+            || r.expires > now() + 86_400_000
+            || r.version < 1
+        {
+            return Err(CoreError::Invalid);
+        }
+        let mut indexed = r.clone();
+        indexed.digest = index.routing_digest("ext_pair", &r.digest);
+        self.apply_checked_callback(target, &indexed).await
+    }
     pub async fn apply_callback(&mut self, target: Uuid, r: &CallbackRoute) -> Result<()> {
         let allowed = match r.kind.as_str() {
             "github" => r
                 .principal
                 .strip_prefix("github.hook:")
                 .is_some_and(|id| !id.is_empty() && hash(id) == r.digest),
+            "ext" | "signal" => !r.principal.trim().is_empty() && r.principal.len() <= 100,
             "google_oauth" => r.principal == "oauth.gmail",
             "github_oauth" => r.principal == "oauth.github",
             _ => false,
@@ -287,6 +310,9 @@ impl PgWrite {
         if !allowed || !valid_digest(&r.digest) || r.version < 1 {
             return Err(CoreError::Invalid);
         }
+        self.apply_checked_callback(target, r).await
+    }
+    async fn apply_checked_callback(&mut self, target: Uuid, r: &CallbackRoute) -> Result<()> {
         let n=sqlx::query("INSERT INTO control.directory_head AS h VALUES(app.current_wid(),$1,$2,$3,$4,$3)
           ON CONFLICT(wid,target_wid,kind,object_id) DO UPDATE SET version=excluded.version WHERE h.version<excluded.version")
           .bind(target).bind(&r.kind).bind(&r.digest).bind(r.version).execute(self.connection()).await.map_err(db_error)?.rows_affected();

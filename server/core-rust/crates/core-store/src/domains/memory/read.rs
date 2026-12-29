@@ -584,7 +584,7 @@ impl<M: Send> PgTx<M> {
     }
 }
 
-impl PgRead {
+impl<M: Send> PgTx<M> {
     /// Only expose versions behind a current, authorized note. A stale id must
     /// never be a shortcut into the history of a purged note or its mirrors.
     pub async fn device_note(&mut self, owner: &str, key: &str) -> Result<Value> {

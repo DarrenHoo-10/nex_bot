@@ -160,7 +160,7 @@ fn denied() -> CoreError {
 /// Exact upper bound on the outer base64 ciphertext length produced by
 /// `WorkspaceCipher::encrypt(STANDARD.encode(raw))` for `raw.len() <= max_bytes`,
 /// clamped to `MAX_OBJECT`.
-fn ciphertext_bound(max_bytes: usize) -> usize {
+pub(crate) fn ciphertext_bound(max_bytes: usize) -> usize {
     let inner_b64 = (max_bytes as u128).div_ceil(3).saturating_mul(4);
     let frame = inner_b64.saturating_add(28);
     let outer_b64 = frame.div_ceil(3).saturating_mul(4);

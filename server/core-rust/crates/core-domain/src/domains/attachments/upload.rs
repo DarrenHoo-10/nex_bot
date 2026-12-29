@@ -135,6 +135,35 @@ pub struct Part {
     pub count: i32,
     pub digest: String,
 }
+/// An archive consists of independently encoded chunks. Reconstruct and
+/// verify the raw size before changing encryption or attachment authority.
+pub fn forward_payload(
+    parts: impl IntoIterator<Item = Result<String>>,
+    size: i64,
+) -> Result<String> {
+    let expected = usize::try_from(size)
+        .ok()
+        .filter(|s| (1..=MAX_ARCHIVE).contains(s))
+        .ok_or(crate::CoreError::TooLarge)?;
+    let mut raw = Vec::new();
+    for part in parts {
+        let part = part?;
+        if part.len() > (expected - raw.len()).div_ceil(3) * 4 {
+            return Err(bad("附件完整性校验失败"));
+        }
+        STANDARD
+            .decode_vec(part, &mut raw)
+            .map_err(|_| bad("附件完整性校验失败"))?;
+        if raw.len() > expected {
+            return Err(bad("附件完整性校验失败"));
+        }
+    }
+    if raw.len() != expected {
+        return Err(bad("附件完整性校验失败"));
+    }
+    Ok(STANDARD.encode(raw))
+}
+
 pub fn upload(data: &Value, cipher: &WorkspaceCipher) -> Result<Upload> {
     let encoded = data["data"].as_str().unwrap_or_default().trim();
     if encoded.len() > (25 * MB).div_ceil(3) * 4 {
@@ -247,4 +276,15 @@ pub fn archive(data: &Value, cipher: &WorkspaceCipher) -> Result<Archive> {
         }),
         ciphertext: cipher.encrypt(encoded)?,
     }))
+}
+
+#[test]
+fn forwarding_verifies_archive_chunks_before_rebinding() {
+    assert_eq!(
+        forward_payload([Ok("YQ==".into()), Ok("Yg==".into())], 2).unwrap(),
+        "YWI="
+    );
+    assert!(forward_payload([Ok("Yg==".into())], 2).is_err());
+    assert!(forward_payload([Ok("YWI=".into())], 1).is_err());
+    assert!(forward_payload([Ok("bad+".into())], 0).is_err());
 }
