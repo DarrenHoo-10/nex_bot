@@ -315,7 +315,7 @@ impl PgWrite {
         .await
     }
 }
-fn valid_digest(s: &str) -> bool {
+pub(super) fn valid_digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
