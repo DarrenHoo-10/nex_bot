@@ -894,6 +894,7 @@ async fn hub_next_step_respects_visibility_pause_settings_native_and_never_sends
                 installed: true,
                 ready: true,
                 cap,
+                meta: DeviceMeta::default(),
                 tx: device_tx,
                 sessions: HashMap::new(),
                 generations: HashMap::new(),
