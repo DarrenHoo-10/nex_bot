@@ -285,6 +285,7 @@ async fn seeded_driver(db: &Database, seed: &str) -> Driver {
     Driver {
         engine: Arc::new(Engine::new(supervisor, Arc::new(Fake))),
         sync: None,
+        vault: None,
         store,
         ctx,
         fence,
@@ -1656,6 +1657,7 @@ mod wake;
 mod late_device;
 mod masking;
 mod media;
+mod stream_mask;
 
 mod batch;
 

@@ -1,8 +1,8 @@
 use super::{Value, Values};
 use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    collections::{BTreeMap, BTreeSet, HashSet},
+    sync::{Arc, OnceLock},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -24,7 +24,49 @@ pub struct Masks {
     borders: OnceLock<Vec<Vec<usize>>>,
     replacement: Option<&'static str>,
 }
+impl Clone for Masks {
+    fn clone(&self) -> Self {
+        Self {
+            patterns: self.patterns.clone(),
+            matcher: OnceLock::new(),
+            borders: OnceLock::new(),
+            replacement: self.replacement,
+        }
+    }
+}
 impl Masks {
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    /// Monotonically merges any unseen patterns from `other` into `self`.
+    /// Returns `true` when at least one new pattern was added (invalidating
+    /// cached automatons); otherwise leaves existing automatons intact.
+    pub fn merge(&mut self, other: &Masks) -> bool {
+        if other.patterns.is_empty() {
+            return false;
+        }
+        let mut existing: HashSet<&str> = self.patterns.iter().map(|p| p.as_str()).collect();
+        let mut to_add = Vec::new();
+        for pattern in &other.patterns {
+            if existing.insert(pattern.as_str()) {
+                to_add.push(pattern.clone());
+            }
+        }
+        if to_add.is_empty() {
+            return false;
+        }
+        self.matcher.take();
+        self.borders.take();
+        self.patterns.extend(to_add);
+        true
+    }
+
+    /// Creates an owned streaming masker backed by a shared `Arc<Masks>`,
+    /// supporting mid-stream monotonic mask updates without borrowing `self`.
+    pub fn into_stream(self: Arc<Self>) -> OwnedStreamMasker {
+        OwnedStreamMasker::new(self)
+    }
     /// Protocol secrets also include short values. Match the original wire
     /// strings literally and preserve the caller's existing replacement text.
     pub(in crate::domains) fn literals<'a>(
@@ -299,6 +341,78 @@ impl StreamMasker<'_> {
     }
     pub fn discard(&mut self) {
         self.tail.zeroize()
+    }
+    /// Re-feed the un-emitted tail when rotating masks. Never send the tail to a client.
+    pub fn take_buffer(&mut self) -> Zeroizing<String> {
+        std::mem::take(&mut self.tail)
+    }
+}
+
+/// Owned streaming masker backed by `Arc<Masks>` so a long-lived run can hold
+/// it across async steps and monotonically grow its masks mid-stream.
+/// Flush at clean boundaries or run termination; on unverified vault read
+/// failure call `discard()` so an unchecked tail is never emitted.
+pub struct OwnedStreamMasker {
+    masks: Arc<Masks>,
+    tail: Zeroizing<String>,
+    pub count: usize,
+}
+impl OwnedStreamMasker {
+    pub fn new(masks: Arc<Masks>) -> Self {
+        Self {
+            masks,
+            tail: Zeroizing::default(),
+            count: 0,
+        }
+    }
+    pub fn has_pending(&self) -> bool {
+        !self.tail.is_empty()
+    }
+    /// Replaces the active mask set when `masks` changed, re-checking any held
+    /// tail buffer under the new masks and returning any newly safe prefix.
+    pub fn update_masks(&mut self, masks: Arc<Masks>) -> String {
+        if Arc::ptr_eq(&self.masks, &masks) {
+            return String::new();
+        }
+        let pending = std::mem::take(&mut self.tail);
+        self.masks = masks;
+        if pending.is_empty() {
+            return String::new();
+        }
+        self.push(&pending)
+    }
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        if self.masks.is_empty() && self.tail.is_empty() {
+            return chunk.to_owned();
+        }
+        let mut combined = Zeroizing::new(String::with_capacity(self.tail.len() + chunk.len()));
+        combined.push_str(&self.tail);
+        combined.push_str(chunk);
+        let (out, used) = self.masks.scan(&combined, false, &mut self.count);
+        self.tail.zeroize();
+        self.tail.push_str(&combined[used..]);
+        out
+    }
+    pub fn flush(&mut self) -> String {
+        if self.tail.is_empty() {
+            return String::new();
+        }
+        let out = self.masks.scan(&self.tail, true, &mut self.count).0;
+        self.discard();
+        out
+    }
+    /// Updates masks if changed and flushes the held tail under the latest masks.
+    pub fn flush_with(&mut self, masks: Arc<Masks>) -> String {
+        if !Arc::ptr_eq(&self.masks, &masks) {
+            self.masks = masks;
+        }
+        self.flush()
+    }
+    pub fn discard(&mut self) {
+        self.tail.zeroize();
     }
     /// Re-feed the un-emitted tail when rotating masks. Never send the tail to a client.
     pub fn take_buffer(&mut self) -> Zeroizing<String> {
