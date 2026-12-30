@@ -161,7 +161,7 @@ impl<M: Send> PgTx<M> {
             public,
             search_allowed: true,
         };
-        let (mut entries, allowed) = self.core_entries(&reader).await?;
+        let (mut entries, allowed, has_residents) = self.core_entries(&reader).await?;
         let mut about = Vec::new();
         let mut topics = Vec::new();
         // Authorization is shared, rendering order and duplicates are per scope.
@@ -207,7 +207,7 @@ impl<M: Send> PgTx<M> {
             .into(),
         ];
         lines.extend(about);
-        let residents = if public {
+        let residents = if public || !has_residents {
             Vec::new()
         } else {
             self.residents(owner, bot).await?

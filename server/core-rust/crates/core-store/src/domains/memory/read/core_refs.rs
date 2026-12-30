@@ -100,12 +100,15 @@ impl<M: Send> PgTx<M> {
     pub(in crate::domains::memory) async fn core_entries(
         &mut self,
         reader: &Reader<'_>,
-    ) -> Result<([Value; 2], HashSet<String>)> {
+    ) -> Result<([Value; 2], HashSet<String>, bool)> {
         self.check_owner(reader.owner)?;
-        let (mut raw, has_books): (Value, bool) = sqlx::query_as(
+        let (mut raw, has_books, has_residents): (Value, bool, bool) = sqlx::query_as(
             "SELECT coalesce(jsonb_object_agg(c.scope,jsonb_build_object(
                 'version',c.version,'updatedAt',c.updated_at,'content',c.content::jsonb))
-                FILTER (WHERE c.scope IS NOT NULL),'{}'::jsonb),to_regclass('app.kb_books') IS NOT NULL
+                FILTER (WHERE c.scope IS NOT NULL),'{}'::jsonb),
+                to_regclass('app.kb_books') IS NOT NULL,
+                NOT $3 AND EXISTS(SELECT 1 FROM app.assistant_topics
+                    WHERE wid=app.current_wid() AND owner='user' AND resident=1 AND special IS NULL)
              FROM app.bots b LEFT JOIN app.assistant_core_memory c ON c.wid=b.wid
                 AND ((c.scope='bot' AND c.bot_id=b.id) OR (c.scope='workspace' AND c.bot_id=''))
                 AND c.bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')
@@ -114,6 +117,7 @@ impl<M: Send> PgTx<M> {
         )
         .bind(reader.bot)
         .bind(reader.owner)
+        .bind(reader.public)
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?
@@ -127,7 +131,7 @@ impl<M: Send> PgTx<M> {
         });
         let refs = References::collect(&entries, reader.public);
         let Some(query) = refs.query(reader, self.context().principal(), has_books) else {
-            return Ok((entries, HashSet::new()));
+            return Ok((entries, HashSet::new(), has_residents));
         };
         let allowed: Vec<String> = opt!(
             self,
@@ -139,7 +143,7 @@ impl<M: Send> PgTx<M> {
             refs.episodes.into_iter().collect::<Vec<_>>()
         )
         .ok_or_else(|| error("助手不存在"))?;
-        Ok((entries, allowed.into_iter().collect()))
+        Ok((entries, allowed.into_iter().collect(), has_residents))
     }
 }
 
