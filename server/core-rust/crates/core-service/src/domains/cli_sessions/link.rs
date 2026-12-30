@@ -223,6 +223,7 @@ impl Cli for Hub {
             false
         };
         if removed {
+            self.clear_device_fresh_auto_context(d, socket);
             self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
             self.emit(json!({"type":"offline","deviceId":d,"socket":socket}));
             self.overview_device_offline(d);
@@ -510,6 +511,7 @@ impl Hub {
                 let mut upserts = vec![];
                 let mut samples = vec![];
                 let mut overview_upserts = vec![];
+                let mut disqualified_auto_context = vec![];
                 if let Some(l) = self.links()?.get_mut(d).filter(|l| l.socket == socket) {
                     let mut previous = if v["full"] == true {
                         std::mem::take(&mut l.sessions)
@@ -557,6 +559,9 @@ impl Hub {
                         l.turns
                             .insert(k.clone(), extra["turn"].as_i64().unwrap_or_default());
                         l.observe(&k, &s);
+                        if auto_context::live_session_disqualified(&s) {
+                            disqualified_auto_context.push(k.clone());
+                        }
                         let old = l
                             .sessions
                             .insert(k.clone(), s.clone())
@@ -574,6 +579,12 @@ impl Hub {
                         .retain(|k, _| l.sessions.contains_key(k));
                     l.turns.retain(|k, _| l.sessions.contains_key(k));
                     self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
+                }
+                for k in &removes {
+                    self.forget_fresh_auto_context(k);
+                }
+                for k in &disqualified_auto_context {
+                    self.forget_fresh_auto_context(k);
                 }
                 if self.current(d, socket) {
                     self.overview_directory_updated(

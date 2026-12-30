@@ -197,6 +197,35 @@ pub trait Organizer<T: crate::domains::external_bots::organizer::Writer>: Send +
     ) -> Reply<'a, Vec<(String, String)>>;
 }
 pub const WRITE_BATCH: usize = 8;
+/// Half-hour Core deadline after which a local unconfirmed flight becomes uncertain.
+pub const UNKNOWN_TIMEOUT_MS: i64 = 1_800_000;
+/// Maximum automatic bounded recoveries per unchanged matters cursor position.
+pub const MAX_UNKNOWN_RECOVERIES: i64 = 3;
+/// Cap automatic unknown recoveries per scheduler pass so other folders keep rotating.
+pub const UNKNOWN_RECOVERY_BATCH: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UnknownRecovery {
+    pub recovered: usize,
+    pub more: bool,
+}
+
+/// Bounded escalating backoff before re-planning from the original cursor.
+/// Returns `None` once the recovery budget for this cursor position is exhausted.
+pub fn unknown_recovery_backoff(prior_recoveries: i64) -> Option<i64> {
+    match prior_recoveries {
+        0 => Some(60_000),
+        1 => Some(300_000),
+        2 => Some(900_000),
+        _ => None,
+    }
+}
+
+/// Stable hash of a matters cursor position used for bounded recovery counting
+/// and immutable audit without retaining folder names or turn identifiers.
+pub fn recovery_cursor_digest(folder: &str, covered_until: i64, covered_turn: &str) -> String {
+    crate::legacy_digest::hash(&json!(["matters", folder, covered_until, covered_turn]).to_string())
+}
 /// No prompts, page bodies or replies are retained in D26. The adapter owns
 /// the durable response. Match numbered references against the original IDs.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -291,7 +320,10 @@ impl Flight {
     /// local locks. A local conflict cannot turn a receipt into a failure.
     pub fn retry_later(&mut self, at: i64) {
         self.confirm(at);
-        let deadline = self.confirmed_at.unwrap_or(at).saturating_add(1_800_000);
+        let deadline = self
+            .confirmed_at
+            .unwrap_or(at)
+            .saturating_add(UNKNOWN_TIMEOUT_MS);
         if at >= deadline {
             self.park();
         } else {
@@ -306,9 +338,9 @@ impl Flight {
     /// A confirmed result with a temporarily missing receipt uses its own clock.
     pub fn defer(&mut self, at: i64) {
         let deadline = match self.confirmed_at {
-            Some(time) => time.saturating_add(1_800_000),
+            Some(time) => time.saturating_add(UNKNOWN_TIMEOUT_MS),
             None if self.external => i64::MAX,
-            None => self.started.saturating_add(1_800_000),
+            None => self.started.saturating_add(UNKNOWN_TIMEOUT_MS),
         };
         self.unknown = at >= deadline;
         if self.external && self.confirmed_at.is_none() && self.polls >= 16 {
@@ -326,6 +358,40 @@ impl Flight {
     pub fn park(&mut self) {
         self.unknown = true;
         self.next_at = i64::MAX;
+    }
+
+    /// True only for a local (non-external) matters planning flight with a
+    /// valid request identity and zero staged, confirmed, or partially
+    /// applied side effects.
+    pub fn is_local_readonly_matters(&self) -> bool {
+        !self.external
+            && self.organizer.is_none()
+            && !self.prepared
+            && self.offset == 0
+            && self.retry_pages.is_empty()
+            && self.result_hash.is_empty()
+            && self.confirmed_at.is_none()
+            && self.errors.is_none()
+            && self.merge.is_none()
+            && !self.groups_done
+            && self.merge_books.is_empty()
+            && self.merge_after.is_empty()
+            && self.range_key.is_empty()
+            && !self.last
+            && self.key.len() == 64
+            && self.key.bytes().all(|b| b.is_ascii_hexdigit())
+            && self.started > 0
+            && self.binding.as_ref().is_some_and(|b| !b.author.is_empty())
+    }
+
+    /// True when a local read-only matters flight is either legacy parked as
+    /// unknown (`next_at == i64::MAX`) or has reached its half-hour Core
+    /// deadline and is due for inspection.
+    pub fn is_unknown_recoverable(&self, next_at: i64, at: i64) -> bool {
+        self.is_local_readonly_matters()
+            && ((next_at == i64::MAX && self.unknown)
+                || (next_at <= at
+                    && (self.unknown || at >= self.started.saturating_add(UNKNOWN_TIMEOUT_MS))))
     }
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -369,6 +435,7 @@ pub struct Cursor {
     pub covered: (i64, String),
     pub retry: (i64, String),
     pub failures: i64,
+    pub recoveries: i64,
     pub last_success: i64,
     pub limit: usize,
     pub flight: Option<Flight>,
@@ -456,4 +523,139 @@ pub fn eligible(c: &Chapter, policy: &dyn Policy) -> bool {
         && std::iter::once(c.title.as_str())
             .chain(c.sources.iter().map(|s| string(&s["content"])))
             .all(|v| !policy.looks_secret(v) && policy.sensitive_words(v).is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_local_flight() -> Flight {
+        Flight {
+            key: crate::legacy_digest::hash("matters-flight"),
+            external: false,
+            started: 1_000,
+            end: (123, "t1".into()),
+            binding: Some(InputBinding {
+                author: "bot-a".into(),
+                privacy: 1,
+                keys: vec!["bot:bot-a".into()],
+                versions: crate::legacy_digest::hash("v"),
+                digest: crate::legacy_digest::hash("m"),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_readonly_matters_rejects_external_staged_partial_and_invalid_identity() {
+        let base = valid_local_flight();
+        assert!(base.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.external = true;
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.organizer = Some("ext".into());
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.prepared = true;
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.offset = 1;
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.retry_pages.push_back(0);
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.result_hash = crate::legacy_digest::hash("reply");
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.confirmed_at = Some(2_000);
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.errors = Some("第1页校验或版本冲突".into());
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.merge = Some(("a".into(), "b".into(), vec![]));
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.groups_done = true;
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.merge_books.insert("book".into(), "stamp".into());
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.merge_after = "p1".into();
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.range_key = crate::legacy_digest::hash("range");
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.last = true;
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.key = "short".into();
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.key = "z".repeat(64);
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.started = 0;
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.binding = None;
+        assert!(!f.is_local_readonly_matters());
+
+        let mut f = base.clone();
+        f.binding.as_mut().unwrap().author.clear();
+        assert!(!f.is_local_readonly_matters());
+    }
+
+    #[test]
+    fn unknown_recoverable_respects_legacy_park_and_half_hour_deadline() {
+        let mut parked = valid_local_flight();
+        parked.park();
+        assert!(parked.is_unknown_recoverable(i64::MAX, 2_000));
+
+        let unparked = valid_local_flight();
+        assert!(!unparked.is_unknown_recoverable(i64::MAX, 2_000));
+        assert!(!unparked.is_unknown_recoverable(31_000, 31_000));
+        assert!(!unparked.is_unknown_recoverable(1_800_999, 1_800_999));
+        assert!(unparked.is_unknown_recoverable(1_801_000, 1_801_000));
+        assert!(!unparked.is_unknown_recoverable(1_802_000, 1_801_000));
+    }
+
+    #[test]
+    fn unknown_recovery_backoff_is_escalating_and_bounded() {
+        assert_eq!(unknown_recovery_backoff(0), Some(60_000));
+        assert_eq!(unknown_recovery_backoff(1), Some(300_000));
+        assert_eq!(unknown_recovery_backoff(2), Some(900_000));
+        assert_eq!(unknown_recovery_backoff(MAX_UNKNOWN_RECOVERIES), None);
+        assert_eq!(unknown_recovery_backoff(-1), None);
+
+        let a = recovery_cursor_digest("repo", 100, "t1");
+        let b = recovery_cursor_digest("repo", 100, "t2");
+        let c = recovery_cursor_digest("other", 100, "t1");
+        assert_eq!(a.len(), 64);
+        assert_eq!(a, recovery_cursor_digest("repo", 100, "t1"));
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
 }

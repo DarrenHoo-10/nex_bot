@@ -512,20 +512,33 @@ impl<M: Send> PgTx<M> {
                 )
             ),
             {verified},
+            leaf_keys AS MATERIALIZED (
+              SELECT coalesce(jsonb_object_agg(id, true), '{{}}'::jsonb) AS ids FROM leaves
+            ),
+            matched_keys AS MATERIALIZED (
+              SELECT coalesce(jsonb_object_agg(id, true), '{{}}'::jsonb) AS ids FROM matched
+            ),
             valid AS MATERIALIZED (
-              SELECT m.* FROM candidates m JOIN leaves l ON l.wid=m.wid AND l.id=m.id
+              SELECT m.* FROM candidates m WHERE (SELECT ids FROM leaf_keys) ? m.id
+            ),
+            valid_map AS MATERIALIZED (
+              SELECT coalesce(
+                jsonb_object_agg(id, jsonb_build_object('bot_id', bot_id, 'kind', kind)),
+                '{{}}'::jsonb
+              ) AS items
+              FROM valid
             ),
             complete AS (
               SELECT v.* FROM valid v
-              JOIN matched mt ON mt.wid=v.wid AND mt.id=v.id
-              WHERE NOT EXISTS(
-                SELECT FROM app.assistant_topic_evidence e
-                LEFT JOIN valid f ON f.wid=e.wid AND e.memory_id=f.id
-                WHERE e.wid=v.wid AND e.topic_id=v.id
-                  AND (f.id IS NULL OR f.kind='topic'
-                    OR (v.topic_owner='bot' AND v.bot_id<>f.bot_id)
-                    OR (f.kind='experience' AND (v.bot_id<>f.bot_id OR v.topic_owner='user')))
-              )
+              WHERE (SELECT ids FROM matched_keys) ? v.id
+                AND NOT EXISTS(
+                  SELECT FROM app.assistant_topic_evidence e
+                  CROSS JOIN LATERAL (SELECT (SELECT items FROM valid_map) -> e.memory_id AS f) vf
+                  WHERE e.wid=v.wid AND e.topic_id=v.id
+                    AND (vf.f IS NULL OR vf.f->>'kind'='topic'
+                      OR (v.topic_owner='bot' AND v.bot_id<>vf.f->>'bot_id')
+                      OR (vf.f->>'kind'='experience' AND (v.bot_id<>vf.f->>'bot_id' OR v.topic_owner='user')))
+                )
             )
             SELECT c.id, c.bot_id, coalesce(c.topic_owner, 'bot')
             FROM complete c

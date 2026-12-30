@@ -118,7 +118,7 @@ pub(super) fn exact_keys(seed: &str) -> String {
     graph(seed, Access::Bot, "true", true)
 }
 
-fn graph(seed: &str, access: Access, exact: &str, keys_only: bool) -> String {
+pub(super) fn graph(seed: &str, access: Access, exact: &str, keys_only: bool) -> String {
     let (rights, policy, containers, verified) = match access {
         Access::Bot => (
             if keys_only {
@@ -221,10 +221,9 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
          jsonb_build_object('botId',m.bot_id,'kind',m.kind,'refs',CASE WHEN m.role='container' THEN (
            SELECT jsonb_agg(DISTINCT obj.ref ORDER BY obj.ref)
            FROM children c JOIN eligible child ON child.id=c.topic_id AND child.wid=c.wid
-           JOIN complete_leaves ok ON ok.id=child.id AND ok.wid=child.wid
            JOIN app.assistant_memory_refs r ON r.wid=child.wid AND r.memory_id=child.id AND r.history_version IS NULL
            CROSS JOIN LATERAL (SELECT child.refs_json::jsonb -> ((r.ord-1)::int) AS ref) obj
-           WHERE c.parent_id=m.id AND c.wid=m.wid
+           WHERE c.parent_id=m.id AND c.wid=m.wid AND (SELECT ids FROM complete_keys) ? child.id
          ) ELSE m.refs_json::jsonb END,'aliases',m.aliases_json::jsonb,{extra}) extra
       FROM eligible m WHERE (SELECT jsonb_object_agg(id,true) FROM winners) ? m.id"#
     )

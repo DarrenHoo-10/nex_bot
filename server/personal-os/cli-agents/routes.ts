@@ -1218,7 +1218,7 @@ export class CliAgentRoutes {
     const result = await this.hub.branches(request.sessionId, deviceId, cwd);
     if (!result.git) return { status: 200, body: result };
     const repoRoot = result.worktrees?.[0]?.path ?? cwd;
-    const namedWorktrees = this.worktreeAliases.listForRepo(deviceId, repoRoot, result.worktrees);
+    const namedWorktrees = this.worktreeAliases.listForRepo(deviceId, repoRoot, result.worktrees, result.worktreesTruncated);
     return { status: 200, body: { ...result, repoRoot, namedWorktrees } };
   }
 

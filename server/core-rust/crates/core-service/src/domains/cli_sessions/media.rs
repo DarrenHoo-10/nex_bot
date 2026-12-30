@@ -459,6 +459,40 @@ impl Hub {
     ) -> Result<()> {
         self.sign_cli_media(tx, d, args, &[]).await
     }
+    pub(super) async fn deliver_media_with_prefix(
+        &self,
+        tx: &mut PgWrite,
+        d: &str,
+        args: &mut Value,
+        prefix_len: usize,
+    ) -> Result<()> {
+        if prefix_len == 0 {
+            return self.deliver_media(tx, d, args).await;
+        }
+        let Some(text) = args["text"].as_str() else {
+            return Ok(());
+        };
+        if text.len() < prefix_len || !text.is_char_boundary(prefix_len) {
+            return self.deliver_media(tx, d, args).await;
+        }
+        let (prefix, tail) = text.split_at(prefix_len);
+        if !tail.contains("/api/cli-agents/images/") {
+            return Ok(());
+        }
+        let prefix = prefix.to_owned();
+        let tail = tail.to_owned();
+        let mut tail_args = json!({"text": tail});
+        self.deliver_media(tx, d, &mut tail_args).await?;
+        let signed_tail = tail_args["text"].as_str().unwrap_or(&tail);
+        if let Some(combined) =
+            core_domain::domains::cli_sessions::auto_context::wrap_prompt(&prefix, signed_tail)
+        {
+            args["text"] = json!(combined);
+        } else {
+            args["text"] = json!(signed_tail);
+        }
+        Ok(())
+    }
     pub(crate) async fn sign_cli_media(
         &self,
         tx: &mut PgWrite,

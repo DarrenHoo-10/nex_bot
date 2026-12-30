@@ -35,6 +35,7 @@ async fn claimed(db: &Database) -> Driver {
         prewarm: None,
     };
     Driver {
+        memory: None,
         engine: Arc::new(Engine::new(supervisor, Arc::new(ports))),
         store,
         ctx,

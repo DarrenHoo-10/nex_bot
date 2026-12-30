@@ -28,16 +28,23 @@ const STALLED_BOT_BATCH: usize = 128;
 const STALLED_SESSION_BATCH: usize = 256;
 
 type SessionRow = (String, String, String, Option<String>);
+type Directory<'a> = (&'a str, &'a str, Option<&'a str>);
+
+fn directory(row: &SessionRow) -> Directory<'_> {
+    (&row.1, &row.2, row.3.as_deref())
+}
+
 type MatterStateRow = (i64, String, i64, i64);
 type StalledBatch<'a> = (
     Vec<&'a str>,
     Vec<i64>,
     Vec<&'a str>,
-    HashMap<&'a str, &'a str>,
+    HashMap<&'a str, Directory<'a>>,
 );
 
 struct StalledSessionCandidate<'a> {
     session_key: &'a str,
+    directory: Directory<'a>,
     folder_key: &'a str,
     covered_until: i64,
     covered_turn: &'a str,
@@ -63,6 +70,7 @@ fn collect_stalled_candidates<'a>(
         for row in list {
             candidates.push(StalledSessionCandidate {
                 session_key: row.0.as_str(),
+                directory: directory(row),
                 folder_key: folder_key.as_str(),
                 covered_until,
                 covered_turn,
@@ -75,25 +83,27 @@ fn collect_stalled_candidates<'a>(
 fn next_stalled_batch<'a>(
     candidates: &[StalledSessionCandidate<'a>],
     cursor: &mut usize,
-    stalled_folders: &HashSet<&'a str>,
+    stalled: &HashSet<Directory<'a>>,
     batch_size: usize,
 ) -> StalledBatch<'a> {
     let mut session_keys = Vec::new();
     let mut covered_untils = Vec::new();
     let mut covered_turns = Vec::new();
-    let mut session_folders = HashMap::new();
+    let mut directories = HashMap::new();
     while *cursor < candidates.len() && session_keys.len() < batch_size {
         let item = &candidates[*cursor];
         *cursor += 1;
-        if stalled_folders.contains(item.folder_key) {
+        // Different repositories can have the same leaf name (and cursor).
+        // Only skip sessions from a directory that actually had a waiting turn.
+        if stalled.contains(&item.directory) {
             continue;
         }
         session_keys.push(item.session_key);
         covered_untils.push(item.covered_until);
         covered_turns.push(item.covered_turn);
-        session_folders.insert(item.session_key, item.folder_key);
+        directories.insert(item.session_key, item.directory);
     }
-    (session_keys, covered_untils, covered_turns, session_folders)
+    (session_keys, covered_untils, covered_turns, directories)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,26 +132,135 @@ fn clip_chars(raw: &str, max_chars: usize) -> String {
     raw.chars().take(max_chars).collect()
 }
 
-fn format_project_names(
-    folders: &[&Vec<SessionRow>],
-    resolver: &project::ProjectMap,
-    books: &HashMap<String, String>,
-) -> String {
-    let mut seen = BTreeSet::new();
-    let mut names = Vec::new();
-    for sessions in folders {
-        let Some((_, device, cwd, repo_root)) = sessions.first() else {
-            continue;
-        };
-        let key = resolver
-            .resolve(cwd, repo_root.as_deref(), Some(device.as_str()))
-            .unwrap_or_else(|| DAILY.to_owned());
-        let label = books.get(&key).cloned().unwrap_or(key);
-        if seen.insert(label.clone()) {
-            names.push(label);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Issue {
+    Failures,
+    Stalled,
+}
+
+impl Issue {
+    fn legacy_key(self) -> &'static str {
+        match self {
+            Self::Failures => "nexagent:failures",
+            Self::Stalled => "nexagent:stalled",
         }
     }
-    names.join("、")
+
+    fn prefix(self) -> String {
+        match self {
+            Self::Failures => format!("以下项目的编码会话已连续 {STEP_FAILURES} 次没有整理成功："),
+            Self::Stalled => {
+                "以下项目有超过一天的编码会话还没有整理，且最近 6 小时没有成功的整理：".into()
+            }
+        }
+    }
+}
+
+const PROJECT_ADVICE: &str = "。请检查记忆模型配置与服务状态。";
+
+struct ProjectAlert {
+    issue: Issue,
+    key: String,
+    name: String,
+}
+
+impl ProjectAlert {
+    fn new(issue: Issue, project: &str, title: Option<&str>, masks: &Masks) -> Self {
+        let name = title
+            .into_iter()
+            .chain([project])
+            .map(str::trim)
+            .find(|s| {
+                !s.is_empty()
+                    && !s.contains(['/', '\\'])
+                    && !s.contains(char::is_control)
+                    && validate_content("", s).is_ok()
+                    && !permission_memory(s)
+            })
+            .unwrap_or("未命名项目");
+        Self {
+            issue,
+            key: format!("{}:{}", issue.legacy_key(), hash(project)),
+            name: masks.redact(name),
+        }
+    }
+
+    fn notice(&self) -> MemoryAlert {
+        MemoryAlert {
+            key: self.key.clone(),
+            title: match self.issue {
+                Issue::Failures => "编码会话整理连续失败",
+                Issue::Stalled => "编码会话整理停滞",
+            }
+            .into(),
+            detail: format!("{}{}{PROJECT_ADVICE}", self.issue.prefix(), self.name),
+        }
+    }
+
+    fn batch(projects: &[&Self]) -> (String, String) {
+        if let [project] = projects {
+            let notice = project.notice();
+            return (notice.title, notice.detail);
+        }
+        let mut lines = Vec::new();
+        for issue in [Issue::Failures, Issue::Stalled] {
+            let names: Vec<_> = projects
+                .iter()
+                .filter(|p| p.issue == issue)
+                .map(|p| p.name.as_str())
+                .collect();
+            if !names.is_empty() {
+                // Leave room in the 4000-unit todo for both issue types.
+                let mut list = String::new();
+                let mut units = 0;
+                for name in &names {
+                    units += name.encode_utf16().count() + 1;
+                    if units > 1800 {
+                        list.push_str(&format!("…（共 {} 个项目）", names.len()));
+                        break;
+                    }
+                    if !list.is_empty() {
+                        list.push('、');
+                    }
+                    list.push_str(name);
+                }
+                lines.push(format!("{}{list}", issue.prefix()));
+            }
+        }
+        (
+            "编码会话整理异常".into(),
+            format!("{}{PROJECT_ADVICE}", lines.join("。\n")),
+        )
+    }
+}
+
+fn project_alerts(
+    issue: Issue,
+    directories: HashSet<Directory<'_>>,
+    resolver: &project::ProjectMap,
+    books: &HashMap<String, String>,
+    masks: &Masks,
+) -> Vec<ProjectAlert> {
+    // Identity follows repository roots and aliases, never the display name.
+    let projects: BTreeSet<_> = directories
+        .into_iter()
+        .map(|(device, cwd, root)| {
+            resolver
+                .resolve(cwd, root, Some(device))
+                .unwrap_or_else(|| DAILY.to_owned())
+        })
+        .collect();
+    projects
+        .into_iter()
+        .map(|project| {
+            ProjectAlert::new(
+                issue,
+                &project,
+                books.get(&project).map(String::as_str),
+                masks,
+            )
+        })
+        .collect()
 }
 
 impl<M: Send> PgTx<M> {
@@ -238,8 +357,20 @@ impl<M: Send> PgTx<M> {
         masks: &Masks,
         at: i64,
     ) -> Result<Vec<MemoryAlert>> {
+        let (mut alerts, projects) = self.inspect_memory_health(owner, masks, at).await?;
+        alerts.extend(projects.iter().map(ProjectAlert::notice));
+        Ok(alerts)
+    }
+
+    async fn inspect_memory_health(
+        &mut self,
+        owner: &str,
+        masks: &Masks,
+        at: i64,
+    ) -> Result<(Vec<MemoryAlert>, Vec<ProjectAlert>)> {
         self.check_manager(owner)?;
         let mut alerts = Vec::new();
+        let mut projects = Vec::new();
 
         // 1. Background memory step repeatedly failing (>= 3).
         let failing_steps: Vec<(String, String, String, i64, Option<String>)> = sqlx::query_as(
@@ -266,35 +397,47 @@ impl<M: Send> PgTx<M> {
             });
         }
 
-        // 2. Recall degraded: embed or rerank failing > 20% of >= 5 task calls in the last hour.
+        // 2. Recall degraded: embed or rerank failing/timing out > 20% of >= 5 recall calls in the last hour.
         let hour_ago = at.saturating_sub(HOUR_MS);
-        let recall_stats: HashMap<String, (i64, i64)> = sqlx::query_as::<_, (String, i64, i64)>(
-            "SELECT purpose,
-                    count(*)::bigint,
-                    coalesce(sum(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)::bigint
-             FROM app.assistant_usage
-             WHERE wid = app.current_wid()
-               AND purpose IN ('embed', 'rerank')
-               AND task_id IS NOT NULL
-               AND created_at >= $1
-             GROUP BY purpose",
-        )
-        .bind(hour_ago)
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)?
-        .into_iter()
-        .map(|(purpose, total, failed)| (purpose, (total, failed)))
-        .collect();
+        let recall_stats: HashMap<String, (i64, i64, i64)> =
+            sqlx::query_as::<_, (String, i64, i64, i64)>(
+                "SELECT purpose,
+                        count(*)::bigint,
+                        coalesce(
+                          sum(CASE WHEN status IN ('failed', 'timeout') OR degraded THEN 1 ELSE 0 END),
+                          0
+                        )::bigint,
+                        coalesce(sum(CASE WHEN status = 'timeout' THEN 1 ELSE 0 END), 0)::bigint
+                 FROM app.assistant_usage
+                 WHERE wid = app.current_wid()
+                   AND purpose IN ('embed', 'rerank')
+                   AND status <> 'cancelled'
+                   AND (task_id IS NOT NULL OR degraded)
+                   AND created_at >= $1
+                 GROUP BY purpose",
+            )
+            .bind(hour_ago)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(|(purpose, total, failed, timed_out)| (purpose, (total, failed, timed_out)))
+            .collect();
         for (purpose, label) in [("embed", "查询向量"), ("rerank", "重排")] {
-            let (total, failed) = recall_stats.get(purpose).copied().unwrap_or((0, 0));
+            let (total, failed, timed_out) =
+                recall_stats.get(purpose).copied().unwrap_or((0, 0, 0));
             // failed / total > 0.2  <=>  failed * 5 > total
             if total >= DEGRADED_MIN_CALLS && failed.saturating_mul(5) > total {
+                let timeout_note = if timed_out > 0 {
+                    format!("（其中 {timed_out} 次超时）")
+                } else {
+                    String::new()
+                };
                 alerts.push(MemoryAlert {
                     key: format!("recall:{purpose}"),
                     title: format!("记忆召回降级：{label}失败"),
                     detail: format!(
-                        "最近一小时 {total} 次{label}请求中有 {failed} 次失败，失败时召回只能用关键词检索。请检查 Mac 上的向量与重排服务。"
+                        "最近一小时 {total} 次{label}请求中有 {failed} 次失败{timeout_note}，失败时召回只能用关键词检索。请检查 Mac 上的向量与重排服务。"
                     ),
                 });
             }
@@ -479,41 +622,46 @@ impl<M: Send> PgTx<M> {
                         })
                         .collect();
 
-                    let mut failing = Vec::new();
+                    let mut failing = HashSet::new();
                     for (key, list) in &folders {
                         let failures = states.get(key).map_or(0, |s| s.2);
                         if failures >= STEP_FAILURES {
-                            failing.push(list);
+                            failing.extend(list.iter().map(directory));
                         }
                     }
 
-                    let last_matter_usage: i64 = sqlx::query_scalar(
-                        "SELECT coalesce(max(created_at), 0)::bigint
-                         FROM app.assistant_usage
-                         WHERE wid = app.current_wid()
-                           AND purpose = $1
-                           AND status = 'succeeded'",
-                    )
-                    .bind(MATTER_PURPOSE)
-                    .fetch_one(self.connection())
-                    .await
-                    .map_err(db_error)?;
-                    let last_matter_state = states.values().map(|s| s.3).max().unwrap_or(0);
-                    let last_matter = last_matter_usage.max(last_matter_state);
-
-                    let mut stalled = Vec::new();
-                    if at.saturating_sub(last_matter) >= 6 * HOUR_MS {
+                    // Only a legacy workspace without any folder cursors can
+                    // use global success. Once partitioned, one project's last
+                    // run says nothing about a new folder without a state row.
+                    let last_matter_usage: i64 = if states.is_empty() {
+                        val!(
+                            self,
+                            "SELECT coalesce(max(created_at), 0)::bigint
+                             FROM app.assistant_usage
+                             WHERE wid = app.current_wid()
+                               AND purpose = $1
+                               AND status = 'succeeded'",
+                            MATTER_PURPOSE
+                        )
+                    } else {
+                        0
+                    };
+                    let mut stalled = HashSet::new();
+                    {
                         let day_ago = at.saturating_sub(DAY_MS);
-                        let candidates =
+                        let mut candidates =
                             collect_stalled_candidates(&folders, &states, &fallback, day_ago);
-                        let mut stalled_folders: HashSet<&str> = HashSet::new();
+                        candidates.retain(|c| {
+                            let last = states.get(c.folder_key).map_or(last_matter_usage, |s| s.3);
+                            at.saturating_sub(last) >= 6 * HOUR_MS
+                        });
                         let mut cursor = 0usize;
                         while cursor < candidates.len() {
-                            let (session_keys, covered_untils, covered_turns, session_folders) =
+                            let (session_keys, covered_untils, covered_turns, directories) =
                                 next_stalled_batch(
                                     &candidates,
                                     &mut cursor,
-                                    &stalled_folders,
+                                    &stalled,
                                     STALLED_SESSION_BATCH,
                                 );
                             if session_keys.is_empty() {
@@ -528,15 +676,9 @@ impl<M: Send> PgTx<M> {
                                 )
                                 .await?;
                             for session_key in waiting_sessions {
-                                if let Some(&folder_key) = session_folders.get(session_key.as_str())
-                                {
-                                    stalled_folders.insert(folder_key);
+                                if let Some(&directory) = directories.get(session_key.as_str()) {
+                                    stalled.insert(directory);
                                 }
-                            }
-                        }
-                        for (key, list) in &folders {
-                            if stalled_folders.contains(key.as_str()) {
-                                stalled.push(list);
                             }
                         }
                     }
@@ -568,25 +710,16 @@ impl<M: Send> PgTx<M> {
                         })
                         .collect();
 
-                        if !failing.is_empty() {
-                            let names = format_project_names(&failing, &resolver, &books);
-                            alerts.push(MemoryAlert {
-                                key: "nexagent:failures".to_owned(),
-                                title: "编码会话整理连续失败".to_owned(),
-                                detail: format!(
-                                    "以下项目的编码会话已连续 {STEP_FAILURES} 次没有整理成功：{names}。请检查记忆模型配置与服务状态。"
-                                ),
-                            });
-                        }
-                        if !stalled.is_empty() {
-                            let names = format_project_names(&stalled, &resolver, &books);
-                            alerts.push(MemoryAlert {
-                                key: "nexagent:stalled".to_owned(),
-                                title: "编码会话整理停滞".to_owned(),
-                                detail: format!(
-                                    "以下项目有超过一天的编码会话还没有整理，且最近 6 小时没有成功的整理：{names}。请检查记忆模型配置与服务状态。"
-                                ),
-                            });
+                        for (issue, directories) in
+                            [(Issue::Failures, failing), (Issue::Stalled, stalled)]
+                        {
+                            projects.extend(project_alerts(
+                                issue,
+                                directories,
+                                &resolver,
+                                &books,
+                                masks,
+                            ));
                         }
                     }
                 }
@@ -617,11 +750,50 @@ impl<M: Send> PgTx<M> {
             });
         }
 
-        Ok(alerts)
+        Ok((alerts, projects))
     }
 }
 
 impl PgWrite {
+    /// Persist an `embed` or `rerank` provider call outcome (status, latency,
+    /// provider origin, caller source, degradation flag, and token counts) in
+    /// `app.assistant_usage`. Never records raw prompt or document text.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_retrieval_usage(
+        &mut self,
+        owner: &str,
+        bot: &str,
+        purpose: &str,
+        model: &str,
+        provider_source: &str,
+        call_source: &str,
+        status: &str,
+        degraded: bool,
+        recall: bool,
+        reserved_tokens: i64,
+        input_tokens: i64,
+        duration_ms: i64,
+        started_at: i64,
+    ) -> Result<()> {
+        let row = super::stats::RetrievalUsage {
+            id: Uuid::new_v4(),
+            request_id: self.context().request_id(),
+            bot,
+            purpose,
+            model,
+            provider_source,
+            call_source,
+            status,
+            degraded,
+            recall,
+            reserved_tokens,
+            input_tokens,
+            duration_ms,
+            started_at,
+        };
+        self.record_retrieval_usage_batch(owner, &[row]).await
+    }
+
     /// Persist a lightweight query-time `embed` or `rerank` outcome in
     /// `app.assistant_usage` for
     /// `memory_health_alerts`'s `purpose` + `task_id IS NOT NULL` query.
@@ -635,23 +807,38 @@ impl PgWrite {
         at: i64,
     ) -> Result<()> {
         self.check_owner(owner)?;
-        if !matches!(purpose, "embed" | "rerank") || !matches!(status, "succeeded" | "failed") {
+        if !matches!(purpose, "embed" | "rerank")
+            || !matches!(status, "succeeded" | "failed" | "timeout")
+        {
             return Err(CoreError::Invalid);
         }
-        let bot_id = if bot.trim().is_empty() {
-            "workspace"
-        } else {
-            bot.trim()
+        let bot_id = {
+            let trimmed = bot.trim();
+            if trimmed.is_empty() {
+                "workspace"
+            } else {
+                trimmed
+            }
+        };
+        let model = {
+            let trimmed = model.trim();
+            if trimmed.is_empty() {
+                "(default)"
+            } else {
+                trimmed
+            }
         };
         let task_id = format!("recall:{}", self.context().request_id());
+        let degraded = status != "succeeded";
         let boot = self.fence().owner_boot();
         sqlx::query(
             "INSERT INTO app.assistant_usage(
                wid, id, bot_id, task_id, purpose, model, status,
                reserved_tokens, input_tokens, output_tokens,
-               created_at, finished_at, owner_boot
+               created_at, finished_at, owner_boot,
+               call_source, degraded
              )
-             VALUES(app.current_wid(), $1, $2, $3, $4, $5, $6, 0, 0, 0, $7, $7, $8)",
+             VALUES(app.current_wid(), $1, $2, $3, $4, $5, $6, 0, 0, 0, $7, $7, $8, 'recall', $9)",
         )
         .bind(id())
         .bind(bot_id)
@@ -661,6 +848,7 @@ impl PgWrite {
         .bind(status)
         .bind(at)
         .bind(boot)
+        .bind(degraded)
         .execute(self.connection())
         .await
         .map_err(db_error)?;
@@ -678,44 +866,72 @@ impl PgWrite {
         at: i64,
     ) -> Result<Vec<String>> {
         self.check_manager(owner)?;
-        let masks = self.vault_masks(vault).await?;
-        let alerts = self.memory_health_alerts(owner, &masks, at).await?;
+        let (epoch, masks) = self.vault_mask_snapshot(vault).await?;
+        let (alerts, projects) = self.inspect_memory_health(owner, &masks, at).await?;
+        let active_keys: Vec<_> = alerts
+            .iter()
+            .map(|a| a.key.as_str())
+            .chain(projects.iter().map(|p| p.key.as_str()))
+            .collect();
+
+        // Only the writer that activated a key may make its todo. Both steps
+        // commit together. Avoid a round trip per ongoing project.
+        let activated: Vec<String> = vals!(
+            self,
+            "INSERT INTO app.memory_alerts AS a(wid,key,raised_at)
+             SELECT app.current_wid(), k, $1 FROM unnest($2::text[]) k
+             WHERE NOT EXISTS (
+               SELECT FROM app.memory_alerts old
+               WHERE old.wid=app.current_wid() AND old.key=k AND old.cleared_at IS NULL
+             )
+             ORDER BY k
+             ON CONFLICT (wid,key) DO UPDATE SET
+               raised_at=excluded.raised_at, cleared_at=NULL, todo_id=NULL
+             WHERE a.cleared_at IS NOT NULL
+             RETURNING key",
+            at,
+            &active_keys
+        );
+        let mut new: HashSet<_> = activated.iter().map(String::as_str).collect();
+        if projects.iter().any(|p| new.contains(p.key.as_str())) {
+            self.inherit_project_notices(&projects, &mut new).await?;
+        }
+
+        let mut notices: Vec<_> = alerts
+            .iter()
+            .filter(|a| new.contains(a.key.as_str()))
+            .map(|a| (vec![a.key.as_str()], a.title.clone(), a.detail.clone()))
+            .collect();
+        // A shared todo is the durable delivery receipt for this round. Each
+        // project can clear or recur independently of its original siblings.
+        let pending: Vec<_> = projects
+            .iter()
+            .filter(|p| new.contains(p.key.as_str()))
+            .collect();
+        if !pending.is_empty() {
+            let (title, detail) = ProjectAlert::batch(&pending);
+            notices.push((
+                pending.iter().map(|p| p.key.as_str()).collect(),
+                title,
+                detail,
+            ));
+        }
+        if !notices.is_empty() {
+            self.check_vault_mask_epoch(epoch).await?;
+        }
         let mut raised = Vec::new();
-        for alert in &alerts {
-            let active: bool = val!(
-                self,
-                "SELECT EXISTS(
-                   SELECT 1 FROM app.memory_alerts
-                   WHERE wid = app.current_wid() AND key = $1 AND cleared_at IS NULL
-                 )",
-                &alert.key
-            );
-            if active {
-                continue;
-            }
-            let safe_title = clip_utf16(&masks.redact(&alert.title), 120);
-            let safe_detail = clip_utf16(&masks.redact(&alert.detail), 4000);
+        for (keys, title, detail) in notices {
+            let safe_title = clip_utf16(&masks.redact(&title), 120);
+            let safe_detail = clip_utf16(&masks.redact(&detail), 4000);
             let title = if safe_title.is_empty() {
                 "记忆健康提醒".to_owned()
             } else {
                 safe_title
             };
             let todo_id = self.todo_notice(todos, &title, &safe_detail).await?;
-            exec!(
-                self,
-                "INSERT INTO app.memory_alerts(wid, key, todo_id, raised_at, cleared_at)
-                 VALUES(app.current_wid(), $1, $2, $3, NULL)
-                 ON CONFLICT(wid, key) DO UPDATE
-                   SET todo_id = excluded.todo_id,
-                       raised_at = excluded.raised_at,
-                       cleared_at = NULL",
-                &alert.key,
-                &todo_id,
-                at
-            );
-            raised.push(alert.key.clone());
+            self.link_memory_alerts(&keys, &todo_id, at).await?;
+            raised.extend(keys.into_iter().map(str::to_owned));
         }
-        let active_keys: Vec<&str> = alerts.iter().map(|a| a.key.as_str()).collect();
         exec!(
             self,
             "UPDATE app.memory_alerts
@@ -728,11 +944,99 @@ impl PgWrite {
         );
         Ok(raised)
     }
+
+    async fn link_memory_alerts(&mut self, keys: &[&str], todo: &str, at: i64) -> Result<()> {
+        let linked = exec!(
+            self,
+            "UPDATE app.memory_alerts SET todo_id=$1, raised_at=$2
+             WHERE wid=app.current_wid() AND key=ANY($3::text[])
+               AND cleared_at IS NULL AND todo_id IS NULL",
+            todo,
+            at,
+            keys
+        );
+        if linked != keys.len() as u64 {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    // The legacy key has no membership data. Only inherit the receipt for
+    // unambiguous names in the original todo. A blanket transfer would hide
+    // new projects that appeared while that alert was already active.
+    async fn inherit_project_notices(
+        &mut self,
+        projects: &[ProjectAlert],
+        new: &mut HashSet<&str>,
+    ) -> Result<()> {
+        let previous: Vec<(String, String, i64, String)> = sqlx::query_as(
+            "SELECT a.key,t.id,a.raised_at,t.description
+             FROM app.memory_alerts a JOIN app.todos t ON (t.wid,t.id)=(a.wid,a.todo_id)
+             WHERE a.wid=app.current_wid() AND a.cleared_at IS NULL
+               AND a.key IN ('nexagent:stalled','nexagent:failures')
+               AND t.workspace_id='personal' AND t.owner_user_id='local-owner'",
+        )
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for (key, todo, at, detail) in previous {
+            let issue = if key == Issue::Stalled.legacy_key() {
+                Issue::Stalled
+            } else {
+                Issue::Failures
+            };
+            let Some(names) = detail
+                .strip_prefix(&issue.prefix())
+                .and_then(|s| s.strip_suffix(PROJECT_ADVICE))
+            else {
+                continue;
+            };
+            let mut by_name = HashMap::new();
+            for p in projects.iter().filter(|p| p.issue == issue) {
+                by_name
+                    .entry(p.name.as_str())
+                    .and_modify(|e| *e = None)
+                    .or_insert(Some(p.key.as_str()));
+            }
+            let mut keys = Vec::new();
+            for name in names.split('、') {
+                if let Some(&Some(project)) = by_name.get(name)
+                    && new.remove(project)
+                {
+                    keys.push(project);
+                }
+            }
+            if !keys.is_empty() {
+                self.link_memory_alerts(&keys, &todo, at).await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn project_identity_ignores_titles_and_notices_hide_paths_and_vault_values() {
+        let mut masks = Masks::default();
+        masks.include_injected("fixture-private");
+        let alert = |key, title| ProjectAlert::new(Issue::Failures, key, Some(title), &masks);
+        let original = alert("repo", "fixture-private");
+        assert!(!original.notice().detail.contains("fixture-private"));
+        assert!(!original.key.contains("repo"));
+        assert_eq!(original.key, alert("repo", "new title").key);
+        assert_ne!(original.key, alert("other", "fixture-private").key);
+        for path in ["/work/private/repo", r"C:\work\private\repo"] {
+            assert_eq!(alert("repo", path).name, "repo");
+        }
+        let oversized = alert("bulk", &"测".repeat(2000));
+        let stalled = ProjectAlert::new(Issue::Stalled, "visible", None, &masks);
+        let (_, detail) = ProjectAlert::batch(&[&original, &oversized, &stalled]);
+        assert!(detail.contains("共 2 个项目") && detail.contains("visible"));
+        assert!(detail.encode_utf16().count() <= 4000);
+    }
 
     #[test]
     fn utf16_clipping_keeps_multibyte_boundaries_and_fits_todo_limits() {
@@ -792,16 +1096,16 @@ mod unit_tests {
         assert_eq!(keys1, vec!["s-a1", "s-a2"]);
         assert_eq!(untils1, vec![1000, 1000]);
         assert_eq!(turns1, vec!["t-1", "t-1"]);
-        assert_eq!(map1.get("s-a1").copied(), Some("alpha"));
+        assert_eq!(map1.get("s-a1").copied(), Some(("d1", "/work/alpha", None)));
 
-        stalled.insert("alpha");
+        stalled.insert(("d1", "/work/alpha", None));
         let (keys2, untils2, turns2, map2) =
             next_stalled_batch(&candidates, &mut cursor, &stalled, 2);
         // `s-a3` is skipped because `alpha` is already confirmed stalled.
         assert_eq!(keys2, vec!["s-g1"]);
         assert_eq!(untils2, vec![500]);
         assert_eq!(turns2, vec!["t-fb"]);
-        assert_eq!(map2.get("s-g1").copied(), Some("gamma"));
+        assert_eq!(map2.get("s-g1").copied(), Some(("d1", "/work/gamma", None)));
         assert_eq!(cursor, candidates.len());
     }
 }
@@ -832,12 +1136,15 @@ mod pg_tests {
                 INSERT INTO app.cli_memory_state(wid,id,covered_until,covered_turn,failures,next_at)
                   VALUES(app.current_wid(),1,1000,'t-mid',0,0);
 
+                -- A global success from beta cannot cover folders without state.
+                INSERT INTO app.assistant_usage(wid,id,bot_id,purpose,model,status,reserved_tokens,created_at)
+                  VALUES(app.current_wid(),'last','workspace','nexagent-matters','m','succeeded',0,{now_ms});
                 -- Per-folder matter_state cursors: alpha uses C-collation tie-break ('a' > 'Z'),
                 -- beta is already fully covered at its exact (ended_at, turn_id).
                 INSERT INTO app.matter_state(wid,project_key,covered_until,covered_turn,failures,next_at,retry_until,retry_turn,last_success)
                   VALUES
                     (app.current_wid(),'alpha',{day_ago},'Z',0,0,0,'',0),
-                    (app.current_wid(),'beta',{day_ago},'t-2',0,0,0,'',0);
+                    (app.current_wid(),'beta',{day_ago},'t-2',0,0,0,'',{now_ms});
 
                 INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at,hidden)
                   VALUES
@@ -923,17 +1230,16 @@ mod pg_tests {
                 .unwrap();
             tx.commit().await.unwrap();
 
-            let stalled = alerts
-                .iter()
-                .find(|a| a.key == "nexagent:stalled")
-                .expect("expected nexagent:stalled alert");
-            assert!(
-                stalled.detail.contains("alpha、epsilon、gamma、zeta"),
-                "unexpected stalled projects: {}",
-                stalled.detail
-            );
-            assert!(!stalled.detail.contains("beta"), "{}", stalled.detail);
-            assert!(!stalled.detail.contains("delta"), "{}", stalled.detail);
+            let stalled = alerts.iter()
+                .filter(|a| a.key.starts_with("nexagent:stalled:"))
+                .collect::<Vec<_>>();
+            let expected = ["alpha", "epsilon", "gamma", "zeta"];
+            assert_eq!(stalled.len(), expected.len());
+            for (alert, name) in stalled.iter().zip(expected) {
+                assert_eq!(alert.key, format!("nexagent:stalled:{}", hash(name)));
+                assert!(alert.detail.contains(name));
+                assert!(!alert.detail.contains("/work/"));
+            }
 
             // Verify 1042 health-related indexes were installed.
             let idx_count: i64 = sqlx::query_scalar(

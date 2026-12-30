@@ -4,6 +4,26 @@ mod candidate;
 use candidate::DueRun;
 
 impl DueRun {
+    /// Returns bot, bounded query and an opaque input-version key. Eligibility
+    /// never relies on a successful directory/skills projection.
+    pub async fn recall_query(
+        &self,
+        read: &mut PgRead,
+        vault: &core_domain::domains::vault::VaultKey,
+    ) -> Result<Option<(String, String, String)>> {
+        if self.reason.is_some() {
+            return Ok(None);
+        }
+        read.prepare_task_recall(
+            &self.conversation,
+            &self.bot,
+            &self.task,
+            self.generation.checked_add(1).ok_or(CoreError::Invalid)?,
+            vault,
+        )
+        .await
+    }
+
     pub async fn prepare_prompt(
         &self,
         read: &mut PgRead,

@@ -235,7 +235,12 @@ async fn embed_one(
     let config = state.service::<Config>()?;
     let store = state.store()?;
     let mut tx = store.read(ctx).await?;
-    let providers = Providers::load(&mut tx, OWNER, &config).await?;
+    let providers = Providers::load(&mut tx, OWNER, &config).await?.measured(
+        store,
+        ctx,
+        "workspace",
+        "device_write_embed",
+    );
     let Some(model) = providers.model() else {
         return Ok(());
     };
@@ -469,7 +474,9 @@ async fn execute(
         v["expectedVersion"] = json!(version);
     }
     let prepared = if command == "embed" {
-        let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config).await?;
+        let providers = Providers::load(&mut store.read(ctx).await?, OWNER, &config)
+            .await?
+            .measured(store, ctx, "workspace", "device_embed");
         Some(
             Search {
                 store,
@@ -504,7 +511,7 @@ async fn execute(
     tx.commit().await?;
     if matches!(command, "create" | "update") {
         if (v["syncEmbed"] == true || v["sync"] == true) && response["deduplicated"] != true {
-            let _ = tokio::time::timeout(
+            let _ = Providers::timeout(
                 Duration::from_secs(10),
                 embed_one(state, ctx, &fence, &safe),
             )

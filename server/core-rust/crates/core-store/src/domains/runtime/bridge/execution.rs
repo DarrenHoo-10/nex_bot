@@ -146,6 +146,7 @@ impl Workspace {
         } else {
             None
         };
+        let recall_digest = cached.as_ref().map(|hit| hit.digest.clone());
         let (peers, peer_status, skills, memory) = if let Some(hit) = cached {
             (hit.peers, hit.status, hit.skills, hit.memory)
         } else {
@@ -156,13 +157,25 @@ impl Workspace {
             };
             (peers, status, masked_skills(&masks), None)
         };
-        let memory = if isolated || !caller.permits("memory.find") {
+        let mut memory = if isolated || !caller.permits("memory.find") {
             String::new()
         } else if let Some(memory) = memory {
             memory
         } else {
             masks.redact(&tx.prompt_memory(bot, !private).await?)
         };
+        if task.is_some() && !isolated && private && grants.permits("memory.find")? {
+            prepared::recall::append(
+                tx,
+                &scope,
+                bot,
+                epoch,
+                &masks,
+                recall_digest.as_deref(),
+                &mut memory,
+            )
+            .await?;
+        }
         Ok((
             catalog::Prompt {
                 grants,

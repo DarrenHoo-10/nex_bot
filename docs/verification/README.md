@@ -2,6 +2,7 @@
 
 - [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)
 
+- [0.9.121 全量四端与 Rust Core 发布验收 · 异步交互、子会话免未读、Pi 兼容、工作树别名与防截断及大段粘贴不闪烁（2026-12-30）](release-09121-20261230.md)
 - [Rust Core 运行时执行链路优化、`control.allowed` 计划缓存与 6 项 PG17 迁移上线验收（2026-12-30）](core-rust-gcp-9cbd828e-20261230.md)
 - [Rust Core 子会话首屏未折叠与协作列表批量化修复上线验收（2026-12-30）](core-rust-gcp-77b3fb5e-20261230.md)
 - [Rust Core 并发细化、21 项 PG17 迁移与 SiliconFlow / TokenDance 上线验收（2026-12-30）](core-rust-gcp-a36f62bd-20261230.md)

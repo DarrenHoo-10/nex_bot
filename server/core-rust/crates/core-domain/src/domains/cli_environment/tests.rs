@@ -61,9 +61,28 @@ fn alias_normalization_stable_live_before_stale() {
     assert_eq!(path_key("X:"), "x:/");
     assert!(absolute(&json!("//host")).is_err());
     let rows = vec![json!({"path":"C:/OLD"}), json!({"path":"C:/repo"})];
-    let a = replies::aliases(rows, &json!([{"path":"c:\\REPO\\","branch":"main"}]));
+    let a = replies::aliases(
+        rows.clone(),
+        &json!([{"path":"c:\\REPO\\","branch":"main"}]),
+        false,
+    );
     assert_eq!(a[0]["branch"], "main");
     assert_eq!(a[1]["stale"], true);
+    let truncated = replies::aliases(rows, &json!([{"path":"c:\\REPO\\","branch":"main"}]), true);
+    assert!(truncated[0].get("stale").is_none());
+    assert_eq!(truncated[1]["branch"], "main");
+    let wide: Vec<Value> = (0..260)
+        .map(|i| json!({"path": format!("/repo/wt-{i}"), "branch": format!("b-{i}")}))
+        .collect();
+    let parsed = replies::result(
+        "d",
+        "branches",
+        None,
+        &json!({"git":true,"branches":["main"],"worktrees":wide,"worktreesTruncated":true}),
+    )
+    .unwrap();
+    assert_eq!(parsed["worktrees"].as_array().unwrap().len(), 260);
+    assert_eq!(parsed["worktreesTruncated"], true);
 }
 fn board() -> Snapshot {
     Snapshot {

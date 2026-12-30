@@ -43,6 +43,7 @@ impl<M: Send> PgTx<M> {
         // starter cannot compose with the remainder. For any uncertain
         // boundary (including combining marks) check the complete field.
         let mut matches = Vec::new();
+        let mut doc_matches = Vec::new();
         if doc.is_none() {
             let mut after = i64::MIN;
             loop {
@@ -68,6 +69,79 @@ impl<M: Send> PgTx<M> {
                 matches.extend(ids);
                 after = next;
             }
+            let mut doc_after: Option<String> = None;
+            loop {
+                let (count, end, ids): (i64, Option<String>, Vec<String>) = sqlx::query_as(
+                    "WITH page AS MATERIALIZED (
+                       SELECT d.id,d.title,c.content,d.summary,d.page_slug
+                       FROM app.memory_documents d
+                       JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
+                       WHERE d.wid=app.current_wid()
+                         AND d.workspace_id='personal' AND d.owner_user_id=$1
+                         AND (d.scope='workspace' OR d.bot_id=$2)
+                         AND ($4::text IS NULL OR d.id>$4)
+                       ORDER BY d.id LIMIT 256
+                     ), needle AS MATERIALIZED (SELECT lower(normalize($3,NFKC)) AS q)
+                     SELECT count(*),max(id),coalesce(array_agg(id) FILTER(WHERE
+                       strpos(lower(normalize(concat_ws(E'\n',title,content,summary,page_slug),NFKC)),q)>0
+                     ),'{}'::text[]) FROM page,needle",
+                )
+                .bind(owner)
+                .bind(bot)
+                .bind(q)
+                .bind(doc_after.as_deref())
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+                doc_matches.extend(ids);
+                if count < 256 {
+                    break;
+                }
+                let Some(next) = end else { break };
+                doc_after = Some(next);
+            }
+            let mut ver_doc: Option<String> = None;
+            let mut ver_num: i64 = 0;
+            loop {
+                let (count, next_doc, next_ver, ids): (i64, Option<String>, Option<i64>, Vec<String>) =
+                    sqlx::query_as(
+                        "WITH page AS MATERIALIZED (
+                           SELECT v.document_id,v.version,v.title,v.content
+                           FROM app.memory_document_versions v
+                           JOIN app.memory_documents d ON d.wid=v.wid AND d.id=v.document_id
+                           JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
+                           WHERE v.wid=app.current_wid()
+                             AND d.workspace_id='personal' AND d.owner_user_id=$1
+                             AND (d.scope='workspace' OR d.bot_id=$2)
+                             AND NOT (v.document_id=ANY($6::text[]))
+                             AND ($4::text IS NULL OR (v.document_id,v.version)>($4,$5))
+                           ORDER BY v.document_id,v.version LIMIT 256
+                         ), needle AS MATERIALIZED (SELECT lower(normalize($3,NFKC)) AS q),
+                         tail AS (SELECT document_id,version FROM page ORDER BY document_id DESC,version DESC LIMIT 1)
+                         SELECT count(*),(SELECT document_id FROM tail),(SELECT version FROM tail),
+                           coalesce(array_agg(DISTINCT document_id) FILTER(WHERE
+                             strpos(lower(normalize(title||E'\n'||content,NFKC)),q)>0
+                           ),'{}'::text[]) FROM page,needle",
+                    )
+                    .bind(owner)
+                    .bind(bot)
+                    .bind(q)
+                    .bind(ver_doc.as_deref())
+                    .bind(ver_num)
+                    .bind(&doc_matches)
+                    .fetch_one(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                doc_matches.extend(ids);
+                if count < 256 {
+                    break;
+                }
+                let (Some(d), Some(v)) = (next_doc, next_ver) else {
+                    break;
+                };
+                ver_doc = Some(d);
+                ver_num = v;
+            }
         }
         let result: Vec<(String, Vec<String>)> = sqlx::query_as(include_str!("closure.sql"))
             .bind(owner)
@@ -75,6 +149,7 @@ impl<M: Send> PgTx<M> {
             .bind(q)
             .bind(doc)
             .bind(&matches)
+            .bind(&doc_matches)
             .fetch_all(self.connection())
             .await
             .map_err(db_error)?;

@@ -171,3 +171,20 @@ async fn database_outage_backs_off_but_fence_loss_ends_dispatch() {
         Err(CoreError::Forbidden)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn recall_backpressure_is_separate_and_retry_ids_expire() {
+    let pool = RecallPool::default();
+    let occupied = pool.preparing.try_acquire_many(4).unwrap();
+    assert!(pool.preparing.try_acquire().is_err());
+    let slots = Arc::new(Semaphore::new(1));
+    let lane = supervisor(&slots);
+    let ticket = lane.reserve(Mode::Answer).now_or_never().unwrap().unwrap();
+    drop((ticket, occupied));
+    pool.remember("task-input-1".into(), &["note:a".into()]);
+    assert_eq!(pool.cached("task-input-1").unwrap(), ["note:a"]);
+    assert!(pool.cached("task-input-2").is_none());
+    tokio::time::advance(MAX_DELAY).await;
+    assert!(pool.cached("task-input-1").is_none());
+    lane.reaper.shutdown().await;
+}

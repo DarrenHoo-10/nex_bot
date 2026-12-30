@@ -25,15 +25,22 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
 mod agent;
+mod automatic;
+mod context_budget;
+pub(crate) use automatic::{first_cli_context, task_references};
+use context_budget::auto_context;
 mod background;
 mod client;
 mod health;
+pub(crate) mod retrieval_input;
 mod search;
 #[cfg(test)]
 mod tests;
 pub(crate) use background::recover;
 pub use background::{JOBS, JournalState};
 pub use client::Providers;
+#[cfg(feature = "site")]
+pub(crate) use search::{Hit as FindHit, complete as complete_hits, fuse_routes};
 pub use search::{Results, Search};
 const OWNER: &str = "local-owner";
 pub struct Config {
@@ -143,35 +150,6 @@ fn authorize_memory(finance: bool) -> Result<()> {
     Ok(())
 }
 
-fn auto_context(headers: &[Value]) -> String {
-    let mut lines = vec![agent::REFERENCE.to_owned()];
-    for (prefix, label) in [("note:", "## 用户定的长期规则"), ("memory:", "## 进行中")] {
-        let mut heading = false;
-        for v in headers {
-            let key = string(v, "ref");
-            let title = string(v, "title")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !key.starts_with(prefix)
-                || key.contains(char::is_whitespace)
-                || title.is_empty()
-                || validate_content(key, &title).is_err()
-                || permission_memory(&title)
-            {
-                continue;
-            }
-            if !heading {
-                lines.push(label.to_owned());
-                heading = true;
-            }
-            lines.push(format!("- {title} [{key}]"));
-        }
-    }
-    lines.push("## 怎么查".to_owned());
-    lines.push("遇到以前可能讨论过、排查过或定过的事，先运行 nex memory recall \"<用自己的话描述>\"，再用 nex memory show <标识> 看正文。".to_owned());
-    lines.join("\n")
-}
 fn action(uri: &Uri) -> &str {
     uri.path()
         .strip_prefix("/api/memory")
@@ -289,18 +267,29 @@ async fn write(
             .await?
         }
         "auto-context" => {
-            let text = if v["mode"] == "none"
+            use core_domain::domains::cli_sessions::auto_context as wire_budget;
+            let prompt = string(v, "prompt");
+            let remaining = wire_budget::available_context_bytes(
+                prompt,
+                wire_budget::IMAGE_LINK_HEADROOM_BYTES,
+            )
+            .unwrap_or(0);
+            let text = if v["mode"] == "recall"
+                && !string(v, "cwd").is_empty()
+                && !string(v, "prompt").trim().is_empty()
+            {
+                first_cli_context(&state, &ctx, string(v, "cwd"), prompt, remaining).await
+            } else if v["mode"] == "none"
                 || validate_content("", string(v, "prompt")).is_err()
                 || store.read(&ctx).await?.memory_settings(OWNER).await?["enabled"] != 1
             {
                 String::new()
             } else {
-                let headers = store
-                    .read(&ctx)
-                    .await?
-                    .auto_titles(OWNER, filter(v).project)
-                    .await?;
-                auto_context(&headers)
+                let vault = state.service::<core_domain::domains::vault::VaultKey>()?;
+                let mut read = store.read(&ctx).await?;
+                let (_, masks) = read.vault_mask_snapshot(&vault).await?;
+                let headers = read.auto_titles(OWNER, filter(v).project).await?;
+                auto_context(&headers, &[], &masks, remaining)
             };
             json!({"text":text})
         }
@@ -369,7 +358,16 @@ pub(crate) async fn lookup(
             });
         }
     }
-    let providers = Providers::load(&mut tx, OWNER, config).await?;
+    let providers = Providers::load(&mut tx, OWNER, config).await?.measured(
+        store,
+        ctx,
+        reader.bot,
+        if op == "items/embed" {
+            "manual_embed"
+        } else {
+            "memory_search"
+        },
+    );
     drop(tx);
     let search = Search {
         store,

@@ -922,6 +922,7 @@ export const CLI_COMPACT_BUSY_HINTS = {
 
 export const CLI_BRANCH_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]*$/;
 export const CLI_BRANCH_LIMIT = 200;
+export const CLI_WORKTREE_LIMIT = 1000;
 
 export function isCliBranchName(value: unknown): value is string {
   return (
@@ -1505,6 +1506,8 @@ export interface CliGitBranches {
   branches: string[];
   /** Existing checkouts on this device. Older executors omit this field. */
   worktrees?: CliGitWorktree[];
+  /** True when the device saw more live worktrees than `CLI_WORKTREE_LIMIT` and truncated the list. */
+  worktreesTruncated?: boolean;
   /** Main repository root derived from `worktrees[0]`. */
   repoRoot?: string;
   /** User-named favorite worktrees for this repository on this device. */
@@ -2920,10 +2923,11 @@ function gitBranches(o: Rec): CliGitBranches {
     branches.push(entry);
   }
   const current = present(o, "current") && isCliBranchName(o.current) ? o.current : undefined;
-  const worktrees = Array.isArray(o.worktrees) ? arr(o.worktrees, CLI_BRANCH_LIMIT).flatMap((entry) => {
+  const worktrees = Array.isArray(o.worktrees) ? arr(o.worktrees, CLI_WORKTREE_LIMIT).flatMap((entry) => {
     const tree = rec(entry);
     return isAbsoluteCwd(tree.path) ? [pick({ path: tree.path, branch: optStr(tree, "branch", CLI_LIMITS.gitBranch, 1) })] : [];
   }) : undefined;
+  const worktreesTruncated = o.worktreesTruncated === true ? true : undefined;
   const repoRoot = present(o, "repoRoot") && isAbsoluteCwd(o.repoRoot) ? o.repoRoot : undefined;
   const namedWorktrees = Array.isArray(o.namedWorktrees)
     ? arr(o.namedWorktrees, CLI_NAMED_WORKTREES_LIMIT).flatMap((entry) => {
@@ -2937,6 +2941,7 @@ function gitBranches(o: Rec): CliGitBranches {
     dirty: o.dirty === true ? true : undefined,
     branches,
     worktrees,
+    worktreesTruncated,
     repoRoot,
     namedWorktrees,
   });

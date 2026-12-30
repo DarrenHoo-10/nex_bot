@@ -285,6 +285,7 @@ async fn seeded_driver(db: &Database, seed: &str) -> Driver {
         reaper: core_runner::supervisor::Reaper::new().unwrap(),
     };
     Driver {
+        memory: None,
         engine: Arc::new(Engine::new(supervisor, Arc::new(Fake))),
         sync: None,
         vault: None,

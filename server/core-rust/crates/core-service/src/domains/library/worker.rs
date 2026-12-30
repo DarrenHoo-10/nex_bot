@@ -175,7 +175,7 @@ async fn process_ticket(
         if stop.is_cancelled() {
             return Ok(());
         }
-        let Some(vectors) = svc.retrieval.embed(&texts).await? else {
+        let Some(vectors) = svc.retrieval.embed_index(&texts).await? else {
             let mut tx = store.write(ctx, fence).await?;
             tx.library_retry(t, now(state)?).await?;
             tx.commit().await?;
@@ -748,11 +748,13 @@ async fn matters_pass(
     }
     let organized = w.0.organized("matters");
     let mut after = String::new();
-    let mut queue = vec![];
+    let mut scanned = Vec::new();
     let mut active = Vec::new();
+    let mut complete = true;
     loop {
         if tx.batch_full() || r.stop.is_cancelled() {
             again = true;
+            complete = false;
             break;
         }
         let folders = w.0.folders(&mut tx, &after, 32).await?;
@@ -765,16 +767,36 @@ async fn matters_pass(
         }
         after = last;
         active.extend(folders.iter().map(|(key, _)| key.clone()));
-        queue.extend(
-            tx.library_folders(&folders, &inv.source.legacy_cursor, at)
-                .await?,
-        );
-        if folders.len() < 32 {
+        let len = folders.len();
+        scanned.push(folders);
+        if len < 32 {
             break;
         }
     }
 
-    if !tx.batch_full() && !r.stop.is_cancelled() {
+    if !active.is_empty() && !tx.batch_full() && !r.stop.is_cancelled() {
+        let recovery = tx
+            .library_recover_unknown_matters(&active, at, UNKNOWN_RECOVERY_BATCH)
+            .await?;
+        if recovery.more {
+            again = true;
+        }
+    }
+
+    let mut queue = vec![];
+    for folders in &scanned {
+        if tx.batch_full() || r.stop.is_cancelled() {
+            again = true;
+            complete = false;
+            break;
+        }
+        queue.extend(
+            tx.library_folders(folders, &inv.source.legacy_cursor, at)
+                .await?,
+        );
+    }
+
+    if complete && !tx.batch_full() && !r.stop.is_cancelled() {
         again |= tx.library_release_missing_folders(&active).await?;
     }
     let (lanes, serial) = work::lanes(queue, &inv.source, organized);
@@ -935,9 +957,14 @@ async fn organize(
         return super::sources::resume(tx, svc, w, fresh, c, flight, (at, &prep.changed)).await;
     }
     if c.flight.is_some() {
+        let was_unknown = flight.unknown;
         let answer = poll(tx, w, &mut flight).await?;
         if matches!(answer, Answer::Pending) {
-            flight.defer(at);
+            if was_unknown {
+                flight.park();
+            } else {
+                flight.defer(at);
+            }
             tx.library_save_flight(Some(&c.key), &flight).await?;
             return Ok(Outcome::Waiting(0));
         }
@@ -1049,7 +1076,7 @@ async fn organize(
         };
         batch.turns.truncate(array(&data["turns"]).len());
         let end = batch.end(c)?;
-        let stamp = json!([
+        let mut stamp = json!([
             c.key,
             c.covered,
             c.failures,
@@ -1058,6 +1085,13 @@ async fn organize(
             batch.turns.iter().map(|v| &v["ref"]).collect::<Vec<_>>(),
             pages.iter().map(|p| (&p.id, p.version)).collect::<Vec<_>>()
         ]);
+        // Preserve current keys for every ordinary attempt.
+        if c.recoveries > 0 {
+            stamp
+                .as_array_mut()
+                .ok_or(CoreError::Internal)?
+                .push(json!(c.recoveries));
+        }
 
         let shown = array(&data["index"])
             .iter()
@@ -1221,3 +1255,7 @@ async fn organize(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "unknown_recovery_tests.rs"]
+mod unknown_recovery_tests;

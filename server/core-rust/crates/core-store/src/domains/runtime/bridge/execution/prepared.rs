@@ -6,6 +6,7 @@ use core_domain::domains::vault::{Masks, VaultKey};
 use std::{cell::RefCell, sync::Weak};
 
 mod dependencies;
+pub(super) mod recall;
 use dependencies::DependenciesSnapshot;
 
 const MAX_BYTES: usize = 512 * 1024;
@@ -26,7 +27,7 @@ enum Slot {
 pub struct PromptCache;
 impl PromptCache {
     pub async fn scope<F: Future>(work: F) -> F::Output {
-        SLOT.scope(RefCell::new(Slot::Cold), work).await
+        recall::scope(SLOT.scope(RefCell::new(Slot::Cold), work)).await
     }
 
     pub fn needs_refresh() -> bool {
@@ -103,9 +104,11 @@ struct Entry {
     peers: Value,
     skills: Value,
     memory: Option<String>,
+    private_search: bool,
 }
 
 pub(super) struct Hit {
+    pub digest: Vec<u8>,
     pub peers: Value,
     pub status: Value,
     pub skills: Value,
@@ -171,6 +174,7 @@ impl PgRead {
             peers,
             skills,
             memory,
+            private_search: private && scope.caller.permits("memory.find"),
         })));
         Ok(())
     }
@@ -208,6 +212,7 @@ pub(super) async fn current(
     }
     let status = json!({"directory_version":entry.directory_version,"peers":snapshot.status});
     let hit = Hit {
+        digest: snapshot.digest,
         peers: entry.peers.clone(),
         status: masks.mask_deep(&status).0,
         skills: entry.skills.clone(),
