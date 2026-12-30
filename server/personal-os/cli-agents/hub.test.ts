@@ -937,9 +937,9 @@ describe("operations", () => {
     const opRows = f.app.store.all("SELECT args_json FROM cli_agent_ops");
     const auditRows = f.app.store.all("SELECT details_json FROM audit_records");
     expect(JSON.stringify([opRows, auditRows])).not.toContain(accessCode);
-    expect(JSON.parse(String(opRows[0]?.args_json ?? "{}"))).toMatchObject({
-      agyPool: { gatewayUrl: "https://pool.example.test", accessCode: "redacted" },
-    });
+    const recorded = JSON.parse(String(opRows[0]?.args_json ?? "{}"));
+    expect(recorded).toMatchObject({ agyPool: { accessCode: "redacted" } });
+    expect(recorded.agyPool).not.toHaveProperty("gatewayUrl");
     device.send({ type: "cli.accounts", accounts: [view] });
     await until(() => f.app.cliHub.accounts(device.id).some((account) => account.agyPool), "pool account metadata");
     expect(f.app.store.all("SELECT name FROM pragma_table_info('cli_agent_accounts')").map((row) => row.name)).not.toContain("pool_json");

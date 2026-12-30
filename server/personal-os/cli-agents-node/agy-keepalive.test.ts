@@ -9,6 +9,7 @@ import {
   AgyRuntime,
   type AgyHostMemorySample,
 } from "./agy.ts";
+import type { AgyPoolSessionProxy } from "./agy-pool.ts";
 import { ProxiedProcess, StdioProxyClient, type ProxiedProcessHandlers } from "./stdio-proxy.ts";
 import { StdioProxyHost } from "./stdio-proxy-host.ts";
 import { ensureStdioProxyToken, resolveStdioProxyPaths } from "./stdio-proxy-protocol.ts";
@@ -129,7 +130,9 @@ function createFakeAgyHarness(prefix: string) {
       "      const text = msg.params.prompt?.[0]?.text ?? '';",
       "      logEvent({ event: 'prompt', sessionId: sid });",
       "      recordStep(sid, { type: 'USER_INPUT', content: text });",
-      "      if (text === 'hold-turn') {",
+      "      if (text === 'crash') {",
+      "        process.exit(42);",
+      "      } else if (text === 'hold-turn') {",
       "        heldTurns.set(sid, { id: msg.id, sid });",
       "        send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working...' } } } });",
       "      } else if (text === 'ask-permission') {",
@@ -378,17 +381,17 @@ describe("AgyRuntime recovery during commands", () => {
     expect(executable).not.toHaveBeenCalled();
   });
 
-  it("preserves the account-pool marker when reclaiming an AGY worker session", async () => {
+  it("terminates a legacy account-pool process instead of taking it over", async () => {
     const updates: Array<Record<string, unknown>> = [];
-    const { agy, proxy } = syntheticReclaim({ accountId: "pool-account", usesPool: true, isWorker: true });
+    const { agy, proxy, kill, executable } = syntheticReclaim({ accountId: "pool-account", usesPool: true, isWorker: true });
     proxy.updateMetadata = async (_procId, metadata) => { updates.push(metadata); };
 
     await agy.reclaim();
-    await agy.detachForHandoff();
 
-    expect(updates.some((metadata) => (
-      metadata.accountId === "pool-account" && metadata.usesPool === true && metadata.isWorker === true
-    ))).toBe(true);
+    expect(kill).toHaveBeenCalledExactlyOnceWith("proc", 500);
+    expect(updates).toEqual([]);
+    expect(agy.hasManagedSession(RECLAIM_ID)).toBe(false);
+    expect(executable).not.toHaveBeenCalled();
   });
 });
 
@@ -497,6 +500,166 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     await vi.waitFor(() => expect(ended).toHaveLength(3));
     expect(h.readEvents().filter((e) => e.event === "resume" && e.sessionId === sid)).toHaveLength(1);
     expect([...agy.ownedPids()][0]).not.toBe(pidAfterFirst);
+  });
+
+  it("keeps pool ACP local, closes its proxy at idle expiry, and cold-resumes on the next send", async () => {
+    const h = createFakeAgyHarness("agy-keepalive-pool-");
+    const scopeKey = "test:scope:agy-keepalive-pool";
+    await startProxyHost(h.root, scopeKey);
+    const client = new StdioProxyClient({ dir: h.root, scopeKey, platform: process.platform });
+    cleanups.push(() => client.detach());
+    expect(await client.connectIfRunning()).toBe(true);
+
+    const proxies: Array<AgyPoolSessionProxy & { close: ReturnType<typeof vi.fn> }> = [];
+    const poolProxy = vi.fn(async (): Promise<AgyPoolSessionProxy> => {
+      const proxy = {
+        endpoint: "http://127.0.0.1:1/pool",
+        setSessionId: vi.fn(),
+        lastError: () => undefined,
+        clearLastError: vi.fn(),
+        close: vi.fn(async () => {}),
+      } as AgyPoolSessionProxy & { close: ReturnType<typeof vi.fn> };
+      proxies.push(proxy);
+      return proxy;
+    });
+    const ended: string[] = [];
+    const agy = new AgyRuntime({
+      dir: h.agyDir,
+      platform: process.platform,
+      env: { ...process.env, ANTIGRAVITY_CLI_CONFIG_DIR: h.agyDir },
+      writers: async () => ({ sessions: new Set(), unknown: false }),
+      executable: async () => h.executable,
+      origin: () => "https://core.test",
+      changed: () => {},
+      emit: () => true,
+      ended: (id) => ended.push(id),
+      stdioProxy: client,
+      poolProxy,
+      idleMs: 250,
+      memoryPressure: false,
+    });
+    agy.enable();
+    cleanups.push(() => agy.close());
+
+    const target = { dir: h.agyDir, builtIn: false, accountId: "pool-account", usesPool: true };
+    const sid = await agy.start(h.workDir, { permissions: "full" }, undefined, target);
+    expect(await client.list("agy")).toEqual([]);
+    await agy.send(sid, "first");
+    await vi.waitFor(() => expect(ended).toEqual([sid]));
+    expect(proxies).toHaveLength(1);
+    expect(proxies[0]!.close).not.toHaveBeenCalled();
+    expect(agy.canSurviveHandoff(sid)).toBe(false);
+
+    await vi.waitFor(() => expect(proxies[0]!.close).toHaveBeenCalledTimes(1), { timeout: 4_000 });
+    await agy.send(sid, "after-idle");
+    await vi.waitFor(() => expect(ended).toEqual([sid, sid]));
+    expect(proxies).toHaveLength(2);
+    expect(proxies[1]!.close).not.toHaveBeenCalled();
+    await agy.close();
+    expect(proxies[1]!.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the pool proxy after an unexpected ACP exit and cold-resumes on the next send", async () => {
+    const h = createFakeAgyHarness("agy-keepalive-pool-crash-");
+    const proxies: Array<AgyPoolSessionProxy & { close: ReturnType<typeof vi.fn> }> = [];
+    const poolProxy = vi.fn(async (): Promise<AgyPoolSessionProxy> => {
+      const proxy = {
+        endpoint: "http://127.0.0.1:1/pool",
+        close: vi.fn(async () => {}),
+      } as AgyPoolSessionProxy & { close: ReturnType<typeof vi.fn> };
+      proxies.push(proxy);
+      return proxy;
+    });
+    const ended: string[] = [];
+    const agy = new AgyRuntime({
+      dir: h.agyDir,
+      platform: process.platform,
+      env: { ...process.env, ANTIGRAVITY_CLI_CONFIG_DIR: h.agyDir },
+      writers: async () => ({ sessions: new Set(), unknown: false }),
+      executable: async () => h.executable,
+      origin: () => "https://core.test",
+      changed: () => {},
+      emit: () => true,
+      ended: (id) => ended.push(id),
+      poolProxy,
+      idleMs: 10_000,
+      memoryPressure: false,
+    });
+    agy.enable();
+    cleanups.push(() => agy.close());
+
+    const sid = await agy.start(
+      h.workDir,
+      { permissions: "full" },
+      undefined,
+      { dir: h.agyDir, builtIn: false, accountId: "pool-account", usesPool: true },
+    );
+    await agy.send(sid, "crash");
+    await vi.waitFor(() => expect(ended).toEqual([sid]));
+    await vi.waitFor(() => expect(proxies[0]!.close).toHaveBeenCalledTimes(1));
+    expect(agy.ownedPids().size).toBe(0);
+
+    await agy.send(sid, "after-crash");
+    await vi.waitFor(() => expect(ended).toEqual([sid, sid]));
+    expect(proxies).toHaveLength(2);
+  });
+
+  it("closes a pool proxy when scope changes during startup", async () => {
+    const h = createFakeAgyHarness("agy-keepalive-pool-scope-");
+    let epoch = 1;
+    const gateState = gate();
+    const proxies: Array<AgyPoolSessionProxy & { close: ReturnType<typeof vi.fn> }> = [];
+    const poolProxy = vi.fn(async (): Promise<AgyPoolSessionProxy> => {
+      const proxy = {
+        endpoint: "http://127.0.0.1:1/pool",
+        close: vi.fn(async () => {}),
+      } as AgyPoolSessionProxy & { close: ReturnType<typeof vi.fn> };
+      proxies.push(proxy);
+      await gateState.promise;
+      return proxy;
+    });
+    const agy = new AgyRuntime({
+      dir: h.agyDir,
+      platform: process.platform,
+      env: { ...process.env, ANTIGRAVITY_CLI_CONFIG_DIR: h.agyDir },
+      writers: async () => ({ sessions: new Set(), unknown: false }),
+      executable: async () => h.executable,
+      origin: () => "https://core.test",
+      changed: () => {},
+      emit: () => true,
+      ended: () => {},
+      poolProxy,
+      scopeEpoch: () => epoch,
+      memoryPressure: false,
+    });
+    agy.enable();
+    cleanups.push(() => agy.close());
+
+    const starting = agy.start(
+      h.workDir,
+      { permissions: "full" },
+      undefined,
+      { dir: h.agyDir, builtIn: false, accountId: "pool-account", usesPool: true },
+    );
+    await vi.waitFor(() => expect(poolProxy).toHaveBeenCalledOnce());
+    agy.clearRequestsForScopeSwitch();
+    epoch += 1;
+    gateState.release();
+
+    await expect(starting).rejects.toMatchObject({ code: "paused" });
+    await vi.waitFor(() => expect(proxies[0]!.close).toHaveBeenCalledTimes(1));
+    expect(agy.ownedPids().size).toBe(0);
+
+    const sid = await agy.start(
+      h.workDir,
+      { permissions: "full" },
+      undefined,
+      { dir: h.agyDir, builtIn: false, accountId: "pool-account", usesPool: true },
+    );
+    agy.clearRequestsForScopeSwitch();
+    epoch += 1;
+    await vi.waitFor(() => expect(proxies[1]!.close).toHaveBeenCalledTimes(1));
+    expect(agy.hasManagedSession(sid)).toBe(false);
   });
 
   it("evicts LRU idle non-worker sessions under memory pressure, preserves <5m fast path under high pressure, and resumes on next send", async () => {

@@ -1066,7 +1066,6 @@ export class CliAgentRoutes {
       engine: input.engine,
       id: input.id,
       ...(input.api ? { baseUrl: input.api.baseUrl } : {}),
-      ...(input.agyPool ? { gatewayUrl: input.agyPool.gatewayUrl } : {}),
     });
     const result = await this.hub.upsertAccount(request.sessionId, deviceId, input);
     return { status: 200, body: result };

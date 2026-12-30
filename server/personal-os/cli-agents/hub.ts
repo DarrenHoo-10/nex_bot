@@ -385,10 +385,11 @@ export interface DeviceOnlineSyncOptions {
   onCliDone?: () => void;
 }
 
-export function redactAccountUpsertArgs(args: CliOpArgs["account_upsert"]): CliOpArgs["account_upsert"] {
-  const redacted: CliOpArgs["account_upsert"] = { ...args };
-  if (redacted.api?.key) redacted.api = { ...redacted.api, key: "redacted" };
-  if (redacted.agyPool?.accessCode) redacted.agyPool = { ...redacted.agyPool, accessCode: "redacted" };
+export function redactAccountUpsertArgs(args: CliOpArgs["account_upsert"]): Record<string, unknown> {
+  const { agyPool, ...rest } = args;
+  const redacted: Record<string, unknown> = { ...rest };
+  if (args.api?.key) redacted.api = { ...args.api, key: "redacted" };
+  if (agyPool) redacted.agyPool = agyPool.accessCode ? { accessCode: "redacted" } : {};
   return redacted;
 }
 
