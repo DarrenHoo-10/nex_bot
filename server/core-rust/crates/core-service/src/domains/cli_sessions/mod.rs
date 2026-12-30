@@ -136,6 +136,28 @@ pub trait Extensions: Send + Sync {
     /// mpsc admission. A dropped writer or a replaced socket is an error.
     fn write_result<'a>(&'a self, device: &'a str, socket: Uuid, frame: Value) -> Pending<'a, ()>;
 }
+#[derive(Default)]
+struct VaultCliSync {
+    /// cli_request_id -> (session_key, vault_request_id)
+    pending: HashMap<String, (String, String)>,
+    /// Bounded recently-resolved cli_request_ids to deduplicate immediate HTTP
+    /// notifications and async `vault.cli` job wakeups.
+    resolved: std::collections::VecDeque<String>,
+}
+impl VaultCliSync {
+    fn was_resolved(&self, id: &str) -> bool {
+        self.resolved.iter().any(|existing| existing == id)
+    }
+    fn mark_resolved(&mut self, id: &str) {
+        if self.was_resolved(id) {
+            return;
+        }
+        if self.resolved.len() >= 256 {
+            self.resolved.pop_front();
+        }
+        self.resolved.push_back(id.to_owned());
+    }
+}
 #[derive(Clone)]
 pub struct Hub(Arc<Inner>);
 struct Inner {
@@ -144,6 +166,7 @@ struct Inner {
     #[cfg(test)]
     lose_approval_ack: std::sync::atomic::AtomicBool,
     cards: nex::Cards,
+    vault_cli: tokio::sync::Mutex<VaultCliSync>,
     nex_scope: nex::Scope,
     boot_ms: i64,
     queue_recovered: OnceLock<()>,
@@ -243,6 +266,7 @@ impl Hub {
             #[cfg(test)]
             lose_approval_ack: Default::default(),
             cards: Mutex::default(),
+            vault_cli: tokio::sync::Mutex::default(),
             nex_scope: OnceLock::new(),
             boot_ms: now_ms(),
             queue_recovered: OnceLock::new(),
@@ -408,6 +432,93 @@ impl Hub {
     }
     fn emit(&self, v: Value) {
         let _ = self.0.events.send(Arc::new(v));
+    }
+    pub(crate) async fn sync_vault_cli_requests(&self) -> Result<()> {
+        self.reconcile_vault_cli(None).await
+    }
+    pub(crate) async fn notify_vault_cli_resolved(
+        &self,
+        key: &str,
+        cli_request_id: &str,
+        by: &'static str,
+    ) -> Result<()> {
+        self.reconcile_vault_cli(Some((key, cli_request_id, by)))
+            .await
+    }
+    async fn reconcile_vault_cli(
+        &self,
+        resolved_hint: Option<(&str, &str, &'static str)>,
+    ) -> Result<()> {
+        let mut state = self.0.vault_cli.lock().await;
+        let mut tx = self.0.store.read(&self.0.job).await?;
+        let current = tx.cli_vault_pending().await?;
+        let mut current_map = HashMap::with_capacity(current.len());
+        for (cli_id, key, rid) in current {
+            current_map.insert(cli_id, (key, rid));
+        }
+        let mut dirty_keys = std::collections::BTreeSet::<String>::new();
+        let mut resolved_events: Vec<(String, String, &'static str)> = Vec::new();
+        let hint_resolved = resolved_hint.and_then(|(hint_key, hint_cli_id, hint_by)| {
+            (!current_map.contains_key(hint_cli_id) && !state.was_resolved(hint_cli_id))
+                .then_some((hint_key.to_owned(), hint_cli_id.to_owned(), hint_by))
+        });
+        if let Some((key, id, by)) = hint_resolved {
+            dirty_keys.insert(key.clone());
+            resolved_events.push((key, id, by));
+        }
+        for (cli_id, (key, rid)) in &state.pending {
+            if current_map.contains_key(cli_id) {
+                continue;
+            }
+            if resolved_events.iter().any(|(_, id, _)| id == cli_id) {
+                continue;
+            }
+            let by = match tx.vault_request_status(rid).await?.as_deref() {
+                Some("provided" | "dismissed" | "revealed") => Some("nexbot"),
+                Some("expired" | "pending") => Some("timeout"),
+                Some("superseded") => None,
+                _ => Some("gone"),
+            };
+            if let Some(by) = by
+                && !state.was_resolved(cli_id)
+            {
+                resolved_events.push((key.clone(), cli_id.clone(), by));
+            }
+            dirty_keys.insert(key.clone());
+        }
+        for (cli_id, (key, _)) in &current_map {
+            if !state.pending.contains_key(cli_id) {
+                dirty_keys.insert(key.clone());
+            }
+        }
+        if dirty_keys.is_empty() && resolved_events.is_empty() {
+            state.pending = current_map;
+            return Ok(());
+        }
+        let mut key_requests = Vec::with_capacity(dirty_keys.len());
+        for key in &dirty_keys {
+            let rows = tx.cli_requests(Some(key), &self.0.cipher).await?;
+            key_requests.push((key.clone(), rows));
+        }
+        let summary = match self.overview_devices() {
+            Ok((online, archived)) => tx.cli_overview(&online, &archived).await.ok(),
+            Err(_) => None,
+        };
+        drop(tx);
+        state.pending = current_map;
+        for (_, id, _) in &resolved_events {
+            state.mark_resolved(id);
+        }
+        for (key, id, by) in resolved_events {
+            self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":by}));
+        }
+        for (key, requests) in key_requests {
+            self.emit(json!({"type":"requests","key":key,"requests":requests}));
+        }
+        if let Some(overview) = summary {
+            self.emit(Self::summary_frame(overview));
+        }
+        Ok(())
     }
     fn frame(&self, d: &str, socket: Uuid, v: Value) -> Result<()> {
         #[cfg(test)]
@@ -1242,25 +1353,35 @@ pub const JOBS: &[jobs::Job] = &[
         owner: jobs::Owner::Workspace,
         schedule: jobs::Schedule::Every(Duration::from_secs(30)),
         stop: jobs::Stop::Cancel,
-        wake_topics: &[core_store::postgres::topics::CLI_REQUESTS],
+        wake_topics: &[
+            core_store::postgres::topics::CLI_REQUESTS,
+            core_store::postgres::topics::VAULT_CLI,
+        ],
         run: |run| {
             Box::pin(async move {
+                let h = run.state.service::<Hub>()?;
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    let h = run.state.service::<Hub>()?;
                     tx.lock_workflow().await?;
                     let expired = tx.cli_expire().await?;
                     let more = expired.len() == 100;
+                    let had_cli_expired = !expired.is_empty();
                     if let Some(hooks) = h.0.teams.get() {
                         for (key, id) in expired {
                             hooks.team_request_closed(&mut tx, &key, &id).await?;
                         }
                     }
-                    tx.commit().await?;
-                    if !more {
+                    let (vault_expired, more_vault) = tx.vault_expire_cli().await?;
+                    if had_cli_expired || vault_expired > 0 {
+                        tx.commit().await?;
+                    } else {
+                        drop(tx);
+                    }
+                    if !more && !more_vault {
                         break;
                     }
                 }
+                h.sync_vault_cli_requests().await?;
                 Ok(None)
             })
         },

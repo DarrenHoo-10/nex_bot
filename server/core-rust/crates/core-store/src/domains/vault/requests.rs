@@ -26,6 +26,37 @@ impl<M: Send> PgTx<M> {
          WHERE r.wid=$1 AND r.{column}=$2 ORDER BY r.created_at DESC,r.id LIMIT 1"))
             .bind(self.context().wid()).bind(id).fetch_optional(self.connection()).await.map_err(db_error)
     }
+    pub async fn vault_cli_target(&mut self, rid: &str) -> Result<Option<(String, String)>> {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT requester, cli_request_id FROM app.vault_requests WHERE wid=$1 AND id=$2",
+        )
+        .bind(self.context().wid())
+        .bind(rid)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((requester, Some(cli_request_id))) = row else {
+            return Ok(None);
+        };
+        let Some(key) = requester.strip_prefix("cli:") else {
+            return Ok(None);
+        };
+        if core_domain::domains::cli_sessions::session_key(key).is_none()
+            || cli_request_id.is_empty()
+            || cli_request_id.encode_utf16().count() > 128
+        {
+            return Ok(None);
+        }
+        Ok(Some((key.to_owned(), cli_request_id)))
+    }
+    pub async fn vault_request_status(&mut self, rid: &str) -> Result<Option<String>> {
+        sqlx::query_scalar("SELECT status FROM app.vault_requests WHERE wid=$1 AND id=$2")
+            .bind(self.context().wid())
+            .bind(rid)
+            .fetch_optional(self.connection())
+            .await
+            .map_err(db_error)
+    }
 }
 impl PgWrite {
     pub async fn vault_attach(
@@ -40,10 +71,41 @@ impl PgWrite {
         Ok(())
     }
     async fn expire_cards(&mut self, now: i64) -> Result<bool> {
-        let n=sqlx::query("UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
-            SELECT ctid FROM app.vault_requests WHERE wid=$1 AND status='pending' AND expires_at<=$2 ORDER BY expires_at LIMIT 128))")
-            .bind(self.context().wid()).bind(now).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let cli_flags: Vec<bool> = sqlx::query_scalar(
+            "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
+                SELECT ctid FROM app.vault_requests WHERE wid=$1 AND status='pending' AND expires_at<=$2 ORDER BY expires_at LIMIT 128))
+             RETURNING (cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%')",
+        )
+        .bind(self.context().wid())
+        .bind(now)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let n = cli_flags.len();
+        if cli_flags.into_iter().any(|v| v) {
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+        }
         Ok(n == 128)
+    }
+    pub async fn vault_expire_cli(&mut self) -> Result<(usize, bool)> {
+        let now = self.vault_lock().await?;
+        let n = sqlx::query(
+            "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND ctid=ANY(ARRAY(
+                SELECT ctid FROM app.vault_requests
+                WHERE wid=$1 AND status='pending' AND expires_at<=$2
+                  AND cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%'
+                ORDER BY expires_at LIMIT 128))",
+        )
+        .bind(self.context().wid())
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?
+        .rows_affected() as usize;
+        if n > 0 {
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+        }
+        Ok((n, n == 128))
     }
     /// For callers in the Bot and CLI domains. requester is obtained from their authenticated context.
     pub async fn vault_issue(
@@ -293,6 +355,11 @@ impl PgWrite {
         }
         if r["kind"] == "fill" {
             self.queue_vault_wakeup(&r, &result, session, now).await?
+        }
+        if requester.starts_with("cli:")
+            && r["cli_request_id"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
         }
         Ok(result)
     }

@@ -6,8 +6,13 @@ impl<M> PgTx<M> {
     pub async fn cli_overview(&mut self, online: &[String], archived: &[String]) -> Result<Value> {
         let now = now_ms();
         let mut v:Value=sqlx::query_scalar("WITH asked AS (
-            SELECT DISTINCT session_key FROM app.cli_agent_requests
+            SELECT session_key FROM app.cli_agent_requests
             WHERE wid=app.current_wid() AND status='pending' AND NOT team_held AND expires_at>$3
+            UNION
+            SELECT substr(requester, 5) AS session_key FROM app.vault_requests
+            WHERE wid=app.current_wid() AND status='pending' AND expires_at>$3
+              AND cli_request_id IS NOT NULL AND cli_request_id<>''
+              AND requester LIKE 'cli:%'
         ), active AS (
             SELECT key,state FROM app.cli_agent_sessions
             WHERE wid=app.current_wid() AND device_id=ANY($1) AND hidden=0 AND state IN ('running','waiting')

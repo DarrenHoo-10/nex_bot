@@ -53,7 +53,7 @@ impl PgWrite {
                 WHERE wid=$1 AND request_id=$2 AND status='pending' AND EXISTS(
                     SELECT FROM app.vault_cli_receipts WHERE wid=$1 AND target=$2 AND session_key=$4 AND wait_until>$3)")
                 .bind(self.context().wid()).bind(rid).bind(now).bind(target).execute(self.connection()).await.map_err(db_error)?;
-            self.notify_on_commit("vault.cli");
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
         }
         self.notify_on_commit("vault.wake");
         Ok(())
