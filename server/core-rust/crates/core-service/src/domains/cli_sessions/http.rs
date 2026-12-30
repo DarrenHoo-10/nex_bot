@@ -562,39 +562,31 @@ impl Hub {
                         if fork_device != d || session_ref(r).is_none_or(|(e, _)| e != engine) {
                             return Err(CoreError::Invalid);
                         }
-                        if self.sessions(ctx, Some(k)).await?.is_empty() {
-                            return Err(CoreError::NotFound);
-                        }
+                        let inherited = self
+                            .0
+                            .store
+                            .read(ctx)
+                            .await?
+                            .cli_session_meta(k)
+                            .await?
+                            .filter(|meta| meta.engine == engine)
+                            .ok_or(CoreError::NotFound)?;
                         args["forkFrom"] = json!(r);
                         if args.get("permissions").is_none() || args.get("effort").is_none() {
-                            let inherited = self
-                                .0
-                                .store
-                                .read(ctx)
-                                .await?
-                                .cli_session_settings(k)
-                                .await?;
                             self.awake(ctx, d, &source, call).await?;
-                            let cap = self.links()?.get(d).map(|l| l.cap.clone());
-                            if let Some(cap) = cap {
-                                let human = matches!(ctx.principal(), Principal::User(_));
-                                if args.get("permissions").is_none()
-                                    && let Some(mode) = inherited.permissions.as_deref()
-                                    && (mode != "full" || human)
-                                    && launch::supports_permission(&cap, engine, mode)
-                                {
-                                    args["permissions"] = json!(mode);
-                                }
-                                if args.get("effort").is_none()
-                                    && cap.has("launchOptions")
-                                    && let Some(eff) = inherited
-                                        .effort
-                                        .as_deref()
-                                        .filter(|e| launch::valid_effort(engine, e))
-                                {
-                                    args["effort"] = json!(eff);
-                                }
-                            }
+                            let cap = self
+                                .links()?
+                                .get(d)
+                                .map(|l| l.cap.clone())
+                                .ok_or(err(CliErrorCode::DeviceOffline))?;
+                            let human = matches!(ctx.principal(), Principal::User(_));
+                            launch::inherit_settings(
+                                &mut args,
+                                &inherited,
+                                &cap,
+                                human,
+                                launch::Inherit::Fork,
+                            )?;
                         }
                     }
                     if let Some(parent) = ["id", "workbenchId", "parentId"]

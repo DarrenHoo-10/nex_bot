@@ -12,6 +12,8 @@ use core_domain::domains::{
     },
 };
 
+mod claims;
+
 const OWNER: &str = "local-owner";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -583,9 +585,9 @@ impl PgRead {
           JOIN app.tasks t ON t.id=c.task_id AND t.ended_at IS NULL AND t.status='running'
           JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation AND l.run_id=c.delivery_run
           WHERE c.id=$1 AND c.version=$2 AND c.delivery_run=$3 AND c.argument_hash=$4
-            AND c.status='executing' AND c.retention_stage=0 AND l.deadline_ms>$5
+            AND c.status='executing' AND c.retention_stage=0 AND l.deadline_ms>$5 AND l.completion_code IS NULL
             AND o.kind=$6 AND o.effect_key=$7 AND o.attempt_id=$8
-            AND o.claim_epoch=l.owner_epoch AND o.state='sending'
+            AND o.claim_epoch=l.owner_epoch AND o.state='sending' AND o.claim_until>clock_timestamp()
             AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=c.task_id)
             AND NOT EXISTS(SELECT FROM app.memory_pending_targets WHERE kind='tasks' AND target_id=c.task_id))",
             &op.call_id,op.version,run,&op.hash,now(),TOOLS,attempt.key.as_str(),attempt.attempt_id))
@@ -994,76 +996,103 @@ impl PgWrite {
         attempt: &Attempt,
         ports: &Ports,
     ) -> Result<Option<Operation>> {
+        Ok(self
+            .begin_effect_with_run(attempt, ports)
+            .await?
+            .map(|(op, _)| op))
+    }
+
+    /// The job also needs the exact run for cancellation and masking. Reuse
+    /// the lease pinned by the executing update rather than reading it back.
+    pub async fn begin_effect_with_run(
+        &mut self,
+        attempt: &Attempt,
+        ports: &Ports,
+    ) -> Result<Option<(Operation, String)>> {
+        self.begin_effect_if_active(attempt, ports, |_| true).await
+    }
+
+    /// Bind the worker's cancellation check to the lease we actually found,
+    /// including for local operations which never return a send to the worker.
+    pub async fn begin_effect_if_active(
+        &mut self,
+        attempt: &Attempt,
+        ports: &Ports,
+        active: impl FnOnce(&str) -> bool + Send,
+    ) -> Result<Option<(Operation, String)>> {
+        let result = self.prepare_effect(attempt, ports, active).await;
+        if matches!(result, Err(CoreError::StaleFence)) {
+            // Approval and result changes can precede the final claim CAS.
+            // A caller catching a lost race must not commit partial changes.
+            self.check_before_commit(std::sync::Arc::new(|| Err(CoreError::StaleFence)));
+        }
+        result
+    }
+
+    async fn prepare_effect(
+        &mut self,
+        attempt: &Attempt,
+        ports: &Ports,
+        active: impl FnOnce(&str) -> bool + Send,
+    ) -> Result<Option<(Operation, String)>> {
         let id = &attempt.payload_ref;
         if attempt.kind != TOOLS {
             return Err(CoreError::Conflict);
         }
         let epoch = number(self.fence().epoch())?;
-        let live: Option<(String, i64)> = get!(self,"SELECT l.run_id,l.generation FROM app.tool_calls c
-           JOIN app.tasks t ON t.id=c.task_id AND t.conversation_id=c.conversation_id
-           JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation
+        type Live = (String, i64, String, String, String, String, String, i64);
+        let live: Option<Live> = get!(self,
+           "SELECT l.run_id,l.generation,c.task_id,c.tool_name,c.arguments_json,c.argument_hash,c.target_id,c.version
+           FROM app.tool_calls c
+           JOIN app.outbox o ON (o.wid,o.effect_key,o.payload_ref)=(c.wid,c.effect_key,c.id)
+           JOIN app.tasks t ON (t.wid,t.id,t.conversation_id,t.bot_id,t.workspace_id,t.owner_user_id)
+              =(c.wid,c.task_id,c.conversation_id,c.bot_id,c.workspace_id,c.owner_user_id)
+           JOIN app.run_lease l ON l.wid=t.wid AND l.task_id=t.id AND l.generation=t.run_generation
              AND l.runtime_id=c.runtime_session_id AND l.conversation_id=c.conversation_id
-           WHERE c.id=$1 AND c.status='ready' AND c.retention_stage=0 AND c.effect_key=$2
-             AND t.status='running' AND t.ended_at IS NULL AND l.owner_epoch=$3 AND l.deadline_ms>$4
+           WHERE c.wid=app.current_wid() AND c.id=$1 AND c.status='ready' AND c.retention_stage=0 AND c.effect_key=$2
+             AND t.status='running' AND t.ended_at IS NULL AND l.owner_epoch=$3 AND l.deadline_ms>$4 AND l.completion_code IS NULL
+             AND o.kind=$5 AND o.state='claimed' AND o.attempt_id=$6 AND o.claim_epoch=$3 AND o.claim_until>clock_timestamp()
+             AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=c.task_id)
              AND NOT EXISTS(SELECT FROM app.memory_pending_targets p WHERE p.kind='tasks' AND p.target_id=c.task_id)",
-           id,attempt.key.as_str(),epoch,now());
-        let Some((run_id, generation)) = live else {
-            // A reapproved task may not have its new worker yet.
-            exec!(self,"UPDATE app.outbox SET state=CASE WHEN EXISTS(SELECT FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
-                 WHERE c.id=$3 AND c.status='ready' AND t.status IN ('queued','running')) THEN 'ready' ELSE 'cancelled' END,
-                 due_at=clock_timestamp()+interval '1 second',attempt_id=NULL,claim_epoch=NULL,claim_until=NULL
-                 WHERE effect_key=$1 AND attempt_id=$2 AND state='claimed' AND claim_epoch=$4 AND payload_ref=$3 AND kind=$5",
-                 attempt.key.as_str(),attempt.attempt_id,id,epoch,TOOLS);
+           id,attempt.key.as_str(),epoch,now(),TOOLS,attempt.attempt_id);
+        let Some((run_id, generation, task, action, args, hash, target, version)) = live else {
+            self.inactive_tool(attempt).await?;
             return Ok(None);
         };
-        let op = self.operation(id).await?;
-        match ports.recheck(self, &op).await {
-            Ok(()) => (),
-            Err(CoreError::Forbidden | CoreError::Unauthorized | CoreError::NotFound) => {
-                if exec!(
-                    self,
-                    "UPDATE app.outbox SET state='cancelled',claim_until=NULL WHERE effect_key=$1 AND state='claimed' AND attempt_id=$2 AND claim_epoch=$3",
-                    attempt.key.as_str(),
-                    attempt.attempt_id,
-                    number(self.fence().epoch())?
-                ) != 1
-                {
-                    return Err(CoreError::StaleFence);
-                }
-                // Close any unconsumed approval with its denied call. A consumed
-                // approval for a previous read attempt must stay consumed.
-                self.cancel_approval(id).await?;
-                self.write_result(
-                    ResultFence::Denied(&run_id, op.version),
-                    &ToolResult {
-                        call_id: id.clone(),
-                        outcome: ToolOutcome::Rejected,
-                        result: json!({"error":"权限已变化，操作没有执行"}),
-                        media: vec![],
-                    },
-                )
+        if !active(&run_id) {
+            // The lease may have committed just before runner registration.
+            // Leave the approval intact and recheck the lease on a later claim.
+            self.release_tool_claim(attempt, Some(1)).await?;
+            return Ok(None);
+        }
+        let Ok(args) = serde_json::from_str(&args) else {
+            self.reject_unsent_tool(attempt, &run_id, version, "decode", "invalid_input")
                 .await?;
-                self.audit_run("tool.denied", "tool_call", id, json!({"stage":"dispatch"}))
-                    .await?;
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
+            return Ok(None);
+        };
+        let op = Operation {
+            task,
+            action,
+            args,
+            hash,
+            target,
+            version,
+            call_id: id.clone(),
+        };
+        if let Err(e) = ports.recheck(self, &op).await {
+            let reason = claims::permanent_rejection(&e).ok_or(e)?;
+            self.reject_unsent_tool(attempt, &run_id, version, "dispatch", reason)
+                .await?;
+            return Ok(None);
         }
         if op.action == "agent.delegate" && self.defer_child(attempt, false).await? {
             return Ok(None);
         }
-        self.advance_execution(&op.task, generation).await?;
-        if exec!(self,"UPDATE app.tool_calls c SET status='executing',delivery_run=l.run_id
-            FROM app.run_lease l JOIN app.tasks t ON t.id=l.task_id AND t.run_generation=l.generation
-            WHERE c.id=$1 AND c.status='ready' AND c.version=$2 AND c.argument_hash=$3
-              AND c.effect_key=$4 AND c.retention_stage=0 AND l.run_id=$5 AND l.generation=$6
-              AND l.owner_epoch=$7 AND l.deadline_ms>$8 AND l.task_id=c.task_id
-              AND t.status='running' AND t.ended_at IS NULL
-              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=c.task_id)",
-            id,op.version,&op.hash,attempt.key.as_str(),&run_id,generation,epoch,now()) != 1 {
-            return Err(CoreError::StaleFence);
-        }
-        self.sending_for(attempt, TOOL_TIMEOUT).await?;
+        // Roll back the provisional send, including approval consumption,
+        // if the start hook rejects it. Keep the task -> call -> outbox
+        // write order shared with cancellation. Never classify SQL failures
+        // in those transitions as business denials.
+        self.begin_item().await?;
         self.audit_run(
             "tool.dispatch",
             "tool_call",
@@ -1071,13 +1100,33 @@ impl PgWrite {
             json!({"attempt":attempt.attempt_id}),
         )
         .await?;
-        ports.start_tool(self, &op, &attempt.key).await?;
+        self.advance_execution(&op.task, generation).await?;
+        if exec!(self,"UPDATE app.tool_calls c SET status='executing',delivery_run=l.run_id
+            FROM app.run_lease l JOIN app.tasks t ON t.id=l.task_id AND t.run_generation=l.generation
+            WHERE c.id=$1 AND c.status='ready' AND c.version=$2 AND c.argument_hash=$3
+              AND c.effect_key=$4 AND c.retention_stage=0 AND l.run_id=$5 AND l.generation=$6
+              AND l.owner_epoch=$7 AND l.deadline_ms>$8 AND l.task_id=c.task_id AND l.completion_code IS NULL
+              AND t.status='running' AND t.ended_at IS NULL
+              AND l.runtime_id=c.runtime_session_id AND l.conversation_id=c.conversation_id
+              AND NOT EXISTS(SELECT FROM app.memory_pending_targets WHERE kind='tasks' AND target_id=c.task_id)
+              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=c.task_id)",
+            id,op.version,&op.hash,attempt.key.as_str(),&run_id,generation,epoch,now()) != 1 {
+            return Err(CoreError::StaleFence);
+        }
+        self.sending_for(attempt, TOOL_TIMEOUT).await?;
+        let started = ports.start_tool(self, &op, &attempt.key).await;
+        if let Err(e) = self.end_item(started).await? {
+            let reason = claims::permanent_rejection(&e).ok_or(e)?;
+            self.reject_unsent_tool(attempt, &run_id, version, "start", reason)
+                .await?;
+            return Ok(None);
+        }
         // A rollback must undo both the domain mutation and its receipt.
         // Only the external lane may leave this transaction in "sending".
         self.begin_item().await?;
         let local = ports.local(self, &op).await;
         let result = match self.end_item(local).await? {
-            Ok(None) => return Ok(Some(op)),
+            Ok(None) => return Ok(Some((op, run_id))),
             Ok(Some(result)) => result,
             Err(
                 e @ (CoreError::Busy
@@ -1165,6 +1214,21 @@ impl PgWrite {
                 self.finish(attempt, Outcome::Sent(id)).await?;
             }
             Dispatch::NotExecuted => {
+                // Stop can race this receipt. Advance the exact call first,
+                // but publish 'cancelled' only after finish: on a still-sending
+                // outbox the cancellation trigger would record 'unknown'.
+                let (version,): (i64,) = get!(
+                    self,
+                    "UPDATE app.tool_calls SET version=version+1
+                     WHERE wid=app.current_wid() AND id=$1 AND status='executing'
+                       AND effect_key=$2 AND version=$3 AND delivery_run=$4
+                     RETURNING version",
+                    id,
+                    attempt.key.as_str(),
+                    op.version,
+                    run
+                )
+                .ok_or(CoreError::StaleFence)?;
                 self.finish(
                     attempt,
                     if retryable_read(op) {
@@ -1175,8 +1239,8 @@ impl PgWrite {
                 )
                 .await?;
                 if exec!(self,"UPDATE app.tool_calls SET status=CASE WHEN (SELECT state FROM app.outbox WHERE effect_key=$2)='ready'
-                  THEN 'ready' ELSE 'cancelled' END,version=version+1 WHERE id=$1 AND status='executing'
-                  AND effect_key=$2 AND version=$3 AND delivery_run=$4",id,attempt.key.as_str(),op.version,run) != 1 {
+                  THEN 'ready' ELSE 'cancelled' END WHERE wid=app.current_wid() AND id=$1 AND status='executing'
+                  AND effect_key=$2 AND version=$3 AND delivery_run=$4",id,attempt.key.as_str(),version,run) != 1 {
                     return Err(CoreError::StaleFence);
                 }
             }
@@ -1237,7 +1301,7 @@ impl PgWrite {
                  SELECT FROM app.run_lease l JOIN app.tasks t ON t.id=l.task_id AND t.run_generation=l.generation
                  WHERE l.run_id=$10 AND l.owner_epoch=$11 AND l.task_id=c.task_id
                    AND l.conversation_id=c.conversation_id AND l.runtime_id=c.runtime_session_id
-                   AND t.status='running' AND t.ended_at IS NULL AND l.deadline_ms>$6)))
+                   AND t.status='running' AND t.ended_at IS NULL AND l.deadline_ms>$6 AND l.completion_code IS NULL)))
              RETURNING wid,runtime_session_id,id,workspace_id,owner_user_id,conversation_id,result_hash,task_id),
            delivered AS (INSERT INTO app.runtime_deliveries(wid,runtime_session_id,tool_call_id,workspace_id,owner_user_id,conversation_id,result_hash,status,created_at)
            SELECT wid,runtime_session_id,id,workspace_id,owner_user_id,conversation_id,result_hash,'pending',$6

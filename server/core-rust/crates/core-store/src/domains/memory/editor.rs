@@ -105,7 +105,7 @@ pub(super) fn render_core(
 
 impl<M: Send> PgTx<M> {
     pub(super) async fn residents(&mut self, owner: &str, bot: &str) -> Result<Vec<Value>> {
-        let permitted = read::permitted_memories();
+        let permitted = read::permitted_residents();
         let sql=format!("WITH visible AS ({permitted}) SELECT jsonb_build_object('id',v.id,'title',v.title,'text',v.content,'summary',t.summary,'at',t.resident_at,'shortened',s.topic_id IS NOT NULL)
             FROM visible v JOIN app.assistant_topics t ON v.id=t.topic_id LEFT JOIN app.resident_shortened s ON s.topic_id=v.id AND s.bot_id=$3
             WHERE t.owner='user' AND t.resident=1 AND t.special IS NULL ORDER BY t.legacy_seq");

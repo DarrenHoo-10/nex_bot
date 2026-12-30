@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(all(test, feature = "test-support"))]
+mod tests;
+
 impl<M: Send> crate::postgres::PgTx<M> {
     /// Checks whether any unended task run currently references a model connection.
     pub async fn model_connection_running(&mut self, connection_id: &str) -> Result<bool> {
@@ -331,25 +334,54 @@ impl PgWrite {
         snapshot: &mut Snapshot,
         ports: &Ports,
     ) -> Result<i64> {
+        let digest = hash(&serde_json::to_string(&*snapshot).map_err(|_| CoreError::Invalid)?);
+        self.record_checkpoint(run, key, snapshot, ports, &digest, &mut None)
+            .await
+    }
+
+    pub(super) async fn record_checkpoint(
+        &mut self,
+        run: &Run,
+        key: &str,
+        snapshot: &mut Snapshot,
+        ports: &Ports,
+        digest: &str,
+        expected_base: &mut Option<String>,
+    ) -> Result<i64> {
         let current = self.assert_run(run).await?;
-        let digest = hash(&serde_json::to_string(snapshot).map_err(|_| CoreError::Invalid)?);
-        let prior: Option<(String, i64)> = get!(
+        let (base, prior, saved): (String, Option<String>, Option<i64>) = get!(
             self,
-            "SELECT digest,through FROM app.runtime_receipt WHERE run_id=$1 AND kind='checkpoint' AND request_id=$2",
-            &run.id,
-            key
-        );
-        if let Some((old, through)) = prior {
+            "SELECT l.checkpoint_id,r.digest,r.through FROM app.run_lease l
+             LEFT JOIN app.runtime_receipt r ON r.wid=l.wid AND r.run_id=l.run_id AND r.kind='checkpoint' AND r.request_id=$2
+             WHERE l.run_id=$1 AND l.through=$3 AND l.generation=$4 AND l.owner_epoch=$5",
+            &run.id,key,current,run.generation,number(self.fence().epoch())?
+        ).ok_or(CoreError::StaleFence)?;
+        if let (Some(old), Some(through)) = (prior, saved) {
             return if old == digest {
                 Ok(through)
             } else {
                 Err(CoreError::InputMismatch)
             };
         }
-        ports.sanitize(self, run, snapshot).await?;
-        if let Some(task) = &run.task {
-            self.advance_execution(task, run.generation).await?;
+        // A busy retry must not silently rebase a metadata-only write.
+        if expected_base.as_ref().is_some_and(|prior| prior != &base) {
+            return Err(CoreError::StaleFence);
         }
+        let base = expected_base.get_or_insert(base);
+        ports.sanitize(self, run, snapshot).await?;
+        self.persist_checkpoint(run, key, snapshot, digest, current, base)
+            .await
+    }
+
+    async fn persist_checkpoint(
+        &mut self,
+        run: &Run,
+        key: &str,
+        snapshot: &Snapshot,
+        digest: &str,
+        current: i64,
+        base: &str,
+    ) -> Result<i64> {
         let cp = &snapshot.checkpoint;
         let through = number(cp.through)?;
         if cp.conversation_id != run.conversation
@@ -358,10 +390,11 @@ impl PgWrite {
         {
             return Err(CoreError::Conflict);
         }
-        let (mut parent, epoch, branch, mut keep): (String, i64, String, i64) = get!(
+        let progress = number(snapshot.progress_length)?;
+        let (head, epoch, branch, mut keep): (String, i64, String, i64) = get!(
             self,
             "SELECT branch_head,privacy_epoch,branch_id,first_kept FROM app.session_checkpoint
-          WHERE conversation_id=$1 AND through=$2",
+             WHERE conversation_id=$1 AND through=$2",
             &run.conversation,
             current
         )
@@ -369,12 +402,20 @@ impl PgWrite {
         if number(cp.privacy_epoch)? != epoch || cp.branch_id != branch {
             return Err(CoreError::StaleFence);
         }
+
+        let mut parent = &head;
+        let mut costs = Vec::with_capacity(snapshot.events.len());
+        let mut calls = Vec::new();
+        let mut entries = Vec::new();
+        let mut providers = Vec::new();
+        let mut digests = Vec::new();
+        let mut results = Vec::new();
+        let mut result_entries = Vec::new();
         for (index, event) in snapshot.events.iter().enumerate() {
             event
                 .check(current as u64 + index as u64 + 1)
                 .map_err(|_| CoreError::Invalid)?;
-            if event.parent_id.as_ref() != Some(&parent)
-                || event.conversation_id != run.conversation
+            if event.parent_id.as_ref() != Some(parent) || event.conversation_id != run.conversation
             {
                 return Err(CoreError::Conflict);
             }
@@ -392,70 +433,92 @@ impl PgWrite {
                     return Err(CoreError::InputMismatch);
                 }
             }
-            let value = serde_json::to_value(&event.event).map_err(|_| CoreError::Invalid)?;
-            exec!(self,"INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens)
-                VALUES(app.current_wid(),$1,$2,$3,$4,1,$5,$6,$7,$8,$9)",&run.conversation,number(event.seq)?,&event.event_id,&parent,
-                value["kind"].as_str().ok_or(CoreError::Invalid)?,&value["payload"],&event.source_ref,event.created_ms,event_cost(&event.event)?);
-            parent.clone_from(&event.event_id);
-            if let Some(task) = &run.task {
-                exec!(
-                    self,
-                    "INSERT INTO app.chat_provenance(wid,conversation_id,event_id,task_id) VALUES(app.current_wid(),$1,$2,$3)",
-                    &run.conversation,
-                    &parent,
-                    task
-                );
+            costs.push(event_cost(&event.event)?);
+            parent = &event.event_id;
+            if let Event::ToolResult(result) = &event.event {
+                results.push(result.call_id.as_str());
+                result_entries.push(parent.as_str());
             }
             for call in event.event.calls() {
-                let task = run.task.as_ref().ok_or(CoreError::Forbidden)?;
-                let retired: bool = val!(
-                    self,
-                    "SELECT EXISTS(SELECT FROM app.retired_call_keys WHERE digest=$1) OR EXISTS(SELECT FROM app.tool_calls WHERE id=$2)",
-                    hash(&json!(["proposal", run.runtime, parent, call.provider_id]).to_string()),
-                    &call.call_id
-                );
-                if retired {
-                    return Err(CoreError::Conflict);
-                }
-                exec!(
-                    self,
-                    "INSERT INTO app.runtime_proposal VALUES(app.current_wid(),$1,$2,$3,$4,$5)",
-                    &call.call_id,
-                    &run.conversation,
-                    &parent,
-                    task,
-                    &call.provider_id
-                );
+                run.task.as_ref().ok_or(CoreError::Forbidden)?;
+                calls.push(call.call_id.as_str());
+                entries.push(parent.as_str());
+                providers.push(call.provider_id.as_str());
+                digests.push(hash(
+                    &json!(["proposal", run.runtime, parent, call.provider_id]).to_string(),
+                ));
             }
+        }
+        if parent != &cp.branch_head {
+            return Err(CoreError::Conflict);
+        }
+
+        // SQLx encodes the sanitized events at bind time, before touching
+        // the task. Keep the task first in the write order: stop discards
+        // input deliveries and withdrawal can append at this very same seq.
+        let append = sqlx::query(
+            "WITH appended AS (
+               INSERT INTO app.session_event(wid,conversation_id,seq,event_id,parent_id,schema_version,kind,payload,source_ref,created_ms,work_tokens)
+               SELECT app.current_wid(),$1,$2::bigint+pos,e->>'event_id',e->>'parent_id',1,
+                      e->>'kind',e->'payload',e->>'source_ref',(e->>'created_ms')::bigint,cost
+               FROM unnest($3::jsonb[],$4::bigint[]) WITH ORDINALITY AS batch(e,cost,pos)
+               RETURNING wid,conversation_id,event_id)
+             INSERT INTO app.chat_provenance(wid,conversation_id,event_id,task_id)
+             SELECT wid,conversation_id,event_id,$5 FROM appended WHERE $5::text IS NOT NULL",
+        )
+        .bind(&run.conversation)
+        .bind(current)
+        .bind(snapshot.events.iter().map(sqlx::types::Json).collect::<Vec<_>>())
+        .bind(costs)
+        .bind(&run.task);
+
+        if let Some(task) = &run.task {
+            self.advance_execution(task, run.generation).await?;
+        }
+        if !snapshot.events.is_empty() {
+            append.execute(self.connection()).await.map_err(db_error)?;
+        }
+        if !calls.is_empty() && exec!(self,
+            "INSERT INTO app.runtime_proposal(wid,call_id,conversation_id,event_id,task_id,provider_id)
+             SELECT app.current_wid(),p.call_id,$1,p.event_id,$2,p.provider_id
+             FROM unnest($3::text[],$4::text[],$5::text[],$6::text[]) AS p(call_id,event_id,provider_id,digest)
+             WHERE NOT EXISTS(SELECT FROM app.retired_call_keys k WHERE k.digest=p.digest)
+               AND NOT EXISTS(SELECT FROM app.tool_calls c WHERE c.id=p.call_id)",
+            &run.conversation,&run.task,&calls,&entries,&providers,&digests) != calls.len() as u64 {
+            return Err(CoreError::Conflict);
+        }
+        for event in &snapshot.events {
             match &event.event {
                 Event::Handover { keep_from, .. } => {
                     keep = val!(
                         self,
-                        "SELECT seq FROM app.session_event WHERE conversation_id=$1 AND event_id=$2",
+                        "SELECT seq FROM app.session_event WHERE conversation_id=$1 AND event_id=$2 AND seq<=$3",
                         &run.conversation,
-                        keep_from
+                        keep_from, number(event.seq)?
                     )
                 }
                 Event::Summary { through, .. } => {
                     keep = val!(
                         self,
-                        "SELECT seq FROM app.session_event WHERE conversation_id=$1 AND seq>$2
+                        "SELECT seq FROM app.session_event WHERE conversation_id=$1 AND seq>$2 AND seq<=$3
                            AND kind NOT IN ('session_start','branch','excerpt')
                            AND (kind<>'redaction' OR (payload->>'reason'<>'deleted' AND payload->'event_ids' ? event_id))
                            ORDER BY seq LIMIT 1",
                         &run.conversation,
-                        number(*through)?
+                        number(*through)?, number(event.seq)?
                     )
-                }
-                Event::ToolResult(result) => {
-                    exec!(self,"UPDATE app.runtime_deliveries SET status='applied',applied_at=$1,runtime_entry_id=$2
-                     WHERE tool_call_id=$3 AND runtime_session_id=$4 AND status='pending'",now(),&parent,&result.call_id,&run.runtime);
                 }
                 _ => (),
             }
         }
-        if parent != cp.branch_head {
-            return Err(CoreError::Conflict);
+        if !results.is_empty() {
+            // Preserve first-pending-result semantics in event order.
+            exec!(self, "UPDATE app.runtime_deliveries d SET status='applied',applied_at=$1,runtime_entry_id=r.entry
+                FROM (SELECT DISTINCT ON (call_id) call_id,entry
+                      FROM unnest($2::text[],$3::text[]) WITH ORDINALITY AS b(call_id,entry,pos)
+                      ORDER BY call_id,pos) r
+                WHERE d.tool_call_id=r.call_id AND d.runtime_session_id=$4 AND d.status='pending'",
+                now(),&results,&result_entries,&run.runtime);
         }
         if cp.summary_id.is_none() {
             keep = 0
@@ -470,57 +533,76 @@ impl PgWrite {
                SELECT least($2,coalesce(min(e.seq),$2)) FROM sources JOIN app.session_event e USING(event_id)
                  WHERE e.conversation_id=$1",&run.conversation,keep,&cp.pending_input_ids,&cp.pending_call_ids);
         }
-        exec!(self,"INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,summary_id,model,pending_input_ids,privacy_epoch,
-           branch_id,applied_input_ids,consumed_input_ids,progress_length,first_kept) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        // The predecessor was read optimistically. Reconfirm its privacy
+        // fence after any wait on the task, including zero-event updates.
+        if exec!(self,"INSERT INTO app.session_checkpoint(wid,conversation_id,through,branch_head,summary_id,model,pending_input_ids,privacy_epoch,
+           branch_id,applied_input_ids,consumed_input_ids,progress_length,first_kept)
+           SELECT wid,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12 FROM app.session_checkpoint
+           WHERE conversation_id=$1 AND through=$13 AND privacy_epoch=$7 AND branch_id=$8 AND branch_head=$14
            ON CONFLICT(wid,conversation_id,through) DO UPDATE SET pending_input_ids=excluded.pending_input_ids,applied_input_ids=excluded.applied_input_ids,
-           consumed_input_ids=excluded.consumed_input_ids,progress_length=excluded.progress_length,model=excluded.model",
-           &run.conversation,through,&parent,&cp.summary_id,&cp.model,&cp.pending_input_ids,epoch,&branch,&snapshot.applied_input_ids,&snapshot.consumed_input_ids,number(snapshot.progress_length)?,keep);
-        exec!(
-            self,
-            "UPDATE app.session_branch SET head_id=$1 WHERE conversation_id=$2 AND branch_id=$3",
-            &parent,
-            &run.conversation,
-            &branch
-        );
-        exec!(
-            self,
-            "DELETE FROM app.pending_tool WHERE conversation_id=$1 AND through<=$2",
-            &run.conversation,
-            through
-        );
-        for call in &cp.pending_call_ids {
-            if exec!(self,"INSERT INTO app.pending_tool(wid,conversation_id,through,call_id,event_id)
-              SELECT wid,conversation_id,$1,call_id,event_id FROM app.runtime_proposal WHERE call_id=$2 AND conversation_id=$3",through,call,&run.conversation)!=1{return Err(CoreError::Invalid)}
+           consumed_input_ids=excluded.consumed_input_ids,progress_length=excluded.progress_length,model=excluded.model
+           WHERE session_checkpoint.privacy_epoch=excluded.privacy_epoch AND session_checkpoint.branch_id=excluded.branch_id
+             AND session_checkpoint.branch_head=excluded.branch_head",
+           &run.conversation,through,parent,&cp.summary_id,&cp.model,&cp.pending_input_ids,epoch,&branch,&snapshot.applied_input_ids,&snapshot.consumed_input_ids,progress,keep,current,&head) != 1 {
+            return Err(CoreError::StaleFence);
         }
-        exec!(self,"UPDATE app.runtime_input_deliveries d SET status=CASE WHEN d.input_id=ANY($2) THEN 'consumed' ELSE 'applied' END,
-            runtime_entry_id=d.input_id,applied_at=coalesce(applied_at,$3),consumed_at=CASE WHEN d.input_id=ANY($2) THEN $3 END
-            FROM app.conversation_inputs i WHERE i.id=d.input_id AND d.input_id=ANY($1) AND i.task_id=$4 AND d.status IN ('pending','applied')",
-            &snapshot.applied_input_ids,&snapshot.consumed_input_ids,now(),&run.task);
         if exec!(
             self,
-            "UPDATE app.run_lease l SET through=$1,checkpoint_id=$2
-            WHERE run_id=$3 AND generation=$4 AND through=$5 AND owner_epoch=$6 AND deadline_ms>$7
-              AND (task_id IS NULL OR EXISTS(SELECT FROM app.tasks t WHERE t.id=l.task_id
-                AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL))",
-            through,
-            key,
-            &run.id,
-            run.generation,
-            current,
-            number(self.fence().epoch())?,
-            now()
+            "UPDATE app.session_branch SET head_id=$1 WHERE conversation_id=$2 AND branch_id=$3 AND head_id=$4",
+            parent,
+            &run.conversation,
+            &branch,
+            &head
         ) != 1
         {
             return Err(CoreError::StaleFence);
         }
         exec!(
             self,
-            "INSERT INTO app.runtime_receipt VALUES(app.current_wid(),$1,$2,$3,$4,'checkpoint')",
-            &run.id,
-            key,
-            through,
-            digest
+            "DELETE FROM app.pending_tool WHERE conversation_id=$1 AND through<=$2",
+            &run.conversation,
+            through
         );
+        if !cp.pending_call_ids.is_empty()
+            && exec!(
+                self,
+                "INSERT INTO app.pending_tool(wid,conversation_id,through,call_id,event_id)
+             SELECT wid,conversation_id,$1,call_id,event_id FROM app.runtime_proposal
+             WHERE call_id=ANY($2) AND conversation_id=$3",
+                through,
+                &cp.pending_call_ids,
+                &run.conversation
+            ) != cp.pending_call_ids.len() as u64
+        {
+            return Err(CoreError::Invalid);
+        }
+        if !snapshot.applied_input_ids.is_empty() {
+            exec!(self,"UPDATE app.runtime_input_deliveries d SET status=CASE WHEN d.input_id=ANY($2) THEN 'consumed' ELSE 'applied' END,
+            runtime_entry_id=d.input_id,applied_at=coalesce(applied_at,$3),consumed_at=CASE WHEN d.input_id=ANY($2) THEN $3 END
+            FROM app.conversation_inputs i WHERE i.id=d.input_id AND d.input_id=ANY($1) AND i.task_id=$4 AND d.status IN ('pending','applied')",
+            &snapshot.applied_input_ids,&snapshot.consumed_input_ids,now(),&run.task);
+        }
+        // A metadata-only checkpoint can leave through unchanged. Compare
+        // both predecessor fields and receipt the exact winning lease update.
+        if exec!(
+            self,
+            "WITH advanced AS (
+             UPDATE app.run_lease l SET through=$1,checkpoint_id=$2
+             WHERE run_id=$3 AND generation=$4 AND through=$5 AND owner_epoch=$6 AND deadline_ms>$7
+               AND checkpoint_id=$8 AND task_id IS NOT DISTINCT FROM $9 AND conversation_id=$10 AND runtime_id=$11
+               AND (task_id IS NULL OR EXISTS(SELECT FROM app.tasks t WHERE t.id=l.task_id
+                AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL
+                AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=t.id)
+                AND NOT EXISTS(SELECT FROM app.memory_pending_targets WHERE kind='tasks' AND target_id=t.id)))
+             RETURNING wid,run_id,checkpoint_id,through)
+             INSERT INTO app.runtime_receipt(wid,run_id,request_id,through,digest,kind)
+             SELECT wid,run_id,checkpoint_id,through,$12,'checkpoint' FROM advanced",
+            through,key,&run.id,run.generation,current,number(self.fence().epoch())?,now(),
+            base,&run.task,&run.conversation,&run.runtime,digest
+        ) != 1
+        {
+            return Err(CoreError::StaleFence);
+        }
         Ok(through)
     }
 }

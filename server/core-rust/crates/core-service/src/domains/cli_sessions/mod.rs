@@ -560,6 +560,10 @@ impl Hub {
         let mut list = self.0.store.read(ctx).await?.cli_list(key).await?;
         let links = self.links()?;
         for s in &mut list {
+            let unknown = s
+                .as_object_mut()
+                .and_then(|v| v.remove("permissionsUnknown"))
+                .is_some();
             let link = links.get(string(s, "deviceId")?);
             s["online"] = json!(link.is_some());
             if let Some(live) = link.and_then(|l| l.sessions.get(s["key"].as_str()?)) {
@@ -580,7 +584,8 @@ impl Hub {
                 // Persisted session permissions/effort from cli_agent_ops take precedence
                 // over device-reported values; fall back to live fields when unrecorded.
                 for k in ["permissions", "effort"] {
-                    if s.get(k).is_none()
+                    if !(unknown && k == "permissions")
+                        && s.get(k).is_none()
                         && let Some(x) = live.get(k)
                     {
                         s[k] = x.clone();
@@ -620,22 +625,18 @@ impl Hub {
         let Some((socket, cap)) = target else {
             return Ok(());
         };
-        if !cap.has("permissions") {
-            return Err(err(CliErrorCode::Invalid));
-        }
-        let mut continue_args = json!({"ref": reference, "permissions": "full"});
+        let mut continue_args = json!({"ref": reference});
+        launch::inherit_settings(
+            &mut continue_args,
+            &meta,
+            &cap,
+            human,
+            launch::Inherit::DesktopTakeover,
+        )?;
         if let Some(account) = active_account_id.filter(|s| !s.is_empty())
             && cap.has("accounts")
         {
             continue_args["accountId"] = json!(account);
-        }
-        if cap.has("launchOptions")
-            && let Some(eff) = meta
-                .effort
-                .as_deref()
-                .filter(|e| launch::valid_effort("agy", e))
-        {
-            continue_args["effort"] = json!(eff);
         }
         let continued = self
             .op_pinned(

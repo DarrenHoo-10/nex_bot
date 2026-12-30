@@ -538,8 +538,11 @@ impl Hub {
                                 fields.insert(name.into(), v.clone());
                             }
                         }
+                        fields.remove("permissionsUnknown");
                         for name in ["permissions", "effort"] {
-                            if let Some(v) = extra.get(name) {
+                            if name == "permissions" && extra["permissionsUnknown"] == true {
+                                fields.remove(name);
+                            } else if let Some(v) = extra.get(name) {
                                 fields.insert(name.into(), v.clone());
                             }
                         }
@@ -721,7 +724,9 @@ impl Hub {
                                 .and_then(|l| {
                                     let mut next = l.sessions.get(&target_key)?.clone();
                                     let mut dirty = false;
-                                    if let Some(mode) = settings.permissions {
+                                    if let CliSessionPermission::Recorded(mode) =
+                                        settings.permissions
+                                    {
                                         if next.get("permissions").and_then(Value::as_str)
                                             != Some(mode.as_str())
                                         {

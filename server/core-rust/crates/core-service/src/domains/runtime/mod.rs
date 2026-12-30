@@ -13,7 +13,9 @@ use core_domain::{
     },
     ports::{Call, RunCommand, RunEvent, RunHandle, RunOutcome},
 };
-use core_runner::{Runner, supervisor::Supervisor};
+#[cfg(test)]
+use core_runner::Runner;
+use core_runner::supervisor::{Reservation, Supervisor};
 use core_store::{
     Store, WriteTx,
     domains::runtime::{BatchProgress, Ports, Reply, ToolReceipt, UsageReceipt},
@@ -31,6 +33,14 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod active;
+mod completion;
+mod dispatch;
+mod events;
+mod tool_job;
+use dispatch::dispatch;
+use tool_job::tools;
+#[cfg(test)]
+use tool_job::{Preparation, prepare_outbound};
 mod run_mask;
 mod streaming;
 #[cfg(test)]
@@ -94,7 +104,7 @@ async fn control(
     }))
 }
 
-type Startup = Mutex<HashMap<(WorkspaceId, u64), Arc<OnceCell<()>>>>;
+type Startup = Mutex<HashMap<(WorkspaceId, u64), Arc<completion::Scope>>>;
 pub struct Engine {
     supervisor: Supervisor,
     ports: Arc<Ports>,
@@ -246,19 +256,17 @@ impl Driver {
             fence: job.fence,
             stop: job.stop,
         };
-        let key = (driver.ctx.wid(), driver.fence.epoch());
-        let once = {
-            let mut startup = driver.engine.recovery.lock().await;
-            startup.retain(|(wid, epoch), _| *wid != key.0 || *epoch >= key.1);
-            startup.entry(key).or_default().clone()
-        };
-        once.get_or_try_init(|| async {
-            let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
-            tx.recover_runs(&*driver.engine.ports).await?;
-            tx.commit().await?;
-            Ok::<(), CoreError>(())
-        })
-        .await?;
+        driver
+            .scope()
+            .await
+            .ready
+            .get_or_try_init(|| async {
+                let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
+                tx.recover_runs(&*driver.engine.ports).await?;
+                tx.commit().await?;
+                Ok::<(), CoreError>(())
+            })
+            .await?;
         Ok(driver)
     }
     fn deliver_pairing(&self, run: &Run, result: &mut ToolResult) {
@@ -349,237 +357,6 @@ impl Driver {
         self.process_with_state(run, event, call, media_cache, &mut stream)
             .await
     }
-
-    async fn process_with_state(
-        &self,
-        run: &Run,
-        event: RunEvent,
-        call: &Call,
-        media_cache: &mut MediaCache,
-        stream: &mut RunStream,
-    ) -> Result<Option<RunCommand>> {
-        if let RunEvent::Message(Frame {
-            run: id,
-            generation,
-            message: Message::TextDelta { offset, text },
-            ..
-        }) = &event
-        {
-            if id != &run.id || *generation != run.generation as u64 {
-                return Err(CoreError::StaleFence);
-            }
-            self.push_text(run, stream, *offset, text).await?;
-            return Ok(None);
-        }
-        let raw_ports = &*self.engine.ports;
-        let masked_ports = RunMaskPorts::new(
-            self.engine.ports.clone(),
-            stream.masks.clone(),
-            self.vault.clone(),
-        );
-        let ports: &Ports = &masked_ports;
-        if let RunEvent::Message(Frame {
-            message:
-                Message::MediaRead {
-                    attachment_ref,
-                    offset,
-                    limit,
-                },
-            request_id,
-            ..
-        }) = &event
-        {
-            let result = if let Some((call_id, index)) =
-                core_domain::domains::runtime::media::parse_tool_image_ref(attachment_ref)
-            {
-                self.read_tool_image(run, call_id, index, *offset, *limit, media_cache)
-                    .await
-            } else {
-                raw_ports
-                    .media(run, attachment_ref, *offset, *limit, call)
-                    .await
-            };
-            let message = match result {
-                Ok((data, eof)) => Message::MediaChunk {
-                    offset: *offset,
-                    data,
-                    eof,
-                },
-                Err(CoreError::NotFound) => Message::Failure {
-                    code: FailureCode::MediaUnavailable,
-                },
-                Err(e) => return Err(e),
-            };
-            return Ok(Some(RunCommand {
-                request_id: request_id.clone(),
-                message,
-            }));
-        }
-        // Usage is the definitive observation for an already issued model
-        // permit. No permit, stream or checkpoint is replayed with it.
-        if let RunEvent::Message(Frame {
-            seq,
-            request_id,
-            message: Message::Usage(usage),
-            ..
-        }) = &event
-        {
-            if usage.purpose == Purpose::Answer {
-                self.flush_stream_standalone(run, stream).await?;
-            }
-            let through = self
-                .store
-                .register_result(&self.ctx, &self.fence, &UsageReceipt { run, usage })
-                .await?;
-            return Ok(request_id.as_ref().map(|id| RunCommand {
-                request_id: Some(id.clone()),
-                message: Message::Ack {
-                    seq: *seq,
-                    committed_through: through as u64,
-                },
-            }));
-        }
-        // Persist the safe tail before another model call, tool side effect,
-        // checkpoint or terminal transition. Never replay these on a batch retry.
-        self.flush_stream_standalone(run, stream).await?;
-        let mut tx = self.store.write(&self.ctx, &self.fence).await?;
-        let (request_id, reply) = match event {
-            RunEvent::Checkpoint {
-                seq,
-                request_id,
-                id,
-                mut snapshot,
-            } => {
-                let n = tx.checkpoint_run(run, &id, &mut snapshot, ports).await?;
-                (
-                    Some(request_id),
-                    Some(Message::Ack {
-                        seq,
-                        committed_through: n as u64,
-                    }),
-                )
-            }
-            RunEvent::Message(Frame {
-                seq,
-                request_id,
-                message,
-                ..
-            }) => {
-                let ack = |n: i64| {
-                    Some(Message::Ack {
-                        seq,
-                        committed_through: n as u64,
-                    })
-                };
-                let reply = match message {
-                    Message::ModelPermitRequest {
-                        model,
-                        purpose,
-                        max_tokens,
-                    } => Some(
-                        tx.model_permit(
-                            run,
-                            request_id.as_deref().ok_or(CoreError::Invalid)?,
-                            purpose,
-                            &model,
-                            max_tokens,
-                            ports,
-                        )
-                        .await?,
-                    ),
-                    Message::ToolIntent { entry_id, proposal } => {
-                        if let Some(vault) = &self.vault {
-                            stream.masks.refresh(&mut tx, vault).await?;
-                        }
-                        let intent = map_intent(entry_id, proposal)?;
-                        Some(tool_reply(
-                            intent.call.call_id.clone(),
-                            tx.propose(run, &intent, ports).await?,
-                        ))
-                    }
-                    Message::ToolLookup { call_id } => {
-                        if let Some((entry, proposal)) = tx.unsubmitted(run, &call_id).await? {
-                            if let Some(vault) = &self.vault {
-                                stream.masks.refresh(&mut tx, vault).await?;
-                            }
-                            let result = tx
-                                .propose(run, &map_intent(entry, proposal)?, ports)
-                                .await?;
-                            tx.commit().await?;
-                            return Ok(Some(RunCommand {
-                                request_id,
-                                message: tool_reply(call_id, result),
-                            }));
-                        }
-                        drop(tx);
-                        let mut read = self.store.read(&self.ctx).await?;
-                        if !read.run_alive(run).await? {
-                            return Err(CoreError::StaleFence);
-                        }
-                        if let Some(vault) = &self.vault {
-                            stream.masks.refresh(&mut read, vault).await?;
-                        }
-                        let result = read.lookup_tool(run, &call_id).await?;
-                        return Ok(Some(RunCommand {
-                            request_id,
-                            message: tool_reply(call_id, result),
-                        }));
-                    }
-                    Message::HandoverContext { covered_ids } => Some(Message::HandoverInfo(
-                        ports.context(&mut tx, run, &covered_ids).await?,
-                    )),
-                    Message::HandoverDiscard => ack(tx.discard_prepared(run).await?),
-                    Message::Compact(c) => Some(tx.compact_run(run, &c, seq, ports).await?),
-                    Message::Finish { output, .. } => {
-                        ack(tx.finish_run(run, &output, ports).await?)
-                    }
-                    _ => return Err(CoreError::Invalid),
-                };
-                (request_id, reply)
-            }
-        };
-        tx.commit().await?;
-        Ok(reply.map(|message| RunCommand {
-            request_id,
-            message,
-        }))
-    }
-    async fn work(&self, run: Run, plan: StartRun) -> Result<()> {
-        let outcome = match self.run_one(&run, plan).await {
-            Ok(None) => {
-                // Only a failed initial load is eligible. A stale event after
-                // supervisor.start may already have caused an external effect.
-                let recovery = async {
-                    let mut tx = self.store.write(&self.ctx, &self.fence).await?;
-                    tx.requeue_unstarted_run(&run, &*self.engine.ports).await?;
-                    tx.commit().await?;
-                    Ok(())
-                }
-                .await;
-                return match recovery {
-                    Err(CoreError::StaleFence) => Ok(()),
-                    result => result,
-                };
-            }
-            Ok(Some(RunOutcome::Completed)) | Err(CoreError::StaleFence) => return Ok(()),
-            // Exhausted usage registration keeps the lease and invocation
-            // in flight for the existing expiry / startup recovery path.
-            Err(CoreError::UnknownEffect) => return Err(CoreError::UnknownEffect),
-            Ok(Some(outcome)) => outcome,
-            Err(CoreError::Timeout) => RunOutcome::Recoverable(FailureCode::ModelTimeout),
-            Err(CoreError::Forbidden | CoreError::Unauthorized) => {
-                RunOutcome::Recoverable(FailureCode::PermitDenied)
-            }
-            Err(_) => RunOutcome::Recoverable(FailureCode::Internal),
-        };
-        let mut tx = self.store.write(&self.ctx, &self.fence).await?;
-        match tx.interrupt_run(&run, outcome, &*self.engine.ports).await {
-            Err(CoreError::StaleFence) => return Ok(()),
-            result => result?,
-        }
-        tx.commit().await?;
-        Ok(())
-    }
 }
 
 fn map_intent(event: String, call: ToolCall) -> Result<Intent> {
@@ -617,194 +394,6 @@ async fn send(handle: &RunHandle, request_id: Option<String>, message: Message) 
         .map_err(|_| CoreError::Internal)
 }
 
-async fn dispatch(job: jobs::Run, maintenance: bool) -> Result<Option<Instant>> {
-    let driver = Driver::new(job).await?;
-    let mut active = JoinSet::new();
-    let mut notices = driver.store.subscribe_topics();
-    let mut failed = None;
-    loop {
-        let slots = if maintenance {
-            &driver.engine.supervisor.maintenance_slots
-        } else {
-            &driver.engine.supervisor.chat_slots
-        };
-        let free = slots.available_permits();
-        if failed.is_none() && !driver.stop.is_cancelled() {
-            for _ in 0..free {
-                let claim = async {
-                    let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
-                    let claim = tx.claim_run(maintenance, &*driver.engine.ports).await?;
-                    tx.commit().await?;
-                    Ok::<_, CoreError>(claim)
-                }
-                .await;
-                match claim {
-                    Ok(Some((run, plan))) => {
-                        let lane = driver.clone();
-                        active.spawn(async move { lane.work(run, plan).await });
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        failed = Some(e);
-                        break;
-                    }
-                }
-            }
-        }
-        if active.is_empty() {
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            return Ok(Some(
-                Instant::now() + Duration::from_secs(if maintenance { 30 } else { 2 }),
-            ));
-        }
-        tokio::select! {
-            ()=driver.stop.cancelled()=>break,
-            Some(work)=active.join_next()=>if let Err(e)=work.unwrap_or(Err(CoreError::Internal)){failed=Some(e)},
-            _=async {
-                let topic=if maintenance{MAINTAIN}else{DISPATCH};
-                while let Ok(notice)=notices.recv().await{
-                    if notice.topic==topic{break}
-                }
-            },if free>0 && failed.is_none()=>(),
-            ()=tokio::time::sleep(Duration::from_secs(2))=>()
-        }
-    }
-    while active.join_next().await.is_some() {}
-    Ok(None)
-}
-enum Preparation {
-    Ready(Option<Outbound>),
-    Settled,
-}
-
-/// Preparation happens before any I/O. A permanent input failure must
-/// finish this attempt, including its receipt, rather than expire its claim.
-async fn prepare_outbound(
-    tx: &mut core_store::postgres::PgWrite,
-    attempt: &core_store::postgres::Attempt,
-    op: &Operation,
-    ports: &Ports,
-) -> Result<Preparation> {
-    tx.begin_item().await?;
-    let prepared = ports.outbound(tx, op).await;
-    match tx.end_item(prepared).await? {
-        Ok(send) => Ok(Preparation::Ready(send)),
-        Err(CoreError::UnknownEffect) => {
-            tx.settle_tool_effect(attempt, op, Dispatch::Unknown, ports)
-                .await?;
-            Ok(Preparation::Settled)
-        }
-        Err(e)
-            if matches!(e.public().status, 400 | 401 | 403 | 404 | 409 | 413 | 422)
-                && e != CoreError::Internal =>
-        {
-            let failure = ToolResult {
-                call_id: op.call_id.clone(),
-                outcome: ToolOutcome::Failed,
-                result: json!({"error":"工具参数或授权材料无效，未执行操作","code":e.public().code}),
-                media: vec![],
-            };
-            tx.settle_tool_effect(attempt, op, Dispatch::Delivered(failure), ports)
-                .await?;
-            Ok(Preparation::Settled)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-async fn tools(job: jobs::Run) -> Result<Option<Instant>> {
-    let driver = Driver::new(job).await?;
-    let mut tx = driver.store.write(&driver.ctx, &driver.fence).await?;
-    if tx.recover_effects().await? != 0 {
-        tx.notify_on_commit("runtime.result");
-    }
-    let attempts = tx.claim_due(TOOLS, 4).await?;
-    tx.commit().await?;
-    let mut work = JoinSet::new();
-    for attempt in attempts {
-        let lane = driver.clone();
-        work.spawn(async move {
-            let begin_ports = ActiveToolPorts::new(
-                lane.engine.ports.clone(),
-                lane.engine.run_masks.clone(),
-                lane.ctx.wid(),
-                None,
-                lane.vault.clone(),
-            );
-            let mut tx = lane.store.write(&lane.ctx, &lane.fence).await?;
-            let ready = tx.begin_effect(&attempt, &begin_ports).await?;
-            let Some(op) = ready else {
-                return tx.commit().await.map(|_| ());
-            };
-            let run_id = tx.tool_call_run_id(&op.call_id).await?.ok_or(CoreError::StaleFence)?;
-            let cancelled = lane.engine.run_masks.for_run(lane.ctx.wid(), &run_id)
-                .map(|m| m.cancelled.clone()).unwrap_or_default();
-            let tool_ports = ActiveToolPorts::new(
-                lane.engine.ports.clone(),
-                lane.engine.run_masks.clone(),
-                lane.ctx.wid(),
-                Some(run_id.clone()),
-                lane.vault.clone(),
-            );
-            let Preparation::Ready(outbound) =
-                prepare_outbound(&mut tx, &attempt, &op, &tool_ports).await?
-            else {
-                return tx.commit().await.map(|_| ());
-            };
-            tx.commit().await?;
-            let revoked = lane.store.revoked();
-            if !lane.store.read(&lane.ctx).await?.live_tool_dispatch(&attempt, &run_id, &op).await? {
-                return Err(CoreError::StaleFence);
-            }
-            let call = Call {
-                cancel: lane.stop.child_token(),
-                deadline: Instant::now() + TOOL_TIMEOUT,
-            };
-            if call.cancel.is_cancelled() || revoked.is_cancelled() || cancelled.is_cancelled() {
-                return Err(CoreError::StaleFence);
-            }
-            let ports = &*lane.engine.ports;
-            let pending = match outbound {
-                Some(send) => send(call.clone()),
-                None => ports.dispatch(&op, &call),
-            };
-            let result = tokio::select! {
-                biased;
-                () = revoked.cancelled() => {
-                    call.cancel.cancel();
-                    return Err(CoreError::StaleFence);
-                }
-                () = cancelled.cancelled() => {
-                    call.cancel.cancel();
-                    Dispatch::Unknown
-                }
-                r = timeout(TOOL_TIMEOUT, pending) => r.ok().and_then(Result::ok).unwrap_or(Dispatch::Unknown),
-            };
-            let receipt = ToolReceipt {
-                attempt: &attempt,
-                operation: &op,
-                result: &result,
-                mask: &tool_ports,
-            };
-            lane.store
-                .register_result(&lane.ctx, &lane.fence, &receipt)
-                .await
-        });
-    }
-    let mut failure = None;
-    while let Some(result) = work.join_next().await {
-        match result.unwrap_or(Err(CoreError::Internal)) {
-            Ok(()) | Err(CoreError::StaleFence) => (),
-            Err(e) => failure = Some(e),
-        }
-    }
-    if let Some(e) = failure {
-        return Err(e);
-    }
-    Ok(Some(Instant::now() + Duration::from_secs(1)))
-}
 /// Full pages continue without relying on a broadcast. A budget spent
 /// waiting for locks or deferring every item must not spin on the writer.
 fn batch_delay(batches: &[BatchProgress], idle: Duration) -> Duration {
@@ -844,6 +433,14 @@ pub const JOBS: &[jobs::Job] = &[
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         wake_topics: &[TOOLS, core_store::postgres::topics::OUTBOX],
         run: |job| Box::pin(tools(job)),
+    },
+    jobs::Job {
+        name: "runtime.completion",
+        owner: jobs::Owner::Workspace,
+        schedule: jobs::Schedule::LongLived(Duration::from_secs(1)),
+        stop: jobs::Stop::Cancel,
+        wake_topics: &[],
+        run: |job| Box::pin(completion::retry_dropped(job)),
     },
     jobs::Job {
         name: "runtime.stop",

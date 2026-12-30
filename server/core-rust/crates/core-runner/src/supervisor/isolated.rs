@@ -48,6 +48,7 @@ impl OneShot {
         if !self.executable.is_absolute() || self.max_output == 0 || self.timeout.is_zero() {
             return Err(OneShotError::InvalidConfig);
         }
+        let mut stopping = self.reaper.live_guard();
         if self.reaper.stopping() {
             return Err(OneShotError::Busy);
         }
@@ -61,6 +62,7 @@ impl OneShot {
         let slot = tokio::select! {
             biased;
             () = call.cancel.cancelled() => return Err(OneShotError::Cancelled),
+            _ = stopping.changed() => return Err(OneShotError::Cancelled),
             () = sleep_until(deadline) => return Err(OneShotError::Timeout),
             slot = self.slots.clone().acquire_owned() => slot.map_err(|_| OneShotError::Busy)?,
         };
@@ -148,6 +150,7 @@ impl OneShot {
             tokio::select! {
                 biased;
                 () = call.cancel.cancelled() => Stage::Cancelled,
+                _ = stopping.changed() => Stage::Cancelled,
                 () = sleep_until(deadline) => Stage::TimedOut,
                 (out, err_tail) = &mut io => Stage::Done(out, err_tail),
             }

@@ -286,6 +286,14 @@ export class StdioProxyHost {
         }
         case "spawn": {
           const { engine, command, args, cwd, env, metadata } = req.params;
+          // A resume can race discovery or a controller handoff. Check the
+          // native session at the last synchronous boundary before spawning.
+          const session = metadata?.sessionId;
+          if (engine === "agy" && typeof session === "string" && session &&
+              [...this.procs.values()].some((p) => p.engine === engine && !p.exited && p.metadata.sessionId === session)) {
+            this.send(socket, { id: req.id, ok: false, error: "session_busy", code: "busy" });
+            return;
+          }
           const cleanEnv: NodeJS.ProcessEnv = {};
           for (const [k, v] of Object.entries(env)) {
             if (typeof v === "string") cleanEnv[k] = v;

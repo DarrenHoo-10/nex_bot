@@ -343,45 +343,73 @@ impl<M: Send> PgTx<M> {
         Ok(())
     }
     async fn add_quotes(&mut self, owner: &str, materials: &mut [Value]) -> Result<()> {
-        for m in materials {
-            self.attach_quote(owner, m).await?;
-            if let Some(rows) = m["evidence"].as_array_mut() {
-                for e in rows {
-                    self.attach_quote(owner, e).await?;
-                }
+        // Multiple topics can cite the same fact. Share a lookup only for
+        // the exact (bot, message, hash) tuple in this authorized snapshot.
+        let mut positions = HashMap::new();
+        for (i, root) in materials.iter().enumerate() {
+            let facts = lib::wiki::array(&root["evidence"])
+                .iter()
+                .enumerate()
+                .map(|(j, fact)| (Some(j), fact));
+            for (j, m) in std::iter::once((None, root)).chain(facts) {
+                let [source] = lib::wiki::array(&m["refs"]) else {
+                    continue;
+                };
+                let key = (
+                    string(m, "botId").to_owned(),
+                    string(source, "id").to_owned(),
+                    string(source, "hash").to_owned(),
+                );
+                positions.entry(key).or_insert_with(Vec::new).push((i, j));
             }
         }
-        Ok(())
-    }
-    async fn attach_quote(&mut self, owner: &str, m: &mut Value) -> Result<()> {
-        let [source] = lib::wiki::array(&m["refs"]) else {
+        if positions.is_empty() {
             return Ok(());
-        };
+        }
+        let mut bots = Vec::with_capacity(positions.len());
+        let mut ids = Vec::with_capacity(positions.len());
+        let mut hashes = Vec::with_capacity(positions.len());
+        for (bot, id, hash) in positions.keys() {
+            bots.push(bot.as_str());
+            ids.push(id.as_str());
+            hashes.push(hash.as_str());
+        }
         // The digest accelerates validation only. The visible view and both
         // privacy barriers still decide whether we may quote this source.
-        let q: Option<String> = opt!(
-            self,
-            "SELECT m.content FROM app.chat_visible m
+        let quotes = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT m.bot_id,m.id,src.content_hash,m.content
+             FROM unnest($2::text[],$3::text[],$4::text[]) q(bot,id,digest)
+             JOIN app.chat_visible m ON m.id=q.id AND m.bot_id=q.bot
              JOIN app.message src ON src.wid=app.current_wid() AND src.id=m.id
-             WHERE m.owner_user_id=$1 AND m.bot_id=$2 AND m.id=$3
-               AND m.role='user' AND m.kind='message' AND src.content_hash=$4
+             WHERE m.owner_user_id=$1 AND m.role='user' AND m.kind='message'
+               AND src.content_hash=q.digest
                AND length(m.content)<=320 AND m.content<>'[已遗忘]'
                AND NOT EXISTS(SELECT FROM app.memory_pending_targets z
                    WHERE z.wid=src.wid AND z.kind='tasks' AND z.target_id=m.task_id)
                AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages')
                AND NOT EXISTS(SELECT FROM app.memory_pending_reviews j
-                   WHERE j.wid=src.wid AND j.message_ids::jsonb ? $3)",
-            owner,
-            string(m, "botId"),
-            string(source, "id"),
-            string(source, "hash")
-        );
-        if let Some(text) = q
-            && !text.trim().is_empty()
-            && !restricted(&text)
-            && validate_content("", &text).is_ok()
-        {
-            m["quote"] = json!(text);
+                   WHERE j.wid=src.wid AND j.message_ids::jsonb ? m.id)",
+        )
+        .bind(owner)
+        .bind(bots)
+        .bind(ids)
+        .bind(hashes)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        for (bot, id, hash, text) in quotes {
+            if text.trim().is_empty() || restricted(&text) || validate_content("", &text).is_err() {
+                continue;
+            }
+            if let Some(targets) = positions.remove(&(bot, id, hash)) {
+                for (i, j) in targets {
+                    let m = match j {
+                        Some(j) => &mut materials[i]["evidence"][j],
+                        None => &mut materials[i],
+                    };
+                    m["quote"] = json!(text);
+                }
+            }
         }
         Ok(())
     }
@@ -516,17 +544,13 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
                     tx.profile_line(&owner, key, line).await?
                 }
                 "delete-memory" | "memory-delete" if key.starts_with("memory:") => {
-                    let id = key.trim_start_matches("memory:");
-                    if !tx
-                        .library_materials(&owner)
+                    let id = key.strip_prefix("memory:").ok_or_else(stale)?;
+                    let (version, ..) = tx
+                        .library_edit_target(&owner, id, false)
                         .await?
-                        .1
-                        .iter()
-                        .any(|v| v["item"]["id"] == key)
-                    {
-                        return Err(stale());
-                    }
-                    tx.remove_automatic(&owner, id, None, true).await?;
+                        .ok_or_else(stale)?;
+                    tx.remove_automatic(&owner, key, Some(version), true)
+                        .await?;
                     json!({"ok":true})
                 }
                 "memory-fix" if key.starts_with("memory:") => {
@@ -763,19 +787,16 @@ impl PgWrite {
         Ok(json!({"ok":true,"id":result}))
     }
     async fn correct_memory(&mut self, owner: &str, key: &str, text: &str) -> Result<()> {
-        let mid = key.trim_start_matches("memory:");
-        let v = self
-            .library_materials(owner)
+        let mid = key.strip_prefix("memory:").ok_or_else(stale)?;
+        let (version, kind, title, content) = self
+            .library_edit_target(owner, mid, true)
             .await?
-            .1
-            .into_iter()
-            .find(|v| v["item"]["id"] == key)
             .ok_or_else(stale)?;
-        if v["item"]["kind"] == "topic" {
+        if kind == "topic" {
             return Err(lib::error(400, "主题由其中的事实整理而成，不能直接改"));
         }
-        let title = string(&v["item"], "title");
-        let title = if string(&v["item"], "content").starts_with(title) {
+        let title = title.trim();
+        let title = if content.trim().starts_with(title) {
             lib::feed::headline(text)
         } else {
             title.to_owned()
@@ -788,7 +809,7 @@ impl PgWrite {
             text,
             now(),
             restricted(text),
-            v["version"].as_i64()
+            version
         ) != 1
         {
             return Err(stale());

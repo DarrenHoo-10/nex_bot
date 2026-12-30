@@ -280,61 +280,54 @@ impl Hub {
             self.publish_board().await?;
             return Ok(json!({"key":current,"pendingHandoff":true}));
         }
-        let meta = tx.cli_session_meta(current).await?;
-        tx.commit().await?;
         let (d, r) = split(current)?;
+        let online = self.links()?.contains_key(d);
+        let meta = if online {
+            tx.cli_session_meta(current).await?
+        } else {
+            None
+        };
+        tx.commit().await?;
         args["ref"] = json!(r);
         if args["accountId"].is_null() && board["active_account_id"].is_string() {
             args["accountId"] = board["active_account_id"].clone()
         }
         self.awake(ctx, d, source, call).await?;
-        if let Some(meta) = meta.as_ref() {
-            let live_info = {
-                let links = self.links()?;
-                links.get(d).map(|l| {
-                    let live = l.sessions.get(current);
-                    let has_send_via =
-                        live.is_some_and(|s| s.get("sendVia").is_some_and(|v| !v.is_null()));
-                    let writer_unknown = live.is_some_and(|s| s["writerUnknown"] == true);
-                    (l.cap.clone(), has_send_via, writer_unknown)
-                })
-            };
-            if let Some((cap, has_send_via, writer_unknown)) = live_info {
-                let engine = meta.engine.as_str();
-                let takeover = launch::is_agy_desktop_takeover(
-                    human,
-                    meta,
-                    has_send_via,
-                    writer_unknown,
-                    "continue",
-                );
+        // An awakened device may have just restored its directory.
+        let meta = match meta {
+            Some(meta) => meta,
+            None => self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_session_meta(current)
+                .await?
+                .ok_or(CoreError::NotFound)?,
+        };
+        let (cap, action) = {
+            let links = self.links()?;
+            let link = links.get(d).ok_or(err(CliErrorCode::DeviceOffline))?;
+            let live = link.sessions.get(current);
+            let has_send_via = live.is_some_and(|s| !s["sendVia"].is_null());
+            let writer_unknown = live.is_some_and(|s| s["writerUnknown"] == true);
+            let takeover = launch::is_agy_desktop_takeover(
+                human,
+                &meta,
+                has_send_via,
+                writer_unknown,
+                "continue",
+            );
+            (
+                link.cap.clone(),
                 if takeover {
-                    if !cap.has("permissions") {
-                        return Err(err(CliErrorCode::Invalid));
-                    }
-                    args["permissions"] = json!("full");
-                } else if args.get("permissions").is_none() {
-                    if let Some(recorded) = meta.permissions.as_deref() {
-                        if launch::supports_permission(&cap, engine, recorded) {
-                            args["permissions"] = json!(recorded);
-                        }
-                    } else if let Some(default_mode) =
-                        launch::unrecorded_permission(human, meta, &cap)
-                    {
-                        args["permissions"] = json!(default_mode);
-                    }
-                }
-                if args.get("effort").is_none()
-                    && cap.has("launchOptions")
-                    && let Some(eff) = meta
-                        .effort
-                        .as_deref()
-                        .filter(|e| launch::valid_effort(engine, e))
-                {
-                    args["effort"] = json!(eff);
-                }
-            }
-        }
+                    launch::Inherit::DesktopTakeover
+                } else {
+                    launch::Inherit::Continue
+                },
+            )
+        };
+        launch::inherit_settings(&mut args, &meta, &cap, human, action)?;
         let account = args["accountId"].as_str().map(str::to_owned);
         let result = self.op(ctx, source, d, "continue", args, call).await?;
         let new = string(&result, "key")?;

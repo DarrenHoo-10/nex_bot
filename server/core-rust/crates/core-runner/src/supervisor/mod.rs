@@ -1,11 +1,16 @@
 //! One slot covers the whole process tree, including handshaking and reaping.
+mod admission;
 mod checkpoint;
 mod isolated;
 mod protocol;
 mod tree;
+mod warm;
+pub use admission::Reservation;
+use admission::Resource;
 use core_domain::session::v1::Snapshot;
 pub use isolated::{OneShot, OneShotError};
 pub use tree::Reaper;
+pub use warm::PiPrewarm;
 
 use crate::transport::{EXIT_BUDGET, TransportError, read_limited, write_limited};
 use core_domain::{CoreError, ports::*};
@@ -63,6 +68,7 @@ pub struct Supervisor {
     pub timeouts: Timeouts,
     pub reaper: Reaper,
     pub grace: Duration,
+    pub prewarm: Option<PiPrewarm>,
 }
 
 fn time_left(deadline: i64) -> core_domain::Result<Duration> {
@@ -74,8 +80,94 @@ fn time_left(deadline: i64) -> core_domain::Result<Duration> {
         .ok_or(CoreError::Timeout)
 }
 
+fn launch_runner(
+    executable: &Path,
+    arguments: &[OsString],
+    kind: core_wire::health::children::Kind,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    reaper: Reaper,
+    preload: bool,
+) -> core_domain::Result<tree::Tree> {
+    let home = tempfile::tempdir().map_err(|_| CoreError::Internal)?;
+    let mut launch = CommandWrap::with_new(executable, |cmd| {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.args(arguments)
+            .current_dir(home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        apply_child_env(cmd, home.path(), |key| {
+            // Synthetic preload fixtures are offline, regardless of CI proxies.
+            if cfg!(test) && preload && key != "SystemRoot" {
+                None
+            } else {
+                std::env::var_os(key)
+            }
+        });
+        if preload {
+            cmd.env("CORE_PI_PRELOAD", "1");
+        }
+    });
+    if preload && !warm::safe_environment(launch.command()) {
+        return Err(CoreError::Invalid);
+    }
+    launch.wrap(KillOnDrop);
+    #[cfg(windows)]
+    launch.wrap(process_wrap::tokio::JobObject);
+    tree::Tree::spawn(&mut launch, kind, home, slot, reaper)
+}
+
 impl Runner for Supervisor {
-    async fn start(&self, mut spec: RunSpec, call: &Call) -> core_domain::Result<RunHandle> {
+    async fn start(&self, spec: RunSpec, call: &Call) -> core_domain::Result<RunHandle> {
+        let started = Instant::now();
+        let deadline = self.validate(&spec, call)?;
+        let ticket = tokio::select! {
+            biased;
+            () = call.cancel.cancelled() => return Err(CoreError::Busy),
+            () = sleep_until(deadline.min(call.deadline)) => return Err(CoreError::Timeout),
+            ticket = self.reserve(spec.start.mode) => ticket?,
+        };
+        self.launch(
+            spec,
+            call,
+            ticket,
+            (started, deadline),
+            Report::AfterReap,
+            || Ok(()),
+        )
+    }
+}
+
+enum Report {
+    BeforeReap,
+    AfterReap,
+}
+
+impl Supervisor {
+    /// The dispatcher owns admission before claiming a lease. Never wait for
+    /// capacity or retry a failed handoff with that lease. Report the protocol
+    /// result at EOF while the supervisor continues to own the entire tree.
+    pub fn start_reserved(
+        &self,
+        spec: RunSpec,
+        call: &Call,
+        ticket: Reservation,
+        check: impl FnOnce() -> core_domain::Result<()>,
+    ) -> core_domain::Result<RunHandle> {
+        let started = Instant::now();
+        let deadline = self.validate(&spec, call)?;
+        self.launch(
+            spec,
+            call,
+            ticket,
+            (started, deadline),
+            Report::BeforeReap,
+            check,
+        )
+    }
+
+    fn validate(&self, spec: &RunSpec, call: &Call) -> core_domain::Result<Instant> {
         call.check()?;
         if self.reaper.stopping() {
             return Err(CoreError::Busy);
@@ -107,18 +199,21 @@ impl Runner for Supervisor {
         {
             return Err(CoreError::Invalid);
         }
-        let slots = match start.mode {
-            Mode::Answer => &self.chat_slots,
-            Mode::Maintain => &self.maintenance_slots,
-        };
-        let slot = tokio::select! {
-            biased;
-            () = call.cancel.cancelled() => return Err(CoreError::Busy),
-            () = sleep_until(deadline.min(call.deadline)) => return Err(CoreError::Timeout),
-            slot = slots.clone().acquire_owned() => slot.map_err(|_| CoreError::Busy)?,
-        };
+        Ok(deadline)
+    }
+
+    fn launch(
+        &self,
+        mut spec: RunSpec,
+        call: &Call,
+        ticket: Reservation,
+        (started, deadline): (Instant, Instant),
+        report: Report,
+        check: impl FnOnce() -> core_domain::Result<()>,
+    ) -> core_domain::Result<RunHandle> {
+        let admitted = Instant::now();
         let ids = protocol::Ids::history(&spec.history);
-        if start.mode == Mode::Maintain {
+        if spec.start.mode == Mode::Maintain {
             spec.start.prepared_handover = None;
         }
         spec.history
@@ -127,26 +222,36 @@ impl Runner for Supervisor {
         let protocol = Protocol::new(&spec, ids).map_err(|_| CoreError::Invalid)?;
         spec.start.inputs.retain(|input| !protocol.replayed(input));
         let history = spec.history;
-        let home = tempfile::tempdir().map_err(|_| CoreError::Internal)?;
-        let mut launch = CommandWrap::with_new(&self.executable, |cmd| {
-            #[cfg(unix)]
-            cmd.process_group(0);
-            cmd.args(&self.arguments)
-                .current_dir(home.path())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            apply_child_env(cmd, home.path(), |key| std::env::var_os(key));
-        });
-        launch.wrap(KillOnDrop);
-        #[cfg(windows)]
-        launch.wrap(process_wrap::tokio::JobObject);
         call.check()?;
         let kind = match spec.start.mode {
             Mode::Answer => core_wire::health::children::Kind::Chat,
             Mode::Maintain => core_wire::health::children::Kind::Maintenance,
         };
-        let mut tree = tree::Tree::spawn(&mut launch, kind, home, slot, self.reaper.clone())?;
+        let prepared = Instant::now();
+        let pool = self.pool(spec.start.mode);
+        // Projection may be CPU-intensive. Check cancellation again at
+        // the last boundary before launching or handing over a warm child.
+        let mut stopping = self.reaper.live_guard();
+        check()?;
+        call.check()?;
+        if Instant::now() >= deadline {
+            return Err(CoreError::Timeout);
+        }
+        let resource = self.redeem(ticket, spec.start.mode)?;
+        let warm = matches!(resource, Resource::Warm(..));
+        let mut tree = match resource {
+            Resource::Warm(tree, _) => *tree,
+            Resource::Cold(slot) => launch_runner(
+                &self.executable,
+                &self.arguments,
+                kind,
+                slot,
+                self.reaper.clone(),
+                false,
+            )?,
+        };
+        let launched = Instant::now();
+        let refill = pool.map(PiPrewarm::refill_handle);
         let child = tree.child()?;
         let input = child.stdin().take().ok_or(CoreError::Internal)?;
         let output = child.stdout().take().ok_or(CoreError::Internal)?;
@@ -178,6 +283,14 @@ impl Runner for Supervisor {
             protocol,
             timeouts: self.timeouts,
             stage: Stage::Handshake,
+            startup: Startup {
+                started,
+                admitted,
+                prepared,
+                launched,
+                warm,
+                refill,
+            },
             commands,
             events,
             cancellation: None,
@@ -206,6 +319,7 @@ impl Runner for Supervisor {
             let failed = tokio::select! {
                 biased;
                 () = cancel.cancelled() => FailureCode::Cancelled,
+                _ = stopping.changed() => {reason = CancelReason::Shutdown; FailureCode::Cancelled},
                 () = sleep_until(deadline) => {reason = CancelReason::Deadline; FailureCode::Cancelled}
                 () = closed.closed() => FailureCode::Cancelled,
                 code = async {
@@ -235,9 +349,22 @@ impl Runner for Supervisor {
                 .await;
             }
             let stage = pipe.stage;
+            let refill_after_reap = pipe.startup.refill.take();
+            // Publish before closing the events channel. A slow kill, an
+            // inherited pipe or quarantine cannot erase a classified failure.
+            let late = match report {
+                Report::BeforeReap => {
+                    let _ = finish.send(result);
+                    None
+                }
+                Report::AfterReap => Some(finish),
+            };
             drop(pipe);
             drop(closed);
             let status = tree.reap(grace).await;
+            if let Some(refill) = refill_after_reap {
+                refill.request();
+            }
             if let Some(status) = status
                 && !status.success()
             {
@@ -253,13 +380,25 @@ impl Runner for Supervisor {
             }
             drain.abort();
             let _ = drain.await;
-            let _ = finish.send(result);
+            if let Some(finish) = late {
+                let _ = finish.send(result);
+            }
         });
         Ok(handle)
     }
 }
 
+struct Startup {
+    started: Instant,
+    admitted: Instant,
+    prepared: Instant,
+    launched: Instant,
+    warm: bool,
+    refill: Option<warm::Refill>,
+}
+
 struct Pipe {
+    startup: Startup,
     exited: CancellationToken,
     run: String,
     generation: u64,
@@ -387,6 +526,7 @@ impl Pipe {
         {
             return Err(FailureCode::UnsupportedCapability);
         }
+        let ready_at = Instant::now();
         self.protocol.limit = ready.max_frame_bytes as usize;
         let mut pages = checkpoint::encode(history, self.run.clone(), self.protocol.limit);
         let mut last = false;
@@ -398,6 +538,7 @@ impl Pipe {
         if !last {
             return Err(FailureCode::InvalidFrame);
         }
+        let projected = Instant::now();
         self.stage = Stage::Initializing;
         self.send(None, Message::StartRun(Box::new(start))).await?;
         // Attachment reads and receipt lookups may be required to initialize
@@ -428,6 +569,21 @@ impl Pipe {
         }
         self.output = Some(output);
         self.stage = Stage::Running;
+        let s = &self.startup;
+        eprintln!(
+            "runner startup warm={} slot_ms={} prepare_ms={} launch_ms={} ready_ms={} history_ms={} init_ms={} total_ms={}",
+            s.warm,
+            (s.admitted - s.started).as_millis(),
+            (s.prepared - s.admitted).as_millis(),
+            (s.launched - s.prepared).as_millis(),
+            (ready_at - s.launched).as_millis(),
+            (projected - ready_at).as_millis(),
+            projected.elapsed().as_millis(),
+            s.started.elapsed().as_millis(),
+        );
+        if let Some(refill) = &s.refill {
+            refill.request();
+        }
         Ok(())
     }
 

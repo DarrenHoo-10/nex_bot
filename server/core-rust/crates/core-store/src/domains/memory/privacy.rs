@@ -563,9 +563,13 @@ impl PgWrite {
         self.retire_tree(keys, None).await
     }
     pub(super) async fn retire_reviewed_memory(&mut self, key: &str, version: i64) -> Result<()> {
-        self.retire_tree(&[key.to_owned()], Some(version)).await
+        self.retire_tree(&[key.to_owned()], Some(&[version])).await
     }
-    async fn retire_tree(&mut self, keys: &[String], expected: Option<i64>) -> Result<()> {
+    pub(super) async fn retire_tree(
+        &mut self,
+        keys: &[String],
+        expected: Option<&[i64]>,
+    ) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
@@ -573,8 +577,8 @@ impl PgWrite {
     UNION SELECT topic_id,parent_id FROM app.assistant_topics WHERE parent_id IS NOT NULL),
     stale(id) AS (SELECT unnest($1::text[]) UNION SELECT b FROM stale JOIN relation ON id=a)
     UPDATE app.assistant_memories SET status='retired',updated_at=$2 WHERE id IN (SELECT id FROM stale) AND status='active'
-       AND ($3::bigint IS NULL OR id<>ALL($1) OR version=$3) RETURNING id",keys,now(),expected);
-        if expected.is_some() && !ids.contains(&keys[0]) {
+       AND ($3::bigint[] IS NULL OR id<>ALL($1) OR version=($3::bigint[])[array_position($1,id)]) RETURNING id",keys,now(),expected);
+        if expected.is_some() && !keys.iter().all(|key| ids.contains(key)) {
             // The caller rolls back this item, including its derived topics.
             return Err(CoreError::Conflict);
         }

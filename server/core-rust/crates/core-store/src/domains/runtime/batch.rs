@@ -52,18 +52,25 @@ impl PgWrite {
             Err(CoreError::Forbidden | CoreError::Unauthorized) => "denied",
             Err(_) => "internal",
         };
-        // Retry only local bookkeeping. This never dispatches an effect.
+        // The expire queue also owns deferred runner exits. Bound their
+        // recovery lag after an outage, without changing prune/stop cadence.
+        let cap = if kind == "expire" {
+            60_000_i64
+        } else {
+            i64::MAX
+        };
         exec!(
             self,
             "INSERT INTO app.runtime_batch_retry(wid,kind,item,reason,attempts,next_ms)
               VALUES(app.current_wid(),$1,$2,$3,1,$4::bigint+5000)
               ON CONFLICT(wid,kind,item) DO UPDATE SET reason=excluded.reason,
               attempts=least(10,runtime_batch_retry.attempts+1),
-              next_ms=$4::bigint+5000::bigint*(1<<least(9,runtime_batch_retry.attempts))",
+              next_ms=$4::bigint+least($5::bigint,5000::bigint*(1<<least(9,runtime_batch_retry.attempts)))",
             kind,
             key,
             reason,
-            at
+            at,
+            cap
         );
         Ok(false)
     }

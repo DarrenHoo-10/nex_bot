@@ -1,5 +1,4 @@
 use super::*;
-use read::permitted_memories;
 pub(super) fn classify(
     answer: &Value,
     legacy: &str,
@@ -29,16 +28,10 @@ pub(super) fn classify(
     )
 }
 impl PgWrite {
-    pub(super) async fn cleanup_batch(
-        &mut self,
-        owner: &str,
-        bot: &str,
-        kind: &str,
-        ids: &[String],
-    ) -> Result<Vec<Value>> {
-        let visible = permitted_memories();
-        if kind == "classes-v1" {
-            let sql=format!("WITH visible AS ({visible})
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) async fn legacy_classes(&mut self, owner: &str, bot: &str) -> Result<Vec<Value>> {
+        let visible = read::permitted_memories();
+        let sql=format!("WITH visible AS ({visible})
                 SELECT jsonb_build_object('id',m.id,'seq',m.legacy_seq,'version',m.version,'title',m.title,'content',left(m.content,600),'kind',m.kind,
                  'roles',coalesce((SELECT jsonb_agg(coalesce(s.role,'episode') ORDER BY r.ord)
                  FROM app.assistant_memory_refs r
@@ -48,7 +41,20 @@ impl PgWrite {
                 JOIN app.assistant_memory_migrations q ON q.bot_id=m.bot_id AND q.name='classes-v1'
                 WHERE m.bot_id=$3 AND m.asserted_by IS NULL AND m.kind IN ('fact','experience') AND q.state='running'
                   AND m.legacy_seq>q.triaged_rowid AND m.legacy_seq<=q.snapshot_rowid ORDER BY m.legacy_seq LIMIT 40");
-            return Ok(vals!(self, &sql, owner, false, bot));
+        Ok(vals!(self, &sql, owner, false, bot))
+    }
+
+    pub(super) async fn cleanup_batch(
+        &mut self,
+        owner: &str,
+        bot: &str,
+        kind: &str,
+        ids: &[String],
+    ) -> Result<Vec<Value>> {
+        // A concurrent classes migration needs its own bounded read plan.
+        // Never fall back to discovering the batch in a writer.
+        if kind != "dedupe-v1" {
+            return Err(CoreError::Conflict);
         }
         if ids.len() != 2 {
             return Ok(vec![]);

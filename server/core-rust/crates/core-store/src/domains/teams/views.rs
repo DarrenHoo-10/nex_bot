@@ -256,9 +256,7 @@ impl<M> PgTx<M> {
             .await
             .map_err(db_error)?;
             for t in all_tasks {
-                let entry = tasks_by_run
-                    .entry(s(&t, "run_id").to_owned())
-                    .or_default();
+                let entry = tasks_by_run.entry(s(&t, "run_id").to_owned()).or_default();
                 if entry.len() < 500 {
                     entry.push(t);
                 }
@@ -409,7 +407,8 @@ fn format_team_view(
             }
             let p = &session["pendingRequest"];
             if !p.is_null() && p["heldByLead"] != true {
-                item["pendingRequest"] = json!({"id":p["id"],"kind":p["kind"],"tool":p["tool"],"summary":p["summary"]})
+                item["pendingRequest"] =
+                    json!({"id":p["id"],"kind":p["kind"],"tool":p["tool"],"summary":p["summary"]})
             }
             if let Some(enc) = w["progress_note"].as_str() {
                 item["progressNote"] = cipher.decrypt(enc)?.to_string().into();
@@ -520,12 +519,23 @@ impl<M> PgTx<M> {
             v["limit"]
         )];
         for w in v["workers"].as_array().into_iter().flatten() {
+            let follow = v["status"] == "active"
+                && w["status"] == "reported"
+                && w["phase"].is_null()
+                && w["sessionKey"].is_string()
+                && w["replaced"] != true
+                && w["unused"] != true;
             lines.push(format!(
-                "- {} ({}) {} 状态={} {}",
+                "- {} ({}) {} 状态={}{} {}",
                 s(w, "name"),
                 s(w, "engine"),
                 s(w, "title"),
                 s(w, "status"),
+                if follow {
+                    "（相关任务可用 `nex send` 跟进）"
+                } else {
+                    ""
+                },
                 s(w, "summary")
             ));
             if w["phase"] == "needs_decision" {
@@ -572,7 +582,7 @@ impl<M> PgTx<M> {
         {
             lines.push("请先裁决待处理的审查。".into())
         } else if matches!(s(&v, "status"), "active" | "paused") {
-            lines.push(if c.call.native{"下一步：若还有活跃工人，结束本轮（启用钩子时下轮自动附带汇报，否则请运行 `nex inbox` 查看）；若全部已汇报，整理交付后运行 `nex done --file <摘要>`。"}else{"下一步：若还有活跃工人，结束本轮等待回报；若全部已汇报，整理交付后运行 `nex done --file <摘要>`。"}.into())
+            lines.push(if c.call.native{"下一步：若还有活跃工人，结束本轮（启用钩子时下轮自动附带汇报，否则请运行 `nex inbox` 查看）；全部结算且无需跟进后运行 `nex done --file <摘要>`。"}else{"下一步：若还有活跃工人，结束本轮等待回报；全部结算且无需跟进后运行 `nex done --file <摘要>`。"}.into())
         }
         Ok(success(lines.join("\n"), json!({"run":v,"unread":unread})))
     }
