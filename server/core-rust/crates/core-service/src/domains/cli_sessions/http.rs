@@ -246,9 +246,16 @@ impl Hub {
                 for id in tx.cli_live_queues().await? {
                     queues.push(tx.cli_queue(&id, c).await?)
                 }
-                Ok(
-                    json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":tx.cli_requests(None,c).await?,"queues":queues,"paused":tx.cli_paused().await?}),
-                )
+                let teams = if let Some(hooks) = self.0.teams.get() {
+                    hooks.team_runs_snapshot(&mut tx).await?
+                } else {
+                    None
+                };
+                let mut body = json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":tx.cli_requests(None,c).await?,"queues":queues,"paused":tx.cli_paused().await?});
+                if let Some(runs) = teams {
+                    body["teams"] = json!(runs);
+                }
+                Ok(body)
             }
             "session-summary" => {
                 let k = string(&q, "key")?;

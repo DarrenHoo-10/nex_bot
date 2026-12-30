@@ -2,6 +2,7 @@
 
 - [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)
 
+- [Rust Core 子会话首屏未折叠与协作列表批量化修复上线验收（2026-12-30）](core-rust-gcp-77b3fb5e-20261230.md)
 - [Rust Core 并发细化、21 项 PG17 迁移与 SiliconFlow / TokenDance 上线验收（2026-12-30）](core-rust-gcp-a36f62bd-20261230.md)
 - [Rust Core PG17 热点查询、JIT 卡顿与附件巡检死循环优化验收（2026-12-30）](core-rust-pg-hotspots-20261230.md)
 - [Rust Core `cli_directory` 批量写入与 GCP 台湾上线热修验收（2026-12-30）](core-rust-cli-directory-batch-20261230.md)

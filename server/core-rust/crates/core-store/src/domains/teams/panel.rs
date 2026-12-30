@@ -42,16 +42,29 @@ impl PgRead {
                 if lead.is_some() { 100_i64 } else { 200 }
             )
         };
-        let mut runs = vec![];
-        for r in rows {
-            runs.push(self.team_view(&r, cipher, facts, board).await?)
-        }
+        let runs = self
+            .team_views_batch(&rows, cipher, facts, board, now)
+            .await?;
         if !board {
             return Ok(json!({"runs":runs}));
         }
         let dispatches = self.team_dispatch_views(&V::Null, now, true).await?;
         let waiting = cards::waiting(facts, &dispatches);
         Ok(json!({"at":now,"dispatches":dispatches,"runs":runs,"waiting":waiting}))
+    }
+
+    pub async fn team_runs_list(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        facts: &Snapshot,
+    ) -> Result<Vec<V>> {
+        let now = self.team_time().await?;
+        let rows = rows!(
+            self,
+            "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() ORDER BY created_at DESC,legacy_seq DESC LIMIT 200"
+        );
+        self.team_views_batch(&rows, cipher, facts, false, now)
+            .await
     }
 }
 pub(super) fn valid_key(key: &str) -> bool {

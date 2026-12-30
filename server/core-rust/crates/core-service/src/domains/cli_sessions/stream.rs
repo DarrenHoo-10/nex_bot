@@ -450,9 +450,20 @@ impl Viewer {
                 *listing = true;
                 let sessions = h.sessions(ctx, None).await?;
                 let devices = h.devices(ctx).await?;
-                let mut frames =
-                    partition(json!({"type":"list","sessions":sessions,"devices":devices}))?;
                 let mut tx = h.0.store.read(ctx).await?;
+                let wb = tx.cli_board().await?;
+                let teams = if let Some(hooks) = h.0.teams.get() {
+                    hooks.team_runs_snapshot(&mut tx).await?
+                } else {
+                    None
+                };
+                let mut frames = partition(json!({"type":"workbench","sessions":wb}))?;
+                if let Some(runs) = teams {
+                    frames.extend(partition(json!({"type":"cli.team","runs":runs}))?);
+                }
+                frames.extend(partition(
+                    json!({"type":"list","sessions":sessions,"devices":devices}),
+                )?);
                 frames.extend(partition(tx.cli_attention().await?)?);
                 let mut groups = std::collections::BTreeMap::<String, Vec<Value>>::new();
                 for card in tx.cli_requests(None, &h.0.cipher).await? {
@@ -466,8 +477,6 @@ impl Viewer {
                         json!({"type":"requests","key":key,"requests":requests}),
                     )?);
                 }
-                let wb = tx.cli_board().await?;
-                frames.extend(partition(json!({"type":"workbench","sessions":wb}))?);
                 frames.extend(partition(Hub::summary_frame(
                     h.overview_for_state(&mut tx).await?,
                 ))?);
