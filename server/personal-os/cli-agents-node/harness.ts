@@ -176,7 +176,9 @@ export interface HarnessDriver {
   deleteSession?(ref: CliSessionRef, row: CliSessionWire): Promise<void>;
   /** Called when the Core link comes back so open driver requests are re-announced. */
   relink?(): void;
-  /** Called when CliAgentBridge detaches. */
+  /** Called when CliAgentBridge detaches for hot-update handoff (detaches proxied processes without killing them). */
+  detachForHandoff?(): Promise<void> | void;
+  /** Called when CliAgentBridge closes or stops all owned runtimes. */
   close?(): Promise<void> | void;
 }
 

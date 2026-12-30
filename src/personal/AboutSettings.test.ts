@@ -125,3 +125,18 @@ it("uses HTTPS coreOrigin for the privacy link on Android and falls back on HTTP
   await act(async () => root.render(createElement(AboutSettings, { key: "http-origin" })));
   expect(host.querySelector<HTMLAnchorElement>('a[href*="privacy.html"]')?.href).toBe("https://bot.nexorai.com.cn/privacy.html");
 });
+
+it("shows installing and waiting feedback while disabling repeated update clicks", async () => {
+  f.desktop!.updateState.mockResolvedValue({ status: "ready", current: "0.9.118", version: "0.9.120", progress: 1 });
+  await render();
+  await act(async () => emit({ status: "installing", current: "0.9.118", version: "0.9.120", progress: 1 }));
+  expect(host.textContent).toContain("正在准备更新至 0.9.120…");
+  const buttons = [...host.querySelectorAll("button")];
+  expect(buttons[0]?.textContent).toBe("正在更新…");
+  expect(buttons[0]?.disabled).toBe(true);
+  expect(buttons[1]?.disabled).toBe(true);
+
+  await act(async () => emit({ status: "installing", current: "0.9.118", version: "0.9.120", progress: 1, waiting: true }));
+  expect(host.textContent).toContain("正在等待后台任务完成后自动更新…");
+  expect(host.querySelector("button")?.disabled).toBe(true);
+});

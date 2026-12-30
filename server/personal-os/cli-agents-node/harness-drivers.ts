@@ -355,6 +355,9 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
     relink() {
       host.zcode.relink();
     },
+    detachForHandoff() {
+      return host.zcode.detachForHandoff();
+    },
     close() {
       return host.zcode.close();
     },
@@ -411,6 +414,7 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
     archive: (_ref, row, archived) => host.pi.archiveSession(row.nativeId, archived),
     deleteSession: (_ref, row) => host.pi.deleteSession(row.nativeId),
     relink: () => host.pi.relink(),
+    detachForHandoff: () => host.pi.detachForHandoff(),
     close: () => host.pi.close(),
   };
 
@@ -504,6 +508,9 @@ export function createDefaultHarnessDrivers(host: HarnessDriverHost): Map<CliEng
     },
     relink() {
       host.agy.relink();
+    },
+    detachForHandoff() {
+      return host.agy.detachForHandoff();
     },
     close() {
       return host.agy.close();

@@ -53,6 +53,7 @@ import {
 import type { ReaderPage } from "./reader.ts";
 import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
 import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
+import type { StdioProxyClient } from "./stdio-proxy.ts";
 import { prependPath } from "./team-cli.ts";
 import {
   ZcodeAppServer,
@@ -117,6 +118,8 @@ export interface ZcodeRuntimeOptions {
   /** Crash-recovery provenance hooks for owned ZCode child processes (S2.07). */
   onProcessSpawned?: (pid: number) => void;
   onProcessExited?: (pid: number) => void;
+  /** Optional detached STDIO-RPC proxy (or getter) so running ZCode turns survive hot-updates. */
+  stdioProxy?: StdioProxyClient | (() => StdioProxyClient | undefined);
 }
 
 interface ModelMeta {
@@ -477,7 +480,7 @@ export class ZcodeRuntime {
   private readonly dbs: ZcodeDb[];
   private readonly primaryHome: string;
   private readonly explicitDbPath?: string;
-  private readonly connectionId = `nexagent-${randomUUID()}`;
+  private connectionId = `nexagent-${randomUUID()}`;
   private readonly sessions = new Map<string, Session>();
   private native = new Map<string, { home: string; row: ZcodeSessionRow }>();
   private server: ZcodeAppServer | null = null;
@@ -516,6 +519,195 @@ export class ZcodeRuntime {
 
   hasManagedSession(id: string): boolean {
     return this.sessions.has(id);
+  }
+
+  private getStdioProxy(): StdioProxyClient | undefined {
+    const p = this.options.stdioProxy;
+    return typeof p === "function" ? p() : p;
+  }
+
+  /** True when this ZCode session runs on a live detached proxied app-server with no open local approval/dialog request. */
+  canSurviveHandoff(id: string): boolean {
+    if (this.disposed || !this.getStdioProxy()?.isConnected()) return false;
+    if (!this.server?.isProxied || this.server.isClosed) return false;
+    const session = this.sessions.get(id);
+    if (!session || !session.subscribed) return false;
+    if ([...this.requests.values()].some((r) => r.session === session)) return false;
+    return true;
+  }
+
+  private proxyMetadata(): Record<string, unknown> {
+    const sessions = [...this.sessions.values()].map((s) => ({
+      id: s.id,
+      cwd: s.cwd,
+      configDir: s.configDir,
+      at: s.at,
+      settings: s.settings,
+      title: s.title,
+      ...(s.model ? { model: s.model } : {}),
+      ...(s.modelSelection ? { modelSelection: s.modelSelection } : {}),
+      allowed: [...s.allowed],
+      count: s.count,
+      subscribed: s.subscribed,
+      activeTurn: s.active ? {
+        baseUnit: s.active.baseUnit,
+        nextSlot: s.active.nextSlot,
+        startedAt: s.active.startedAt,
+        stopping: s.active.stopping,
+        cancelled: Boolean(s.active.cancelled),
+        version: s.active.version,
+        items: s.active.items,
+        callIds: [...s.active.calls.entries()].map(([callId, item]) => [callId, item.id]),
+      } : null,
+    }));
+    return {
+      kind: "zcode-app-server",
+      nextRpcId: this.server?.nextRpcId ?? 0,
+      connectionId: this.connectionId,
+      sessions,
+    };
+  }
+
+  private syncProxyMetadata(): Promise<void> {
+    if (!this.server?.isProxied || this.server.isClosed) return Promise.resolve();
+    return this.server.updateMetadata(this.proxyMetadata());
+  }
+
+  /**
+   * Detaches the shared proxied ZCode app-server without killing it so active
+   * turns survive hot-updates. Closes local DB handles and non-proxied servers.
+   */
+  async detachForHandoff(): Promise<void> {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.server?.isProxied && !this.server.isClosed) {
+      await this.syncProxyMetadata().catch(() => {});
+    }
+    clearTimeout(this.serverIdle ?? undefined);
+    this.serverIdle = null;
+    for (const session of this.sessions.values()) {
+      clearTimeout(session.idle);
+      clearTimeout(session.active?.cancelTimer);
+    }
+    for (const request of Array.from(this.requests.values())) this.finishRequest(request, "gone", request.cancel);
+    this.unsent.clear();
+    this.sessions.clear();
+    for (const db of this.dbs) db.close();
+    const procs = [...this.processes];
+    this.processes.clear();
+    this.server = null;
+    await Promise.allSettled(procs.map((proc) => (proc.isProxied ? proc.detach() : proc.close())));
+  }
+
+  /** Reclaims a live (or recently exited with unread output) proxied ZCode app-server after daemon boot. */
+  async reclaim(): Promise<void> {
+    const proxy = this.getStdioProxy();
+    if (this.disposed || !proxy?.isConnected() || this.server) return;
+    const summaries = await proxy.list("zcode").catch(() => []);
+    if (!summaries.length) return;
+    const primary = summaries.find((s) => !s.exited) ?? summaries[0]!;
+    for (const extra of summaries) {
+      if (extra !== primary && !extra.exited) void proxy.killProc(extra.id, 500).catch(() => {});
+    }
+    const meta = asZcodeRecord(primary.metadata);
+    const savedConnId = asZcodeString(meta.connectionId);
+    if (savedConnId) this.connectionId = savedConnId;
+    const nextRpcId = typeof meta.nextRpcId === "number" && Number.isFinite(meta.nextRpcId) ? meta.nextRpcId : 0;
+
+    let proc!: ZcodeAppServer;
+    proc = ZcodeAppServer.createAttached(
+      proxy,
+      primary,
+      { nextRpcId },
+      (method, params, rpcId) => this.onRpc(proc, method, params, rpcId),
+      () => this.onDisconnected(proc),
+    );
+    this.processes.add(proc);
+    this.server = proc;
+
+    const rawSessions = Array.isArray(meta.sessions) ? meta.sessions : [];
+    for (const rawEntry of rawSessions) {
+      const entry = asZcodeRecord(rawEntry);
+      const id = asZcodeString(entry.id);
+      if (!isCliNativeId(id) || this.sessions.has(id)) continue;
+      const cwd = asZcodeString(entry.cwd) || this.primaryHome;
+      const configDir = asZcodeString(entry.configDir) || this.primaryHome;
+      const selObj = entry.modelSelection && typeof entry.modelSelection === "object" ? asZcodeRecord(entry.modelSelection) : null;
+      const modelSelection: ModelSelection | undefined = selObj && asZcodeString(selObj.providerId) && asZcodeString(selObj.modelId)
+        ? {
+            providerId: asZcodeString(selObj.providerId),
+            modelId: asZcodeString(selObj.modelId),
+            ...(asZcodeString(selObj.reasoningLevel) ? { reasoningLevel: asZcodeString(selObj.reasoningLevel) } : {}),
+          }
+        : undefined;
+      const allowed = new Set<string>();
+      if (Array.isArray(entry.allowed)) {
+        for (const item of entry.allowed) if (typeof item === "string") allowed.add(item);
+      }
+      const session: Session = {
+        id,
+        cwd,
+        configDir,
+        at: typeof entry.at === "number" && Number.isFinite(entry.at) ? entry.at : Date.now(),
+        settings: asZcodeRecord(entry.settings) as CliLaunchOptions,
+        title: asZcodeString(entry.title),
+        ...(asZcodeString(entry.model) ? { model: asZcodeString(entry.model) } : {}),
+        ...(modelSelection ? { modelSelection } : {}),
+        tails: [],
+        allowed,
+        count: typeof entry.count === "number" && Number.isFinite(entry.count) ? entry.count : 0,
+        subscribed: entry.subscribed !== false,
+      };
+      const activeMeta = entry.activeTurn && typeof entry.activeTurn === "object" ? asZcodeRecord(entry.activeTurn) : null;
+      if (activeMeta) {
+        const rawItems = Array.isArray(activeMeta.items) ? (activeMeta.items as CliItem[]) : [];
+        const calls = new Map<string, Extract<CliItem, { kind: "tool" }>>();
+        const toolById = new Map<string, Extract<CliItem, { kind: "tool" }>>();
+        let lastText: Turn["lastText"];
+        for (const item of rawItems) {
+          if (item.kind === "tool") toolById.set(item.id, item);
+          if (item.kind === "assistant" || item.kind === "thinking") lastText = item;
+          else lastText = undefined;
+        }
+        if (Array.isArray(activeMeta.callIds)) {
+          for (const pair of activeMeta.callIds) {
+            if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
+              const found = toolById.get(pair[1]);
+              if (found) calls.set(pair[0], found);
+            }
+          }
+        }
+        const turn: Turn = {
+          baseUnit: typeof activeMeta.baseUnit === "number" ? activeMeta.baseUnit : 0,
+          nextSlot: typeof activeMeta.nextSlot === "number" ? activeMeta.nextSlot : rawItems.length,
+          startedAt: typeof activeMeta.startedAt === "number" ? activeMeta.startedAt : Date.now(),
+          stopping: activeMeta.stopping === true,
+          ...(activeMeta.cancelled === true ? { cancelled: true } : {}),
+          completed: false,
+          version: typeof activeMeta.version === "number" ? activeMeta.version : 1,
+          items: [...rawItems],
+          calls,
+          lastText,
+        };
+        session.active = turn;
+        session.tails.push(turn);
+      }
+      this.sessions.set(id, session);
+    }
+
+    try {
+      await proc.startAttach();
+      this.enable(true);
+      for (const session of this.sessions.values()) {
+        if (!session.active) this.armSessionIdle(session);
+      }
+      if (this.sessions.size === 0) this.armServerIdle();
+      this.options.changed();
+    } catch {
+      this.processes.delete(proc);
+      if (this.server === proc) this.server = null;
+      this.sessions.clear();
+    }
   }
 
   /** Live OS PIDs of NexBot-managed ZCode app-server processes (device-only). */
@@ -757,11 +949,19 @@ export class ZcodeRuntime {
       } else if (this.options.homes?.length && !env.ZCODE_SESSION_DB_PATH) {
         env.ZCODE_SESSION_DB_PATH = resolveZcodeDbPath(this.primaryHome);
       }
-      const proc = new ZcodeAppServer(
-        { command: spec.command, args: [...spec.argsPrefix, "app-server"], cwd: spawnCwd, env },
-        (method, params, rpcId) => this.onRpc(proc, method, params, rpcId),
-        () => this.onDisconnected(proc),
-      );
+      const spawnSpec = { command: spec.command, args: [...spec.argsPrefix, "app-server"], cwd: spawnCwd, env };
+      let proc!: ZcodeAppServer;
+      const onInbound = (method: string, params: ZcodeRecord, rpcId: ZcodeRpcId | undefined) => this.onRpc(proc, method, params, rpcId);
+      const onDisc = () => this.onDisconnected(proc);
+      const proxyClient = this.getStdioProxy();
+      proc = proxyClient
+        ? await ZcodeAppServer.spawnProxied(
+            proxyClient,
+            { ...spawnSpec, metadata: this.proxyMetadata() },
+            onInbound,
+            onDisc,
+          )
+        : new ZcodeAppServer(spawnSpec, onInbound, onDisc);
       this.processes.add(proc);
       if (proc.pid) this.options.onProcessSpawned?.(proc.pid);
       this.server = proc;
@@ -863,6 +1063,7 @@ export class ZcodeRuntime {
     this.sessions.delete(session.id);
     if (server && !server.isClosed) {
       await server.request("session/close", { sessionId: session.id }, 5000).catch(() => {});
+      void this.syncProxyMetadata();
     }
     this.options.changed();
     if (server) this.reapOrArmServer(server);
@@ -1166,6 +1367,7 @@ export class ZcodeRuntime {
       }
 
       this.sessions.set(id, session);
+      void this.syncProxyMetadata();
       this.armSessionIdle(session);
       this.options.changed();
       return id;
@@ -1221,6 +1423,7 @@ export class ZcodeRuntime {
       };
       await this.attachExisting(server, session, settings);
       this.sessions.set(session.id, session);
+      void this.syncProxyMetadata();
       this.armSessionIdle(session);
       this.options.changed();
     } finally {
@@ -1533,6 +1736,7 @@ export class ZcodeRuntime {
       const optimistic: CliItem = { ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) };
       active.items.push(optimistic);
       active.version += 1;
+      void this.syncProxyMetadata();
 
       const normalizedSelection = this.normalizeModelSelection(session.modelSelection);
       session.modelSelection = normalizedSelection;
@@ -1675,6 +1879,7 @@ export class ZcodeRuntime {
     turn.endedAt = Date.now();
     session.active = undefined;
     session.at = turn.endedAt;
+    void this.syncProxyMetadata();
     // turn.completed counts all requests, including repeated prompts and compaction.
     session.context = this.dbFor(session.id).latestContext(session.id);
     this.armSessionIdle(session);

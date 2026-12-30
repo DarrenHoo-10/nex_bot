@@ -370,7 +370,7 @@ pub(super) fn load(path: &Path) -> Result<(MultiSettings, Arc<MultiWorkspaceHost
         .shared_pool_idle_timeout_secs
         .unwrap_or(DEFAULT_SHARED_POOL_IDLE_TIMEOUT_SECS);
     let endpoints = [cfg.listen, cfg.admin_listen, cfg.edge_internal];
-    if !matches!(account::route_mode()?, RouteMode::Plain | RouteMode::Canary)
+    if !matches!(account::route_mode()?, RouteMode::Plain)
         || [
             "CORE_SERVICE_CONFIG",
             "CORE_SERVICE_SOCKET",

@@ -25,6 +25,7 @@ import { object, PiRpcClient, string, type PiObject } from "./pi-rpc.ts";
 import type { ReplacementControl } from "./regeneration.ts";
 import { allocateOverlaySeq, overlayPage, type OverlayTurn } from "./session-ledger.ts";
 import { piSkills } from "./skills.ts";
+import type { StdioProxyClient } from "./stdio-proxy.ts";
 import { isSafeAutoApproveNexCommand, sessionInstruction } from "./team-cli.ts";
 
 interface PiOptions {
@@ -48,6 +49,8 @@ interface PiOptions {
   onProcessSpawned?(pid: number): void;
   onProcessExited?(pid: number): void;
   writers?: typeof piWriters;
+  /** Optional detached STDIO-RPC proxy (or getter) so running Pi turns survive hot-updates. */
+  stdioProxy?: StdioProxyClient | (() => StdioProxyClient | undefined);
 }
 
 interface Turn extends OverlayTurn {
@@ -84,6 +87,8 @@ interface Session {
   busy?: boolean;
   compacting?: boolean;
   context?: CliSessionWire["context"];
+  guarded?: boolean;
+  guardToken?: string;
 }
 
 interface Pending {
@@ -359,6 +364,8 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     const token = randomUUID();
     let ready = false;
     const guarded = mode === "ask" || mode === "edits";
+    s.guarded = guarded;
+    s.guardToken = guarded ? token : undefined;
     if (guarded) {
       args.push("-e", await installPiGuard(bin));
       env.NEXBOT_PI_PERMISSION_MODE = mode;
@@ -378,13 +385,15 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       notifiedExit = true;
       this.opt.onProcessExited?.(spawnedPid);
     };
-    const rpc = new PiRpcClient(executable, args, s.cwd, env, e => {
+    let rpc!: PiRpcClient;
+    const onEvent = (e: PiObject) => {
       if (s.rpc !== rpc) return;
       if (e.type === "extension_ui_request") {
         if (guarded && e.method === "notify" && e.message === PI_GUARD_READY + token) ready = true;
         else this.extension(s, rpc, e, guarded ? token : undefined);
       } else this.event(s, e);
-    }, error => {
+    };
+    const onLost = (error: Error) => {
       this.processes.delete(rpc);
       markExited();
       if (s.rpc !== rpc) return;
@@ -392,7 +401,16 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       s.rpc = undefined;
       this.cancelRequests(s);
       if (s.active) this.finish(s, s.active, error.message);
-    });
+    };
+    const proxyClient = this.getStdioProxy();
+    rpc = proxyClient
+      ? await PiRpcClient.spawnProxied(
+          proxyClient,
+          { executable, args, cwd: s.cwd, env, metadata: this.proxyMetadataFor(s) },
+          onEvent,
+          onLost,
+        )
+      : new PiRpcClient(executable, args, s.cwd, env, onEvent, onLost);
     this.processes.add(rpc);
     spawnedPid = rpc.pid;
     if (spawnedPid !== undefined) this.opt.onProcessSpawned?.(spawnedPid);
@@ -412,6 +430,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       const commands = await rpc.request("get_commands", {}, 3000).catch(() => undefined);
       if (commands) s.commands = piCommands(commands);
       if (this.disposed || s.rpc !== rpc) throw new PiError("stopped", "Pi 已退出");
+      void this.syncProxyMetadata(s);
     } catch (e) { await this.retire(s); throw e; }
   }
 
@@ -473,6 +492,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
       t.text = undefined;
       this.add(s, t, item);
       s.title ||= clipUnits(item.text.split("\n", 1)[0], CLI_LIMITS.title);
+      void this.syncProxyMetadata(s);
       this.opt.changed();
       if (steer) {
         try { await rpc.request("steer", prompt); }
@@ -661,6 +681,7 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
     if (!error && t.error) t.error = undefined;
     s.active = undefined;
     s.version++;
+    void this.syncProxyMetadata(s);
     this.cancelRequests(s);
     this.opt.onStreamDone(s.id, { model: s.model });
     this.opt.changed();
@@ -839,6 +860,201 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
   relink() { this.linked = true; }
   hasRequest(id: string) { return this.requests.has(id); }
   hasManagedSession(id: string) { return this.sessions.has(id); }
+
+  private getStdioProxy(): StdioProxyClient | undefined {
+    const p = this.opt.stdioProxy;
+    return typeof p === "function" ? p() : p;
+  }
+
+  /** True when this Pi session runs in a detached proxy with no open local approval/dialog request. */
+  canSurviveHandoff(id: string): boolean {
+    if (this.disposed || !this.getStdioProxy()?.isConnected()) return false;
+    const s = this.sessions.get(id);
+    if (!s || !s.rpc?.isProxied || s.closing || s.busy || s.compacting) return false;
+    if ([...this.requests.values()].some((r) => r.session === s)) return false;
+    return true;
+  }
+
+  private proxyMetadataFor(s: Session): Record<string, unknown> {
+    const active = s.active;
+    return {
+      sessionId: s.id,
+      cwd: s.cwd,
+      file: s.file,
+      worker: s.worker,
+      settings: s.settings,
+      persisted: Boolean(s.persisted),
+      allowed: [...s.allowed],
+      turns: s.turns,
+      ...(s.model ? { model: s.model } : {}),
+      ...(s.effort ? { effort: s.effort } : {}),
+      ...(s.title ? { title: s.title } : {}),
+      ...(s.forkOf ? { forkOf: s.forkOf } : {}),
+      guarded: Boolean(s.guarded),
+      ...(s.guardToken ? { guardToken: s.guardToken } : {}),
+      sequence: s.rpc?.currentSequence ?? 0,
+      activeTurn: active ? {
+        baseUnit: active.baseUnit,
+        nextSlot: active.nextSlot,
+        startedAt: active.startedAt,
+        stopping: active.stopping,
+        retry: Boolean(active.retry),
+        compacting: Boolean(active.compacting),
+        items: active.items,
+        callIds: [...active.calls.entries()].map(([callId, item]) => [callId, item.id]),
+      } : null,
+    };
+  }
+
+  private syncProxyMetadata(s: Session): Promise<void> {
+    if (!s.rpc?.isProxied) return Promise.resolve();
+    return s.rpc.updateMetadata(this.proxyMetadataFor(s));
+  }
+
+  /**
+   * Detaches all proxied Pi processes without killing them so running turns
+   * continue seamlessly across hot-updates. Non-proxied Pi children are closed normally.
+   */
+  async detachForHandoff() {
+    if (this.disposed) return;
+    this.disposed = true;
+    const sessions = [...this.sessions.values()];
+    await Promise.allSettled(sessions.filter(s => s.rpc?.isProxied).map(s => this.syncProxyMetadata(s)));
+    for (const s of sessions) {
+      clearTimeout(s.idle);
+      clearTimeout(s.active?.fallback);
+      clearTimeout(s.active?.abort);
+      this.cancelRequests(s);
+    }
+    const procs = [...this.processes];
+    this.processes.clear();
+    this.sessions.clear();
+    this.pages.clear();
+    await Promise.allSettled([
+      ...procs.map(rpc => (rpc.isProxied ? rpc.detach() : rpc.close())),
+      this.catalog.close(),
+    ]);
+  }
+
+  /** Reclaims live (or recently exited with unread output) proxied Pi sessions after daemon boot. */
+  async reclaim() {
+    const proxy = this.getStdioProxy();
+    if (this.disposed || !proxy?.isConnected()) return;
+    const summaries = await proxy.list("pi").catch(() => []);
+    let reclaimedAny = false;
+    for (const summary of summaries) {
+      const meta = object(summary.metadata);
+      const id = string(meta.sessionId);
+      if (!id || this.sessions.has(id)) {
+        if (!id && !summary.exited) void proxy.killProc(summary.id, 500).catch(() => {});
+        continue;
+      }
+      const cwd = string(meta.cwd) || this.opt.dir;
+      const file = string(meta.file);
+      const worker = meta.worker === true;
+      const settings = object(meta.settings) as CliLaunchOptions;
+      const s = this.session(id, cwd, file, worker, settings);
+      s.persisted = meta.persisted === true || Boolean(file);
+      s.turns = typeof meta.turns === "number" && Number.isFinite(meta.turns) ? meta.turns : 0;
+      s.model = string(meta.model) || undefined;
+      s.effort = string(meta.effort) || undefined;
+      s.title = string(meta.title) || undefined;
+      s.forkOf = string(meta.forkOf) || undefined;
+      s.guarded = meta.guarded === true;
+      s.guardToken = string(meta.guardToken) || undefined;
+      if (Array.isArray(meta.allowed)) {
+        for (const entry of meta.allowed) if (typeof entry === "string") s.allowed.add(entry);
+      }
+
+      const activeMeta = meta.activeTurn && typeof meta.activeTurn === "object" ? object(meta.activeTurn) : null;
+      if (activeMeta) {
+        const rawItems = Array.isArray(activeMeta.items) ? (activeMeta.items as CliItem[]) : [];
+        const calls = new Map<string, ToolItem>();
+        const toolById = new Map<string, ToolItem>();
+        let text: Turn["text"];
+        for (const item of rawItems) {
+          if (item.kind === "tool") toolById.set(item.id, item);
+          if (item.kind === "assistant" || item.kind === "thinking") text = item;
+          else text = undefined;
+        }
+        if (Array.isArray(activeMeta.callIds)) {
+          for (const pair of activeMeta.callIds) {
+            if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
+              const found = toolById.get(pair[1]);
+              if (found) calls.set(pair[0], found);
+            }
+          }
+        }
+        const turn: Turn = {
+          baseUnit: typeof activeMeta.baseUnit === "number" ? activeMeta.baseUnit : -1,
+          nextSlot: typeof activeMeta.nextSlot === "number" ? activeMeta.nextSlot : rawItems.length,
+          startedAt: typeof activeMeta.startedAt === "number" ? activeMeta.startedAt : Date.now(),
+          items: [...rawItems],
+          stopping: activeMeta.stopping === true,
+          completed: false,
+          calls,
+          text,
+          retry: activeMeta.retry === true,
+          compacting: activeMeta.compacting === true,
+        };
+        s.active = turn;
+        s.tails.push(turn);
+      }
+
+      const guarded = Boolean(s.guarded);
+      const token = s.guardToken;
+      let rpc!: PiRpcClient;
+      let notifiedExit = false;
+      const onEvent = (e: PiObject) => {
+        if (s.rpc !== rpc) return;
+        if (e.type === "extension_ui_request") {
+          if (guarded && token && e.method === "notify" && e.message === PI_GUARD_READY + token) return;
+          this.extension(s, rpc, e, guarded ? token : undefined);
+        } else this.event(s, e);
+      };
+      const onLost = (error: Error) => {
+        this.processes.delete(rpc);
+        if (!notifiedExit && rpc.pid !== undefined) {
+          notifiedExit = true;
+          this.opt.onProcessExited?.(rpc.pid);
+        }
+        if (s.rpc !== rpc) return;
+        void rpc.close();
+        s.rpc = undefined;
+        this.cancelRequests(s);
+        if (s.active) this.finish(s, s.active, error.message);
+      };
+      rpc = PiRpcClient.createAttached(
+        proxy,
+        summary,
+        { sequence: typeof meta.sequence === "number" ? meta.sequence : 0 },
+        onEvent,
+        onLost,
+      );
+      this.processes.add(rpc);
+      s.rpc = rpc;
+      this.sessions.set(id, s);
+      try {
+        await rpc.startAttach();
+        if (s.active && s.rpc === rpc) {
+          const activeTurn = s.active;
+          void rpc.request("get_state", {}, 3000).then((state) => {
+            if (s.rpc !== rpc || s.active !== activeTurn || activeTurn.retry || activeTurn.compacting) return;
+            if (!state.isStreaming && !state.isCompacting && !state.pendingMessageCount) {
+              this.fallback(s, activeTurn);
+            }
+          }).catch(() => {});
+        } else if (!s.active && s.rpc === rpc) {
+          this.idle(s);
+        }
+        reclaimedAny = true;
+      } catch {
+        this.processes.delete(rpc);
+        this.sessions.delete(id);
+      }
+    }
+    if (reclaimedAny) this.opt.changed();
+  }
 
   private idle(s: Session) {
     clearTimeout(s.idle);

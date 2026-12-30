@@ -540,6 +540,46 @@ fn validate_shared_workspace_url_accepts_valid_and_rejects_unsafe_urls() {
     }
 }
 
+#[cfg(feature = "account-canary")]
+#[test]
+fn multi_settings_rejects_account_canary_build() {
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let base = temp.join(format!("multi-canary-cfg-{}", Uuid::new_v4()));
+    let workspaces = base.join("workspaces");
+    make_private_dir(&base);
+    make_private_dir(&workspaces);
+    for (name, byte) in [
+        ("g_to_w", 11u8),
+        ("w_to_g", 12u8),
+        ("bridge", 13u8),
+        ("admin_key", 14u8),
+    ] {
+        write_private_file(&base.join(name), &[byte; 32]);
+    }
+    let cfg_path = base.join("multi.json");
+    write_private_file(
+        &cfg_path,
+        serde_json::json!({
+            "listen": "127.0.0.1:26201",
+            "admin_listen": "127.0.0.1:26202",
+            "edge_internal": "127.0.0.1:26203",
+            "core_id": "public-core",
+            "origin": "https://bot.nexorai.com.cn",
+            "g_to_w": base.join("g_to_w"),
+            "w_to_g": base.join("w_to_g"),
+            "bridge": base.join("bridge"),
+            "admin_key": base.join("admin_key"),
+            "workspaces_dir": workspaces,
+            "workspaces": [],
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    assert!(config::load(&cfg_path).is_err());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(not(feature = "account-canary"))]
 #[test]
 fn multi_settings_parses_shared_pool_and_state_file_and_rejects_invalid_values() {
     let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());

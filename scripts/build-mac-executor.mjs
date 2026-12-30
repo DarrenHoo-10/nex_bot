@@ -41,6 +41,7 @@ if (
   !reuse ||
   !existsSync(path.join(executorOut, "client-node/client-node.js")) ||
   !existsSync(path.join(executorOut, "client-node/desktop-daemon.js")) ||
+  !existsSync(path.join(executorOut, "client-node/stdio-proxy-host.js")) ||
   !existsSync(path.join(executorOut, "runtime-manifest.json"))
 ) {
   // macOS is native SwiftUI and does not bundle dist-personal/client-ui.

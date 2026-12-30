@@ -178,6 +178,8 @@ import { refreshWindowsPath, windowsCodexShellPath } from "./windows-path.ts";
 import { FileReadError, readDeviceFile } from "./file-read.ts";
 import { TermStreams, hcErrorCode, type TermStream } from "./streams.ts";
 import { StreamObserver, type StreamObserverEndpointStatus } from "./stream-observer.ts";
+import { StdioProxyClient } from "./stdio-proxy.ts";
+import { resolveStdioProxyPaths } from "./stdio-proxy-protocol.ts";
 import {
   DEFAULT_TEAM_CALL_TIMEOUT_MS,
   TeamCallQueue,
@@ -356,6 +358,9 @@ export interface CliAgentBridgeOptions {
   teamConfigGraceMs?: number;
   /** Injectable clock for deterministic offline-queue and approval-expiry tests. */
   now?: () => number;
+  /** Detached STDIO-RPC proxy for AGY/Pi/ZCode hot-update continuity.
+   * Default: enabled with real herdr-core (off when `hc` or `claudeDirs` is injected); pass `false` to disable or a `StdioProxyClient` to inject. */
+  stdioProxy?: StdioProxyClient | boolean;
 }
 
 export interface StopAllOwnedResult {
@@ -770,6 +775,11 @@ export class CliAgentBridge {
   private readonly git: DeviceGit;
   private streamObserver: StreamObserver;
   private streamObserverScopeKey: string | null = null;
+  private stdioProxy: StdioProxyClient | null = null;
+  private stdioProxyScopeKey: string | null = null;
+  private stdioProxyReclaim: Promise<void> | null = null;
+  private readonly injectedStdioProxy: StdioProxyClient | null;
+  private readonly stdioProxyEnabled: boolean;
   private activeMetricsDir?: string;
   private readonly stoppingScopes = new Set<string>();
   private readonly activeLaunchesByScope = new Map<string, Set<Promise<void>>>();
@@ -782,6 +792,13 @@ export class CliAgentBridge {
 
   constructor(private readonly options: CliAgentBridgeOptions) {
     this.platform = options.platform ?? process.platform;
+    this.injectedStdioProxy = options.stdioProxy instanceof StdioProxyClient ? options.stdioProxy : null;
+    this.stdioProxyEnabled = this.injectedStdioProxy !== null
+      || options.stdioProxy === true
+      || (options.stdioProxy !== false && options.hc === undefined && !options.claudeDirs);
+    if (this.injectedStdioProxy) {
+      this.stdioProxy = this.injectedStdioProxy;
+    }
     this.teamCallQueue = new TeamCallQueue({
       ...options.teamOfflineQueue,
       ...(options.now ? { now: options.now } : {}),
@@ -881,6 +898,7 @@ export class CliAgentBridge {
       onStreamDone: (id, info) => this.streamObserver.finishExternalStream(cliRef("pi", id), { model: info.model, persistToDisk: true }),
       onProcessSpawned: (pid) => { this.recordOwnedRuntimeProcess("pi", pid); },
       onProcessExited: (pid) => { this.markOwnedRuntimeProcessExited("pi", pid); },
+      stdioProxy: () => this.ensureScopedStdioProxy(),
     });
     this.agy = new AgyRuntime({
       dir: agyDir, desktopDir, platform: this.platform,
@@ -939,6 +957,7 @@ export class CliAgentBridge {
       },
       onProcessSpawned: (pid) => { this.recordOwnedRuntimeProcess("agy", pid); },
       onProcessExited: (pid) => { this.markOwnedRuntimeProcessExited("agy", pid); },
+      stdioProxy: () => this.ensureScopedStdioProxy(),
     });
     this.zcode = new ZcodeRuntime({
       homes: options.zcodeHomes,
@@ -970,6 +989,7 @@ export class CliAgentBridge {
       },
       onProcessSpawned: (pid) => { this.recordOwnedRuntimeProcess("zcode", pid); },
       onProcessExited: (pid) => { this.markOwnedRuntimeProcessExited("zcode", pid); },
+      stdioProxy: () => this.ensureScopedStdioProxy(),
     });
     this.codexDaemons = new CodexDaemons({
       connect: proxyConnector({ codexPath: () => this.findCli("codex"), ...(options.env ? { env: options.env } : {}), platform: this.platform }),
@@ -1566,6 +1586,48 @@ export class CliAgentBridge {
     void this.streamObserver.listen().then(() => this.scheduleStaleSweep());
   }
 
+  private ensureScopedStdioProxy(): StdioProxyClient | undefined {
+    if (this.detached || !this.stdioProxyEnabled) return undefined;
+    if (this.injectedStdioProxy) return this.injectedStdioProxy;
+    const scopeKey = this.getScopeKey();
+    if (!this.stdioProxy || this.stdioProxyScopeKey !== scopeKey) {
+      if (this.stdioProxy) this.stdioProxy.detach();
+      this.stdioProxyScopeKey = scopeKey;
+      this.stdioProxy = new StdioProxyClient({
+        dir: this.options.dir,
+        scopeKey,
+        platform: this.platform,
+        env: this.options.env ?? process.env,
+        homedir: this.options.homedir,
+        nodePath: this.options.hookNode ?? process.execPath,
+      });
+    }
+    return this.stdioProxy;
+  }
+
+  private activateScopedStdioProxy(scopeKey: string): void {
+    if (this.detached || !this.stdioProxyEnabled) return;
+    const scopeChanged = !this.injectedStdioProxy && this.stdioProxyScopeKey !== scopeKey;
+    const proxy = this.ensureScopedStdioProxy();
+    if (!proxy) return;
+    if (!scopeChanged && this.stdioProxyReclaim) return;
+    const epoch = this.scopeEpoch;
+    const task = (async () => {
+      try {
+        const connected = await proxy.connectIfRunning();
+        if (!connected || this.detached || this.scopeEpoch !== epoch) return;
+        await Promise.allSettled([this.agy.reclaim(), this.pi.reclaim(), this.zcode.reclaim()]);
+        if (!this.detached && this.scopeEpoch === epoch) {
+          this.discovery.reapply({ flush: true });
+        }
+      } catch (error) {
+        this.log("warn", `stdio-proxy reclaim failed: ${String(error)}`);
+      }
+    })();
+    this.stdioProxyReclaim = task;
+    this.track(task);
+  }
+
   /** The herdr-core session follows the authenticated user, profile, Core, workspace and device. Call before `link()`. */
   setScope(
     origin: string,
@@ -1588,6 +1650,7 @@ export class CliAgentBridge {
       this.scope.deviceId === nextScope.deviceId
     ) {
       this.activateScopedStreamObserver(nextDerived.scopeKey, nextDerived.endpointHash, extra.metricsDir);
+      this.activateScopedStdioProxy(nextDerived.scopeKey);
       return;
     }
     this.cancelTerminalGuards();
@@ -1670,6 +1733,8 @@ export class CliAgentBridge {
       this.track(prevHooks.close());
     }
     this.activateScopedStreamObserver(nextDerived.scopeKey, nextDerived.endpointHash, extra.metricsDir);
+    this.stdioProxyReclaim = null;
+    this.activateScopedStdioProxy(nextDerived.scopeKey);
     if (this.hc && this.hcScope) {
       const next = this.scopeFor();
       if (next.session !== this.hcScope.session) this.dropHc();
@@ -1922,12 +1987,19 @@ export class CliAgentBridge {
     return this.activeSessionRefs.size + this.inflight.size + this.lateInflight.size + this.pendingTeamCalls.size + this.teamCallQueue.size + activeLaunches;
   }
 
-  /** Windows handoff detaches from herdr-core and reclaims it on boot. Only a verified
-   * live terminal with a direct model connection can keep streaming across that gap.
-   * applyTerminals sets seen + provenOwned after matching the persisted launch receipt. */
-  private survivesWindowsHandoff(row: CliSessionWire): boolean {
-    if (this.platform !== "win32" || this.detached || this.hcStatus !== "ready" || this.hc?.state().status !== "ready" ||
-        row.state !== "running" || row.liveIn !== "nexbot" || row.sendVia !== "terminal" ||
+  /** Checks whether a running NexBot-managed session can continue uninterrupted across
+   * a daemon hot-update handoff:
+   * - `agy` / `pi` / `zcode` backed by a connected detached `stdio-proxy-host` with no open local approval card (Windows & macOS).
+   * - `codex` / `claude` in a verified live `herdr-core` terminal on Windows with direct model connection (`relay === "off"`). */
+  private survivesUpdateHandoff(row: CliSessionWire): boolean {
+    if (this.detached || row.state !== "running") return false;
+    if (row.liveIn === "background" && this.stdioProxy?.isConnected()) {
+      if (row.engine === "agy" && row.sendVia === "acp" && this.agy.canSurviveHandoff(row.nativeId)) return true;
+      if (row.engine === "pi" && row.sendVia === "rpc" && this.pi.canSurviveHandoff(row.nativeId)) return true;
+      if (row.engine === "zcode" && row.sendVia === "host" && this.zcode.canSurviveHandoff(row.nativeId)) return true;
+    }
+    if (this.platform !== "win32" || this.hcStatus !== "ready" || this.hc?.state().status !== "ready" ||
+        row.liveIn !== "nexbot" || row.sendVia !== "terminal" ||
         !row.terminal || (row.engine !== "codex" && row.engine !== "claude")) return false;
     const info = this.terminals.get(row.terminal);
     return !!info?.seen && !!info.provenOwned && !!info.launchId &&
@@ -1944,7 +2016,7 @@ export class CliAgentBridge {
     for (const ref of this.activeManagedSessionRefs) {
       const row = this.discovery.get(ref);
       if (row && (row.state !== "running" && row.state !== "waiting" || !isNexBotManagedSession(row))) continue;
-      if (!row || !this.survivesWindowsHandoff(row)) managedSessions += 1;
+      if (!row || !this.survivesUpdateHandoff(row)) managedSessions += 1;
     }
     return managedSessions + this.inflight.size + this.lateInflight.size + activeLaunches +
       this.pendingLaunchSettlements + this.pending.length + this.pendingTeamCalls.size + this.teamCallQueue.size +
@@ -1978,9 +2050,13 @@ export class CliAgentBridge {
     };
   }
 
-  /** Proactively binds & verifies reclamation of `StreamObserver` and `HookServer` endpoints on startup/handoff (even offline, R09). */
+  /** Proactively binds & verifies reclamation of `StreamObserver`, `HookServer`, and `StdioProxy` endpoints on startup/handoff (even offline, R09). */
   async ensureEndpointsReclaimed(): Promise<BridgeEndpointStatus> {
     if (!this.detached) {
+      this.activateScopedStdioProxy(this.getScopeKey());
+      if (this.stdioProxyReclaim) {
+        await this.stdioProxyReclaim.catch(() => null);
+      }
       await this.streamObserver.listen().catch(() => null);
       const needsHooks =
         this.hooks !== null ||
@@ -2142,6 +2218,7 @@ export class CliAgentBridge {
     // A worker waiting at its first prompt may have no transcript yet. Let
     // Core bind its start receipt before discovery sends a full list without it.
     this.flushPendingReplies();
+    this.activateScopedStdioProxy(this.getScopeKey());
     this.resync();
     void this.warm();
     if (!this.options.claudeDirs) {
@@ -2372,9 +2449,30 @@ export class CliAgentBridge {
     this.failPendingKbCalls("本机控制已停止");
     if (hooks) this.track(hooks.close());
     for (const claim of this.pending.splice(0)) claim.waiter?.(null);
+    const handoffDrivers: Promise<unknown>[] = [];
     for (const driver of this.drivers.values()) {
-      const closing = driver.close?.();
-      if (closing) this.track(closing);
+      const closing = driver.detachForHandoff ? driver.detachForHandoff() : driver.close?.();
+      if (closing) {
+        const task = Promise.resolve(closing);
+        handoffDrivers.push(task);
+        this.track(task);
+      }
+    }
+    if (this.stdioProxy) {
+      const proxy = this.stdioProxy;
+      this.stdioProxy = null;
+      this.stdioProxyScopeKey = null;
+      this.stdioProxyReclaim = null;
+      this.track(
+        Promise.race([
+          Promise.allSettled(handoffDrivers),
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 1500).unref?.();
+          }),
+        ]).finally(() => {
+          proxy.detach();
+        }),
+      );
     }
     this.discovery.closeZcode();
     this.track(this.streamObserver.close());
@@ -6898,6 +6996,49 @@ export class CliAgentBridge {
       if (runtimeClosures[2].status === "rejected") {
         runtimesUnverified = true;
         result.failed.push({ address: "runtime:pi", detail: String(runtimeClosures[2].reason) });
+      }
+      let proxyToShutdown = this.stdioProxy;
+      if (!proxyToShutdown && this.stdioProxyEnabled) {
+        const statePaths = resolveStdioProxyPaths(this.options.dir, targetScopeKey, this.platform);
+        if (existsSync(statePaths.statePath)) {
+          proxyToShutdown = new StdioProxyClient({
+            dir: this.options.dir,
+            scopeKey: targetScopeKey,
+            platform: this.platform,
+            env: this.options.env ?? process.env,
+            homedir: this.options.homedir,
+            nodePath: this.options.hookNode ?? process.execPath,
+          });
+        }
+      }
+      if (proxyToShutdown) {
+        const proxyRes = await proxyToShutdown.shutdown().catch((error) => ({
+          ok: false,
+          unverifiedPids: [] as number[],
+          error: String(error),
+        }));
+        if (!proxyRes.ok) {
+          runtimesUnverified = true;
+          if (proxyRes.unverifiedPids.length > 0) {
+            for (const pid of proxyRes.unverifiedPids) {
+              result.unverified.push({
+                launchId: `stdio-proxy:${pid}`,
+                address: "runtime:stdio-proxy",
+                detail: `stdio-proxy-host or managed child pid=${pid} could not be verified exited`,
+              });
+            }
+          } else {
+            result.failed.push({
+              address: "runtime:stdio-proxy",
+              detail: "error" in proxyRes ? proxyRes.error : "stdio-proxy shutdown unverified",
+            });
+          }
+        }
+        if (this.stdioProxy === proxyToShutdown && !this.injectedStdioProxy) {
+          this.stdioProxy = null;
+          this.stdioProxyScopeKey = null;
+          this.stdioProxyReclaim = null;
+        }
       }
     } else {
       runtimesUnverified = true;

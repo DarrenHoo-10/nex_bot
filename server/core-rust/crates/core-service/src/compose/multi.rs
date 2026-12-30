@@ -383,6 +383,11 @@ pub fn fixture_routers(
 }
 
 pub(super) async fn start(path: PathBuf) -> io::Result<()> {
+    if cfg!(feature = "account-canary") {
+        return Err(io::Error::other(
+            "multi-workspace service requires Plain mode (build with --features local-compose, without account-canary)",
+        ));
+    }
     let (settings, host) = config::load(&path)
         .map_err(|_| io::Error::other("invalid multi-workspace configuration"))?;
     let listener = TcpListener::bind(settings.listen).await?;

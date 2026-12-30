@@ -1159,6 +1159,9 @@ else {
           verifyInstaller: async () => {
             // A quit prompt opened while waiting owns the next decision, including stop-all.
             waitingForUpdateIdle = false;
+            if (updater?.status === "installing") {
+              updater.set("installing", { waiting: false, error: undefined });
+            }
             if (quitRequest) await quitRequest;
             if (await updater.matchesFile(prepared.file, prepared.offer)) return true;
             updater.clearReady();
@@ -1166,7 +1169,11 @@ else {
             return false;
           },
           onWaiting: async () => {
+            const firstWait = !waitingForUpdateIdle;
             waitingForUpdateIdle = true;
+            if (firstWait && updater) {
+              updater.set("installing", { waiting: true, error: undefined });
+            }
             // Core expires silent remote upgrades. Refresh only the original request.
             if (!report || Date.now() - lastReport < 60_000) return;
             lastReport = Date.now();
@@ -1278,6 +1285,7 @@ else {
       } catch (error) {
         installing = false;
         const message = error instanceof Error && error.message ? error.message : "后台升级失败";
+        if (updater?.status === "installing") updater.restoreReady(message);
         await report({ phase: "failed", error: message });
         maybeExitHeadless();
       } finally {
@@ -1829,6 +1837,7 @@ else {
         installing = false;
         return;
       }
+      updater.set("installing", { waiting: false, error: undefined });
       try {
         if (daemonModule && resolvedDaemonRuntime) {
           // Only an explicit install from the default profile may repair a lost registration.
