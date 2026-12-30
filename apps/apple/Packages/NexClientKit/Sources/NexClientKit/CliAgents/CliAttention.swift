@@ -15,7 +15,7 @@ public enum CliAttentionPhase: String, Sendable, Hashable, Codable, CaseIterable
     case reviewing
     case idle
 
-    var isUnreadResult: Bool { self == .asked || self == .done }
+    public var isUnreadResult: Bool { self == .asked || self == .done }
 }
 
 /// Active dispatch status carried on `CliAttentionView`.
