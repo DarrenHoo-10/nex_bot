@@ -30,6 +30,9 @@ pub trait TeamHooks: TeamReceipts {
         id: &'a str,
     ) -> Pending<'a, bool>;
     fn team_user_input<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, ()>;
+    fn team_runs_snapshot<'a>(&'a self, _tx: &'a mut PgRead) -> Pending<'a, Option<Vec<Value>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 impl Hub {
