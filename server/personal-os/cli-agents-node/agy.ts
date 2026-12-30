@@ -629,6 +629,7 @@ export class AgyRuntime {
     const proxied = [...this.sessions.values()].filter((s) => s.acp?.isProxied);
     await Promise.allSettled(proxied.map((s) => this.syncProxyMetadata(s)));
     for (const session of this.openingSessions) {
+      if (!session.usesPool) continue;
       session.cancelled = true;
       this.clearIdleTimer(session);
       clearTimeout(session.active?.cancelTimer);
@@ -985,12 +986,10 @@ export class AgyRuntime {
       clearTimeout(request.timer);
       for (const reply of request.replies) void reply(request.cancel).catch(() => {});
     }
-    // A disconnected proxy does not send an exit event on scope change.
-    // Drop its callbacks and timers without stopping the old scope's child.
-    // Direct ACP children belong to this runtime and must be closed here. This
-    // includes pool sessions, whose local forwarding service follows the ACP.
-    const scopeSessions = new Set([...this.sessions.values(), ...this.openingSessions]);
-    for (const session of scopeSessions) {
+    // Pool sessions own a local forwarding service, so scope changes must close
+    // their ACP and remove both completed and still-opening sessions.
+    const poolSessions = new Set([...this.sessions.values(), ...this.openingSessions].filter((session) => session.usesPool));
+    for (const session of poolSessions) {
       const acp = session.acp;
       session.cancelled = true;
       if (session.id && this.sessions.get(session.id) === session) this.sessions.delete(session.id);
@@ -998,14 +997,21 @@ export class AgyRuntime {
       clearTimeout(session.active?.cancelTimer);
       if (!acp) continue;
       this.processes.delete(acp);
-      if (acp.isProxied && !this.openingSessions.has(session)) {
-        void acp.detach().catch(() => {});
-      } else {
-        session.acp = undefined;
-        void acp.close().finally(() => {
-          if (acp.pid) this.options.onProcessExited?.(acp.pid);
-        }).catch(() => {});
-      }
+      session.acp = undefined;
+      void acp.close().finally(() => {
+        if (acp.pid) this.options.onProcessExited?.(acp.pid);
+      }).catch(() => {});
+    }
+    // A disconnected proxy does not send an exit event on scope change.
+    // Drop its callbacks and timers without stopping the old scope's child.
+    for (const [id, session] of this.sessions) {
+      const acp = session.acp;
+      if (!acp?.isProxied) continue;
+      this.sessions.delete(id);
+      this.clearIdleTimer(session);
+      clearTimeout(session.active?.cancelTimer);
+      this.processes.delete(acp);
+      void acp.detach().catch(() => {});
     }
     this.syncMemoryMonitor();
     this.options.changed();
@@ -1017,6 +1023,7 @@ export class AgyRuntime {
     this.reportedMemory = undefined;
     this.cachedFallbackMemory = undefined;
     for (const session of this.openingSessions) {
+      if (!session.usesPool) continue;
       session.cancelled = true;
       this.clearIdleTimer(session);
       clearTimeout(session.active?.cancelTimer);
@@ -1382,7 +1389,7 @@ export class AgyRuntime {
     await this.withSessionOp(session, async () => {
       await this.withConnectingDir(session.dir, async () => {
         const acp = await this.connect(session, false);
-        if (this.disposed || session.cancelled || scopeEpoch !== (this.options.scopeEpoch?.() ?? 0)) {
+        if (this.disposed || (session.usesPool && (session.cancelled || scopeEpoch !== (this.options.scopeEpoch?.() ?? 0)))) {
           this.processes.delete(acp);
           if (session.acp === acp) session.acp = undefined;
           void acp.close().catch(() => {});
@@ -1454,7 +1461,7 @@ export class AgyRuntime {
     await this.withSessionOp(session, async () => {
       await this.withConnectingDir(session.dir, async () => {
         const acp = await this.connect(session, true);
-        if (this.disposed || session.cancelled || scopeEpoch !== (this.options.scopeEpoch?.() ?? 0)) {
+        if (this.disposed || (session.usesPool && (session.cancelled || scopeEpoch !== (this.options.scopeEpoch?.() ?? 0)))) {
           this.processes.delete(acp);
           if (session.acp === acp) session.acp = undefined;
           void acp.close().catch(() => {});
@@ -1682,7 +1689,8 @@ export class AgyRuntime {
   private async connect(session: Session, resume: boolean): Promise<AgyAcp> {
     if (session.reclaiming || session.acp?.needsReattach) throw new AgyError("busy", "会话正在恢复");
     const scopeEpoch = this.options.scopeEpoch?.() ?? 0;
-    const scopeValid = () => !this.disposed && !session.cancelled && scopeEpoch === (this.options.scopeEpoch?.() ?? 0);
+    const scopeValid = () => !this.disposed && !session.cancelled &&
+      (!session.usesPool || scopeEpoch === (this.options.scopeEpoch?.() ?? 0));
     if (!scopeValid()) throw new AgyError("paused", "会话作用域已变更");
     if (session.opening) return await session.opening;
     if (session.acp) return session.acp;
