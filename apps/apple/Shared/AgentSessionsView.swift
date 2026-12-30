@@ -1314,7 +1314,10 @@ struct AgentSessionList: View {
             outline,
             isLive: { branchMatches($0, predicate: isLive) },
             isWaiting: { branchMatches($0, predicate: isWaiting) },
-            isUnread: { branchMatches($0, predicate: { unreadKeys.contains($0) }) },
+            isUnread: { branch in
+                guard let root = branch.first?.id else { return false }
+                return unreadKeys.contains(root)
+            },
             precedes: { a, b in
                 if let sa = sessions[a], let sb = sessions[b] {
                     return CliSessions.fixedOrderPrecedes(sa, sb)
@@ -3414,7 +3417,9 @@ struct AgentSessionList: View {
         let waitingLabel = asked > 1 ? "等你处理 \(asked)" : "等你处理"
         let title = model.displayTitle(for: session)
         #if os(iOS)
-        let attentionView = model.attention(for: session.key)
+        let isChildRow = depth > 0 || binding != nil
+        let rawAttentionView = model.attention(for: session.key)
+        let attentionView = (isChildRow && rawAttentionView?.phase.isUnreadResult == true) ? nil : rawAttentionView
         let badge = attentionView.flatMap { CliAttention.badge(for: $0, asked: asked) }
         let branchNodeId = "branch:\(session.key)"
         let isSelected = !AgentSessionLayout.isPhone && selected == session.key
@@ -3826,7 +3831,9 @@ struct AgentSessionList: View {
         }
 
         var body: some View {
-            let attentionView = model.attention(for: session.key)
+            let isChildRow = depth > 0 || isWorker
+            let rawAttentionView = model.attention(for: session.key)
+            let attentionView = (isChildRow && rawAttentionView?.phase.isUnreadResult == true) ? nil : rawAttentionView
             let badge = attentionView.flatMap { CliAttention.badge(for: $0, asked: asked) }
             let isError = attentionView?.phase == .error
             let detail: String? = (snippet == nil || snippet?.isEmpty == true)
