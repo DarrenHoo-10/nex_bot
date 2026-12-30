@@ -44,7 +44,6 @@ async fn retire_chat(db: Database) {
     let app = crate::http::router(&[ROUTES], state.clone());
     let bot = create(&app, "with history").await;
     let mut tx = store.write(&ctx, &fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     let incoming = tx
         .send_chat(
             Submission {
@@ -671,7 +670,7 @@ async fn new_and_reset_bots_work_without_prior_chat_and_ensure_is_idempotent() {
         exercise_without_chat(replacement, "reset").await;
 
         // Case C: legacy bot row lacking app.inbox — Bridge::ensure backfills it
-        // in workflow -> bot -> inbox order and stays idempotent on repeat calls.
+        // in bot -> inbox order and stays idempotent on repeat calls.
         db.seed(
             store,
             &ctx,
@@ -1120,7 +1119,6 @@ async fn feishu_tool_results_are_purged_on_revoke_forget_and_bot_deletion_but_pr
             (&bot_del, "fs-del", true),
         ] {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let res = tx
                 .send_chat(
                     Submission {
@@ -1350,7 +1348,6 @@ async fn feishu_late_writes_are_dropped_after_revoke_bot_delete_and_concurrent_f
             (&bot_retiring, "late-bot-delete", true),
         ] {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let res = tx
                 .send_chat(
                     Submission {
@@ -1524,7 +1521,6 @@ async fn forgetting_2500_tasks_purges_feishu_results_within_two_seconds() {
         let bot = create(&app, "feishu-bulk").await;
 
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let seed_turn = tx
             .send_chat(
                 Submission {

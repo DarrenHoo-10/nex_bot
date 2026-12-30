@@ -46,7 +46,7 @@ const LANES: &[&[Step]] = &[
 ];
 
 impl PgStore {
-    /// Each step gets its own transaction, workflow lock and batch budget.
+    /// Each step gets its own transaction and batch budget.
     /// A contended first page cannot consume the next step's allowance.
     pub async fn connector_tick(
         &self,
@@ -60,7 +60,6 @@ impl PgStore {
         }
         let mut tx = self.write(ctx, fence).await?;
         job(&tx)?;
-        tx.lock_workflow().await?;
         // Persist the cursor before executing any maintenance. A failing
         // first step must not choose itself again on the next tick.
         let start: i64 = sqlx::query_scalar(
@@ -165,7 +164,7 @@ impl PgWrite {
     ) -> Result<Value> {
         let session = subject(self)?;
         let wid = self.context().wid();
-        let now = self.connector_lock().await?;
+        let now = self.connector_now().await?;
         if !svc.port.session(self, &session.0, session.1).await? {
             return Err(CoreError::Unauthorized);
         }
@@ -393,7 +392,7 @@ impl<M: Send> crate::postgres::PgTx<M> {
 impl PgWrite {
     pub async fn github_hook(&mut self, svc: &Services<'_>, h: &Hook<'_>) -> Result<HookAnswer> {
         use HookAnswer::{Identify, Reply};
-        let now = self.connector_lock().await?;
+        let now = self.connector_now().await?;
         let mid = h.monitor;
         if !self.known_hook(mid).await? {
             return Ok(Reply(Err("unknown monitor")));
@@ -473,7 +472,7 @@ impl PgWrite {
     }
     async fn connector_step(&mut self, svc: &Services<'_>, step: Step) -> Result<bool> {
         job(self)?;
-        let now = self.connector_lock().await?;
+        let now = self.connector_now().await?;
         if self.batch_full() {
             return Ok(true);
         }

@@ -409,13 +409,38 @@ async fn phone_and_linux_credentials() {
         assert!(gateway.online(&link.device));
         gateway.close_session("fixture");
         assert!(phone.stop.is_cancelled() && !gateway.online(&link.device));
-        let consume = || async {
-            let mut tx = store.write(&ctx, &f).await.unwrap();
-            tx.attach_device(link).await?;
-            tx.commit().await.map(|_| ())
-        };
-        let (a, b) = tokio::join!(consume(), consume());
-        assert_ne!(a.is_ok(), b.is_ok());
+        let replay = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .device_token(&pair.token)
+            .await
+            .unwrap();
+        assert_ne!(replay.socket, link.socket);
+        let mut first = store.write(&ctx, &f).await.unwrap();
+        let mut second = store.write(&ctx, &f).await.unwrap();
+        first.attach_device(link).await.unwrap();
+        // Both requests passed login. Start the second UPDATE before the
+        // consumption in the first one becomes visible to a new statement.
+        {
+            let consume = second.attach_device(&replay);
+            tokio::pin!(consume);
+            assert!(
+                timeout(Duration::from_millis(40), &mut consume)
+                    .await
+                    .is_err()
+            );
+            first.commit().await.unwrap();
+            assert_eq!(consume.await, Err(CoreError::Unauthorized));
+        }
+        second.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        read.check_device_connection(link).await.unwrap();
+        assert_eq!(
+            read.check_device_connection(&replay).await,
+            Err(CoreError::Forbidden)
+        );
+        drop(read);
         assert!(
             store
                 .read(&ctx)
@@ -1481,7 +1506,6 @@ async fn pending_call(
     )
     .await;
     let mut tx = store.write(ctx, f).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     let attempt = tx.device_claim(&key).await.unwrap();
     tx.begin_device_call(&link, &attempt, &op).await.unwrap();
     tx.commit().await.unwrap();
@@ -1754,7 +1778,6 @@ async fn offline_review_cross_cut_receipt_and_late_ack_after_closure() {
         .await
         .unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let proof = ReceiptProof {
             id: "close",
             device: &other.device,
@@ -1861,6 +1884,55 @@ async fn post_revoke(app: &AppState, body: Value) -> Value {
 }
 
 #[tokio::test]
+async fn stale_desktop_attach_and_self_revoke_cannot_replace_a_new_pairing() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let machine = "a".repeat(64);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let old = attach(&mut tx, &machine).await;
+        tx.commit().await.unwrap();
+        let mut pair = store.write(&ctx, &fence).await.unwrap();
+        let mut login = store.write(&ctx, &fence).await.unwrap();
+        let mut revoke = store.write(&ctx, &fence).await.unwrap();
+        let new = attach(&mut pair, &machine).await;
+        assert_eq!(old.device, new.device);
+        assert_ne!(old.credential, new.credential);
+        let proof = json!({"expectedCredentialId":old.credential});
+        let owner = owner();
+        {
+            let waiting = async {
+                tokio::join!(
+                    login.attach_device(&old),
+                    revoke.revoke_device(&owner, &old.device, &proof),
+                )
+            };
+            tokio::pin!(waiting);
+            assert!(
+                timeout(Duration::from_millis(40), &mut waiting)
+                    .await
+                    .is_err()
+            );
+            pair.commit().await.unwrap();
+            let (login, revoke) = waiting.await;
+            assert_eq!(login, Err(CoreError::Unauthorized));
+            assert_eq!(revoke.unwrap(), Some("credential_mismatch"));
+        }
+        login.commit().await.unwrap();
+        revoke.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        read.check_device_connection(&new).await.unwrap();
+        assert_eq!(
+            read.check_device_connection(&old).await,
+            Err(CoreError::Forbidden)
+        );
+    })
+    .await
+}
+
+#[tokio::test]
 async fn self_revoke_matches_legacy_types_and_interrupts_in_flight_calls() {
     async fn run(db: Database) {
         let store = db.store().await;
@@ -1930,7 +2002,6 @@ async fn owner_removal_closes_unknown_and_releases_screen_and_conversation() {
             db.seed(&store, &ctx, &f, &tool_parent(&target.device, call_id))
                 .await;
             let mut tx = store.write(&ctx, &f).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let mut op = fixture.prepare(&mut tx, call_id).await.unwrap();
             op.device = target.device.clone();
             op.conversation = conversation.into();
@@ -2037,7 +2108,10 @@ async fn revoke_rechecks_racing_install_and_expired_non_phone() {
             .await
             .unwrap();
         let mut blocked = store.write(&ctx, &f).await.unwrap();
-        blocked.lock_workflow().await.unwrap();
+        blocked
+            .rename_device(&c.link.device, "renamed")
+            .await
+            .unwrap();
         let revocation = r.revoke(&c.link.device, &Value::Null);
         tokio::pin!(revocation);
         assert!(
@@ -2424,7 +2498,6 @@ async fn stalled_stop_queue_disconnects_and_replays_only_the_stop_on_reconnect()
             assert!(work.await.unwrap().is_err());
             // The writer lock is free while the sender waits for capacity.
             let mut tx = store.write(&ctx, &f).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             assert_eq!(
                 tx.effect_state(&key).await.unwrap(),
                 Some(EffectState::Sending)
@@ -2491,7 +2564,6 @@ async fn interrupted_cancel_delivery_retires_only_the_orphan_intent() {
         db.seed(&store, &ctx, &f, SEED).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "lost").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         // Simulate a cancellation committed before a crash. The outbox
         // guard intentionally forbids editing the age of a ready row.
         let key = &tx
@@ -2621,7 +2693,6 @@ async fn directory_reconciles_before_retry_and_never_revives_a_revoked_token() {
             Some(EffectState::Ready)
         );
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.rename_device(&link.device, "new name").await.unwrap();
         tx.revoke_device(&owner(), &link.device, &Value::Null)
             .await
@@ -2870,7 +2941,6 @@ async fn directory_probe_parks_after_eight_failures_until_owner_updates_device()
             db.seed(&store,&ctx,&f,"UPDATE app.device_directory_probe SET next_check=clock_timestamp()-interval '1 minute'").await;
         }
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert!(
             tx.next_directory_probe("", f.owner_boot())
                 .await

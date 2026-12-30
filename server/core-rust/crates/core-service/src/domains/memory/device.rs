@@ -488,7 +488,6 @@ async fn execute(
     };
     let fence = ctx.claim(store, call).await?;
     let mut tx = store.write(ctx, &fence).await?;
-    tx.lock_workflow().await?;
     if let Some(prior) = tx.cli_accept_command(req, receipt).await? {
         drop(tx);
         return replay(store, ctx, req, &prior).await;

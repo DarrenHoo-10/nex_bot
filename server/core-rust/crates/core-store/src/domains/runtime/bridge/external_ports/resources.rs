@@ -19,8 +19,7 @@ impl Workspace {
         let link = format!("[{}]({url})", file.name.replace(['[', ']', '\\'], "_"));
         let reply = json!({"id":file.id,"botId":bot,"name":file.name,"mime":file.mime,"size":file.size,
           "url":url,"downloadPath":format!("/api/ext/v1/attachments/{}",file.id),"markdown":link});
-        let cli = tx.cli_bytes().await?;
-        tx.save_attachment(upload, &format!("ext-bot:{bot}"), cli, key.as_deref())
+        tx.save_attachment(upload, &format!("ext-bot:{bot}"), key.as_deref())
             .await?;
         Ok(reply)
     }

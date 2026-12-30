@@ -577,7 +577,7 @@ public enum CliTeamBriefing {
     }
 }
 
-public struct CliTeamPendingRequest: Sendable, Hashable, Identifiable, Decodable {
+public struct CliTeamPendingRequest: Sendable, Hashable, Identifiable, Codable {
     public let id: String
     public let kind: CliRequestKind
     public let tool: String
@@ -585,14 +585,14 @@ public struct CliTeamPendingRequest: Sendable, Hashable, Identifiable, Decodable
     public let trust: Bool?
 }
 
-public struct CliTeamWorkerStats: Sendable, Hashable, Decodable {
-    public struct Counts: Sendable, Hashable, Decodable {
+public struct CliTeamWorkerStats: Sendable, Hashable, Codable {
+    public struct Counts: Sendable, Hashable, Codable {
         public let files: Int
         public let added: Int
         public let removed: Int
     }
 
-    public struct Changes: Sendable, Hashable, Decodable {
+    public struct Changes: Sendable, Hashable, Codable {
         public let files: Int
         public let added: Int
         public let removed: Int
@@ -640,7 +640,7 @@ public enum CliTeamDeviceResolver {
     }
 }
 
-public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
+public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Codable {
     public var id: String
     public var runId: String
     public var name: String
@@ -733,9 +733,42 @@ public struct CliTeamWorkerView: Sendable, Hashable, Identifiable, Decodable {
         createdAt = (try? c.decodeIfPresent(Int.self, forKey: .createdAt)) ?? 0
         updatedAt = (try? c.decodeIfPresent(Int.self, forKey: .updatedAt)) ?? 0
     }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(runId, forKey: .runId)
+        try c.encode(name, forKey: .name)
+        try c.encode(engine, forKey: .engine)
+        try c.encodeIfPresent(sessionKey, forKey: .sessionKey)
+        try c.encodeIfPresent(deviceId, forKey: .deviceId)
+        try c.encode(cwd, forKey: .cwd)
+        try c.encodeIfPresent(role, forKey: .role)
+        try c.encode(title, forKey: .title)
+        try c.encode(permissions, forKey: .permissions)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encode(status, forKey: .status)
+        try c.encodeIfPresent(pendingRequest, forKey: .pendingRequest)
+        try c.encode(unused, forKey: .unused)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encodeIfPresent(findingsCount, forKey: .findingsCount)
+        try c.encodeIfPresent(unreadCount, forKey: .unreadCount)
+        try c.encodeIfPresent(context, forKey: .context)
+        try c.encodeIfPresent(stats, forKey: .stats)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(updatedAt, forKey: .updatedAt)
+        if let gate {
+            try c.encode(gate.phase, forKey: .phase)
+            try c.encode(gate.round, forKey: .reviewRound)
+            try c.encode(gate.rounds, forKey: .reviewRounds)
+            if !gate.issues.isEmpty {
+                try c.encode(gate.issues, forKey: .reviewIssues)
+            }
+        }
+    }
 }
 
-public struct CliTeamRunView: Sendable, Hashable, Identifiable, Decodable {
+public struct CliTeamRunView: Sendable, Hashable, Identifiable, Codable {
     public var id: String
     public var leadKey: CliSessionKey
     public var title: String

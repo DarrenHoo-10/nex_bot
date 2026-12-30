@@ -175,7 +175,7 @@ pub trait Runtime<W>: Send + Sync {
     }
     fn task_label<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, String>;
     fn prepare<'a>(&'a self, tx: &'a mut W, id: &'a str) -> Pending<'a, Operation>;
-    /// D04 checked the vault revision under the workflow lock in this
+    /// D04 checked the vault revision in this
     /// transaction. Store masked.json verbatim if a tool owns the result.
     fn settle<'a>(
         &'a self,

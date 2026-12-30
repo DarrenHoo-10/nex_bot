@@ -2,6 +2,42 @@ use super::*;
 use core_domain::domains::routines::trusted;
 
 impl PgWrite {
+    async fn replay_todo_tool(&mut self, call: &Tool<'_>, today: &str) -> Result<Option<Value>> {
+        let wid = self.context().wid();
+        let prior: Option<(String, String)> = sqlx::query_as(
+            "SELECT argument_hash,todo_id FROM app.todo_tool_receipts WHERE wid=$1 AND call_id=$2",
+        )
+        .bind(wid)
+        .bind(call.id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((hash, id)) = prior else {
+            return Ok(None);
+        };
+        if hash != call.hash {
+            return Err(invalid("待办调用身份冲突"));
+        }
+        if call.name == "todo.delete" {
+            let deleted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.todos WHERE wid=$1 AND id=$2 AND owner_user_id=$3 AND deleted_at IS NOT NULL)",
+            )
+            .bind(wid)
+            .bind(&id)
+            .bind(OWNER)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if !deleted {
+                return Err(invalid(MISSING));
+            }
+            return Ok(Some(json!({"deleted":true,"todoId":id})));
+        }
+        Ok(Some(
+            json!({"saved":true,"item":self.todo_view(&id,today).await?}),
+        ))
+    }
+
     /// Called by the authorized tool broker with the immutable tool call. Receipt writes
     /// and native channel provenance commit with the todo, including status-only saves.
     pub async fn todo_tool(
@@ -18,61 +54,60 @@ impl PgWrite {
         if !matches!(call.name, "todo.save" | "todo.delete") {
             return Err(invalid("未知的待办能力"));
         }
-        self.lock_workflow().await?;
-        let wid = self.context().wid();
-        let prior: Option<(String, String)> = sqlx::query_as(
-            "SELECT argument_hash,todo_id FROM app.todo_tool_receipts WHERE wid=$1 AND call_id=$2",
-        )
-        .bind(wid)
-        .bind(call.id)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?;
-        if let Some((hash, id)) = prior {
-            if hash != call.hash {
-                return Err(invalid("待办调用身份冲突"));
-            }
-            if call.name == "todo.delete" {
-                let deleted:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.todos WHERE wid=$1 AND id=$2 AND owner_user_id=$3 AND deleted_at IS NOT NULL)")
-                    .bind(wid).bind(&id).bind(OWNER).fetch_one(self.connection()).await.map_err(db_error)?;
-                if !deleted {
-                    return Err(invalid(MISSING));
-                }
-                return Ok(json!({"deleted":true,"todoId":id}));
-            }
-            return Ok(json!({"saved":true,"item":self.todo_view(&id,today).await?}));
+        if let Some(reply) = self.replay_todo_tool(call, today).await? {
+            return Ok(reply);
         }
-        let (id, response) = if call.name == "todo.delete" {
-            let id = text(&args["todoId"], 100)?;
-            self.act_for(
-                port,
-                &json!({"id":id,"version":args["expectedVersion"],"action":"delete"}),
-                today,
-                "desktop-owner",
-            )
-            .await?;
-            (id.to_string(), json!({"deleted":true,"todoId":id}))
-        } else {
-            let item = self.tool_save(port, call, args, today).await?;
-            let id = item["id"].as_str().ok_or(CoreError::Internal)?;
-            let ids = item["attachments"]
-                .as_array()
-                .ok_or(CoreError::Internal)?
-                .iter()
-                .filter_map(|a| a["id"].as_str().map(str::to_owned))
-                .collect::<Vec<_>>();
-            port.propagate(self, id, Some(call), &ids).await?;
-            (id.to_owned(), json!({"saved":true,"item":item}))
-        };
-        sqlx::query("INSERT INTO app.todo_tool_receipts VALUES($1,$2,$3,$4)")
-            .bind(wid)
-            .bind(call.id)
-            .bind(call.hash)
-            .bind(id)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
-        Ok(response)
+        let wid = self.context().wid();
+        for attempt in 0..3 {
+            self.begin_item().await?;
+            let outcome = async {
+                let (id, response) = if call.name == "todo.delete" {
+                    let id = text(&args["todoId"], 100)?;
+                    self.act_for(
+                        port,
+                        &json!({"id":id,"version":args["expectedVersion"],"action":"delete"}),
+                        today,
+                        "desktop-owner",
+                    )
+                    .await?;
+                    (id.to_string(), json!({"deleted":true,"todoId":id}))
+                } else {
+                    let item = self.tool_save(port, call, args, today).await?;
+                    let id = item["id"].as_str().ok_or(CoreError::Internal)?;
+                    let ids = item["attachments"]
+                        .as_array()
+                        .ok_or(CoreError::Internal)?
+                        .iter()
+                        .filter_map(|a| a["id"].as_str().map(str::to_owned))
+                        .collect::<Vec<_>>();
+                    port.propagate(self, id, Some(call), &ids).await?;
+                    (id.to_owned(), json!({"saved":true,"item":item}))
+                };
+                sqlx::query("INSERT INTO app.todo_tool_receipts VALUES($1,$2,$3,$4)")
+                    .bind(wid)
+                    .bind(call.id)
+                    .bind(call.hash)
+                    .bind(id)
+                    .execute(self.connection())
+                    .await
+                    .map_err(db_error)?;
+                Ok(response)
+            }
+            .await;
+            match self.end_item(outcome).await? {
+                Ok(reply) => return Ok(reply),
+                Err(err) => {
+                    if let Some(reply) = self.replay_todo_tool(call, today).await? {
+                        return Ok(reply);
+                    }
+                    if err == CoreError::Busy && attempt < 2 {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(CoreError::Busy)
     }
 
     async fn tool_save(

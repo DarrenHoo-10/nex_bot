@@ -2976,12 +2976,11 @@ async fn image_ports_forward_the_original_transaction_and_result() {
         }
         fn image_task<'a>(
             &'a self,
-            tx: &'a mut PgWrite,
+            _tx: &'a mut PgWrite,
             operation: &'a str,
         ) -> Pending<'a, String> {
             Box::pin(async move {
                 assert_eq!(operation, "draw");
-                tx.lock_workflow().await?;
                 Ok("task".into())
             })
         }

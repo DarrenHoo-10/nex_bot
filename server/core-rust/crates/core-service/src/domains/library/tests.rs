@@ -373,12 +373,11 @@ impl MemoryWrite<PgWrite> for Memory {
     }
     fn lock_delete_target<'a>(
         &'a self,
-        tx: &'a mut PgWrite,
+        _tx: &'a mut PgWrite,
         id: &'a str,
         whole: bool,
     ) -> Reply<'a, Vec<(String, i64)>> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             if let Some(locked) = self.6.lock().unwrap().locked_members.clone() {
                 return Ok(locked);
             }
@@ -396,14 +395,13 @@ impl MemoryWrite<PgWrite> for Memory {
     }
     fn delete_book_pages<'a>(
         &'a self,
-        tx: &'a mut PgWrite,
+        _tx: &'a mut PgWrite,
         book: &'a str,
         members: &'a [(&'a str, i64)],
         _: &'a str,
         _: i64,
     ) -> Reply<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let mut docs = self.0.lock().unwrap();
             let actual = docs
                 .iter()
@@ -1433,7 +1431,7 @@ async fn regroup_receipt_preserves_numbers_and_commits_eight_at_a_time() {
                 model.pending.store(false,Ordering::SeqCst);
             }
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.library_lock().await.unwrap();
+            tx.ensure_library_settings().await.unwrap();
             let mut inv=tx.library_projects(&m).await.unwrap();
             inv.source.compose_bot=Some("b".into());
             regroup::regroup(&mut tx,&svc,&workers,&mut inv,200+pass*300_000).await.unwrap();
@@ -1464,7 +1462,7 @@ async fn ten_thousand_page_organizer_write_lock() {
         let changes=(0..8).map(synthetic_page).collect::<Vec<_>>();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         let start=Instant::now();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let mut inv=tx.library_projects(&m).await.unwrap();
         assert_eq!(inv.books[0].pages.len(),10000);
         let loaded=start.elapsed();
@@ -1495,7 +1493,7 @@ async fn unmerge_keeps_existing_cover_and_respects_workspace_owner() {
         }
         let cipher=WorkspaceCipher::from_root(&[4;32],None).unwrap();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let mut source=m.snapshot(&mut tx).await.unwrap();
         source.owner_user_id="different-owner".into();
         source.merge_history.insert("src".into(),json!({"name":"src","cover":historical_cover,"documents":["topic"],"aliases":[]}));
@@ -1548,7 +1546,7 @@ async fn deleted_matter_titles_and_slugs_block_automatic_creation_only() {
         let m=Memory::default();
         m.0.lock().unwrap().push(("repo".into(),Page{id:"index".into(),slug:"index".into(),version:1,title:"目录".into(),content:"目录".into(),..Default::default()}));
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let mut inv=tx.library_projects(&m).await.unwrap();
         assert!(inv.source.retired_pages.contains(&("repo".into(),"有效事项2".into())));
         assert!(inv.retired_loose.contains("page-3") && inv.retired_loose.contains("有效事项4"));

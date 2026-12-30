@@ -404,7 +404,7 @@ impl<M: Send> PgTx<M> {
 
 impl PgWrite {
     /// Persist a lightweight query-time `embed` or `rerank` outcome in
-    /// `app.assistant_usage` without taking `lock_workflow()`, aligned with
+    /// `app.assistant_usage` for
     /// `memory_health_alerts`'s `purpose` + `task_id IS NOT NULL` query.
     pub async fn record_recall_usage(
         &mut self,
@@ -459,7 +459,6 @@ impl PgWrite {
         at: i64,
     ) -> Result<Vec<String>> {
         self.check_manager(owner)?;
-        self.lock_workflow().await?;
         let masks = self.vault_masks(vault).await?;
         let alerts = self.memory_health_alerts(owner, &masks, at).await?;
         let mut raised = Vec::new();

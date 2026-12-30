@@ -551,7 +551,7 @@ pub struct Confirmation<'a> {
 /// Resolve group via D13's durable session binding and active external members,
 /// project via device-specific cwd/repo_root. Re-read on every lookup.
 pub trait LiveSessions: Send + Sync {
-    /// Local liveness only. This runs while holding the workflow lock and
+    /// Local liveness only. This runs inside the write transaction and
     /// immediately before commit. Never wait on I/O. Fail closed if unavailable.
     fn is_current(&self, _key: &str, _socket: Uuid, _generation: Uuid) -> bool {
         false
@@ -596,8 +596,8 @@ pub trait Commands: Send + Sync {
         req: &'a Request<'_>,
         call: &'a Call,
     ) -> Pending<'a, Preview>;
-    /// For writes call tx.cli_accept_command(req, receipt) immediately after
-    /// lock_workflow(), before business writes. It installs the final session
+    /// For writes call tx.cli_accept_command(req, receipt)
+    /// before business writes. It installs the final session
     /// check on the same transaction. On Some(id), do not
     /// mutate again. Compare approved() and approved_snapshot() to the
     /// locked target. Pure reads never claim a write fence or a receipt.

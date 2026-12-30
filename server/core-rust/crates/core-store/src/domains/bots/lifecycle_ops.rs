@@ -25,64 +25,44 @@ const READ_ONLY_TOOLS: &[&str] = &[
 ];
 
 impl PgWrite {
-    /// Gather cross-domain counts and revision markers for D06 lifecycle preview
-    /// and pre-execution verification under the workflow and bot locks.
+    /// One snapshot for live blockers. Only sample the first open task, and
+    /// leave unknown calls on closed tasks to the device review workflow.
     pub async fn inspect_bot(&mut self, bot: &str) -> Result<Impact> {
-        let wid = self.context().wid();
-        let ownership = self.bot_memory_ownership(bot).await?;
-        let (pending, unknown, attachments, private_books, routines, att_rev, todo_rev): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = sqlx::query_as(
-            "SELECT
-                (SELECT count(*) FROM app.agent_topic_inputs
+        let (status, objective, pending, unknown, attachments) =
+            sqlx::query_as::<_, (Option<String>, Option<String>, bool, bool, bool)>(
+                "SELECT work.status, work.objective,
+                EXISTS (SELECT FROM app.agent_topic_inputs
                   WHERE wid=$1 AND bot_id=$2 AND status='pending'),
-                (SELECT count(*) FROM app.tool_calls tc
+                EXISTS (SELECT FROM app.tool_calls tc
                   JOIN app.tasks t ON (t.wid,t.id)=(tc.wid,tc.task_id)
                   WHERE tc.wid=$1 AND tc.bot_id=$2 AND tc.status='unknown' AND t.ended_at IS NULL
                     AND NOT EXISTS(SELECT FROM app.call_reconciliations r
                       WHERE r.wid=tc.wid AND r.tool_call_id=tc.id)),
-                (SELECT count(*) FROM app.archive_upload
+                EXISTS (SELECT FROM app.archive_upload
                   WHERE wid=$1 AND bot_id=$2 AND NOT complete)
-                + (SELECT count(*) FROM app.pending_attachment_uploads p
+                OR EXISTS (SELECT FROM app.pending_attachment_uploads p
                     JOIN app.chat_attachments c ON (c.wid,c.id)=(p.wid,p.attachment_id)
-                    WHERE p.wid=$1 AND c.bot_id=$2),
-                (SELECT count(*) FROM app.kb_books
-                  WHERE wid=$1 AND scope='bot' AND bot_id=$2 AND status<>'deleted'),
-                (SELECT count(*) FROM app.agent_routines
-                  WHERE wid=$1 AND bot_id=$2 AND deleted_at IS NULL),
-                coalesce((SELECT revision FROM app.attachment_revision
-                  WHERE wid=$1 AND bot_id=$2), 0),
-                coalesce((SELECT revision FROM app.todo_lifecycle_revisions
-                  WHERE wid=$1 AND bot_id=$2), 0)",
-        )
-        .bind(wid)
-        .bind(bot)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)?;
+                    WHERE p.wid=$1 AND c.bot_id=$2)
+             FROM (VALUES (1)) anchor(n)
+             LEFT JOIN (SELECT status, objective FROM app.tasks
+                        WHERE wid=$1 AND bot_id=$2 AND ended_at IS NULL
+                        ORDER BY created_at,id LIMIT 1) work ON true",
+            )
+            .bind(self.context().wid())
+            .bind(bot)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(Impact {
-            revision: format!(
-                "att:{att_rev}:todo:{todo_rev}:kb:{private_books}:mem:{}:{}:{}:{}:{}",
-                ownership.bot_documents,
-                ownership.bot_memories,
-                ownership.bot_notes,
-                ownership.episodes,
-                ownership.shared_user_topics
-            ),
+            open: status.map(|s| (s, objective.unwrap_or_default())),
             pending,
             unknown,
             attachments,
-            memories: ownership.bot_private_total(),
-            routines,
         })
     }
+}
 
+impl<M: Send> PgTx<M> {
     /// Check whether an attachment must be retained during D14 sweep or D06 cleanup.
     ///
     /// - Surviving owner-level references (live todos, live non-revoked D27
@@ -206,15 +186,17 @@ impl PgWrite {
         .await
         .map_err(db_error)
     }
+}
 
+impl PgWrite {
     /// Stop all open tasks, queued inputs, leases, approvals, jobs, routines and
     /// group lead responsibilities for `bot` before archiving or retiring it.
-    /// Respects lock order: workflow -> bots (already held) -> inbox.
+    /// Respects lock order: bots (already held) -> inbox.
     async fn stop_bot_work(&mut self, bot: &str, reason: &str, at: i64) -> Result<()> {
-        self.lock_workflow().await?;
         self.lock_inbox(bot).await?;
         let wid = self.context().wid();
 
+        self.invalidate_runtime();
         // 1. Cancel pending topic inputs and open tasks (including delegated children).
         sqlx::query(
             "UPDATE app.agent_topic_inputs SET status='cancelled'
@@ -541,7 +523,6 @@ impl PgWrite {
         let at = now();
         let wid = self.context().wid();
         if let Some(fresh) = replacement {
-            self.lock_workflow().await?;
             // Preserve enabled routines & pending unstarted occurrences before `stop_bot_work`
             // disables the retiring bot's routines and cancels its remaining occurrences.
             let old_routines: Vec<String> = sqlx::query_scalar(
@@ -1007,7 +988,6 @@ pub struct DomainCleaner(pub CleanupOwner);
 impl Cleaner<PgWrite> for DomainCleaner {
     fn clean<'a>(&'a self, tx: &'a mut PgWrite, page: Cleanup<'a>) -> Pending<'a, Page> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let wid = tx.context().wid();
             let bot = page.bot;
             let at = now();
@@ -1557,6 +1537,7 @@ async fn clean_d08_page(
 ) -> Result<Option<String>> {
     const LIMIT: i64 = 24;
     if cursor.is_empty() {
+        tx.invalidate_runtime();
         // Ensure no open task or lease survives before scrubbing payloads.
         sqlx::query(
             "UPDATE app.tasks SET status='cancelled', ended_at=$3, result_summary=NULL

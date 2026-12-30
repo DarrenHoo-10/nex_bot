@@ -29,7 +29,11 @@ fn verdict(a: &V, parsed: &[V]) -> bool {
     }
 }
 impl PgWrite {
-    pub(super) async fn team_report(&mut self, c: &Command<'_>) -> Result<V> {
+    pub(super) async fn team_report(
+        &mut self,
+        c: &Command<'_>,
+        target: &mut Option<String>,
+    ) -> Result<V> {
         let a = c.args();
         let run = c.run_id();
         let worker = s(&c.worker, "id");
@@ -55,7 +59,11 @@ impl PgWrite {
         if assign.is_empty() {
             return Ok(fail("没有找到待汇报的指派"));
         }
-        if (!gate.is_null() || a.get("assignmentId").is_some()) && a["assignmentId"] != assign
+        // Older workers may omit assignmentId. A report that lost a CAS
+        // must not settle a follow-up opened while it was retrying.
+        let original = target.get_or_insert_with(|| assign.to_owned());
+        if original.as_str() != assign
+            || (!gate.is_null() || a.get("assignmentId").is_some()) && a["assignmentId"] != assign
             || a.get("round").is_some_and(|n| *n != gate["round"])
         {
             return Ok(fail(
@@ -165,6 +173,7 @@ impl PgWrite {
         let mut result = compact(
             json!({"outcome":outcome,"brief":brief,"summary":brief,"findingCounts":counts,"body":text,"files":files,"findings":found,"verdict":reviewer.then_some(&a["verdict"]),"callRequestId":c.request}),
         );
+        self.team_apply_run(&c.run, c.now, false).await?;
         exec!(
             self,
             "UPDATE app.cli_team_tasks SET status=$2,result=$3,updated_at=$4 WHERE wid=app.current_wid() AND id=$1",
@@ -238,9 +247,11 @@ impl PgWrite {
                     self.team_close_decision(&gate, c.now, false).await?;
                 }
                 let decision_id = decide.then(|| if pending { id() } else { assign.to_owned() });
-                exec!(
+                // Human input changes the gate independently of the run. A
+                // stale pass must roll back the dispatch and recompute recheck.
+                if exec!(
                     self,
-                    "UPDATE app.cli_team_reviews SET phase=$2,action=$3,round=round+$4,decision_id=$5,decision_kind=$6,decision_reason=$7,pending_phase=NULL,decision_version_json=NULL,stalled_at=NULL,updated_at=$8 WHERE wid=app.current_wid() AND implementer=$1",
+                    "UPDATE app.cli_team_reviews g SET phase=$2,action=$3,round=round+$4,decision_id=$5,decision_kind=$6,decision_reason=$7,pending_phase=NULL,decision_version_json=NULL,stalled_at=NULL,updated_at=$8 WHERE wid=app.current_wid() AND implementer=$1 AND to_jsonb(g)=$9",
                     s(&gate, "implementer"),
                     phase,
                     action,
@@ -254,8 +265,12 @@ impl PgWrite {
                     } else {
                         None
                     },
-                    c.now
-                );
+                    c.now,
+                    &gate
+                ) != 1
+                {
+                    return Err(CoreError::Conflict);
+                }
             }
             if decide {
                 let fresh = self.team_gate(worker).await?;

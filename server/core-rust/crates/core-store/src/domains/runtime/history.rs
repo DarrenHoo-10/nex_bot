@@ -213,9 +213,7 @@ impl PgRead {
         Ok(inputs)
     }
     pub async fn run_alive(&mut self, run: &Run) -> Result<bool> {
-        let valid:bool=val!(self,"SELECT EXISTS(SELECT FROM app.run_lease l WHERE run_id=$1 AND generation=$2
-            AND (task_id IS NULL OR EXISTS (SELECT FROM app.tasks t WHERE t.id=l.task_id AND t.status='running' AND t.run_generation=l.generation)))",&run.id,run.generation);
-        Ok(valid)
+        Ok(self.run_through(run, None, true).await?.is_some())
     }
 
     /// Read the complete structural history and hydrate only the visible
@@ -349,6 +347,9 @@ impl PgWrite {
             };
         }
         ports.sanitize(self, run, snapshot).await?;
+        if let Some(task) = &run.task {
+            self.advance_execution(task, run.generation).await?;
+        }
         let cp = &snapshot.checkpoint;
         let through = number(cp.through)?;
         if cp.conversation_id != run.conversation
@@ -360,7 +361,7 @@ impl PgWrite {
         let (mut parent, epoch, branch, mut keep): (String, i64, String, i64) = get!(
             self,
             "SELECT branch_head,privacy_epoch,branch_id,first_kept FROM app.session_checkpoint
-          WHERE conversation_id=$1 AND through=$2 FOR UPDATE",
+          WHERE conversation_id=$1 AND through=$2",
             &run.conversation,
             current
         )
@@ -495,13 +496,23 @@ impl PgWrite {
             runtime_entry_id=d.input_id,applied_at=coalesce(applied_at,$3),consumed_at=CASE WHEN d.input_id=ANY($2) THEN $3 END
             FROM app.conversation_inputs i WHERE i.id=d.input_id AND d.input_id=ANY($1) AND i.task_id=$4 AND d.status IN ('pending','applied')",
             &snapshot.applied_input_ids,&snapshot.consumed_input_ids,now(),&run.task);
-        exec!(
+        if exec!(
             self,
-            "UPDATE app.run_lease SET through=$1,checkpoint_id=$2 WHERE run_id=$3",
+            "UPDATE app.run_lease l SET through=$1,checkpoint_id=$2
+            WHERE run_id=$3 AND generation=$4 AND through=$5 AND owner_epoch=$6 AND deadline_ms>$7
+              AND (task_id IS NULL OR EXISTS(SELECT FROM app.tasks t WHERE t.id=l.task_id
+                AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL))",
             through,
             key,
-            &run.id
-        );
+            &run.id,
+            run.generation,
+            current,
+            number(self.fence().epoch())?,
+            now()
+        ) != 1
+        {
+            return Err(CoreError::StaleFence);
+        }
         exec!(
             self,
             "INSERT INTO app.runtime_receipt VALUES(app.current_wid(),$1,$2,$3,$4,'checkpoint')",

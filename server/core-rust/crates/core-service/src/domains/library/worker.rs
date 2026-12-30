@@ -118,7 +118,7 @@ async fn process_ticket(
     drop(tx);
     let Some(source) = source else {
         let mut tx = state.store()?.write(ctx, fence).await?;
-        tx.library_lock().await?;
+        tx.ensure_library_settings().await?;
         let inv = tx.library_index_view(&*svc.memory, t).await?;
         if inv.is_none() {
             tx.library_finish_index(t, None, &[], &[], now(state)?)
@@ -131,7 +131,7 @@ async fn process_ticket(
     // catalog before the first external call, even if the provider is down.
     if let Some((book, page)) = source.document {
         let mut writer = state.store()?.write(ctx, fence).await?;
-        writer.library_lock().await?;
+        writer.ensure_library_settings().await?;
         if !writer.library_current_locked(t).await? {
             return Ok(());
         }
@@ -151,7 +151,7 @@ async fn process_ticket(
         .await?;
     if before.is_empty() {
         let mut tx = store.write(ctx, fence).await?;
-        tx.library_lock().await?;
+        tx.ensure_library_settings().await?;
         tx.library_finish_index(t, None, &[], &[], now(state)?)
             .await?;
         tx.commit().await?;
@@ -474,7 +474,7 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
     let prior = read.library_dependency_versions(&keys).await?;
     drop(read);
     let mut tx = store.write(&r.context, &r.fence).await?;
-    tx.library_lock().await?;
+    tx.ensure_library_settings().await?;
     if tx.library_job_revision().await? != revision || !tx.library_idle().await? {
         return Ok(None);
     }
@@ -497,11 +497,13 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
     let split = chapters.partition_point(|c| c.id <= after);
     chapters.rotate_left(split);
     let mut last = after.as_str();
+    let mut used_keys: HashSet<String> = HashSet::new();
     for c in chapters {
         if r.stop.is_cancelled() || tx.batch_full() {
             break;
         }
-        if inputs[&c.id]
+        let chapter_keys = &inputs[&c.id];
+        if chapter_keys
             .iter()
             .any(|key| prior.get(key) != versions.get(key))
         {
@@ -521,7 +523,16 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
         }
         tx.begin_item().await?;
         let result: Result<bool> = async {
-            let Some((n, ticket)) = tx.library_draft(c, bot, at).await? else {
+            if !tx
+                .library_compose_sources_live(chapter_keys, &prior)
+                .await?
+            {
+                return Ok(false);
+            }
+            let Some((n, ticket)) = tx
+                .library_draft_guarded(c, bot, at, inv.settings_version, revision.1)
+                .await?
+            else {
                 return Ok(false);
             };
             let stamp = json!([
@@ -534,27 +545,57 @@ async fn compose(r: Run) -> Result<Option<Instant>> {
             ]);
             if let Some(value) =
                 draft_step(&mut tx, &svc, &w, c, &stamp, (ticket, at), &mut model_busy).await?
+                && !tx
+                    .library_apply_edition(
+                        c,
+                        n,
+                        ticket,
+                        value,
+                        at,
+                        Some((inv.settings_version, revision.1)),
+                    )
+                    .await?
             {
-                tx.library_edition(c, n, ticket, value, at).await?;
+                return Err(CoreError::Conflict);
             }
             Ok(true)
         }
         .await;
         match tx.end_item(result).await? {
-            Ok(attempted) => *count += usize::from(attempted),
+            Ok(attempted) => {
+                if attempted {
+                    *count += 1;
+                    used_keys.extend(chapter_keys.iter().cloned());
+                }
+            }
             // The unclaimed ticket and any provisional changes roll back.
             // Resume at this chapter on the next turn.
             Err(CoreError::RateLimited) => break,
+            Err(CoreError::Conflict) => return Ok(None),
             Err(CoreError::Busy | CoreError::Timeout) => {}
             Err(error) => return Err(error),
         }
         last = &c.id;
     }
     if last != after {
-        tx.library_batch_mark(&lane, last, 0).await?;
+        tx.library_batch_mark(&lane, &after, last, 0).await?;
     }
-    tx.commit().await?;
-    Ok(None)
+    if used_keys.is_empty() && last == after {
+        return Ok(None);
+    }
+    let used = used_keys.into_iter().collect::<Vec<_>>();
+    let final_live = svc.memory.catalog(&mut tx).await?;
+    if !same_owner(&inv.source, &final_live)
+        || !tx
+            .library_verify_compose(inv.settings_version, revision, &used, &prior)
+            .await?
+    {
+        return Ok(None);
+    }
+    match tx.commit().await {
+        Ok(_) | Err(CoreError::Conflict) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// New delivery and lookup are separate operations. Request data is never
@@ -674,7 +715,7 @@ async fn matters_pass(
     }
     let at = now(&r.state)?;
     let mut tx = store.write(&r.context, &r.fence).await?;
-    tx.library_lock().await?;
+    tx.ensure_library_settings().await?;
     let live = svc.memory.catalog(&mut tx).await?;
     if !live.enabled {
         tx.library_discard_prepared().await?;

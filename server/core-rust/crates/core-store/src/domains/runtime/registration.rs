@@ -46,7 +46,6 @@ impl PgWrite {
         result: &Dispatch,
         mask: &dyn ToolResultMask<PgWrite>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         if attempt.kind != TOOLS
             || attempt.payload_ref != op.call_id
             || matches!(result, Dispatch::Delivered(value) if value.call_id!=op.call_id)
@@ -76,7 +75,8 @@ impl PgWrite {
             )
         };
         if let Some((run, through, digest)) = self.check_tool_receipt(attempt, op, digest).await? {
-            self.write_tool_outcome(attempt, op, result, mask).await?;
+            self.write_tool_outcome(attempt, op, &run, result, mask)
+                .await?;
             self.save_tool_receipt(attempt, &run, through, &digest, ReceiptSource::Worker)
                 .await?;
         }
@@ -91,24 +91,23 @@ impl PgWrite {
     ) -> Result<Option<(String, i64, String)>> {
         // An explicit NotExecuted may have returned the outbox to ready
         // and cleared its attempt. In that state allow only a proven replay.
-        let (run,sending,device_settled): (String,bool,bool)=get!(self,"SELECT c.delivery_run,o.state='sending',
+        // Read the proof and its ledger state from one snapshot. A concurrent
+        // device settlement must not look like a mismatched worker replay.
+        type Saved = (String, bool, bool, Option<String>, Option<bool>);
+        let (run,sending,device_settled,saved,from_device): Saved=get!(self,"SELECT c.delivery_run,o.state='sending',
           c.target_kind='device' AND c.status IN ('succeeded','failed') AND o.state='sent'
-            AND o.receipt_ref IS NOT DISTINCT FROM c.id AND c.version-1=$10 AND c.arguments_json::jsonb=$11
+            AND o.receipt_ref IS NOT DISTINCT FROM c.id AND c.version-1=$10 AND c.arguments_json::jsonb=$11,
+          r.digest,r.device_receipt
           FROM app.tool_calls c JOIN app.outbox o ON o.effect_key=c.effect_key
+          LEFT JOIN app.runtime_receipt r ON r.run_id=c.delivery_run AND r.kind='tool' AND r.request_id=$12
           WHERE c.id=$1 AND c.task_id=$2 AND c.argument_hash=$3 AND c.tool_name=$4 AND c.target_id=$5
             AND o.effect_key=$6 AND o.kind=$7 AND o.payload_ref=c.id AND c.delivery_run IS NOT NULL
-            AND ((o.attempt_id=$8 AND o.claim_epoch=$9) OR (o.state='ready' AND o.attempt_id IS NULL))
-          FOR UPDATE OF c,o",&op.call_id,&op.task,&op.hash,&op.action,&op.target,attempt.key.as_str(),TOOLS,
-          attempt.attempt_id,number(self.fence().epoch())?,op.version,json!(op.args)).ok_or(CoreError::StaleFence)?;
-        let request = attempt.attempt_id.to_string();
-        let prior: Option<(String, bool)> = get!(
-            self,
-            "SELECT digest,device_receipt FROM app.runtime_receipt
-            WHERE run_id=$1 AND kind='tool' AND request_id=$2",
-            &run,
-            &request
-        );
-        if let Some((saved, from_device)) = prior {
+            AND ((o.attempt_id=$8 AND o.claim_epoch=$9) OR (o.state='ready' AND o.attempt_id IS NULL))",
+          &op.call_id,&op.task,&op.hash,&op.action,&op.target,attempt.key.as_str(),TOOLS,
+          attempt.attempt_id,number(self.fence().epoch())?,op.version,json!(op.args),attempt.attempt_id.to_string())
+          .ok_or(CoreError::StaleFence)?;
+        if let Some(saved) = saved {
+            let from_device = from_device.ok_or(CoreError::Internal)?;
             // D04 has already persisted and acknowledged this attempt. The
             // worker's later transport outcome (including timeout) adds no fact.
             if from_device && device_settled {
@@ -128,12 +127,16 @@ impl PgWrite {
             "SELECT l.through FROM app.tool_calls c JOIN app.tasks t ON t.id=c.task_id
             JOIN app.run_lease l ON l.task_id=t.id AND l.generation=t.run_generation
             WHERE c.id=$1 AND c.version=$2 AND c.status='executing' AND t.status='running'
-            AND l.owner_epoch=$3 AND l.run_id=$4 AND c.arguments_json::jsonb=$5 FOR UPDATE OF t,l",
+            AND l.owner_epoch=$3 AND l.run_id=$4 AND c.arguments_json::jsonb=$5
+            AND c.delivery_run=l.run_id AND c.retention_stage=0 AND t.ended_at IS NULL
+            AND l.deadline_ms>$6 AND l.conversation_id=c.conversation_id AND l.runtime_id=c.runtime_session_id
+            AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=c.task_id)",
             &op.call_id,
             op.version,
             number(self.fence().epoch())?,
             &run,
-            json!(op.args)
+            json!(op.args),
+            now()
         )
         .ok_or(CoreError::StaleFence)?;
         Ok(Some((run, through, digest())))
@@ -164,6 +167,7 @@ impl PgWrite {
             digest,
             source == ReceiptSource::Device
         );
+        self.notify_on_commit("runtime.result");
         Ok(())
     }
 

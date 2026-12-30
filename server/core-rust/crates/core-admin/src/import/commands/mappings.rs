@@ -138,6 +138,7 @@ const REQUIRED_TARGETS: &[(&str, &str)] = &[
     ("D02", "control.user_sessions"),
     ("D02", "control.identity_secrets"),
     ("D02", "app.users"),
+    ("D07", "app.message"),
     ("D08", "app.runtime_sessions"),
     ("D16", "app.secrets"),
     ("D18", "control.shared_feishu_apps"),
@@ -174,6 +175,8 @@ const REQUIRED_TARGETS: &[(&str, &str)] = &[
     ("D27", "app.memory_content"),
     ("D27", "app.workspace_memories"),
     ("D27", "app.assistant_memories"),
+    ("D27", "app.assistant_memory_versions"),
+    ("D27", "app.conversation_episodes"),
     ("D27", "app.memory_vectors"),
 ];
 

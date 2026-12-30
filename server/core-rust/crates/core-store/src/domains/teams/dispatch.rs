@@ -201,6 +201,20 @@ impl PgWrite {
         }
         devices(c)
     }
+    // A failed seat in an open review is still reserved. When reviving
+    // exclude that worker so resuming it never consumes two seats.
+    pub(super) async fn team_occupancy(
+        &mut self,
+        run: &str,
+        except: Option<&str>,
+    ) -> Result<(i64, i64)> {
+        sqlx::query_as("SELECT count(*) FILTER(WHERE w.status NOT IN ('failed','stopped') OR EXISTS(
+                SELECT FROM app.cli_team_reviews g WHERE (g.wid,g.run_id)=(w.wid,w.run_id)
+                  AND w.id IN (g.implementer,g.reviewer) AND g.phase NOT IN ('accepted','failed','cancelled'))),
+                count(*) FILTER(WHERE w.status='failed')
+             FROM app.cli_team_workers w WHERE w.wid=app.current_wid() AND w.run_id=$1 AND w.id IS DISTINCT FROM $2")
+            .bind(run).bind(except).fetch_one(self.connection()).await.map_err(db_error)
+    }
     pub(super) async fn team_reserve_worker(
         &mut self,
         run: &str,
@@ -367,18 +381,23 @@ impl PgWrite {
             }
         }
         let max = limits["maxWorkers"].as_i64().unwrap_or(5).clamp(1, 20);
-        let (occupied,failed):(i64,i64)=sqlx::query_as("SELECT count(*) FILTER(WHERE w.status NOT IN ('failed','stopped') OR EXISTS(SELECT FROM app.cli_team_reviews g WHERE (g.wid,g.run_id)=(w.wid,w.run_id) AND w.id IN(g.implementer,g.reviewer) AND g.phase NOT IN ('accepted','failed','cancelled'))),count(*) FILTER(WHERE w.status='failed') FROM app.cli_team_workers w WHERE w.wid=app.current_wid() AND w.run_id=$1").bind(c.run_id()).fetch_one(self.connection()).await.map_err(db_error)?;
+        let (occupied, failed) = self.team_occupancy(c.run_id(), None).await?;
         if let Some(err) = limit_error(max, occupied, review.is_some()) {
             if c.run.is_null() {
                 return Ok(fail("自动审查需要两个工人名额（实现者和审查者各一个）"));
             }
-            exec!(
+            if exec!(
                 self,
-                "UPDATE app.cli_team_runs SET limit_hit=$2,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",
+                "UPDATE app.cli_team_runs SET limit_hit=$2,updated_at=$3
+                 WHERE wid=app.current_wid() AND id=$1 AND xmin::text=$4 AND status='active'",
                 c.run_id(),
                 &err,
-                c.now
-            );
+                c.now,
+                s(&c.run, "_version")
+            ) != 1
+            {
+                return Err(CoreError::Conflict);
+            }
             return Ok(fail(format!(
                 "{err}。可用 `nex stop <工人>` 释放已完成工人的名额，或用 `nex send <工人>` 复用已有工人。"
             )));
@@ -426,6 +445,9 @@ impl PgWrite {
             );
             r
         } else {
+            // Invalidate a stale count (including a two-seat review) before
+            // allocating the next engine name or writing any worker rows.
+            self.team_apply_run(&c.run, c.now, true).await?;
             c.run_id().to_owned()
         };
         let permissions = match s(a, "permissions") { "readonly" | "ask" | "plan" | "auto" | "default" => s(a, "permissions"), _ => "full" };
@@ -474,12 +496,6 @@ impl PgWrite {
                 c.now
             );
         }
-        exec!(
-            self,
-            "UPDATE app.cli_team_runs SET limit_hit=NULL,updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
-            &run,
-            c.now
-        );
         let mut data = compact(
             json!({"runId":run,"taskId":task,"worker":name,"deviceId":device,"dispatchId":bot}),
         );

@@ -123,7 +123,6 @@ impl PgWrite {
         previous: Option<&str>,
         c: &WorkspaceCipher,
     ) -> Result<TranslationPart> {
-        self.lock_workflow().await?;
         let row: Option<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT state,request_id,result FROM app.cli_translation_parts
             WHERE wid=app.current_wid() AND session_key=$1 AND part_key=$2 FOR UPDATE",
@@ -206,7 +205,6 @@ impl PgWrite {
         answer: Option<&Value>,
         c: &WorkspaceCipher,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let changed=sqlx::query("UPDATE app.cli_translation_parts SET state=$4,result=$5 WHERE wid=app.current_wid() AND session_key=$1 AND part_key=$2 AND request_id=$3 AND state='running'")
             .bind(&t.key).bind(key).bind(id).bind(if answer.is_some(){"done"}else{"failed"})
             .bind(answer.map(|v|c.encrypt_json(v)).transpose()?).execute(self.connection()).await.map_err(db_error)?;

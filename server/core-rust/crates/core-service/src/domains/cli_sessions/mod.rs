@@ -27,6 +27,7 @@ macro_rules! retry_busy {
 mod lifecycle;
 mod link;
 mod nex;
+mod overview;
 mod pi_time;
 mod queries;
 mod recovery;
@@ -165,6 +166,10 @@ struct Inner {
     test_frames: OnceLock<mpsc::Sender<(String, Uuid, Value)>>,
     #[cfg(test)]
     lose_approval_ack: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_overview_rebuild: std::sync::atomic::AtomicBool,
+    overview: overview::OverviewState,
+    sync: OnceLock<Weak<crate::domains::sync_push::Sync>>,
     cards: nex::Cards,
     vault_cli: tokio::sync::Mutex<VaultCliSync>,
     nex_scope: nex::Scope,
@@ -265,6 +270,10 @@ impl Hub {
             test_frames: OnceLock::new(),
             #[cfg(test)]
             lose_approval_ack: Default::default(),
+            #[cfg(test)]
+            fail_overview_rebuild: Default::default(),
+            overview: Default::default(),
+            sync: OnceLock::new(),
             cards: Mutex::default(),
             vault_cli: tokio::sync::Mutex::default(),
             nex_scope: OnceLock::new(),
@@ -492,7 +501,12 @@ impl Hub {
             }
         }
         if dirty_keys.is_empty() && resolved_events.is_empty() {
+            let sync_overview = self.overview_vault_differs(&current_map);
             state.pending = current_map;
+            drop(tx);
+            if sync_overview {
+                self.sync_vault_overview_on_change().await;
+            }
             return Ok(());
         }
         let mut key_requests = Vec::with_capacity(dirty_keys.len());
@@ -500,10 +514,6 @@ impl Hub {
             let rows = tx.cli_requests(Some(key), &self.0.cipher).await?;
             key_requests.push((key.clone(), rows));
         }
-        let summary = match self.overview_devices() {
-            Ok((online, archived)) => tx.cli_overview(&online, &archived).await.ok(),
-            Err(_) => None,
-        };
         drop(tx);
         state.pending = current_map;
         for (_, id, _) in &resolved_events {
@@ -515,9 +525,7 @@ impl Hub {
         for (key, requests) in key_requests {
             self.emit(json!({"type":"requests","key":key,"requests":requests}));
         }
-        if let Some(overview) = summary {
-            self.emit(Self::summary_frame(overview));
-        }
+        self.publish_vault_overview_summary().await;
         Ok(())
     }
     fn frame(&self, d: &str, socket: Uuid, v: Value) -> Result<()> {
@@ -547,13 +555,6 @@ impl Hub {
         self.check(ctx)?;
         let fence = ctx.claim(&self.0.store, call).await?;
         self.0.store.write(ctx, &fence).await
-    }
-    // Queue, operation and workbench writers serialize before any row lock.
-    // Transcript batches pin their socket and session independently.
-    async fn write_workflow(&self, ctx: &WorkspaceContext, call: &Call) -> Result<PgWrite> {
-        let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
-        Ok(tx)
     }
     async fn sessions(&self, ctx: &WorkspaceContext, key: Option<&str>) -> Result<Vec<Value>> {
         let mut list = self.0.store.read(ctx).await?.cli_list(key).await?;
@@ -609,7 +610,8 @@ impl Hub {
             let links = self.links()?;
             links.get(device).and_then(|l| {
                 let live = l.sessions.get(key);
-                let has_send_via = live.is_some_and(|s| s.get("sendVia").is_some_and(|v| !v.is_null()));
+                let has_send_via =
+                    live.is_some_and(|s| s.get("sendVia").is_some_and(|v| !v.is_null()));
                 let writer_unknown = live.is_some_and(|s| s["writerUnknown"] == true);
                 launch::is_agy_desktop_takeover(human, &meta, has_send_via, writer_unknown, "send")
                     .then(|| (l.socket, l.cap.clone()))
@@ -676,6 +678,7 @@ impl Hub {
         let call = call.clone();
         tokio::spawn(async move {
             let id = op.id.clone();
+            let op_name = op.op.clone();
             tx.commit().await?;
             let result = async {
                 call.check()?;
@@ -702,7 +705,6 @@ impl Hub {
                 let unknown = error == CoreError::UnknownEffect;
                 retry_busy!(async {
                     let mut tx = h.write(&h.0.job, &h.call()).await?;
-                    tx.lock_workflow().await?;
                     if unknown {
                         tx.cli_write_unknown(&id, socket).await?;
                     } else {
@@ -711,6 +713,10 @@ impl Hub {
                     tx.commit().await
                 })
                 .map_err(|e| if unknown { CoreError::UnknownEffect } else { e })?;
+                if !unknown && matches!(op_name.as_str(), "answer" | "send") {
+                    h.overview_mark_requests_dirty();
+                    h.sync_overview_best_effort(&h.0.job).await;
+                }
                 h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 return Err(error);
             }
@@ -810,7 +816,6 @@ impl Hub {
         }
         let timeout = timeout_ms(op);
         let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         if matches!(op, "send" | "steer")
             && matches!(ctx.principal(), Principal::Job(_))
             && tx.cli_paused().await?
@@ -991,7 +996,6 @@ impl Hub {
             body["recoverTerminal"] = id
         }
         let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         if !human && tx.cli_paused().await? {
             return Err(err(CliErrorCode::Paused));
         }
@@ -1183,7 +1187,7 @@ impl Hub {
                     .map(str::to_owned),
             )
         };
-        let mut tx = self.write_workflow(&self.0.job, &self.call()).await?;
+        let mut tx = self.write(&self.0.job, &self.call()).await?;
         if let Some(mut op) = tx
             .cli_claim(key, socket, via.as_deref(), &self.0.cipher)
             .await?
@@ -1304,7 +1308,9 @@ macro_rules! worker {
             wake_topics: &[],
             run: |run| {
                 Box::pin(async move {
-                    run.state.service::<Hub>()?.tick($kind, &run).await?;
+                    let h = run.state.service::<Hub>()?;
+                    h.bind_sync_from_state(&run.state);
+                    h.tick($kind, &run).await?;
                     Ok(None)
                 })
             },
@@ -1360,26 +1366,37 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let h = run.state.service::<Hub>()?;
+                h.bind_sync_from_state(&run.state);
+                let mut expired_cli = Vec::new();
+                let mut had_vault_expired = false;
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    tx.lock_workflow().await?;
                     let expired = tx.cli_expire().await?;
                     let more = expired.len() == 100;
                     let had_cli_expired = !expired.is_empty();
                     if let Some(hooks) = h.0.teams.get() {
-                        for (key, id) in expired {
-                            hooks.team_request_closed(&mut tx, &key, &id).await?;
+                        for (key, id) in &expired {
+                            hooks.team_request_closed(&mut tx, key, id).await?;
                         }
                     }
                     let (vault_expired, more_vault) = tx.vault_expire_cli().await?;
                     if had_cli_expired || vault_expired > 0 {
                         tx.commit().await?;
+                        expired_cli.extend(expired);
+                        had_vault_expired |= vault_expired > 0;
                     } else {
                         drop(tx);
                     }
                     if !more && !more_vault {
                         break;
                     }
+                }
+                if !expired_cli.is_empty() {
+                    h.overview_remove_cli_requests(&expired_cli).await;
+                }
+                if had_vault_expired {
+                    h.overview_mark_vault_dirty();
+                    h.sync_overview_best_effort(&run.context).await;
                 }
                 h.sync_vault_cli_requests().await?;
                 Ok(None)
@@ -1395,16 +1412,15 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let h = run.state.service::<Hub>()?;
+                h.bind_sync_from_state(&run.state);
                 let restart = matches!(run.phase, jobs::Phase::Recover);
                 if restart {
                     let mut recovery = run.state.store()?.write(&run.context, &run.fence).await?;
-                    recovery.lock_workflow().await?;
                     recovery.cli_end_producer(None, h.0.boot_ms).await?;
                     recovery.commit().await?;
                     let mut cursor = String::new();
                     loop {
                         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                        tx.lock_workflow().await?;
                         let next = tx.cli_boot_page(&cursor, &h.0.cipher).await?;
                         tx.commit().await?;
                         let Some(after) = next else { break };
@@ -1413,7 +1429,6 @@ pub const JOBS: &[jobs::Job] = &[
                 }
                 loop {
                     let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                    tx.lock_workflow().await?;
                     let more = tx.cli_recover(restart, &h.0.cipher).await?;
                     let more = if restart {
                         tx.cli_reap_nex_cards(h.0.boot_ms).await? || more
@@ -1430,7 +1445,6 @@ pub const JOBS: &[jobs::Job] = &[
                     let mut cursor = String::new();
                     loop {
                         let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                        tx.lock_workflow().await?;
                         let next = tx.cli_restore_launches(&cursor, &h.0.cipher).await?;
                         tx.commit().await?;
                         let Some(after) = next else { break };
@@ -1438,13 +1452,8 @@ pub const JOBS: &[jobs::Job] = &[
                     }
                 }
                 h.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
-                let (devices, archived) = h.overview_devices()?;
-                let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                let changed = tx.cli_update_overview(&devices, &archived).await?;
-                tx.commit().await?;
-                if let Some(value) = changed {
-                    h.emit(Hub::summary_frame(value));
-                }
+                h.sync_overview_tick(&run.context, restart).await?;
+                let (devices, _) = h.overview_devices()?;
                 if !devices.is_empty() {
                     h.cleanup_abandoned(&devices).await?;
                 }

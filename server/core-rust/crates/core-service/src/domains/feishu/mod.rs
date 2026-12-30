@@ -32,6 +32,7 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
+mod images;
 mod media;
 mod tools;
 mod worker;
@@ -227,6 +228,11 @@ async fn read(
     if matches!(path(&uri), "accounts" | "subscriptions") {
         return Ok(ok(json!([])));
     }
+    if path(&uri) == "stickers/image" {
+        let (bytes, mime) = images::read(&state, &ctx, text(&json!(q.id), 100)?).await?;
+        cfg.auth.recheck(&ctx, &call).await?;
+        return image_response(bytes, mime, "private, max-age=31536000, immutable");
+    }
     let mut t = state.store()?.read(&ctx).await?;
     let configured = cfg.channels.configured();
     Ok(ok(match path(&uri) {
@@ -260,10 +266,6 @@ async fn read(
         "jev/defaults" => t.feishu_defaults(configured).await?,
         "jev/decisions" => t.feishu_decisions(&q).await?,
         "stickers" => json!({"stickers":t.feishu_stickers(None).await?}),
-        "stickers/image" => {
-            let (bytes, mime) = t.feishu_image(text(&json!(q.id), 100)?).await?;
-            return image_response(bytes, mime, "private, max-age=31536000, immutable");
-        }
         _ => return Err(CoreError::NotFound.into()),
     }))
 }
@@ -282,6 +284,29 @@ async fn write(
     if action == "subscriptions" || action.starts_with("accounts/") {
         return Err(CoreError::Forbidden.into());
     }
+    if matches!(action, "stickers/create" | "stickers/import") {
+        let batch = action == "stickers/import";
+        let prepared = tokio::task::spawn_blocking(move || images::prepare(v, batch))
+            .await
+            .map_err(|_| CoreError::Internal)??;
+        cfg.auth.recheck(&ctx, &call).await?;
+        let mut tx = store.write(&ctx, &fence).await?;
+        let mut items = vec![Value::Null; prepared.len()];
+        let mut created = 0;
+        for (index, input) in prepared {
+            let result = tx.create_feishu_sticker(input).await?;
+            if !batch {
+                tx.commit().await?;
+                return Ok(ok(result));
+            }
+            created += usize::from(result["created"] == true);
+            items[index] = result["sticker"].clone();
+        }
+        tx.commit().await?;
+        return Ok(ok(
+            json!({"created":created,"existing":items.len()-created,"stickers":items}),
+        ));
+    }
     cfg.auth.recheck(&ctx, &call).await?;
     let mut t = store.write(&ctx, &fence).await?;
     let out = match action {
@@ -289,34 +314,6 @@ async fn write(
         "jev/defaults" => {
             t.save_feishu_defaults(&v, cfg.channels.configured())
                 .await?
-        }
-        "stickers/import" => {
-            let mut items = Vec::new();
-            let mut created = 0;
-            for item in v["items"].as_array().into_iter().flatten().take(100) {
-                let mut new = item.clone();
-                if !new.is_object() {
-                    return Err(CoreError::Invalid.into());
-                }
-                for (k, alias) in [
-                    ("usageHint", "usage"),
-                    ("data", "imageBase64"),
-                    ("stickerFileKey", "fileKey"),
-                ] {
-                    if !new[k].is_string() {
-                        new[k] = item[alias].clone()
-                    }
-                }
-                if !new["appId"].is_string() {
-                    new["appId"] = v["appId"].clone()
-                }
-                let result = t.feishu_sticker("create", &new).await?;
-                if result["created"] == true {
-                    created += 1
-                }
-                items.push(result["sticker"].clone());
-            }
-            json!({"created":created,"existing":items.len()-created,"stickers":items})
         }
         op if op.starts_with("stickers/") => t.feishu_sticker(&op[9..], &v).await?,
         _ => {

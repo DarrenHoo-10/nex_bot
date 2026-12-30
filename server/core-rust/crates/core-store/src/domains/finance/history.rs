@@ -184,7 +184,6 @@ impl PgWrite {
     /// D07 calls this from remove_topic, in the same workflow transaction
     /// as the conversation tombstone. No recursive call to delete_topic.
     pub async fn finance_topic_deleted(&mut self, bot: &str, conv: &str) -> Result<()> {
-        self.lock_workflow().await?;
         if run!(
             self,
             "UPDATE app.stock_history_aliases SET deleted_at=$4 WHERE wid=$1
@@ -204,7 +203,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn finance_delete_alias(&mut self, h: &History<'_>, legacy: &str) -> Result<()> {
-        self.lock_workflow().await?;
         self.history_lock(h.key).await?;
         let alias = one!(self, ALIAS, h.key, legacy).unwrap_or_default();
         if !alias.is_null() && alias["bot_id"] != h.bot {
@@ -233,7 +231,6 @@ impl PgWrite {
         data: &Value,
         session: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let legacy = text(&data["sessionId"], 200)?;
         let client = text(&data["clientId"], 200)?;
         let content = text(&data["text"], 32000)?;
@@ -277,7 +274,6 @@ impl PgWrite {
         after: i64,
         page: &HistoryPage,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         self.finance_current(b).await?;
         if h.key != scope(b) {
             return Err(CoreError::Forbidden);

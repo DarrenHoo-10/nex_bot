@@ -243,7 +243,7 @@ async fn due_wakes_only_for_matching_commits_and_keeps_deadline() {
         tx.send(Notice {
             wid,
             topic,
-            cursor: Cursor(1),
+            cursor: (topic == "state").then_some(Cursor(1)),
         })
         .map_err(|_| ())
         .expect("notice");
@@ -252,7 +252,7 @@ async fn due_wakes_only_for_matching_commits_and_keeps_deadline() {
     tx.send(Notice {
         wid: WID,
         topic: "outbox",
-        cursor: Cursor(2),
+        cursor: None,
     })
     .map_err(|_| ())
     .expect("matched");
@@ -383,7 +383,7 @@ async fn busy_due_jobs_coalesce_wakes_without_resetting_backoff() {
         tx.send(Notice {
             wid: WID,
             topic,
-            cursor: Cursor(1),
+            cursor: (topic == "state").then_some(Cursor(1)),
         })
         .ok()
         .expect("notice");
@@ -422,10 +422,30 @@ async fn busy_due_jobs_coalesce_wakes_without_resetting_backoff() {
 
 #[test]
 fn concurrency_for_pool_size_enforces_floor_and_half_budget() {
-    assert_eq!(JobConcurrency::for_pool_size(2).semaphore().available_permits(), 4);
-    assert_eq!(JobConcurrency::for_pool_size(8).semaphore().available_permits(), 4);
-    assert_eq!(JobConcurrency::for_pool_size(20).semaphore().available_permits(), 10);
-    assert_eq!(JobConcurrency::for_pool_size(64).semaphore().available_permits(), 32);
+    assert_eq!(
+        JobConcurrency::for_pool_size(2)
+            .semaphore()
+            .available_permits(),
+        4
+    );
+    assert_eq!(
+        JobConcurrency::for_pool_size(8)
+            .semaphore()
+            .available_permits(),
+        4
+    );
+    assert_eq!(
+        JobConcurrency::for_pool_size(20)
+            .semaphore()
+            .available_permits(),
+        10
+    );
+    assert_eq!(
+        JobConcurrency::for_pool_size(64)
+            .semaphore()
+            .available_permits(),
+        32
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -459,7 +479,7 @@ async fn wake_topics_filter_ignores_state_and_wakes_on_explicit_topics() {
         let _ = tx.send(Notice {
             wid: WID,
             topic,
-            cursor: Cursor(1),
+            cursor: (topic == "state").then_some(Cursor(1)),
         });
     }
     assert!(timeout(Duration::from_secs(1), rx.recv()).await.is_err());
@@ -467,7 +487,7 @@ async fn wake_topics_filter_ignores_state_and_wakes_on_explicit_topics() {
     let _ = tx.send(Notice {
         wid: WID,
         topic: "push",
-        cursor: Cursor(2),
+        cursor: None,
     });
     let (_, woke_push) = rx.recv().await.expect("wake on push");
     assert_eq!(woke_push - start, Duration::from_secs(1));
@@ -476,7 +496,7 @@ async fn wake_topics_filter_ignores_state_and_wakes_on_explicit_topics() {
     let _ = tx.send(Notice {
         wid: WID,
         topic: "outbox",
-        cursor: Cursor(3),
+        cursor: None,
     });
     let (_, woke_outbox) = rx.recv().await.expect("wake on outbox");
     assert_eq!(woke_outbox - woke_push, Duration::from_secs(1));
@@ -529,7 +549,7 @@ async fn idle_due_job_backs_off_smoothly_and_resets_immediately_on_notice() {
     let _ = tx.send(Notice {
         wid: WID,
         topic: "idle.worker",
-        cursor: Cursor(9),
+        cursor: None,
     });
     let (_, t_woke) = rx.recv().await.expect("woke");
     assert_eq!(t_woke - t5, Duration::from_millis(500));
@@ -632,7 +652,11 @@ async fn concurrency_semaphore_bounds_parallel_ticks_and_unblocks_on_shutdown() 
 
     // First bounded job enters; long-lived job also runs without taking the 1 permit.
     let _ = rx.recv().await.expect("first bounded");
-    assert!(timeout(Duration::from_millis(150), rx.recv()).await.is_err());
+    assert!(
+        timeout(Duration::from_millis(150), rx.recv())
+            .await
+            .is_err()
+    );
     assert_eq!(gate.peak.load(Ordering::SeqCst), 1);
     assert_eq!(probe.other.load(Ordering::SeqCst), 1);
 
@@ -837,10 +861,18 @@ async fn contended_concurrency_semaphore_queues_cooperatively_without_busy_retry
 #[test]
 fn startup_stagger_spreads_jobs_within_bounds_and_skips_long_lived() {
     assert_eq!(
-        startup_stagger(WID, "feishu.private", &Schedule::LongLived(Duration::from_secs(1))),
+        startup_stagger(
+            WID,
+            "feishu.private",
+            &Schedule::LongLived(Duration::from_secs(1))
+        ),
         Duration::ZERO
     );
-    let short_every = startup_stagger(WID, "cli.queue", &Schedule::Every(Duration::from_millis(300)));
+    let short_every = startup_stagger(
+        WID,
+        "cli.queue",
+        &Schedule::Every(Duration::from_millis(300)),
+    );
     assert!(short_every < Duration::from_millis(300));
 
     let names = [
@@ -857,7 +889,10 @@ fn startup_stagger_spreads_jobs_within_bounds_and_skips_long_lived() {
     for wid in [WID, Uuid::from_u128(10), Uuid::from_u128(11)] {
         for name in names {
             let d = startup_stagger(wid, name, &Schedule::Due);
-            assert!(d < MAX_STARTUP_STAGGER, "{name} exceeded stagger cap: {d:?}");
+            assert!(
+                d < MAX_STARTUP_STAGGER,
+                "{name} exceeded stagger cap: {d:?}"
+            );
             distinct.insert(d);
         }
     }
@@ -891,10 +926,16 @@ async fn retry_jitter_and_transient_busy_log_suppression() {
 
     // Consecutive busy failures emit WARN on the 2nd attempt and throttle for LOG_INTERVAL.
     let (d2, logged2) = r1.record_failure(&job, "busy");
-    assert!(logged2, "sustained busy streak must emit WARN on 2nd failure");
+    assert!(
+        logged2,
+        "sustained busy streak must emit WARN on 2nd failure"
+    );
     assert!(d2 >= FIRST_RETRY * 2 && d2 < FIRST_RETRY * 3);
     let (d3, logged3) = r1.record_failure(&job, "busy");
-    assert!(!logged3, "subsequent busy warns must be throttled by LOG_INTERVAL");
+    assert!(
+        !logged3,
+        "subsequent busy warns must be throttled by LOG_INTERVAL"
+    );
     assert!(d3 >= FIRST_RETRY * 4 && d3 <= MAX_RETRY);
     tokio::time::advance(LOG_INTERVAL).await;
     let (_d4, logged4) = r1.record_failure(&job, "busy");

@@ -36,7 +36,6 @@ async fn approve(d: &Driver, ports: &Workspace, args: Value) {
     ));
     tx.commit().await.unwrap();
     let mut tx = d.tx().await;
-    tx.lock_workflow().await.unwrap();
     let pending = tx.pending_approvals().await.unwrap();
     assert_eq!(pending.len(), 1);
     let approval = &pending[0];
@@ -57,7 +56,6 @@ async fn approve(d: &Driver, ports: &Workspace, args: Value) {
 
 async fn claim(d: &Driver) -> (PgWrite, Attempt) {
     let mut tx = d.tx().await;
-    tx.lock_workflow().await.unwrap();
     let a = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
     tx.commit().await.unwrap();
     (d.tx().await, a)
@@ -140,7 +138,6 @@ async fn interrupted_device_has_the_consumed_effect_and_is_never_retried() {
             .unwrap();
         tx.commit().await.unwrap();
         let mut tx = d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let interrupted = tx.interrupted_device("call", &attempt.key).await.unwrap();
         assert_eq!(interrupted["outcome"], "interrupted");
         tx.recover_effects().await.unwrap();
@@ -315,7 +312,6 @@ async fn invalid_prepared_material_fails_once_before_network_io() {
             ).fetch_one(&db.admin).await.unwrap();
             assert!(terminal);
             let mut tx = d.tx().await;
-            tx.lock_workflow().await.unwrap();
             tx.recover_effects().await.unwrap();
             assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
         }).await;

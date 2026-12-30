@@ -61,7 +61,6 @@ async fn isolated_reconnect_duplicate_and_cross_workspace() {
         )
         .await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(tx.cli_connected("d", a).await, Err(CoreError::Busy));
         assert_eq!(tx.cli_connected("d", b).await, Err(CoreError::Busy));
         assert_eq!(tx.cli_link("d", a).await, Err(CoreError::Busy));
@@ -678,7 +677,6 @@ async fn hub_fork_idempotency_conflict_anchor_and_reconcile_without_duplicate() 
         assert_eq!(port.performs.load(Ordering::SeqCst), 2);
 
         let mut tx = store.write(&job, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let pending = tx
             .cli_take_task("fork", Some("user:fork:req-unk"), &cipher)
             .await
@@ -932,7 +930,6 @@ async fn hub_next_step_respects_visibility_pause_settings_native_and_never_sends
             let hub = hub.clone();
             async move {
                 let mut tx = store.write(&job, &fence).await.unwrap();
-                tx.lock_workflow().await.unwrap();
                 tx.cli_schedule("next_step", KEY, src, &json!({"endedAt": 1500}), 0, &cipher)
                     .await
                     .unwrap();
@@ -1013,7 +1010,6 @@ async fn hub_next_step_respects_visibility_pause_settings_native_and_never_sends
         );
         assert_eq!(port.performs.load(Ordering::SeqCst), 2);
         let mut tx = store.write(&job, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.cli_recheck_receipt("next_step", "ns-unk").await.unwrap();
         let pending = tx
             .cli_take_task("next_step", Some("ns-unk"), &cipher)

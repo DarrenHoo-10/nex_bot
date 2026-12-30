@@ -24,7 +24,7 @@ use std::{collections::HashMap, sync::Arc};
 pub(super) fn gateway(
     owner: Owner,
     links: Arc<Links>,
-    collector: Option<stats::Client>,
+    collector: Option<Arc<stats::Client>>,
     delivery: Arc<super::cli::Delivery>,
     workspace: &core_store::domains::runtime::bridge::Workspace,
 ) -> Gateway {
@@ -173,7 +173,7 @@ impl WakePort<PgRead> for super::cli::Delivery {
 struct LocalServices {
     owner: Owner,
     identity: Arc<DeviceIdentity>,
-    collector: Option<stats::Client>,
+    collector: Option<Arc<stats::Client>>,
 }
 
 fn refused(code: &'static str) -> CoreError {

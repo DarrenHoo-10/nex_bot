@@ -216,7 +216,7 @@ pub trait Sessions: Send + Sync {
         operation: &'a Value,
     ) -> Reply<'a>;
     /// Inline team calls must use the original DCP socket even if the
-    /// directory changes while the operation waits for its workflow lock.
+    /// directory changes while the operation waits for the database.
     fn perform_device<'a>(
         &'a self,
         ctx: &'a crate::access::WorkspaceContext,
@@ -290,7 +290,7 @@ pub struct BotScope<'a> {
     pub git_base: Option<&'a str>,
 }
 /// D07/D08/D12/D13 validate the destination and append one input in the
-/// supplied transaction. No external calls while holding workflow locks.
+/// supplied transaction. No external calls inside a transaction.
 pub type InputRef<'a> = std::pin::Pin<Box<dyn Future<Output = crate::Result<String>> + Send + 'a>>;
 pub trait BotInputs<T>: Send + Sync {
     fn groups(&self) -> &(dyn crate::domains::groups::Runtime<T> + 'static);

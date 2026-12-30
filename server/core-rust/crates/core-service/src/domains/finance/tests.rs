@@ -132,8 +132,11 @@ async fn quiesce_failure_releases_and_offline_transfer_waits_for_evidence() {
                 .is_err()
             );
         }
-        let mut writer = store.write(&ctx, &fence).await.unwrap();
-        writer.lock_workflow().await.unwrap();
+        let mut writer = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT FROM app.finance_receipts LIMIT 1 FOR UPDATE")
+            .fetch_one(&mut *writer)
+            .await
+            .unwrap();
         let pending = timeout(Duration::from_secs(2), async {
             store
                 .read(&ctx)

@@ -1,10 +1,9 @@
 use super::*;
 
 impl PgWrite {
-    /// One page per due transaction. The workflow lock is taken before the
-    /// queue row so a foreground deletion never waits behind an inverse lock.
+    /// One page per due transaction. Claim the
+    /// queue row before applying the erasure.
     pub async fn drain_erasure(&mut self) -> Result<bool> {
-        self.lock_workflow().await?;
         let next: Option<(String,)> = get!(
             self,
             "SELECT job_id FROM app.chat_erase_batch

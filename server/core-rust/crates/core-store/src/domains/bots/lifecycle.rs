@@ -109,106 +109,101 @@ pub struct Work {
     cursor: String,
     step: i16,
 }
-/// Read all three exact counts and their revision on one MVCC snapshot.
-/// A different bot or a concurrent scope mutation invalidates this result.
+/// All legacy display counts come from the same repeatable-read snapshot.
+/// A later history write does not invalidate a confirmation.
 pub struct PreviewHistory {
     bot: String,
-    revision: Option<i64>,
-    conversations: i64,
-    messages: i64,
-    todos: i64,
+    counts: Counts,
 }
 impl crate::postgres::PgRead {
     pub async fn bot_preview_history(&mut self, id: &str) -> Result<PreviewHistory> {
-        let (revision,conversations,messages,todos)=sqlx::query_as::<_,(Option<i64>,i64,i64,i64)>(
-            "SELECT (SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=app.current_wid() AND bot_id=$1),
-                    (SELECT count(*) FROM app.conversations WHERE wid=app.current_wid() AND bot_id=$1 AND status<>'deleted'),
+        let (conversations, messages, todos, routines) = sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM app.conversations WHERE wid=app.current_wid() AND bot_id=$1 AND status<>'deleted'),
                     (SELECT count(*) FROM app.message WHERE wid=app.current_wid() AND bot_id=$1 AND deleted_ms IS NULL),
-                    (SELECT count(*) FROM app.todos WHERE wid=app.current_wid() AND bot_id=$1)")
+                    (SELECT count(*) FROM app.todos WHERE wid=app.current_wid() AND bot_id=$1),
+                    (SELECT count(*) FROM app.agent_routines WHERE wid=app.current_wid() AND bot_id=$1 AND deleted_at IS NULL)")
             .bind(id).fetch_one(self.connection()).await.map_err(db_error)?;
+        let memories = self.bot_memory_ownership(id).await?.bot_private_total();
         Ok(PreviewHistory {
             bot: id.into(),
-            revision,
-            conversations,
-            messages,
-            todos,
+            counts: Counts {
+                conversations,
+                messages,
+                todos,
+                memories,
+                routines,
+            },
         })
     }
 }
-struct Snapshot {
-    scope_revision: Option<i64>,
-    revision: String,
-    memories: i64,
-    routines: i64,
-    blockers: Vec<String>,
-    stoppable: bool,
+
+// Bind the ticket to the assistant the user saw, never to its child rows.
+fn preview_target(bot: &Profile, action: &str) -> String {
+    hash(&canonical(&json!([bot.id, bot.name, bot.version, action])))
 }
+
+fn preview_insert_error(err: sqlx::Error) -> CoreError {
+    if let Some(db) = err.as_database_error()
+        && ((db.code().as_deref() == Some("23514")
+            && db.constraint().is_none()
+            && db.message() == "retired bot")
+            || (db.code().as_deref() == Some("23503")
+                && db.constraint() == Some("bot_previews_wid_bot_id_fkey")))
+    {
+        return missing();
+    }
+    db_error(err)
+}
+
 impl PgWrite {
-    async fn bot_scope(&mut self, links: &Ports, b: &Profile, action: &str) -> Result<Snapshot> {
-        if b.status != "active" {
-            return Err(missing());
-        }
-        let impact = links.inspect(self, &b.id).await?;
-        let (revision,open)=sqlx::query_as::<_,(Option<i64>,i64)>(
-            "SELECT (SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=app.current_wid() AND bot_id=$1),
-                    (SELECT count(*) FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND ended_at IS NULL)")
-            .bind(&b.id).fetch_one(self.connection()).await.map_err(db_error)?;
-        let mut scope = json!({"bot":b.id,"action":action,"target":{"name":b.name,"version":b.version,"revision":revision}});
-        if !impact.revision.is_empty() {
-            scope["related"] = json!(impact.revision)
-        }
-        let (status, objective) = if open > 0 {
-            sqlx::query_as::<_,(String,String)>("SELECT status,coalesce(to_jsonb(t)->>'objective','') FROM app.tasks t
-            WHERE wid=app.current_wid() AND bot_id=$1 AND ended_at IS NULL ORDER BY created_at,id LIMIT 1").bind(&b.id).fetch_one(self.connection()).await.map_err(db_error)?
-        } else {
-            Default::default()
-        };
-        Ok(Snapshot {
-            revision: hash(&canonical(&scope)),
-            scope_revision: revision,
-            memories: impact.memories,
-            routines: impact.routines,
-            blockers: impact.blockers(open, &status, &objective),
-            stoppable: (open > 0 || impact.pending > 0) && impact.attachments == 0,
-        })
-    }
     pub async fn preview_bot(
         &mut self,
         links: &Ports,
         access: &Access,
         action: &str,
         id: &str,
-        history: PreviewHistory,
+        history: Option<PreviewHistory>,
+        locale: &str,
     ) -> Result<Preview> {
-        self.lock_workflow().await?;
+        access.check(Action::Preview, "POST", Some(id))?;
         if !matches!(action, "delete" | "reset_memory" | "archive") {
             return Err(fail("无效操作"));
         }
         if action == "reset_memory" {
             local(access.platform.is_some())?
         }
-        let bot = self.lock_bot(id).await?;
-        let s = self.bot_scope(links, &bot, action).await?;
-        if history.bot != id || s.scope_revision != history.revision {
+        if history.as_ref().is_some_and(|h| h.bot != id) {
             return Err(changed());
         }
+        // The preview insert has the existing retirement guard. Only execution
+        // needs to exclude concurrent child writes while it checks and retires.
+        let bot = self.scoped_profile(id, false).await?;
+        if bot.status != "active" {
+            return Err(missing());
+        }
+        let impact = links.inspect(self, id).await?;
         let ticket = Uuid::new_v4().to_string();
         let boot = self.fence().owner_boot();
-        sqlx::query("INSERT INTO app.bot_previews(wid,id,bot_id,action,revision,owner_boot,expires_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6)")
-        .bind(&ticket).bind(id).bind(action).bind(&s.revision).bind(boot).bind(now()+60000).execute(self.connection()).await.map_err(db_error)?;
+        sqlx::query(
+            "INSERT INTO app.bot_previews(wid,id,bot_id,action,revision,owner_boot,expires_at)
+             VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6)",
+        )
+        .bind(&ticket)
+        .bind(id)
+        .bind(action)
+        .bind(preview_target(&bot, action))
+        .bind(boot)
+        .bind(now() + 60_000)
+        .execute(self.connection())
+        .await
+        .map_err(preview_insert_error)?;
         Ok(Preview {
             preview_id: ticket,
             name: bot.name,
-            counts: Counts {
-                conversations: history.conversations,
-                messages: history.messages,
-                todos: history.todos,
-                memories: s.memories,
-                routines: s.routines,
-            },
-            blocked: !s.blockers.is_empty(),
-            blockers: s.blockers,
-            stoppable: s.stoppable,
+            counts: history.map(|h| h.counts),
+            blocked: impact.blocked(),
+            blockers: impact.blockers(locale),
+            stoppable: impact.stoppable(),
         })
     }
     /// Old clients supply only a version. No separately committed ticket,
@@ -221,7 +216,6 @@ impl PgWrite {
         data: &Value,
         operation: &str,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let bot = self.lock_bot(id).await?;
         if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.tasks WHERE wid=app.current_wid() AND bot_id=$1 AND ended_at IS NULL)")
             .bind(id).fetch_one(self.connection()).await.map_err(db_error)?{
@@ -272,6 +266,7 @@ impl PgWrite {
         .await
     }
     async fn archive_locked(&mut self, links: &Ports, bot: &Profile) -> Result<()> {
+        self.invalidate_runtime();
         links.update(self, &bot.id, Update::Archive).await?;
         sqlx::query("UPDATE app.bots SET status='archived',version=version+1 WHERE wid=app.current_wid() AND id=$1")
             .bind(&bot.id).execute(self.connection()).await.map_err(db_error)?;
@@ -291,20 +286,40 @@ impl PgWrite {
         ticket: &str,
         archive_id: Option<&str>,
     ) -> Result<Operation> {
-        self.lock_workflow().await?;
-        if let Some((previous,owner))=sqlx::query_as::<_,(String,String)>("SELECT preview_id,bot_id FROM app.bot_lifecycle_operations WHERE wid=app.current_wid() AND id=$1")
-        .bind(request).fetch_optional(self.connection()).await.map_err(db_error)?{
-        if previous!=ticket||archive_id.is_some_and(|id|owner!=id){return Err(error(409,"操作标识已使用"))}
-        return self.bot_operation(request,links).await
-    }
         let expired = || error(409, "确认已过期，请重新打开菜单");
         let boot = self.fence().owner_boot();
-        let (id,action,revision,expires)=sqlx::query_as::<_,(String,String,String,i64)>("SELECT bot_id,action,revision,expires_at FROM app.bot_previews WHERE wid=app.current_wid() AND id=$1 AND owner_boot=$2 FOR UPDATE")
-        .bind(ticket).bind(boot).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(expired)?;
+        let preview = sqlx::query_as::<_, (String, String, String, i64)>(
+            "SELECT bot_id,action,revision,expires_at FROM app.bot_previews
+             WHERE wid=app.current_wid() AND id=$1 AND owner_boot=$2 FOR UPDATE",
+        )
+        .bind(ticket)
+        .bind(boot)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        // A concurrent confirmation can consume the ticket while we wait.
+        // Look up its durable receipt on the subsequent READ COMMITTED snapshot.
+        if let Some((previous, owner)) = sqlx::query_as::<_, (String, String)>(
+            "SELECT preview_id,bot_id FROM app.bot_lifecycle_operations
+             WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(request)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?
+        {
+            if previous != ticket || archive_id.is_some_and(|id| owner != id) {
+                return Err(error(409, "操作标识已使用"));
+            }
+            return self.bot_operation(request, links).await;
+        }
+        let (id, action, revision, expires) = preview.ok_or_else(expired)?;
         if expires <= now() {
             return Err(expired());
         }
-        if archive_id.is_some_and(|bot| action != "archive" || bot != id) {
+        if !matches!(action.as_str(), "delete" | "reset_memory" | "archive")
+            || archive_id.is_some_and(|bot| action != "archive" || bot != id)
+        {
             return Err(changed());
         }
         let bot = self.lock_bot(&id).await?;
@@ -320,8 +335,10 @@ impl PgWrite {
         if action == "reset_memory" {
             local(access.platform.is_some())?
         }
-        let current = self.bot_scope(links, &bot, &action).await?;
-        if current.revision != revision || !current.blockers.is_empty() {
+        if bot.status != "active"
+            || preview_target(&bot, &action) != revision
+            || links.inspect(self, &id).await?.blocked()
+        {
             return Err(changed());
         }
         if expires <= now() {
@@ -437,7 +454,6 @@ impl PgWrite {
         Ok(id)
     }
     pub async fn next_cleanup(&mut self) -> Result<Option<Work>> {
-        self.lock_workflow().await?;
         let row=sqlx::query_as::<_,(String,String,String,String,i16)>("SELECT id,bot_id,phase,page_cursor,cleanup_step FROM app.bot_lifecycle_operations
       WHERE wid=app.current_wid() AND phase<>'done' AND retry_at<=$1 ORDER BY retry_at,created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED")
         .bind(now()).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -453,7 +469,6 @@ impl PgWrite {
     /// blocked, let later adapters release their references, then retry
     /// from a fresh cursor. CAS protects an already committed page.
     pub async fn retry_cleanup(&mut self, w: &Work) -> Result<()> {
-        self.lock_workflow().await?;
         let phase = Phase::parse(&w.phase)?;
         let step = usize::try_from(w.step).map_err(|_| CoreError::Invalid)?;
         let (next, index) = if step + 1 < phase.owners().len() {
@@ -473,7 +488,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn clean_bot(&mut self, cleaners: &Cleaners, w: &Work) -> Result<()> {
-        self.lock_workflow().await?;
         let phase = Phase::parse(&w.phase)?;
         let retired = sqlx::query_scalar::<_, String>(
             "SELECT status FROM app.bots WHERE wid=app.current_wid() AND id=$1 FOR UPDATE",

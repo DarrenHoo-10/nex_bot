@@ -86,7 +86,7 @@ impl<M> PgTx<M> {
 }
 
 impl PgWrite {
-    /// Reserve a single-attempt translation model call under the workflow lock.
+    /// Reserve a single-attempt translation model call in the write transaction.
     /// False indicates this request id already exists and must never be sent again.
     pub async fn cli_reserve_translation_usage(
         &mut self,
@@ -95,7 +95,6 @@ impl PgWrite {
         model: &str,
         reserve: i64,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         if id.is_empty() || key.is_empty() || model.is_empty() || reserve < 1 {
             return Err(CoreError::Invalid);
         }
@@ -123,7 +122,6 @@ impl PgWrite {
         receipt: Receipt<'_>,
         zero_reserved: bool,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         if id.is_empty()
             || !matches!(
                 receipt.status,
@@ -166,7 +164,6 @@ impl PgWrite {
 
     /// Retire pre-boot running translation usage rows to `unknown` on recovery.
     pub async fn cli_recover_translation_usage(&mut self, boot_ms: i64) -> Result<u64> {
-        self.lock_workflow().await?;
         Ok(sqlx::query(
             "UPDATE app.cli_next_step_usage
              SET status='unknown', finished_at=$2
@@ -185,7 +182,6 @@ impl PgWrite {
 
     /// Move an in-flight triage usage reservation to `unknown` on uncertain transport outcome.
     pub async fn cli_mark_triage_unknown(&mut self, id: &str) -> Result<bool> {
-        self.lock_workflow().await?;
         if id.is_empty() {
             return Err(CoreError::Invalid);
         }
@@ -207,7 +203,6 @@ impl PgWrite {
 
     /// Retire pre-boot running triage usage rows to `unknown` on recovery.
     pub async fn cli_recover_triage_usage(&mut self, boot_ms: i64) -> Result<u64> {
-        self.lock_workflow().await?;
         Ok(sqlx::query(
             "UPDATE app.cli_next_step_usage
              SET status='unknown', finished_at=$2
@@ -227,7 +222,6 @@ impl PgWrite {
     /// Release a reserved next-step usage row when the outbound request was
     /// definitively never sent so daily quota is not consumed.
     pub async fn cli_cancel_unsent_next_step(&mut self, id: &str) -> Result<bool> {
-        self.lock_workflow().await?;
         if id.is_empty() {
             return Err(CoreError::Invalid);
         }
@@ -249,7 +243,6 @@ impl PgWrite {
 
     /// Move an in-flight next-step usage reservation to `unknown` on uncertain transport outcome.
     pub async fn cli_mark_next_step_unknown(&mut self, id: &str) -> Result<bool> {
-        self.lock_workflow().await?;
         if id.is_empty() {
             return Err(CoreError::Invalid);
         }
@@ -271,7 +264,6 @@ impl PgWrite {
 
     /// Retire pre-boot running next-step usage rows to `unknown` on recovery.
     pub async fn cli_recover_next_step_usage(&mut self, boot_ms: i64) -> Result<u64> {
-        self.lock_workflow().await?;
         Ok(sqlx::query(
             "UPDATE app.cli_next_step_usage
              SET status='unknown', finished_at=$2
@@ -288,19 +280,19 @@ impl PgWrite {
         .rows_affected())
     }
 
-    // A workflow lock serializes the check and reservation across workers.
-    // Both purposes have their own workspace cap. No memory usage is counted.
+    // Each purpose has an independent budget. Validate the observed revision before reserving.
     pub async fn cli_book(&mut self, t: &Task, model: &str, reserve: i64) -> Result<Booking> {
-        self.lock_workflow().await?;
         if reserve < 1 || model.is_empty() {
             return Err(CoreError::Invalid);
         }
-        let purpose = match t.kind.as_str() {
-            "summary" => "cli-session-summary",
-            "next_step" => "cli-next-step",
-            "triage" => "cli-triage",
+        use crate::postgres::capacity::Budget;
+        let (purpose, budget) = match t.kind.as_str() {
+            "summary" => ("cli-session-summary", Budget::CliSummary),
+            "next_step" => ("cli-next-step", Budget::CliNextStep),
+            "triage" => ("cli-triage", Budget::CliTriage),
             _ => return Err(CoreError::Invalid),
         };
+        let revision = budget.observe(self).await?;
         let now = now_ms();
         let (calls, used): (i64, i64) = sqlx::query_as(TOTAL)
             .bind(purpose)
@@ -313,10 +305,27 @@ impl PgWrite {
             .await
             .map_err(db_error)?;
         if t.kind == "triage" {
-            let limited:bool=sqlx::query_scalar("SELECT count(*) FILTER(WHERE status='running')>=2 OR count(*) FILTER(WHERE session_hash=$1 AND created_at>$2)>0
-                FROM app.cli_next_step_usage WHERE wid=app.current_wid() AND purpose='cli-triage' AND created_at>$3")
-                .bind(hash(&t.key)).bind(now-30000).bind(now-45000).fetch_one(self.connection()).await.map_err(db_error)?;
-            if limited || calls >= 300 || used.saturating_add(reserve) > 100000 {
+            if calls >= 300 || used.saturating_add(reserve) > 100_000 {
+                return Ok(Booking::Exhausted);
+            }
+            let recent: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+                "SELECT status,session_hash,created_at FROM app.cli_next_step_usage
+                 WHERE wid=app.current_wid() AND purpose=$1 AND created_at>$2 LIMIT 300",
+            )
+            .bind(purpose)
+            .bind(now - 45_000)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            let session = hash(&t.key);
+            let running = recent
+                .iter()
+                .filter(|(status, _, _)| status == "running")
+                .count();
+            let repeated = recent
+                .iter()
+                .any(|(_, key, at)| key.as_deref() == Some(&session) && *at > now - 30_000);
+            if running >= 2 || repeated {
                 return Ok(Booking::Exhausted);
             }
         } else if calls >= 600 || used.saturating_add(reserve) > 400_000 {
@@ -343,6 +352,7 @@ impl PgWrite {
             n.rows_affected() == 1
         };
         Ok(if fresh {
+            revision.reserve(self).await?;
             Booking::Reserved
         } else {
             Booking::Existing

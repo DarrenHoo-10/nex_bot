@@ -775,6 +775,16 @@ impl PgWrite {
             Some(model_arg.clone())
         };
 
+        // Acquire the run row lock with optimistic version check BEFORE mutating
+        // any child rows (workers, tasks, reviews, handoffs), matching the lock
+        // order of team_start, team_stop, team_cancel, and team_sweep.
+        self.team_apply_run(r, now, true).await?;
+        exec!(
+            self,
+            "UPDATE app.cli_team_runs SET next_check=0 WHERE wid=app.current_wid() AND id=$1",
+            run
+        );
+
         // Reserve replacement worker (reusing team_reserve_worker; does not check maxWorkers or paused).
         let reserve_spec = compact(json!({
             "engine": engine,
@@ -911,12 +921,6 @@ impl PgWrite {
             self.stage_handoff_stop(cipher, &req, 0, run, old_id, old_key, now)
                 .await?;
         }
-        exec!(
-            self,
-            "UPDATE app.cli_team_runs SET next_check=0,updated_at=$2,limit_hit=NULL WHERE wid=app.current_wid() AND id=$1",
-            run,
-            now
-        );
         Ok(success(
             format!("已发起交接，将由 {new_name} 接手。"),
             json!({"worker": new_name}),
@@ -938,24 +942,22 @@ impl PgWrite {
             return Ok(());
         }
         if ok {
-            if exec!(
+            let run = s(op, "runId");
+            if !run.is_empty() {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_runs SET next_check=0,updated_at=greatest(updated_at,$2) WHERE wid=app.current_wid() AND id=$1",
+                    run,
+                    now
+                );
+            }
+            exec!(
                 self,
                 "UPDATE app.cli_team_handoffs SET stop_confirmed_at=coalesce(stop_confirmed_at,$2),failure=NULL,updated_at=$2
                  WHERE wid=app.current_wid() AND request_id=$1 AND status IN ('requested','stopping')",
                 req,
                 now
-            ) > 0
-            {
-                let run = s(op, "runId");
-                if !run.is_empty() {
-                    exec!(
-                        self,
-                        "UPDATE app.cli_team_runs SET next_check=0,updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
-                        run,
-                        now
-                    );
-                }
-            }
+            );
         } else {
             let err_text = reply["error"].as_str().filter(|v| !v.is_empty());
             exec!(

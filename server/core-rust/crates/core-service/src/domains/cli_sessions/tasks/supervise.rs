@@ -153,7 +153,6 @@ impl Hub {
         call.check()?;
         let id = string(b, "id")?;
         let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         let Some((key, card)) = tx.cli_triage_card(id, &self.0.cipher).await? else {
             return Ok(None);
         };
@@ -208,14 +207,37 @@ impl Hub {
             let notify = self.0.receipts.subscribe();
             let op_id = op.id.clone();
             let timeout = op.timeout;
-            self.commit_dispatch(tx, op, socket, call).await?;
-            self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}));
+            let hub = self.clone();
+            let resolved_key = key.clone();
+            let resolved_id = id.to_owned();
+            let dispatch_call = call.clone();
+            tokio::spawn(async move {
+                let res = hub.commit_dispatch(tx, op, socket, &dispatch_call).await;
+                match &res {
+                    Ok(()) => {
+                        hub.emit(json!({"type":"request.resolved","key":resolved_key,"id":resolved_id,"by":"nexbot"}));
+                        hub.overview_remove_cli_request(&resolved_key, &resolved_id)
+                            .await;
+                        hub.publish_overview_ws_on_change();
+                    }
+                    Err(CoreError::UnknownEffect) => {
+                        hub.overview_mark_requests_dirty();
+                        hub.sync_overview_best_effort(&hub.0.job).await;
+                        hub.publish_overview_ws_on_change();
+                    }
+                    Err(_) => {}
+                }
+                res
+            })
+            .await
+            .map_err(|_| CoreError::UnknownEffect)??;
             self.wait_op(ctx, (device, socket), &op_id, timeout, call, notify)
                 .await?;
             "sent"
         } else {
             tx.commit().await?;
             self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}));
+            self.overview_remove_cli_request(&key, id).await;
             "dismissed"
         };
         self.publish_summary().await?;
@@ -339,7 +361,7 @@ impl Hub {
                 input,
             };
             if !t.reconcile {
-                let mut book = self.write_workflow(ctx, call).await?;
+                let mut book = self.write(ctx, call).await?;
                 if book.cli_book(&judge, "cli-triage", reserve).await? != Booking::Reserved {
                     return Ok(skip("triage:limited"));
                 }

@@ -796,7 +796,6 @@ mod tests {
 
             // Approve the pending card, then resume and dispatch.
             let mut tx = h.store.write(&h.ctx, &h.fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let pending = tx.pending_approvals().await.unwrap();
             assert_eq!(pending.len(), 1);
             let card = &pending[0];
@@ -1014,7 +1013,6 @@ mod tests {
                     .unwrap();
             assert_eq!(status3, "unknown");
             let mut tx = h.store.write(&h.ctx, &h.fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             tx.recover_effects().await.unwrap();
             assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
             tx.commit().await.unwrap();

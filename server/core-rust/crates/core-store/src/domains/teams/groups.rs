@@ -1,5 +1,5 @@
-//! D13 invokes these callbacks on the transaction holding the workflow
-//! and group locks. Never open a second connection from a callback.
+//! D13 invokes these callbacks on the transaction holding the group
+//! locks. Never open a second connection from a callback.
 use super::*;
 use core_domain::domains::routines::trusted;
 
@@ -8,7 +8,6 @@ use core_domain::domains::groups::PendingAnswer;
 impl PgWrite {
     pub async fn team_pending_answers(&mut self, group: &str) -> Result<Vec<PendingAnswer>> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let rows:Vec<(String,String,String,String)>=sqlx::query_as("SELECT id,bot_id,group_message_id,answer_ref
             FROM app.bot_cli_dispatches d WHERE d.wid=app.current_wid() AND d.group_id=$1 AND d.status='needs_user'
             AND d.group_message_id IS NOT NULL AND d.answer_ref IS NOT NULL AND NOT d.send_uncertain
@@ -29,7 +28,6 @@ impl PgWrite {
 
     pub async fn team_group_dispatch(&mut self, group: &str, op: &str, a: &V) -> Result<bool> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let key = s(a, "key");
         let root = a["rootId"].as_str();
         let token = s(a, "id");

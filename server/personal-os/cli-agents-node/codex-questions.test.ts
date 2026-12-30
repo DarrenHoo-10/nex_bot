@@ -77,6 +77,7 @@ describe("Codex request_user_input_async", () => {
     expect(pendingCodexQuestions(asked).map((entry) => entry.callId)).toEqual(["call_1", "call_2"]);
     const reply = codexQuestionReply("call_1", parseCodexAsyncQuestions(ASKED)!, { "出现报错的是哪一端？": "Windows 客户端" });
     expect(pendingCodexQuestions([...asked, user(reply)]).map((entry) => entry.callId)).toEqual(["call_2"]);
+    expect(pendingCodexQuestions([...asked, user(reply), call("call_1", ASKED)]).map(q => q.callId)).toEqual(["call_2"]);
     // what the CLI injects as `user` is not the person
     expect(pendingCodexQuestions([...asked, user("<environment_context>\n</environment_context>")])).toHaveLength(2);
     expect(pendingCodexQuestions([...asked, user("<!-- nexagent-team: mail -->\n…")])).toHaveLength(2);
@@ -138,6 +139,52 @@ describe("CodexQuestions cards", () => {
       await restarted.check(REF, file);
       expect(restarted.openCount).toBe(0);
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("replays only proven closures on cold start, including across a turn boundary", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "codex-question-recovery-"));
+    const file = path.join(root, "rollout.jsonl");
+    const messages: DeviceCliMessage[] = [];
+    let linked = false;
+    const cards = new CodexQuestions({ now: () => NOW, linked: () => linked,
+      emit: message => { messages.push(message); return true; } });
+    const event = (type: string) => JSON.stringify({ type: "event_msg", payload: { type } });
+    const answer = codexQuestionReply("a", parseCodexAsyncQuestions(ASKED)!, { "出现报错的是哪一端？": "手机" });
+    try {
+      await writeFile(file, [call("old", ASKED), event("task_started"), call("a", ASKED),
+        call("live", ASKED), event("task_complete"), user(answer)].join("\n") + "\n");
+      expect(await cards.check(REF, file)).toBe(true);
+      expect(messages).toHaveLength(0);
+      linked = true;
+      cards.relink();
+      const expected = ["old", "a"].map(id => ({ type: "cli.request.resolved", id: codexQuestionId(REF, id), by: "terminal" }));
+      expect(messages.slice(0, 2)).toEqual(expected);
+      expect(requests(messages).map(row => row.id)).toEqual([codexQuestionId(REF, "live")]);
+      messages.length = 0;
+      cards.relink(); // previous socket accepted the write but Core may not have committed
+      expect(messages.slice(0, 2)).toEqual(expected);
+      await writeFile(file, call("old", ASKED) + "\n");
+      await cards.check(REF, file);
+      expect(cards.owns(codexQuestionId(REF, "old"))).toBe(false);
+      cards.clear();
+      messages.length = 0;
+      cards.relink();
+      expect(messages).toEqual([]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("checks again before relinking an unchanged session and never reannounces a retired call", async () => {
+    const { questions, lines, emitted } = setup([call("q", ASKED)]);
+    await questions.check(REF, "rollout");
+    lines.push(user("already handled"));
+    const check = questions.check(REF, "rollout");
+    questions.relink(() => check);
+    await check;
+    expect(requests(emitted)).toHaveLength(1);
+    expect(emitted.at(-1)).toEqual({ type: "cli.request.resolved", id: codexQuestionId(REF, "q"), by: "terminal" });
+    lines.splice(0, lines.length, call("q", ASKED));
+    await questions.check(REF, "rollout");
+    expect(requests(emitted)).toHaveLength(1);
   });
 
   it("expires an open card before retry or relink even if no rollout record arrives", async () => {

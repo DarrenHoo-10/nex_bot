@@ -165,7 +165,7 @@ impl Hub {
                 return Err(CoreError::Invalid);
             };
             let (request, reserve) = models::request(t, selection.clone(), content);
-            let mut tx = self.write_workflow(ctx, call).await?;
+            let mut tx = self.write(ctx, call).await?;
             match tx
                 .cli_book(t, string(&selection, "model")?, reserve)
                 .await?

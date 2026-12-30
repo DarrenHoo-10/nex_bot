@@ -41,8 +41,9 @@ impl PgWrite {
             let sql=format!("WITH visible AS ({visible})
                 SELECT jsonb_build_object('id',m.id,'seq',m.legacy_seq,'version',m.version,'title',m.title,'content',left(m.content,600),'kind',m.kind,
                  'roles',coalesce((SELECT jsonb_agg(coalesce(s.role,'episode') ORDER BY r.ord)
-                 FROM jsonb_array_elements(m.refs_json::jsonb) WITH ORDINALITY r(ref,ord)
-                 LEFT JOIN app.message s ON s.id=r.ref->>'id'),'[]'))
+                 FROM app.assistant_memory_refs r
+                 LEFT JOIN app.message s ON s.wid=r.wid AND s.id=r.ref_id
+                 WHERE r.wid=m.wid AND r.memory_id=m.id AND r.history_version IS NULL),'[]'))
                 FROM app.assistant_memories m JOIN visible v ON v.wid=m.wid AND v.id=m.id
                 JOIN app.assistant_memory_migrations q ON q.bot_id=m.bot_id AND q.name='classes-v1'
                 WHERE m.bot_id=$3 AND m.asserted_by IS NULL AND m.kind IN ('fact','experience') AND q.state='running'
@@ -235,7 +236,13 @@ impl PgWrite {
             || a["sensitivity"] == "restricted";
         let refs: Value = val!(
             self,
-            "SELECT coalesce(jsonb_agg(DISTINCT r),'[]') FROM app.assistant_memories m CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) r WHERE m.id IN ($1,$2)",
+            "WITH pair AS MATERIALIZED (
+                 SELECT wid,id,refs_json::jsonb AS refs FROM app.assistant_memories
+                 WHERE wid=app.current_wid() AND id IN ($1,$2)
+             )
+             SELECT coalesce(jsonb_agg(DISTINCT (m.refs -> ((r.ord-1)::int))),'[]')
+             FROM pair m JOIN app.assistant_memory_refs r ON (r.wid,r.memory_id)=(m.wid,m.id)
+             WHERE r.history_version IS NULL",
             keep,
             drop
         );

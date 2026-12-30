@@ -390,7 +390,7 @@ pub trait Reader<T>: Send + Sync {
     fn bot<'a>(&'a self, tx: &'a mut T, bot: &'a str) -> Pending<'a, Bot>;
     fn joined<'a>(&'a self, tx: &'a mut T, group: &'a str, bot: &'a str) -> Pending<'a, i64>;
 }
-/// D23 supplies still-open needs_user rows under the workflow lock. The "transfer"
+/// D23 supplies still-open needs_user rows in the write transaction. The "transfer"
 /// callback applies the returned answer references and withdraws old screenshots.
 pub struct PendingAnswer {
     pub id: String,

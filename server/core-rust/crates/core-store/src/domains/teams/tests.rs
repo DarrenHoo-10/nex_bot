@@ -226,7 +226,6 @@ async fn shared_hourly_allowance_uses_run_snapshot_and_inclusive_cutoff() {
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let cipher = WorkspaceCipher::from_workspace_key(&[3; 32]).unwrap();
         let facts = Snapshot::default();
         let frame: TeamCall = serde_json::from_value(json!({
@@ -303,7 +302,6 @@ async fn holds_are_once_only_and_transfer_on_timeout() {
  facts.sessions.insert("dev:pi:lead".into(),json!({"state":"idle","sendVia":"rpc","online":true}));
  let key="dev:pi:w";
  let mut tx=store.write(&ctx,&fence).await.unwrap();
- tx.lock_workflow().await.unwrap();
  let now=tx.team_time().await.unwrap();
  let request=json!({"id":"q","key":key,"tool":"ls","kind":"permission","summary":"show","expiresAt":now+60000});
  for _ in 0..2{assert!(tx.team_request_created(&cipher,&facts,key,&request).await.unwrap());}
@@ -330,11 +328,9 @@ async fn queries_bypass_workflow_and_native_pull_waits_for_ack() {
  INSERT INTO app.cli_team_settings(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,'{"script":"example"}',1);
  INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at) VALUES(app.current_wid(),'r','dev:pi:lead','dev','work','/src','{"leadPull":true}','active',1,1);"#).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let mid=tx.team_mail(&cipher,"r",json!({"recipient":"lead","sender":"nex","type":"notice","subject":"notice","body":"preview"}),1).await.unwrap();
         tx.commit().await.unwrap();
         let mut writer = store.write(&ctx, &fence).await.unwrap();
-        writer.lock_workflow().await.unwrap();
         let mut facts = Snapshot {
             device: "dev".into(),
             key: "dev:pi:lead".into(),

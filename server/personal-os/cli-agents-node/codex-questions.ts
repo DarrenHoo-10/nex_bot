@@ -28,6 +28,9 @@ export const CODEX_QUESTION_MAX_AGE_MS = 24 * 3_600_000;
 /** A card stays open this long (Core caps device requests at two hours). */
 const CARD_TTL_MS = 2 * 3_600_000;
 const HANDLED_KEEP = 500;
+// On cold start also look behind the newest turn boundary for calls that
+// Core may still hold. Never truncate the live turn to meet this budget.
+const RECOVERY_BYTES = 8 * 1024 * 1024;
 
 type Rec = Record<string, unknown>;
 const isRec = (value: unknown): value is Rec => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -208,19 +211,25 @@ function userChange(text: string): QuestionChange | null {
   return text.trim() && !NOT_THE_PERSON.test(text) ? "clear" : null;
 }
 
-function applyChanges(previous: CodexAsyncQuestion[], changes: (QuestionChange | null)[]): CodexAsyncQuestion[] {
+function applyChanges(previous: CodexAsyncQuestion[], changes: (QuestionChange | null)[]) {
   const pending = new Map(previous.map(q => [q.callId, q]));
+  const retired = new Set<string>();
   for (const change of changes) {
     if (!change) continue;
-    if (change === "clear") pending.clear();
-    else if ("answered" in change) for (const id of change.answered) pending.delete(id);
-    else pending.set(change.callId, change);
+    if (change === "clear") {
+      for (const id of pending.keys()) retired.add(id);
+      pending.clear();
+    } else if ("answered" in change) {
+      for (const id of change.answered) if (pending.delete(id)) retired.add(id);
+    } else if (!retired.has(change.callId)) {
+      pending.set(change.callId, change);
+    }
   }
-  return [...pending.values()];
+  return { questions: [...pending.values()], retired };
 }
 
 export function pendingCodexQuestions(lines: readonly string[]): CodexAsyncQuestion[] {
-  return applyChanges([], lines.map(questionChange));
+  return applyChanges([], lines.map(questionChange)).questions;
 }
 
 interface QuestionCursor {
@@ -255,6 +264,7 @@ async function readChanges(file: string, oldest: number, previous?: QuestionCurs
       size >= previous.offset && await anchorAt(handle, previous.offset) === previous.anchor;
     const from = append ? previous.offset : 0;
     const changes: QuestionChange[] = [];
+    let boundary: number | undefined;
     let offset = from;
     let end = size;
     let carry: Buffer | null = Buffer.alloc(0);
@@ -272,15 +282,22 @@ async function readChanges(file: string, oldest: number, previous?: QuestionCurs
           const stamp = /^\s*\{\s*"timestamp"\s*:\s*"([^"]+)"/.exec(carry.toString("utf8", 0, 80))?.[1];
           if (stamp && Date.parse(stamp) < oldest) break scan;
         }
-        const change = carry && questionChange(carry.toString("utf8"));
+        if (boundary !== undefined && boundary - (start + nl + 1) > RECOVERY_BYTES) break scan;
+        // Earlier calls are all superseded. Skip unrelated history without
+        // decoding large tool outputs or parsing user messages.
+        const change = carry && (boundary === undefined || carry.includes(CODEX_ASYNC_QUESTION_TOOL))
+          && questionChange(carry.toString("utf8"));
         if (change) changes.push(change);
-        if (change === "clear") break scan;
+        if (change === "clear") {
+          if (append) break scan;
+          boundary ??= start + nl + 1;
+        }
         carry = Buffer.alloc(0);
         right = nl;
       }
       end = start;
     }
-    if (end === from && carry?.length) {
+    if (end === from && carry?.length && offset > from) {
       const change = questionChange(carry.toString("utf8"));
       if (change) changes.push(change);
     }
@@ -314,7 +331,8 @@ interface OpenCard {
   ref: CliSessionRef;
   question: CodexAsyncQuestion;
   message: Extract<DeviceCliMessage, { type: "cli.request" }>;
-  announced: boolean;
+  /** Core may already have this stable ID after a cold rollout read. */
+  knownToCore: boolean;
 }
 
 /** The card id of one call: stable, so a re-read or a restart announces the same card and Core keeps one. */
@@ -329,6 +347,9 @@ export class CodexQuestions {
   private readonly cursors = new Map<CliSessionRef, QuestionCursor>();
   /** cards answered or dismissed here; a later read must not raise them again */
   private readonly handled = new Set<string>();
+  // Successful socket writes are not a Core acknowledgement. Replay a bounded
+  // window of terminal observations, never the actual answer.
+  private readonly terminal = new Set<string>();
   /** reads in flight per session, and whether another read was asked for meanwhile */
   private readonly reading = new Map<CliSessionRef, { again: boolean; file: string; done: Promise<boolean> }>();
   /** closes Core did not hear because the link was down; deduped by id and flushed on relink() */
@@ -347,6 +368,10 @@ export class CodexQuestions {
     this.close(card, "timeout");
     this.remember(id);
     return false;
+  }
+
+  wasHandled(id: string): boolean {
+    return this.handled.has(id) || this.terminal.has(id);
   }
 
   hasPendingFor(ref: CliSessionRef): boolean {
@@ -408,17 +433,35 @@ export class CodexQuestions {
       return false;
     }
     if (this.reading.get(ref) !== state || state.file !== file) return false;
+    // A truncated file or a partially flushed answer is not a replacement.
+    if (!batch.complete || (!batch.append && !batch.changes.length && this.hasPendingFor(ref))) return false;
     if (batch.cursor) this.cursors.set(ref, batch.cursor);
     const previous = batch.append ? Array.from(this.open.values()).filter(card => card.ref === ref).map(card => card.question) : [];
-    const questions = applyChanges(previous, batch.changes);
+    const { questions, retired } = applyChanges(previous, batch.changes);
     const now = this.now();
-    const pending = questions.filter((question) => !question.ts || now - question.ts <= CODEX_QUESTION_MAX_AGE_MS);
-    const wanted = new Map(pending.map((question) => [codexQuestionId(ref, question.callId), question]));
+    // The discovery cutoff only governs new cards. Existing ones keep the
+    // original TTL even when the call ages out of the cold scan window.
+    const wanted = new Map<string, CodexAsyncQuestion>();
+    for (const question of questions) {
+      const id = codexQuestionId(ref, question.callId);
+      if (this.open.has(id) || !question.ts || now - question.ts <= CODEX_QUESTION_MAX_AGE_MS) wanted.set(id, question);
+    }
     for (const card of Array.from(this.open.values())) {
-      if (card.ref === ref && !wanted.has(card.id)) this.close(card, "terminal");
+      if (card.ref !== ref || wanted.has(card.id)) continue;
+      retired.delete(card.question.callId);
+      this.close(card, "terminal");
+      this.remember(card.id);
+    }
+    // A restart loses the announced bit. Only replay a closure when this
+    // rollout actually contains the call followed by a reply or supersession.
+    if (!batch.append) for (const callId of retired) {
+      const id = codexQuestionId(ref, callId);
+      if (this.wasHandled(id)) continue;
+      this.remember(id);
+      this.reportTerminal(id);
     }
     for (const [id, question] of wanted) {
-      if (this.open.has(id) || this.handled.has(id)) continue;
+      if (this.open.has(id) || this.wasHandled(id)) continue;
       const summary = clipUnits(question.entries.map((entry) => entry.title).join("\n"), SUMMARY_MAX);
       const message: Extract<DeviceCliMessage, { type: "cli.request" }> = {
         type: "cli.request",
@@ -430,12 +473,11 @@ export class CodexQuestions {
         questions: question.entries.map((entry) => entry.card),
         expiresAt: now + CARD_TTL_MS,
       };
-      const card: OpenCard = { id, ref, question, message, announced: false };
+      const card: OpenCard = { id, ref, question, message, knownToCore: !batch.append };
       this.open.set(id, card);
-      if (this.options.linked() && this.options.emit(message)) card.announced = true;
+      if (this.options.linked() && this.options.emit(message)) card.knownToCore = true;
     }
-    // A partial trailing record may be an answer or cancellation still being written.
-    return batch.complete;
+    return true;
   }
 
   /** The session left the list. */
@@ -449,10 +491,18 @@ export class CodexQuestions {
     if (this.unsent.has(id) || this.unsent.size < 200) this.unsent.set(id, by);
   }
 
+  private reportTerminal(id: string): void {
+    this.terminal.add(id);
+    if (this.terminal.size > HANDLED_KEEP) this.terminal.delete(this.terminal.values().next().value!);
+    if (this.options.linked()) this.options.emit({ type: "cli.request.resolved", id, by: "terminal" });
+  }
+
   private close(card: OpenCard, by: "terminal" | "gone" | "timeout"): void {
     if (this.open.get(card.id) !== card) return;
     this.open.delete(card.id);
-    if (card.announced || by === "gone") {
+    if (by === "terminal" && card.knownToCore) {
+      this.reportTerminal(card.id);
+    } else if (card.knownToCore || by === "gone") {
       const sent = (this.options.linked() || by === "gone") && this.options.emit({ type: "cli.request.resolved", id: card.id, by });
       if (!sent) this.recordUnsent(card.id, by);
     }
@@ -485,16 +535,26 @@ export class CodexQuestions {
   }
 
   /** Core came back: flush buffered closures and announce the open cards again (Core keeps one card per id). */
-  relink(): void {
+  relink(refresh?: (ref: CliSessionRef) => Promise<boolean>): void {
     if (!this.options.linked()) return;
+    for (const id of this.terminal) this.options.emit({ type: "cli.request.resolved", id, by: "terminal" });
     for (const [id, by] of Array.from(this.unsent.entries())) {
       if (this.options.emit({ type: "cli.request.resolved", id, by })) {
         this.unsent.delete(id);
       }
     }
+    const checks = new Map<CliSessionRef, Promise<boolean>>();
     for (const card of Array.from(this.open.values())) {
-      if (this.owns(card.id) && this.options.emit(card.message)) {
-        card.announced = true;
+      const announce = () => {
+        if (this.open.get(card.id) === card && this.owns(card.id) && this.options.linked() && this.options.emit(card.message)) {
+          card.knownToCore = true;
+        }
+      };
+      if (!refresh) announce();
+      else {
+        const check = checks.get(card.ref) ?? refresh(card.ref);
+        checks.set(card.ref, check);
+        void check.then(current => { if (current) announce(); }).catch(error => this.options.log?.(String(error)));
       }
     }
   }
@@ -522,5 +582,6 @@ export class CodexQuestions {
     this.cursors.clear();
     this.unsent.clear();
     this.handled.clear();
+    this.terminal.clear();
   }
 }

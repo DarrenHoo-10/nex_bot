@@ -22,7 +22,7 @@ impl PgWrite {
         Ok(())
     }
     pub async fn recover_jobs(&mut self, port: &dyn Runtime<Self>, key: &VaultKey) -> Result<bool> {
-        let now = self.job_lock().await?;
+        let now = self.job_now().await?;
         let wid = self.context().wid();
         if self.batch_full() {
             return Ok(true);

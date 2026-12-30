@@ -113,7 +113,6 @@ impl PgWrite {
         d: &Delivery,
         hooks: &Services,
     ) -> Result<Receipt> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         let scope = &d.scope;
         if d.destination.wid != w
@@ -348,7 +347,6 @@ impl PgWrite {
         chat_hooks: &Chat,
         mut media: Media,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         let app = &x.app_id;
         let chat = &x.chat_id;

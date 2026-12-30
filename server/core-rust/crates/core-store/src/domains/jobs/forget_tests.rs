@@ -53,7 +53,6 @@ async fn forgetting_receipts_is_one_way_idempotent_and_includes_indirect_routine
             .await
             .expect("stats");
         let mut tx = store.write(&ctx, &fence).await.expect("plan");
-        tx.lock_workflow().await.expect("lock");
         let plan: Value = sqlx::query_scalar(&format!(
             "EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) {}",
             crate::postgres::PgWrite::REDACT_ROUTINES

@@ -27,7 +27,7 @@ fn run_stream_tracks_utf16_raw_offsets_and_rejects_gaps() {
     masks.include_injected("秘密密钥ABCD");
     let latest = run_masks.merge_for_test(&masks);
 
-    let mut stream = RunStream::new(run_masks);
+    let mut stream = RunStream::new(run_masks, uuid::Uuid::nil(), CancellationToken::new());
     // "😀" is 2 UTF-16 code units; "秘密" is 2 UTF-16 code units -> total 4.
     stream.advance_raw_offset(0, "😀秘密").unwrap();
     assert_eq!(stream.push_with_masks("😀秘密", latest.clone()), "😀");
@@ -75,7 +75,7 @@ async fn stream_masker_masks_split_deltas_and_preserves_trailing_text_on_flush()
             let mut read = d.store.read(&d.ctx).await.unwrap();
             guard.masks().refresh(&mut read, &key).await.unwrap();
         }
-        let mut stream = RunStream::new(guard.masks().clone());
+        let mut stream = d.new_stream(guard.masks().clone());
         let mut cache = MediaCache::new();
         let c = call();
 
@@ -95,8 +95,14 @@ async fn stream_masker_masks_split_deltas_and_preserves_trailing_text_on_flush()
                 .fetch_one(&db.admin)
                 .await
                 .unwrap();
-        assert_eq!(live1, "密钥是 ");
-        assert!(!live1.contains("sk-split"));
+        assert!(live1.is_empty());
+        assert_eq!(stream.batch, "密钥是 ");
+        assert_eq!(stream.visible_offset, "密钥是 ".encode_utf16().count() as u64);
+        assert!(stream.due.is_some());
+        d.save_batch(&run, &mut stream).await.unwrap();
+        assert!(stream.has_pending());
+        assert_eq!(stream.saved_bytes, "密钥是 ".len() as i64);
+        assert!(stream.due.is_none());
 
         // Chunk 2: completes secret and ends with normal Chinese suffix matching prefix of "秘密口令甲乙".
         let chunk2 = "secret-9988，正常结尾秘密";
@@ -110,6 +116,9 @@ async fn stream_masker_masks_split_deltas_and_preserves_trailing_text_on_flush()
         )
         .await
         .unwrap();
+        assert_eq!(stream.batch, "[已隐藏]，正常结尾");
+        assert_eq!(stream.visible_offset, "密钥是 [已隐藏]，正常结尾".encode_utf16().count() as u64);
+        d.save_batch(&run, &mut stream).await.unwrap();
         let live2: String =
             sqlx::query_scalar("SELECT stream_text FROM app.chat_dispatch WHERE task_id='t'")
                 .fetch_one(&db.admin)
@@ -187,7 +196,7 @@ async fn monotonic_run_mask_retains_deleted_and_rotated_secrets_until_run_ends()
             let mut read = d.store.read(&d.ctx).await.unwrap();
             guard.masks().refresh(&mut read, &key).await.unwrap();
         }
-        let mut stream = RunStream::new(guard.masks().clone());
+        let mut stream = d.new_stream(guard.masks().clone());
         let mut cache = MediaCache::new();
         let c = call();
 
@@ -236,6 +245,7 @@ async fn monotonic_run_mask_retains_deleted_and_rotated_secrets_until_run_ends()
         d.process_with_state(&run, delta_frame(&run, 3, off3, part3), &c, &mut cache, &mut stream)
             .await
             .unwrap();
+        d.save_batch(&run, &mut stream).await.unwrap();
         let live: String =
             sqlx::query_scalar("SELECT stream_text FROM app.chat_dispatch WHERE task_id='t'")
                 .fetch_one(&db.admin)
@@ -248,7 +258,7 @@ async fn monotonic_run_mask_retains_deleted_and_rotated_secrets_until_run_ends()
             d.engine.ports.clone(),
             d.engine.run_masks.clone(),
             d.ctx.wid(),
-            Some("t".into()),
+            Some(run.id.clone()),
             d.vault.clone(),
         );
         let mut tool_result = ToolResult {
@@ -356,4 +366,135 @@ async fn monotonic_run_mask_retains_deleted_and_rotated_secrets_until_run_ends()
         assert!(d.engine.run_masks.for_task(d.ctx.wid(), "t").is_none());
     })
     .await;
+}
+
+async fn preview(db: &Database) -> String {
+    sqlx::query_scalar("SELECT stream_text FROM app.chat_dispatch WHERE task_id='t'")
+        .fetch_one(&db.admin)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn batches_do_not_survive_takeover_or_append_to_a_new_generation() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (old, _) = d.claim(false).await;
+        let first = d.engine.run_masks.register(db.wid, &old);
+        let mut stream = d.new_stream(first.masks().clone());
+        let prefix = "😀".repeat(4096);
+        d.push_text(&old, &mut stream, 0, &prefix).await.unwrap();
+        assert_eq!(stream.visible_offset, 8192);
+        assert_eq!(preview(&db).await, prefix);
+        d.push_text(&old, &mut stream, 8192, "tail").await.unwrap();
+        assert_eq!(preview(&db).await, prefix);
+
+        let mut tx = d.tx().await;
+        tx.recover_runs(&Fake).await.unwrap();
+        tx.commit().await.unwrap();
+        let (new, _) = d.claim(false).await;
+        assert!(new.generation > old.generation);
+        assert!(preview(&db).await.is_empty());
+        assert_eq!(
+            d.tx().await.append_stream_batch(&old, 0, "late").await,
+            Err(CoreError::StaleFence)
+        );
+        let second = d.engine.run_masks.register(db.wid, &new);
+        let stale = d.engine.run_masks.register(db.wid, &old);
+        assert!(stale.masks().cancelled.is_cancelled());
+        assert!(first.masks().cancelled.is_cancelled());
+        drop(stale);
+        drop(first);
+        assert!(Arc::ptr_eq(
+            &d.engine.run_masks.for_task(db.wid, "t").unwrap(),
+            second.masks()
+        ));
+        let mut fresh = d.new_stream(second.masks().clone());
+        d.push_text(&new, &mut fresh, 0, "新").await.unwrap();
+        d.save_batch(&new, &mut fresh).await.unwrap();
+        assert_eq!(
+            d.save_batch(&old, &mut stream).await,
+            Err(CoreError::StaleFence)
+        );
+        assert_eq!(
+            d.tx().await.append_stream_batch(&new, 0, "repeat").await,
+            Err(CoreError::StaleFence)
+        );
+        assert_eq!(preview(&db).await, "新");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn committed_stop_blocks_the_unsaved_tail_and_future_frames() {
+    isolated(|db| async move {
+        let d = driver(&db).await;
+        let (run, _) = d.claim(false).await;
+        let guard = d.engine.run_masks.register(db.wid, &run);
+        let mut stream = d.new_stream(guard.masks().clone());
+        d.push_text(&run, &mut stream, 0, "partial").await.unwrap();
+        let stamp = stream.stamp.unwrap();
+        let mut stop = d.tx().await;
+        stop.control_task("t", false, &Local).await.unwrap();
+        assert!(stream.watch.if_current(stamp, || ()).is_some());
+        stop.commit().await.unwrap();
+        assert!(stream.watch.if_current(stamp, || ()).is_none());
+        assert_eq!(
+            d.push_text(&run, &mut stream, 7, "late").await,
+            Err(CoreError::StaleFence)
+        );
+        assert_eq!(stream.visible_offset, 7);
+        assert_eq!(
+            d.save_batch(&run, &mut stream).await,
+            Err(CoreError::StaleFence)
+        );
+        assert!(preview(&db).await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rotation_invalidates_before_the_next_delta_without_waiting_for_a_batch() {
+    isolated(|db| async move {
+        let mut d = driver(&db).await;
+        let key = Arc::new(VaultKey::from_root(&[12; 32], None).unwrap());
+        d.vault = Some(key.clone());
+        let (run, _) = d.claim(false).await;
+        let guard = d.engine.run_masks.register(db.wid, &run);
+        let mut stream = d.new_stream(guard.masks().clone());
+        d.push_text(&run, &mut stream, 0, "😀").await.unwrap();
+        let mut tx = d.tx().await;
+        tx.vault_create(&key, &json!({
+            "scene":"mid-stream", "form":{"fields":[{"key":"k","label":"test","type":"password"}]},
+            "values":{"k":"secret-5566"}
+        }), "fixture", &Audit::app("fixture", None)).await.unwrap();
+        tx.commit().await.unwrap();
+        d.push_text(&run, &mut stream, 2, "secret-").await.unwrap();
+        d.save_batch(&run, &mut stream).await.unwrap();
+        assert_eq!(preview(&db).await, "😀");
+        d.push_text(&run, &mut stream, 9, "5566!").await.unwrap();
+        assert_eq!(stream.batch, "[已隐藏]!");
+        assert_eq!(stream.visible_offset, 8);
+        assert_eq!(stream.check_raw_offset(14), Ok(()));
+    })
+    .await;
+}
+
+#[test]
+fn a_rotation_can_match_a_prefix_already_sent_without_replaying_it() {
+    for (rest, expected) in [
+        ("secret!", "[已隐藏]!"),
+        ("something else", "something else"),
+    ] {
+        let masks = Arc::new(RunMasks::new());
+        let mut stream = RunStream::new(masks.clone(), uuid::Uuid::nil(), CancellationToken::new());
+        assert_eq!(
+            stream.push_with_masks("before:key-", masks.current()),
+            "before:key-"
+        );
+        let mut rotated = Masks::default();
+        rotated.include_injected("key-secret");
+        let latest = masks.merge_for_test(&rotated);
+        assert_eq!(stream.push_with_masks(rest, latest), expected);
+    }
 }

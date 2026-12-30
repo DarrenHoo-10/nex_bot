@@ -118,6 +118,202 @@ impl<M: Send> PgTx<M> {
         }
         Ok(changes)
     }
+    /// Verify that none of the source keys referenced by a composed draft have
+    /// been deleted, emptied, retired, or staged for forgetting.
+    pub async fn library_sources_not_forgotten(&mut self, keys: &[String]) -> Result<bool> {
+        if keys.is_empty() {
+            return Ok(true);
+        }
+        let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
+        for k in keys {
+            if let Some((kind, id)) = k.split_once(':') {
+                let ids = groups.entry(kind).or_default();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        if groups.is_empty() {
+            return Ok(true);
+        }
+        let tables = vec![
+            "memory_documents",
+            "memory_content",
+            "assistant_memories",
+            "workspace_memories",
+            "bots",
+            "message",
+            "conversations",
+            "memory_pending_targets",
+        ];
+        let available: HashSet<String> = sqlx::query_scalar::<_, String>(
+            "SELECT relname::text FROM pg_class
+             WHERE relnamespace='app'::regnamespace AND relname::text=ANY($1)",
+        )
+        .bind(tables)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .collect();
+        let wid = self.context().wid();
+        if let Some(ids) = groups.get("document")
+            && available.contains("memory_documents")
+            && available.contains("memory_content")
+        {
+            let invalid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT FROM app.memory_documents d
+                    LEFT JOIN app.memory_content c ON (c.wid, c.document_id) = (d.wid, d.id)
+                    WHERE d.wid=$1 AND d.id=ANY($2)
+                      AND (d.status<>'active' OR c.document_id IS NULL OR octet_length(c.content)=0)
+                 )",
+            )
+            .bind(wid)
+            .bind(ids)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if invalid {
+                return Ok(false);
+            }
+        }
+        if let Some(ids) = groups.get("memory")
+            && available.contains("assistant_memories")
+        {
+            let invalid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT FROM app.assistant_memories
+                    WHERE wid=$1 AND id=ANY($2)
+                      AND (status<>'active' OR octet_length(content)=0)
+                 )",
+            )
+            .bind(wid)
+            .bind(ids)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if invalid {
+                return Ok(false);
+            }
+        }
+        if let Some(ids) = groups.get("note")
+            && available.contains("workspace_memories")
+        {
+            let invalid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT FROM app.workspace_memories
+                    WHERE wid=$1 AND id=ANY($2) AND status<>'active'
+                 )",
+            )
+            .bind(wid)
+            .bind(ids)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if invalid {
+                return Ok(false);
+            }
+        }
+        if let Some(ids) = groups.get("bot")
+            && available.contains("bots")
+        {
+            let retired: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.bots WHERE wid=$1 AND id=ANY($2) AND status<>'active')",
+            )
+            .bind(wid)
+            .bind(ids)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if retired {
+                return Ok(false);
+            }
+        }
+        if let Some(ids) = groups.get("message")
+            && available.contains("message")
+        {
+            let deleted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.message WHERE wid=$1 AND id=ANY($2) AND deleted_ms IS NOT NULL)",
+            )
+            .bind(wid)
+            .bind(ids)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if deleted {
+                return Ok(false);
+            }
+        }
+        if let Some(ids) = groups.get("conversation")
+            && available.contains("conversations")
+        {
+            let deleted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM app.conversations WHERE wid=$1 AND id=ANY($2) AND status='deleted')",
+            )
+            .bind(wid)
+            .bind(ids)
+            .fetch_one(self.connection())
+            .await
+            .map_err(db_error)?;
+            if deleted {
+                return Ok(false);
+            }
+        }
+        if available.contains("memory_pending_targets") {
+            let mut kinds: Vec<&str> = Vec::new();
+            let mut target_ids: Vec<&str> = Vec::new();
+            for (group, target_kinds) in [
+                ("document", &["documents", "mirrors"][..]),
+                ("memory", &["memories"][..]),
+                ("note", &["workspaceMemories"][..]),
+                ("bot", &["bots"][..]),
+                ("message", &["messages"][..]),
+                ("episode", &["episodes"][..]),
+                ("conversation", &["conversations"][..]),
+            ] {
+                if let Some(ids) = groups.get(group) {
+                    for &id in ids {
+                        for &kind in target_kinds {
+                            kinds.push(kind);
+                            target_ids.push(id);
+                        }
+                    }
+                }
+            }
+            if !kinds.is_empty() {
+                let pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT FROM app.memory_pending_targets p
+                        JOIN unnest($2::text[], $3::text[]) k(kind, target_id)
+                          ON p.kind = k.kind AND p.target_id = k.target_id
+                        WHERE p.wid = $1
+                    )",
+                )
+                .bind(wid)
+                .bind(&kinds)
+                .bind(&target_ids)
+                .fetch_one(self.connection())
+                .await
+                .map_err(db_error)?;
+                if pending {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+    pub async fn library_compose_sources_live(
+        &mut self,
+        keys: &[String],
+        prior: &BTreeMap<String, String>,
+    ) -> Result<bool> {
+        let versions = self.library_dependency_versions(keys).await?;
+        if keys.iter().any(|key| prior.get(key) != versions.get(key)) {
+            return Ok(false);
+        }
+        self.library_sources_not_forgotten(keys).await
+    }
     /// Aliases and project notes affect the destination of both existing
     /// and new pages. Include additions even for a folder without a book.
     pub async fn library_project_context_current(
@@ -157,7 +353,7 @@ impl<M: Send> PgTx<M> {
         Ok(targets == inv.merged)
     }
     /// Compare headers without loading bodies or rebuilding a whole inventory
-    /// while the writer holds the workflow lock.
+    /// inside the write transaction.
     pub async fn library_changed_projects(
         &mut self,
         inv: &Inventory,

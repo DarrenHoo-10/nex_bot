@@ -30,7 +30,6 @@ async fn scope(
     if let Some(p) = proof {
         p.proof.recheck(tx).await?;
     }
-    tx.lock_workflow().await?;
     let stored = tx.operation(&op.call_id).await?;
     let device = session_key(key).ok_or(CoreError::Invalid)?.0;
     if stored.task != op.task
@@ -78,7 +77,7 @@ async fn read(services: &Services, op: &Operation, call: &Call) -> Result<Value>
     tx.commit().await?;
 
     // D25 uses the live query lane and falls back to its current cached page
-    // while offline. Hold no transaction or workflow lock during that wait.
+    // while offline. Hold no transaction during that wait.
     let page = services
         .hub
         .bot_items(key, args["before"].as_str(), call)

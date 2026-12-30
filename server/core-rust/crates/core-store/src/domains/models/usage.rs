@@ -262,7 +262,6 @@ impl PgWrite {
     /// The run is alive while another call of the same turn waits for approval,
     /// and while a message the owner added meanwhile is queued for it.
     pub async fn image_target(&mut self, task: String) -> Result<ImageTarget> {
-        self.lock_workflow().await?;
         let (bot, conversation, memory_epoch, run_generation) = sqlx::query_as::<_, (String, String, i64, i64)>(
             "SELECT b.id,c.id,b.memory_epoch,t.run_generation FROM app.tasks t
             JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)

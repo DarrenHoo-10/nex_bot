@@ -89,8 +89,13 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     let cancelled = false;
     void readDirectory(scope).then((cached) => {
       if (cancelled || !cached || versions.current.list > 0) return;
+      // Skip legacy caches written before workbench/teams were persisted so worker
+      // sessions and custom titles never flash ungrouped on the first post-upgrade open.
+      if (!cached.workbench || !cached.teams) return;
       recordSessionActivity(cached.sessions);
       updateProtectedSessions(scope, cached.sessions);
+      if (versions.current.tree === 0) setTree(cached.workbench);
+      if (versions.current.teams === 0) updateRuns(cached.teams);
       setDevices(cached.devices);
       setSessions(cached.sessions);
     });
@@ -103,8 +108,10 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     scope?: string;
     devices: CliDeviceView[];
     sessions: CliSessionView[];
+    tree: CliWorkbenchSession[];
+    runs: CliTeamRunView[];
     timer: ReturnType<typeof setTimeout> | null;
-  }>({ dirty: false, devices: [], sessions: [], timer: null });
+  }>({ dirty: false, devices: [], sessions: [], tree: [], runs: [], timer: null });
 
   const flushPendingDirectory = useCallback((urgent: boolean) => {
     const state = directorySaveRef.current;
@@ -119,8 +126,8 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
       return;
     }
     state.dirty = false;
-    if (urgent) flushDirectoryCache(state.scope, state.devices, state.sessions);
-    else persistDirectory(state.scope, state.devices, state.sessions);
+    if (urgent) flushDirectoryCache(state.scope, state.devices, state.sessions, state.tree, state.runs);
+    else persistDirectory(state.scope, state.devices, state.sessions, state.tree, state.runs);
   }, []);
 
   useEffect(() => {
@@ -138,16 +145,18 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     state.scope = scope;
     state.devices = devices;
     state.sessions = sessions;
+    state.tree = tree;
+    state.runs = runs;
     // Fixed 3s throttle window so periodic 2s list updates do not starve persistence forever.
     if (state.timer === null) {
       state.timer = setTimeout(() => {
         state.timer = null;
         if (!state.dirty || !state.scope) return;
         state.dirty = false;
-        persistDirectory(state.scope, state.devices, state.sessions);
+        persistDirectory(state.scope, state.devices, state.sessions, state.tree, state.runs);
       }, 3000);
     }
-  }, [serverLoaded, error, stream, devices, sessions, flushPendingDirectory]);
+  }, [serverLoaded, error, stream, devices, sessions, tree, runs, flushPendingDirectory]);
 
   useEffect(() => {
     const onPageHide = () => flushPendingDirectory(true);

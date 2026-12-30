@@ -56,7 +56,6 @@ impl PgWrite {
         req: CliFork<'_>,
         hooks: &Services,
     ) -> Result<(String, String)> {
-        self.lock_workflow().await?;
         let bot = text(req.bot, 100)?;
         let title = text(req.title, 160)?;
         let prompt = text(req.prompt, 32_000)?;
@@ -68,7 +67,7 @@ impl PgWrite {
         if self.finance_bot().await?.as_deref() == Some(bot) {
             return Err(CoreError::Forbidden);
         }
-        let lock = self.lock_for_delivery(bot, false).await?;
+        let lock = self.authorize_delivery(bot, false).await?;
         if hooks.external(self, bot).await? {
             return Err(error(409, "外部 Bot 仅支持连续私聊"));
         }

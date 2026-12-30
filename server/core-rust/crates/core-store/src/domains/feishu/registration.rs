@@ -183,7 +183,6 @@ impl sealed::Sealed for FlowResult<'_> {}
 impl Registration for FlowResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.lock_workflow().await?;
         let f = self.flow;
         let w = tx.context().wid();
         let (stage,stored):(String,Option<String>)=row!(tx,

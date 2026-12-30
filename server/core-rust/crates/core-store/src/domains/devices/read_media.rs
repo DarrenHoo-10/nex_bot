@@ -2,8 +2,8 @@
 //!
 //! Runs strictly on already-masked payloads (`DeviceMasks::prepare_value`),
 //! re-verifying original task, bot, conversation, workspace, session, local
-//! `'shared'` read grant, cancellation, and idempotency inside the workflow
-//! lock before writing any attachment or chat message. Any attachment failure
+//! `'shared'` read grant, cancellation, and idempotency in the same transaction
+//! before writing any attachment or chat message. Any attachment failure
 //! rolls back only its SQL savepoint so DCP receipt settlement never fails or
 //! triggers command resend. Raw video base64 is always stripped from
 //! `app.tool_calls.result_json`.
@@ -298,7 +298,6 @@ impl PgWrite {
             if prepared.file.bot_id != target.bot_id {
                 return Err(CoreError::Forbidden);
             }
-            let cli = self.cli_bytes().await?;
             let id = prepared.file.id.clone();
             let upload = Upload {
                 file: prepared.file.clone(),
@@ -308,7 +307,6 @@ impl PgWrite {
             self.save_attachment(
                 upload,
                 &target.session_id,
-                cli,
                 prepared.object_key.as_deref(),
             )
             .await?;

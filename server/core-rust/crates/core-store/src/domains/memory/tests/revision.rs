@@ -73,7 +73,6 @@ async fn episode_fields_and_retention_are_bounded_before_writes() {
         let fence=ctx.claim(&store,&call()).await.unwrap();
         db.seed(&store,&ctx,&fence,BASE).await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let sources=json!([{"id":"msg","sourceHash":"h","conversation":"chat","time":1,"seq":1,"role":"user"},
             {"id":"second","sourceHash":"h2","conversation":"chat","time":2,"seq":2,"role":"user"}]);
         let mut job=Work{id:id(),bot:"a".into(),kind:"episode".into(),organizer:None,input:sources,settings:json!({})};
@@ -146,7 +145,6 @@ async fn repeated_topic_ids_are_a_validation_error_and_aliases_obey_the_limit() 
         let fence = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &fence, BASE).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let answer = json!({"items":[{"id":"t","content":"一"},{"id":"t","content":"二"}]});
         assert!(matches!(
             tx.merge_topics("a", &[], &answer).await,
@@ -284,7 +282,6 @@ async fn pending_review_and_physical_deletion_have_independent_lifetimes() {
           VALUES(app.current_wid(),'physical','a','["msg"]',1,0,2),(app.current_wid(),'empty','a','[]',0,3,4);
           UPDATE app.message_deletion_jobs SET cursor=100,completed_at=8 WHERE id='physical'"#).await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         // D07's runtime insert alone is never a source of review rows.
         let absent:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM app.memory_deletion_reviews)").fetch_one(tx.connection()).await.unwrap();
         assert!(absent);
@@ -387,7 +384,6 @@ async fn library_ports_scan_unindexed_sources_and_use_authorized_pool() {
             INSERT INTO app.matter_pages VALUES(app.current_wid(),'doc','project','[]','',false,0,'[]','[]',1,'{}',1)").await;
         let bridge=LibraryBridge{wid:db.wid,gate:Arc::new(Gate(false))};
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(bridge.document_ids_after(&mut tx,"",4).await.unwrap(),["doc"]);
         assert!(bridge.document_ids_after(&mut tx,"doc",4).await.unwrap().is_empty());
         assert_eq!(bridge.note_ids_after(&mut tx,"a",4).await.unwrap(),["b"]);

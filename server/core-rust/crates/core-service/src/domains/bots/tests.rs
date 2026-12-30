@@ -249,12 +249,11 @@ impl Links<PgWrite> for Partners {
     fn approval_version<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, i64> {
         Box::pin(async { Ok(1) })
     }
-    fn inspect<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, Impact> {
+    fn inspect<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, Impact> {
         Box::pin(async move {
-            Ok(Impact {
-                pending: self.pending.load(Ordering::Relaxed) as i64,
-                ..Default::default()
-            })
+            let mut impact = tx.inspect_bot(bot).await?;
+            impact.pending |= self.pending.load(Ordering::Relaxed) > 0;
+            Ok(impact)
         })
     }
     fn reserve_object<'a>(
@@ -544,35 +543,114 @@ async fn execute(app: &axum::Router, ticket: &Value, request: &str) -> (u16, Val
     .await
 }
 #[tokio::test]
-async fn new_messages_and_even_finished_tasks_invalidate_confirmation() {
-    isolated(|db|async move{
-    let (state,ctx,fence,_)=state(&db).await;
-    let app=crate::http::router(&[ROUTES],state.clone());
-    let store=state.store().unwrap();
-    let id=create(&app,"guard").await;
-    let other=create(&app,"other").await;
-    db.seed(store,&ctx,&fence,&format!("INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'c','{id}','local-owner','open');")).await;
-    let ticket=preview(&app,&id,"delete").await;
-    let archive=preview(&app,&id,"archive").await;
-    db.seed(store,&ctx,&fence,&format!("INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
-        VALUES(app.current_wid(),'msg','{id}','local-owner',1,'user','message','source','sample',1)")).await;
-    assert_eq!(execute(&app,&ticket,"a").await.0,409);
-    assert_eq!(execute(&app,&archive,"b").await.0,409);
-    let ticket=preview(&app,&id,"delete").await;
-    assert_eq!(ticket["counts"]["messages"],1);
-    db.seed(store,&ctx,&fence,&format!("INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
-      VALUES(app.current_wid(),'t','{id}','local-owner','c','running',1,100)")).await;
-    let busy=preview(&app,&id,"delete").await;
-    assert_eq!(busy["blocked"],true);assert_eq!(busy["stoppable"],true);
-    assert_eq!(execute(&app,&busy,"c").await.0,409);
-    db.seed(store,&ctx,&fence,"UPDATE app.tasks SET status='succeeded',ended_at=50 WHERE id='t'").await;
-    assert_eq!(execute(&app,&ticket,"d").await.0,409);
-    let untouched=preview(&app,&other,"archive").await;
-    assert_eq!(execute(&app,&untouched,"e").await.0,202);
-    let preview=preview(&app,&id,"delete").await;
-    assert_eq!(preview["counts"]["messages"],1);
-    assert_eq!(preview["blocked"],false);
- }).await
+async fn compact_confirmation_rechecks_live_work_but_not_completed_history() {
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let store = state.store().unwrap();
+        let id = create(&app, "guard").await;
+        let path = "/api/bots/lifecycle/preview";
+        let body = json!({"botId":id, "action":"delete", "includeCounts":false});
+        assert_eq!(post_json(&app, "member", path, body.clone()).await.0, 403);
+        let (status, ticket) = post_json(&app, "owner", path, body.clone()).await;
+        assert_eq!(status, 200);
+        assert_eq!(ticket["name"], "guard");
+        assert!(ticket.get("counts").is_none());
+        assert_eq!(ticket["blocked"], false);
+        db.seed(store, &ctx, &fence, &format!("
+            INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+              VALUES(app.current_wid(),'c','{id}','local-owner','open');
+            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+              VALUES(app.current_wid(),'msg','{id}','local-owner',1,'user','message','source','sample',1);
+            INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,bot_id,priority,status,created_at,updated_at)
+              VALUES(app.current_wid(),'td','personal','local-owner','t','{id}','普通','todo',1,1);
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+              VALUES(app.current_wid(),'t','{id}','local-owner','c','running',1,100)")).await;
+        let busy = preview(&app, &id, "delete").await;
+        assert_eq!(busy["counts"],json!({"conversations":1,"messages":1,"todos":1,"memories":0,"routines":0}));
+        assert_eq!(busy["blocked"],true);
+        assert_eq!(busy["stoppable"],true);
+        assert_eq!(execute(&app,&ticket,"confirm").await.0,409);
+        db.seed(store,&ctx,&fence,&format!("
+            UPDATE app.tasks SET status='succeeded',ended_at=50 WHERE id='t';
+            INSERT INTO app.archive_upload(wid,id,session_id,bot_id,name,mime,size,updated)
+              VALUES(app.current_wid(),'upload','s','{id}','a.txt','text/plain',1,1)")).await;
+        let (_, uploading) = post_json(&app, "owner", path, body).await;
+        assert!(uploading.get("counts").is_none());
+        assert_eq!(uploading["blockers"], json!(["处理中的附件"]));
+        assert_eq!(uploading["stoppable"], false);
+        assert_eq!(execute(&app,&ticket,"confirm").await.0,409);
+        db.seed(store,&ctx,&fence,&format!("
+            DELETE FROM app.archive_upload WHERE id='upload';
+            INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
+              VALUES(app.current_wid(),'a','a.txt','text/plain',1,'{id}','s',1);
+            INSERT INTO app.pending_attachment_uploads(wid,attachment_id,object_key,created_at)
+              VALUES(app.current_wid(),'a','oss/a',1)")).await;
+        let (_, pending) = post_json(&app, "owner", path,
+            json!({"botId":id,"action":"delete","locale":"en","includeCounts":false})).await;
+        assert_eq!(pending["blockers"], json!(["Attachment uploads in progress"]));
+        assert_eq!(execute(&app,&ticket,"confirm").await.0,409);
+        db.seed(store,&ctx,&fence,"
+            INSERT INTO app.attachment_objects(wid,attachment_id,object_key,ciphertext_hash)
+              VALUES(app.current_wid(),'a','oss/a','test');
+            DELETE FROM app.pending_attachment_uploads WHERE attachment_id='a'").await;
+        let ready = preview(&app, &id, "delete").await;
+        assert_eq!(ready["blocked"],false);
+        let (first, retry) = tokio::join!(
+            execute(&app, &ticket, "confirm"),
+            execute(&app, &ticket, "confirm")
+        );
+        assert_eq!(first.0, 202);
+        assert_eq!(retry, first);
+    }).await
+}
+
+#[tokio::test]
+async fn compact_reset_ticket_still_binds_the_target_action_and_expiry() {
+    isolated(|db| async move {
+        let (state, ctx, fence, _) = state(&db).await;
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let store = state.store().unwrap();
+        let bot = create(&app, "before").await;
+        let path = "/api/bots/lifecycle/preview";
+        let body = json!({"botId":bot,"action":"reset_memory","includeCounts":false});
+        let (code, ticket) = post_json(&app, "owner", path, body.clone()).await;
+        assert_eq!(code, 200);
+        assert!(ticket.get("counts").is_none());
+        assert_eq!(
+            post_json(
+                &app,
+                "owner",
+                "/api/bots/archive",
+                json!({"id":bot,"previewId":ticket["previewId"]})
+            )
+            .await
+            .0,
+            409
+        );
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "UPDATE app.bots SET name='after',version=version+1",
+        )
+        .await;
+        assert_eq!(execute(&app, &ticket, "rename").await.0, 409);
+        let (_, expired) = post_json(&app, "owner", path, body.clone()).await;
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            "UPDATE app.bot_previews SET expires_at=0",
+        )
+        .await;
+        assert_eq!(execute(&app, &expired, "expired").await.0, 409);
+        let (_, fresh) = post_json(&app, "owner", path, body).await;
+        let (code, result) = execute(&app, &fresh, "reset").await;
+        assert_eq!(code, 202);
+        assert!(result["replacementId"].is_string());
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -963,7 +1041,7 @@ async fn object_recovery_commits_before_busy_keys_and_resumes_at_the_first_unvis
 }
 
 #[tokio::test]
-async fn recovery_isolates_an_invalid_import_and_enters_the_workflow_before_claiming_pages() {
+async fn recovery_isolates_an_invalid_import_and_claims_cleanup_pages() {
     isolated(|db| async move {
         let (state, ctx, fence, _) = state(&db).await;
         let store = state.store().unwrap();
@@ -1012,16 +1090,16 @@ async fn recovery_isolates_an_invalid_import_and_enters_the_workflow_before_clai
         assert_eq!(status,(true,true));
         let mut tx = store.write(&ctx, &fence).await.unwrap();
         assert_eq!(tx.next_cleanup().await.unwrap().unwrap().id,"1");
-        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))")
+        let free: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM app.bot_lifecycle_operations WHERE wid=$1 AND id='1' FOR UPDATE SKIP LOCKED)")
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
-        assert!(!free, "workflow lock must cover the claimed cleanup page");
+        assert!(!free, "the claimed cleanup row must stay pinned");
         assert!(tx.claim_bot_object().await.unwrap().is_some());
         tx.commit().await.unwrap();
     }).await;
 }
 
 #[tokio::test]
-async fn bulk_changes_keep_per_child_counts_and_reject_a_retired_destination() {
+async fn bulk_changes_preserve_tickets_and_reject_a_retired_destination() {
     isolated(|db| async move {
         let (state, ctx, fence, _) = state(&db).await;
         let store = state.store().unwrap();
@@ -1045,20 +1123,7 @@ async fn bulk_changes_keep_per_child_counts_and_reject_a_retired_destination() {
             ),
         )
         .await;
-        let revisions: Vec<i64> = sqlx::query_scalar(
-            "SELECT revision FROM app.bot_lifecycle_revisions
-            WHERE wid=$1 ORDER BY bot_id=$2 DESC",
-        )
-        .bind(db.wid)
-        .bind(&first)
-        .fetch_all(&db.admin)
-        .await
-        .unwrap();
-        assert_eq!(revisions, [8, 7]); // Plus policy, inbox and public profile on create.
-        // The net child count is zero, but an old ticket must still be invalid.
-        assert_eq!(execute(&app, &old, "old").await.0, 409);
-        let ticket = preview(&app, &first, "delete").await;
-        assert_eq!(execute(&app, &ticket, "retire").await.0, 202);
+        assert_eq!(execute(&app, &old, "retire").await.0, 202);
         let mut tx = db.runtime.begin().await.unwrap();
         sqlx::query("SELECT set_config('app.wid',$1,true)")
             .bind(db.wid.to_string())
@@ -1203,9 +1268,6 @@ async fn scope_writers_share_the_bot_but_retirement_fences_children() {
             todo.commit().await.unwrap();
         };
         tokio::join!(add_chat,add_todo);
-        let revision:i64=sqlx::query_scalar("SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=$1 AND bot_id=$2")
-            .bind(db.wid).bind(&bot).fetch_one(&db.admin).await.unwrap();
-        assert_eq!(revision,5); // Includes policy, inbox and public profile created by D06.
         let ticket=preview(&app,&bot,"delete").await;
         let mut retire=state.store().unwrap().write(&ctx,&fence).await.unwrap();
         retire.execute_bot(partners.as_ref(),&state.service::<Bots>().unwrap().protection,"retire",ticket["previewId"].as_str().unwrap(),None).await.unwrap();
@@ -1373,7 +1435,7 @@ fn startup_requires_every_cleanup_domain_exactly_once() {
 }
 
 #[tokio::test]
-async fn late_domain_writes_invalidate_tickets_and_only_d14_deletes_attachment_objects() {
+async fn late_domain_writes_keep_tickets_and_only_d14_deletes_attachment_objects() {
     isolated(|db|async move{
         let (state,ctx,fence,partners)=state(&db).await;
         let app=crate::http::router(&[ROUTES],state.clone());
@@ -1384,16 +1446,13 @@ async fn late_domain_writes_invalidate_tickets_and_only_d14_deletes_attachment_o
             VALUES(app.current_wid(),'a','a.txt','text/plain',1,'{bot}','s',1);
             INSERT INTO app.attachment_objects(wid,attachment_id,object_key,ciphertext_hash)
             VALUES(app.current_wid(),'a','oss/a','test')")).await;
-        assert_eq!(execute(&app,&ticket,"after-file").await.0,409);
-        let ticket=preview(&app,&bot,"delete").await;
         db.seed(store,&ctx,&fence,&format!("INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
             VALUES(app.current_wid(),'r','{bot}','daily','prompt','interval',60000,'UTC',1,100,1,1,'reminder')")).await;
-        assert_eq!(execute(&app,&ticket,"after-routine").await.0,409);
         db.seed(store,&ctx,&fence,&format!("INSERT INTO app.agent_approval_rules(wid,id,bot_id,action,target_id,operation,policy_version,resource_version,created_at)
             VALUES(app.current_wid(),'ar','{bot}','device.exec','d','run',1,1,1);
             INSERT INTO app.vault_wakeups(wid,request_id,target_kind,target_id,content,session_id,source_key,next_at,created_at)
             VALUES(app.current_wid(),'w','bot','{bot}','hi','s','sk',1,1)")).await;
-        let ticket=preview(&app,&bot,"delete").await;
+        assert_eq!(preview(&app,&bot,"delete").await["counts"]["routines"],1);
         assert_eq!(execute(&app,&ticket,"retire").await.0,202);
         db.seed(store,&ctx,&fence,&format!("UPDATE app.bot_lifecycle_operations SET phase='finish',cleanup_step={} WHERE id='retire'",Phase::Finish.owners().len()-1)).await;
         for cleanup in ["DELETE FROM app.chat_attachments","DELETE FROM app.agent_routines","DELETE FROM app.agent_approval_rules","DELETE FROM app.vault_wakeups"] {
@@ -1451,7 +1510,7 @@ async fn all_bot_relations_have_a_declared_cleanup_policy() {
           LEFT JOIN control.bot_table_policy p ON p.relation_name=c.oid::regclass::text
           WHERE c.relnamespace IN ('app'::regnamespace,'control'::regnamespace) AND c.relkind IN ('r','p')
             AND (p.category IS NULL OR btrim(p.reason)='' OR (p.category='清理' AND
-                (SELECT count(*) FROM pg_trigger t WHERE t.tgrelid=c.oid AND t.tgfoid='app.bump_bot_scope()'::regprocedure)<>3))")
+                (SELECT count(*) FROM pg_trigger t WHERE t.tgrelid=c.oid AND t.tgfoid='app.bump_bot_scope()'::regprocedure)<>2))")
           .fetch_all(&db.admin).await.unwrap();
         assert!(missing.is_empty(),"{missing:?}");
         sqlx::raw_sql("CREATE TABLE app.late_domain(wid uuid,bot_id text);
@@ -1466,7 +1525,7 @@ async fn all_bot_relations_have_a_declared_cleanup_policy() {
         migrate(&db.import,Migration::VerifyImport).await.unwrap();
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM pg_trigger WHERE tgfoid='app.bump_bot_scope()'::regprocedure
             AND tgrelid IN ('app.file_annotations'::regclass,'app.late_domain'::regclass)").fetch_one(&db.admin).await.unwrap();
-        assert_eq!(n,6);
+        assert_eq!(n,4);
     }).await;
 }
 
@@ -2070,7 +2129,6 @@ async fn reproduce_unsorted_avatar_deadlock_then_swap_bot_and_account_safely() {
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.lock_avatar_change(Some(&b), Some(&a)).await.unwrap();
         assert!(tx.verify_avatar_version(&a, &version).await.is_err());
     })
@@ -2078,7 +2136,7 @@ async fn reproduce_unsorted_avatar_deadlock_then_swap_bot_and_account_safely() {
 }
 
 #[tokio::test]
-async fn preview_rejects_a_scope_change_between_count_and_ticket() {
+async fn legacy_counts_are_a_snapshot_even_if_history_changes_before_ticket() {
     isolated(|db| async move {
         let (state, ctx, fence, partners) = state(&db).await;
         let app = crate::http::router(&[ROUTES], state.clone());
@@ -2108,15 +2166,273 @@ async fn preview_rejects_a_scope_change_between_count_and_ticket() {
                 &partners.access(&ctx),
                 "delete",
                 &bot,
-                counts,
+                Some(counts),
+                "zh",
             )
-            .await;
-        assert!(matches!(result, Err(CoreError::Legacy { status: 409, .. })));
+            .await
+            .unwrap();
+        assert_eq!(result.counts.unwrap().conversations, 0);
         drop(tx);
         assert_eq!(
             preview(&app, &bot, "delete").await["counts"]["conversations"],
             1
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn preview_maps_concurrent_retirement_and_deletion_without_masking_other_constraints() {
+    #[derive(Clone)]
+    enum PreviewRace {
+        Retire { ticket: Value },
+        Archive,
+        HardDelete,
+    }
+
+    struct RacingLinks {
+        inner: Arc<Partners>,
+        app: axum::Router,
+        runtime: sqlx::PgPool,
+        wid: Uuid,
+        cut: Uuid,
+        cut_epoch: i64,
+        boot: Uuid,
+        epoch: i64,
+        race: PreviewRace,
+    }
+
+    impl AttachmentStatus<PgWrite> for RacingLinks {
+        fn attachment_status<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            operation: &'a str,
+            bot: &'a str,
+        ) -> Pending<'a, AttachmentState> {
+            self.inner.attachment_status(tx, operation, bot)
+        }
+    }
+
+    impl Links<PgWrite> for RacingLinks {
+        fn authorize<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            action: Action,
+            id: Option<&'a str>,
+        ) -> Pending<'a, Access> {
+            self.inner.authorize(tx, action, id)
+        }
+        fn update<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            bot: &'a str,
+            change: Update<'a>,
+        ) -> Pending<'a, ()> {
+            self.inner.update(tx, bot, change)
+        }
+        fn approval_version<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, i64> {
+            self.inner.approval_version(tx, bot)
+        }
+        fn inspect<'a>(&'a self, _tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, Impact> {
+            Box::pin(async move {
+                match &self.race {
+                    PreviewRace::Retire { ticket } => {
+                        let (code, body) = execute(&self.app, ticket, "race-retire").await;
+                        assert_eq!(code, 202, "{body}");
+                    }
+                    PreviewRace::Archive => {
+                        let (code, body) = post_json(
+                            &self.app,
+                            "owner",
+                            "/api/bots/archive",
+                            json!({"id": bot, "version": 1}),
+                        )
+                        .await;
+                        assert_eq!(code, 200, "{body}");
+                    }
+                    PreviewRace::HardDelete => {
+                        let mut writer = self.runtime.begin().await.unwrap();
+                        sqlx::query("SELECT set_config('app.wid',$1,true)")
+                            .bind(self.wid.to_string())
+                            .execute(&mut *writer)
+                            .await
+                            .unwrap();
+                        sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
+                            .bind(self.cut)
+                            .bind(self.cut_epoch)
+                            .bind(self.boot)
+                            .bind(self.epoch)
+                            .execute(&mut *writer)
+                            .await
+                            .unwrap();
+                        for sql in [
+                            "DELETE FROM app.bot_policies WHERE wid=$1 AND bot_id=$2",
+                            "DELETE FROM app.bot_public_profiles WHERE wid=$1 AND bot_id=$2",
+                            "DELETE FROM app.inbox WHERE wid=$1 AND bot_id=$2",
+                            "DELETE FROM app.bots WHERE wid=$1 AND id=$2",
+                        ] {
+                            sqlx::query(sql)
+                                .bind(self.wid)
+                                .bind(bot)
+                                .execute(&mut *writer)
+                                .await
+                                .unwrap();
+                        }
+                        writer.commit().await.unwrap();
+                    }
+                }
+                Ok(Impact::default())
+            })
+        }
+        fn reserve_object<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            key: &'a str,
+            token: &'a str,
+        ) -> Pending<'a, bool> {
+            self.inner.reserve_object(tx, key, token)
+        }
+    }
+
+    isolated(|db| async move {
+        let (state, ctx, fence, partners) = state(&db).await;
+        let app = crate::http::router(&[ROUTES], state.clone());
+        let store = state.store().unwrap();
+        let make_links = |race: PreviewRace| RacingLinks {
+            inner: partners.clone(),
+            app: app.clone(),
+            runtime: db.runtime.clone(),
+            wid: db.wid,
+            cut: db.cut,
+            cut_epoch: i64::try_from(fence.cut_epoch()).unwrap(),
+            boot: fence.owner_boot(),
+            epoch: i64::try_from(fence.epoch()).unwrap(),
+            race,
+        };
+
+        // 1. Concurrent retirement (status='deleted' -> bot_scope_insert 23514 'retired bot')
+        //    maps to 404 missing(), including over the HTTP preview endpoint.
+        let retired_bot = create(&app, "race-retire").await;
+        let ticket = preview(&app, &retired_bot, "delete").await;
+        let racing_state = AppState::new(
+            Default::default(),
+            Config {
+                core_id: "test".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Auth(db.wid)),
+        )
+        .with_service(Bots {
+            protection: state.service::<Bots>().unwrap().protection.clone(),
+            cipher: state.service::<Bots>().unwrap().cipher.clone(),
+            links: Arc::new(make_links(PreviewRace::Retire { ticket })),
+            reads: partners.clone(),
+            cleaners: cleaners(&partners),
+            objects: partners.clone(),
+        });
+        let racing_app = crate::http::router(&[ROUTES], racing_state);
+        let (code, body) = post_json(
+            &racing_app,
+            "owner",
+            "/api/bots/lifecycle/preview",
+            json!({"botId": retired_bot, "action": "delete", "includeCounts": false}),
+        )
+        .await;
+        assert_eq!(code, 404, "{body}");
+        assert_eq!(body, json!({"error": "助手不存在"}));
+
+        // 2. Concurrent archive (status='archived' -> bot_scope_insert 23514 'retired bot')
+        //    maps to missing().
+        let archived_bot = create(&app, "race-archive").await;
+        let archive_links = make_links(PreviewRace::Archive);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let res = tx
+            .preview_bot(
+                &archive_links,
+                &partners.access(&ctx),
+                "delete",
+                &archived_bot,
+                None,
+                "zh",
+            )
+            .await;
+        assert_eq!(res.err(), Some(missing()));
+        drop(tx);
+
+        // 3. Concurrent physical bot row deletion (FK 23503 bot_previews_wid_bot_id_fkey)
+        //    maps to missing().
+        let deleted_bot = create(&app, "race-delete").await;
+        let delete_links = make_links(PreviewRace::HardDelete);
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let res = tx
+            .preview_bot(
+                &delete_links,
+                &partners.access(&ctx),
+                "delete",
+                &deleted_bot,
+                None,
+                "zh",
+            )
+            .await;
+        assert_eq!(res.err(), Some(missing()));
+        drop(tx);
+
+        // 4. Unrelated CHECK (23514) and unrelated FK (23503) constraints on app.bot_previews
+        //    must never be masked as missing().
+        let live_bot = create(&app, "constraints").await;
+        sqlx::query(
+            "ALTER TABLE app.bot_previews ADD CONSTRAINT test_unrelated_check CHECK (action <> 'archive') NOT VALID",
+        )
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let check_err = tx
+            .preview_bot(
+                partners.as_ref(),
+                &partners.access(&ctx),
+                "archive",
+                &live_bot,
+                None,
+                "zh",
+            )
+            .await;
+        assert_eq!(check_err.err(), Some(CoreError::Internal));
+        drop(tx);
+        sqlx::query("ALTER TABLE app.bot_previews DROP CONSTRAINT test_unrelated_check")
+            .execute(&db.admin)
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(
+            "CREATE TABLE app.test_unrelated_preview_parent(action text PRIMARY KEY);
+             ALTER TABLE app.bot_previews ADD CONSTRAINT test_unrelated_fkey
+               FOREIGN KEY(action) REFERENCES app.test_unrelated_preview_parent(action) NOT VALID;",
+        )
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let fk_err = tx
+            .preview_bot(
+                partners.as_ref(),
+                &partners.access(&ctx),
+                "delete",
+                &live_bot,
+                None,
+                "zh",
+            )
+            .await;
+        assert_eq!(fk_err.err(), Some(CoreError::Internal));
+        drop(tx);
+        sqlx::raw_sql(
+            "ALTER TABLE app.bot_previews DROP CONSTRAINT test_unrelated_fkey;
+             DROP TABLE app.test_unrelated_preview_parent;",
+        )
+        .execute(&db.admin)
+        .await
+        .unwrap();
     })
     .await;
 }

@@ -169,7 +169,6 @@ impl<'a> Desk<'a> {
     }
     async fn tick(&self, advance: bool) -> Option<String> {
         let mut tx = self.writer(&self.job).await;
-        tx.lock_workflow().await.unwrap();
         if advance {
             sqlx::query(
                 "UPDATE app.organizer_state SET gather_at=0 WHERE gather_at IS NOT NULL AND wid=$1",
@@ -211,7 +210,6 @@ impl<'a> Desk<'a> {
     }
     async fn change(&self, sql: &str) {
         let mut tx = self.writer(&self.job).await;
-        tx.lock_workflow().await.unwrap();
         sqlx::query(sql).execute(tx.connection()).await.unwrap();
         tx.commit().await.unwrap();
     }
@@ -254,7 +252,6 @@ async fn gathered_inbox_survives_boot_and_wake_is_not_reissued() {
         assert_eq!(t.read(&chat).await["messages"][0]["seq"],1);
         assert_eq!(t.request(Op::Inbox,"",Value::Null).await["idle"],true);
         let mut tx=t.writer(&t.job).await;
-        tx.lock_workflow().await.unwrap();
         let mut due=tx.claim_due(WAKE,10).await.unwrap();
         assert_eq!(due.len(),1);
         assert!(tx.external_dispatch(&t.svc,&due.pop().unwrap()).await.unwrap().is_none());
@@ -403,7 +400,6 @@ async fn same_bot_in_another_workspace_and_another_bot_cannot_access_a_task() {
             let ctx=context(wid,Principal::ExternalBot(bot.into())).await;
             let f=ctx.claim(store,&call()).await.unwrap();
             let mut tx=store.write(&ctx,&f).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             assert!(tx.organizer_receipt(&source("live")).await.is_err());
             assert!(tx.organizer_cancel(None).await.is_err());
             let mut request=req(Op::Inbox,json!({}));
@@ -733,8 +729,7 @@ async fn organizer_reads_share_a_snapshot_and_d06_removal_releases_the_queue() {
         t.enqueue(&["later"]).await;
         let owner = context(db.wid, Principal::User("local-owner".into())).await;
         let mut writer = t.writer(&owner).await;
-        writer.lock_workflow().await.unwrap();
-        // Reading the inbox and the signal needs no write fence or workflow lock.
+        // Reading the inbox and the signal needs no write fence.
         let mut read = t.store.read(&t.bot).await.unwrap();
         let request = req(Op::Inbox, json!({}));
         let inbox = json_response(
@@ -786,7 +781,6 @@ async fn stopped_task_wake_releases_only_its_own_unsent_attempt() {
         let fence = worker.claim(&t.store, &call()).await.unwrap();
         let claim = async || {
             let mut tx = t.writer(&worker).await;
-            tx.lock_workflow().await.unwrap();
             let a = tx.claim_due(WAKE, 1).await.unwrap().remove(0);
             let job = tx.external_dispatch(&t.svc, &a).await.unwrap().unwrap();
             assert!(job.raw.contains(&chat));
@@ -814,4 +808,126 @@ async fn stopped_task_wake_releases_only_its_own_unsent_attempt() {
         assert_eq!(tx.unknown_attempt(&a.key).await.unwrap(), Some(a.attempt_id));
         assert!(tx.claim_due(WAKE, 1).await.unwrap().is_empty());
     }).await;
+}
+
+#[tokio::test]
+async fn concurrent_enqueue_and_withdraw_never_strands_gather_at() {
+    isolated(|db| async move {
+        let key = VaultKey::from_root(&[6; 32], None).unwrap();
+        let t = Desk::setup(&db, &key).await;
+        t.enqueue(&["first"]).await;
+        let cancel_first = async {
+            let mut tx = t.writer(&t.job).await;
+            tx.organizer_cancel(Some(&source("first"))).await.unwrap();
+            tx.commit().await.unwrap();
+        };
+        let enqueue_second = async {
+            let mut tx = t.writer(&t.job).await;
+            let s = source("second");
+            assert_eq!(
+                tx.organizer_enqueue(t.svc.port, "b", &s, &material(&s))
+                    .await
+                    .unwrap(),
+                Pending
+            );
+            let advisory: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted",
+            )
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(advisory, 0);
+            tx.commit().await.unwrap();
+        };
+        tokio::join!(cancel_first, enqueue_second);
+        assert_eq!(t.status("first").await, RequestDropped);
+        assert_eq!(t.status("second").await, Pending);
+        let gather: Option<i64> =
+            sqlx::query_scalar("SELECT gather_at FROM app.organizer_state WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert!(gather.is_some());
+
+        // Self-healing fallback: even if gather_at is cleared externally while
+        // a waiting request exists, organizer_tick restores the gather timer.
+        t.change("UPDATE app.organizer_state SET gather_at=NULL")
+            .await;
+        assert!(t.tick(false).await.is_none());
+        let healed: Option<i64> =
+            sqlx::query_scalar("SELECT gather_at FROM app.organizer_state WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert!(healed.is_some());
+        let chat = t.tick(true).await.unwrap();
+        assert!(t.read(&chat).await.to_string().contains("保密材料-second"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_disjoint_submissions_close_task_as_done() {
+    isolated(|db| async move {
+        let key = VaultKey::from_root(&[6; 32], None).unwrap();
+        let t = Desk::setup(&db, &key).await;
+        t.enqueue(&["one", "two"]).await;
+        let chat = t.tick(true).await.unwrap();
+        let before = t.writes().await;
+        let body1 = json!({"opKey":"item-1","text":{"1":{"good":true}}});
+        let body2 = json!({"opKey":"item-2","text":{"2":{"good":true}}});
+        let (r1, r2) = tokio::join!(t.send(&chat, body1.clone()), t.send(&chat, body2.clone()));
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r2["ok"], true);
+        assert_ne!(r1["done"], r2["done"], "{r1} {r2}");
+        assert!(r1["done"] == true || r2["done"] == true, "{r1} {r2}");
+        assert_eq!(t.status("one").await, Accepted);
+        assert_eq!(t.status("two").await, Accepted);
+        let active: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.organizer_tasks WHERE outcome IS NULL")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(active, 0);
+        let report = t.report(&chat).await;
+        assert_eq!(report["outcome"], "done");
+        assert_eq!(report["accepted"], 2);
+        assert_eq!(t.writes().await, before + 2);
+        assert_eq!(t.send(&chat, body1).await, r1);
+        assert_eq!(t.send(&chat, body2).await, r2);
+        assert_eq!(t.writes().await, before + 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn concurrent_submit_and_cancel_closes_task_as_done_not_dropped() {
+    isolated(|db| async move {
+        let key = VaultKey::from_root(&[6; 32], None).unwrap();
+        let t = Desk::setup(&db, &key).await;
+        t.enqueue(&["one", "two"]).await;
+        let chat = t.tick(true).await.unwrap();
+        let submit = t.send(&chat, json!({"opKey":"only-1","text":{"1":{"good":true}}}));
+        let cancel = async {
+            let mut tx = t.writer(&t.job).await;
+            tx.organizer_cancel(Some(&source("two"))).await.unwrap();
+            tx.commit().await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(submit, cancel);
+        assert_eq!(reply["ok"], true);
+        assert_eq!(t.status("one").await, Accepted);
+        assert_eq!(t.status("two").await, RequestDropped);
+        let active: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.organizer_tasks WHERE outcome IS NULL")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(active, 0);
+        let report = t.report(&chat).await;
+        assert_eq!(report["outcome"], "done");
+        assert_eq!(report["accepted"], 1);
+    })
+    .await;
 }

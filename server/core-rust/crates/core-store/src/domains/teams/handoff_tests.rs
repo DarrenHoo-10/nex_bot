@@ -558,7 +558,6 @@ async fn case_03_stop_before_launch_offline_timeout_retry_and_core_restart() {
         let store_restarted = db.fresh_store().await;
         let fence2 = ctx.claim(&store_restarted, &call()).await.unwrap();
         let mut tx = store_restarted.write(&ctx, &fence2).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.recover_effects().await.unwrap();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
@@ -1191,7 +1190,6 @@ async fn case_07_handoff_succeeds_at_max_workers_and_when_paused() {
 
         // Set maxWorkers = 2, fill both seats (1 implementer + 1 reviewer).
         let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query(
             "INSERT INTO app.cli_team_settings(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,$1,1)",
         )
@@ -1410,7 +1408,6 @@ async fn case_09_cli_args_get_matches_sent_suggestions_and_no_second_handoff_nes
         ]);
 
         let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         // Enable agy, codex, claude (pi disabled + uninstalled).
         sqlx::query("INSERT INTO app.cli_team_settings(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,$1,1)")
             .bind(json!({"enabledEngines": ["agy", "codex", "claude"], "maxWorkers": 5}).to_string())

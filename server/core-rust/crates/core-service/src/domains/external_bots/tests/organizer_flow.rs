@@ -41,7 +41,7 @@ impl organizer::Sources<PgWrite> for Fake {
             if v["pages"] != json!([]) {
                 return Ok(Check::Invalid("格式错误"));
             }
-            tx.library_lock().await?;
+            tx.ensure_library_settings().await?;
             tx.library_options(&json!({"composeEnabled":true})).await?;
             Ok(Check::Applied)
         })
@@ -572,7 +572,7 @@ async fn actual_library_material_apply_review_and_replay() {
                             let owner=context(db.wid,Principal::User("local-owner".into())).await;
                             let source=core_domain::domains::library::Snapshot{owner_user_id:"local-owner".into(),..Default::default()};
                             let mut tx=store.write(&owner,&fence).await.unwrap();
-                            tx.library_lock().await.unwrap();
+                            tx.ensure_library_settings().await.unwrap();
                             assert_eq!(tx.library_unknown(&source,saved.2+1_800_000,None).await.unwrap()[0]["key"],saved.3);
                             tx.library_close_unknown(&source,&saved.3,saved.2+1_800_000).await.unwrap();
                             tx.commit().await.unwrap();
@@ -630,4 +630,138 @@ async fn actual_library_material_apply_review_and_replay() {
             assert!(!raw.contains("raw-response-marker")&&!raw.contains("采用试验数据"));
         }).await
     }
+}
+
+#[tokio::test]
+async fn concurrent_disjoint_http_submissions_complete_task_as_done() {
+    isolated(|db: Database| async move {
+        let store = db.store().await;
+        let ctx = context(db.wid, Principal::Job(organizer::JOB.into())).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let digest = sha("nbext_fixture");
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                 INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+                 INSERT INTO app.bots(wid,id,owner_user_id,status,name) VALUES(app.current_wid(),'b','local-owner','active','test');
+                 INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,checkin_every_minutes,last_seen_at,created_at,updated_at)
+                 VALUES(app.current_wid(),'b','muse','{digest}',5,extract(epoch FROM clock_timestamp())*1000,1,1)"
+            ),
+        )
+        .await;
+        let state = AppState::new(
+            CancellationToken::new(),
+            Config {
+                core_id: "fixture".into(),
+                now: SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Owner(db.wid, Principal::ExternalBot("b".into()))),
+        )
+        .with_service(VaultKey::from_root(&[9; 32], None).unwrap())
+        .with_service(External {
+            reader: Box::new(Fake::new(true)),
+            port: Box::new(Fake::new(true)),
+            transport: Box::new(Fake::new(true)),
+            origin: "https://test.example".into(),
+            groups: None,
+            signals: Signals::default(),
+        });
+        let workers = Workers(Box::new(Fake::new(true))).with_external(
+            state.service::<External>().unwrap(),
+            |lane| (lane == "matters").then(|| "b".into()),
+        );
+        let w = &*workers.0;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let data = json!({"turns":["本轮记录"]});
+        for key in ["first", "second"] {
+            let queued = w
+                .inbox(
+                    &mut tx,
+                    work::Request {
+                        instruction: "提取事实",
+                        purpose: "nexagent-matters",
+                        key,
+                        version: 7,
+                        bot: "material-owner",
+                        data: &data,
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(queued, Answer::Pending));
+        }
+        tx.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.organizer_state SET gather_at=0",
+        )
+        .await;
+        let run = jobs::Run {
+            state: state.clone(),
+            context: ctx.clone(),
+            fence: fence.clone(),
+            stop: CancellationToken::new(),
+            phase: jobs::Phase::Recover,
+        };
+        (JOBS.iter().find(|j| j.name == organizer::JOB).unwrap().run)(run)
+            .await
+            .unwrap();
+        let app = crate::router(state);
+        let http = async |method: &str, path: &str, value: Value| {
+            let response = app
+                .clone()
+                .oneshot(
+                    Http::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("authorization", "Bearer nbext_fixture")
+                        .body(Body::from(if value.is_null() {
+                            String::new()
+                        } else {
+                            value.to_string()
+                        }))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 65536).await.unwrap())
+                .unwrap()
+        };
+        let inbox = http("GET", "/api/ext/v1/inbox", Value::Null).await;
+        let chat = get_chat(&inbox);
+        let path = format!("/api/ext/v1/chats/task%3A{}/messages", &chat[5..]);
+        let body1 = json!({"opKey":"k1","text":{"results":{"1":{"pages":[]}}}});
+        let body2 = json!({"opKey":"k2","text":{"skip":[2]}});
+        let (r1, r2) = tokio::join!(
+            http("POST", &path, body1.clone()),
+            http("POST", &path, body2.clone())
+        );
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r2["ok"], true);
+        assert_ne!(r1["done"], r2["done"], "{r1} {r2}");
+        assert!(r1["done"] == true || r2["done"] == true, "{r1} {r2}");
+        let (open_tasks, outcome, report): (i64, String, Value) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM app.organizer_tasks WHERE outcome IS NULL),
+                    outcome, report
+             FROM app.organizer_tasks WHERE id=$1",
+        )
+        .bind(&chat[5..])
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(open_tasks, 0);
+        assert_eq!(outcome, "done");
+        assert_eq!(report["accepted"], 1);
+        assert_eq!(report["skipped"], 1);
+        assert_eq!(http("POST", &path, body1).await, r1);
+        assert_eq!(http("POST", &path, body2).await, r2);
+    })
+    .await;
 }

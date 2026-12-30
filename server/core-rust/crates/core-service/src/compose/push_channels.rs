@@ -124,7 +124,6 @@ mod tests {
             let content = Content::new(ctx.clone(), spy.clone(), spy.clone());
             let now = now_ms();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             for channel in [Channel::Android, Channel::Web] {
                 tx.queue_notification(
                     PushRef {
@@ -143,7 +142,6 @@ mod tests {
 
             for _ in 0..2 {
                 let mut tx = store.write(&ctx, &fence).await.unwrap();
-                tx.lock_workflow().await.unwrap();
                 let attempt = tx.claim_due("push", 1).await.unwrap().pop().unwrap();
                 tx.commit().await.unwrap();
                 let p: PushRef = serde_json::from_str(&attempt.payload_ref).unwrap();
@@ -154,7 +152,6 @@ mod tests {
                     .expect("missing channel must error");
                 assert_eq!(err, missing("D03 Android / Web"));
                 let mut tx = store.write(&ctx, &fence).await.unwrap();
-                tx.lock_workflow().await.unwrap();
                 tx.end_preflight(&attempt, true).await.unwrap();
                 tx.commit().await.unwrap();
             }

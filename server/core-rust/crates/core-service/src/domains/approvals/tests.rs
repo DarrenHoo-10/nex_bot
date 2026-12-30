@@ -351,7 +351,7 @@ async fn vault_and_approval_routes_check_owner_and_consume_once() {
 }
 
 #[tokio::test]
-async fn review_keeps_one_model_answer_after_two_seconds_of_workflow_contention() {
+async fn review_keeps_one_model_answer_after_two_seconds_of_usage_row_contention() {
     async fn scenario(db: Database) {
         let hold = Arc::new(Hold::default());
         let port = Fixture(Arc::default(), Some(hold.clone()));
@@ -387,7 +387,7 @@ async fn review_keeps_one_model_answer_after_two_seconds_of_workflow_contention(
             hold.requested.notified().await;
             let mut lock = db.admin.begin().await.expect("tx");
             sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
+                "SELECT 1 FROM app.auto_approval_usage WHERE wid=$1 AND status='running' FOR UPDATE",
             )
             .bind(db.wid)
             .execute(&mut *lock)

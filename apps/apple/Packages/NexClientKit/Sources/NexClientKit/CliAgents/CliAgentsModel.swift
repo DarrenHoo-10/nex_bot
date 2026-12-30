@@ -334,6 +334,8 @@ public final class CliAgentsModel {
     private struct StoredDirectory: Codable, Sendable {
         var devices: [CliDevice]
         var sessions: [CliSession]
+        var workbench: [CliWorkbenchSession]?
+        var teams: [CliTeamRunView]?
         var savedAt: Int
     }
 
@@ -927,6 +929,7 @@ public final class CliAgentsModel {
                 }
             }
         }
+        if hasServerList { scheduleDirectoryCacheSave() }
     }
 
     public func displayTitle(for session: CliSession) -> String {
@@ -1162,7 +1165,7 @@ public final class CliAgentsModel {
             return
         }
         directorySaveDirty = false
-        let record = StoredDirectory(devices: devices, sessions: sessions, savedAt: Self.currentMs())
+        let record = StoredDirectory(devices: devices, sessions: sessions, workbench: workbench, teams: teams, savedAt: Self.currentMs())
         Task { [contentCache] in
             await contentCache.enqueue(record, scope: scope, key: Self.directoryCacheKey)
         }
@@ -1349,6 +1352,7 @@ public final class CliAgentsModel {
         guard teams != runs else { return }
         teams = runs
         teamIndex = CliTeamIndex.build(runs)
+        if hasServerList { scheduleDirectoryCacheSave() }
     }
 
     private func mergeTeamRun(_ updated: CliTeamRunView) {
@@ -3869,9 +3873,40 @@ public final class CliAgentsModel {
         guard let cached = await contentCache.load(StoredDirectory.self, scope: scope, key: Self.directoryCacheKey) else { return }
         guard authorized, authorizedScope == scope, !hasServerList, generation == 0, sessions.isEmpty else { return }
         guard !cached.devices.isEmpty || !cached.sessions.isEmpty else { return }
+        // Skip legacy caches written before workbench/teams were persisted so worker
+        // sessions and custom titles never flash ungrouped on the first post-upgrade open.
+        guard let cachedWorkbench = cached.workbench, let cachedTeams = cached.teams else { return }
+        if workbenchGeneration == 0 {
+            setWorkbench(cachedWorkbench)
+        }
+        if teamGeneration == 0 {
+            teams = cachedTeams
+            teamIndex = CliTeamIndex.build(cachedTeams)
+        }
         devices = cached.devices
         sessions = cached.sessions
         directoryDidUpdate(fromServer: false)
+    }
+
+    private func scheduleDirectoryCacheSave() {
+        guard let scope = authorizedScope else { return }
+        if directorySaveDirty, let prevScope = directorySaveScope, prevScope != scope {
+            flushDirtyDirectorySaveBestEffort()
+        }
+        directorySaveDirty = true
+        directorySaveScope = scope
+        // Fixed 3s throttle window so periodic 2s list deltas do not starve directory persistence.
+        if directorySaveTask == nil {
+            directorySaveTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, let self else { return }
+                self.directorySaveTask = nil
+                guard self.directorySaveDirty, self.authorized, self.authorizedScope == scope else { return }
+                self.directorySaveDirty = false
+                let record = StoredDirectory(devices: self.devices, sessions: self.sessions, workbench: self.workbench, teams: self.teams, savedAt: Self.currentMs())
+                await self.contentCache.enqueue(record, scope: scope, key: Self.directoryCacheKey)
+            }
+        }
     }
 
     private func directoryDidUpdate(fromServer: Bool) {
@@ -3883,23 +3918,7 @@ public final class CliAgentsModel {
             }
             if fromServer {
                 hasServerList = true
-                if directorySaveDirty, let prevScope = directorySaveScope, prevScope != scope {
-                    flushDirtyDirectorySaveBestEffort()
-                }
-                directorySaveDirty = true
-                directorySaveScope = scope
-                // Fixed 3s throttle window so periodic 2s list deltas do not starve directory persistence.
-                if directorySaveTask == nil {
-                    directorySaveTask = Task { [weak self] in
-                        try? await Task.sleep(for: .seconds(3))
-                        guard !Task.isCancelled, let self else { return }
-                        self.directorySaveTask = nil
-                        guard self.directorySaveDirty, self.authorized, self.authorizedScope == scope else { return }
-                        self.directorySaveDirty = false
-                        let record = StoredDirectory(devices: self.devices, sessions: self.sessions, savedAt: Self.currentMs())
-                        await self.contentCache.enqueue(record, scope: scope, key: Self.directoryCacheKey)
-                    }
-                }
+                scheduleDirectoryCacheSave()
                 scheduleHotPrefetch()
             }
         }

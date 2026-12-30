@@ -4,6 +4,7 @@ use crate::{
     events::RequestHash,
     postgres::{
         Attempt, Outcome,
+        capacity::{Budget, CapacityResult, retry_capacity},
         registration::{Registration, sealed},
     },
 };
@@ -109,9 +110,7 @@ fn fingerprint(r: &Review, m: &Model) -> Result<RequestHash> {
     ))
 }
 impl PgWrite {
-    // The workflow lock also serializes settings version zero, review admission and history trimming.
     pub async fn save_approval_config(&mut self, auto: &Auto<'_>, input: &Value) -> Result<Value> {
-        self.lock_workflow().await?;
         let prior = self.approval_config(auto.key).await?;
         validate_settings(input, &prior)?;
         let selection = &input["selection"];
@@ -133,10 +132,14 @@ impl PgWrite {
         let script = script.trim();
         let wid = self.context().wid();
         let v = prior["version"].as_i64().ok_or(CoreError::Internal)? + 1;
-        sqlx::query("INSERT INTO app.auto_approval_settings VALUES($1,$2,$3,$4,$5)
-            ON CONFLICT(wid) DO UPDATE SET enabled=excluded.enabled,connection_id=excluded.connection_id,model=excluded.model,version=excluded.version")
+        let changed=sqlx::query("INSERT INTO app.auto_approval_settings VALUES($1,$2,$3,$4,$5)
+            ON CONFLICT(wid) DO UPDATE SET enabled=excluded.enabled,connection_id=excluded.connection_id,model=excluded.model,version=excluded.version
+            WHERE auto_approval_settings.version=excluded.version-1")
             .bind(wid).bind(input["enabled"].as_bool()).bind(selection["connectionId"].as_str()).bind(selection["model"].as_str()).bind(v)
             .execute(self.connection()).await.map_err(db_error)?;
+        if changed.rows_affected() != 1 {
+            return Err(CoreError::Conflict);
+        }
         if script.is_empty() || script == DEFAULT_SCRIPT {
             sqlx::query("DELETE FROM app.auto_approval_scripts WHERE wid=$1")
                 .bind(wid)
@@ -206,7 +209,6 @@ impl PgWrite {
 
     /// Called in the original card transaction. Owner means other automatic reviewers must stand down.
     pub async fn queue_review(&mut self, auto: &Auto<'_>, r: &Review) -> Result<Gate> {
-        self.lock_workflow().await?;
         let config = self.approval_config(auto.key).await?;
         if config["enabled"] != true {
             return Ok(Gate::Pass);
@@ -221,14 +223,30 @@ impl PgWrite {
         if current != *r {
             return Ok(Gate::Owner);
         }
-        let now = self.approval_now().await?;
-        let wid = self.context().wid();
         let version = config["version"].as_i64().ok_or(CoreError::Internal)?;
         let model = auto
             .reviewer
             .resolve(self, &config["selection"])
             .await?
             .filter(|m| m.matches(&config["selection"]));
+        retry_capacity!(self, |tx| {
+            tx.queue_review_once(auto.key, r, &gate, version, model.as_ref())
+                .await
+        })
+        .await
+    }
+
+    async fn queue_review_once(
+        &mut self,
+        key: &VaultKey,
+        r: &Review,
+        gate: &Gate,
+        version: i64,
+        model: Option<&Model>,
+    ) -> CapacityResult<Gate> {
+        let wid = self.context().wid();
+        let now = self.approval_now().await?;
+        let slots = Budget::ApprovalSlots.observe(self).await?;
         let active: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM app.approval_reviews WHERE wid=$1 AND deadline>$2",
         )
@@ -242,16 +260,16 @@ impl PgWrite {
         } else if r.expires <= now + 1000 || active >= 12 {
             Some("审批时间不足或请求过多")
         } else if let Gate::Ask(reason) = gate {
-            Some(reason)
+            Some(*reason)
         } else {
             None
         };
         if let Some(reason) = reason {
-            let masks = self.vault_masks(auto.key).await?;
+            let masks = self.vault_masks(key).await?;
             self.record_review(
-                (auto.key, &masks),
+                (key, &masks),
                 r,
-                model.as_ref().map_or("", |m| m.model.as_str()),
+                model.map_or("", |m| m.model.as_str()),
                 version,
                 now,
                 &Verdict::ask(reason),
@@ -261,7 +279,7 @@ impl PgWrite {
         }
         let model = model.ok_or(CoreError::Internal)?;
         let id = Uuid::new_v4().to_string();
-        let digest = fingerprint(r, &model)?;
+        let digest = fingerprint(r, model)?;
         let deadline = (now + 10000).min(r.expires - 1000);
         let inserted = sqlx::query(
             "INSERT INTO app.approval_reviews VALUES($1,$2,$3,$4,$5,$6,$7,$8)
@@ -280,6 +298,7 @@ impl PgWrite {
         .map_err(db_error)?
         .rows_affected();
         if inserted == 1 {
+            slots.try_reserve(self).await?;
             self.enqueue(Effect {
                 wid,
                 key: EffectKey::new(REVIEW, &r.id, &r.source, 0)?,
@@ -293,7 +312,6 @@ impl PgWrite {
         Ok(Gate::Review)
     }
     pub async fn recover_reviews(&mut self, restart: bool) -> Result<Vec<String>> {
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         let now = self.approval_now().await?;
         self.recover_effects().await?;
@@ -390,7 +408,6 @@ impl PgWrite {
         if attempt.kind != REVIEW {
             return Err(CoreError::Invalid);
         }
-        self.lock_workflow().await?;
         self.sending_for(attempt, Duration::from_secs(15)).await?;
         let id = &attempt.payload_ref;
         if let Some((r, m, config, start, deadline)) = self.live_review(auto, id).await? {
@@ -472,7 +489,6 @@ impl PgWrite {
         if attempt.kind != REVIEW {
             return Err(CoreError::Forbidden);
         }
-        self.lock_workflow().await?;
         self.finish(attempt, Outcome::Failed).await?;
         sqlx::query(
             "DELETE FROM app.auto_approval_usage WHERE wid=$1 AND id=$2 AND status='running'",
@@ -489,7 +505,6 @@ impl PgWrite {
         if attempt.kind != REVIEW {
             return Err(CoreError::Forbidden);
         }
-        self.lock_workflow().await?;
         let n=sqlx::query("UPDATE app.outbox SET state=CASE WHEN $4 THEN 'ready' ELSE 'cancelled' END,claim_until=NULL,
             due_at=clock_timestamp()+interval '250 milliseconds',attempt_id=CASE WHEN NOT $4 THEN attempt_id END,
             claim_epoch=CASE WHEN NOT $4 THEN claim_epoch END

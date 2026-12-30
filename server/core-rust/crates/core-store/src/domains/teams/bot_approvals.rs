@@ -11,7 +11,6 @@ impl PgWrite {
         key: &str,
         req: &V,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let Some(due) = approvals::deadline(req, now) else {
             return Ok(false);
@@ -278,7 +277,6 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         bot: &str,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let open = rows!(
             self,

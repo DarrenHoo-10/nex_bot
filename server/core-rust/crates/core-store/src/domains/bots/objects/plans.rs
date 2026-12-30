@@ -76,7 +76,6 @@ async fn object_plans(db: Database) {
     for mode in ["auto", "force_generic_plan"] {
         store.renew(&ctx, &fence).await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let protected: bool = sqlx::query_scalar(
             "SELECT row_security_active('app.outbox'::regclass)
             AND row_security_active('app.bot_object_cleanup'::regclass)
@@ -116,7 +115,6 @@ async fn object_plans(db: Database) {
     // op-1 only waits on another owner's key. Rechecking it must wake that
     // key exactly once and leave the other unscoped keys alone.
     let mut tx = store.write(&ctx, &fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     assert_eq!(tx.recheck_bot_objects(Some("op-1")).await.unwrap(), 1);
     assert_eq!(tx.recheck_bot_objects(Some("op-1")).await.unwrap(), 0);
     assert_eq!(tx.recheck_bot_objects(None).await.unwrap(), 9);

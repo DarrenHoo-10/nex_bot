@@ -33,7 +33,7 @@ pub struct Services {
     pub executor: Arc<dyn Executor>,
     pub sessions: Arc<dyn Sessions<PgRead, PgWrite>>,
     pub flows: Flows,
-    pub stats: Option<stats::Client>,
+    pub stats: Option<Arc<stats::Client>>,
     pub identity: Arc<dyn stats::Identity>,
     pub audit: Arc<dyn Audit>,
 }
@@ -281,7 +281,6 @@ impl Request<'_> {
         if route == "sessions/branch" {
             let req = sessions::branch(v)?;
             let mut tx = store.write(self.ctx, self.write_fence()?).await?;
-            tx.lock_workflow().await?;
             self.svc
                 .audit
                 .record(
@@ -328,9 +327,16 @@ impl Request<'_> {
             check(dev == d && engine == e)?;
             return Ok(fields(&reply, &["key", "permissions", "applied"]));
         }
-        accounts::id(&v["accountId"])?;
+        let target = accounts::id(&v["accountId"])?;
         let link = self.link(dev).ok_or_else(|| cli(Code::DeviceOffline, ""))?;
         link.ready()?;
+        // Reject a known mutation before stopping a session. The binding
+        // trigger also checks at commit after any device I/O.
+        store
+            .read(self.ctx)
+            .await?
+            .cli_check_account_available(dev, target)
+            .await?;
         let request = sessions::SwitchRequest {
             key,
             actor: self.actor,

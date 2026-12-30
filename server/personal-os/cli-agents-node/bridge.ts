@@ -2185,14 +2185,18 @@ export class CliAgentBridge {
     if (!this.isReadyToEmitRequests()) return;
     if (this.requestsRelinkedForLinkGen === this.linkGeneration) return;
     this.requestsRelinkedForLinkGen = this.linkGeneration;
-    // Core dropped its copies of open approvals with the old link
+    // Core deduplicates device requests by stable ID.
     for (const driver of this.drivers.values()) driver.relink?.();
     if (this.hooks && this.hooksRelinkedForLinkGen !== this.linkGeneration) {
       this.hooksRelinkedForLinkGen = this.linkGeneration;
       this.hooks.relink();
     }
     this.screens.relink();
-    this.codexQuestions.relink();
+    const generation = this.linkGeneration;
+    this.codexQuestions.relink(async ref => {
+      const file = this.discovery.transcriptFor(ref);
+      return !!file && await this.refreshCodexQuestions(ref, file) && this.linkGeneration === generation;
+    });
     this.recheckCodexTails();
   }
 
@@ -4086,9 +4090,22 @@ export class CliAgentBridge {
     this.observeCodexQuestions(diff);
   }
 
+  // An activity timestamp can stay unchanged while the last JSONL line is
+  // being flushed. Retry reads only, never the input that caused the change.
+  private async refreshCodexQuestions(ref: CliSessionRef, file: string): Promise<boolean> {
+    const epoch = this.scopeEpoch;
+    for (const delay of [0, 100, 500]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (this.detached || epoch !== this.scopeEpoch || this.discovery.transcriptFor(ref) !== file) return false;
+      if (await this.codexQuestions.check(ref, file)) return true;
+    }
+    if (epoch === this.scopeEpoch) this.codexQuestionReads.delete(ref);
+    return false;
+  }
+
   /** Reads the end of a Codex session file again when the session changed, for questions waiting on the person. */
   private observeCodexQuestions(diff: SessionsDiff): void {
-    for (const ref of diff.removes) {
+    if (diff.ok) for (const ref of diff.removes) {
       this.codexQuestionReads.delete(ref);
       this.codexQuestions.drop(ref as CliSessionRef);
     }
@@ -4096,11 +4113,11 @@ export class CliAgentBridge {
     for (const row of diff.upserts) {
       if (row.engine !== "codex" || now - row.lastActivityAt > CODEX_QUESTION_MAX_AGE_MS) continue;
       const ref = cliRef(row.engine, row.nativeId);
-      if (this.codexQuestionReads.get(ref) === row.lastActivityAt) continue;
+      if (!diff.full && this.codexQuestionReads.get(ref) === row.lastActivityAt && !this.codexQuestions.hasPendingFor(ref)) continue;
       const file = this.discovery.transcriptFor(ref);
       if (!file) continue;
       this.codexQuestionReads.set(ref, row.lastActivityAt);
-      this.track(this.codexQuestions.check(ref, file));
+      this.track(this.refreshCodexQuestions(ref, file));
     }
   }
 
@@ -4159,6 +4176,10 @@ export class CliAgentBridge {
   }
 
   private reportCodexTurn(ref: CliSessionRef, reason: CliTurnReason, endedAt: number, error?: string, turnId?: string): void {
+    // Completion itself does not settle non-blocking questions. Re-read
+    // for an actual answer, cancellation or new turn even on a quiet session.
+    const file = this.discovery.transcriptFor(ref);
+    if (file) this.track(this.refreshCodexQuestions(ref, file));
     const key = JSON.stringify([ref, turnId ?? endedAt]);
     const pending = this.pendingCodexDaemonTurns.get(key);
     if (pending) {
@@ -4326,6 +4347,9 @@ export class CliAgentBridge {
         onReset: checkTail,
         onItems: (items) => {
           if (this.detached || this.scopeEpoch !== tailScopeEpoch || this.codexTails.get(ref) !== tailEntry) return;
+          if (items.some(item => item.kind === "user" || (item.kind === "turn" && item.phase === "started"))) {
+            this.track(this.refreshCodexQuestions(ref as CliSessionRef, file));
+          }
           for (const item of items) {
             // The notice precedes its native end marker. TurnTracker deduplicates
             // by native turnId (or endedAt when absent), even if split across batches.
@@ -9784,6 +9808,12 @@ export class CliAgentBridge {
   /** Sends the answer to a Codex question the way the Codex app does: as the person's next message, into the running
    * turn when there is one. Dismissing the card sends nothing. */
   private async answerCodexQuestion(args: CliOpArgs["answer"], deadline: number): Promise<{ outcome: string }> {
+    // Core retains cards across restarts. An initial scan may still be
+    // reading (or waiting for a complete line). not_found retires the card
+    // permanently, so use it only for a known closure.
+    if (!this.codexQuestions.owns(args.id) && !this.codexQuestions.wasHandled(args.id)) {
+      throw new CodexInputBlocked("receipt");
+    }
     let reply: { ref: CliSessionRef; text: string } | null;
     try {
       reply = this.codexQuestions.reply(args.id, args.decision, args.answers);

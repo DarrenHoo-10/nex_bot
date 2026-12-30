@@ -44,9 +44,13 @@ pub(super) fn install(
     auth: Arc<WorkspaceAuth>,
     job: WorkspaceContext,
     network: core_domain::domains::models::network::Network,
+    stats: Option<Arc<stats::Client>>,
 ) -> Result<http::AppState> {
     let gateway = state.service::<domains::devices::Gateway>()?;
     hub.bind(&gateway)?;
+    if let Some(sync) = state.optional_service::<domains::sync_push::Sync>() {
+        hub.bind_sync(&sync);
+    }
     hub.bind_nex_scope(Arc::new(Scope))?;
     let cipher = state.service::<core_domain::legacy_crypto::WorkspaceCipher>()?;
     let chat = state.service::<domains::conversations::Links>()?.0.clone();
@@ -72,7 +76,7 @@ pub(super) fn install(
                 audit: audit.clone(),
             }),
             flows: Default::default(),
-            stats: stats::Client::from_env()?,
+            stats,
             identity: Arc::new(stats::GatewayIdentity {
                 directory: Arc::new(Directory { auth, gateway }),
             }),

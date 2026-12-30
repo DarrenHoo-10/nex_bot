@@ -71,6 +71,10 @@ struct Adapter {
     releases: std::sync::Mutex<Vec<String>>,
     block_forgotten_context: AtomicBool,
     facts_calls: AtomicUsize,
+    pause_on_fact: usize,
+    paused: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    decline_merge: bool,
     launches: AtomicUsize,
     merges: AtomicUsize,
 }
@@ -103,8 +107,12 @@ impl Reader<PgWrite> for Adapter {
         task: Option<&'a str>,
         waiting: Option<&'a str>,
     ) -> Pending<'a, Facts> {
-        self.facts_calls.fetch_add(1, Ordering::Relaxed);
+        let call = self.facts_calls.fetch_add(1, Ordering::Relaxed) + 1;
         Box::pin(async move {
+            if call == self.pause_on_fact {
+                self.paused.notify_one();
+                self.resume.notified().await;
+            }
             Ok(Facts {
                 from_external_bot: task == Some("t:external"),
                 worker: task == Some("t:external"),
@@ -142,10 +150,22 @@ impl Runtime<PgWrite> for Adapter {
         _: &'a mut PgWrite,
         _: &'a Input<'a>,
     ) -> Pending<'a, Option<String>> {
-        Box::pin(async { Err(CoreError::Forbidden) })
+        Box::pin(async { Ok(None) })
     }
-    fn accept<'a>(&'a self, _: &'a mut PgWrite, _: Input<'a>) -> Pending<'a, String> {
-        Box::pin(async { Err(CoreError::Forbidden) })
+    fn accept<'a>(&'a self, tx: &'a mut PgWrite, input: Input<'a>) -> Pending<'a, String> {
+        Box::pin(async move {
+            sqlx::query_scalar(
+                "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+                 SELECT wid,'t:'||$3,bot_id,owner_user_id,id,'queued',10,100 FROM app.conversations
+                 WHERE wid=$1 AND id=$2 RETURNING id",
+            )
+            .bind(tx.context().wid())
+            .bind(input.conversation)
+            .bind(input.client)
+            .fetch_one(tx.connection())
+            .await
+            .map_err(db_error)
+        })
     }
     fn cancel<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str, _: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
@@ -196,6 +216,9 @@ impl Runtime<PgWrite> for Adapter {
     ) -> Pending<'a, bool> {
         Box::pin(async move {
             assert!(source.starts_with("job-split-merge:"));
+            if self.decline_merge {
+                return Ok(false);
+            }
             if prompt.contains("broken split") {
                 return Err(CoreError::Conflict);
             }
@@ -302,7 +325,6 @@ async fn split_once_settle_partial_failure_recover_archive_restore() {
         assert_eq!(view, b.expect("replay"));
         assert_eq!(p.launches.load(Ordering::Relaxed), 2);
         let mut tx = store.write(&ctx, &fence).await.expect("write");
-        tx.lock_workflow().await.expect("settle tasks and jobs");
         let first = get(&view["parts"][0], "taskId").expect("task");
         let second = get(&view["parts"][1], "taskId").expect("task");
         sqlx::query("UPDATE app.tasks SET status='succeeded',ended_at=10,result_summary='done' WHERE wid=$1 AND id=$2")
@@ -365,34 +387,60 @@ async fn split_once_settle_partial_failure_recover_archive_restore() {
 }
 
 #[tokio::test]
-async fn recovery_waits_for_workflow_owner_and_can_enter_other_domains() {
+async fn stopping_a_stale_round_does_not_cancel_a_new_admission() {
+    isolated(|db| async move {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,SEED).await;
+        db.seed(&store,&ctx,&fence,
+            "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+               VALUES(app.current_wid(),'conv','b','local-owner','open');
+             INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,title,brief_json,source_key,created_at)
+               VALUES(app.current_wid(),'job','b','conv','job','{}','source',1)").await;
+        let adapter = Adapter::default();
+        let mut stale = store.write(&ctx,&fence).await.unwrap();
+        let before = stale.job(&adapter,"job").await.unwrap();
+        db.seed(&store,&ctx,&fence,
+            "UPDATE app.agent_jobs SET admission_revision=admission_revision+1 WHERE id='job'").await;
+        assert_eq!(stale.mark_job_stopped(&before.raw,2).await,Err(CoreError::Busy));
+        drop(stale);
+        let mut winner = store.write(&ctx,&fence).await.unwrap();
+        let fresh = winner.job(&adapter,"job").await.unwrap();
+        assert!(fresh.raw["stopped_at"].is_null());
+        assert!(winner.mark_job_stopped(&fresh.raw,3).await.unwrap());
+        assert!(!winner.mark_job_stopped(&fresh.raw,4).await.unwrap());
+        winner.commit().await.unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn idle_recovery_does_not_wait_for_unrelated_bot_edits() {
     async fn scenario(db: Database) {
         let ctx = context(db.wid).await;
         let store = db.store().await;
         let fence = ctx.claim(&store, &call()).await.expect("claim");
         db.seed(&store, &ctx, &fence, SEED).await;
         let mut owner = store.write(&ctx, &fence).await.expect("owner");
-        // A task transition already holds the shared lock. The recovery query
-        // has no matching rows, so only the workflow lock can stop it.
-        owner.lock_workflow().await.expect("task");
+        sqlx::query("SELECT 1 FROM app.bots WHERE id='d' FOR UPDATE")
+            .fetch_one(owner.connection())
+            .await
+            .unwrap();
         let mut other = store.write(&ctx, &fence).await.expect("recovery");
         let p = Adapter::default();
         let key = VaultKey::from_root(&[6; 32], None).expect("key");
-        {
-            let mut recover = std::pin::pin!(other.recover_jobs(&p, &key));
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(100), &mut recover)
-                    .await
-                    .is_err()
-            );
-            owner.commit().await.expect("release task");
-            recover.await.expect("resumed");
-        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            other.recover_jobs(&p, &key),
+        )
+        .await
+        .expect("independent recovery")
+        .expect("recovery");
+        owner.commit().await.expect("release bot");
         other
             .daily_panel(&json!("shown"), "2026-01-01")
             .await
             .expect("todo");
-        other.lock_workflow().await.expect("idempotent");
         other.commit().await.expect("commit");
     }
     isolated(scenario).await;
@@ -403,3 +451,6 @@ mod review_tests;
 
 #[path = "forget_tests.rs"]
 mod forget_tests;
+
+#[path = "concurrency_tests.rs"]
+mod concurrency_tests;
