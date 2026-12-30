@@ -160,6 +160,7 @@
 .na-team-trigger-dot[data-tone="paused"] { background: var(--na-muted); }
 
 .na-team-layer {
+  z-index: 20;
   width: min(404px, calc(100% - 28px));
 }
 .na-team-panel {
@@ -265,6 +266,78 @@
 }
 .na-team-worker-item[data-active="1"] {
   background: color-mix(in srgb, var(--na-soft) 55%, transparent);
+}
+.na-team-worker-item[data-handed="1"] {
+  opacity: 0.58;
+}
+.na-team-worker-item[data-handed="1"]:hover {
+  opacity: 0.92;
+}
+.na-team-worker-handoff {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: flex-start;
+  padding: 2px 6px 6px 46px;
+}
+.na-stage .cli-app .na-team-handoff-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 9px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 120ms ease, scale 120ms ease;
+}
+.na-stage .cli-app .na-team-handoff-btn:active:enabled {
+  scale: 0.98;
+}
+.na-stage .cli-app .na-team-handoff-btn:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+.na-team-more-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.na-team-row-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 30;
+  min-width: 108px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--popover, var(--na-paper));
+  box-shadow: var(--shadow-float, var(--floating-shadow));
+}
+.na-stage .cli-app .na-team-row-menu button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--na-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.na-stage .cli-app .na-team-row-menu button:hover {
+  background: var(--na-hover);
+}
+.na-worker-line .cli-waiting-tag {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .na-stage .cli-app .na-team-worker-open {
   min-width: 0;

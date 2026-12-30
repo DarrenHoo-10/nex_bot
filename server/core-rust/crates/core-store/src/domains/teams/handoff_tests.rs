@@ -634,7 +634,27 @@ async fn case_03_stop_before_launch_offline_timeout_retry_and_core_restart() {
         assert_eq!(st, "failed");
         assert!(fail_msg.unwrap_or_default().contains("离线"));
         assert_eq!(tx.team_worker(&run, "claude-1").await.unwrap()["status"], "stopped");
-        assert!(tx.team_worker(&run, "codex-1").await.unwrap()["review_replaced_by"].is_null());
+        let rolled_old = tx.team_worker(&run, "codex-1").await.unwrap();
+        assert!(rolled_old["review_replaced_by"].is_null());
+        assert_eq!(rolled_old["status"], "failed");
+        assert!(rolled_old["stop_json"]["text"].as_str().unwrap_or_default().contains("离线"));
+        let run_row = sqlx::query_scalar::<_, V>(
+            "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(&run)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        let failed_view = tx.team_view(&run_row, &cipher, &offline_facts, false).await.unwrap();
+        let old_view = failed_view["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "codex-1")
+            .unwrap();
+        assert_eq!(old_view["canHandoff"], true);
+        assert!(old_view["stop"]["text"].as_str().unwrap_or_default().contains("离线"));
+        assert!(old_view["handedTo"].is_null());
 
         // Now device returns online -> retry with new request_id succeeds!
         let mut online_facts = base_facts();

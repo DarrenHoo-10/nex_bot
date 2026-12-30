@@ -1843,6 +1843,26 @@ function parsePendingRequest(value: unknown): CliTeamPendingRequest | undefined 
   };
 }
 
+const CLI_TEAM_STOP_KINDS: readonly CliTeamStopKind[] = ["quota", "auth", "network", "crashed", "no_report"];
+
+function parseStopReason(value: unknown): CliTeamStopReason | undefined {
+  const row = asRecord(value);
+  if (!row || typeof row.kind !== "string" || !(CLI_TEAM_STOP_KINDS as readonly string[]).includes(row.kind)) {
+    return undefined;
+  }
+  if (typeof row.text !== "string") return undefined;
+  const text = row.text.trim().slice(0, 120);
+  if (!text) return undefined;
+  const resetsAt = typeof row.resetsAt === "number" && Number.isFinite(row.resetsAt) && row.resetsAt > 0
+    ? Math.trunc(row.resetsAt)
+    : undefined;
+  return {
+    kind: row.kind as CliTeamStopKind,
+    text,
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
+  };
+}
+
 export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   const row = asRecord(value);
   if (!row || typeof row.id !== "string" || typeof row.runId !== "string" || typeof row.name !== "string" || !isEngine(row.engine)) {
@@ -1861,6 +1881,9 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   const workerName = (candidate: unknown): string | undefined =>
     typeof candidate === "string" && candidate.length > 0 && candidate.length <= 64 && candidate.trim() === candidate && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(candidate)
       ? candidate : undefined;
+  const handedTo = workerName(row.handedTo);
+  const takenFrom = workerName(row.takenFrom);
+  const canHandoff = typeof row.canHandoff === "boolean" ? row.canHandoff : undefined;
   return {
     ...teamReviewView(row),
     id: row.id.slice(0, 128),
@@ -1877,6 +1900,10 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     permissions,
     ...(typeof row.model === "string" && row.model.trim() ? { model: row.model.trim().slice(0, 200) } : {}),
     status,
+    ...(stop ? { stop } : {}),
+    ...(handedTo ? { handedTo } : {}),
+    ...(takenFrom ? { takenFrom } : {}),
+    ...(canHandoff !== undefined ? { canHandoff } : {}),
     ...(pendingRequest ? { pendingRequest } : {}),
     ...(row.unused === true ? { unused: true } : {}),
     ...(typeof row.summary === "string" && row.summary.trim() ? { summary: row.summary.trim().slice(0, 2000) } : {}),

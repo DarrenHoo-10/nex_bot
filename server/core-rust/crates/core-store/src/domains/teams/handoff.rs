@@ -1020,12 +1020,17 @@ impl PgWrite {
             new_id,
             now
         );
+        let stop_json = json!({
+            "kind": "crashed",
+            "text": summary::clip(reason, 120),
+        });
         exec!(
             self,
-            "UPDATE app.cli_team_workers SET review_replaced_by=NULL,updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND review_replaced_by=$3",
+            "UPDATE app.cli_team_workers SET status='failed',stop_json=$4,review_replaced_by=NULL,updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND review_replaced_by=$3",
             old_id,
             now,
-            new_id
+            new_id,
+            &stop_json
         );
         self.team_rebind_downstream(run, s(new, "name"), s(old, "name"), now)
             .await?;

@@ -35,7 +35,6 @@ it("accepts the handoff command in the pure nex contract", () => {
   expect(isCliTeamCommand("handoff")).toBe(true);
   expect(parsePureNexCommand("nex handoff agy-1 --to codex --note 接着处理")).toMatchObject({ subcommand: "handoff" });
 });
-
 it("keeps only bounded stop and handoff fields from worker payloads", () => {
   const worker = parseTeamWorker({
     id: "worker-id", runId: "run-id", name: "codex-1", engine: "codex", status: "failed",

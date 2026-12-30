@@ -3,6 +3,7 @@
 import { Fragment } from "react";
 import { ChevronRight } from "lucide-react";
 import type { BotCollaborationMember, BotCollaborationStep } from "../../../shared/bot-collaboration";
+import { formatTeamStopReason } from "../cli-agents/team";
 import { buildRelayView, memberLabel } from "../bot-collaborations";
 import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
 
@@ -38,14 +39,31 @@ export function CollaborationRelayBar({
           <span className="collab-hop-pill">前 {view.hiddenCount} 步</span>
         </button>
       ) : null}
-      {view.visible.map(({ step, showArrowBefore, clickable }) => {
+      {view.visible.map(({ step, showArrowBefore, clickable, member }) => {
         const engineName = memberLabel(step.engine);
+        const stopReason = member?.stop && (step.state === "failed" || step.state === "stopped")
+          ? formatTeamStopReason(member.stop)
+          : null;
+        const handed = Boolean(member?.handedTo);
+        const isHandoffStep = step.label.includes("→") || step.label.includes("接手");
         const pill = (
-          <span className="collab-hop-pill" data-state={step.state}>
+          <span
+            className="collab-hop-pill"
+            data-state={step.state}
+            data-handed={handed ? "1" : undefined}
+            data-handoff={isHandoffStep ? "1" : undefined}
+            data-stopped-reason={stopReason ? "1" : undefined}
+            title={stopReason ?? (handed ? `已交给 ${member!.handedTo}` : undefined)}
+          >
             <HarnessMark agentId={step.engine} size="sm" />
             <span className="collab-hop-label">{step.label}</span>
           </span>
         );
+        const ariaText = stopReason
+          ? `${engineName}：${step.label}（${stopReason}），查看成员进展`
+          : handed
+            ? `${engineName}：${step.label}（已交给 ${member!.handedTo}），查看成员进展`
+            : `${engineName}：${step.label}，查看成员进展`;
         return (
           <Fragment key={step.id}>
             {showArrowBefore ? (
@@ -57,7 +75,7 @@ export function CollaborationRelayBar({
                   type="button"
                   className="collab-hop"
                   data-state={step.state}
-                  aria-label={`${engineName}：${step.label}，查看成员进展`}
+                  aria-label={ariaText}
                   onClick={(event) => onOpenMember(step.member, event.currentTarget)}
                 >
                   {pill}

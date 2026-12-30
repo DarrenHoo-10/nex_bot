@@ -6,7 +6,7 @@ import { AlignJustify, Archive, ArchiveRestore, CheckCheck, Copy, GitFork, GripV
 import { FeltTaskMark } from "../components/FeltTaskMark";
 import { computeSessionSortUpdates, parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
 import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, partitionDirectorySessionsByDevice, projectGroups, projectOf, readHiddenProjects, rememberProjects, resolveWorkerAnchor, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
-import { activeWorkingWorkers, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
+import { activeWorkingWorkers, formatTeamStopReason, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { reorderSessions, searchSessions } from "./api";
 import { COPY_FEEDBACK_MS, copyText, type CopyResult } from "../../lib/copy-text";
 import {HarnessMark} from "./tokendance/HarnessMark";
@@ -290,7 +290,7 @@ const SessionRow = memo(function SessionRow({
     : attentionView
       ? <AttentionStatus view={attentionView} asked={asked}/>
       : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked > 1 ? `等你处理 ${asked}` : "等你处理"}</span>
-      : hasBinding && tone === "failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed">失败</span>
+      : hasBinding && tone === "failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed" title={child ? childStatus || "失败" : undefined}>{child ? (childStatus || "失败") : "失败"}</span>
       : null;
   const attentionIsDoneDot = Boolean(attentionView) && attentionPhase === "done";
   const accountBadge = accountName ? <span className="na-worker-role na-row-account" title={accountName}>{accountName}</span> : null;
@@ -870,10 +870,12 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       // Historical (non-active) collaboration runs only retain terminal worker outcomes;
       // stale starting/running/waiting statuses yield to the real session state and pending requests.
       const workerState=binding && (binding.isActiveRun || !isWorkerLive(binding.worker.status)) ? binding.worker.status : undefined;
+      const workerStopText = binding?.worker.stop ? formatTeamStopReason(binding.worker.stop) : null;
+      const workerHandedText = binding?.worker.handedTo ? `已交给 ${binding.worker.handedTo}` : null;
       const waiting=asked>0 || baseTone==="waiting" || workerState==="waiting";
       const tone=waiting ? "waiting"
         : baseTone==="running" || (binding && workerState==="starting" && shown.online) ? "running"
-        : binding && workerState==="failed" ? "failed"
+        : binding && (workerState==="failed" || (Boolean(workerStopText) && !workerHandedText)) ? "failed"
         : binding && workerState==="reported" ? "reported"
         : baseTone;
       const status=binding
@@ -895,7 +897,11 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       const summary = waiting || view?.phase === "error" ? detail : progress || detail;
       const isOpen = filter || isChildBranchOpen(s.key);
       const childCount = options?.childCount ?? 0;
-      const childStatus = status || (workerState ? TEAM_WORKER_STATUS_LABEL[workerState] : sessionStatusLabel(shown));
+      const childStatus = workerHandedText
+        || workerStopText
+        || (binding?.worker.takenFrom && (workerState === "starting" || workerState === "running") ? "接手中" : "")
+        || status
+        || (workerState ? TEAM_WORKER_STATUS_LABEL[workerState] : sessionStatusLabel(shown));
       const devAccounts = deviceById.get(s.deviceId)?.accounts;
       const accList = engineAccounts(devAccounts, s.engine);
       const acc = accList.length > 1 ? resolveAccount(accList, s.engine, workbench?.get(s.key)?.activeAccountId ?? s.accountId) : undefined;
@@ -907,6 +913,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
         ? (waitingLines?.get(s.key)
           ?? (hasChildWaiting ? branchWaitingLineByRoot.get(s.key) : undefined)
           ?? (view?.phase === "decide" && view.dispatch?.question ? view.dispatch.question : undefined)
+          ?? (workerRow && workerStopText && !workerHandedText ? workerStopText : undefined)
           ?? (view?.phase === "error" ? (detail ? `出错了：${detail}` : "出错了：上一轮执行出错") : undefined)
           ?? (waiting && detail ? detail : undefined))
         : undefined;

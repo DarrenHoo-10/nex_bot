@@ -411,14 +411,16 @@ impl History {
                 .iter()
                 .find(|other| other["id"] == w["review_replaced_by"])
                 .map(|other| other["name"].clone());
-            let taken_from = workers
+            let prev_worker = workers
                 .iter()
-                .find(|other| other["review_replaced_by"] == id)
-                .map(|other| other["name"].clone());
+                .find(|other| other["review_replaced_by"] == id);
+            let taken_from = prev_worker.map(|other| other["name"].clone());
             let handoff_pending = taken_from.is_some() && w["status"] == "starting";
             if !handoff_pending
                 && attempts.is_empty()
-                && (replaced || reserved || planned && w["session_key"].is_null())
+                && (replaced
+                    || reserved
+                    || w["session_key"].is_null() && (planned || w["status"] == "stopped"))
             {
                 continue;
             }
@@ -502,7 +504,28 @@ impl History {
                     samples.insert(path, (at, stat["changes"].clone()));
                 }
             }
-            for a in attempts {
+            if handoff_pending && attempts.is_empty() {
+                let from_label = prev_worker
+                    .map(|p| views::label(s(p, "engine")))
+                    .unwrap_or("");
+                let to_label = views::label(s(&w, "engine"));
+                let handoff_label = if from_label.is_empty() {
+                    format!("{to_label} 接手中")
+                } else {
+                    format!("{from_label} → {to_label} 接手中")
+                };
+                steps.push(json!({
+                    "id": format!("handoff:{id}"),
+                    "member": w["name"],
+                    "engine": w["engine"],
+                    "kind": if reviewer { "review" } else { "work" },
+                    "state": "active",
+                    "label": handoff_label,
+                    "startedAt": w["created_at"],
+                    "endedAt": V::Null,
+                }));
+            }
+            for (idx, a) in attempts.iter().enumerate() {
                 assigned.insert(n(&w, "link_round"));
                 let report = a["review_result"]
                     .as_str()
@@ -510,7 +533,17 @@ impl History {
                     .transpose()?
                     .or_else(|| self.reports.get(s(a, "id")).cloned())
                     .unwrap_or_default();
-                steps.push(step(a, &w, &report, live, waiting, reviewer))
+                let mut item_step = step(a, &w, &report, live, waiting, reviewer);
+                if idx == 0
+                    && let Some(prev) = prev_worker
+                {
+                    let from_label = views::label(s(prev, "engine"));
+                    let to_label = views::label(s(&w, "engine"));
+                    if matches!(s(&item_step, "state"), "active" | "waiting") {
+                        item_step["label"] = format!("{from_label} → {to_label} 接手").into();
+                    }
+                }
+                steps.push(item_step)
             }
         }
         let git = parse(&d, "git_changes_json");

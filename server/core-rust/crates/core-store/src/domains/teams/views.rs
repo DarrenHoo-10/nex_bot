@@ -409,6 +409,12 @@ fn format_team_view(
             }
             if let Some(previous) = raw.iter().find(|other| other["review_replaced_by"] == w["id"]) {
                 item["takenFrom"] = previous["name"].clone();
+            } else if w["status"] == "stopped"
+                && w["session_key"].is_null()
+                && w["task"].is_null()
+                && w["review_replaced_by"].is_null()
+            {
+                item["unused"] = true.into();
             }
             if matches!(s(r, "status"), "active" | "paused")
                 && w["review_replaced_by"].is_null()
