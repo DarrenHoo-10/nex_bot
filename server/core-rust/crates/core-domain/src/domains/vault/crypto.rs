@@ -1,10 +1,23 @@
-use super::{Values, error};
+use super::{Masks, Values, error};
 use crate::{Result, legacy_crypto::WorkspaceCipher};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
-pub struct VaultKey(WorkspaceCipher);
+// One committed snapshot per workspace key, dropped with the key. Never share
+// across key replacement, workspace boundaries or cutovers.
+pub struct VaultKey(WorkspaceCipher, Mutex<Option<CachedMasks>>);
+
+struct CachedMasks {
+    wid: Uuid,
+    cut: Uuid,
+    epoch: i64,
+    masks: Arc<Masks>,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Envelope<T> {
@@ -16,7 +29,50 @@ struct Envelope<T> {
 impl VaultKey {
     /// For the original workspace omit the directory key. Never substitute a generated root.
     pub fn from_root(root: &[u8], directory: Option<&str>) -> Result<Self> {
-        WorkspaceCipher::from_root(root, directory).map(Self)
+        Ok(Self(
+            WorkspaceCipher::from_root(root, directory)?,
+            Mutex::default(),
+        ))
+    }
+
+    pub fn cached_masks(&self, wid: Uuid, cut: Uuid) -> Option<(i64, Arc<Masks>)> {
+        let cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.as_ref().filter(|c| c.wid == wid && c.cut == cut)?;
+        Some((hit.epoch, hit.masks.clone()))
+    }
+
+    /// Only a committed snapshot may replace the cache. A writer reading its
+    /// own change passes None: rollback could reuse that epoch for other data.
+    pub fn masks_from_rows(
+        &self,
+        wid: Uuid,
+        cut: Uuid,
+        committed_epoch: Option<i64>,
+        rows: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Arc<Masks>> {
+        let mut masks = Masks::default();
+        for (id, ciphertext) in rows {
+            masks.include(&self.open(&id, &ciphertext)?);
+        }
+        let masks = Arc::new(masks);
+        if let Some(epoch) = committed_epoch {
+            let mut cache = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = cache.as_ref().filter(|c| c.wid == wid && c.cut == cut) {
+                if old.epoch == epoch {
+                    return Ok(old.masks.clone());
+                }
+                if old.epoch > epoch {
+                    return Ok(masks);
+                }
+            }
+            *cache = Some(CachedMasks {
+                wid,
+                cut,
+                epoch,
+                masks: masks.clone(),
+            });
+        }
+        Ok(masks)
     }
     pub fn encrypt(&self, text: &str) -> Result<String> {
         self.0.encrypt(text)

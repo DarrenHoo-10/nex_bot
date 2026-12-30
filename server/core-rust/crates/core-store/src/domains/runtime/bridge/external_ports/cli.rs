@@ -67,7 +67,6 @@ impl Workspace {
         tx: &mut PgWrite,
         r: &ext::Resource<'_>,
     ) -> Result<Response> {
-        tx.lock_workflow().await?;
         let bot = &r.actor.id;
         let v = r.input;
         let (device, op, args, timeout) = if r.operation == Op::Start {

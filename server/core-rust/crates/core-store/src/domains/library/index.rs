@@ -139,7 +139,6 @@ impl PgWrite {
         if ids.is_empty() {
             return Ok(());
         }
-        self.lock_workflow().await?;
         let w = self.context().wid();
         for sql in [
             "DELETE FROM app.library_reading r USING unnest($2::text[]) k
@@ -167,15 +166,31 @@ impl PgWrite {
         self.drop_library_projections(ids).await
     }
     async fn drop_library_projections(&mut self, ids: &[&str]) -> Result<()> {
+        let wid = self.context().wid();
+        let removed: Vec<Value> = sqlx::query_scalar(
+            "DELETE FROM app.library_drafts d USING app.library_inputs i,unnest($2::text[]) k
+             WHERE d.wid=$1 AND i.wid=$1 AND d.chapter_id=i.chapter_id AND i.source='document:'||k
+             RETURNING d.inflight",
+        )
+        .bind(wid)
+        .bind(ids)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        if removed
+            .iter()
+            .any(|raw| raw.get("external").and_then(Value::as_bool) == Some(true))
+        {
+            self.notify_on_commit(core_domain::domains::external_bots::organizer::JOB);
+        }
         for sql in [
-            "DELETE FROM app.library_drafts d USING app.library_inputs i,unnest($2::text[]) k WHERE d.wid=$1 AND i.wid=$1 AND d.chapter_id=i.chapter_id AND i.source='document:'||k",
             "DELETE FROM app.library_command_results r USING app.library_command_refs x WHERE r.wid=$1 AND x.wid=$1 AND r.receipt=x.receipt AND x.document_id=ANY($2)",
             "DELETE FROM app.library_page_catalog WHERE wid=$1 AND document_id=ANY($2)",
             "DELETE FROM app.document_chunks WHERE wid=$1 AND document_id=ANY($2)",
             "DELETE FROM app.matter_vectors WHERE wid=$1 AND document_id=ANY($2)",
         ] {
             sqlx::query(sql)
-                .bind(self.context().wid())
+                .bind(wid)
                 .bind(ids)
                 .execute(self.connection())
                 .await
@@ -297,7 +312,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn library_retry(&mut self, t: &Ticket, now: i64) -> Result<()> {
-        self.lock_workflow().await?;
         sqlx::query("UPDATE app.library_work SET step=step+1,failures=failures+1,due_at=$5+least(3600000,1000*(1::bigint<<least(12,failures)::int)) WHERE wid=$1 AND kind=$2 AND ref=$3 AND ticket=$4 AND step=$6").bind(self.context().wid()).bind(&t.kind).bind(&t.id).bind(t.token).bind(now).bind(t.step).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }

@@ -38,7 +38,7 @@ fn mine(g: &V, worker: &str) -> bool {
 
 impl<M: Send> PgTx<M> {
     /// Ordinary queries retain their read-only path, including when another
-    /// operation holds the workflow lock. Only a failed seat needs a write.
+    /// operation is writing to the same team. Only a failed seat needs a write.
     pub async fn team_revival_needed(&mut self, call: &TeamCall, facts: &Snapshot) -> Result<bool> {
         if call.native
             || !call.valid()
@@ -66,7 +66,6 @@ impl PgWrite {
     /// Called after idempotency lookup but before role and command checks.
     /// Self identity comes from D25, not taskId or any other command field.
     pub async fn team_revive_self(&mut self, call: &TeamCall, facts: &Snapshot) -> Result<()> {
-        self.lock_workflow().await?;
         if !self.team_revival_needed(call, facts).await? {
             return Ok(());
         }
@@ -90,30 +89,42 @@ impl PgWrite {
     }
 
     pub(super) async fn team_revivable(&mut self, w: &V) -> Result<bool> {
+        Ok(self.team_revival_version(w).await?.is_some())
+    }
+    async fn team_revival_version(&mut self, w: &V) -> Result<Option<String>> {
         if w["status"] != "failed" || !w["review_replaced_by"].is_null() {
-            return Ok(false);
+            return Ok(None);
         }
+        let run = s(w, "run_id");
         let worker = s(w, "id");
-        if !mine(&self.team_gate(worker).await?, worker) {
-            return Ok(false);
+        let row = one!(self, "SELECT jsonb_build_object('version',xmin::text,'limits_json',limits_json)
+            FROM app.cli_team_runs WHERE wid=app.current_wid() AND id=$1 AND status IN ('active','paused')",run);
+        if row.is_null() || !mine(&self.team_gate(worker).await?, worker) {
+            return Ok(None);
         }
-        Ok(one!(
-            self,
-            "SELECT to_jsonb(true) FROM app.cli_team_runs WHERE wid=app.current_wid() AND id=$1
-             AND status IN ('active','paused')",
-            s(w, "run_id")
-        ) == true)
+        let max = parse(&row, "limits_json")["maxWorkers"]
+            .as_i64()
+            .unwrap_or(5);
+        let (others, _) = self.team_occupancy(run, Some(worker)).await?;
+        Ok(limit_error(max, others, false)
+            .is_none()
+            .then(|| s(&row, "version").to_owned()))
     }
 
     /// Follow-up dispatches preserve the old failure as history. An existing
     /// assignment instead resumes the newest dispatch, never an earlier one.
     pub(super) async fn team_revive(&mut self, w: &V, now: i64, follow: bool) -> Result<bool> {
-        if !self.team_revivable(w).await? {
+        let Some(version) = self.team_revival_version(w).await? else {
             return Ok(false);
-        }
+        };
         let worker = s(w, "id");
         self.team_can_assign(s(w, "run_id")).await?;
         self.team_can_use_key(s(w, "session_key")).await?;
+        if exec!(self,"UPDATE app.cli_team_runs SET updated_at=greatest(updated_at,$2)
+            WHERE wid=app.current_wid() AND id=$1 AND xmin::text=$3 AND status IN ('active','paused')",
+            s(w,"run_id"), now, version) != 1 {
+            return Err(CoreError::Busy);
+        }
         if exec!(self,"UPDATE app.cli_team_workers SET status='active',updated_at=$2 WHERE wid=app.current_wid()
             AND id=$1 AND status='failed' AND review_replaced_by IS NULL AND updated_at=$3 AND session_key=$4",
             worker,now,w["updated_at"].as_i64(),s(w,"session_key"))!=1{return Ok(false)}

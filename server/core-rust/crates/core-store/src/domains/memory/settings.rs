@@ -174,50 +174,59 @@ impl<M: Send> PgTx<M> {
             {
                 about.push(format!("- {prefix}{line}"));
             }
-            let mut visible = Vec::new();
-            for t in v["content"]["topics"].as_array().into_iter().flatten() {
-                let reference = string(t, "ref");
-                // Only memories backed by verified public sources may carry
-                // a core line outside the owner's chat. Never include free text.
-                if public && !reference.starts_with("memory:") {
+            // Resolve only the cited keys. Keep the original topic order and
+            // audience rules, including the private document fallback. Never
+            // send an empty ID filter: that would request an unfiltered page.
+            let mut memory = Vec::new();
+            let mut episodes = Vec::new();
+            let entries_for_scope = v["content"]["topics"].as_array().into_iter().flatten();
+            for topic in entries_for_scope.clone() {
+                match string(topic, "ref").split_once(':') {
+                    Some(("memory", id)) if !id.is_empty() => memory.push(id.to_owned()),
+                    Some(("episode", id)) if !public && !id.is_empty() => {
+                        episodes.push(id.to_owned())
+                    }
+                    _ => {}
+                }
+            }
+            let reader = Reader {
+                owner,
+                bot,
+                public,
+                search_allowed: true,
+            };
+            let mut allowed = std::collections::HashSet::new();
+            for (pool, ids, prefix) in [
+                (Pool::Document, &memory, "memory"),
+                (Pool::Memory, &memory, "memory"),
+                (Pool::Episode, &episodes, "episode"),
+            ] {
+                if public && pool != Pool::Memory {
                     continue;
                 }
-                if !reference.is_empty() {
-                    let Some((kind, id)) = reference.split_once(':') else {
-                        continue;
-                    };
-                    let reader = Reader {
-                        owner,
-                        bot,
-                        public,
-                        search_allowed: true,
-                    };
-                    let ids = [id.to_owned()];
+                let pending: Vec<_> = ids
+                    .iter()
+                    .filter(|id| !allowed.contains(&format!("{prefix}:{id}")))
+                    .cloned()
+                    .collect();
+                for chunk in pending.chunks(100) {
                     let filter = Filter {
-                        ids: &ids,
+                        ids: chunk,
                         exact: true,
+                        metadata_only: true,
                         ..Default::default()
                     };
-                    let pools: &[Pool] = match kind {
-                        "memory" if public => &[Pool::Memory],
-                        "episode" => &[Pool::Episode],
-                        "memory" => &[Pool::Document, Pool::Memory],
-                        _ => &[],
-                    };
-                    let mut found = false;
-                    for pool in pools {
-                        if !self
-                            .memory_rows(&reader, *pool, &filter, 1)
-                            .await?
-                            .is_empty()
-                        {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if !found {
-                        continue;
-                    }
+                    let rows = self
+                        .memory_rows(&reader, pool, &filter, chunk.len() as i64)
+                        .await?;
+                    allowed.extend(rows.into_iter().map(|row| format!("{prefix}:{}", row.id)));
+                }
+            }
+            let mut visible = Vec::new();
+            for t in entries_for_scope {
+                let reference = string(t, "ref");
+                if (public || !reference.is_empty()) && !allowed.contains(reference) {
+                    continue;
                 }
                 let suffix = if reference.is_empty() {
                     String::new()
@@ -264,40 +273,79 @@ impl PgWrite {
         key: Option<&WorkspaceCipher>,
         secret: Option<&str>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         let kind = string(v, "kind");
         if !matches!(kind, "embedding" | "rerank") {
             return Err(error("检索设置类型无效"));
         }
-        let version: i64 = val!(
-            self,
-            "SELECT coalesce((SELECT version FROM app.memory_retrieval_settings WHERE kind=$1),0)",
-            kind
-        );
-        if Some(version) != v["version"].as_i64() {
-            return Err(error("检索设置已变化，请刷新"));
-        }
-        let name = format!("retrieval-{kind}-key");
-        exec!(self, "DELETE FROM app.secrets WHERE id=$1", &name);
-        if v["reset"] == true {
+        let stale = || error("检索设置已变化，请刷新");
+        let version = v["version"]
+            .as_i64()
+            .filter(|v| *v >= 0)
+            .ok_or_else(stale)?;
+        let reset = v["reset"] == true;
+        let cipher = if reset {
+            None
+        } else {
+            secret
+                .map(|value| key.ok_or(CoreError::MissingService)?.encrypt(value))
+                .transpose()?
+        };
+        let changed = if reset {
+            let deleted = exec!(
+                self,
+                "DELETE FROM app.memory_retrieval_settings WHERE kind=$1 AND version=$2",
+                kind,
+                version
+            );
+            if version == 0 && deleted == 0 {
+                let exists: bool = val!(
+                    self,
+                    "SELECT EXISTS(SELECT FROM app.memory_retrieval_settings WHERE kind=$1)",
+                    kind
+                );
+                if !exists {
+                    return Ok(());
+                }
+            }
+            deleted
+        } else {
+            // Reset removes the row. A stale edit must never re-create it.
+            let sql = if version == 0 {
+                "INSERT INTO app.memory_retrieval_settings VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,1,$7)
+                 ON CONFLICT(wid,kind) DO UPDATE SET enabled=$2,format=$3,base_url=$4,model=$5,dimensions=$6,
+                   updated_at=$7,version=1 WHERE memory_retrieval_settings.version=$8"
+            } else {
+                "UPDATE app.memory_retrieval_settings SET enabled=$2,format=$3,base_url=$4,model=$5,dimensions=$6,
+                   updated_at=$7,version=version+1 WHERE kind=$1 AND version=$8"
+            };
             exec!(
                 self,
-                "DELETE FROM app.memory_retrieval_settings WHERE kind=$1",
-                kind
+                sql,
+                kind,
+                i64::from(v["enabled"] == true),
+                v["format"].as_str(),
+                string(v, "baseUrl"),
+                string(v, "model"),
+                v["dimensions"].as_i64().filter(|x| *x > 0),
+                now(),
+                version
+            )
+        };
+        if changed != 1 {
+            return Err(stale());
+        }
+        let name = format!("retrieval-{kind}-key");
+        if let Some(enc) = cipher {
+            exec!(
+                self,
+                "INSERT INTO app.secrets VALUES(app.current_wid(),$1,$2)
+              ON CONFLICT(wid,id) DO UPDATE SET ciphertext=excluded.ciphertext",
+                name,
+                enc
             );
         } else {
-            exec!(self,"INSERT INTO app.memory_retrieval_settings VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,1,$7)
-       ON CONFLICT(wid,kind) DO UPDATE SET enabled=excluded.enabled,format=excluded.format,base_url=excluded.base_url,model=excluded.model,dimensions=excluded.dimensions,updated_at=excluded.updated_at,version=memory_retrieval_settings.version+1",kind,i64::from(v["enabled"]==true),v["format"].as_str(),string(v,"baseUrl"),string(v,"model"),v["dimensions"].as_i64().filter(|x|*x>0),now());
-            if let Some(secret) = secret {
-                let enc = key.ok_or(CoreError::MissingService)?.encrypt(secret)?;
-                exec!(
-                    self,
-                    "INSERT INTO app.secrets VALUES(app.current_wid(),$1,$2)",
-                    name,
-                    enc
-                );
-            }
+            exec!(self, "DELETE FROM app.secrets WHERE id=$1", name);
         }
         if kind == "embedding" {
             exec!(
@@ -318,7 +366,6 @@ impl PgWrite {
         v: &Value,
         queue: Option<&dyn Organizer<PgWrite>>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         let actions = ["resumeBotId", "closeWorkId", "retryForgetId"]
             .iter()
@@ -403,23 +450,47 @@ impl PgWrite {
         {
             return Err(error("请选择可用的外部整理助手"));
         }
-        if get("organizerBotId") != old["organizerBotId"].as_str()
-            || enabled == 0 && old["enabled"] == 1
+        let cancel = get("organizerBotId") != old["organizerBotId"].as_str()
+            || enabled == 0 && old["enabled"] == 1;
+        if cancel
+            && queue.is_none()
+            && (get("organizerBotId").is_some() || old["organizerBotId"].is_string())
         {
-            if let Some(queue) = queue {
-                queue.cancel(self).await?;
-            } else if get("organizerBotId").is_some() || old["organizerBotId"].is_string() {
-                return Err(CoreError::MissingService);
-            }
+            return Err(CoreError::MissingService);
+        }
+        let version = old["version"].as_i64().ok_or(CoreError::Internal)?;
+        let sql = if version == 0 {
+            "INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version)
+             VALUES(app.current_wid(),1,$1,$2,$3,$4,$5,$6,1) ON CONFLICT(wid,id) DO UPDATE
+             SET enabled=$1,model=$2,model_connection_id=$3,fallback_model=$4,fallback_connection_id=$5,
+                 organizer_bot_id=$6,version=1 WHERE workspace_memory_settings.version=$7"
+        } else {
+            "UPDATE app.workspace_memory_settings SET enabled=$1,model=$2,model_connection_id=$3,
+                fallback_model=$4,fallback_connection_id=$5,organizer_bot_id=$6,version=version+1
+             WHERE id=1 AND version=$7"
+        };
+        if exec!(
+            self,
+            sql,
+            enabled,
+            primary.0,
+            primary.1,
+            backup.0,
+            backup.1,
+            get("organizerBotId"),
+            version
+        ) != 1
+        {
+            return Err(error("记忆设置已变化，请刷新"));
+        }
+        if cancel && let Some(queue) = queue {
+            queue.cancel(self).await?;
         }
         exec!(
             self,
             "DELETE FROM app.memory_work WHERE NOT uncertain AND bot_id IN (SELECT id FROM app.bots WHERE owner_user_id=$1)",
             owner
         );
-        exec!(self,"INSERT INTO app.workspace_memory_settings(wid,id,enabled,model,model_connection_id,fallback_model,fallback_connection_id,organizer_bot_id,version)
-     VALUES(app.current_wid(),1,$1,$2,$3,$4,$5,$6,1) ON CONFLICT(wid,id) DO UPDATE SET enabled=excluded.enabled,model=excluded.model,model_connection_id=excluded.model_connection_id,fallback_model=excluded.fallback_model,fallback_connection_id=excluded.fallback_connection_id,organizer_bot_id=excluded.organizer_bot_id,version=workspace_memory_settings.version+1",
-     enabled,primary.0,primary.1,backup.0,backup.1,get("organizerBotId"));
         exec!(self,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,cursor_seq,episode_cursor,updated_at)
      SELECT b.wid,b.id,$1,coalesce((SELECT max(seq) FROM app.message WHERE bot_id=b.id),0),coalesce((SELECT max(created_at) FROM app.conversation_episodes WHERE bot_id=b.id),0),$2 FROM app.bots b WHERE b.owner_user_id=$3
      ON CONFLICT(wid,bot_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at,version=assistant_memory_settings.version+1,last_error=NULL,next_attempt=0,
@@ -436,7 +507,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn save_memory_core(&mut self, owner: &str, v: &Value) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         let bot = required(v, "botId", 100)?;
         let old = self.memory_core(owner, bot).await?;
@@ -452,14 +522,18 @@ impl PgWrite {
         if content == old[scope]["content"] {
             return Ok(old);
         }
-        exec!(
-            self,
-            "INSERT INTO app.assistant_core_memory VALUES(app.current_wid(),$1,$2,$3,1,$4) ON CONFLICT(wid,scope,bot_id) DO UPDATE SET content=excluded.content,version=assistant_core_memory.version+1,updated_at=excluded.updated_at",
-            scope,
-            k,
-            content.to_string(),
-            now()
-        );
+        let version = v["version"].as_i64().ok_or(CoreError::Invalid)?;
+        let sql = if version == 0 {
+            "INSERT INTO app.assistant_core_memory VALUES(app.current_wid(),$1,$2,$3,1,$4)
+             ON CONFLICT(wid,scope,bot_id) DO UPDATE SET content=$3,version=1,updated_at=$4
+             WHERE assistant_core_memory.version=$5"
+        } else {
+            "UPDATE app.assistant_core_memory SET content=$3,version=version+1,updated_at=$4
+             WHERE scope=$1 AND bot_id=$2 AND version=$5"
+        };
+        if exec!(self, sql, scope, k, content.to_string(), now(), version) != 1 {
+            return Err(error("核心记忆已被更新，请按最新版本重新提交"));
+        }
         let view = self.memory_core(owner, bot).await?;
         if view["tokens"].as_u64().unwrap_or(1501) > 1500 || view[scope]["content"] != content {
             return Err(error("核心记忆超过限制或包含不可用引用"));
@@ -467,7 +541,6 @@ impl PgWrite {
         Ok(view)
     }
     pub async fn memory_import(&mut self, owner: &str, data: &Value) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         let bot = required(data, "botId", 100)?;
         if !self.memory_enabled(owner, bot).await? {

@@ -1,4 +1,5 @@
 use super::*;
+use core_store::domains::memory::MemoryProgress;
 
 // Observe the real scheduled input without contacting a model. Only a live,
 // hash-verified reference may be used in the revision.
@@ -140,15 +141,35 @@ async fn withdraw_and_review(db: core_store::postgres::fixture::Database, bot: &
     .unwrap();
     assert!(erased);
     assert!(rows().await.is_empty());
-    let bots = [bot.to_owned()];
+    let page = store
+        .read(&ctx)
+        .await
+        .unwrap()
+        .review_maintenance(OWNER)
+        .await
+        .unwrap()
+        .unwrap();
     let mut tx = store.write(&ctx, &fence).await.unwrap();
-    assert_eq!(
-        tx.memory_batch(OWNER, &Local, &bots, &bots, &Default::default())
-            .await
-            .unwrap(),
-        1
-    );
+    tx.maintain_reviews(OWNER, &page).await.unwrap();
     tx.commit().await.unwrap();
+    // Migration initialization and dispatch use different transactions.
+    // Re-reading the proposal must not consume the deletion review.
+    for expected in [MemoryProgress::Continue, MemoryProgress::Moved] {
+        let plan = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .prepare_memory(OWNER, bot)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(
+            tx.schedule_memory(OWNER, &Local, plan).await.unwrap(),
+            expected
+        );
+        tx.commit().await.unwrap();
+    }
     let key: String = sqlx::query_scalar(
         "SELECT id FROM app.memory_work WHERE bot_id=$1 AND kind='message-deletion'",
     )

@@ -81,6 +81,136 @@ fn register() -> Request {
     )
 }
 
+fn claim<'a>(provider: &'a Provider, login: &'a str, subject: &'a str) -> UnifiedSignup<'a> {
+    UnifiedSignup {
+        provider,
+        subject,
+        email_sha256: None,
+        runtime_login: login,
+        display_name: "Signup",
+        workspace_epoch: 1,
+    }
+}
+
+#[tokio::test]
+async fn concurrent_signups_share_the_runtime_but_only_reuse_the_same_subject() {
+    isolated(|db| async move {
+        let (f, _pool, login) = signup_fixture(&db, false).await;
+        let mut first = f.g.write(&call()).await.unwrap();
+        let provider = first.provider().await.unwrap();
+        let winner = first
+            .provision_unified_signup(claim(&provider, &login, "a"))
+            .await
+            .unwrap();
+
+        // Hold the first allocation open through a complete unrelated signup.
+        let mut other = f.g.write(&call()).await.unwrap();
+        let independent = other
+            .provision_unified_signup(claim(&provider, &login, "b"))
+            .await
+            .unwrap();
+        assert_ne!(independent.account_wid, winner.account_wid);
+        other.commit().await.unwrap();
+
+        let mut replay = f.g.write(&call()).await.unwrap();
+        let (same, committed) = tokio::join!(
+            replay.provision_unified_signup(claim(&provider, &login, "a")),
+            first.commit()
+        );
+        committed.unwrap();
+        let same = same.unwrap();
+        assert_eq!(same.account_wid, winner.account_wid);
+        assert!(same.signup_pending);
+        replay.commit().await.unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM control.workspace WHERE legacy_key LIKE 'unified:%'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(count, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deletion_wins_on_either_side_of_the_signup_insert() {
+    isolated(|db| async move {
+        let (f, pool, login) = signup_fixture(&db, false).await;
+        let provider = f.g.read().await.unwrap().provider().await.unwrap();
+        let locator = |subject: &str, wid| Locator {
+            issuer: provider.base.clone(),
+            subject: subject.to_owned(),
+            wid,
+            session: Session {
+                id: "old".into(),
+                version: 1,
+            },
+        };
+        let mut deleted = f.g.write(&call()).await.unwrap();
+        deleted
+            .tombstone(&locator("gone", Uuid::new_v4()))
+            .await
+            .unwrap();
+        // A tombstone for a different subject cannot stall provisioning.
+        let mut first = f.g.write(&call()).await.unwrap();
+        let route = first
+            .provision_unified_signup(claim(&provider, &login, "pending"))
+            .await
+            .unwrap();
+        let mut late = f.g.write(&call()).await.unwrap();
+        let (rejected, committed) = tokio::join!(
+            late.provision_unified_signup(claim(&provider, &login, "gone")),
+            deleted.commit()
+        );
+        committed.unwrap();
+        assert!(matches!(rejected, Err(CoreError::Forbidden)));
+        drop(late);
+
+        // The opposite order must retire the pending route in the same
+        // transaction as the tombstone, without a second activation.
+        let mut delete = f.g.write(&call()).await.unwrap();
+        let pending = locator("pending", route.account_wid);
+        let (removed, committed) = tokio::join!(delete.tombstone(&pending), first.commit());
+        committed.unwrap();
+        removed.unwrap();
+        delete.commit().await.unwrap();
+        let can_activate: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM control.unified_workspace_manifest($1,1))",
+        )
+        .bind(route.account_wid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!can_activate);
+
+        let mut check = f.g.write(&call()).await.unwrap();
+        let rows = check.list_account_routes(None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, AccountRouteState::Disabled);
+        assert_eq!(rows[0].route_epoch, route.route_epoch + 1);
+        assert!(
+            !check
+                .finish_unified_signup(route.account_wid)
+                .await
+                .unwrap()
+        );
+        assert!(
+            check
+                .set_account_route_state(route.account_wid, AccountRouteState::Active)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            check
+                .provision_unified_signup(claim(&provider, &login, "pending"))
+                .await,
+            Err(CoreError::Forbidden)
+        ));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn unified_registration_seeds_one_fenced_runtime_and_scopes_onboarding() {
     async fn scenario(db: Database) {
@@ -125,7 +255,9 @@ async fn unified_registration_seeds_one_fenced_runtime_and_scopes_onboarding() {
             "SELECT NOT has_function_privilege(
                 'control.provision_unified_signup(uuid,text,text,text,text,uuid,bigint,text,bigint)','EXECUTE')
                 AND NOT has_any_column_privilege('control.account_route','INSERT')
-                AND NOT has_any_column_privilege('control.account_sessions','INSERT')"
+                AND NOT has_any_column_privilege('control.account_sessions','INSERT')
+                AND NOT has_any_column_privilege('control.signup_subject_state','SELECT,INSERT,UPDATE')
+                AND NOT has_any_column_privilege('control.principal_binding','SELECT,INSERT,UPDATE')"
         ).fetch_one(&db.import).await.unwrap();
         assert!(restricted);
         let (cut_id, core, public, can_initialize): (Uuid, String, String, bool) =

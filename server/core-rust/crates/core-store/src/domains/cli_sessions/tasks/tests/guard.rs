@@ -47,7 +47,6 @@ async fn reserved_send_survives_new_errors_and_cancellation_without_resetting_li
         db.seed(&store, &ctx, &fence, SEED).await;
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         for (n, attempt) in [(1, 1), (2, 2), (3, 2), (4, 3), (5, 4)] {
             plan(&mut tx, &c, n, "overloaded").await;
@@ -87,7 +86,6 @@ async fn restored_turn_preserves_boundary_error() {
         let c = WorkspaceCipher::from_root(&[23; 32], None).unwrap();
         db.seed(&store, &ctx, &fence, SEED).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         plan(&mut tx, &c, 1, "overloaded deploy").await;
         sqlx::query("DELETE FROM app.cli_tasks WHERE kind='supervision'")
             .execute(tx.connection())
@@ -123,14 +121,12 @@ async fn turn_and_reservation_serialize_and_queue_always_wins() {
     db.seed(&store,&ctx,&fence,SEED).await;
     let socket=Uuid::new_v4();
     let mut tx=store.write(&ctx,&fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     connect(&mut tx, socket).await;
     plan(&mut tx,&c,1,"overloaded").await;
     let id=latest(&mut tx).await.0;
     tx.commit().await.unwrap();
     let mut a=store.write(&ctx,&fence).await.unwrap();
     let mut b=store.write(&ctx,&fence).await.unwrap();
-    a.lock_workflow().await.unwrap();
     let v=json!({"type":"cli.turn","reason":"error","turn":2,"endedAt":2,"error":"overloaded"});
     a.cli_event(KEY,&v,&c,"ws","owner").await.unwrap();
     let mut concurrent=Box::pin(reserve(&mut b,&c,socket,&id));
@@ -146,7 +142,6 @@ async fn turn_and_reservation_serialize_and_queue_always_wins() {
         "UPDATE app.cli_agent_workbench SET pending_handoff_json='{}'",
         "INSERT INTO app.cli_agent_supervision VALUES(app.current_wid(),'*','{\"settings\":{\"transientRetry\":false}}',1)"] {
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query(sql).execute(tx.connection()).await.unwrap();
         assert!(reserve(&mut tx,&c,socket,&new).await.is_err());
     }
@@ -155,7 +150,6 @@ async fn turn_and_reservation_serialize_and_queue_always_wins() {
         "INSERT INTO app.cli_board_changes(wid,workbench_id,source,version) VALUES(app.current_wid(),'w','switch:1',1)"
     ] {
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query(sql).execute(tx.connection()).await.unwrap();
         assert!(!tx.cli_eligible(KEY,2).await.unwrap());
         assert!(matches!(reserve(&mut tx,&c,socket,&new).await, Err(CoreError::Conflict)));
@@ -163,7 +157,6 @@ async fn turn_and_reservation_serialize_and_queue_always_wins() {
     }
     for state in ["pending","claimed","uncertain"] {
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.cli_agent_outbox(wid,id,workbench_id,session_key,seq,client_message_id,request_id,body,delivery,status,created_at,updated_at)
           VALUES(app.current_wid(),'q','w',$1,1,'m','r','x','queue',$2,1,1)").bind(KEY).bind(state).execute(tx.connection()).await.unwrap();
         assert!(!tx.cli_eligible(KEY,2).await.unwrap());
@@ -190,7 +183,6 @@ async fn unknown_bot_and_fork_turns_only_refresh_desktop_and_pending_is_deferred
     let c=WorkspaceCipher::from_root(&[25;32],None).unwrap();
     db.seed(&store,&ctx,&fence,SEED).await;
     let mut tx=store.write(&ctx,&fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     for (n,actor) in [(1,""),(2,"team:a"),(3,"bot:a"),(4,"core"),(5,"user"),(6,"user")] {
         if !actor.is_empty(){
             sqlx::query("INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
@@ -291,7 +283,6 @@ async fn triage_offline_can_change_answer_but_uncertain_cannot_repeat() {
         let c = WorkspaceCipher::from_root(&[26; 32], None).unwrap();
         db.seed(&store, &ctx, &fence, SEED).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let socket = Uuid::new_v4();
         connect(&mut tx, socket).await;
         sqlx::query("INSERT INTO app.cli_agent_supervision_actions(wid,id,session_key,turn,ended_at,kind,attempt,due_at,status,reason,created_at)
@@ -482,7 +473,6 @@ async fn external_completions_are_idempotent_and_fenced_by_attempt() {
         let c = WorkspaceCipher::from_root(&[33; 32], None).unwrap();
         db.seed(&store, &ctx, &fence, SEED).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.cli_schedule("next_step", KEY, "next", &json!({"endedAt":1}), 0, &c)
             .await
             .unwrap();
@@ -638,7 +628,7 @@ async fn uncommitted_user_input_serializes_with_supervisor_admission() {
         tx.commit().await.unwrap();
         let mut user=store.write(&ctx,&fence).await.unwrap();
         let mut auto=store.write(&ctx,&fence).await.unwrap();
-        // Submit must take the workflow lock itself, even without a Hub.
+        // Submit and supervision must coordinate on this board, even without a Hub.
         user.cli_submit(KEY,&json!({"requestId":"human","clientMessageId":"human","text":"user first","delivery":"queue"}),&c).await.unwrap();
         let mut pending=Box::pin(reserve(&mut auto,&c,socket,&id));
         assert!(tokio::time::timeout(Duration::from_millis(50),&mut pending).await.is_err());
@@ -646,7 +636,6 @@ async fn uncommitted_user_input_serializes_with_supervisor_admission() {
         assert!(pending.await.is_err());
         drop(auto);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(latest(&mut tx).await.1,"pending");
         assert!(!tx.cli_eligible(KEY,1).await.unwrap());
         let dispatch=tx.cli_claim(KEY,socket,Some("rpc"),&c).await.unwrap().unwrap();
@@ -664,7 +653,6 @@ async fn translation_receipt_backoff_reuses_first_id_then_admits_only_the_next_p
         let c = WorkspaceCipher::from_root(&[28; 32], None).unwrap();
         db.seed(&store, &ctx, &fence, SEED).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.cli_schedule("translation", KEY, "source", &json!({"itemId":"a"}), 0, &c)
             .await
             .unwrap();
@@ -792,7 +780,6 @@ async fn mobile_errors_strip_sensitive_fields_before_truncation_and_keep_supervi
         let c = WorkspaceCipher::from_root(&[29; 32], None).unwrap();
         db.seed(&store, &ctx, &fence, SEED).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason)
           VALUES(app.current_wid(),$1,'ws','owner','error',1,1,1,'error')").bind(KEY).execute(tx.connection()).await.unwrap();
         let long = "请".repeat(150);

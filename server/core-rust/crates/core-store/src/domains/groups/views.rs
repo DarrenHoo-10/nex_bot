@@ -137,15 +137,74 @@ impl PreparedUpload {
         })
     }
 }
+#[derive(PartialEq, Eq)]
 pub struct SealedFile {
+    id: String,
+    message: String,
     name: String,
     mime: String,
+    size: i64,
     cipher: String,
+    object: Option<String>,
+    digest: Option<String>,
 }
 impl SealedFile {
-    pub fn open(self, key: &VaultKey) -> Result<Value> {
-        let raw = key.decrypt(&self.cipher)?;
+    pub fn remote(&self) -> Result<Option<(String, &str, &str, usize)>> {
+        use crate::domains::attachments::ObjectOwner;
+        match (&self.object, &self.digest) {
+            (None, None) if !self.cipher.is_empty() => Ok(None),
+            (Some(key), Some(digest)) if self.cipher.is_empty() => {
+                let size = usize::try_from(self.size)
+                    .ok()
+                    .filter(|n| (1..=core_domain::domains::attachments::MAX_ARCHIVE).contains(n))
+                    .ok_or(CoreError::TooLarge)?;
+                Ok(Some((
+                    ObjectOwner::Group.object_id(&self.id),
+                    key,
+                    digest,
+                    size,
+                )))
+            }
+            _ => Err(CoreError::Conflict),
+        }
+    }
+
+    pub fn open(self, key: &VaultKey, downloaded: Option<String>) -> Result<Value> {
+        if self.object.is_some() != downloaded.is_some() {
+            return Err(CoreError::Conflict);
+        }
+        let raw = key.decrypt(&downloaded.unwrap_or(self.cipher))?;
         Ok(json!({"name":self.name,"mime":self.mime,"data":raw.as_str()}))
+    }
+}
+impl PgWrite {
+    /// Same membership, task scope and join boundary on both sides of OSS I/O.
+    pub async fn group_tool_file(
+        &mut self,
+        port: &Port,
+        task: &str,
+        input: &Value,
+    ) -> Result<SealedFile> {
+        trusted(self.context())?;
+        if !self.tool_caller(task).await?.source.allows("group.file") {
+            return Err(CoreError::Forbidden);
+        }
+        if let ToolPermission::ConsentRequired(msg) = self
+            .check_group_tool(port, task, "group.file", input)
+            .await?
+        {
+            return Err(invalid(msg));
+        }
+        let bot:String=sqlx::query_scalar("SELECT t.bot_id FROM app.tasks t JOIN app.bots b ON (b.wid,b.id)=(t.wid,t.bot_id)
+            WHERE t.wid=app.current_wid() AND t.id=$1 AND t.ended_at IS NULL AND b.status='active' AND b.owner_user_id='local-owner'
+            AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE (f.wid,f.task_id)=(t.wid,t.id))")
+            .bind(task).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Forbidden)?;
+        let room = self
+            .load_room(port, text(&input["groupId"], 100)?, false)
+            .await?;
+        let joined = room.member(&bot).ok_or(CoreError::Forbidden)?.joined;
+        self.sealed_group_file(&room, text(&input["attachmentId"], 100)?, joined)
+            .await
     }
 }
 impl PgWrite {
@@ -155,7 +214,7 @@ impl PgWrite {
         group: &str,
         file: PreparedUpload,
     ) -> Result<Value> {
-        let now = self.group_lock().await?;
+        let now = self.group_now().await?;
         let group = text(&json!(group), 100)?.to_owned();
         let session = match self.context().principal() {
             Principal::User(id) if id == "local-owner" => self
@@ -197,27 +256,10 @@ impl PgWrite {
         now: i64,
     ) -> Result<Value> {
         let wid = self.context().wid();
-        sqlx::query(
-            "DELETE FROM app.group_files WHERE wid=$1 AND message_id IS NULL AND created_at<$2",
-        )
-        .bind(wid)
-        .bind(now - 86400000)
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
-        let used: i64 = sqlx::query_scalar(
-            "SELECT coalesce(sum(size),0)::bigint FROM app.group_files WHERE wid=$1",
-        )
-        .bind(wid)
-        .fetch_one(self.connection())
-        .await
-        .map_err(db_error)?;
-        if used + file.size > 200 * 1024 * 1024 {
-            return Err(invalid("群附件空间已满"));
-        }
         let id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO app.group_files(wid,id,group_id,session_id,name,size,mime,ciphertext,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
             .bind(wid).bind(&id).bind(group).bind(session).bind(&file.name).bind(file.size).bind(file.mime).bind(file.ciphertext).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        self.notify_on_commit("attachments.archive");
         Ok(json!({"id":id,"name":file.name,"size":file.size}))
     }
 }
@@ -228,10 +270,20 @@ impl<M: Send> PgTx<M> {
         id: &str,
         joined: i64,
     ) -> Result<SealedFile> {
-        let (name,mime,cipher):(String,String,String)=sqlx::query_as("SELECT f.name,f.mime,f.ciphertext FROM app.group_files f JOIN app.group_messages m
+        use sqlx::Row;
+        let row=sqlx::query("SELECT f.message_id,f.name,f.mime,f.size,f.ciphertext,f.object_key,f.ciphertext_hash FROM app.group_files f JOIN app.group_messages m
             ON f.wid=m.wid AND f.group_id=m.group_id AND f.message_id=m.id WHERE f.wid=$1 AND f.group_id=$2 AND f.id=$3 AND m.deleted_at IS NULL AND m.seq>$4")
             .bind(self.context().wid()).bind(&r.group).bind(id).bind(joined).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||invalid("群文件不可用"))?;
-        Ok(SealedFile { name, mime, cipher })
+        Ok(SealedFile {
+            id: id.into(),
+            message: row.try_get("message_id").map_err(db_error)?,
+            name: row.try_get("name").map_err(db_error)?,
+            mime: row.try_get("mime").map_err(db_error)?,
+            size: row.try_get("size").map_err(db_error)?,
+            cipher: row.try_get("ciphertext").map_err(db_error)?,
+            object: row.try_get("object_key").map_err(db_error)?,
+            digest: row.try_get("ciphertext_hash").map_err(db_error)?,
+        })
     }
     pub(super) async fn group_file(
         &mut self,
@@ -242,7 +294,13 @@ impl<M: Send> PgTx<M> {
         joined: i64,
     ) -> Result<Value> {
         let id = text(&input["attachmentId"], 100)?;
-        let SealedFile { name, mime, cipher } = self.sealed_group_file(r, id, joined).await?;
+        let file = self.sealed_group_file(r, id, joined).await?;
+        if file.remote()?.is_some() {
+            return Err(CoreError::Conflict);
+        }
+        let SealedFile {
+            name, mime, cipher, ..
+        } = file;
         let clear = svc.key.decrypt(&cipher)?;
         let data = clear.as_str();
         if a.bot.is_none() || (a.task.is_none() && input["download"] == true) {

@@ -117,8 +117,7 @@ impl AttachmentLifecycle {
     /// when this returns false, so link all of them in this transaction.
     pub async fn reserve_object(&self, tx: &mut PgWrite, key: &str, token: &str) -> Result<bool> {
         // start_bot_object already holds the claim, cleanup row and key.
-        // Never acquire the workflow lock behind them. Recheck the token
-        // and take the same row/key pair for direct adapter calls as well.
+        // Direct adapter calls recheck the token and take the same row/key pair.
         let wid = tx.context().wid();
         let operation=sqlx::query_scalar::<_,Option<String>>(
             "SELECT operation_id FROM app.bot_object_cleanup WHERE wid=$1 AND token=$2 AND object_key=$3 FOR UPDATE")
@@ -243,7 +242,6 @@ impl PgWrite {
 
     #[cfg(feature = "test-support")]
     pub async fn explain_archive_cleanup(&mut self, bot: &str) -> Result<String> {
-        self.lock_workflow().await?;
         let sql = format!("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) {CLEAN_ARCHIVES}");
         Ok(sqlx::query_scalar::<_, String>(&sql)
             .bind(self.context().wid())
@@ -264,7 +262,6 @@ impl PgWrite {
         limit: u16,
         links: &Links,
     ) -> Result<Option<String>> {
-        self.lock_workflow().await?;
         self.attachment_operation(operation, bot).await?;
         let wid = self.context().wid();
         if !(1..=64).contains(&limit) {
@@ -501,9 +498,8 @@ impl PgWrite {
     }
 
     /// D25 and other publishers must use this in the same transaction as
-    /// the new reference, taking the workflow lock before any row locks.
+    /// the new reference.
     pub async fn guard_attachment_object_reference(&mut self, key: &str) -> Result<()> {
-        self.lock_workflow().await?;
         self.guard_bot_object_reference(key).await?;
         // Imported deletions may not have an outbox row yet. Every round
         // counts, including old unknowns without a durable reservation.

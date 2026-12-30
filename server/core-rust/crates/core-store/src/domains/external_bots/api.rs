@@ -67,7 +67,6 @@ impl PgWrite {
         group: &str,
         file: crate::domains::groups::PreparedUpload,
     ) -> Result<Response> {
-        self.lock_workflow().await?;
         self.credentials(hash, false, false).await?;
         let mut f = self.store_group_upload(&svc.group()?, group, file).await?;
         f["groupId"] = json!(group);
@@ -86,7 +85,6 @@ impl PgWrite {
     ) -> Result<Response> {
         let op = r.op;
         let (object, v) = (r.object.as_str(), &r.data);
-        self.lock_workflow().await?;
         let row = self.credentials(digest, false, false).await?;
         if op == Mcp {
             return Ok(Response::Json(Value::Null));

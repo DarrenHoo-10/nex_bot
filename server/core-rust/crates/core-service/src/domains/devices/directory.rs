@@ -6,7 +6,7 @@ use core_store::{
 
 /// Call after the issuing transaction commits. Both CLI and D08 wait here.
 /// Only the independent directory worker talks to G. No transaction or
-/// workflow lock is held across a network call, delay or cancellation.
+/// row lock is held across a network call, delay or cancellation.
 pub async fn confirmed_pairing(
     store: &PgStore,
     ctx: &WorkspaceContext,

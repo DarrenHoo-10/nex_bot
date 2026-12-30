@@ -147,7 +147,7 @@ impl Workspace {
             todos::text(&body["content"], 50_000)?;
         }
         let bridge = library(tx, r.actor);
-        tx.library_lock().await?;
+        tx.ensure_library_settings().await?;
         let snapshot = bridge.locked_snapshot(tx).await?;
         let mut inv = tx.library_inventory(snapshot.source, &self.cipher).await?;
         inv.books.retain(|b| b.scope == "workspace");

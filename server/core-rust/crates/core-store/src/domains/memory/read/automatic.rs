@@ -23,20 +23,39 @@ const AGENT_RIGHTS: &str = r#"
  )
 "#;
 
-// Hash each authorized source once, irrespective of how many facts cite it.
-// The map is a scalar InitPlan. A missing or malformed reference fails closed.
+// Fetch only current refs for the candidate page. Every element contributes
+// a vote, including duplicates and malformed refs. IS TRUE turns NULL into a
+// rejection before bool_and, and an empty array cannot form a group.
 const VERIFIED_REFS: &str = r#"
-    jsonb_array_length(m.refs_json::jsonb)>0 AND NOT EXISTS (
-        SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
-        WHERE (
-            ((SELECT msgs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
-             AND ((SELECT msgs FROM source_hashes)->(ref->>'id')->>0=$3 OR m.bot_id<>$3 OR m.topic_owner='user'))
-            OR
-            ((SELECT briefs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
-             AND ((SELECT briefs FROM source_hashes)->(ref->>'id')->>0=$3 OR m.bot_id<>$3 OR m.topic_owner='user'))
-        ) IS NOT TRUE
+    page_refs AS MATERIALIZED (
+      SELECT m.wid,m.id,m.bot_id,m.topic_owner,r.ref_id,r.ref_hash
+      FROM candidates m JOIN LATERAL (
+        SELECT ref_id,ref_hash FROM app.assistant_memory_refs
+        WHERE wid=m.wid AND memory_id=m.id AND history_version IS NULL OFFSET 0
+      ) r ON true
+    ), source_ids AS MATERIALIZED (
+      SELECT DISTINCT ref_id AS id FROM page_refs WHERE ref_id IS NOT NULL
+    ), source_hashes AS MATERIALIZED (
+      SELECT
+        (SELECT jsonb_object_agg(s.id,jsonb_build_array(s.bot_id,s.content_hash))
+         FROM originals s WHERE s.id=ANY(ARRAY(SELECT id FROM source_ids))) AS msgs,
+        (SELECT jsonb_object_agg('episode:'||e.id,jsonb_build_array(e.bot_id,e.content_hash))
+         FROM episodes e WHERE e.id=ANY(ARRAY(SELECT substr(id,9) FROM source_ids WHERE starts_with(id,'episode:')))) AS briefs
+    ), leaves AS MATERIALIZED (
+      SELECT m.wid,m.id FROM page_refs m GROUP BY m.wid,m.id
+      HAVING bool_and((
+        ((SELECT msgs FROM source_hashes)->m.ref_id->>1=m.ref_hash
+         AND ((SELECT msgs FROM source_hashes)->m.ref_id->>0=$3 OR m.bot_id<>$3 OR m.topic_owner='user'))
+        OR
+        ((SELECT briefs FROM source_hashes)->m.ref_id->>1=m.ref_hash
+         AND ((SELECT briefs FROM source_hashes)->m.ref_id->>0=$3 OR m.bot_id<>$3 OR m.topic_owner='user'))
+      ) IS TRUE)
     )
 "#;
+
+pub(in crate::domains::memory) fn owner_verified_refs() -> String {
+    VERIFIED_REFS.replace("$3", "m.bot_id")
+}
 
 const BOT_FILTER: &str = r#"
  WHERE b.status<>'deleted' AND coalesce(((SELECT jsonb_object_agg(id,allowed) FROM
@@ -83,7 +102,7 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
                 AGENT_RIGHTS,
                 policy,
                 "",
-                VERIFIED_REFS.replace("$3", "m.bot_id"),
+                owner_verified_refs(),
                 "'source','assistant','botName',m.bot_name",
             )
         }
@@ -123,18 +142,9 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
         AND b.owner_user_id=$1 AND m.status='active' AND m.kind IN ('topic','fact','experience')
         AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE wid=app.current_wid() AND id=1 AND enabled=1)
         AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='memories' AND h.ids ? m.id)
-      ), source_ids AS MATERIALIZED (
-        SELECT DISTINCT ref->>'id' AS id FROM eligible m CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) ref
-        WHERE m.role IS DISTINCT FROM 'container'
-      ), source_hashes AS MATERIALIZED (
-        SELECT
-          (SELECT jsonb_object_agg(s.id,jsonb_build_array(s.bot_id,encode(sha256(convert_to(s.content,'UTF8')),'hex')))
-           FROM originals s WHERE s.id=ANY(ARRAY(SELECT id FROM source_ids))) AS msgs,
-          (SELECT jsonb_object_agg('episode:'||e.id,jsonb_build_array(e.bot_id,encode(sha256(convert_to(e.body,'UTF8')),'hex')))
-           FROM episodes e WHERE e.id=ANY(ARRAY(SELECT substr(id,9) FROM source_ids WHERE starts_with(id,'episode:')))) AS briefs
-      ), leaves AS MATERIALIZED (
-        SELECT wid,id FROM eligible m WHERE role IS DISTINCT FROM 'container' AND {verified}
-      ), leaf_keys AS MATERIALIZED (
+      ), candidates AS (
+        SELECT wid,id,bot_id,topic_owner FROM eligible WHERE role IS DISTINCT FROM 'container'
+      ), {verified}, leaf_keys AS MATERIALIZED (
         SELECT coalesce(jsonb_object_agg(id,true),'{{}}') ids FROM leaves
       ), complete_leaves AS MATERIALIZED (
         SELECT wid,id FROM leaves
@@ -153,10 +163,11 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
       )
       SELECT m.wid,m.id,m.title,m.content,m.version,m.updated_at,
          jsonb_build_object('botId',m.bot_id,'kind',m.kind,'refs',CASE WHEN m.role='container' THEN (
-           SELECT jsonb_agg(DISTINCT ref ORDER BY ref)
+           SELECT jsonb_agg(DISTINCT obj.ref ORDER BY obj.ref)
            FROM children c JOIN eligible child ON child.id=c.topic_id AND child.wid=c.wid
            JOIN complete_leaves ok ON ok.id=child.id AND ok.wid=child.wid
-           CROSS JOIN LATERAL jsonb_array_elements(child.refs_json::jsonb) ref
+           JOIN app.assistant_memory_refs r ON r.wid=child.wid AND r.memory_id=child.id AND r.history_version IS NULL
+           CROSS JOIN LATERAL (SELECT child.refs_json::jsonb -> ((r.ord-1)::int) AS ref) obj
            WHERE c.parent_id=m.id AND c.wid=m.wid
          ) ELSE m.refs_json::jsonb END,'aliases',m.aliases_json::jsonb,{extra}) extra
       FROM eligible m WHERE (SELECT jsonb_object_agg(id,true) FROM winners) ? m.id"#
@@ -193,6 +204,15 @@ impl Page {
         } else {
             "AND (cardinality($1)=0 OR m.id=ANY($1)) AND m.id IN (SELECT ref FROM app.memory_posting WHERE wid=app.current_wid() AND kind='memory' AND gram=ANY($2))"
         };
+        // The projection uses ->>, which also stringifies numbers. Preserve
+        // the old JSON string match before applying the candidate limit.
+        let source = if message.is_some() {
+            "AND EXISTS (SELECT FROM app.assistant_memory_refs r
+              WHERE r.wid=m.wid AND r.memory_id=m.id AND r.history_version IS NULL AND r.ref_id=$6
+                AND m.refs_json::jsonb -> ((r.ord-1)::int) -> 'id'=to_jsonb($6::text))"
+        } else {
+            ""
+        };
         let boost = if agent { "m.id=ANY($1)" } else { "false" };
         let absent = if missing.is_some() {
             "AND NOT EXISTS(SELECT FROM app.memory_vectors v WHERE v.wid=m.wid AND v.kind='memory' AND v.ref_id=m.id AND v.model=$7 AND ($8=0 OR v.dims=$8)) AND trim(m.title||m.content)<>''"
@@ -202,7 +222,7 @@ impl Page {
         let sql=format!("WITH params AS (SELECT $1::text[],$2::text[],$3::boolean,$4::bigint,$5::text,$6::text,$7::text,$8::bigint)
          SELECT ({boost}) AS priority,m.updated_at,m.id FROM app.assistant_memories m
          WHERE m.wid=app.current_wid() AND m.status='active' AND m.kind IN ('topic','fact','experience') {restrict} {absent}
-          AND ($6 IS NULL OR m.refs_json::jsonb @>jsonb_build_array(jsonb_build_object('id',$6::text)))
+          {source}
           AND ($3 IS NULL OR ({boost})<$3 OR (({boost})=$3 AND (m.updated_at<$4 OR (m.updated_at=$4 AND m.id>$5))))
          ORDER BY priority DESC,m.updated_at DESC,m.id LIMIT 512");
         let (model, dims) = missing.unwrap_or_default();

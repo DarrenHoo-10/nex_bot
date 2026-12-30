@@ -891,6 +891,27 @@ async fn privilege_checks_read_live_catalog_and_verify_scope() {
             .unwrap();
         assert!(database::binding(&db.admin, &user, db.wid).await);
         assert!(!database::binding(&db.admin, &user, Uuid::new_v4()).await);
+        // Model the ACLs of an existing import login after upgrading. It
+        // never received blanket grants on the new runtime-only tables.
+        let login: String = sqlx::query_scalar("SELECT quote_ident($1)")
+            .bind(&user)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        sqlx::query(&format!(
+            "REVOKE SELECT, INSERT ON app.capacity_revisions, app.vault_mask_checks, app.feishu_image_deletions,
+                app.attachment_visibility, app.assistant_memory_refs, app.assistant_memory_refs_short,
+                app.assistant_memory_refs_long FROM {login}"
+        ))
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            "REVOKE INSERT ON app.vault_mask_epochs FROM {login}"
+        ))
+        .execute(&db.admin)
+        .await
+        .unwrap();
         let mut tx = db.import.begin().await.unwrap();
         sqlx::query("SET TRANSACTION READ ONLY")
             .execute(&mut *tx)

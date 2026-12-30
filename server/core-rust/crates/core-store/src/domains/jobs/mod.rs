@@ -268,9 +268,8 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    async fn job_lock(&mut self) -> Result<i64> {
+    async fn job_now(&mut self) -> Result<i64> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await

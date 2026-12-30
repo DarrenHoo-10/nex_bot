@@ -30,7 +30,7 @@ pub(super) async fn overview(
     live: &Live,
 ) -> Result<Value> {
     let mut online = Vec::new();
-    let (host, (cli_online, archived)) = match &live.devices {
+    let (host, cli) = match &live.devices {
         Devices::Installed(weak, hub) => {
             let gateway = device_gateway(weak)?;
             for d in tx.devices(&gateway.owner, None).await? {
@@ -41,12 +41,14 @@ pub(super) async fn overview(
                     online.push(d.id);
                 }
             }
-            (gateway.owner.host.clone(), hub.overview_devices()?)
+            (
+                gateway.owner.host.clone(),
+                hub.overview_for_state(tx).await?,
+            )
         }
         #[cfg(test)]
-        Devices::Fixture => (None, (vec![], vec![])),
+        Devices::Fixture => (None, tx.cli_overview(&[], &[]).await?),
     };
-    let cli = tx.cli_overview(&cli_online, &archived).await?;
     Ok(
         json!({"feishu":tx.feishu_state(cipher).await?,"wecom":tx.wecom_state(cipher).await?,
       "hostDeviceId":host,"approvalRules":tx.state_approval_rules().await?,"onlineDevices":online,

@@ -336,7 +336,7 @@ async fn bot_private_targets_are_read_only() {
         let book=Book{id:"private".into(),scope:"bot".into(),bot_id:Some("b".into()),index_document_id:Some("doc".into()),..Default::default()};
         let page=Page{id:"doc".into(),slug:"index".into(),version:1,content:"合成材料".into(),..Default::default()};
         let mut tx=state.store().unwrap().write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         tx.library_cache_pages(&book,std::slice::from_ref(&page)).await.unwrap();
         tx.commit().await.unwrap();
         m.0.lock().unwrap().push(("private".into(),page));
@@ -544,11 +544,15 @@ async fn approved_book_requires_locked_page_set_and_kind() {
         );
         m.0.lock().unwrap()[0].1.version -= 1;
         // Keep the same book version, page count and slugs, but exchange
-        // one ID while the delete is queued on the workspace lock.
-        let mut writer = state.store().unwrap().write(&ctx, &fence).await.unwrap();
-        writer.library_lock().await.unwrap();
+        // one ID while the delete waits to register its receipt.
+        let mut writer=db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.inbound_receipt IN SHARE MODE").execute(&mut *writer).await.unwrap();
         let change = async {
-            tokio::task::yield_now().await;
+            tokio::time::timeout(std::time::Duration::from_secs(1),async {
+                while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND relation='app.inbound_receipt'::regclass AND NOT granted)").fetch_one(&db.admin).await.unwrap() {
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("waiting on command registration");
             let old = std::mem::replace(&mut m.0.lock().unwrap()[0].1.id, "another-page".into());
             writer.commit().await.unwrap();
             old
@@ -700,7 +704,7 @@ async fn legacy_document_and_chunk_only_recall_without_lexical_or_matter_rows() 
             (&page.data["page"]["id"], "另一个段落", 0.91f32),
         ] {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.library_lock().await.unwrap();
+            tx.ensure_library_settings().await.unwrap();
             let id = string(id);
             tx.library_invalidate(id, false).await.unwrap();
             let ticket = tx.library_ticket(id).await.unwrap().unwrap();

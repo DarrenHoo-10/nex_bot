@@ -12,24 +12,6 @@ impl PgWrite {
             .await?
             .filter(|t| t.id == id && t.bot == bot))
     }
-    async fn stir(&mut self, t: &Task, read: bool) -> Result<()> {
-        sqlx::query(
-            "UPDATE app.organizer_tasks SET first_at=$3,last_at=$4,position=$5,
-             is_read=is_read OR $6,errors=ARRAY(SELECT jsonb_array_elements_text($7::jsonb)) WHERE wid=$1 AND id=$2 AND outcome IS NULL",
-        )
-        .bind(self.context().wid())
-        .bind(&t.id)
-        .bind(t.first)
-        .bind(t.last)
-        .bind(t.position)
-        .bind(read)
-        .bind(json!(t.errors))
-        .execute(self.connection())
-        .await
-        .map_err(db_error)?;
-        self.notify_on_commit(JOB);
-        Ok(())
-    }
     pub(in crate::domains::external_bots) async fn read_organizer(
         &mut self,
         port: Owners<'_>,
@@ -37,35 +19,51 @@ impl PgWrite {
         id: &str,
         limit: usize,
     ) -> Result<Value> {
+        if port.is_prepared() {
+            self.read_organizer_once(port, bot, id, limit)
+                .await
+                .map_err(RaceError::into_core)
+        } else {
+            retry_organizer!(self, self.read_organizer_once(port, bot, id, limit).await)
+        }
+    }
+    async fn read_organizer_once(
+        &mut self,
+        port: Owners<'_>,
+        bot: &str,
+        id: &str,
+        limit: usize,
+    ) -> RaceResult<Value> {
         let chat = format!("task:{id}");
         let empty = || json!({"chatId":chat,"kind":"task","hasMore":false,"messages":[]});
         let Some(mut t) = self.matching_task(bot, id).await? else {
             return Ok(empty());
         };
         let at = self.external_now().await?;
-        let items = self.open_items(port, &t, at, true).await?;
+        let items = self.open_items(port, &mut t, at, true).await?;
         if items.is_empty() {
             return Ok(empty());
         }
         let slots = items.into_iter().map(|i| i.slot).collect::<Vec<_>>();
         let (pos, page) = organizer::page(&chat, t.created, t.position, limit, &slots);
-        t.first.get_or_insert(at);
-        t.last = at;
-        t.position = pos;
-        self.stir(&t, true).await?;
+        if !self
+            .sync_task(&mut t, Some(at), Some(at), Some(pos), true, &[])
+            .await?
+        {
+            return Err(RaceError::Stale);
+        }
+        self.notify_on_commit(JOB);
         Ok(page)
     }
 }
 
-impl Task {
-    fn note(&mut self, code: ErrorCode) {
-        if self.errors.len() < 5 && !self.errors.contains(&code) {
-            self.errors.push(code);
-        }
-    }
-}
 impl Item {
-    async fn apply(&mut self, tx: &mut PgWrite, port: Owners<'_>, value: &Value) -> Result<Check> {
+    async fn apply(
+        &mut self,
+        tx: &mut PgWrite,
+        port: Owners<'_>,
+        value: &Value,
+    ) -> RaceResult<Check> {
         let owner = port
             .organizer(self.source.domain)
             .ok_or(CoreError::MissingService)?;
@@ -90,10 +88,15 @@ impl Item {
         };
         match check {
             Check::Applied => {
-                self.save(tx, "accepted", Some(sha(&canonical(value))))
-                    .await?
+                self.save(
+                    tx,
+                    "accepted",
+                    Some(sha(&canonical(value))),
+                    Some(self.tries),
+                )
+                .await?
             }
-            Check::Dropped => self.save(tx, "dropped", None).await?,
+            Check::Dropped => self.save(tx, "dropped", None, Some(self.tries)).await?,
             Check::Invalid(_) | Check::Correction { .. } => {}
         }
         Ok(check)
@@ -109,48 +112,107 @@ impl PgWrite {
         key: &str,
         input: &Value,
     ) -> Result<Value> {
+        if port.is_prepared() {
+            self.submit_organizer_once(port, bot, id, key, input)
+                .await
+                .map_err(RaceError::into_core)
+        } else {
+            retry_organizer!(
+                self,
+                self.submit_organizer_once(port, bot, id, key, input).await
+            )
+        }
+    }
+    async fn prior_receipt(
+        &mut self,
+        bot: &str,
+        id: &str,
+        identity: &str,
+        digest: &str,
+        chat: &str,
+    ) -> Result<Option<Value>> {
+        // A lost response can be replayed even after the task has closed. The
+        // join is part of authentication: task ids alone convey no authority.
+        let prior: Option<(String, Value)> = sqlx::query_as(
+            "SELECT r.input_hash,r.ack
+            FROM app.organizer_receipts r JOIN app.organizer_tasks t ON (t.wid,t.id)=(r.wid,r.task_id)
+            WHERE r.wid=$1 AND r.task_id=$2 AND t.bot_id=$3 AND r.request_hash=$4",
+        )
+        .bind(self.context().wid())
+        .bind(id)
+        .bind(bot)
+        .bind(identity)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let Some((hash, ack)) = prior else {
+            return Ok(None);
+        };
+        if hash != digest {
+            return Err(CoreError::Conflict);
+        }
+        // The original fixed-text wire ACK predates the code-only format.
+        if ack.get("ok").is_some() {
+            return Ok(Some(ack));
+        }
+        let ack: Ack = serde_json::from_value(ack).map_err(|_| CoreError::Internal)?;
+        Ok(Some(ack.response(chat, &[])))
+    }
+    async fn submit_organizer_once(
+        &mut self,
+        port: Owners<'_>,
+        bot: &str,
+        id: &str,
+        key: &str,
+        input: &Value,
+    ) -> RaceResult<Value> {
         let wid = self.context().wid();
         let chat = format!("task:{id}");
         let closed =
             || json!({"ok":true,"chatId":chat,"done":true,"message":"任务已结束，不用再交。"});
         if !matches!(self.context().principal(),Principal::ExternalBot(b) if b==bot) {
-            return Err(CoreError::Forbidden);
+            return Err(CoreError::Forbidden.into());
         }
         if id.len() != 12 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Ok(closed());
         }
         let (digest, identity) = hashes(key, input);
-        // A lost response can be replayed even after the task has closed. The
-        // join is part of authentication: task ids alone convey no authority.
-        let prior:Option<(String,Value)>=sqlx::query_as("SELECT r.input_hash,r.ack
-            FROM app.organizer_receipts r JOIN app.organizer_tasks t ON (t.wid,t.id)=(r.wid,r.task_id)
-            WHERE r.wid=$1 AND r.task_id=$2 AND t.bot_id=$3 AND r.request_hash=$4")
-            .bind(wid).bind(id).bind(bot).bind(&identity).fetch_optional(self.connection()).await.map_err(db_error)?;
-        if let Some((hash, ack)) = prior {
-            if hash != digest {
-                return Err(CoreError::Conflict);
-            }
-            // The original fixed-text wire ACK predates the code-only format.
-            if ack.get("ok").is_some() {
-                return Ok(ack);
-            }
-            let ack: Ack = serde_json::from_value(ack).map_err(|_| CoreError::Internal)?;
-            return Ok(ack.response(&chat, &[]));
+        if let Some(replay) = self
+            .prior_receipt(bot, id, &identity, &digest, &chat)
+            .await?
+        {
+            return Ok(replay);
         }
         let Some(mut t) = self.matching_task(bot, id).await? else {
+            if let Some(replay) = self
+                .prior_receipt(bot, id, &identity, &digest, &chat)
+                .await?
+            {
+                return Ok(replay);
+            }
             return Ok(closed());
         };
         let at = self.external_now().await?;
-        let mut items = self.open_items(port, &t, at, false).await?;
+        let mut items = self.open_items(port, &mut t, at, false).await?;
         if items.is_empty() {
+            if let Some(replay) = self
+                .prior_receipt(bot, id, &identity, &digest, &chat)
+                .await?
+            {
+                return Ok(replay);
+            }
             return Ok(closed());
         }
-        t.first.get_or_insert(at);
-        t.last = at;
+        let mut added_errors = Vec::new();
+        let mut note_error = |code: ErrorCode| {
+            if added_errors.len() < 5 && !added_errors.contains(&code) {
+                added_errors.push(code);
+            }
+        };
         let mut ack = Ack::default();
         let mut details = Vec::new();
         let mut answers = Answers::parse(input).unwrap_or_else(|failure| {
-            t.note(failure.code);
+            note_error(failure.code);
             ack.issues.push((None, failure.code));
             details.push(failure.detail());
             Answers::default()
@@ -174,7 +236,7 @@ impl PgWrite {
                 break;
             }
             if skipped {
-                item.save(self, "skipped", None).await?;
+                item.save(self, "skipped", None, Some(item.tries)).await?;
                 touched = true;
                 continue;
             }
@@ -190,33 +252,64 @@ impl PgWrite {
                     Check::Correction { code, detail } => (code, detail),
                 },
             };
-            t.note(code);
+            note_error(code);
             touched = true;
+            let prev_tries = item.tries;
             item.tries += 1;
             if i64::from(item.tries) >= organizer::TRIES {
-                item.save(self, "failed", None).await?;
+                item.save(self, "failed", None, Some(prev_tries)).await?;
             } else {
-                item.save(self, "open", None).await?;
+                item.save(self, "open", None, Some(prev_tries)).await?;
                 ack.issues.push((Some(number), code));
                 details.push(detail);
             }
         }
+        if !touched
+            && ack.issues.is_empty()
+            && let Some(replay) = self
+                .prior_receipt(bot, id, &identity, &digest, &chat)
+                .await?
+        {
+            return Ok(replay);
+        }
+        // Serialize completion on the task row itself (conditional UPDATE
+        // WHERE outcome IS NULL), then read the live open items in a fresh
+        // READ COMMITTED snapshot so concurrent disjoint submissions never
+        // leave a finished task hanging or mislabeled as dropped.
+        if !self
+            .sync_task(&mut t, Some(at), Some(at), None, false, &added_errors)
+            .await?
+        {
+            return Err(RaceError::Stale);
+        }
+        let open_serials: std::collections::HashSet<i64> = sqlx::query_scalar(
+            "SELECT serial FROM app.organizer_requests
+             WHERE wid=$1 AND task_id=$2 AND status='open'",
+        )
+        .bind(wid)
+        .bind(&t.id)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .collect();
         ack.remaining = items
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| r.open.then_some(i + 1))
+            .filter_map(|(i, r)| open_serials.contains(&r.serial).then_some(i + 1))
             .collect::<Vec<_>>();
         if ack.remaining.is_empty() {
             self.finish_task(&t, "done", at).await?;
         } else {
-            self.stir(&t, false).await?;
+            self.notify_on_commit(JOB);
         }
         // Legacy clients have no operation key: an unsuccessful correction is
         // a new try. Successful submissions and explicit keys are replayable.
         if !key.is_empty() || !partial && touched && ack.issues.is_empty() {
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO app.organizer_receipts(wid,task_id,request_hash,input_hash,ack)
-                VALUES($1,$2,$3,$4,$5)",
+                VALUES($1,$2,$3,$4,$5)
+                ON CONFLICT(wid,task_id,request_hash) DO NOTHING",
             )
             .bind(wid)
             .bind(id)
@@ -225,7 +318,11 @@ impl PgWrite {
             .bind(json!(ack))
             .execute(self.connection())
             .await
-            .map_err(db_error)?;
+            .map_err(db_error)?
+            .rows_affected();
+            if inserted != 1 {
+                return Err(RaceError::Stale);
+            }
         }
         Ok(ack.response(&chat, &details))
     }

@@ -222,7 +222,6 @@ pub(super) async fn load_call_info(
     let proof = super::finance_proof(services, op, call).await?;
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
-    tx.lock_workflow().await?;
     let result = locked_call(services, &mut tx, op, prior, proof.as_ref()).await;
     if matches!(result, Ok(_) | Err(CoreError::Cli { .. })) {
         tx.commit().await?;
@@ -531,7 +530,6 @@ async fn start(
         };
         let fence = services.job.claim(&services.store, call).await?;
         let mut tx = services.store.write(&services.job, &fence).await?;
-        tx.lock_workflow().await?;
         if tx.cli_paused().await? {
             return Ok(err_dispatch(
                 &op.call_id,
@@ -954,7 +952,6 @@ async fn deliver_bot_effect(
                     }
                     let proof=super::finance_proof(services,op,call).await?;
                     let mut tx=services.store.write(&services.job,&fence).await?;
-                    tx.lock_workflow().await?;
                     locked_call(services,&mut tx,op,Some(info),proof.as_ref()).await?;
                     tx.team_cli_device(&prepared.device,prepared.socket).await?;
                     media.check(&mut tx,info,scope.session).await?;
@@ -1094,7 +1091,6 @@ pub(super) async fn send_or_review(
     };
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
-    tx.lock_workflow().await?;
     let current = match locked_call(services, &mut tx, op, Some(info), proof.as_ref()).await {
         Ok(i) => i,
         // This transaction has only rechecked the caller and group. Persist a
@@ -1238,7 +1234,6 @@ async fn approve(
     };
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
-    tx.lock_workflow().await?;
     if let Err(e) = locked_call(services, &mut tx, op, Some(info), proof.as_ref()).await {
         return Ok(error_to_dispatch(&op.call_id, e));
     }
@@ -1309,7 +1304,6 @@ async fn interrupt(
     };
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
-    tx.lock_workflow().await?;
     if let Err(e) = locked_call(services, &mut tx, op, Some(info), proof.as_ref()).await {
         return Ok(error_to_dispatch(&op.call_id, e));
     }

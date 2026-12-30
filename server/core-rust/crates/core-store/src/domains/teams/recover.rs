@@ -9,7 +9,6 @@ impl PgWrite {
     /// Run after DCP and CLI have both installed their current generation.
     /// Do not infer a stop merely from absence in a partial sync.
     pub async fn team_sweep(&mut self, cipher: &WorkspaceCipher, facts: &Snapshot) -> Result<bool> {
-        self.lock_workflow().await?;
         if self.batch_full() {
             return Ok(true);
         }

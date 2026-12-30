@@ -52,14 +52,14 @@ async fn lost_ack_replays_original_receipt_once() -> Result<()> {
     let key = tx.enqueue(effect(ctx.wid())?).await?;
     assert!(tx.enqueue(effect(ctx.wid())?).await? == key);
     let committed = tx.commit().await?;
-    assert_eq!(committed.cursor, Cursor(1));
+    assert_eq!(committed.cursor, Some(Cursor(1)));
     assert_eq!(committed.effects.len(), 1);
     drop(committed); // transport disconnected before ACK
 
     let mut retry = store.write(&ctx, &fence).await?;
     assert!(retry.reserve_input(input(), hash).await? == ReceiptState::Replay(accepted()));
     let duplicate = retry.commit().await?;
-    assert_eq!(duplicate.cursor, Cursor(1));
+    assert_eq!(duplicate.cursor, None);
     assert!(duplicate.effects.is_empty());
     let mut tx = store.write(&ctx, &fence).await?;
     assert!(matches!(

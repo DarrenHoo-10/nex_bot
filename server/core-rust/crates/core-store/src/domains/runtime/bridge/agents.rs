@@ -11,7 +11,6 @@ impl Workspace {
         creator: &str,
         data: &Value,
     ) -> Result<String> {
-        tx.lock_workflow().await?;
         let (_, _, external) = self.profile_row(tx, creator).await?;
         if external {
             return Err(CoreError::Forbidden);
@@ -240,7 +239,6 @@ impl PgWrite {
         c: &ToolContext<'_>,
         file: Option<&str>,
     ) -> Result<(String, i64)> {
-        self.lock_workflow().await?;
         let (content,version):(String,i64)=get!(self,"SELECT m.content,(a.authorization_snapshot_json::jsonb->>'avatarVersion')::bigint
             FROM app.chat_visible m JOIN app.tool_calls a ON (a.task_id,a.bot_id,a.conversation_id)=(m.task_id,m.bot_id,m.conversation_id)
             WHERE a.wid=app.current_wid() AND a.id=$1 AND a.status='executing' AND a.tool_name='user.avatar' AND m.task_id=$2
@@ -255,7 +253,6 @@ impl PgWrite {
 
 impl Workspace {
     pub async fn archive_peer(&self, tx: &mut PgWrite, bot: &str) -> Result<()> {
-        tx.lock_workflow().await?;
         tx.retire_group_lead(&self.bridge(), bot).await?;
         tx.archive_team_bot(&self.cipher, bot).await?;
         let time = now();

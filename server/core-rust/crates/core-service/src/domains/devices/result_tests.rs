@@ -114,7 +114,7 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"a".repeat(64), "rotated").await;
-        let data = json!({"text":"private-value"});
+        let data = json!({"text":"prior-value private-value"});
         let proof = ReceiptProof {
             id: "rotated",
             device: &link.device,
@@ -149,8 +149,8 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
         .unwrap();
         assert!(untouched);
         let app = device_app(&store, &ctx, &link.device);
-        // Hold a real vault edit uncommitted. Once registration is waiting
-        // for its workflow lock, preparation must have read the older key.
+        // Hold a real vault edit uncommitted. The receipt references the old
+        // epoch and must re-mask both values once the edit commits.
         let mut edit = store.write(&ctx, &f).await.unwrap();
         edit.vault_edit(
             &vault_key(),
@@ -164,14 +164,13 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
         let rotate = async {
             timeout(Duration::from_secs(1), async {
                 loop {
-                    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks
-                        WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
+                    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock')")
                         .fetch_one(&db.admin).await.unwrap() {
                         break;
                     }
                     tokio::task::yield_now().await;
                 }
-            }).await.expect("receipt did not contend on the workflow lock");
+            }).await.expect("receipt did not wait for the vault edit");
             edit.commit().await.unwrap();
         };
         let budget = call();
@@ -187,7 +186,14 @@ async fn rotated_masks_reject_old_preparation_without_settling() {
         .fetch_one(&db.admin)
         .await
         .unwrap();
-        assert_eq!(stored, r#"{"text":"[已隐藏]","masked":1}"#);
+        assert_eq!(stored, r#"{"text":"[已隐藏] [已隐藏]","masked":2}"#);
+        assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
+        // Losing the ACK and reusing the very first snapshot must only
+        // compare the original wire proof, never try to settle it again.
+        assert_eq!(
+            store.register_result(&ctx, &f, &receipt).await.unwrap(),
+            ReceiptStatus::Settled
+        );
         assert_eq!(fixture.count.load(Ordering::SeqCst), 1);
     }
     isolated(run).await;
@@ -383,6 +389,162 @@ async fn large_tool_result(db: Database, binary: bool) {
     if binary {
         assert!(disk as usize > SIZE / 10 * 9);
     }
+}
+
+#[tokio::test]
+async fn missing_tool_attempt_is_retryable_only_while_the_workspace_lease_is_live() {
+    use core_store::domains::runtime::bridge::DeviceRecovery;
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let (fixture, link) = pending_call(&db, &store, &ctx, &f, &"b".repeat(64), "missing").await;
+        let (parts, _) = axum::http::Request::new(()).into_parts();
+        let device =
+            http::RequestAuth::authorize(&fixture, RouteId("/dcp/v1/connect"), &parts, &call())
+                .await
+                .unwrap();
+        let digest = hash("{}");
+        let proof = ReceiptProof {
+            id: "missing",
+            device: &link.device,
+            digest: &digest,
+            wire_hash: &digest,
+            failed: false,
+        };
+        let masked = MaskedResult {
+            json: "{}",
+            digest: &digest,
+        };
+        let mut tx = store.write(&device, &f).await.unwrap();
+        assert_eq!(
+            DeviceRecovery.settle(&mut tx, &proof, masked).await,
+            Err(CoreError::Busy)
+        );
+        drop(tx);
+        let mut tx = store.write(&device, &f).await.unwrap();
+        sqlx::query(
+            "UPDATE control.lease SET lease_until=clock_timestamp()-interval '1 second'
+             WHERE wid=$1",
+        )
+        .bind(db.wid)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(
+            DeviceRecovery.settle(&mut tx, &proof, masked).await,
+            Err(CoreError::StaleFence)
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn unsettled_tool_does_not_disconnect_or_ack_before_a_late_receipt_commits() {
+    use core_store::domains::runtime::bridge::DeviceRecovery;
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let machine = "d".repeat(64);
+        // Prepare two interrupted dispatches. The first tool still says
+        // executing but has lost its run lease. The other is already terminal.
+        for id in ["late", "terminal"] {
+            let (fixture, link) = pending_call(&db, &store, &ctx, &f, &machine, id).await;
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            tx.mark_interrupted(Some(&link.device), Some(id), true, &fixture)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.tool_calls SET status='cancelled',version=version+1 WHERE id='terminal';
+             UPDATE app.tasks SET status='cancelled',ended_at=2 WHERE id='task';
+             UPDATE app.task_runs SET status='interrupted',ended_at=2 WHERE id='run'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let pair = tx
+            .pair_device(&owner(), "test", None, "linux", Some(&machine), &[])
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let app = device_app_with_runtime(
+            &store,
+            &ctx,
+            &pair.device_id,
+            owner(),
+            Some(Arc::new(DeviceRecovery)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(http::serve(
+            listener,
+            http::router(&[ROUTES], app),
+            stop.clone(),
+        ));
+        let mut node = connect_device(addr, &pair.token).await;
+        for _ in 0..2 {
+            assert_eq!(json_frame(&mut node).await["type"], "cancel");
+        }
+        assert_eq!(json_frame(&mut node).await["type"], "reconcile");
+        let result = |id: &str| {
+            Wire::text(
+                json!({
+                    "type":"result", "callId":id, "argumentHash":hash("{}"),
+                    "resultHash":hash("{}"), "result":{}
+                })
+                .to_string(),
+            )
+        };
+        node.send(result("late")).await.unwrap();
+        node.send(result("terminal")).await.unwrap();
+        let ack = json_frame(&mut node).await;
+        assert_eq!(ack["type"], "ack");
+        assert_eq!(ack["callId"], "terminal");
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT c.status='cancelled' AND c.result_hash IS NULL AND d.received_at IS NOT NULL
+               AND (SELECT received_at IS NULL FROM app.device_calls WHERE id='late')
+             FROM app.tool_calls c JOIN app.device_calls d USING(wid,id) WHERE c.id='terminal'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(untouched);
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "UPDATE app.tool_calls SET status='unknown',version=version+1 WHERE id='late'",
+        )
+        .await;
+        for _ in 0..2 {
+            node.send(result("late")).await.unwrap();
+            let ack = json_frame(&mut node).await;
+            assert_eq!(ack["type"], "ack");
+            assert_eq!(ack["callId"], "late");
+        }
+        let settled: bool = sqlx::query_scalar(
+            "SELECT t.status='cancelled' AND c.status='succeeded' AND c.result_hash=d.result_hash
+               AND (SELECT count(*) FROM app.call_reconciliations WHERE tool_call_id='late')=1
+             FROM app.tool_calls c JOIN app.device_calls d USING(wid,id)
+             JOIN app.tasks t ON (t.wid,t.id)=(c.wid,c.task_id) WHERE c.id='late'",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(settled);
+        drop(node);
+        stop.cancel();
+        server.await.unwrap().unwrap();
+    })
+    .await
 }
 
 #[tokio::test]

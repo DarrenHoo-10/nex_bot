@@ -66,62 +66,6 @@ impl PgWrite {
         }
         Ok(rows)
     }
-    pub(super) async fn next_topics(
-        &mut self,
-        owner: &str,
-        bot: &str,
-    ) -> Result<(&'static str, Vec<Value>)> {
-        let running: bool = val!(
-            self,
-            "SELECT state='running' AND triaged_rowid<snapshot_rowid FROM app.assistant_memory_migrations WHERE bot_id=$1 AND name='topics-v1'",
-            bot
-        );
-        if running {
-            // Invalid originals are retired locally. Never mistake a pending
-            // deletion review or an in-flight erasure for a missing source.
-            let orphan_sql=format!("WITH RECURSIVE {TOPIC_CTES},{SOURCES}
-              SELECT m.id FROM app.assistant_memories m LEFT JOIN app.assistant_topics t ON t.topic_id=m.id
-              JOIN app.assistant_memory_migrations q ON q.bot_id=m.bot_id AND q.name='topics-v1'
-              WHERE m.bot_id=$3 AND m.kind IN ('fact','experience','observation') AND m.status='active'
-              AND m.legacy_seq>q.triaged_rowid AND m.legacy_seq<=q.snapshot_rowid AND {TOPIC_VISIBLE}
-              AND NOT EXISTS(SELECT FROM app.memory_pending_reviews j CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) ref WHERE j.message_ids::jsonb ? (ref->>'id'))
-              AND NOT {VERIFIED} ORDER BY m.legacy_seq LIMIT 40");
-            let orphans: Vec<String> = vals!(self, &orphan_sql, owner, false, bot);
-            if !orphans.is_empty() {
-                self.retire_memories(&orphans).await?;
-                exec!(
-                    self,
-                    "UPDATE app.assistant_memory_migrations SET retired=retired+$2 WHERE bot_id=$1 AND name='topics-v1'",
-                    bot,
-                    orphans.len() as i64
-                );
-                if orphans.len() == 40 {
-                    return Ok(("migrate", vec![]));
-                }
-            }
-            let rows = self.topic_batch(owner, bot, "migrate").await?;
-            if !rows.is_empty() {
-                return Ok(("migrate", rows));
-            }
-            exec!(
-                self,
-                "UPDATE app.assistant_memory_migrations SET triaged_rowid=snapshot_rowid WHERE bot_id=$1 AND name='topics-v1'",
-                bot
-            );
-        }
-        let mut rows = self.topic_batch(owner, bot, "topic").await?;
-        if rows.is_empty()
-            && exec!(
-                self,
-                "UPDATE app.assistant_memory_migrations SET state='done',completed_at=$2 WHERE bot_id=$1 AND name='topics-v1' AND state='running'",
-                bot,
-                now()
-            ) > 0
-        {
-            rows = self.topic_batch(owner, bot, "topic").await?;
-        }
-        Ok(("topic", rows))
-    }
     pub(super) async fn triage(
         &mut self,
         bot: &str,

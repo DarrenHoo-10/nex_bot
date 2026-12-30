@@ -96,7 +96,6 @@ impl PgWrite {
             Principal::Device(id) if id == device => (),
             _ => return Err(CoreError::Forbidden),
         }
-        self.lock_workflow().await?;
         Ok(self.team_wake_mail(&[device], true).await? > 0)
     }
 

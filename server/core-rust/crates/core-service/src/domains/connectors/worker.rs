@@ -34,7 +34,6 @@ pub const JOBS: &[jobs::Job] = &[
                     return Ok(None);
                 }
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.lock_workflow().await?;
                 tx.recover_effects().await?;
                 if run.stop.is_cancelled() {
                     return Ok(None);

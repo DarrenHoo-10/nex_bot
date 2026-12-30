@@ -12,7 +12,7 @@ kept AS MATERIALIZED (
  JOIN messages m ON m.source_key=source.k WHERE j.kept_bot_id IS NOT NULL
 ),
 matched AS (
- SELECT m.id,m.kind,m.refs_json FROM app.assistant_memories m,target WHERE m.bot_id=$2 AND $4::text IS NULL
+ SELECT m.wid,m.id,m.kind FROM app.assistant_memories m,target WHERE m.wid=app.current_wid() AND m.bot_id=$2 AND $4::text IS NULL
  AND (strpos(lower(normalize(title,NFKC)),q)>0 OR strpos(lower(normalize(content,NFKC)),q)>0)
 ), seeds(kind,k) AS (
  SELECT 'doc',d.id FROM docs d JOIN app.memory_content c ON c.document_id=d.id CROSS JOIN target
@@ -30,8 +30,9 @@ matched AS (
  UNION SELECT 'episode','episode:'||id FROM app.conversation_episodes,target WHERE $4 IS NULL AND bot_id=$2
     AND strpos(lower(normalize(concat_ws(E'\n',title,summary,open_items),NFKC)),q)>0
  UNION SELECT 'topic',id FROM matched WHERE kind='topic'
- UNION SELECT CASE WHEN r->>'id' LIKE 'episode:%' THEN 'episode' ELSE 'msg' END,r->>'id'
-   FROM matched m CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) r WHERE m.kind<>'topic'
+ UNION SELECT CASE WHEN r.ref_id LIKE 'episode:%' THEN 'episode' ELSE 'msg' END,r.ref_id
+   FROM matched m JOIN app.assistant_memory_refs r ON (r.wid,r.memory_id)=(m.wid,m.id)
+   WHERE m.kind<>'topic' AND r.history_version IS NULL
  UNION SELECT 'note',n.id FROM app.workspace_memories n,target
    WHERE $4 IS NULL AND n.owner_user_id=$1 AND n.workspace_id='personal' AND (n.scope<>'bot' OR n.bot_id=$2)
    AND (strpos(lower(normalize(concat_ws(E'\n',n.title,n.content,n.tags_json),NFKC)),q)>0 OR

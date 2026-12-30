@@ -62,6 +62,8 @@ impl EffectState {
 /// Only a confirmed commit may wake a subscriber or acknowledge an input.
 pub struct Committed {
     pub wid: WorkspaceId,
-    pub cursor: Cursor,
+    /// Only a sequence published by this transaction. No sequence is reserved
+    /// for a pending refresh, an idempotent replay or an edge transaction.
+    pub cursor: Option<Cursor>,
     pub effects: Vec<EffectKey>,
 }

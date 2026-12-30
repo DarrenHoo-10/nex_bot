@@ -769,7 +769,6 @@ async fn shutdown_between_partial_commit_and_scheduler_return_succeeds() {
 
         // Genuine commit failure still escapes, even for a job that stopped.
         let mut tx = store.write(&ctx, &f).await.expect("write");
-        tx.lock_workflow().await.expect("lock");
         tx.begin_item().await.expect("open item");
         assert!(tx.commit_workflow_batch(TICK).await.is_err());
     }

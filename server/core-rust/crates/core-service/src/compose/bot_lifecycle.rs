@@ -290,10 +290,10 @@ mod tests {
             let history = store.read(&ctx).await.unwrap().bot_preview_history("b1").await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             let impact = links.inspect(&mut tx, "b1").await.unwrap();
-            assert_eq!(impact.pending, 1);
-            assert_eq!(impact.routines, 1);
+            assert!(impact.pending);
             let access = links.authorize(&mut tx, Action::Preview, Some("b1")).await.unwrap();
-            let preview = tx.preview_bot(links.as_ref(), &access, "archive", "b1", history).await.unwrap();
+            let preview = tx.preview_bot(links.as_ref(), &access, "archive", "b1", Some(history), "zh").await.unwrap();
+            assert_eq!(preview.counts.as_ref().unwrap().routines, 1);
             assert!(preview.blocked);
             assert!(preview.stoppable);
             assert!(tx.archive_bot(links.as_ref(), &log, "b1", &json!({"version": 1}), "arch-fail").await.is_err());
@@ -409,7 +409,7 @@ mod tests {
             let history = store.read(&ctx).await.unwrap().bot_preview_history("b-del").await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
             let access = links.authorize(&mut tx, Action::Preview, Some("b-del")).await.unwrap();
-            let preview = tx.preview_bot(links.as_ref(), &access, "delete", "b-del", history).await.unwrap();
+            let preview = tx.preview_bot(links.as_ref(), &access, "delete", "b-del", Some(history), "zh").await.unwrap();
             assert!(!preview.blocked);
             let op = tx.execute_bot(links.as_ref(), &log, "del-op-1", &preview.preview_id, None).await.unwrap();
             assert_eq!(op.status, "cleaning");
@@ -798,7 +798,7 @@ mod tests {
                 .await
                 .unwrap();
             let preview = tx
-                .preview_bot(links.as_ref(), &access, "reset_memory", "b-reset", history)
+                .preview_bot(links.as_ref(), &access, "reset_memory", "b-reset", Some(history), "zh")
                 .await
                 .unwrap();
             assert!(!preview.blocked);
@@ -1353,13 +1353,12 @@ mod tests {
                 .await
                 .unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let access = links
                 .authorize(&mut tx, Action::Preview, Some("b-dev"))
                 .await
                 .unwrap();
             let blocked_preview = tx
-                .preview_bot(links.as_ref(), &access, "delete", "b-dev", history)
+                .preview_bot(links.as_ref(), &access, "delete", "b-dev", Some(history), "zh")
                 .await
                 .unwrap();
             assert!(blocked_preview.blocked);
@@ -1384,13 +1383,12 @@ mod tests {
                 .await
                 .unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let access = links
                 .authorize(&mut tx, Action::Preview, Some("b-dev"))
                 .await
                 .unwrap();
             let preview = tx
-                .preview_bot(links.as_ref(), &access, "delete", "b-dev", history)
+                .preview_bot(links.as_ref(), &access, "delete", "b-dev", Some(history), "zh")
                 .await
                 .unwrap();
             assert!(!preview.blocked, "stopped task with running/unknown device_calls must not block delete");
@@ -1714,7 +1712,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                tx.preview_bot(links.as_ref(), &ext_access, "reset_memory", "b-ext", ext_history)
+                tx.preview_bot(links.as_ref(), &ext_access, "reset_memory", "b-ext", Some(ext_history), "zh")
                     .await
                     .is_err(),
                 "external bot reset_memory must be rejected"
@@ -1735,15 +1733,15 @@ mod tests {
                 .authorize(&mut tx, Action::Preview, Some("b-del"))
                 .await
                 .unwrap();
-            let stale_preview = tx
-                .preview_bot(links.as_ref(), &access, "delete", "b-del", del_history)
+            let preview = tx
+                .preview_bot(links.as_ref(), &access, "delete", "b-del", Some(del_history), "zh")
                 .await
                 .unwrap();
-            assert!(!stale_preview.blocked);
-            assert_eq!(stale_preview.counts.memories, 72);
+            assert!(!preview.blocked);
+            assert_eq!(preview.counts.as_ref().unwrap().memories, 72);
             tx.commit().await.unwrap();
 
-            // Mutating D27 memory between preview and execute invalidates the preview ticket (409).
+            // A new private memory changes the display snapshot, not the original ticket.
             db.seed(
                 &store,
                 &ctx,
@@ -1754,15 +1752,7 @@ mod tests {
                 ),
             )
             .await;
-            let mut tx = store.write(&ctx, &fence).await.unwrap();
-            assert!(matches!(
-                tx.execute_bot(links.as_ref(), &log, "del-stale", &stale_preview.preview_id, None)
-                    .await,
-                Err(CoreError::Legacy { status: 409, .. })
-            ));
-            drop(tx);
-
-            // 4. Fresh preview + execute delete + idempotent replay + conflicting preview rejection.
+            // 4. Execute the earlier ticket, replay it and reject a conflicting preview.
             let del_history = store
                 .read(&ctx)
                 .await
@@ -1775,11 +1765,11 @@ mod tests {
                 .authorize(&mut tx, Action::Preview, Some("b-del"))
                 .await
                 .unwrap();
-            let preview = tx
-                .preview_bot(links.as_ref(), &access, "delete", "b-del", del_history)
+            let newer = tx
+                .preview_bot(links.as_ref(), &access, "delete", "b-del", Some(del_history), "zh")
                 .await
                 .unwrap();
-            assert_eq!(preview.counts.memories, 73);
+            assert_eq!(newer.counts.as_ref().unwrap().memories, 73);
             let op = tx
                 .execute_bot(links.as_ref(), &log, "del-d27-op", &preview.preview_id, None)
                 .await
@@ -1952,10 +1942,10 @@ mod tests {
                 .await
                 .unwrap();
             let rprev = tx
-                .preview_bot(links.as_ref(), &access, "reset_memory", "b-reset", reset_history)
+                .preview_bot(links.as_ref(), &access, "reset_memory", "b-reset", Some(reset_history), "zh")
                 .await
                 .unwrap();
-            assert_eq!(rprev.counts.memories, 1);
+            assert_eq!(rprev.counts.as_ref().unwrap().memories, 1);
             let rop = tx
                 .execute_bot(links.as_ref(), &log, "reset-d27-op", &rprev.preview_id, None)
                 .await
@@ -2021,7 +2011,7 @@ mod tests {
                 .await
                 .unwrap();
             let ext_prev = tx
-                .preview_bot(links.as_ref(), &ext_access, "delete", "b-ext", ext_history)
+                .preview_bot(links.as_ref(), &ext_access, "delete", "b-ext", Some(ext_history), "zh")
                 .await
                 .unwrap();
             tx.execute_bot(links.as_ref(), &log, "del-ext-op", &ext_prev.preview_id, None)

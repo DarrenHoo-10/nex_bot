@@ -209,7 +209,8 @@ impl WriteTx for MemoryWrite {
         if !self.pending.is_empty() {
             return Err(CoreError::Conflict);
         }
-        let cursor = self.cursor().await?;
+        let cursor = (self.read.snapshot.events.len() > self.lock.committed.events.len())
+            .then_some(self.cursor().await?);
         let wid = self.context().wid();
         self.lock.committed = self.read.snapshot;
         Ok(Committed {

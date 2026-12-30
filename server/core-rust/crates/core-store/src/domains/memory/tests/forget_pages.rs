@@ -75,6 +75,42 @@ async fn backwards_or_dirty_pages_pause_and_allow_owner_retry() {
 }
 
 #[tokio::test]
+async fn erasure_follows_old_references_without_widening_the_current_selection() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            r#"INSERT INTO app.assistant_memory_versions(wid,id,version,content,refs_json,created_at)
+                 SELECT wid,id,version,content,refs_json,created_at
+                 FROM app.assistant_memories WHERE id='f';
+               UPDATE app.assistant_memories SET version=version+1,refs_json='[]';
+               INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+                 VALUES(app.current_wid(),'unrelated','a','fact','safe','safe','[{"id":"other"}]',1,1);
+               INSERT INTO app.memory_forget_rules(wid,id,selector_hash,plan_json,status,created_at)
+                 VALUES(app.current_wid(),'previous-source','fixture','{"messages":["msg"]}','pending',1)"#,
+        )
+        .await;
+        let mut read = store.read(&ctx).await.unwrap();
+        let targets: Vec<String> = sqlx::query_scalar(
+            "SELECT target_id FROM app.memory_pending_targets
+             WHERE wid=app.current_wid() AND rule_id='previous-source' AND kind='memories'
+             ORDER BY target_id COLLATE \"C\"",
+        )
+        .fetch_all(read.connection())
+        .await
+        .unwrap();
+        // Only f's old version cites msg. Its topic and parent remain in scope.
+        assert_eq!(targets, ["f", "parent", "t"]);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn rule_before_task_filters_late_conversation_and_message() {
     isolated(|db|async move{
         let store=db.store().await;
@@ -94,7 +130,6 @@ async fn rule_before_task_filters_late_conversation_and_message() {
         drop(read);
         db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq) VALUES(app.current_wid(),'a',1,0,1)").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let monitor=tx.memory_monitor("fixture","a").await.unwrap();
         assert_eq!(monitor["pending"],0);
         sqlx::query("UPDATE app.assistant_memory_settings SET cursor_seq=2 WHERE bot_id='a'").execute(tx.connection()).await.unwrap();
@@ -155,6 +190,39 @@ async fn rule_commit_scrubs_six_projections_for_runtime() {
         complete_rule(&store,&ctx,&fence,"projections").await;
         assert_empty(&store,&ctx).await;
     }).await;
+}
+
+#[tokio::test]
+async fn unrelated_refresh_does_not_invalidate_a_document_review() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, BASE).await;
+        let mut selector = json!({"botId":"b","documentId":"doc"});
+        let mut read = store.read(&ctx).await.unwrap();
+        selector["revision"] = json!(
+            read.memory_preview("fixture", &selector)
+                .await
+                .unwrap()
+                .revision
+        );
+        let review = read.review_forget("fixture", &selector).await.unwrap();
+        drop(read);
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.sync_head SET revision=revision+1 WHERE wid=app.current_wid()",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.stage_reviewed_forget(&review, None, Some(&FixtureCleanup))
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -235,13 +303,11 @@ async fn only_bound_chat_receipts_release_the_rule_after_both_sides_finish() {
             assert!(n<15);
         }
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.memory_forget_rules SET chat_jobs=ARRAY['lost'] WHERE id='fence'").execute(tx.connection()).await.unwrap();
         assert_eq!(tx.pending_forget().await.unwrap(),["fence"]);
         assert_eq!(tx.apply_forget("fixture","fence",None,Some(&FixtureCleanup)).await.unwrap_err(),CoreError::Conflict);
         drop(tx);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.message_deletion_jobs SET completed_at=3 WHERE id=$1").bind(&jobs[0]).execute(tx.connection()).await.unwrap();
         assert_eq!(tx.pending_forget().await.unwrap(),["fence"]);
         tx.commit().await.unwrap();

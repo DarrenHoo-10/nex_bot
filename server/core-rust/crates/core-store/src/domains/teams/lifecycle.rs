@@ -1,4 +1,4 @@
-//! D25 holds the workflow lock from planning through acquiring the board
+//! D25 checks the plan and acquires the corresponding board
 //! guards. They persist across the device round trip, including a lost reply.
 use super::*;
 
@@ -44,7 +44,6 @@ impl PgWrite {
         if leads.len() > LIMIT {
             return Err(CoreError::TooLarge);
         }
-        self.lock_workflow().await?;
         let (keys, conflict, busy): (Vec<String>, bool, bool) =
             sqlx::query_as(include_str!("workers.sql"))
                 .bind(leads)

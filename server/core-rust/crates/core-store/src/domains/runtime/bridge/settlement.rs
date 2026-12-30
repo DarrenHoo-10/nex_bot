@@ -1,5 +1,6 @@
 //! D04 verifies the connection, wire proof and mask revision under the
-//! same workflow lock. D08 receives the final JSON and its digest by reference.
+//! same transaction. D08 receives the final JSON and its digest by reference.
+use super::super::effects::ResultFence;
 use super::*;
 use devices::{MaskedResult, ReceiptProof, Settled};
 use registration::ReceiptSource;
@@ -9,7 +10,37 @@ pub(super) async fn settle(
     proof: &ReceiptProof<'_>,
     masked: MaskedResult<'_>,
 ) -> Result<Settled> {
-    tx.lock_workflow().await?;
+    let result = settle_once(tx, proof, masked).await;
+    if !matches!(result, Err(CoreError::StaleFence)) {
+        return result;
+    }
+    // The tool CAS, run lease and outbox attempt use the same error as a
+    // fenced workspace. Only a live writer may retry a lost business race.
+    // A server-side fence error already aborted the transaction, in which
+    // case validation also fails and the original error must escape.
+    let fence = tx.fence().clone();
+    if sqlx::query("SELECT control.validate($1,$2,$3,$4)")
+        .bind(fence.cut_id())
+        .bind(number(fence.cut_epoch())?)
+        .bind(fence.owner_boot())
+        .bind(number(fence.epoch())?)
+        .execute(tx.connection())
+        .await
+        .is_err()
+    {
+        return Err(CoreError::StaleFence);
+    }
+    // DeviceReceipt retries the entire write with the same prepared proof.
+    // Re-read unknown/terminal state there, never after a partial outbox
+    // transition in this transaction.
+    Err(CoreError::Busy)
+}
+
+async fn settle_once(
+    tx: &mut PgWrite,
+    proof: &ReceiptProof<'_>,
+    masked: MaskedResult<'_>,
+) -> Result<Settled> {
     if proof.id.is_empty()
         || proof.device.is_empty()
         || proof.digest.is_empty()
@@ -26,9 +57,9 @@ pub(super) async fn settle(
     };
     // A late device result may close its own dispatch, but it cannot
     // overwrite a terminal tool or bring a forgotten task back to life.
-    let row: Option<(String, bool, bool)> = get!(
+    let row: Option<(String, i64, bool, bool)> = get!(
         tx,
-        "SELECT c.status,c.retention_stage<>0 OR EXISTS(
+        "SELECT c.status,c.version,c.retention_stage<>0 OR EXISTS(
               SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=c.wid AND f.task_id=c.task_id),
             d.id IS NOT NULL AND p.id IS NOT NULL AND d.received_at IS NULL
               AND d.status IN ('delivered','running','unknown') AND p.tool=c.tool_name
@@ -42,8 +73,7 @@ pub(super) async fn settle(
            AND (d.id IS NULL OR (d.workspace_id,d.owner_user_id,d.bot_id,d.device_id)
                IS NOT DISTINCT FROM (c.workspace_id,c.owner_user_id,c.bot_id,c.target_id))
            AND (p.id IS NULL OR (p.task_id,p.conversation_id,p.device_id,p.argument_hash)
-               IS NOT DISTINCT FROM (c.task_id,c.conversation_id,c.target_id,c.argument_hash))
-         FOR UPDATE OF c",
+               IS NOT DISTINCT FROM (c.task_id,c.conversation_id,c.target_id,c.argument_hash))",
         proof.id,
         proof.device,
         proof.digest,
@@ -51,7 +81,7 @@ pub(super) async fn settle(
     );
     // Every device call has a tool parent (cross_device_calls_id).
     // A missing or inaccessible parent cannot authorize settlement.
-    let (status, erased, dispatched) = row.ok_or(CoreError::NotFound)?;
+    let (status, version, erased, dispatched) = row.ok_or(CoreError::NotFound)?;
     if erased
         || matches!(
             status.as_str(),
@@ -75,14 +105,25 @@ pub(super) async fn settle(
     match status.as_str() {
         "unknown" => {
             let op = tx.operation(proof.id).await?;
-            let decision = tx.start_reconciliation(&op, proof.wire_hash).await?;
-            tx.store_result(proof.id, outcome, masked.json, masked.digest, json!([]))
-                .await?;
+            let decision = match tx.start_reconciliation(&op, proof.wire_hash).await {
+                // Another resolver may already have claimed this unknown attempt.
+                Err(CoreError::Conflict | CoreError::UnknownEffect) => return Err(CoreError::Busy),
+                result => result?,
+            };
+            tx.store_result(
+                ResultFence::Reconcile(version),
+                proof.id,
+                outcome,
+                masked.json,
+                masked.digest,
+                json!([]),
+            )
+            .await?;
             tx.complete_reconciliation(&op, proof.wire_hash, &decision, !proof.failed)
                 .await?;
         }
         "executing" => {
-            // The proof identifies the locked call. Read its original attempt
+            // The proof identifies the observed version. Read its original attempt
             // and live generation together, without loading the arguments or
             // reconstructing a worker observation from the device result.
             let (key,attempt_id,run,through):(String,Uuid,String,i64)=get!(tx,
@@ -93,15 +134,22 @@ pub(super) async fn settle(
                    AND l.conversation_id=c.conversation_id AND l.runtime_id=c.runtime_session_id AND l.run_id=c.delivery_run
                  WHERE c.wid=app.current_wid() AND c.id=$1 AND o.kind=$2 AND o.state='sending'
                    AND o.claim_epoch=$3 AND l.owner_epoch=o.claim_epoch
-                 FOR UPDATE OF t,l,o",proof.id,TOOLS,number(tx.fence().epoch())?).ok_or(CoreError::StaleFence)?;
+                 AND c.status='executing' AND c.version=$4",proof.id,TOOLS,number(tx.fence().epoch())?,version).ok_or(CoreError::StaleFence)?;
             let attempt = Attempt {
                 key: EffectKey::from_stored(&key)?,
                 attempt_id,
                 kind: TOOLS.into(),
                 payload_ref: proof.id.into(),
             };
-            tx.store_result(proof.id, outcome, masked.json, masked.digest, json!([]))
-                .await?;
+            tx.store_result(
+                ResultFence::Executing(&run, version),
+                proof.id,
+                outcome,
+                masked.json,
+                masked.digest,
+                json!([]),
+            )
+            .await?;
             tx.finish(&attempt, Outcome::Sent(proof.id)).await?;
             tx.save_tool_receipt(
                 &attempt,
@@ -112,7 +160,7 @@ pub(super) async fn settle(
             )
             .await?;
         }
-        _ => return Err(CoreError::StaleFence),
+        _ => return Err(CoreError::Conflict),
     }
     Ok(Settled::InTool)
 }

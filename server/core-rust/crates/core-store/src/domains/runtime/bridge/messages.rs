@@ -34,10 +34,7 @@ pub trait TodoServices: Send + Sync {
 }
 impl<A: TodoServices> todos::Hooks<PgWrite> for Bridge<A> {
     fn start<'a>(&'a self, tx: &'a mut PgWrite, run: todos::Run<'a>) -> Pending<'a, String> {
-        Box::pin(async move {
-            tx.lock_workflow().await?;
-            self.adjacent.start_todo_job(tx, run).await
-        })
+        Box::pin(async move { self.adjacent.start_todo_job(tx, run).await })
     }
     fn stop<'a>(
         &'a self,
@@ -46,7 +43,6 @@ impl<A: TodoServices> todos::Hooks<PgWrite> for Bridge<A> {
         reason: &'static str,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             if !self.adjacent.stop_todo_job(tx, task, reason).await? {
                 cancel(tx, &*self.chat, task, reason).await?
             }
@@ -135,7 +131,6 @@ pub trait FileServices: Send + Sync {
         tx: &'a mut PgWrite,
         record: &'a attachments::Record,
     ) -> Pending<'a, bool>;
-    fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64>;
     fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool>;
     fn snapshot<'a>(
         &'a self,
@@ -187,9 +182,6 @@ impl<A: FileServices> attachments::References<PgRead, PgWrite> for Bridge<A> {
             }
             self.adjacent.retained(tx, record).await
         })
-    }
-    fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
-        self.adjacent.cli_bytes(tx)
     }
     fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
         self.adjacent.cli_object(tx, key)

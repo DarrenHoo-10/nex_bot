@@ -26,6 +26,8 @@ pub(super) fn ident(text: &str) -> bool {
     rows(text) == rows(include_str!("../../../../../ops/pg_ident.conf"))
 }
 
+// Runtime-only tables (1011, 1017, 1019, 1039) and trigger-maintained memory
+// references (1035) aren't importer targets. Check dangerous grants on all.
 pub(super) const IMPORT_GRANTS:&str="SELECT current_setting('transaction_read_only')='on'
     AND has_database_privilege(current_database(),'TEMP')
     AND has_function_privilege('control.start_batch(bytea,text)','EXECUTE')
@@ -35,9 +37,16 @@ pub(super) const IMPORT_GRANTS:&str="SELECT current_setting('transaction_read_on
     AND NOT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid
       WHERE c.relkind IN ('r','p') AND n.nspname IN ('app','control')
         AND (has_table_privilege(c.oid,'TRUNCATE,TRIGGER') OR
-          ((n.nspname='app' AND c.relname<>'protection_commit' OR c.relname IN ('identity','route','revocation','shared_receipt',
+          ((n.nspname='app' AND c.relname NOT IN (
+               'protection_commit','capacity_revisions','vault_mask_epochs','vault_mask_checks','feishu_image_deletions',
+               'attachment_visibility')
+             AND c.oid NOT IN (SELECT relid FROM pg_partition_tree('app.assistant_memory_refs'))
+             OR n.nspname='control' AND c.relname IN ('identity','route','revocation','shared_receipt',
                'edge_head','import_chunk','import_watermark'))
              AND (NOT has_table_privilege(c.oid,'INSERT') OR NOT has_table_privilege(c.oid,'SELECT')))))
+    AND NOT EXISTS (SELECT FROM pg_partition_tree('app.assistant_memory_refs')
+        WHERE has_any_column_privilege(relid,'INSERT,UPDATE') OR has_table_privilege(relid,'DELETE'))
+    AND has_table_privilege('app.vault_mask_epochs','SELECT')
     AND has_table_privilege('app.protection_commit','SELECT')
     AND NOT has_any_column_privilege('app.protection_commit','INSERT,UPDATE')
     AND NOT has_table_privilege('control.authority','UPDATE,DELETE')

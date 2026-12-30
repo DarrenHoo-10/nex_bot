@@ -31,7 +31,6 @@ impl Registration for ChannelResult<'_> {
                 Ok(())
             }
             Self::Connected(r) => {
-                tx.lock_workflow().await?;
                 let app = one!(
                     tx,
                     &format!("{APP} AND a.connector_id=$2 FOR UPDATE OF a,c"),

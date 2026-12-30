@@ -449,7 +449,6 @@ impl Commands for Fake {
             }
             let fence = ctx.claim(&self.store, call).await?;
             let mut tx = self.store.write(ctx, &fence).await?;
-            tx.lock_workflow().await?;
             if let Some(old) = tx.cli_accept_command(req, id).await? {
                 return Ok(response(&old));
             }

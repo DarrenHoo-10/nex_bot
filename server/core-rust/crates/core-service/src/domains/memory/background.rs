@@ -1,5 +1,5 @@
 use super::*;
-use core_store::domains::memory::JournalResult;
+use core_store::domains::memory::{JournalResult, MemoryProgress};
 use tokio::{
     fs,
     io::AsyncWriteExt,
@@ -89,7 +89,6 @@ pub(crate) async fn recover(
         // Wait for an in-flight Unpublished commit before reconstructing
         // the journal. Keep the publisher lock, never a SQL lock, over I/O.
         let mut tx = store.write(ctx, fence).await?;
-        tx.lock_workflow().await?;
         staged = tx.memory_intents().await?;
         tx.commit().await?;
     }
@@ -137,7 +136,6 @@ pub(crate) async fn recover(
     if initial {
         for entry in &entries[..on_disk] {
             let mut tx = store.write(ctx, fence).await?;
-            tx.lock_workflow().await?;
             tx.replay_memory_entry(entry, config.chat.as_deref(), config.erasers.as_deref())
                 .await?;
             tx.commit().await?;
@@ -258,9 +256,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     if recover(store, ctx, fence, &config).await.is_err() {
         eprintln!("memory.due: journal replay deferred");
     }
-    let mut tx = store.write(ctx, fence).await?;
-    let pending = tx.pending_forget_pages().await?;
-    tx.commit().await?;
+    let pending = store.read(ctx).await?.pending_forget_pages().await?;
     let mut backlog = pending.len() == 16;
     if !pending.is_empty() {
         for (key, observed) in pending {
@@ -296,41 +292,90 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     if matches!(run.phase, jobs::Phase::Recover) {
         return Ok(Some(Instant::now()));
     }
-    let mut tx = store.write(ctx, fence).await?;
-    let bots = tx.memory_due(OWNER).await?;
-    tx.commit().await?;
-    let mut allowed = Vec::new();
-    let mut windows = std::collections::HashMap::new();
-    for bot in &bots {
-        let mut read = store.read(ctx).await?;
-        match config.ports.allowed(&mut read, bot).await {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
-            Err(_) => {
-                eprintln!("memory.due: permission check deferred");
-                continue;
-            }
-        }
-        match read.dedupe_window(OWNER, bot).await {
-            Ok(Some(pair)) => {
-                windows.insert(bot.clone(), pair);
-            }
-            Ok(None) => {}
-            Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
-            Err(_) => {
-                eprintln!("memory.due: candidate read deferred");
-                continue;
-            }
-        }
-        allowed.push(bot.clone());
+    // Handoffs and terminal reviews must run even without an enabled model.
+    let maintenance = store.read(ctx).await?.review_maintenance(OWNER).await?;
+    if let Some(page) = maintenance {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.maintain_reviews(OWNER, &page).await?;
+        tx.commit().await?;
     }
-    let mut tx = store.write(ctx, fence).await?;
-    let moved = tx
-        .memory_batch(OWNER, &*config.ports, &bots, &allowed, &windows)
-        .await?;
-    let full = tx.batch_full();
-    tx.commit().await?;
+    let bots = store.read(ctx).await?.memory_candidates(OWNER).await?;
+    let mut allowed = Vec::new();
+    let mut moved = 0;
+    let mut busy = 0;
+    let mut spent = Duration::ZERO;
+    let mut last = None;
+    let mut full = false;
+    for bot in &bots {
+        last = Some(bot);
+        let mut retries = 0;
+        // Each committed migration transition gets a new snapshot. A stale
+        // selection may be replaced once, never replayed after submission.
+        for _ in 0..6 {
+            let mut read = store.read(ctx).await?;
+            match config.ports.allowed(&mut read, bot).await {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+                Err(_) => {
+                    eprintln!("memory.due: permission check deferred");
+                    break;
+                }
+            }
+            let plan = match read.prepare_memory(OWNER, bot).await {
+                Ok(plan) => plan,
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+                Err(_) => {
+                    eprintln!("memory.due: candidate read deferred");
+                    break;
+                }
+            };
+            drop(read);
+            if allowed.last() != Some(bot) {
+                allowed.push(bot.clone())
+            }
+            let Some(plan) = plan else { break };
+            let started = Instant::now();
+            let submitted = async {
+                let mut tx = store.write(ctx, fence).await?;
+                let progress = tx.schedule_memory(OWNER, &*config.ports, plan).await?;
+                full |= tx.batch_full();
+                tx.commit().await?;
+                Ok::<_, CoreError>(progress)
+            }
+            .await;
+            spent += started.elapsed();
+            match submitted {
+                Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
+                Err(CoreError::Busy | CoreError::Timeout) | Ok(MemoryProgress::Busy) => busy += 1,
+                Err(error) => return Err(error),
+                Ok(MemoryProgress::Moved) => moved += 1,
+                Ok(MemoryProgress::Continue) => {
+                    moved += 1;
+                    if !full && spent < Duration::from_millis(800) {
+                        continue;
+                    }
+                }
+                Ok(MemoryProgress::Retry)
+                    if retries == 0 && !full && spent < Duration::from_millis(800) =>
+                {
+                    retries += 1;
+                    continue;
+                }
+                Ok(MemoryProgress::Idle | MemoryProgress::Retry) => {}
+            }
+            break;
+        }
+        if full || busy >= 3 || spent >= Duration::from_millis(800) {
+            full = true;
+            break;
+        }
+    }
+    if let Some(bot) = last {
+        let mut tx = store.write(ctx, fence).await?;
+        tx.memory_visited(OWNER, bot).await?;
+        tx.commit().await?;
+    }
     if full {
         return Ok(Some(Instant::now()));
     }

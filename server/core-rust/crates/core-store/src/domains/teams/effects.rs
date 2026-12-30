@@ -238,7 +238,6 @@ impl PgWrite {
     /// reconciliation path still has to validate the receipt and current fence.
     pub async fn team_receipt_ready(&mut self, operation: &str, source: &str) -> Result<bool> {
         core_domain::domains::routines::trusted(self.context())?;
-        self.lock_workflow().await?;
         let key = EffectKey::new(TOPIC, source, operation, 0)?;
         let now = self.team_time().await?;
         let changed = exec!(
@@ -263,7 +262,6 @@ impl PgWrite {
         lookup: bool,
         paused: bool,
     ) -> Result<Option<Work>> {
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let (key, attempt, proof) = if lookup {
             // Workspace recovery may only query an existing attempt.
@@ -324,7 +322,6 @@ impl PgWrite {
         }
         let caller = format!("{device}:{reference}");
         let request = call.request().unwrap_or_else(|| call.call_id.clone());
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
         let selected:Option<(String,Uuid,String)>=sqlx::query_as(
@@ -385,7 +382,6 @@ impl PgWrite {
             _ => return Err(CoreError::Invalid),
         };
         let key = EffectKey::new(TOPIC, &effect_id, op, 0)?;
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::Invalid)?;
         let selected: Option<(String, Uuid, String)> = sqlx::query_as(
@@ -622,7 +618,7 @@ impl PgWrite {
             .await
     }
 
-    // Recovery holds the workflow lock. Only a persisted *registering*
+    // Only a persisted *registering*
     // phase proves this producer could never have entered its writer.
     pub(crate) async fn team_recover_bridge(
         &mut self,
@@ -679,14 +675,13 @@ impl PgWrite {
         unsent: Option<(&str, Uuid)>,
         recovered_pending: bool,
     ) -> Result<()> {
-        // Normalize object order before entering the workspace lock. Keep
+        // Normalize object order before opening the transaction. Keep
         // array order and integer precision in the receipt comparison.
         let hash = {
             let mut ordered = reply.clone();
             ordered.sort_all_objects();
             RequestHash::of(ordered.to_string().as_bytes())
         };
-        self.lock_workflow().await?;
         let token = job
             .attempt
             .as_ref()
@@ -1068,6 +1063,19 @@ impl PgWrite {
             }
             "wake" if ok && !uncertain => dispatch::wake_reply(&reply["device"], false),
             "send" => {
+                // A successful steer can arrive after done. Still settle its
+                // delivery, but never create work under a terminal run.
+                let follow = op["mode"] == "steer"
+                    && op["follow"] == true
+                    && ok
+                    && !uncertain
+                    && exec!(
+                        self,
+                        "UPDATE app.cli_team_runs SET updated_at=greatest(updated_at,$2)
+                        WHERE wid=app.current_wid() AND id=$1 AND status IN ('active','paused')",
+                        run,
+                        now
+                    ) == 1;
                 self.team_batch(cipher, op, reply, uncertain, now).await?;
                 if op["mode"] == "steer"
                     && op["reviveAt"].is_i64()
@@ -1082,7 +1090,6 @@ impl PgWrite {
                 }
                 if op["mode"] == "steer" && ok && !uncertain {
                     let name = s(&op["payload"], "workerName");
-                    let follow = op["follow"] == true;
                     let worker = s(op, "workerId");
                     if follow {
                         let task = self.team_task(worker).await?;

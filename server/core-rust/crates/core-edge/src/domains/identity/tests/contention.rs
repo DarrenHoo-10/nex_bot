@@ -146,18 +146,22 @@ async fn inverted_login_and_owner_row_locks_reproduce_the_old_deadlock() {
 }
 
 #[tokio::test]
-async fn replay_guard_does_not_wait_for_a_writer_holding_the_edge_cursor() {
+async fn replay_and_revocation_leave_the_legacy_edge_cursor_untouched() {
     isolated(|db| async move {
         let f = fixture(&db).await;
-        let mut cursor = db.admin.begin().await.unwrap();
-        sqlx::query("SELECT cursor_value FROM control.edge_head WHERE wid=$1 FOR UPDATE")
-            .bind(db.wid)
-            .fetch_one(&mut *cursor)
-            .await
-            .unwrap();
+        let fence = f.g.ctx.claim(&f.g.store, &call()).await.unwrap();
+        db.seed(
+            &f.g.store,
+            &f.g.ctx,
+            &fence,
+            "INSERT INTO control.edge_head VALUES(app.current_wid(),42)",
+        )
+        .await;
+        let digest = hash("revoked");
         let mut first = f.g.write(&call()).await.unwrap();
         first.consume_nonce("replay", now() + TTL).await.unwrap();
-        first.commit().await.unwrap();
+        first.block_credential(&digest, 1).await.unwrap();
+        assert!(first.commit().await.unwrap().cursor.is_none());
         let mut other = f.g.write(&call()).await.unwrap();
         assert_eq!(
             other.consume_nonce("replay", now() + TTL).await,
@@ -165,7 +169,21 @@ async fn replay_guard_does_not_wait_for_a_writer_holding_the_edge_cursor() {
         );
         other.consume_nonce("different", now() + TTL).await.unwrap();
         other.commit().await.unwrap();
-        cursor.rollback().await.unwrap();
+        assert!(
+            f.g.read()
+                .await
+                .unwrap()
+                .revoked_digest(&digest)
+                .await
+                .unwrap()
+        );
+        let cursor: i64 =
+            sqlx::query_scalar("SELECT cursor_value FROM control.edge_head WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(cursor, 42);
     })
     .await
 }

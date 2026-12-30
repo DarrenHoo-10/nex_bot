@@ -27,7 +27,6 @@ impl Hub {
     async fn finish_producer(&self, token: Uuid) -> Result<()> {
         retry_busy!(async {
             let mut tx = self.write(&self.0.job, &self.call()).await?;
-            tx.lock_workflow().await?;
             tx.cli_end_producer(Some(token), self.0.boot_ms).await?;
             tx.commit().await.map(|_| ())
         })
@@ -54,7 +53,6 @@ impl Hub {
         let delete = path == "sessions/delete";
         let key = string(b, "key")?;
         let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         let keys = if let Some(board) = tx.cli_resolve_board(key).await? {
             tx.cli_board_keys(&board).await?
         } else {
@@ -132,7 +130,6 @@ impl Hub {
             }
         }
         let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         let check = self.0.ext.workers(&mut tx, &keys, delete).await?;
         if check != workers {
             drop(tx);
@@ -144,22 +141,30 @@ impl Hub {
         self.0.ext.lifecycle(&mut tx, path, &result).await?;
         tx.commit().await?;
         if delete {
-            let mut links = self.links()?;
-            for k in result["deletedKeys"]
+            let deleted_keys: Vec<String> = result["deletedKeys"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
             {
-                if let Some(l) = links.get_mut(split(k)?.0) {
-                    l.sessions.remove(k);
-                    l.generations.remove(k);
-                    l.review_generations.remove(k);
-                    l.turns.remove(k);
+                let mut links = self.links()?;
+                for k in &deleted_keys {
+                    if let Some(l) = links.get_mut(split(k)?.0) {
+                        l.sessions.remove(k);
+                        l.generations.remove(k);
+                        l.review_generations.remove(k);
+                        l.turns.remove(k);
+                    }
                 }
             }
             self.emit(json!({"type":"list.delta","upserts":[],"removes":result["deletedKeys"]}));
+            self.overview_on_deleted_keys(&deleted_keys);
+        } else {
+            self.overview_mark_workbench_dirty();
         }
+        self.sync_overview_best_effort(ctx).await;
         self.publish_board().await?;
         Ok(result)
     }
@@ -170,7 +175,7 @@ impl Hub {
     }
     pub(super) async fn cleanup_abandoned(&self, devices: &[String]) -> Result<()> {
         let job = &self.0.job;
-        let mut tx = self.write_workflow(job, &self.call()).await?;
+        let mut tx = self.write(job, &self.call()).await?;
         let items = tx.cli_abandoned(devices).await?;
         tx.commit().await?;
         for (op, key) in items {

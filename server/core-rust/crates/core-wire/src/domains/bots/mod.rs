@@ -1,4 +1,4 @@
-//! D06 preview data. Only these counts and short blocker summaries go to clients.
+//! D06 preview data. Older clients require the complete counts object.
 use serde::Serialize;
 #[derive(Default, Serialize)]
 pub struct Counts {
@@ -13,7 +13,8 @@ pub struct Counts {
 pub struct Preview {
     pub preview_id: String,
     pub name: String,
-    pub counts: Counts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counts: Option<Counts>,
     pub blocked: bool,
     pub blockers: Vec<String>,
     pub stoppable: bool,

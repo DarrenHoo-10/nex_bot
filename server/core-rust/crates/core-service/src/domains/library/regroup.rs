@@ -639,7 +639,7 @@ async fn move_folder(
             }
             if completed == ids.len() {
                 if !after.is_empty() {
-                    tx.library_batch_mark(&lane, "", 0).await?;
+                    tx.library_batch_mark(&lane, &after, "", 0).await?;
                 }
             } else if let Some(id) = last {
                 let due = if completed == 0 {
@@ -647,7 +647,7 @@ async fn move_folder(
                 } else {
                     0
                 };
-                tx.library_batch_mark(&lane, id, due).await?;
+                tx.library_batch_mark(&lane, &after, id, due).await?;
             }
             return Ok(if completed > 0 {
                 PageOutcome::Applied

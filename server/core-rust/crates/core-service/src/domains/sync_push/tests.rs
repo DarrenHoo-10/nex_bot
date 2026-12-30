@@ -528,11 +528,16 @@ async fn push_result_retries_only_the_database_and_never_reapplies_a_receipt() {
         )
         .await
         .unwrap();
+        let pending = store.watch_sync_outbox();
         for _ in 0..2 {
             store.register_result(&ctx, &fence, &binding).await.unwrap();
+            assert_eq!(
+                *store.watch_sync().borrow(),
+                Some(core_store::events::Cursor(1))
+            );
+            assert!(!pending.has_changed().unwrap());
         }
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.queue_apple("example", "notice", Audience::Cli, now_ms() - 1)
             .await
             .unwrap();
@@ -604,7 +609,6 @@ async fn push_result_retries_only_the_database_and_never_reapplies_a_receipt() {
         );
         assert_eq!(snapshot().await, once);
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.unregister_push("fixture").await.unwrap();
         tx.commit().await.unwrap();
         store.register_result(&ctx, &fence, &binding).await.unwrap();
@@ -618,6 +622,196 @@ async fn push_result_retries_only_the_database_and_never_reapplies_a_receipt() {
     }
     isolated(run).await;
 }
+fn push_settings(token: &str, activity: Option<&str>) -> Registration {
+    Registration::parse(
+        &json!({
+            "token":token.repeat(32), "activityToken":activity.map(|s| s.repeat(32)),
+            "platform":"ios", "environment":"sandbox", "bundleId":"example",
+            "cliEnabled":true, "replyBotIds":[]
+        }),
+        "example",
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn empty_push_session_invalidation_survives_late_registration() {
+    use core_store::domains::sync_push::PushBindingResult;
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = native_workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let settings = push_settings("ab", None);
+        let client = client();
+        let prepare = async || {
+            PushBindingResult::prepare(
+                &mut store.read(&ctx).await.unwrap(),
+                "fixture",
+                &client,
+                &settings,
+                &cipher,
+                Uuid::new_v4(),
+            )
+            .await
+        };
+
+        // The first invalidation has no device to delete. A later, freshly
+        // authorized registration is allowed only after explicit unregister.
+        for revoked in [false, true] {
+            let stale = prepare().await.unwrap();
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            if revoked {
+                tx.revoke_push("fixture").await.unwrap();
+            } else {
+                tx.unregister_push("fixture").await.unwrap();
+            }
+            tx.commit().await.unwrap();
+            assert_eq!(
+                store.register_result(&ctx, &fence, &stale).await,
+                Err(CoreError::Conflict)
+            );
+        }
+        // An explicit unregister delivered after logout cannot reset it.
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.unregister_push("fixture").await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(matches!(prepare().await, Err(CoreError::Unauthorized)));
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT (SELECT count(*) FROM app.apns_devices),
+                    (SELECT count(*) FROM app.inbound_receipt WHERE source='push.binding')"
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap(),
+            (0, 0)
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn delayed_binding_cannot_replace_a_newer_token_or_detach_its_activity() {
+    use core_store::domains::sync_push::PushBindingResult;
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = native_workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[7; 32]).unwrap();
+        let owner = client();
+        let other = Client {
+            device_id: Some("other".into()),
+            ..client()
+        };
+        let settings = push_settings("ab", Some("ac"));
+        let replacement = push_settings("ad", None);
+        let activity = push_settings("ae", Some("ac"));
+        // Separate sessions exercise token and device CAS independently
+        // of the unregister generation. Start with no activity owner.
+        let early = PushBindingResult::prepare(
+            &mut store.read(&ctx).await.unwrap(),
+            "other",
+            &other,
+            &activity,
+            &cipher,
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        let register = async |version: Uuid| {
+            let record = PushBindingResult::prepare(
+                &mut store.read(&ctx).await.unwrap(),
+                "current",
+                &owner,
+                &settings,
+                &cipher,
+                version,
+            )
+            .await
+            .unwrap();
+            store.register_result(&ctx, &fence, &record).await.unwrap();
+        };
+        register(Uuid::new_v4()).await;
+        assert_eq!(
+            store.register_result(&ctx, &fence, &early).await,
+            Err(CoreError::Conflict)
+        );
+        for (device, input) in [
+            (&owner, push_settings("ab", None)),
+            (&owner, replacement),
+            (&other, activity),
+        ] {
+            let stale = PushBindingResult::prepare(
+                &mut store.read(&ctx).await.unwrap(),
+                "late",
+                device,
+                &input,
+                &cipher,
+                Uuid::new_v4(),
+            )
+            .await
+            .unwrap();
+            let winner = Uuid::new_v4();
+            register(winner).await;
+            assert_eq!(
+                store.register_result(&ctx, &fence, &stale).await,
+                Err(CoreError::Conflict)
+            );
+            assert_eq!(
+                sqlx::query_as::<_, (Uuid, String, String)>(
+                    "SELECT binding,session_id,activity_hash FROM app.apns_devices"
+                )
+                .fetch_all(&db.admin)
+                .await
+                .unwrap(),
+                vec![(winner, "current".into(), hash(&"ac".repeat(32)))]
+            );
+        }
+
+        // A missing expected token must fail its UPDATE, never INSERT.
+        let missing = PushBindingResult::prepare(
+            &mut store.read(&ctx).await.unwrap(),
+            "late",
+            &owner,
+            &settings,
+            &cipher,
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.unregister_push("current").await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            store.register_result(&ctx, &fence, &missing).await,
+            Err(CoreError::Conflict)
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM app.apns_devices")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap(),
+            0
+        );
+    })
+    .await
+}
+
 #[tokio::test]
 async fn transfer_invalidates_previous_workspace() {
     isolated(|db| async move {
@@ -649,6 +843,19 @@ async fn transfer_invalidates_previous_workspace() {
 use core_store::{ReadTx, events::EffectState};
 use core_wire::domains::sync_push::{Channel, PushRef};
 use std::sync::atomic::{AtomicUsize, Ordering};
+struct TransferProbe(AtomicUsize);
+impl Directory for TransferProbe {
+    fn bind<'a>(&'a self, _: &'a Binding, _: &'a Call) -> Pending<'a, ()> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+    fn current<'a>(&'a self, _: &'a Binding, _: &'a Call) -> Pending<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
 struct Mock(AtomicUsize);
 impl Directory for Mock {
     fn bind<'a>(&'a self, b: &'a Binding, _: &'a Call) -> Pending<'a, ()> {
@@ -1085,6 +1292,39 @@ async fn preflight_never_records_an_apns_failure() {
                 .unwrap();
             assert_eq!(router.oneshot(req).await.unwrap().status(), status);
         }
+        // Lose either the login or Edge ownership after the one transfer.
+        // Neither outcome may install a local address or repeat the bind.
+        for (after_bind, status) in [(Err(CoreError::Unauthorized), 401), (Ok(()), 409)] {
+            let directory = Arc::new(TransferProbe(AtomicUsize::new(0)));
+            let mut instance = fixture_sync(ctx.clone());
+            instance.access = Arc::new(AccessProbe {
+                responses: vec![Ok(()), after_bind],
+                ..Default::default()
+            });
+            instance.push = Some(Push {
+                topic: Some("example".into()),
+                cipher: WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap(),
+                directory: directory.clone(),
+                provider: mock.clone(),
+            });
+            let router = http::router(&[ROUTES], app.clone().with_service(instance));
+            let req = Request::post("/api/client/push/register")
+                .header("content-type", "application/json")
+                .body(Body::from(data.to_string()))
+                .unwrap();
+            assert_eq!(router.oneshot(req).await.unwrap().status(), status);
+            assert_eq!(directory.0.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                store
+                    .read(&ctx)
+                    .await
+                    .unwrap()
+                    .push_status("fixture", "example", now_ms())
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
         let router = http::router(&[ROUTES], app);
         for (path, body) in [("register", data), ("unregister", json!({}))] {
             let req = Request::post(format!("/api/client/push/{path}"))
@@ -1432,7 +1672,6 @@ async fn delivery_recovery_is_paged_and_does_not_claim_other_domains() {
             SELECT app.current_wid(),'fixture'||i,CASE WHEN i=66 THEN 'other' ELSE 'push' END,'local','sending',now(),1,gen_random_uuid(),now()-interval '1 second',1 FROM generate_series(1,66) i").await;
         for (full,count) in [(true,64i64),(false,65)] {
             let mut tx=store.write(&ctx,&f).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             assert_eq!(tx.recover_delivery_page(DeliveryQueue::Push).await.unwrap(),full);
             tx.commit().await.unwrap();
             let counts=sqlx::query_as::<_,(i64,i64)>("SELECT count(*) FILTER(WHERE kind='push' AND state='unknown'),
@@ -1441,4 +1680,82 @@ async fn delivery_recovery_is_paged_and_does_not_claim_other_domains() {
             assert_eq!(counts,(count,1));
         }
     }).await
+}
+
+#[tokio::test]
+async fn state_stream_lists_first_then_watches_the_publisher_without_apns_dispatch() {
+    isolated(|db| async move {
+        let (ctx, _) = workspace(db.wid, 1);
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let app = AppState::new(
+            Default::default(),
+            http::Config {
+                core_id: "public".into(),
+                now: std::time::SystemTime::now,
+            },
+            store.clone(),
+            Arc::new(Sample(ctx.clone())),
+        )
+        .with_service(fixture_sync(ctx.clone()));
+
+        // Stage two ordinary trigger writes before the watch starts. This
+        // deliberately bypasses register_result's immediate receipt path.
+        let cipher = WorkspaceCipher::from_workspace_key(&[1; 32]).unwrap();
+        let registration = Registration::parse(
+            &json!({
+                "token":"ab".repeat(32), "platform":"ios", "environment":"sandbox",
+                "bundleId":"example", "cliEnabled":true,"replyBotIds":[]
+            }),
+            "example",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.register_push("fixture", &client(), &registration, &cipher, Uuid::new_v4())
+                .await
+                .unwrap();
+            assert_eq!(tx.commit().await.unwrap().cursor, None);
+        }
+        let mut frames = http::router(&[ROUTES], app.clone())
+            .oneshot(
+                Request::get("/api/events?after=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        let first = frames.next().await.unwrap().unwrap();
+        assert!(first.starts_with(b"id: 0\n"));
+        let publisher = (publisher::JOB.run)(jobs::Run {
+            state: app,
+            fence: fence.clone(),
+            context: ctx.clone(),
+            stop: Default::default(),
+            phase: jobs::Phase::Recover,
+        });
+        let consume = async {
+            let recovered = frames.next().await.unwrap().unwrap();
+            assert!(recovered.starts_with(b"id: 1\nevent: change\n"));
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.unregister_push("fixture").await.unwrap();
+            assert_eq!(tx.commit().await.unwrap().cursor, None);
+            let watched = frames.next().await.unwrap().unwrap();
+            assert!(watched.starts_with(b"id: 2\nevent: change\n"));
+        };
+        tokio::select! {
+            result = publisher => panic!("publisher stopped: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(3), consume) => result.unwrap(),
+        }
+    })
+    .await;
 }

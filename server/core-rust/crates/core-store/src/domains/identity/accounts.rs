@@ -246,8 +246,12 @@ impl PgWrite {
         state: AccountRouteState,
     ) -> Result<AccountRoute> {
         let row = sqlx::query(
-            "UPDATE control.account_route SET state=$3,updated_at=$4,route_epoch=route_epoch+(state<>$3)::int
-             WHERE wid=$1 AND account_wid=$2 RETURNING *")
+            "UPDATE control.account_route a SET state=$3,updated_at=$4,route_epoch=route_epoch+(state<>$3)::int
+             WHERE a.wid=$1 AND a.account_wid=$2
+               AND ($3='disabled' OR NOT EXISTS (
+                 SELECT FROM control.deleted_subjects d
+                 WHERE d.wid=a.wid AND d.issuer=a.issuer AND d.subject=a.subject
+               )) RETURNING a.*")
             .bind(self.unified_wid()?).bind(account_wid).bind(state.label()).bind(now())
             .fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::NotFound)?;
         account(row)

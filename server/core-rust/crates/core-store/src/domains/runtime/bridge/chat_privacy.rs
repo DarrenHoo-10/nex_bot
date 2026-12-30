@@ -101,7 +101,11 @@ impl PgWrite {
         file: &str,
     ) -> Result<Value> {
         use core_domain::domains::conversations::{invalid, without_attachment_reference};
-        self.lock_inbox(bot).await?;
+        let owner = self.authorize_inbox(bot).await?;
+        let ids = [message.to_owned()];
+        // Match the source-before-message order used for forwarding and
+        // withdrawal. Recheck visibility and membership in the next query.
+        self.advance_forward_sources(bot, &owner, &ids).await?;
         let missing = || invalid("图片不存在或已删除");
         let (body,busy):(String,bool)=get!(self,"SELECT m.content,
           EXISTS(SELECT FROM app.tasks t WHERE t.wid=m.wid AND t.id=m.task_id AND t.ended_at IS NULL)
@@ -116,7 +120,6 @@ impl PgWrite {
             return Err(invalid("正在处理，稍后再删除"));
         }
         let rest = without_attachment_reference(&body, file)?.ok_or_else(missing)?;
-        let ids = [message.to_owned()];
         self.withdraw_chat_files(bot, &ids, (!rest.is_empty()).then_some(file))
             .await?;
         // A generated image shares a task with the user's question. Removing

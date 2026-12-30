@@ -130,6 +130,14 @@ async fn inventory_keeps_deletions_and_sync_but_never_new_content_or_unrelated_c
             SELECT $1,n::text,'b','owner',n,'user','message',n::text,CASE WHEN n=1 THEN '[已遗忘]' ELSE 'private-value' END,
              10,CASE WHEN n=2 THEN 21 END,n FROM generate_series(1,2051) n")
             .bind(db.wid).execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO app.assistant_memory_refs(wid,memory_id,ord,ref_id,ref_hash)
+            VALUES($1,'memory',1,'episode:ep','private-value')",
+        )
+        .bind(db.wid)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO app.retired_call_keys VALUES($1,repeat('a',64))")
             .bind(db.wid)
             .execute(&mut *tx)
@@ -197,7 +205,16 @@ async fn inventory_keeps_deletions_and_sync_but_never_new_content_or_unrelated_c
                 .iter()
                 .any(|m| m["id"] == "2" && m["deleted_at"] == 21)
         );
-        assert!(messages.iter().all(|m| m.get("content").is_none()));
+        assert!(
+            messages
+                .iter()
+                .all(|m| m.get("content").is_none() && m.get("content_hash").is_none())
+        );
+        for table in ["assistant_memory_refs", "app.assistant_memory_refs"] {
+            assert!(!out.inventory.contains_key(table));
+            assert!(!out.state.contains_key(table));
+            assert!(!out.evidence.contains_key(table));
+        }
         assert_eq!(
             out.evidence["redacted_messages"],
             [json!({"id":"1","forgotten":true})]

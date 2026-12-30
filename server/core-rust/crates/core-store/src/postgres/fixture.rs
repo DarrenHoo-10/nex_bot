@@ -132,7 +132,7 @@ impl Database {
         for query in queries {
             query.execute(tx.connection()).await.expect("seed query");
         }
-        crate::WriteTx::commit(tx).await.expect("seed commit");
+        tx.commit_sync().await.expect("seed commit");
     }
     pub async fn seed(
         &self,
@@ -143,7 +143,7 @@ impl Database {
     ) {
         let mut tx = store.write(ctx, fence).await.expect("seed write");
         tx.sql.execute(sql).await.expect("seed SQL");
-        crate::WriteTx::commit(tx).await.expect("seed commit");
+        tx.commit_sync().await.expect("seed commit");
     }
 }
 
@@ -205,19 +205,21 @@ pub async fn isolated<F: Future<Output = ()> + Send + 'static>(
 pub async fn isolated_with_memory_double<F: Future<Output = ()> + Send + 'static>(
     case: impl FnOnce(Database) -> F + Send + 'static,
 ) {
-    isolated_sources(case, Some(830..=845)).await
+    // The later source-index and sweep migrations depend on D27 tables
+    // and on message.archive_redaction from 0847. Full fixtures run them all.
+    isolated_sources(case, Some(|v| matches!(v, 830..=847 | 1035..=1039))).await
 }
 /// Provision the real fixture roles before installing the probe migration.
 #[cfg(test)]
 pub(super) async fn before_probe_use<F: Future<Output = ()> + Send + 'static>(
     case: impl FnOnce(Database) -> F + Send + 'static,
 ) {
-    isolated_sources(case, Some(997..=997)).await
+    isolated_sources(case, Some(|v| v == 997)).await
 }
 
 async fn isolated_sources<F: Future<Output = ()> + Send + 'static>(
     case: impl FnOnce(Database) -> F + Send + 'static,
-    omit: Option<std::ops::RangeInclusive<i64>>,
+    omit: Option<fn(i64) -> bool>,
 ) {
     let Ok(url) = std::env::var("CORE_RUST_TEST_DATABASE_URL") else {
         use std::io::Write;
@@ -270,10 +272,7 @@ async fn isolated_sources<F: Future<Output = ()> + Send + 'static>(
             let mut schema = sqlx::migrate::Migrator::new(path)
                 .await
                 .expect("migration files");
-            schema
-                .migrations
-                .to_mut()
-                .retain(|m| !omit.contains(&m.version));
+            schema.migrations.to_mut().retain(|m| !omit(m.version));
             schema.run(&admin).await.expect("fixture subset migrations");
             migrate(&admin, Migration::VerifyImport)
                 .await

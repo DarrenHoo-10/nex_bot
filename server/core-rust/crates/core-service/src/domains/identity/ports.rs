@@ -232,7 +232,6 @@ impl IdentityChanges for WorkspaceChanges {
                 }
                 let fence = self.context.claim(&self.store, call).await?;
                 let mut tx = self.store.write(&self.context, &fence).await?;
-                tx.lock_workflow().await?;
                 tx.project_session(f).await?;
                 if f.revoked.is_some() {
                     tx.cancel_connector_session(self.connectors.as_ref(), &f.session)

@@ -10,7 +10,7 @@ impl PgWrite {
         if call["tool_name"] == "job.list" {
             return self.job_list_tool(port, call, args).await;
         }
-        let now = self.job_lock().await?;
+        let now = self.job_now().await?;
         let id = get(call, "id")?;
         let action = get(call, "tool_name")?;
         let task = get(call, "task_id")?;
@@ -244,7 +244,6 @@ impl PgWrite {
         if task_ids.is_empty() {
             return Ok(());
         }
-        self.lock_workflow().await?;
         sqlx::query(
             r#"UPDATE app.job_tool_receipts SET result_json='{"forgotten":true}'
           WHERE wid=$1 AND result_json<>'{"forgotten":true}' AND call_id IN (

@@ -439,7 +439,6 @@ impl PgWrite {
         claim: &ObjectClaim,
         elapsed: bool,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let a = &claim.attempt;
         let row=sqlx::query_scalar::<_,bool>("SELECT c.retry_after<=clock_timestamp()
             FROM app.bot_object_cleanup c JOIN app.outbox x USING(wid,effect_key)
@@ -490,7 +489,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn close_bot_object(&mut self, attempt: Uuid) -> Result<()> {
-        self.lock_workflow().await?;
         let row = sqlx::query_as::<_, (String, String, String)>(queries::CLOSE)
             .bind(attempt)
             .fetch_optional(self.connection())

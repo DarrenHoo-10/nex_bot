@@ -81,7 +81,6 @@ impl Jobs for Workspace {
     }
     fn release<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             exec!(tx,"DELETE FROM app.device_resource_leases WHERE wid=app.current_wid() AND task_id=$1
                 AND EXISTS(SELECT FROM app.tasks t WHERE t.wid=app.current_wid() AND t.id=$1 AND t.ended_at IS NOT NULL)",task);
             Ok(())

@@ -80,7 +80,6 @@ async fn entry_scope_and_checkpoint_purge_use_indexed_probes() {
         assert_eq!(hit.last().unwrap(),"e20000");
         drop(read);
         let mut tx=store.write(&c,&f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let erase:Value=sqlx::query_scalar("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) DELETE FROM app.context_checkpoints WHERE conversation_id=ANY($1)")
             .bind(vec![conv]).fetch_one(tx.connection()).await.unwrap();
         assert_eq!(erase[0]["Plan"]["Plans"][0]["Actual Rows"],1);
@@ -162,7 +161,6 @@ async fn note_history_and_deleted_conversations_avoid_full_scans() {
         }
         store.renew(&c,&f).await.unwrap();
         let mut tx=store.write(&c,&f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let notes:Value=sqlx::query_scalar(concat!("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) ",include_str!("../privacy/note_history.sql")))
             .bind(vec!["task1","old2","edit3"]).bind(64i64).fetch_one(tx.connection()).await.unwrap();
         let remaining:i64=sqlx::query_scalar("SELECT count(*) FROM app.conversation_note_item_history")

@@ -16,7 +16,6 @@ async fn scenario(db: Database) {
         VALUES(app.current_wid(),'d:pi:sample','d','pi','sample','','/demo','idle',1,1,1);
         INSERT INTO app.cli_summary_settings(wid,id,connection_id,model,version) VALUES(app.current_wid(),1,'provider','model',1);").await;
     let mut tx = store.write(&ctx, &f).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     let now = now_ms();
     tx.cli_event(KEY,&json!({"type":"cli.turns","deviceNow":now,"turns":[{"turnId":"t1","startedAt":now-500,"endedAt":now-100,"outcome":"end","events":[]}]}),&c,"ws","owner").await.unwrap();
     let meta = tx.cli_timeline_sessions(&[KEY], true, false).await.unwrap();
@@ -140,7 +139,6 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let socket = Uuid::new_v4();
         super::super::postgres_tests::connect(&mut tx, socket).await;
         let keys = ["d:pi:sample", "d:pi:other", "d:pi:seen", "d:pi:gone"];
@@ -225,7 +223,6 @@ async fn supervision_intent_survives_restart_and_mobile_grace_is_consumed_once()
         tx.commit().await.unwrap();
         db.seed(&store,&ctx,&fence,"UPDATE app.cli_tasks SET updated_at=0 WHERE wid=app.current_wid() AND kind='supervision'").await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let resumed = tx
             .cli_take_task("supervision", None, &c)
             .await
@@ -280,7 +277,6 @@ async fn verdicts_are_versioned_and_aborted_replies_are_not_automatic() {
            INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,last_activity_at,first_seen_at,updated_at)
            VALUES(app.current_wid(),'d:pi:sample','d','pi','sample','','/demo','running',1,1,1);").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let frame = json!({"items":[{"id":"a","kind":"assistant","text":"test","replyPhase":"final","ts":1,"seq":1},{"id":"b","kind":"turn","phase":"aborted","ts":2,"seq":2}],"epoch":1});
         tx.cli_history(KEY, &frame, &c).await.unwrap();
         assert!(!tx.cli_translatable(KEY, "a", &c).await.unwrap());

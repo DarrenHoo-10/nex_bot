@@ -324,7 +324,6 @@ async fn run_case(db: Database, case: &str) {
         .await;
     }
     let mut tx = store.write(&ctx, &f).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     let attempt = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
     let op = tx.begin_effect(&attempt, &ws).await.unwrap();
     assert_eq!(op.is_some(), case == "approve");
@@ -346,14 +345,12 @@ async fn run_case(db: Database, case: &str) {
         }
     );
     let mut tx = store.write(&ctx, &f).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
     tx.commit().await.unwrap();
     if let Some(op) = op {
         use core_domain::domains::runtime::Dispatch;
         use core_wire::runner::v1::{ToolOutcome, ToolResult};
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.settle_tool_effect(
             &attempt,
             &op,

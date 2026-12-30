@@ -1,4 +1,5 @@
 //! Only repositories inside this crate can see the SQLx transaction.
+pub(crate) mod capacity;
 mod events;
 mod outbox;
 pub mod probe_todos;
@@ -13,7 +14,7 @@ pub use retention::{
 };
 
 /// Well-known commit notice topics.
-/// `STATE` is preserved exclusively for SSE state refreshes (`sync_push/events.rs`).
+/// `STATE` announces a published workspace cursor, never just a write.
 /// Fine-grained queue topics let background jobs wake without `"state"` storms.
 pub mod topics {
     pub const STATE: &str = "state";
@@ -43,7 +44,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{OnceCell, broadcast};
+use tokio::sync::{OnceCell, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -84,7 +85,7 @@ pub struct Permit {
 pub struct Notice {
     pub wid: Uuid,
     pub topic: &'static str,
-    pub cursor: Cursor,
+    pub cursor: Option<Cursor>,
 }
 
 #[derive(Clone)]
@@ -99,6 +100,8 @@ pub struct PgStore {
     generation: Arc<OnceCell<i64>>,
     notices: broadcast::Sender<Notice>,
     topic_notices: broadcast::Sender<Notice>,
+    sync_pending: watch::Sender<()>,
+    published: watch::Sender<Option<Cursor>>,
     apns_topic: Arc<OnceLock<String>>,
 }
 
@@ -129,8 +132,9 @@ pub struct Writer {
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
     topic_notices: broadcast::Sender<Notice>,
+    sync_pending: watch::Sender<()>,
+    published: watch::Sender<Option<Cursor>>,
     apns_topic: Option<String>,
-    workflow: bool,
     forward_files: Option<Box<crate::domains::conversations::ForwardFiles>>,
     commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     started: Instant,
@@ -293,6 +297,8 @@ impl PgStore {
             generation: Arc::default(),
             notices: broadcast::channel(256).0,
             topic_notices: broadcast::channel(512).0,
+            sync_pending: watch::channel(()).0,
+            published: watch::channel(None).0,
             apns_topic: Arc::new(OnceLock::new()),
         })
     }
@@ -323,6 +329,8 @@ impl PgStore {
             generation: Arc::default(),
             notices: broadcast::channel(256).0,
             topic_notices: broadcast::channel(512).0,
+            sync_pending: watch::channel(()).0,
+            published: watch::channel(None).0,
             apns_topic: Arc::new(OnceLock::new()),
         })
     }
@@ -369,6 +377,17 @@ impl PgStore {
         }
         Ok(())
     }
+    /// Coalesced per-store hints. Subscribe before listing the durable queue.
+    pub fn watch_sync_outbox(&self) -> watch::Receiver<()> {
+        self.sync_pending.subscribe()
+    }
+
+    /// Subscribe before reading the workspace snapshot. This value is only
+    /// a wakeup hint. The durable head is authoritative even after a restart.
+    pub fn watch_sync(&self) -> watch::Receiver<Option<Cursor>> {
+        self.published.subscribe()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
         self.notices.subscribe()
     }
@@ -649,8 +668,9 @@ impl Store for PgStore {
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
             topic_notices: self.topic_notices.clone(),
+            sync_pending: self.sync_pending.clone(),
+            published: self.published.clone(),
             apns_topic: self.apns_topic.get().cloned(),
-            workflow: false,
             forward_files: None,
             commit_checks: Vec::new(),
             started,
@@ -688,49 +708,6 @@ impl PgWrite {
     /// Lossy hints only. Durable work must also be discoverable in the DB.
     pub fn notify_on_commit(&mut self, topic: &'static str) {
         self.mode.topics.insert(topic);
-    }
-    /// Serializes one workspace's state transitions that span tasks and the
-    /// domains driving them: start, settle, stop, recover, archive, hand over.
-    /// Call it before any other statement on `app` tables. Taking it after a
-    /// row lock is what lets settlement and cancellation deadlock each other.
-    /// Streams, plain reads and single-domain edits do not need it. Never
-    /// wait for the network while holding it.
-    pub async fn lock_workflow(&mut self) -> Result<()> {
-        if self.mode.workflow {
-            return Ok(());
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            let locked: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT 'app.' || c.relname FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
-                   WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.granted
-                   AND l.mode IN ('RowShareLock','RowExclusiveLock')
-                   AND c.relkind IN ('r','p') AND c.relnamespace='app'::regnamespace ORDER BY 1",
-            )
-            .fetch_all(&mut *self.sql)
-            .await
-            .map_err(db_error)?;
-            assert!(
-                locked.is_empty(),
-                "lock_workflow() must precede row locks on {}",
-                locked.join(", ")
-            );
-        }
-        // Queueing here is normal, so wait longer than for a stray row lock. The
-        // transaction timeout still bounds the whole write.
-        for sql in [
-            "SELECT set_config('lock_timeout','1500ms',true),$1::uuid",
-            "SELECT pg_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
-            "SELECT set_config('lock_timeout','200ms',true),$1::uuid",
-        ] {
-            sqlx::query(sql)
-                .bind(self.context.wid())
-                .execute(&mut *self.sql)
-                .await
-                .map_err(db_error)?;
-        }
-        self.mode.workflow = true;
-        Ok(())
     }
 }
 

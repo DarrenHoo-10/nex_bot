@@ -99,6 +99,9 @@ JOIN LATERAL (
 WHERE NOT EXISTS(SELECT FROM app.cli_board_changes g WHERE g.wid=w.wid AND g.workbench_id=w.id)
  AND (h.delivery='steer' AND s.state IN ('running','waiting') OR h.revises_message_id IS NOT NULL OR NOT EXISTS(SELECT FROM app.cli_turn_wait t WHERE t.wid=w.wid AND t.session_key=w.session_key))
  AND (w.pending_handoff_json IS NOT NULL OR s.state='idle' OR ((h.delivery='steer' OR h.revises_message_id IS NOT NULL) AND s.state IN ('running','waiting')))
+ AND (w.pending_handoff_json IS NOT NULL OR h.delivery='steer' OR h.revises_message_id IS NOT NULL
+      OR NOT EXISTS(SELECT FROM app.cli_agent_requests a WHERE a.wid=w.wid
+        AND a.session_key=w.session_key AND a.status='pending' AND a.expires_at>$2))
 ORDER BY h.created_at,w.id LIMIT 32";
 
 impl<M> PgTx<M> {
@@ -188,6 +191,7 @@ impl<M> PgTx<M> {
     pub async fn cli_heads(&mut self, devices: &[String]) -> Result<Vec<String>> {
         sqlx::query_scalar(READY_HEADS)
             .bind(devices)
+            .bind(now_ms())
             .fetch_all(self.connection())
             .await
             .map_err(db_error)
@@ -233,7 +237,6 @@ impl PgWrite {
         b: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<(Value, bool)> {
-        self.lock_workflow().await?;
         let value = text(b)?;
         if let Some(ranges) = b.get("pasteRanges") {
             paste_layout(value, ranges)?;
@@ -358,7 +361,6 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         expected: Option<&str>,
     ) -> Result<Option<Dispatch>> {
-        self.lock_workflow().await?;
         let (device, r) = session_key(key).ok_or(CoreError::Invalid)?;
         let wb = self.cli_board_id(key).await?;
         let board = self.cli_lock_board(&wb).await?;
@@ -522,7 +524,6 @@ impl PgWrite {
         b: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let request = field(b, "requestId")?;
         let wb = self.cli_board_id(key).await?;
         let mut shape = json!({"key":key,"command":"compact"});
@@ -584,7 +585,6 @@ impl PgWrite {
         data: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         if action == "queue/resume" {
             if data.get("closeUnknownOpId").is_some() {
                 return self.cli_close_unknown_change(data, cipher).await;

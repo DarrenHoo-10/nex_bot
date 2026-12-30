@@ -18,7 +18,6 @@ async fn tool_attempt(h: &Harness, op: &Operation) -> Attempt {
     let fence = h.job.claim(&h.store, &call()).await.unwrap();
     let key = EffectKey::new(TOOLS, &op.call_id, &op.target, 0).unwrap();
     let mut tx = h.store.write(&h.job, &fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     tx.enqueue(Effect {
         wid: h.job.wid(),
         kind: TOOLS.into(),
@@ -35,7 +34,6 @@ async fn tool_attempt(h: &Harness, op: &Operation) -> Attempt {
     ))
     .await;
     let mut tx = h.store.write(&h.job, &fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     let attempt = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
     tx.sending_for(&attempt, TOOL_TIMEOUT).await.unwrap();
     tx.commit().await.unwrap();
@@ -62,7 +60,6 @@ async fn record(h: &Harness, op: &Operation, attempt: &Attempt, result: &Dispatc
 async fn recover(h: &Harness) {
     let fence = h.job.claim(&h.store, &call()).await.unwrap();
     let mut tx = h.store.write(&h.job, &fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     tx.cli_recover(false, &h.cipher).await.unwrap();
     tx.commit().await.unwrap();
 }
@@ -175,7 +172,6 @@ async fn writer_takeover_stops_a_late_registration_before_any_further_rpc() {
             let fresh=h.db.fresh_store().await;
             let next=h.job.claim(&fresh,&call()).await.unwrap();
             let mut tx=fresh.write(&h.job,&next).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             tx.recover_effects().await.unwrap();
             tx.cli_recover(true,&h.cipher).await.unwrap();
             tx.commit().await.unwrap();

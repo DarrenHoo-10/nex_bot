@@ -89,9 +89,15 @@ async fn offloaded(
     n: usize,
     call: &Call,
 ) -> Result<Vec<u8>> {
-    let object = f.resources.object(&row.id)?;
+    let mut object = f.resources.object(&row.id)?;
     if row.object.as_deref() != Some(&object) {
-        return Err(CoreError::Forbidden);
+        if !row.ciphertext.is_empty() {
+            return Err(CoreError::Forbidden);
+        }
+        object = f.resources.archived_image_object(&row.id)?;
+        if row.object.as_deref() != Some(&object) {
+            return Err(CoreError::Forbidden);
+        }
     }
     let digest = row.digest.as_deref().ok_or(CoreError::Invalid)?;
     let b = if let Some(key) = row.ciphertext.strip_prefix("oss-gcm-v1:") {
@@ -141,7 +147,7 @@ impl Hub {
         call: &Call,
     ) -> Result<Value> {
         let file = self.encode_image(key, bytes).await?;
-        let mut tx = self.write_workflow(ctx, call).await?;
+        let mut tx = self.write(ctx, call).await?;
         if tx.cli_list(Some(key)).await?.is_empty() {
             return Err(CoreError::NotFound);
         }
@@ -235,7 +241,7 @@ impl Hub {
                         object: None,
                         digest: None,
                     };
-                    let mut tx = self.write_workflow(ctx, call).await?;
+                    let mut tx = self.write(ctx, call).await?;
                     tx.cli_save_image(&image).await?;
                     tx.cli_bind_image(id, &image.id).await?;
                     tx.cli_publish_image(&image.id, d).await?;
@@ -315,10 +321,7 @@ impl Hub {
             };
             let file_key = STANDARD.encode(files::random()?);
             let grant = json!({"purpose":"cli-upload-v1","sessionId":session,"key":key,"kind":kind,"name":name,"size":n,"fileId":id,"expires":expires,"fileKey":file_key,"objectUrl":url});
-            let mut tx = self.write_workflow(ctx, call).await?;
-            if kind == "images" {
-                tx.cli_media_quota(n as i64).await?
-            }
+            let mut tx = self.write(ctx, call).await?;
             tx.cli_stage_upload(&object, expires).await?;
             tx.commit().await?;
             return Ok(
@@ -400,11 +403,33 @@ impl Hub {
             }
         }
         let file = if image {
+            // A valid first record says nothing about the authenticated tail.
+            // Pin the same ETag and verify both records before claiming the grant.
+            let mime = media_type_for_size(&header, size)?;
+            if size > length {
+                let (body, current) = resources
+                    .get(&object, oss_size(size), Some(&etag), call)
+                    .await?;
+                if current != etag {
+                    return Err(CoreError::Conflict);
+                }
+                let secret = Zeroizing::new(secret.to_owned());
+                tokio::task::spawn_blocking(move || {
+                    let decoded = Zeroizing::new(open(&body, &secret, size)?);
+                    if media_type(&decoded)? != mime {
+                        return Err(CoreError::Conflict);
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|_| CoreError::Internal)??;
+                call.check()?;
+            }
             Some(Image {
                 id: id.into(),
                 device: d.into(),
                 origin: resources.origin(d)?,
-                mime: media_type_for_size(&header, size)?.into(),
+                mime: mime.into(),
                 size: size as i64,
                 ciphertext: format!("oss-gcm-v1:{}", self.0.cipher.encrypt(secret)?),
                 object: Some(object.clone()),
@@ -413,7 +438,7 @@ impl Hub {
         } else {
             None
         };
-        let mut tx = self.write_workflow(ctx, call).await?;
+        let mut tx = self.write(ctx, call).await?;
         tx.cli_claim_upload(&object, expires, image).await?;
         if let Some(file) = file {
             tx.cli_save_image(&file).await?;
@@ -503,7 +528,7 @@ struct Producer<'a> {
 
 impl Hub {
     pub(crate) async fn admit_bridge(&self, op: &str, socket: Uuid) -> Result<()> {
-        let mut tx = self.write_workflow(&self.0.job, &self.call()).await?;
+        let mut tx = self.write(&self.0.job, &self.call()).await?;
         tx.cli_admit_bridge(op, socket).await?;
         tx.commit().await?;
         Ok(())
@@ -516,7 +541,7 @@ impl Hub {
         // Bound the whole batch including W. Poll all five peers together;
         // reserve the end of the same budget for acknowledging W tombstones.
         tokio::time::timeout_at(call.deadline, async {
-            let mut tx = self.write_workflow(&self.0.job, &call).await?;
+            let mut tx = self.write(&self.0.job, &call).await?;
             let fence = tx.fence().clone();
             let ids = tx.cli_bridge_revocations(op).await?;
             tx.commit().await?;

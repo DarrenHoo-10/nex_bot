@@ -72,17 +72,12 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    async fn ext_lock(&mut self) -> Result<i64> {
-        self.lock_workflow().await?;
-        self.external_now().await
-    }
     async fn ext_row(&mut self, bot: &str) -> Result<Option<Value>> {
         sqlx::query_scalar("SELECT to_jsonb(e)||jsonb_build_object('bot_name',to_jsonb(b)->>'name','status',b.status) FROM app.external_bots e
  JOIN app.bots b ON b.wid=e.wid AND b.id=e.bot_id WHERE e.wid=$1 AND e.bot_id=$2 AND b.owner_user_id='local-owner' FOR UPDATE OF e FOR SHARE OF b")
  .bind(self.context().wid()).bind(bot).fetch_optional(self.connection()).await.map_err(db_error)
     }
     async fn credentials(&mut self, hash: &str, signal: bool, again: bool) -> Result<Value> {
-        self.lock_workflow().await?;
         let row = self.verify_external(hash, signal, again).await?;
         let bot = get(&row, "bot_id")?;
         let now = self.external_now().await?;

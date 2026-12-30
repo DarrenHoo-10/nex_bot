@@ -84,12 +84,6 @@ fn secret(svc: &Services<'_>, row: &Value, now: i64) -> Result<Value> {
     }
     credential(p, plain.as_bytes(), now)
 }
-impl PgWrite {
-    async fn connector_lock(&mut self) -> Result<i64> {
-        self.lock_workflow().await?;
-        self.connector_now().await
-    }
-}
 impl<M: Send> PgTx<M> {
     async fn connector_now(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
@@ -440,7 +434,7 @@ impl PgWrite {
             return Err(invalid("投递方式无效"));
         }
         let wid = self.context().wid();
-        let now = self.connector_lock().await?;
+        let now = self.connector_now().await?;
         let existing = self
             .assistant_connector_monitors(connector_id, Some(repo), Some(bot_id))
             .await?;
@@ -517,7 +511,7 @@ impl PgWrite {
     ) -> Result<Answer> {
         let session = subject(self)?;
         let wid = self.context().wid();
-        let now = self.connector_lock().await?;
+        let now = self.connector_now().await?;
         if !svc.port.session(self, &session.0, session.1).await? {
             return Err(CoreError::Unauthorized);
         }

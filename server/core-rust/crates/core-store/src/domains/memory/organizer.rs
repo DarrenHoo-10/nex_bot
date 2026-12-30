@@ -40,7 +40,6 @@ impl MemoryPorts<PgRead, PgWrite> for Organized {
             if !external_kind(&job.kind) {
                 return Err(CoreError::Forbidden);
             }
-            tx.lock_workflow().await?;
             tx.check_internal()?;
             let owner = match tx.context().principal() {
                 Principal::User(user) => user.clone(),
@@ -211,7 +210,6 @@ impl MemorySource {
         key: &str,
         version: i64,
     ) -> Result<Option<(Value, Work)>> {
-        tx.lock_workflow().await?;
         let row: Option<Value> = opt!(
             tx,
             "SELECT to_jsonb(w)-'wid' FROM app.memory_work w

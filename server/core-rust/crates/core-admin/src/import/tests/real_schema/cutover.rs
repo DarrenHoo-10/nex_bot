@@ -53,7 +53,6 @@ async fn passive_cli_history_survives_import_and_shared_boot_without_work() {
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(tx.recover_effects().await.unwrap(), 0);
         tx.commit().await.unwrap();
         assert_passive(&db).await;

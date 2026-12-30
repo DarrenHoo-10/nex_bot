@@ -1,3 +1,4 @@
+use super::images::transfer_images;
 use super::*;
 use core_store::postgres::PgWrite;
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -38,6 +39,7 @@ pub const JOBS: &[Job] = &[
         Stop::Drain(crate::http::DRAIN_TIMEOUT)
     ),
     job!("feishu.maintenance", maintenance),
+    job!(IMAGES, transfer_images, Schedule::LongDue, Stop::Cancel),
     job!(
         PROFILE,
         profile,
@@ -119,11 +121,10 @@ async fn perform(r: &Run, cfg: &Feishu, p: &Part) -> Result<Outcome> {
     let upload = if p.msg_type == "upload_image" {
         use base64::{Engine, engine::general_purpose::STANDARD};
         let meta: Value = serde_json::from_str(&p.content).map_err(|_| CoreError::Invalid)?;
-        let (bytes, _) = store
-            .read(&r.context)
-            .await?
-            .feishu_image(text(&meta["sticker"], 100)?)
-            .await?;
+        let (bytes, _) = images::read(&r.state, &r.context, text(&meta["sticker"], 100)?).await?;
+        if meta["digest"] != image_digest(&bytes) {
+            return Err(CoreError::InputMismatch);
+        }
         Some(STANDARD.encode(bytes))
     } else {
         None
@@ -216,7 +217,7 @@ async fn inbound(r: Run) -> Next {
             } else {
                 None
             };
-            let mut attachments = media::collect(&r, &cfg, &x, &mut input).await?;
+            let attachments = media::collect(&r, &cfg, &x, &mut input).await?;
             cfg.permit(&x.app_id)?;
             let scores = match &mut input {
                 Some(v) if v["imageDownloadFailed"] != true && v["skipJudge"] != true => {
@@ -268,11 +269,6 @@ async fn inbound(r: Run) -> Next {
             };
             cfg.permit(&x.app_id)?;
             let mut tx = write(&r).await?;
-            if !attachments.images.is_empty() {
-                tx.lock_workflow().await?;
-                let files = r.state.service::<crate::domains::attachments::Files>()?;
-                attachments.cli_bytes = files.references.cli_bytes(&mut tx).await?;
-            }
             tx.route_feishu_media(
                 &x,
                 None,
@@ -727,7 +723,6 @@ async fn private_event(r: &Run, cfg: &Feishu, app: &str, v: Value) -> Result<Opt
     };
     d.digest = channel::digest(&d);
     let mut tx = write(r).await?;
-    tx.lock_workflow().await?;
     if !tx.feishu_bound(app, None).await? {
         return Err(CoreError::Forbidden);
     }

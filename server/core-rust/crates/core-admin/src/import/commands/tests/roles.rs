@@ -206,7 +206,7 @@ async fn extra_update_delete_or_truncate_privileges_block_import() {
 
 #[tokio::test]
 async fn disabled_workspace_used_authority_and_foreign_principal_are_residue() {
-    controlled(|db,control,_|async move{
+    controlled(|db,control,controller|async move{
         let (edge,system)=scopes(&db).await;
         let dir=Folder::new();
         let [before,public,_]=fixture(&dir.0,db.cut,db.wid,edge,system);
@@ -228,8 +228,18 @@ async fn disabled_workspace_used_authority_and_foreign_principal_are_residue() {
         assert!(database::check(&control,&parsed(&public),Action::Public,&frozen).await.is_err());
         sqlx::query("UPDATE control.authority SET phase='NODE_ACTIVE',epoch=0 WHERE wid=$1").bind(legacy).execute(&db.admin).await.unwrap();
         assert!(database::check(&control,&parsed(&public),Action::Public,&frozen).await.is_err());
-        sqlx::query("INSERT INTO control.principal(login,role_oid,wid,purpose) VALUES('no_such_fixture_login',0,$1,'shadow')")
-            .bind(legacy).execute(&db.admin).await.unwrap();
+        // Keep a real but unrelated principal. 1018 validates the login/OID pair
+        // before the residue check can inspect the extra mapping.
+        let rejected=sqlx::query("INSERT INTO control.principal(login,role_oid,wid,purpose) VALUES('no_such_fixture_login',0,$1,'shadow')")
+            .bind(legacy).execute(&db.admin).await.unwrap_err();
+        assert_eq!(rejected.as_database_error().unwrap().code().as_deref(),Some("42501"));
+        // The fixture drops all roles under its generated prefix after the case.
+        let login=format!("{}foreign_shadow",controller.strip_suffix("controller").unwrap());
+        db.admin.execute(format!("CREATE ROLE {login} NOLOGIN").as_str()).await.unwrap();
+        let foreign=sqlx::query("INSERT INTO control.principal(login,role_oid,wid,purpose)
+            SELECT rolname,oid,$1,'shadow' FROM pg_roles WHERE rolname=$2::text::name")
+            .bind(legacy).bind(login).execute(&db.admin).await.unwrap();
+        assert_eq!(foreign.rows_affected(),1);
         assert!(database::check(&control,&parsed(&public),Action::Public,&frozen).await.is_err());
     }).await;
 }
@@ -306,6 +316,16 @@ async fn doctor_rejects_extra_or_missing_privileges_on_installed_roles() {
                 .unwrap();
         let verify = installer_check(&db, &role).await;
         assert!(accepts(&db, &verify).await);
+        db.admin
+            .execute("ALTER TABLE app.assistant_memory_versions DISABLE TRIGGER memory_refs_insert")
+            .await
+            .unwrap();
+        assert_eq!(verify_control_role(&mut conn).await, Err(Error::Database));
+        db.admin
+            .execute("ALTER TABLE app.assistant_memory_versions ENABLE TRIGGER memory_refs_insert")
+            .await
+            .unwrap();
+        verify_control_role(&mut conn).await.unwrap();
         // Keep the required access throughout. Only the right to delegate it changes.
         for (login, grant) in [
             (
@@ -333,7 +353,50 @@ async fn doctor_rejects_extra_or_missing_privileges_on_installed_roles() {
             verify_control_role(&mut conn).await.unwrap();
         }
         let everyone = "PUBLIC".to_string();
+        let runtime = format!("{}workspace", role.strip_suffix("controller").unwrap());
         for (login, grant, required) in [
+            (&runtime, "SELECT ON app.assistant_memory_refs", true),
+            (
+                &runtime,
+                "UPDATE(ref_hash) ON app.assistant_memory_refs_short",
+                false,
+            ),
+            (
+                &runtime,
+                "EXECUTE ON FUNCTION app.memory_source_hash(text)",
+                true,
+            ),
+            (&import, "INSERT ON app.assistant_memory_refs", false),
+            (
+                &gateway,
+                "INSERT(ref_hash) ON app.assistant_memory_refs_short",
+                false,
+            ),
+            (
+                &everyone,
+                "INSERT(wid) ON app.assistant_memory_refs_long",
+                false,
+            ),
+            (
+                &import,
+                "EXECUTE ON FUNCTION app.memory_source_hash(text)",
+                true,
+            ),
+            (
+                &gateway,
+                "EXECUTE ON FUNCTION app.memory_source_hash(text)",
+                false,
+            ),
+            (
+                &role,
+                "EXECUTE ON FUNCTION app.memory_source_hash(text)",
+                false,
+            ),
+            (
+                &everyone,
+                "EXECUTE ON FUNCTION app.memory_source_hash(text)",
+                false,
+            ),
             (&live, "UPDATE ON control.feishu_handoffs", true),
             (&live, "DELETE ON control.shared_feishu_apps", true),
             (&role, "MAINTAIN ON control.feishu_private_chats", true),
@@ -444,12 +507,13 @@ async fn doctor_rejects_extra_or_missing_privileges_on_installed_roles() {
             };
             db.admin.execute(change.as_str()).await.unwrap();
             assert!(verify_control_role(&mut conn).await.is_err(), "{change}");
-            if grant.contains("feishu") {
+            let check_install = grant.contains("feishu") || grant.contains("memory_");
+            if check_install {
                 assert!(!accepts(&db, &verify).await, "{change}");
             }
             db.admin.execute(undo.as_str()).await.unwrap();
             assert!(verify_control_role(&mut conn).await.is_ok(), "{undo}");
-            if grant.contains("feishu") {
+            if check_install {
                 assert!(accepts(&db, &verify).await, "{undo}");
             }
         }

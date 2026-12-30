@@ -111,11 +111,7 @@ async fn an_undone_item_leaves_nothing_behind_and_its_siblings_commit() {
         let mut notices = store.subscribe();
         let done = tx.commit().await.expect("commit");
         assert!(done.effects.len() == 1 && done.effects[0] == first);
-        let mut topics = vec![];
-        while let Ok(notice) = notices.try_recv() {
-            topics.push(notice.topic);
-        }
-        assert_eq!(topics, ["state"]);
+        assert!(notices.try_recv().is_err());
         let stored: Vec<String> = sqlx::query_scalar("SELECT effect_key FROM app.outbox")
             .fetch_all(&db.admin)
             .await
@@ -126,36 +122,79 @@ async fn an_undone_item_leaves_nothing_behind_and_its_siblings_commit() {
 }
 
 #[tokio::test]
-async fn a_workflow_lock_taken_inside_an_undone_item_is_taken_again() {
-    const HELD: &str = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted
-        AND pid=pg_backend_pid() AND objsubid=1";
+async fn rollback_discards_only_nested_commit_checks() {
     isolated(|db| async move {
         let (store, ctx, fence) = open(&db).await;
-        let mut tx = store.write(&ctx, &fence).await.expect("write");
-        let before: i64 = sqlx::query_scalar(HELD)
-            .fetch_one(&mut *tx.sql)
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = called.clone();
+        tx.check_before_commit(std::sync::Arc::new(move || {
+            signal.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
+        tx.begin_item().await.unwrap();
+        tx.begin_item().await.unwrap();
+        tx.check_before_commit(std::sync::Arc::new(|| Err(CoreError::Conflict)));
+        tx.end_item(Ok(())).await.unwrap().unwrap();
+        tx.end_item(Err::<(), _>(CoreError::Invalid))
             .await
-            .expect("before");
-        tx.begin_item().await.expect("item");
-        tx.lock_workflow().await.expect("inside");
-        assert!(
-            tx.end_item(Err::<(), _>(CoreError::Invalid))
-                .await
-                .expect("undo")
-                .is_err()
-        );
-        let undone: i64 = sqlx::query_scalar(HELD)
-            .fetch_one(&mut *tx.sql)
+            .unwrap()
+            .unwrap_err();
+        tx.commit().await.unwrap();
+        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_rolled_back_item_does_not_consume_the_observed_quota_revision() {
+    use crate::postgres::capacity::Budget;
+    isolated(|db| async move {
+        let (store, ctx, fence) = open(&db).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let first = Budget::ApprovalSlots.observe(&mut tx).await.unwrap();
+        tx.begin_item().await.unwrap();
+        Budget::ApprovalSlots
+            .observe(&mut tx)
             .await
-            .expect("undone");
-        assert_eq!(undone, before);
-        tx.lock_workflow().await.expect("again");
-        let after: i64 = sqlx::query_scalar(HELD)
-            .fetch_one(&mut *tx.sql)
+            .unwrap()
+            .reserve(&mut tx)
             .await
-            .expect("after");
-        assert_eq!(after, before + 1);
-        tx.commit().await.expect("commit");
+            .unwrap();
+        tx.end_item(Err::<(), _>(CoreError::Invalid))
+            .await
+            .unwrap()
+            .unwrap_err();
+        first.reserve(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stale_quota_observation_loses_without_blocking_an_independent_budget() {
+    use crate::postgres::capacity::Budget;
+    isolated(|db| async move {
+        let (store, ctx, fence) = open(&db).await;
+        let mut a = store.write(&ctx, &fence).await.unwrap();
+        let mut b = store.write(&ctx, &fence).await.unwrap();
+        let stale = Budget::ApprovalSlots.observe(&mut b).await.unwrap();
+        Budget::ApprovalSlots
+            .observe(&mut a)
+            .await
+            .unwrap()
+            .reserve(&mut a)
+            .await
+            .unwrap();
+        Budget::VaultSlots
+            .observe(&mut b)
+            .await
+            .unwrap()
+            .reserve(&mut b)
+            .await
+            .unwrap();
+        a.commit().await.unwrap();
+        assert_eq!(stale.reserve(&mut b).await, Err(CoreError::Busy));
     })
     .await;
 }

@@ -1299,7 +1299,7 @@ async fn import_only_verifies_bot_scope_and_never_installs_missing_triggers() {
         assert_eq!(sqlx::query_scalar::<_, i64>(hooks).fetch_one(&db.admin).await.unwrap(), 0);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
         migrate(&db.admin, Migration::Apply(&path)).await.unwrap();
-        assert_eq!(sqlx::query_scalar::<_, i64>(hooks).fetch_one(&db.admin).await.unwrap(), 3);
+        assert_eq!(sqlx::query_scalar::<_, i64>(hooks).fetch_one(&db.admin).await.unwrap(), 2);
         let report = plan.run(&db.import, &files, |_| true).await.unwrap();
         assert_eq!((report.inserted, report.checked), (3, 3));
     }).await;

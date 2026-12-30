@@ -216,7 +216,6 @@ impl PgWrite {
     }
 
     pub async fn team_cli_device(&mut self, device: &str, socket: Uuid) -> Result<()> {
-        self.lock_workflow().await?;
         self.cli_connected(device, socket).await?;
         if one!(self,"SELECT to_jsonb(true) FROM app.devices WHERE wid=app.current_wid()
             AND id=$1 AND workspace_id='personal' AND owner_user_id='local-owner' AND status='bound' AND connection=$2",device,socket)!=true {
@@ -233,7 +232,6 @@ impl PgWrite {
         proof: Option<&BotFinance>,
     ) -> Result<BotCallInfo> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::StaleFence)?;
         let row = one!(
             self,
@@ -374,7 +372,6 @@ impl PgWrite {
 
     pub async fn team_bind_group_start(&mut self, id: &str, task: &str, group: &str) -> Result<()> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         if exec!(self, "UPDATE app.cli_agent_ops o SET group_id=d.group_id
             FROM app.group_deliveries d JOIN app.tool_calls c
               ON (c.wid,c.task_id,c.bot_id)=(d.wid,d.task_id,d.bot_id)
@@ -398,7 +395,6 @@ impl PgWrite {
         proof: Option<&BotFinance>,
     ) -> Result<BotListScope> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let input = match device_filter {
             Some(d) => json!({"deviceId": d}),
             None => json!({}),
@@ -486,7 +482,6 @@ impl PgWrite {
         args: &V,
     ) -> Result<Vec<BotStatusItem>> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let meta = one!(
             self,
             "SELECT jsonb_build_object(
@@ -647,7 +642,6 @@ impl PgWrite {
         live_waiting: bool,
     ) -> Result<()> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let held = one!(
             self,
@@ -677,7 +671,6 @@ impl PgWrite {
     /// Verify workspace team dispatch is enabled and `key` is not already a worker.
     pub async fn team_bot_assert_team_allowed(&mut self, key: Option<&str>) -> Result<V> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         if let Some(session) = key {
             let worker = one!(
                 self,
@@ -704,7 +697,6 @@ impl PgWrite {
         key: &str,
     ) -> Result<()> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         self.team_can_use_key(key).await?;
         if let ToolPermission::ConsentRequired(reason) = self
             .check_group_tool(port, task, "cli.interrupt", &json!({"key": key}))

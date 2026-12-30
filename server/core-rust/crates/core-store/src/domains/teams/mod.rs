@@ -2,7 +2,7 @@
 //! device work. The adapter only sees that work after the transaction commits.
 use crate::{
     ReadTx, WriteTx,
-    events::{Change, Effect, EffectKey},
+    events::{Effect, EffectKey},
     postgres::{Attempt, Decision, Outcome, PgRead, PgTx, PgWrite, db_error},
 };
 use core_domain::{
@@ -20,6 +20,27 @@ macro_rules! one {
 }
 macro_rules! rows {
  ($tx:expr,$sql:expr $(,$p:expr)* $(,)?)=>{sqlx::query_scalar::<_,V>($sql)$(.bind($p))*.fetch_all($tx.connection()).await.map_err(db_error)?}
+}
+// Keep the mutable borrow local to each attempt. A lending async closure
+// here prevents the callers' futures from satisfying Send. Only replay
+// transaction-local work after end_item has rolled back SQL, staged effects
+// and notifications. Never retry COMMIT or device IO.
+macro_rules! team_retry_sql {
+    ($tx:ident, $method:ident($($arg:expr),* $(,)?)) => {{
+        // A burst can allocate up to 20 workers. Timeouts use more of the
+        // transaction budget than a lost version check.
+        let mut attempt = 0;
+        loop {
+            $tx.begin_item().await?;
+            let result = $tx.$method($($arg),*).await;
+            match $tx.end_item(result).await? {
+                Err(CoreError::Conflict) if attempt < 20 => {}
+                Err(CoreError::Busy) if attempt < 2 => {}
+                result => break result,
+            }
+            attempt += 1;
+        }
+    }};
 }
 fn id() -> String {
     Uuid::new_v4().to_string()
@@ -87,6 +108,12 @@ fn compact(mut v: V) -> V {
     }
     v
 }
+#[derive(Default)]
+struct CallTarget {
+    seat: Option<(String, String)>,
+    assignment: Option<String>,
+}
+
 struct Command<'a> {
     call: &'a TeamCall,
     key: String,
@@ -130,22 +157,33 @@ impl<M> PgTx<M> {
         ))
     }
     async fn team_settings(&mut self) -> Result<V> {
-        let mut saved = one!(
-            self,
-            "SELECT settings_json::jsonb FROM app.cli_team_settings WHERE wid=app.current_wid() AND id=1"
-        );
+        Ok(self.team_settings_snapshot().await?.1)
+    }
+    async fn team_settings_snapshot(&mut self) -> Result<(Option<String>, V)> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT settings_json FROM app.cli_team_settings WHERE wid=app.current_wid() AND id=1",
+        )
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut saved: V = raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| CoreError::Internal)?
+            .unwrap_or_default();
         let mut v = settings();
         if let (Some(dst), Some(src)) = (v.as_object_mut(), saved.as_object_mut()) {
             // New runs take the current defaults. Existing runs own their snapshots.
             src.remove("limits");
             dst.append(src);
         }
-        Ok(v)
+        Ok((raw, v))
     }
     async fn team_run(&mut self, key: &str) -> Result<V> {
         Ok(one!(
             self,
-            "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused') LIMIT 1",
+            "SELECT to_jsonb(r)||jsonb_build_object('_version',r.xmin::text) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND lead_key=$1 AND status IN ('active','paused') LIMIT 1",
             key
         ))
     }
@@ -198,13 +236,41 @@ impl PgRead {
     }
 }
 impl PgWrite {
-    async fn team_changed(&mut self, now: i64) -> Result<()> {
+    async fn team_changed(&mut self, _now: i64) -> Result<()> {
+        // D23's state triggers feed the batched sync outbox. The scheduler
+        // needs a commit wakeup, not an ordered cursor for every team write.
         self.notify_on_commit(TOPIC);
-        self.append_event(Change {
-            kind: TOPIC.into(),
-            created_ms: now,
-        })
-        .await
+        Ok(())
+    }
+
+    // xmin is an opaque equality token local to this transaction. The
+    // notification revision can disappear on ACK and timestamps can tie.
+    async fn team_apply_run(&mut self, run: &V, now: i64, clear_limit: bool) -> Result<()> {
+        if exec!(
+            self,
+            "UPDATE app.cli_team_runs SET updated_at=greatest(updated_at,$2),
+             limit_hit=CASE WHEN $4 THEN NULL ELSE limit_hit END
+             WHERE wid=app.current_wid() AND id=$1 AND xmin::text=$3 AND status=$5",
+            s(run, "id"),
+            now,
+            s(run, "_version"),
+            clear_limit,
+            s(run, "status")
+        ) != 1
+        {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
+    async fn team_discard_call(&mut self, key: &str, cmd: &str, req: &str) -> Result<()> {
+        exec!(
+            self,
+            "DELETE FROM app.cli_team_call_receipts WHERE wid=app.current_wid() AND caller_key=$1 AND command=$2 AND request_id=$3 AND status='in_progress'",
+            key,
+            cmd,
+            req
+        );
+        Ok(())
     }
     async fn team_finish_call(&mut self, receipt: &V, res: &V, now: i64) -> Result<()> {
         let status = if res["uncertain"] == true {
@@ -240,7 +306,16 @@ impl PgWrite {
         if let Some(v) = team_identity(self.context().principal(), call, facts)? {
             return Ok(v);
         }
-        self.lock_workflow().await?;
+        let mut target = CallTarget::default();
+        team_retry_sql!(self, team_attempt(call, facts, cipher, &mut target))
+    }
+    async fn team_attempt(
+        &mut self,
+        call: &TeamCall,
+        facts: &Snapshot,
+        cipher: &WorkspaceCipher,
+        target: &mut CallTarget,
+    ) -> Result<V> {
         let key = facts.key.clone();
         let device = facts.device.clone();
         let cmd = call.command.as_str();
@@ -268,21 +343,44 @@ impl PgWrite {
                 return Ok(stored(&cache, &req));
             }
         }
+        let now = self.team_time().await?;
+        if track && exec!(
+            self,
+            "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at)
+             VALUES(app.current_wid(),$1,$2,$3,'in_progress',$4,$4)
+             ON CONFLICT(wid,caller_key,command,request_id) DO NOTHING",
+            &key,cmd,&req,now
+        ) == 0 {
+            // The winner may also have finished the call while we waited.
+            return Err(CoreError::Conflict);
+        }
         self.team_revive_self(call, facts).await?;
         let (worker, run) = match self.team_actor(call, facts).await? {
             Ok(v) => v,
-            Err(v) => return Ok(v),
+            Err(v) => {
+                if track {
+                    self.team_discard_call(&key, cmd, &req).await?;
+                }
+                return Ok(v);
+            }
         };
-        let now = self.team_time().await?;
-        if track {
-            exec!(
-                self,
-                "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'in_progress',$4,$4)",
-                &key,
-                cmd,
-                &req,
-                now
-            );
+        // A retry may join a concurrently created run, but an operation on an
+        // existing run must never switch to another run or recycled seat.
+        if let Some((run_id, worker_id)) = target.seat.as_ref() {
+            if run_id != s(&run, "id") || worker_id != s(&worker, "id") {
+                let result = fail("协作已变更，请确认当前任务");
+                if track {
+                    self.team_finish_call(
+                        &json!({"caller":key,"command":cmd,"request":req}),
+                        &result,
+                        now,
+                    )
+                    .await?;
+                }
+                return Ok(result);
+            }
+        } else if !run.is_null() {
+            target.seat = Some((s(&run, "id").to_owned(), s(&worker, "id").to_owned()));
         }
         let c = Command {
             call,
@@ -307,6 +405,9 @@ impl PgWrite {
         } else {
             match cmd {
                 "stop" => {
+                    if !c.run.is_null() {
+                        self.team_apply_run(&c.run, c.now, false).await?;
+                    }
                     self.team_stop(
                         cipher,
                         c.run_id(),
@@ -324,7 +425,7 @@ impl PgWrite {
                 "ask" | "note" | "escalate" => self.team_worker_message(&c).await?,
                 "inbox" | "pull-ack" => self.team_inbox(&c).await?,
                 "send" | "reply" => self.team_lead_message(&c).await?,
-                "report" => self.team_report(&c).await?,
+                "report" => self.team_report(&c, &mut target.assignment).await?,
                 "start" => self.team_start(&c).await?,
                 "wake" => self.team_devices(&c).await?,
                 _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
@@ -348,13 +449,7 @@ impl PgWrite {
         }
         if track {
             if result["data"]["retryable"] == true {
-                exec!(
-                    self,
-                    "DELETE FROM app.cli_team_call_receipts WHERE wid=app.current_wid() AND caller_key=$1 AND command=$2 AND request_id=$3 AND status='in_progress'",
-                    &c.key,
-                    cmd,
-                    &c.request
-                );
+                self.team_discard_call(&c.key, cmd, &c.request).await?;
             } else {
                 self.team_finish_call(&c.receipt(), &result, now).await?
             }
@@ -400,7 +495,7 @@ impl<M> PgTx<M> {
         } else {
             None
         };
-        let matches=rows!(self,"SELECT to_jsonb(w)||jsonb_build_object('live',r.status IN ('active','paused'),'run',to_jsonb(r)) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
+        let matches=rows!(self,"SELECT to_jsonb(w)||jsonb_build_object('live',r.status IN ('active','paused'),'run',to_jsonb(r)||jsonb_build_object('_version',r.xmin::text)) FROM app.cli_team_workers w JOIN app.cli_team_runs r ON (w.wid,w.run_id)=(r.wid,r.id)
  WHERE w.wid=app.current_wid() AND w.session_key=$1 AND ($2::text IS NULL OR EXISTS(SELECT FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id,t.run_id,t.id)=(w.wid,w.id,r.id,$2)))
  ORDER BY (r.status IN ('active','paused')) DESC,w.created_at DESC,w.legacy_seq DESC LIMIT 2",key,task.and_then(V::as_str));
         let worker = matches.first().cloned().unwrap_or_default();

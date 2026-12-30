@@ -236,11 +236,15 @@ impl files::References<PgRead, PgWrite> for Links {
     ) -> Pending<'a, bool> {
         Box::pin(super::attachments::visible(tx, row, bot))
     }
+    fn sweep_retained<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        row: &'a files::Record,
+    ) -> Pending<'a, bool> {
+        Box::pin(tx.attachment_retained(row))
+    }
     fn retained<'a>(&'a self, tx: &'a mut PgWrite, row: &'a files::Record) -> Pending<'a, bool> {
         Box::pin(super::bot_lifecycle::retained(tx, row))
-    }
-    fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
-        Box::pin(tx.cli_bytes())
     }
     fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
         Box::pin(tx.cli_object(key))

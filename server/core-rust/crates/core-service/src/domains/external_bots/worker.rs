@@ -36,7 +36,6 @@ pub const JOBS: &[jobs::Job] = &[
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
                 // relay_group_wake enters D13 after claiming outbox rows.
-                tx.lock_workflow().await?;
                 if run.stop.is_cancelled() {
                     return Ok(None);
                 }
@@ -74,7 +73,6 @@ pub const JOBS: &[jobs::Job] = &[
                     return Ok(None);
                 }
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.lock_workflow().await?;
                 tx.recover_effects().await?;
                 if run.stop.is_cancelled() {
                     return Ok(None);
@@ -143,7 +141,6 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     let key = run.state.service::<VaultKey>()?;
     let svc = port.services(&key);
     let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.lock_workflow().await?;
     if run.stop.is_cancelled() {
         tx.release_unsent_external(&a, false).await?;
         tx.commit().await?;
@@ -177,7 +174,6 @@ async fn send(run: &jobs::Run, a: Attempt) -> Result<()> {
     }
     .await;
     let mut tx = store.write(&run.context, &run.fence).await?;
-    tx.lock_workflow().await?;
     if run.stop.is_cancelled() {
         tx.release_unsent_external(&a, false).await?;
         return tx.commit().await.map(|_| ());
@@ -258,7 +254,6 @@ async fn fetch(
     let mut opened = false;
     let result: Result<Option<Value>> = async {
         let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.lock_workflow().await?;
         if run.stop.is_cancelled() {
             tx.release_unsent_external(a, false).await?;
             return tx.commit().await.map(|_| None);
@@ -282,7 +277,6 @@ async fn fetch(
         };
         let mut addresses = first.map_err(|_| error(400, "域名解析超时"))??;
         let mut tx = store.write(&run.context, &run.fence).await?;
-        tx.lock_workflow().await?;
         if !tx.external_fetch_live(job).await? {
             return Err(CoreError::Forbidden);
         }

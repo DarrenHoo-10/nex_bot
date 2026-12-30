@@ -108,7 +108,7 @@ async fn inbox_rollback_discards_reserved_inputs_effects_and_notices() {
 }
 
 #[tokio::test]
-async fn locked_head_and_failed_retry_leave_siblings_and_later_pages_runnable() {
+async fn pinned_settings_do_not_block_discovery_and_failed_retries_do_not_pin_progress() {
     isolated(|db| async move {
         let store = db.store().await;
         let ctx = workspace(db.wid, 1).0;
@@ -127,12 +127,17 @@ async fn locked_head_and_failed_retry_leave_siblings_and_later_pages_runnable() 
             .execute(&mut *locks)
             .await
             .unwrap();
-        let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert_eq!(
-            tx.memory_due("fixture").await.unwrap(),
-            ["b16", "b17", "b18", "b19"]
+        let mut read = store.read(&ctx).await.unwrap();
+        let due = read.memory_candidates("fixture").await.unwrap();
+        assert_eq!(due.len(), 16);
+        assert_eq!(due[0], "b00");
+        assert!(
+            read.prepare_memory("fixture", "b00")
+                .await
+                .unwrap()
+                .is_some()
         );
-        tx.commit().await.unwrap();
+        drop(read);
         locks.rollback().await.unwrap();
 
         let mut locks = db.admin.begin().await.unwrap();
@@ -202,5 +207,83 @@ async fn budget_stops_on_three_busy_bots_or_elapsed_time_and_never_swallows_fenc
         let progress:(String,i64)=sqlx::query_as("SELECT after_bot,(SELECT count(*) FROM app.memory_work) FROM app.memory_schedule_cursor")
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(progress,("b04".into(),2));
+    }).await;
+}
+
+#[tokio::test]
+async fn stale_read_pages_neither_dispatch_nor_advance_skipped_content() {
+    isolated(|db| async move {
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BOTS).await;
+        db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_migrations(wid,bot_id,name,state,snapshot_rowid,started_at)
+            SELECT wid,bot_id,'topics-v1','done',0,1 FROM app.assistant_memory_settings;
+            UPDATE app.message SET content='password=sample-only' WHERE id='b01';
+            UPDATE app.message SET content=' 原文  ' WHERE id IN ('b00','b03')").await;
+        let mut read=store.read(&ctx).await.unwrap();
+        let mut plans=Vec::new();
+        for bot in ["b00","b01","b02","b03","b03"]{
+            plans.push(read.prepare_memory("fixture",bot).await.unwrap().unwrap());
+        }
+        drop(read);
+        db.seed(&store,&ctx,&fence,"UPDATE app.message SET content='原文' WHERE id IN ('b00','b01');
+            UPDATE app.assistant_memory_settings SET cursor_seq=1 WHERE bot_id='b02'").await;
+        use MemoryProgress::{Moved,Retry};
+        for (plan,expected) in plans.into_iter().zip([Retry,Retry,Retry,Moved,Retry]) {
+            let mut tx=store.write(&ctx,&fence).await.unwrap();
+            assert_eq!(tx.schedule_memory("fixture",&Provider::Fallback,plan).await.unwrap(),expected);
+            tx.commit().await.unwrap();
+        }
+        let mut read=store.read(&ctx).await.unwrap();
+        let jobs:Vec<String>=sqlx::query_scalar("SELECT bot_id FROM app.memory_work").fetch_all(read.connection()).await.unwrap();
+        assert_eq!(jobs,["b03"]);
+        let cursor:i64=sqlx::query_scalar("SELECT cursor_seq FROM app.assistant_memory_settings WHERE bot_id='b01'").fetch_one(read.connection()).await.unwrap();
+        assert_eq!(cursor,0);
+        let failed:i64=sqlx::query_scalar("SELECT count(*) FROM app.assistant_memory_steps").fetch_one(read.connection()).await.unwrap();
+        assert_eq!(failed,0);
+    }).await;
+}
+
+#[tokio::test]
+async fn review_skips_denied_pages_and_keeps_all_authorized_ordinals() {
+    isolated(|db| async move {
+        let store=db.store().await;
+        let ctx=workspace(db.wid,1).0;
+        let fence=ctx.claim(&store,&call()).await.unwrap();
+        db.seed(&store,&ctx,&fence,BASE).await;
+        db.seed(&store,&ctx,&fence,r#"
+          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at,cursor_seq)
+            VALUES(app.current_wid(),'a',1,1,3);
+          INSERT INTO app.user_topic_access VALUES(app.current_wid(),'parent','*','none','a','x','text',1);
+          INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+            SELECT wid,'denied-'||i,'a','fact','隐藏','隐藏',refs_json,1,1
+            FROM app.assistant_memories CROSS JOIN generate_series(1,33) i WHERE id='f';
+          INSERT INTO app.assistant_topic_evidence
+            SELECT wid,'t',id,0 FROM app.assistant_memories WHERE id LIKE 'denied-%';
+          INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms)
+            VALUES(app.current_wid(),'live','a','fixture',2,'chat','user','message','live','公开',2),
+                  (app.current_wid(),'unsafe','a','fixture',3,'chat','user','message','unsafe','password=sample-only',3);
+          INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+            SELECT app.current_wid(),'visible','a','fact','保留','保留',
+            ('[{"id":"msg"},null,{},{"id":"live","hash":"wrong"}]'::jsonb ||
+            jsonb_agg(jsonb_build_object('id',m.id,'hash',m.content_hash,'marker',i) ORDER BY i))::text,1,1
+            FROM generate_series(1,60) i JOIN app.message m ON m.id=CASE WHEN i<=33 THEN 'unsafe' ELSE 'live' END;
+        "#).await;
+        let mut tx=store.write(&ctx,&fence).await.unwrap();
+        tx.memory_revoke_messages("a",&["msg".into()]).await.unwrap();
+        let rows=tx.review_batch("fixture","a").await.unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0]["id"],"visible");
+        let refs=rows[0]["evidence"].as_array().unwrap();
+        assert_eq!(refs.len(),24);
+        assert!(refs.iter().all(|v|v["id"]=="live"));
+        tx.review_result("fixture",&rows[0],&json!({"action":"keep"})).await.unwrap();
+        let kept:Value=sqlx::query_scalar("SELECT refs_json::jsonb FROM app.assistant_memories WHERE id='visible'").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(kept.as_array().unwrap().len(),60);
+        assert_eq!(kept[0]["marker"],1);
+        assert_eq!(kept[59]["marker"],60);
+        let cursor:i64=sqlx::query_scalar("SELECT cursor FROM app.memory_deletion_reviews WHERE bot_id='a'").fetch_one(tx.connection()).await.unwrap();
+        assert_eq!(cursor,0);
     }).await;
 }

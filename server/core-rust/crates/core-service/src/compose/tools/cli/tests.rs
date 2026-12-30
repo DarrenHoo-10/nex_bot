@@ -545,7 +545,6 @@ async fn cli_read_uses_only_the_scoped_page_and_strips_private_context() {
         h.hub.offline("dev-1",h.socket);
         let fence=h.job.claim(&h.store,&call()).await.unwrap();
         let mut tx=h.store.write(&h.job,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.bind_group_session(key,"grp-a").await.unwrap();
         let history=json!({"epoch":1,"items":[
             {"id":"a","kind":"user","ts":1,"seq":1,"text":"<pasted_content id=\"one\"><nexbot-memory-context>private</nexbot-memory-context>question</pasted_content id=\"one\">"},

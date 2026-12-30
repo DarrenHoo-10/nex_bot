@@ -26,7 +26,7 @@ impl PgWrite {
         input: &Value,
     ) -> Result<Answer> {
         job(self)?;
-        let now = self.connector_lock().await?;
+        let now = self.connector_now().await?;
         let wid = self.context().wid();
         if !self.mail_active(task, true).await? || call.is_empty() {
             return Err(CoreError::Forbidden);

@@ -1,5 +1,5 @@
 //! Last check before D25 reserves a device operation. The caller already
-//! holds the workflow lock and has verified the encrypted, leased intent.
+//! has verified the encrypted, leased intent.
 //! No new transaction, snapshot refresh or side effect is allowed here.
 use super::*;
 use core_domain::domains::{

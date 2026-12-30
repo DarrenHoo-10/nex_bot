@@ -7,7 +7,8 @@ use std::collections::HashMap;
 pub struct ForwardSnapshot {
     pub objects: Vec<(String, String, String, usize)>,
     pub(crate) client: String,
-    pub(crate) bot: String,
+    pub(crate) source: String,
+    pub(crate) group: bool,
     pub(crate) messages: Vec<String>,
     pub(crate) files: Vec<(String, core_wire::domains::attachments::File)>,
 }
@@ -37,8 +38,38 @@ impl PgWrite {
         Ok(())
     }
 
-    /// Both inboxes are already locked and the caller checked the destination
-    /// topic. Allocate one contiguous range, with all batches and the receipt
+    // A copy can outlive the topic it was forwarded into. Participate in
+    // withdrawal on every source conversation, including those behind a
+    // merged copy. The subsequent visibility read gets a fresh snapshot.
+    pub(in crate::domains) async fn advance_forward_sources(
+        &mut self,
+        bot: &str,
+        owner: &str,
+        ids: &[String],
+    ) -> Result<()> {
+        let valid: bool = val!(self,
+            "WITH RECURSIVE sources(id) AS (
+               SELECT id FROM app.message WHERE bot_id=$1 AND id=ANY($2)
+               UNION SELECT c.original FROM app.chat_copies c JOIN sources s ON s.id=c.copy
+             ), affected AS (
+               SELECT m.conversation_id AS id FROM sources s JOIN app.message m ON m.id=s.id
+               UNION SELECT t.conversation_id FROM sources s JOIN app.message m ON m.id=s.id
+                 JOIN app.tasks t ON t.id=m.task_id
+             ), changed AS (
+               UPDATE app.conversations SET version=version+1
+               WHERE id IN (SELECT id FROM affected) AND owner_user_id=$3 AND status<>'deleted'
+               RETURNING id
+             )
+             SELECT NOT EXISTS(SELECT id FROM affected WHERE id IS NOT NULL EXCEPT SELECT id FROM changed)",
+            bot, ids, owner);
+        if !valid {
+            return Err(invalid("选中的消息已删除"));
+        }
+        Ok(())
+    }
+
+    /// The caller checked the destination topic. Allocate one contiguous
+    /// range after preparing the copies, with all batches and the receipt
     /// in the same transaction so failure never publishes a partial forward.
     pub(super) async fn forward_entries(
         &mut self,
@@ -72,11 +103,27 @@ impl PgWrite {
         {
             return Err(invalid("转发内容过长，请分批转发"));
         }
+        // A legacy source without a conversation can have waited on a
+        // withdrawal. Re-read visibility after the source rows became stable.
+        let visible: i64 = val!(
+            self,
+            "SELECT count(*) FROM app.chat_visible m WHERE m.id=ANY($1)
+               AND m.content NOT IN ('[已遗忘]','[已替换]')
+               AND NOT EXISTS(SELECT FROM app.memory_pending_targets p
+                   WHERE (p.kind='messages' AND p.target_id=m.id)
+                      OR (p.kind='tasks' AND p.target_id=m.task_id))",
+            &originals
+        );
+        if visible != originals.len() as i64 {
+            return Err(invalid("选中的消息已删除"));
+        }
         let count = bodies.len() as i64;
         let (owner, first): (String, i64) = get!(
             self,
-            "UPDATE app.inbox SET next_seq=next_seq+$2
-            WHERE bot_id=$1 RETURNING owner_id,next_seq-$2",
+            "UPDATE app.inbox i SET next_seq=i.next_seq+$2
+            WHERE i.bot_id=$1 AND EXISTS(SELECT FROM app.bots b
+               WHERE (b.wid,b.id,b.owner_user_id)=(i.wid,i.bot_id,i.owner_id) AND b.status='active')
+            RETURNING owner_id,next_seq-$2",
             bot,
             count
         )

@@ -185,7 +185,6 @@ async fn run_reviews(run: jobs::Run) -> core_domain::Result<Option<Instant>> {
         let process = |attempt: core_store::postgres::Attempt| async {
             let attempt = attempt;
             let mut tx = store.write(&run.context, &run.fence).await?;
-            tx.lock_workflow().await?;
             if run.stop.is_cancelled() {
                 return Ok(());
             }

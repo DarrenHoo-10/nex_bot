@@ -10,7 +10,7 @@ use std::{
 
 /// Longest a write transaction may live, enforced by the server.
 pub(super) const WRITE_LIMIT: Duration = Duration::from_secs(2);
-/// A batch holding the workflow lock leaves time for people's own writes.
+/// Leave time for commit and foreground writes.
 const BATCH_TIME: Duration = Duration::from_millis(800);
 /// Each busy item can cost a full lock timeout.
 const BATCH_BUSY: u32 = 3;
@@ -19,8 +19,8 @@ const BATCH_BUSY: u32 = 3;
 pub(super) struct Item {
     pending: HashMap<InputKey, RequestHash>,
     effects: usize,
+    commit_checks: usize,
     topics: BTreeSet<&'static str>,
-    workflow: bool,
     busy: u32,
 }
 
@@ -36,8 +36,8 @@ impl PgWrite {
         self.mode.items.push(Item {
             pending: self.mode.pending.clone(),
             effects: self.mode.effects.len(),
+            commit_checks: self.mode.commit_checks.len(),
             topics: self.mode.topics.clone(),
-            workflow: self.mode.workflow,
             busy: self.mode.busy,
         });
         self.mode.broken = false;
@@ -75,9 +75,8 @@ impl PgWrite {
         self.release_item().await?;
         self.mode.pending = item.pending;
         self.mode.effects.truncate(item.effects);
+        self.mode.commit_checks.truncate(item.commit_checks);
         self.mode.topics = item.topics;
-        // An advisory lock taken inside the item went with it.
-        self.mode.workflow = item.workflow;
         // An inner item may have counted this one already.
         if busy && self.mode.busy == item.busy {
             self.mode.busy += 1;

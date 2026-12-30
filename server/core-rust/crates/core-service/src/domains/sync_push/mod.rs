@@ -1,5 +1,6 @@
 pub mod apns;
 mod events;
+mod publisher;
 mod push;
 use crate::http::{self, ApiError, AppState, LegacyQuery, Required, Route, Timeout, jobs, legacy};
 use axum::{
@@ -52,7 +53,6 @@ pub const JOBS: &[jobs::Job] = &[
         run: |run| {
             Box::pin(async move {
                 let mut tx = run.state.store()?.write(&run.context, &run.fence).await?;
-                tx.lock_workflow().await?;
                 let more = tx.prune_sync().await?;
                 tx.commit().await?;
                 Ok(Some(
@@ -66,6 +66,7 @@ pub const JOBS: &[jobs::Job] = &[
             })
         },
     },
+    publisher::JOB,
     jobs::Job {
         name: "push.send",
         owner: jobs::Owner::Workspace,
