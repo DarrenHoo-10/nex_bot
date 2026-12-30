@@ -1533,6 +1533,21 @@ CREATE TABLE personal_connector_deliveries (
       this.db.exec(upgrade);
       this.insert("schema_migrations", { version: 143, checksum: hash(upgrade), applied_at: now() });
     });
+    if (!this.get("SELECT version FROM schema_migrations WHERE version=145")) this.transaction(() => {
+      const schema = `
+        ALTER TABLE cli_team_workers ADD COLUMN stop_json TEXT CHECK (stop_json IS NULL OR json_valid(stop_json));
+        CREATE TABLE IF NOT EXISTS cli_team_handoffs (
+          request_id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL REFERENCES cli_team_runs(id),
+          old_worker_id TEXT NOT NULL REFERENCES cli_team_workers(id),
+          new_worker_id TEXT NOT NULL REFERENCES cli_team_workers(id),
+          created_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS cli_team_handoffs_run ON cli_team_handoffs(run_id, created_at);
+      `;
+      applyCliAdditions(schema);
+      this.insert("schema_migrations", { version: 145, checksum: hash(schema), applied_at: now() });
+    });
   }
   // In-flight reviews must become visible to the owner again after a Core restart.
   readonly reviewingApprovals = new Set<string>();

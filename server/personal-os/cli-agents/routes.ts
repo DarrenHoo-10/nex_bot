@@ -166,14 +166,20 @@ export class CliAgentRoutes {
     if (!pathname.startsWith("/api/cli-agents")) return null;
     const get = method === "GET", post = method === "POST", put = method === "PUT";
     const teamPost = post ? parseTeamPostRoute(pathname) : null;
+    const teamGet = get ? parseTeamGetRoute(pathname) : null;
     if (
       !(get && GET_ROUTES.has(pathname))
       && !(post && (POST_ROUTES.has(pathname) || teamPost !== null))
+      && !(get && teamGet !== null)
       && !(put && PUT_ROUTES.has(pathname))
     ) return null;
     if (!request.owner) return { status: 403, body: { error: "此账号没有使用 Agent 会话的权限" } };
     try {
       if (get) {
+        if (teamGet) {
+          if (!this.extras.teams) return cliErrorResult("not_found");
+          return { status: 200, body: this.extras.teams.handoffBrief(teamGet.runId, teamGet.workerName) };
+        }
         switch (pathname) {
           case "/api/cli-agents/auto-approval": return this.extras.autoApproval ? { status: 200, body: this.extras.autoApproval.settings() } : cliErrorResult("not_found");
           case "/api/cli-agents/auto-approval/history": return this.extras.autoApproval ? { status: 200, body: this.extras.autoApproval.history() } : cliErrorResult("not_found");
@@ -650,6 +656,19 @@ export class CliAgentRoutes {
     const teams = this.extras.teams;
     if (!teams) return cliErrorResult("not_found");
     if (route.action === "stop-worker") return { status: 200, body: { run: await teams.stopWorkerByUser(request.sessionId, route.runId, route.workerName) } };
+    if (route.action === "handoff-brief") {
+      return { status: 200, body: teams.handoffBrief(route.runId, route.workerName) };
+    }
+    if (route.action === "handoff-worker") {
+      const { requestId, engine, accountId, model, effort, note } = request.data ?? {};
+      if (typeof requestId !== "string" || !requestId.trim() || requestId.length > 128 || !isCliEngine(engine)
+        || (accountId !== undefined && !isCliAccountId(accountId))
+        || (model !== undefined && model !== "" && !isCliModel(model))
+        || (effort !== undefined && (typeof effort !== "string" || effort.length > 32))
+        || (note !== undefined && (typeof note !== "string" || note.length > 4000))) return cliErrorResult("invalid");
+      const result = await teams.handoffWorkerByUser(request.sessionId, route.runId, route.workerName, { requestId, engine, accountId, model, effort, note });
+      return { status: 200, body: result };
+    }
     if (route.action === "retry-worker") {
       const { requestId, engine, model, effort } = request.data ?? {};
       if (typeof requestId !== "string" || !requestId.trim() || requestId.length > 128 ||
@@ -1881,20 +1900,27 @@ const PUT_ROUTES = new Set([
 
 type TeamPostRoute =
   | { action: "pause" | "resume" | "cancel"; runId: string }
-  | { action: "stop-worker" | "retry-worker"; runId: string; workerName: string };
+  | { action: "stop-worker" | "retry-worker" | "handoff-worker"; runId: string; workerName: string }
+  | { action: "handoff-brief"; runId: string; workerName: string };
 
 const TEAM_RUN_ACTION_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/(pause|resume|cancel)$/;
-const TEAM_WORKER_ACTION_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/workers\/([a-z0-9._-]{1,64})\/(stop|retry)$/;
+const TEAM_WORKER_ACTION_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/workers\/([a-z0-9._-]{1,64})\/(stop|retry|handoff)$/;
+const TEAM_WORKER_HANDOFF_GET_RE = /^\/api\/cli-agents\/teams\/([A-Za-z0-9._-]{1,128})\/workers\/([a-z0-9._-]{1,64})\/handoff$/;
 
 function parseTeamPostRoute(pathname: string): TeamPostRoute | null {
   const runMatch = TEAM_RUN_ACTION_RE.exec(pathname);
   if (runMatch) return { action: runMatch[2] as "pause" | "resume" | "cancel", runId: decodeURIComponent(runMatch[1]!) };
   const workerMatch = TEAM_WORKER_ACTION_RE.exec(pathname);
   if (workerMatch) return {
-    action: workerMatch[3] === "retry" ? "retry-worker" : "stop-worker",
+    action: workerMatch[3] === "retry" ? "retry-worker" : workerMatch[3] === "handoff" ? "handoff-worker" : "stop-worker",
     runId: decodeURIComponent(workerMatch[1]!), workerName: decodeURIComponent(workerMatch[2]!),
   };
   return null;
+}
+
+function parseTeamGetRoute(pathname: string): { action: "handoff-brief"; runId: string; workerName: string } | null {
+  const match = TEAM_WORKER_HANDOFF_GET_RE.exec(pathname);
+  return match ? { action: "handoff-brief", runId: decodeURIComponent(match[1]!), workerName: decodeURIComponent(match[2]!) } : null;
 }
 
 /** The delivery a workbench submit carries; absent means the legacy contract. */

@@ -103,6 +103,7 @@ export const NEX_MCP_TOOL_NAMES = [
   "nex_approve",
   "nex_read",
   "nex_stop",
+  "nex_handoff",
   "nex_decide",
   "nex_done",
   "nex_guide",
@@ -579,7 +580,7 @@ import net from "node:net";
 import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
-const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note"]);
+const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note", "handoff"]);
 const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
 const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "decide", "done"]);
 const NATIVE_HOOK_TEAM_COMMANDS = new Set(["pull", "pull-ack"]);
@@ -837,7 +838,7 @@ function parseCliArgs(argv) {
   let json = false;
   const positional = [];
   const flags = Object.create(null);
-  const valueFlags = new Set(["file", "findings", "title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason", "limit"]);
+  const valueFlags = new Set(["file", "findings", "title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason", "limit", "to", "account", "note"]);
   const boolFlags = new Set(["deny", "escalate", "always"]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -945,9 +946,13 @@ function buildPayload(command, positional, flags) {
     if (flags.deny) args.decision = "deny";
     else if (flags.escalate) args.decision = "escalate";
     if (flags.always) args.always = true;
+  } else if (command === "handoff") {
+    if (positional.length !== 1 || flags.to === undefined) throw new Error("用法: nex handoff <工人> --to <claude|codex|agy|pi>");
+    args.worker = positional[0];
+    args.to = flags.to;
   }
 
-  for (const key of ["title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason"]) {
+  for (const key of ["title", "role", "in", "after", "model", "effort", "permissions", "outcome", "files", "text", "brief", "options", "reason", "account", "note"]) {
     if (flags[key] !== undefined) args[key] = flags[key];
   }
   if (flags.assignment !== undefined) args.assignmentId = flags.assignment;
@@ -2281,6 +2286,18 @@ const TOOLS = [
       type: "object",
       properties: { worker: { type: "string" }, reason: { type: "string" } },
       required: ["worker"],
+    },
+  },
+  {
+    name: "nex_handoff", command: "handoff", description: "停止旧会话后把同一任务交给另一个 Agent，保留目录、审查关卡、轮次和指派历史。仅主会话可用。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        worker: { type: "string" },
+        to: { type: "string", enum: ["claude", "codex", "agy", "pi"] },
+        account: { type: "string" }, model: { type: "string" }, effort: { type: "string" }, note: { type: "string" },
+      },
+      required: ["worker", "to"],
     },
   },
   {
