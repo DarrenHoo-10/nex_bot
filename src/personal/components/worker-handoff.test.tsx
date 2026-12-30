@@ -291,6 +291,45 @@ describe("WorkerHandoffDialog interactions", () => {
 });
 
 describe("legacy Core fallback vs new A2A UI", () => {
+  it("scrolls the selected member tab inside the tab strip without scrolling the panel body", async () => {
+    const item = baseCollab({
+      members: [
+        baseMember({ name: "lead", lead: true, engine: "claude", role: "把关", sessionKey: LEAD_KEY }),
+        baseMember({ name: "agy-1" }),
+        baseMember({ name: "codex-1", engine: "codex", role: "审查", sessionKey: CODEX_KEY }),
+        baseMember({ name: "codex-2", engine: "codex", role: "复核", sessionKey: CLAUDE_KEY }),
+      ],
+    });
+    const tabItem = (member: string) => createElement(
+      CollaborationContext.Provider,
+      { value: makeStore() },
+      createElement(BotCollaborationPanel, {
+        item,
+        member,
+        select: vi.fn(),
+        openSession: vi.fn(),
+        close: vi.fn(),
+      }),
+    );
+
+    await act(async () => root.render(tabItem("agy-1")));
+    const tabList = container.querySelector<HTMLDivElement>('[role="tablist"]')!;
+    const tabs = [...tabList.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    const scrollTo = vi.fn();
+    Object.defineProperty(tabList, "clientWidth", { configurable: true, value: 100 });
+    Object.defineProperty(tabList, "scrollLeft", { configurable: true, writable: true, value: 0 });
+    Object.defineProperty(tabList, "scrollTo", { configurable: true, value: scrollTo });
+    tabs.forEach((tab, index) => {
+      Object.defineProperty(tab, "offsetLeft", { configurable: true, value: index * 50 });
+      Object.defineProperty(tab, "offsetWidth", { configurable: true, value: 50 });
+    });
+
+    await act(async () => root.render(tabItem("codex-2")));
+
+    expect(scrollTo).toHaveBeenCalledWith({ left: 100, behavior: "smooth" });
+    expect(container.querySelector(".collab-panel-body")?.scrollTop).toBe(0);
+  });
+
   it("keeps BotCollaborationCard and BotCollaborationPanel unchanged on legacy Core without handoff fields", async () => {
     const legacy = baseCollab();
     const store = makeStore();

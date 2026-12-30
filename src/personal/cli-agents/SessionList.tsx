@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 import { AlignJustify, Archive, ArchiveRestore, CheckCheck, Copy, GitFork, GripVertical, LoaderCircle, Pencil, Pin, Trash2, ChevronDown, ChevronRight, Ellipsis, Eye, EyeOff, Monitor, Plus, Search, X, ChartGantt, } from "lucide-react";
 import { FeltTaskMark } from "../components/FeltTaskMark";
 import { computeSessionSortUpdates, parseCliKey, type CliSessionKey, type CliSessionView } from "../../../shared/cli-agents";
-import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, partitionDirectorySessionsByDevice, projectGroups, projectOf, readHiddenProjects, rememberProjects, resolveWorkerAnchor, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
+import { AGENT_LABEL, RECENT_MS, askedSession, compareFixedSessionOrder, forkParentKey, foldHistory, hiddenProjectsOf, isChildSession, listTitle, matchesTerms, moveProject, orderProjects, orderRecentChildren, orderSessions, partitionDirectorySessionsByDevice, projectGroups, projectOf, readHiddenProjects, rememberProjects, resolveWorkerAnchor, sessionStatusLabel, sessionTone, setHiddenProjects, treeParents, recentSessionOutline, writeHiddenProjects, type DeviceGroup, type HiddenProjects } from "./session-model";
 import { activeWorkingWorkers, formatTeamStopReason, isRunLive, isWorkerLive, isWorkerVisible, isWorkerWorking, TEAM_RUN_STATUS_LABEL, TEAM_WORKER_STATUS_LABEL, type CliTeamRunView, type TeamIndex, type TeamWorkerBinding } from "./team";
 import { reorderSessions, searchSessions } from "./api";
 import { COPY_FEEDBACK_MS, copyText, type CopyResult } from "../../lib/copy-text";
@@ -276,10 +276,12 @@ const SessionRow = memo(function SessionRow({
     <HarnessMark agentId={engine} size={!depth ? "md" : "sm"}/>
   </span>;
   const rowLabel = context ? `${title} · ${context}` : remoteDeviceName ? `${title} · ${remoteDeviceName}` : undefined;
-  const attentionView = !showMobileWaitingLine && attentionPhase && attentionPhase !== "idle" && attentionPhase !== "working" && (!waiting || attentionCounted)
+  const isChildRow = child || depth > 0;
+  const effectiveAttentionPhase = isChildRow && isUnreadResult(attentionPhase) ? "idle" : attentionPhase;
+  const attentionView = !showMobileWaitingLine && effectiveAttentionPhase && effectiveAttentionPhase !== "idle" && effectiveAttentionPhase !== "working" && (!waiting || attentionCounted)
     ? {
       key: sessionKey,
-      phase: attentionPhase,
+      phase: effectiveAttentionPhase,
       since: 0,
       counted: attentionCounted,
       ...(dispatchReworkCount !== undefined ? { dispatch: { id: "", botId: "", title: "", reworkCount: dispatchReworkCount } } : {}),
@@ -292,7 +294,7 @@ const SessionRow = memo(function SessionRow({
       : waiting ? <span className="cli-chip cli-waiting-tag" data-tone="waiting">{asked > 1 ? `等你处理 ${asked}` : "等你处理"}</span>
       : hasBinding && tone === "failed" ? <span className="cli-chip cli-waiting-tag" data-tone="failed" title={child ? childStatus || "失败" : undefined}>{child ? (childStatus || "失败") : "失败"}</span>
       : null;
-  const attentionIsDoneDot = Boolean(attentionView) && attentionPhase === "done";
+  const attentionIsDoneDot = Boolean(attentionView) && effectiveAttentionPhase === "done";
   const accountBadge = accountName ? <span className="na-worker-role na-row-account" title={accountName}>{accountName}</span> : null;
   // On phone, the avatar corner badge already shows running state; do not repeat "运行中".
   const suppressRunningText = narrow && tone === "running";
@@ -969,8 +971,9 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
   const current = useCallback((s: CliSessionView, nowMs: number) => {
     const shown = askedSession(s, pending?.get(s.key) || 0);
     const view = attention?.byKey.get(s.key);
-    return s.key === selectedKey || Boolean(view?.counted) || isUnreadResult(view?.phase) || (shown.online && (shown.state === "running" || shown.state === "waiting")) || nowMs - s.lastActivityAt <= RECENT_MS;
-  }, [pending, attention, selectedKey]);
+    const isChild = isChildSession(s, meta(s.key)) || Boolean(teams?.workerBySession.has(s.key));
+    return s.key === selectedKey || Boolean(view?.counted) || (!isChild && isUnreadResult(view?.phase)) || (shown.online && (shown.state === "running" || shown.state === "waiting")) || nowMs - s.lastActivityAt <= RECENT_MS;
+  }, [pending, attention, selectedKey, meta, teams]);
   const actions:Record<Action,string>={rename:"重命名",fork:"创建分支",archive:"归档会话",delete:"删除会话"};
   /** What a search looks at without asking the computers: names, folders, harness, role and branch. */
   const haystack=useCallback((s:CliSessionView,project:{label:string;root:string})=>{
@@ -1216,7 +1219,7 @@ function SessionListImpl({groups,emptyMessage,selectedKey,pending,waitingLines,t
       const root=branch[0]!.session;
       if(branch.some(entry=>isLive(entry.session))||hasDescendant(root.key,isLive)){
         pinnedBranches.push({ root, waiting: branchWaitingKeys.has(root.key), entries: branch });
-      } else if(branch.some(entry=>isUnread(entry.session))||hasDescendant(root.key,isUnread)){
+      } else if(isUnread(root)){
         unread.push(...branch);
         unreadRoots++;
       } else {

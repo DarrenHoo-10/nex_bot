@@ -60,10 +60,10 @@ it("keeps a reissued question open when a late HTTP error and the socket update 
     const emit = subscription.mock.calls[0][0];
     await act(async () => emit({ type: "message", message: { type: "requests", key, requests: [card] } }));
     await act(async () => {
-      const response = requests.answer(key, id, "allow", { color: "blue" });
+      await requests.answer(key, id, "allow", { color: "blue" });
       emit({ type: "message", message: { type: "request.resolved", key, id, by: "nexbot" } });
       emit({ type: "message", message: { type: "requests", key, requests: [{ ...card, createdAt: 2 }] } });
-      await expect(response).rejects.toMatchObject({ code: "unknown" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(container.textContent).toBe("open");
     expect(apiCall).toHaveBeenCalledTimes(1);

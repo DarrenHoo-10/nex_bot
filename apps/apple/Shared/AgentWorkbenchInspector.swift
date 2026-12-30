@@ -1060,7 +1060,6 @@ private struct AgentSideChatBody: View {
                                 record: record,
                                 queueCount: model.cardState(record) == .pending ? pendingCards.count : 1,
                                 onDiscuss: { composerFocused = true },
-                                onGuidanceError: { error = $0 },
                                 onRetry: {
                                     dismissLapsed()
                                     let retryText = "刚才的请求过期了，我没来得及处理。请重新发起。"
@@ -1093,6 +1092,24 @@ private struct AgentSideChatBody: View {
             Divider().overlay(Theme.nexAgentBorder)
             if let entry = model.queues[side.key]?.compactEntry {
                 AgentCompactStatus(model: model, session: side, entry: entry, error: $error).disabled(sending)
+            }
+            if let answerError = model.answerError(for: side.key), !answerError.isEmpty {
+                HStack(spacing: 6) {
+                    Text(answerError)
+                        .font(.caption)
+                        .foregroundStyle(Theme.danger)
+                    Spacer(minLength: 4)
+                    Button {
+                        model.clearAnswerError(side.key)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.nexAgentMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
             if let issue, !sending, !model.hasCompact(side.key) { Text(issue).font(.caption).foregroundStyle(Theme.danger) }
             if let activeQuote = quote, !activeQuote.isEmpty {

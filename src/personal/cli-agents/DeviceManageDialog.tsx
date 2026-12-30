@@ -10,8 +10,15 @@ import {
 import { userErrorText } from "../../lib/http-errors";
 import { api, desktop } from "../api";
 import { ConfirmDialog } from "../ui/Dialog";
-import { cliErrorText, fetchHarnessStatus, installHarness, upgradeHarness } from "./api";
+import { cliErrorText, fetchHarnessStatus } from "./api";
 import { AccountManagerDialog } from "./AccountManagerDialog";
+import {
+  applyHarnessTaskOverrides,
+  clearDeviceHarnessResults,
+  startHarnessInstall,
+  startHarnessUpgrade,
+  useDeviceHarnessTasks,
+} from "./harness-tasks";
 import { HarnessMark } from "./tokendance/HarnessMark";
 import "./cli-accounts.css";
 
@@ -40,12 +47,6 @@ const HARNESS_META: Record<CliEngine, { label: string }> = {
   pi: { label: "Pi" },
   zcode: { label: "ZCode" },
 };
-
-type HarnessNotice =
-  | { kind: "installed" }
-  | { kind: "upgraded"; previousVersion?: string; version?: string; output?: string }
-  | { kind: "unchanged" }
-  | { kind: "error"; error: string; output?: string };
 
 function devicePlatformIcon(platform: ManagedDevicePlatform) {
   switch (platform) {
@@ -145,9 +146,8 @@ export function DeviceManageDialog({
   const [harnessLoading, setHarnessLoading] = useState(false);
   const [harnessError, setHarnessError] = useState("");
   const [confirmInstall, setConfirmInstall] = useState<CliEngine | null>(null);
-  const [installing, setInstalling] = useState<CliEngine | null>(null);
-  const [upgrading, setUpgrading] = useState<Partial<Record<CliEngine, boolean>>>({});
-  const [notices, setNotices] = useState<Partial<Record<CliEngine, HarnessNotice>>>({});
+  const harnessTasks = useDeviceHarnessTasks(deviceId);
+  const { installing, upgrading, notices } = harnessTasks;
   const [expandedLogs, setExpandedLogs] = useState<Partial<Record<CliEngine, boolean>>>({});
   const [accountInSub, setAccountInSub] = useState(false);
   const [accountRefreshKey, setAccountRefreshKey] = useState(0);
@@ -158,7 +158,10 @@ export function DeviceManageDialog({
   }, [liveNexBot]);
 
   const nexbotUpgrading = nexbotStarting || isNexBotUpgradeActive(nexbot?.upgrade?.phase);
-  const anyBusy = installing !== null || Object.values(upgrading).some(Boolean);
+  const displayedHarnesses = useMemo(
+    () => applyHarnessTaskOverrides(harnesses, harnessTasks),
+    [harnesses, harnessTasks],
+  );
   const PlatformIcon = devicePlatformIcon(platform);
 
   const loadNexBot = useCallback(async (refresh: boolean) => {
@@ -183,7 +186,7 @@ export function DeviceManageDialog({
       const ordered = HARNESS_ORDER.map((engine) => byEngine.get(engine)).filter((item): item is CliHarnessStatus => Boolean(item));
       setHarnesses(ordered);
       setHarnessLoaded(true);
-      if (refresh) setNotices({});
+      if (refresh) clearDeviceHarnessResults(deviceId);
     } catch (err) {
       setHarnessError(cliErrorText(err, "读取 Harness 状态失败"));
     } finally {
@@ -221,7 +224,7 @@ export function DeviceManageDialog({
     if (tab === "nexbot") {
       if (!nexbotLoading && !nexbotStarting) void loadNexBot(true);
     } else if (tab === "harnesses") {
-      if (!harnessLoading && !anyBusy) void loadHarnesses(true);
+      if (!harnessLoading) void loadHarnesses(true);
     } else {
       setAccountRefreshKey((k) => k + 1);
     }
@@ -250,51 +253,15 @@ export function DeviceManageDialog({
     }
   };
 
-  const handleInstall = async (engine: CliEngine) => {
+  const handleInstall = (engine: CliEngine) => {
     setConfirmInstall(null);
-    if (anyBusy || harnessLoading) return;
-    setInstalling(engine);
-    setNotices((prev) => ({ ...prev, [engine]: undefined }));
-    try {
-      const installed = await installHarness(deviceId, engine);
-      setHarnesses((prev) => prev.map((item) => item.engine === engine ? installed : item));
-      setNotices((prev) => ({ ...prev, [engine]: { kind: "installed" } }));
-    } catch (err) {
-      setNotices((prev) => ({ ...prev, [engine]: { kind: "error", error: cliErrorText(err, "安装失败") } }));
-    } finally {
-      setInstalling(null);
-    }
+    if (installing[engine] || upgrading[engine] || harnessLoading) return;
+    startHarnessInstall(deviceId, engine);
   };
 
-  const handleUpgrade = async (engine: CliEngine) => {
-    if (installing || upgrading[engine]) return;
-    setUpgrading((prev) => ({ ...prev, [engine]: true }));
-    setNotices((prev) => {
-      const next = { ...prev };
-      delete next[engine];
-      return next;
-    });
-    try {
-      const res = await upgradeHarness(deviceId, engine);
-      if (res.version) {
-        setHarnesses((prev) => prev.map((item) => item.engine === engine
-          ? { ...item, version: res.version, updateAvailable: res.current ? false : undefined }
-          : item));
-      }
-      const notice: HarnessNotice | undefined = !res.ok
-        ? { kind: "error", error: res.error || "升级失败", output: res.output }
-        : res.upgraded && res.version && res.previousVersion && res.version !== res.previousVersion
-          ? { kind: "upgraded", previousVersion: res.previousVersion, version: res.version, output: res.output }
-          : res.current ? undefined : { kind: "unchanged" };
-      setNotices((prev) => ({ ...prev, [engine]: notice }));
-    } catch (err) {
-      setNotices((prev) => ({
-        ...prev,
-        [engine]: { kind: "error", error: cliErrorText(err, "升级失败") },
-      }));
-    } finally {
-      setUpgrading((prev) => ({ ...prev, [engine]: false }));
-    }
+  const handleUpgrade = (engine: CliEngine) => {
+    if (installing[engine] || upgrading[engine]) return;
+    startHarnessUpgrade(deviceId, engine);
   };
 
   const unauthCount = useMemo(
@@ -303,8 +270,8 @@ export function DeviceManageDialog({
   );
 
   const upgradingWithRunning = useMemo(
-    () => harnesses.some((h) => upgrading[h.engine] && h.running > 0),
-    [harnesses, upgrading],
+    () => displayedHarnesses.some((h) => upgrading[h.engine] && h.running > 0),
+    [displayedHarnesses, upgrading],
   );
 
   const handleAccountsChange = useCallback((next: CliAccountView[]) => {
@@ -315,8 +282,8 @@ export function DeviceManageDialog({
   return (
     <div
       className="na-acc-backdrop"
-      onClick={(e) => { if (e.target === e.currentTarget && !anyBusy) onClose(); }}
-      onKeyDown={(e) => { if (e.key === "Escape" && !anyBusy && !confirmInstall && !confirmNexBotUpgrade) { e.stopPropagation(); onClose(); } }}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      onKeyDown={(e) => { if (e.key === "Escape" && !confirmInstall && !confirmNexBotUpgrade) { e.stopPropagation(); onClose(); } }}
     >
       {confirmInstall && (
         <ConfirmDialog open tone="primary" title={`安装 ${HARNESS_META[confirmInstall].label}`}
@@ -350,7 +317,7 @@ export function DeviceManageDialog({
             {isCurrentDevice && <span className="na-acc-tag">本机</span>}
           </div>
           <div className="na-acc-head-actions">
-            <button type="button" className="na-acc-btn is-icon" aria-label="关闭" disabled={anyBusy} onClick={onClose}>
+            <button type="button" className="na-acc-btn is-icon" aria-label="关闭" onClick={onClose}>
               <X size={16} />
             </button>
           </div>
@@ -392,7 +359,7 @@ export function DeviceManageDialog({
             <button
               type="button"
               className="na-acc-btn"
-              disabled={(tab === "harnesses" && (harnessLoading || anyBusy)) || (tab === "nexbot" && (nexbotLoading || nexbotStarting))}
+              disabled={(tab === "harnesses" && harnessLoading) || (tab === "nexbot" && (nexbotLoading || nexbotStarting))}
               onClick={handleRefresh}
             >
               <RefreshCw
@@ -555,8 +522,9 @@ export function DeviceManageDialog({
               )}
               {harnessLoaded && (
                 <div className="na-dm-list">
-                  {harnesses.map((item) => {
+                  {displayedHarnesses.map((item) => {
                     const meta = HARNESS_META[item.engine];
+                    const isInstalling = Boolean(installing[item.engine]);
                     const isUpgrading = Boolean(upgrading[item.engine]);
                     const notice = notices[item.engine];
                     const logOpen = Boolean(expandedLogs[item.engine]);
@@ -578,12 +546,12 @@ export function DeviceManageDialog({
                             </div>
                           </div>
                           <div className="na-dm-row-action">
-                            {installing === item.engine ? (
+                            {isInstalling ? (
                               <button type="button" className="na-acc-btn" disabled>
                                 <LoaderCircle size={13} className="na-busy-icon" />安装中…
                               </button>
                             ) : !item.installed && item.canInstall ? (
-                              <button type="button" className="na-acc-btn" disabled={anyBusy || harnessLoading}
+                              <button type="button" className="na-acc-btn" disabled={isUpgrading || harnessLoading}
                                 onClick={() => setConfirmInstall(item.engine)}>
                                 <Download size={13} />{notice?.kind === "error" ? "重试" : "安装"}
                               </button>
@@ -618,8 +586,8 @@ export function DeviceManageDialog({
                               <button
                                 type="button"
                                 className="na-acc-btn"
-                                disabled={!!installing || harnessLoading}
-                                onClick={() => void handleUpgrade(item.engine)}
+                                disabled={isInstalling || harnessLoading}
+                                onClick={() => handleUpgrade(item.engine)}
                               >
                                 <ArrowUpCircle size={13} />
                                 <span>{notice?.kind === "error" ? "重试" : item.updateAvailable ? "升级" : "检查并升级"}</span>

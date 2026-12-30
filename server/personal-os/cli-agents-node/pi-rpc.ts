@@ -1,7 +1,27 @@
 import { StringDecoder } from "node:string_decoder";
+import type { CliErrorCode } from "../../../shared/cli-agents.ts";
 import { killCliTree, spawnCli } from "../../procs.ts";
 import type { ProxiedProcess, StdioProxyClient } from "./stdio-proxy.ts";
 import type { StdioProxyProcSummary } from "./stdio-proxy-protocol.ts";
+
+export class PiError extends Error {
+  constructor(readonly code: CliErrorCode, message: string) { super(message); }
+}
+
+const MAX_STDERR_TAIL = 2048;
+
+function formatPiExit(code: number | null, signal: string | null, stderr?: string): string {
+  const base = `Pi RPC 已退出 (${code ?? signal ?? "signal"})`;
+  const detail = (stderr ?? "")
+    .trim()
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+    .slice(-3)
+    .join(" | ")
+    .slice(0, 300);
+  return detail ? `${base}: ${detail}` : base;
+}
 
 export type PiObject = Record<string, unknown>;
 export const object = (value: unknown): PiObject =>
@@ -78,12 +98,17 @@ export class PiRpcClient {
     const child = this.child = spawnCli(executable as string, args, { stdio: "pipe", env, cwd });
     this.exit = new Promise(resolve => child.once("close", () => resolve()));
     const lines = new PiLines(line => this.receive(line));
-    child.stderr.resume();
+    let stderrTail = "";
+    const stderrDecoder = new StringDecoder("utf8");
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + stderrDecoder.write(chunk)).slice(-MAX_STDERR_TAIL);
+    });
+    child.stderr.on("error", () => {});
     child.stdout.on("data", (chunk: Buffer) => {
       try { lines.push(chunk); } catch (e) { this.fail(e as Error); void this.close(); }
     });
-    child.once("error", e => this.fail(e));
-    child.once("close", code => this.fail(new Error(`Pi RPC 已退出 (${code ?? "signal"})`)));
+    child.once("error", e => this.fail(new PiError("stopped", e.message || "Pi 启动失败")));
+    child.once("close", (code, signal) => this.fail(new PiError("stopped", formatPiExit(code, signal, stderrTail + stderrDecoder.end()))));
     child.stdin.on("error", e => this.fail(e));
     child.stdout.on("error", e => this.fail(e));
   }
@@ -157,12 +182,12 @@ export class PiRpcClient {
           this.proxied?.ack(seq);
         }
       },
-      onExit: (code: number | null, signal: string | null) => {
+      onExit: (code: number | null, signal: string | null, stderr?: string) => {
         if (this.proxied) this.proxied.ack(this.proxied.lastSeq, true);
-        if (!this.detached) this.fail(new Error(`Pi RPC 已退出 (${code ?? signal ?? "signal"})`));
+        if (!this.detached) this.fail(new PiError("stopped", formatPiExit(code, signal, stderr)));
       },
       onTransportClosed: () => {
-        if (!this.detached) this.fail(new Error("Pi RPC 代理连接已断开"));
+        if (!this.detached) this.fail(new PiError("stopped", "Pi RPC 代理连接已断开"));
       },
     };
   }
@@ -200,7 +225,7 @@ export class PiRpcClient {
     this.pending.delete(id);
     clearTimeout(pending.timer);
     if (data.success === true) pending.resolve(object(data.data));
-    else pending.reject(new Error(string(data.error) || "Pi RPC 请求失败"));
+    else pending.reject(new PiError("invalid", string(data.error) || "Pi RPC 请求失败"));
   }
 
   private fail(error: Error) {

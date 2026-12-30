@@ -716,22 +716,26 @@ export async function promptWindowsQuitChoice({ showDialog, hasActiveSessionOrDa
 /**
  * Observable GUI quit coordinator shared by `nex-client-main.mjs` and tests (S2.41).
  * Guarantees:
- * - `"cancel"` performs ZERO side effects (no tray destroy, no timer arm, no IPC detach, no stop seq).
- * - `"detach_only"` only detaches GUI IPC and quits the shell.
- * - `"stop_all"` awaits verified cleanup; on failure shows error and leaves GUI open & reconnectable!
+ * - `"cancel"` performs ZERO side effects (no tray destroy, no window hide, no timer arm, no IPC detach, no stop seq).
+ * - `"detach_only"` immediately hides UI/tray via `onBeginQuit("detach_only")`, detaches GUI IPC, and quits the shell.
+ * - `"stop_all"` immediately hides UI/tray via `onBeginQuit("stop_all")`, then runs `stopAllAndVerify()` asynchronously
+ *   in the background before calling `quitApp()`, never blocking the user on a frozen window or modal alert.
  */
 export function createWindowsQuitCoordinator({
   isBusy = () => false,
   hasActiveSessionOrDaemon,
   showDialog,
+  onBeginQuit,
   stopAllAndVerify,
   showError,
+  onStopUnverified,
   detachOnly,
   quitApp,
 }) {
   let promptOpen = false;
+  let backgroundStopTask = null;
   return async function requestUserQuit() {
-    if (isBusy() || promptOpen) return { action: "ignored" };
+    if (isBusy() || promptOpen || backgroundStopTask) return { action: "ignored" };
     promptOpen = true;
     try {
       const active = await Promise.resolve(hasActiveSessionOrDaemon()).catch(() => true);
@@ -740,18 +744,29 @@ export function createWindowsQuitCoordinator({
         return { action: "cancel" };
       }
       if (choice === "stop_all") {
-        const res = await Promise.resolve(stopAllAndVerify()).catch((err) => ({
-          verified: false,
-          error: err instanceof Error ? err.message : String(err),
-        }));
-        if (!res?.verified) {
-          const detail = res?.error || "部分后台任务未能确认停止，请稍后重试。";
-          await Promise.resolve(showError("未能完全停止后台", detail));
-          return { action: "stop_failed", result: res };
-        }
-        quitApp();
-        return { action: "stop_all", result: res };
+        onBeginQuit?.("stop_all");
+        const pending = Promise.resolve()
+          .then(() => stopAllAndVerify())
+          .catch((err) => ({
+            verified: false,
+            error: err instanceof Error ? err.message : String(err),
+          }))
+          .then((res) => {
+            if (!res?.verified) {
+              const detail = res?.error || "部分后台任务未能确认停止";
+              if (onStopUnverified) onStopUnverified(detail, res);
+              else if (showError) void Promise.resolve(showError("未能完全停止后台", detail)).catch(() => {});
+            }
+            quitApp();
+            return res;
+          })
+          .finally(() => {
+            backgroundStopTask = null;
+          });
+        backgroundStopTask = pending;
+        return { action: "stop_all", pending };
       }
+      onBeginQuit?.("detach_only");
       detachOnly();
       quitApp();
       return { action: "detach_only" };

@@ -3,7 +3,7 @@ import { permissionRequest, questionRequest } from "./fixtures";
 import { newRequests, requestBody } from "./notifications";
 import {
   answersComplete, answersFor, cardState, CLOSED_KEEP, CLOSED_SHOW_MS, dismissRequests, dropOpen, EMPTY_STORE, EXPIRY_GRACE_MS, markAnswered, mergePending,
-  nextExpiry, OTHER_CHOICE, pendingCounts, pendingViews, questionAnswered, reconcilePending, resolveRequest, setPending, shownCards, toggleChoice,
+  nextExpiry, OTHER_CHOICE, pendingCounts, pendingViews, questionAnswered, reconcilePending, reopenRequest, resolveRequest, setPending, shownCards, toggleChoice,
 } from "./requests";
 import { askedSession, waitingCount } from "./session-model";
 import { session } from "./fixtures";
@@ -185,6 +185,25 @@ describe("how a card reads", () => {
     expect(shownCards(records, closedAt + CLOSED_SHOW_MS).map((record) => record.view.id)).toEqual(["b"]);
     // the clock wakes up when it leaves
     expect(nextExpiry(setPending(store, KEY, []), closedAt)).toBe(closedAt + CLOSED_SHOW_MS + 1);
+  });
+
+  it("supports optimistic answers, server confirmation, and reopening after failure without disturbing confirmed cards", () => {
+    const item = req("a");
+    let store = setPending(EMPTY_STORE, KEY, [item]);
+    store = markAnswered(store, KEY, "a", "allow", false, undefined, true);
+    expect(store.get(KEY)![0]!.closed).toBe(true);
+    expect(store.get(KEY)![0]!.optimistic).toBe(true);
+
+    // Reopening an unconfirmed optimistic card restores it as pending with reopenedAfterFailure flag.
+    const reopened = reopenRequest(store, KEY, "a", item.createdAt);
+    expect(reopened.get(KEY)![0]!.closed).toBe(false);
+    expect(reopened.get(KEY)![0]!.reopenedAfterFailure).toBe(true);
+
+    // Once server confirms via WS request.resolved, reopenRequest is a no-op.
+    const confirmed = resolveRequest(store, KEY, "a", "nexbot");
+    expect(confirmed.get(KEY)![0]!.serverConfirmed).toBe(true);
+    expect(confirmed.get(KEY)![0]!.optimistic).toBe(false);
+    expect(reopenRequest(confirmed, KEY, "a", item.createdAt)).toBe(confirmed);
   });
 });
 

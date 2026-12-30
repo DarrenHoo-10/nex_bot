@@ -2888,19 +2888,46 @@ export function AgentDesktop() {
   const matchesApprovalScope = (approval: RecordRow) => conversation
     ? (str(approval.root_conversation_id) || str(approval.conversation_id)) === conversation
     : Number(approval.external_group) !== 1;
-  const decideApproval = async (approval: RecordRow, decision: { allow: boolean; remember?: boolean; action?: "discuss" }) => {
+  const decideApproval = (approval: RecordRow, decision: { allow: boolean; remember?: boolean; action?: "discuss" }) => {
     if (Number(approval.expires_at) > 0 && Number(approval.expires_at) <= Date.now()) return;
-    try {
-      await api("approvals", { id: approval.id, hash: approval.argument_hash, ...decision });
-    } catch (cause) {
-      const result = submitErrorResult(cause, true);
-      if (result === "submitGone" || result === "submitUncertain") {
-        waitingQueue.hideApproval(approval);
-        void reload().catch(() => { /* retain the original approval error */ });
-      }
-      throw cause;
-    }
+    setError("");
     waitingQueue.hideApproval(approval);
+    if (decision.action === "discuss" && destination.current === draftKey) {
+      composerRef.current?.focus({ preventScroll: true });
+    }
+    const payload = { id: approval.id, hash: approval.argument_hash, ...decision };
+    const retryDelays = [600, 1500];
+    void (async () => {
+      let lastError: unknown;
+      for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+        try {
+          await api("approvals", payload);
+          void reload().catch(() => {});
+          return;
+        } catch (cause) {
+          lastError = cause;
+          const result = submitErrorResult(cause, true);
+          if (result === "submitGone") {
+            void reload().catch(() => {});
+            return;
+          }
+          const status = cause && typeof cause === "object" && "status" in cause
+            ? (cause as { status?: unknown }).status
+            : undefined;
+          const transient = result !== "submitUncertain"
+            && (typeof status !== "number" || status === 0 || status === 408 || status === 429 || status >= 500);
+          if (!transient) break;
+          const delay = retryDelays[attempt];
+          if (delay !== undefined) {
+            await new Promise((resolve) => window.setTimeout(resolve, delay));
+          }
+        }
+      }
+      const finalResult = submitErrorResult(lastError, true);
+      if (finalResult !== "submitUncertain") waitingQueue.unhideApproval(approval);
+      setError(userErrorText(lastError, "审批操作失败，请重试"));
+      void reload().catch(() => {});
+    })();
   };
   const visibleApprovals = waitingQueue.approvals.filter((a) => a.tool_name !== "plan.propose" && matchesApprovalScope(a) && (conversation || a.bot_id === botId));
   const hasScopedApproval = waitingQueue.approvals.some((a) => matchesApprovalScope(a) && (conversation || a.bot_id === botId));
@@ -3987,13 +4014,10 @@ export function AgentDesktop() {
           }}/>
           {activeComputerTask ? <ComputerPreviewEntry deviceName={activeComputerTask.deviceName} subtitle={activeComputerTask.taskSummary} onOpen={() => setComputerPreview(activeComputerTask)}/> : null}
           {visibleApprovals.map((a) => { const rememberDisabled = Boolean((a as Record<string, unknown>).remember_disabled); const argsRaw = str((a as Record<string, unknown>).display_arguments_json as string | undefined) || str(a.arguments_json); const approvalBotName = state.bots.find((entry) => entry.id === a.bot_id)?.name ?? (a.bot_id === botId ? (bot?.name ?? "助手") : "助手"); const approvalJob = state.jobs?.find((item) => item.taskId === a.task_id); return <section className="approval" key={str(a.id)}><strong>{approvalBotName} 需要你的批准{approvalJob ? ` · 后台任务「${approvalJob.title}」` : ""}</strong><small>{a.remember_label ?? ({ "agent.delegate": "联系其他助手", "agent.create": "创建新的助手", "agent.update": "修改助手的名字和身份说明", "memory.write": "写入长期记忆", "memory.forget": "彻底遗忘原文与相关副本（相关工作会停止）", "secret.delete": "删除密钥", "device.read": "读取设备文件", "device.list": "查看设备目录", "device.exec": "执行终端命令", "device.computer": "操作电脑窗口", "connector.call": "调用连接器工具" } as Record<string, string>)[str(a.tool_name)] ?? a.tool_name}</small>{a.review_reason ? <small>转人工：{a.review_reason}</small> : null}<details><summary>查看具体操作</summary><pre>{JSON.stringify({ ...JSON.parse(argsRaw), ...(a.tool_name === "memory.forget" ? { 清理范围: JSON.parse(str(a.authorization_snapshot_json)).forgetCounts } : {}) }, null, 2)}</pre></details><div className="actions">
-            <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(async () => {
-              await decideApproval(a, { allow: false, action: "discuss" });
-              if (destination.current === draftKey) composerRef.current?.focus({ preventScroll: true });
-            })}>先聊两句</ConversationActionButton>
-            <ConversationActionButton tone="dark" disabled={busy} onClick={() => void run(() => decideApproval(a, { allow: false }))}>拒绝</ConversationActionButton>
-            {!rememberDisabled ? <ConversationActionButton disabled={busy} title={`始终允许 ${approvalBotName}：${a.remember_label ?? a.tool_name}`} onClick={() => void run(() => decideApproval(a, { allow: true, remember: true }))}>始终允许</ConversationActionButton> : null}
-            <ConversationActionButton data-decision="once" disabled={busy} onClick={() => void run(() => decideApproval(a, { allow: true }))}>允许一次</ConversationActionButton>
+            <ConversationActionButton tone="dark" onClick={() => decideApproval(a, { allow: false, action: "discuss" })}>先聊两句</ConversationActionButton>
+            <ConversationActionButton tone="dark" onClick={() => decideApproval(a, { allow: false })}>拒绝</ConversationActionButton>
+            {!rememberDisabled ? <ConversationActionButton title={`始终允许 ${approvalBotName}：${a.remember_label ?? a.tool_name}`} onClick={() => decideApproval(a, { allow: true, remember: true })}>始终允许</ConversationActionButton> : null}
+            <ConversationActionButton data-decision="once" onClick={() => decideApproval(a, { allow: true })}>允许一次</ConversationActionButton>
           </div></section>; })}
           {waitingPeers.map((approval) => <div className="task-status" key={str(approval.id)}><span>{state.bots.find((peer) => peer.id === approval.bot_id)?.name ?? "同伴"} 等待你的批准</span><button onClick={() => select(str(approval.bot_id))}>前往处理</button></div>)}
           {replyJob ? <div className="quote-bar reply-job-bar"><div><strong>回复后台任务：{replyJob.title}</strong></div><button type="button" aria-label="取消回复" onClick={() => { bumpDraftRevision(draftKey); replyJobDrafts.current.delete(draftKey); retries.current.delete(`job:${draftKey}:${replyJob.id}`); setReplyJob(undefined); }}><X size={14}/></button></div> : null}
@@ -4288,6 +4312,7 @@ export function AgentDesktop() {
                 if (focusComposer) window.requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }));
               }}
               onReloadBotState={reload}
+              onBotApprovalError={(_targetBotId, message) => setError(message)}
               onReloadCollaborations={reloadCollaborations}
             />
           </Suspense>

@@ -262,6 +262,7 @@ export interface WaitingQueueController {
   finishSubmit(token: number, result: SubmitResult, discuss?: boolean): boolean;
   workspaceChanged(reconnect?: boolean): void;
   hideApproval(approval: RecordRow): void;
+  unhideApproval(approval: RecordRow): void;
   approvals: readonly RecordRow[];
   transientNotice: WaitingTransientNotice;
   openSheet(item?: WaitingQueueItem, opener?: HTMLElement | null, fresh?: WaitingQueueItem[]): void;
@@ -562,6 +563,15 @@ export function useWaitingQueue({
     setHidden(next);
     refreshRef.current(true);
   }, [scope, account]);
+  const unhide = useCallback((signature: string) => {
+    if (scopeRef.current !== scope || accountRef.current !== account) return;
+    if (!hiddenRef.current.has(signature)) return;
+    const next = new Set(hiddenRef.current);
+    next.delete(signature);
+    hiddenRef.current = next;
+    setHidden(next);
+    refreshRef.current(true);
+  }, [scope, account]);
   const retire = useCallback((item: WaitingQueueItem, inferredGone = false) => {
     if (item.side === "agent" && inferredGone) {
       // Another device can release its claim. Only drop the stale board row,
@@ -760,6 +770,7 @@ export function useWaitingQueue({
     resetSheet: () => { openerRef.current = null; send({ type: "scope" }); },
     closeSheet: () => send({ type: "dismiss" }),
     hideApproval: approval => hide(approvalIssue(approval)),
+    unhideApproval: approval => unhide(approvalIssue(approval)),
     snoozeItem, restoreAllSnoozed, refreshBoardForNotification,
   };
 }

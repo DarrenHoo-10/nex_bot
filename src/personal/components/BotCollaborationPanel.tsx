@@ -109,6 +109,8 @@ export function BotCollaborationPanel({
   }, [pendingSelect, item.members, select]);
 
   const body = useRef<HTMLDivElement>(null);
+  const tabList = useRef<HTMLDivElement>(null);
+  const selectedTab = useRef<HTMLButtonElement>(null);
   const sheetRef = useRef<HTMLElement>(null);
   const following = useRef(true);
   const imeEndedAt = useRef(0);
@@ -197,6 +199,30 @@ export function BotCollaborationPanel({
       window.clearTimeout(timer);
     };
   }, [key, live, nonce]);
+
+  useLayoutEffect(() => {
+    if (alone) return;
+    const list = tabList.current;
+    const tab = selectedTab.current;
+    if (!list || !tab) return;
+    const visibleLeft = list.scrollLeft;
+    const visibleRight = visibleLeft + list.clientWidth;
+    const tabLeft = tab.offsetLeft;
+    const tabRight = tabLeft + tab.offsetWidth;
+    const nextLeft = tabLeft < visibleLeft
+      ? tabLeft
+      : tabRight > visibleRight
+        ? tabRight - list.clientWidth
+        : visibleLeft;
+    if (nextLeft === visibleLeft) return;
+    const reducedMotion = typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof list.scrollTo === "function") {
+      list.scrollTo({ left: nextLeft, behavior: reducedMotion ? "auto" : "smooth" });
+    } else {
+      list.scrollLeft = nextLeft;
+    }
+  }, [alone, item.id, member.name]);
 
   const items = loaded?.key === key ? loaded?.items : undefined;
   const entries = useMemo(() => (items ? panelEntries(items) : undefined), [items]);
@@ -305,6 +331,7 @@ export function BotCollaborationPanel({
         <div
           role="tablist"
           aria-label="协作成员"
+          ref={tabList}
           onKeyDown={(event) => {
             if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
             const at = item.members.indexOf(member);
@@ -320,6 +347,7 @@ export function BotCollaborationPanel({
                 type="button"
                 role="tab"
                 key={entry.name}
+                ref={entry === member ? selectedTab : undefined}
                 data-member={entry.name}
                 data-wait={item.requests.some((request) => request.key === entry.sessionKey) || undefined}
                 data-stop={entry.stop && !entry.handedTo ? "1" : undefined}

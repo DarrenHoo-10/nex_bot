@@ -248,4 +248,25 @@ describe.skipIf(process.platform === "win32")("Pi RPC lifecycle (POSIX fixture l
     await done(2);
     expect(launches()[1].args).toContain("--session");
   });
+
+  it("supports upstream Pi without --session-id/--approve and surfaces stderr on startup exit", async () => {
+    const { runtime: r, dir, env, done, launches } = fixture();
+    env.PI_FIXTURE_UPSTREAM = "1";
+    r.setVersion("0.73.0");
+    const id = await r.start(dir, { permissions: "full" });
+    const firstArgs = launches()[0].args as string[];
+    expect(firstArgs).toContain("--session");
+    expect(firstArgs).toContain("--append-system-prompt");
+    expect(firstArgs).not.toContain("--session-id");
+    expect(firstArgs).not.toContain("--approve");
+    await r.send(id, "hello");
+    await done(1);
+    expect((await r.page(id)).items.at(-1)).toMatchObject({ text: "reply" });
+
+    env.PI_FIXTURE_FAIL_STDERR = "Error: Unknown option: --session-id";
+    await expect(r.start(dir, { permissions: "full" })).rejects.toMatchObject({
+      code: "stopped",
+      message: expect.stringContaining("Error: Unknown option: --session-id"),
+    });
+  });
 });
