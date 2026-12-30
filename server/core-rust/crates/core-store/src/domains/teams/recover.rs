@@ -38,8 +38,12 @@ impl PgWrite {
         if self.batch_full() {
             return Ok(true);
         }
+        let repaired_wb = self.team_repair_worker_workbenches(now).await?;
+        if self.batch_full() {
+            return Ok(true);
+        }
         if !facts.synced {
-            return Ok(n == 50 || expired == 100 || approvals);
+            return Ok(n == 50 || expired == 100 || approvals || repaired_wb);
         }
         let online: Vec<_> = facts
             .devices
@@ -93,7 +97,13 @@ impl PgWrite {
                 now + delay
             );
         }
-        Ok(approvals || more_bots || wake_more || due.len() == 4 || n == 50 || expired == 100)
+        Ok(approvals
+            || more_bots
+            || wake_more
+            || repaired_wb
+            || due.len() == 4
+            || n == 50
+            || expired == 100)
     }
     async fn team_recovery_warning(&mut self, run: &str, now: i64) -> Result<()> {
         exec!(

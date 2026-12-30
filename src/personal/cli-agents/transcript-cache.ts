@@ -1,7 +1,8 @@
 import { CONVERSATION_TURNS, DETAIL_PAGE_SIZE, MAX_ITEMS_PER_MESSAGE, PAGE_SIZE, normalizeCliTaskItem, parseCliDeviceView, parseCliItems, parseCliSessionView, type CliDeviceView, type CliItem, type CliSessionKey, type CliSessionView, type CliTranslationVerdictRecord } from "../../../shared/cli-agents";
 import { flushLocalCache, localCacheScope, queueLocalCache, readLocalCache, removeLocalCache, removeLocalCachePrefix, setProtectedSessions } from "../local-content-cache";
-import { parseConversationItems } from "./api";
+import { parseConversationItems, parseWorkbenchRows, type CliWorkbenchSession } from "./api";
 import type { CliStream } from "./stream";
+import { parseTeamRuns, type CliTeamRunView } from "./team";
 import { sameCliItem, type TranscriptSyncState } from "./transcript";
 
 export const HOT_SESSION_LIMIT = 20;
@@ -10,7 +11,13 @@ const PREFETCH_TIMEOUT_MS = 4000;
 
 type Settings = { translationEnabled?: boolean | null; translationAuto?: boolean; translationVerdicts?: Record<string, CliTranslationVerdictRecord> };
 export type StoredTail = Settings & { items: CliItem[]; marks: string[]; epoch?: number; view?: "conversation"; syncedActivityAt?: number };
-export type StoredDirectory = { devices: CliDeviceView[]; sessions: CliSessionView[]; savedAt: number };
+export type StoredDirectory = {
+  devices: CliDeviceView[];
+  sessions: CliSessionView[];
+  workbench?: CliWorkbenchSession[];
+  teams?: CliTeamRunView[];
+  savedAt: number;
+};
 export type StoredOlderPage = { items: CliItem[]; more: boolean; epoch?: number; view?: "conversation"; translationVerdicts?: Record<string, CliTranslationVerdictRecord>; nextBefore?: string };
 export type ReadingPosition = { id: string; offset: number };
 type MemoryPage = TranscriptSyncState & Settings & { marks: string[]; refreshedAt: number; position?: ReadingPosition };
@@ -141,23 +148,55 @@ export function rememberTranscript(stream: CliStream, key: CliSessionKey, page: 
 }
 
 export async function readDirectory(scope: string): Promise<StoredDirectory | undefined> {
-  const raw = await readLocalCache<{ devices?: unknown[]; sessions?: unknown[]; savedAt?: unknown }>(scope, DIRECTORY_CACHE_KEY, true);
+  const raw = await readLocalCache<{ devices?: unknown[]; sessions?: unknown[]; workbench?: unknown[]; teams?: unknown[]; savedAt?: unknown }>(scope, DIRECTORY_CACHE_KEY, true);
   if (!raw || !Array.isArray(raw.devices) || !Array.isArray(raw.sessions) || localCacheScope() !== scope) return;
   const devices = raw.devices.map(parseCliDeviceView).filter((row): row is CliDeviceView => row !== null);
   const sessions = raw.sessions.map(parseCliSessionView).filter((row): row is CliSessionView => row !== null);
   if (!devices.length && !sessions.length) return;
-  return { devices, sessions, savedAt: typeof raw.savedAt === "number" ? raw.savedAt : 0 };
+  const workbench = Array.isArray(raw.workbench) ? parseWorkbenchRows(raw.workbench) : undefined;
+  const teams = Array.isArray(raw.teams) ? parseTeamRuns(raw.teams) : undefined;
+  return {
+    devices,
+    sessions,
+    ...(workbench ? { workbench } : {}),
+    ...(teams ? { teams } : {}),
+    savedAt: typeof raw.savedAt === "number" ? raw.savedAt : 0,
+  };
 }
 
-export function persistDirectory(scope: string | undefined, devices: readonly CliDeviceView[], sessions: readonly CliSessionView[]) {
+export function persistDirectory(
+  scope: string | undefined,
+  devices: readonly CliDeviceView[],
+  sessions: readonly CliSessionView[],
+  workbench?: readonly CliWorkbenchSession[],
+  teams?: readonly CliTeamRunView[],
+) {
   if (!scope || scope !== localCacheScope()) return;
-  queueLocalCache(scope, DIRECTORY_CACHE_KEY, { devices: [...devices], sessions: [...sessions], savedAt: Date.now() });
+  queueLocalCache(scope, DIRECTORY_CACHE_KEY, {
+    devices: [...devices],
+    sessions: [...sessions],
+    ...(workbench ? { workbench: [...workbench] } : {}),
+    ...(teams ? { teams: [...teams] } : {}),
+    savedAt: Date.now(),
+  });
 }
 
 /** Best-effort immediate handoff of the cached directory snapshot when hiding/leaving the page. */
-export function flushDirectoryCache(scope: string | undefined, devices: readonly CliDeviceView[], sessions: readonly CliSessionView[]) {
+export function flushDirectoryCache(
+  scope: string | undefined,
+  devices: readonly CliDeviceView[],
+  sessions: readonly CliSessionView[],
+  workbench?: readonly CliWorkbenchSession[],
+  teams?: readonly CliTeamRunView[],
+) {
   if (!scope || scope !== localCacheScope()) return;
-  queueLocalCache(scope, DIRECTORY_CACHE_KEY, { devices: [...devices], sessions: [...sessions], savedAt: Date.now() });
+  queueLocalCache(scope, DIRECTORY_CACHE_KEY, {
+    devices: [...devices],
+    sessions: [...sessions],
+    ...(workbench ? { workbench: [...workbench] } : {}),
+    ...(teams ? { teams: [...teams] } : {}),
+    savedAt: Date.now(),
+  });
   flushLocalCache(scope, DIRECTORY_CACHE_KEY);
 }
 
