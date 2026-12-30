@@ -5,6 +5,23 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 const args = process.argv.slice(2);
+if (args.includes("--help")) {
+  process.stdout.write(
+    process.env.PI_FIXTURE_UPSTREAM
+      ? "Options:\n  --mode <mode>\n  --session <path>\n  --no-session\n"
+      : "Options:\n  --mode <mode>\n  --session <path>\n  --session-id <id>\n  --approve\n  --no-session\n",
+  );
+  process.exit(0);
+}
+if (process.env.PI_FIXTURE_FAIL_STDERR) {
+  process.stderr.write(process.env.PI_FIXTURE_FAIL_STDERR + "\n");
+  process.exit(1);
+}
+if (process.env.PI_FIXTURE_UPSTREAM && (args.includes("--session-id") || args.includes("--approve"))) {
+  const bad = args.includes("--session-id") ? "--session-id" : "--approve";
+  process.stderr.write(`Error: Unknown option: ${bad}\n`);
+  process.exit(1);
+}
 const flag = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
 const out = obj => process.stdout.write(JSON.stringify(obj) + "\r\n");
 const dir = process.env.PI_CODING_AGENT_DIR;
