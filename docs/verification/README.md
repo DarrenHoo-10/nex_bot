@@ -2,6 +2,7 @@
 
 - [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)
 
+- [Rust Core 四项异常修复与 GCP 台湾云端独立上线验收（2026-12-30）](core-rust-gcp-tw-20261230.md)
 - [0.9.120 全量四端与双 Core 发布验收 · 侧栏未读与预览优化、nex todo 写命令与 Rust 队列/权限修复（2026-12-29）](release-09120-20261229.md)
 - [Rust Core 共享单 PG 库、全局共享连接池、热激活持久化与 team_snapshot 修复部署验收（2026-12-29）](core-rust-shared-pg-20261229.md)
 - [Rust Core 统一 Edge 透明透传网关、多 wid W 与无感切流部署验收（2026-12-29）](core-rust-unified-edge-20261229.md)
