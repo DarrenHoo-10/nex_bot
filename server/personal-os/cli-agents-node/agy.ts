@@ -17,6 +17,7 @@ import {
 } from "./team-cli.ts";
 import { execCli } from "../../procs.ts";
 import { AgyAcp, AgyAcpError } from "./agy-acp.ts";
+import type { AgyRotateConfig } from "./agy-rotate.ts";
 import { ElicitationAnswerError, elicitationContent, elicitationFields, elicitationQuestions } from "./agy-elicitation.ts";
 import {
   agyArray, agyDesktopWriters, agyJson, agyLastStep, agyModelId, agyProxyEnvironment, agyRecord, agyString, agyTranscript, agyWriters, deleteAgyConversation, isAgyId, scanAgyHistory, setAgyArchived,
@@ -75,6 +76,8 @@ interface AgyOptions {
   teamConfig?: () => CliTeamDeviceConfig;
   isWorker?: (sessionId: string) => boolean;
   teamEnv?: (sessionId: string, isWorker?: boolean) => Promise<Record<string, string>>;
+  /** Optional device-local agy-rotate integration. The gateway credentials stay outside NexBot. */
+  agyRotate?: AgyRotateConfig;
   onTeamBound?: (pendingId: string, realId: string) => void;
   onStreamChunk?: (id: string, info: { model?: string; text: string; turnStartedAt?: number }) => void;
   onStreamDone?: (id: string, info: { model?: string }) => void;
@@ -138,20 +141,20 @@ interface Request {
   announced: boolean;
 }
 
-function safeError(error: unknown): string {
+function safeError(error: unknown, agyRotate = false): string {
   const message = error instanceof Error ? error.message : "";
   if ((error instanceof AgyAcpError && error.rpcCode === -32000 && /auth/i.test(message)) || /sign.?in|authenticat|logged in|invalid_grant|oauth/i.test(message)) {
-    return "请先在该电脑运行 agy 登录 Google";
+    return agyRotate ? "agy-rotate 网关鉴权或账号池不可用" : "请先在该电脑运行 agy 登录 Google";
   }
   // Service errors sometimes embed URLs with sign-in or request tokens.
   if (/https?:\/\/|token=|authorization:/i.test(message)) return "Antigravity CLI 请求失败";
   return clipUnits(message.replace(/\s+/g, " ").trim(), CLI_LIMITS.turnError) || "Antigravity CLI 请求失败";
 }
 
-function operationError(error: unknown): AgyError {
+function operationError(error: unknown, agyRotate = false): AgyError {
   if (error instanceof AgyError) return error;
   if (error instanceof AgyAcpError && error.rpcCode === -32002) return new AgyError("not_found", "Antigravity CLI 找不到原会话");
-  return new AgyError("invalid", safeError(error));
+  return new AgyError("invalid", safeError(error, agyRotate));
 }
 
 function agyModelSlug(value: string): string {
@@ -192,6 +195,27 @@ export function modelsFromOutput(output: string, configured: string, configuredE
   }
   if (isCliEffort("agy", configuredEffort)) currentEffort = configuredEffort;
   return { models: rows, ...(current ? { current } : {}), ...(currentEffort ? { currentEffort } : {}) };
+}
+
+/** AGY ACP exposes the same model picker as `agy models`, while accepting the
+ * cloud endpoint flag. This is the model discovery path used by agy-rotate. */
+export function modelsFromAcpOptions(response: AgyRecord, configured: string, configuredEffort: string): CliModelCatalog {
+  const modelOption = agyArray(response.configOptions).map(agyRecord).find((option) => option.id === "model" && option.type === "select");
+  const configuredValue = configured.trim() || agyString(modelOption?.currentValue);
+  const lines: string[] = [];
+  const visit = (entries: unknown) => {
+    for (const entry of agyArray(entries)) {
+      const row = agyRecord(entry);
+      const value = agyString(row.value).trim();
+      if (value) {
+        const label = agyString(row.name).trim() || value;
+        lines.push(`${value.replace(/[\t\r\n]/g, " ")}\t${label.replace(/[\t\r\n]/g, " ")}`);
+      }
+      visit(row.options);
+    }
+  };
+  visit(modelOption?.options);
+  return modelsFromOutput(lines.join("\n"), configuredValue, configuredEffort);
 }
 
 function parseCachedModelCatalog(raw: unknown): CliModelCatalog | null {
@@ -697,13 +721,14 @@ export class AgyRuntime {
 
   async models(target?: string | AgyAccountTarget, deadlineAt?: number): Promise<CliModelCatalog> {
     if (!this.enabled) return { models: [] };
+    if (this.options.agyRotate?.error) throw new AgyError("invalid", `agy-rotate 配置无效：${this.options.agyRotate.error}`);
     const resolved = this.normalizeTarget(target);
     const key = resolved.dir;
     const isolated = this.isIsolatedTarget(key, resolved);
     const normKey = normalizeFsKey(key, this.options.platform);
     const cacheKey = isolated
       ? (resolved.accountId ? `acc:${resolved.accountId}:${normKey}` : `iso:${normKey}`)
-      : normKey;
+      : this.rotateUsesGateway(key, isolated) ? `agy-rotate:${this.options.agyRotate?.mode}:${normKey}` : normKey;
     let tokenKey: string | undefined;
     let verifiedDir: AgyVerifiedDirIdentity | undefined;
     if (isolated) {
@@ -895,6 +920,7 @@ export class AgyRuntime {
 
   private async readModels(dir: string, isolated: boolean, accountId: string | undefined, deadlineAt?: number): Promise<CliModelCatalog> {
     const fail = () => new AgyError("invalid", "无法读取 Antigravity 模型。请检查此电脑的 agy 登录状态");
+    if (this.rotateUsesGateway(dir, isolated)) return this.readModelsViaAcp(dir, deadlineAt, fail);
     const hasExternalDeadline = deadlineAt !== undefined;
     const effectiveDeadline = deadlineAt ?? (Date.now() + AGY_MODELS_TIMEOUT_MS);
     const budgetForAttempt = (attempt: number): number | null => {
@@ -940,6 +966,38 @@ export class AgyRuntime {
     return run(["models"], env, 0);
   }
 
+  private async readModelsViaAcp(
+    dir: string,
+    deadlineAt: number | undefined,
+    fail: () => AgyError,
+  ): Promise<CliModelCatalog> {
+    const budget = remainingTimeoutMs(deadlineAt, AGY_MODELS_TIMEOUT_MS);
+    if (budget === null) throw fail();
+    const executable = await this.options.executable();
+    const [settings, proxy] = await Promise.all([agyJson(path.join(dir, "settings.json")), this.proxyEnvironment()]);
+    const acp = new AgyAcp(
+      executable,
+      dir,
+      this.isolatedBaseEnv(dir, { ...proxy, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, false),
+      () => {},
+      () => {},
+      this.profileArgs(dir, false),
+      this.options.agyRotate?.mode === "endpoint" ? this.options.agyRotate.endpoint : undefined,
+    );
+    try {
+      await acp.initialize();
+      const session = await acp.request("session/new", { cwd: dir, mcpServers: [] }, budget);
+      const catalog = modelsFromAcpOptions(session, agyString(settings.model), agyString(settings.effort));
+      if (!catalog.models.length) throw fail();
+      return catalog;
+    } catch (error) {
+      if (error instanceof AgyError) throw error;
+      throw fail();
+    } finally {
+      await acp.close().catch(() => {});
+    }
+  }
+
   async start(cwd: string, settings: CliLaunchOptions, team?: CliTeamStartMeta, target?: string | AgyAccountTarget): Promise<string> {
     const resolved = this.normalizeTarget(target);
     const session = this.session("", cwd, settings, resolved.dir, Boolean(team), resolved.builtIn, resolved.accountId);
@@ -972,7 +1030,7 @@ export class AgyRuntime {
           : settings;
         await this.configure(known, acp, effectiveSettings);
       } catch (error) {
-        throw operationError(error);
+        throw operationError(error, this.options.agyRotate?.mode !== "off");
       } finally {
         this.armIdle(known);
         this.options.changed();
@@ -1113,6 +1171,17 @@ export class AgyRuntime {
     return this.isIsolatedDir(dir);
   }
 
+  /** Rotation is deliberately limited to NexBot's default CLI profile. */
+  private rotateUsesGateway(dir: string, isolated: boolean): boolean {
+    const mode = this.options.agyRotate?.mode;
+    return mode !== undefined && mode !== "off" && !isolated && dir !== this.options.desktopDir;
+  }
+
+  private rotateEnvForTarget(dir: string, isolated: boolean): Record<string, string> {
+    if (this.options.agyRotate?.mode !== "shim") return {};
+    return isolated || dir === this.options.desktopDir ? { AGY_ROTATE_BYPASS: "1" } : {};
+  }
+
   private isolatedBaseEnv(dir: string, overrides: Record<string, string | undefined>, isolated?: boolean): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...this.options.env };
     if (isolated ?? this.isIsolatedDir(dir)) {
@@ -1121,6 +1190,18 @@ export class AgyRuntime {
     const cleanOverrides: Record<string, string> = {};
     for (const [k, v] of Object.entries(overrides)) {
       if (v !== undefined) cleanOverrides[k] = v;
+    }
+    const isTargetIsolated = isolated ?? this.isIsolatedDir(dir);
+    Object.assign(cleanOverrides, this.rotateEnvForTarget(dir, isTargetIsolated));
+    if (this.options.agyRotate?.mode && this.options.agyRotate.mode !== "off") {
+      const noProxy = new Set<string>(["localhost", "127.0.0.1", "::1"]);
+      for (const [key, value] of Object.entries({ ...env, ...cleanOverrides })) {
+        if (key.toLowerCase() !== "no_proxy" || !value) continue;
+        for (const entry of value.split(",")) if (entry.trim()) noProxy.add(entry.trim());
+      }
+      const value = [...noProxy].join(",");
+      cleanOverrides.NO_PROXY = value;
+      cleanOverrides.no_proxy = value;
     }
     assignEnvVars(env, cleanOverrides, this.options.platform);
     return env;
@@ -1203,8 +1284,14 @@ export class AgyRuntime {
       // The first command notification may share a read with the session/new reply.
       let initialCommands: AgyRecord | undefined;
       let acp: AgyAcp;
+      const rotateEndpoint = this.options.agyRotate?.mode === "endpoint" && !isolated && launchDir !== this.options.desktopDir
+        ? this.options.agyRotate.endpoint
+        : undefined;
+      const rotateSessionEnv = this.options.agyRotate?.mode === "shim" && !isolated && launchDir !== this.options.desktopDir
+        ? { AGY_ROTATE_SESSION_ID: `nexbot-${pendingId}` }
+        : {};
       try {
-        const acpEnv = this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...teamEnv }, isolated);
+        const acpEnv = this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...teamEnv, ...rotateSessionEnv }, isolated);
         const args = this.profileArgs(launchDir, isolated);
         const onInbound = (method: string, params: AgyRecord, request: string | number | undefined) => {
           if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
@@ -1216,13 +1303,13 @@ export class AgyRuntime {
         acp = proxyClient
           ? await AgyAcp.spawnProxied(
               proxyClient,
-              { executable, cwd: session.cwd, env: acpEnv, profileArgs: args, metadata: this.proxyMetadataFor(session) },
+              { executable, cwd: session.cwd, env: acpEnv, profileArgs: args, cloudCodeEndpoint: rotateEndpoint, metadata: this.proxyMetadataFor(session) },
               onInbound,
               onDisc,
             )
-          : new AgyAcp(executable, session.cwd, acpEnv, onInbound, onDisc, args);
+          : new AgyAcp(executable, session.cwd, acpEnv, onInbound, onDisc, args, rotateEndpoint);
       } catch (error) {
-        throw operationError(error);
+        throw operationError(error, this.options.agyRotate?.mode !== "off");
       }
       this.processes.add(acp);
       session.acp = acp;
@@ -1265,7 +1352,7 @@ export class AgyRuntime {
         return acp;
       } catch (error) {
         await this.retire(session);
-        throw operationError(error);
+        throw operationError(error, this.options.agyRotate?.mode !== "off");
       }
     });
   }

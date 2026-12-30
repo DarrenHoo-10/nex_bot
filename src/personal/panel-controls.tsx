@@ -11,7 +11,7 @@ export function Confirm({ title, detail, onClose, onConfirm }: { title: string; 
   return <><h2>{title}</h2><p>{detail}</p><div className="actions"><button className="danger" onClick={() => void onConfirm()}>确认</button><button autoFocus onClick={onClose}>取消</button></div></>;
 }
 
-export type SettingsCategory = "general" | "account" | "model" | "library" | "secrets" | "connectors" | "devices" | "team" | "stats" | "about";
+export type SettingsCategory = "general" | "account" | "model" | "library" | "secrets" | "connectors" | "devices" | "agyRotate" | "team" | "stats" | "about";
 export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   general: "通用",
   account: "账号与登录设备",
@@ -20,6 +20,7 @@ export const SETTINGS_CATEGORY_LABELS: Record<SettingsCategory, string> = {
   secrets: "密钥",
   connectors: "连接器",
   devices: "设备",
+  agyRotate: "AGY 账号池",
   team: "协作",
   stats: "用量统计",
   about: "关于",

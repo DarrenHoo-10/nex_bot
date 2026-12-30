@@ -516,6 +516,11 @@ describe("parseCliAgentsCapability", () => {
   it("dedupes engines", () => {
     expect(parseCliAgentsCapability({ ...capability, engines: ["claude", "claude"] })?.engines).toEqual(["claude"]);
   });
+  it("carries the device-local agy-rotate status without requiring it from older executors", () => {
+    expect(parseCliAgentsCapability({ ...capability, agyRotate: { mode: "shim", configured: true } })?.agyRotate).toEqual({ mode: "shim", configured: true });
+    expect(parseCliAgentsCapability(capability)).not.toHaveProperty("agyRotate");
+    expect(parseCliAgentsCapability({ ...capability, agyRotate: { mode: "public", configured: true } })).toBeNull();
+  });
   it("carries the engines that can fork, and stays valid without them (older executors)", () => {
     expect(parseCliAgentsCapability(capability)).not.toHaveProperty("forkEngines");
     expect(parseCliAgentsCapability({ ...capability, forkEngines: ["claude", "claude", "codex"] })?.forkEngines).toEqual(["claude", "codex"]);

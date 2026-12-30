@@ -538,6 +538,7 @@ export function AgentDesktop() {
     const target = params.get("settings");
     if (target === "feishu") return "connectors";
     if (target === "team") return "team";
+    if (target === "agy" || target === "agy-rotate") return "agyRotate";
     if (target === "stats") return "stats";
     if (target === "account") return "account";
     return "general";

@@ -36,3 +36,38 @@ When the OpenMausBot server and browser are on different computers, Google's fin
 Antigravity uses the same OpenMausBot approval cards as other ACP engines. Connected apps, custom MCP servers, the browser, computers, and teammate tools are mounted only for the active session; OpenMausBot no longer edits the user's global Gemini MCP configuration.
 
 The normal mode asks before protected actions. Full access maps to Antigravity's native `yolo` mode, but native questions still wait for a person instead of being guessed automatically.
+
+## NexAgent and agy-rotate
+
+NexAgent can route its community `agy acp` sessions through a device-local `agy-rotate` agent. Install and authorize `agy-rotate client` on the computer that runs NexAgent. Keep the public gateway URL and machine token in the `agy-rotate` client configuration. NexBot never receives the administrator password, bootstrap token or machine token.
+
+For a remote VPS gateway, register the NexBot computer with the gateway and install the shim using the `agy-rotate` client. The one-time registration token is created in the gateway administrator page.
+
+```sh
+printf '%s' '<bootstrap-token>' | agy-rotate client install \
+  --server https://gateway.example.test --token-stdin --name '<device-name>'
+```
+
+For an already running local agent, set these variables before starting the NexBot device process:
+
+```sh
+NEXBOT_AGY_ROTATE_MODE=endpoint
+NEXBOT_AGY_ROTATE_ENDPOINT=http://127.0.0.1:<agent-port>
+```
+
+Use `NEXBOT_AGY_ROTATE_MODE=shim` with the absolute shim path. NexBot requires the path so a desktop app or collaboration worker cannot silently resolve the ordinary `agy` binary and bypass the rotation gateway.
+
+```sh
+NEXBOT_AGY_ROTATE_MODE=shim
+NEXBOT_AGY_ROTATE_SHIM="$HOME/.local/bin/agy"
+```
+
+The endpoint or shim is applied only to NexBot's default CLI profile. NexBot's isolated AGY accounts and Antigravity desktop sessions continue to use their own local profile, which prevents a gateway account pool from crossing the local account boundary. In rotation mode the account list reports that account and quota ownership belongs to `agy-rotate`.
+
+The account pool, quota threshold, session affinity, 401/429 cooling and account rotation remain owned by `agy-rotate`. NexBot keeps ACP sessions, permissions, tool calls, transcripts, model discovery through ACP and resume handling. A shim-backed session gets a stable rotation session ID across idle restarts. The managed official ACP provider does not use this setting.
+
+`agy-rotate` still requires an installed AGY CLI. Its own client authorization and the AGY CLI's local bootstrap login are separate. The VPS machine token stays in `~/.config/agy-rotate-client/`.
+
+The NexBot **AGY 账号池** settings page supports both deployment layouts. With a **VPS account pool**, keep the accounts on the gateway and register each NexBot computer with a one-time machine token. With a **local account pool**, run `agy-rotate setup`, deploy the local services, add accounts in the local dashboard, and install the local shim. In both layouts NexBot talks to the local shim or loopback agent. The VPS client then makes the outbound HTTPS connection to the gateway.
+
+If the NexBot computer is online but does not have AGY installed, the settings page can install the AGY CLI through the existing device harness installer after the user presses **自动安装 AGY CLI**. Registering an `agy-rotate` client still requires the one-time token from the gateway page. NexBot shows the command and keeps the token only in the current page memory, so it is never silently stored or sent to Core.

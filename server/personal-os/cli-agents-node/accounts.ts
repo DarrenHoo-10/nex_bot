@@ -238,6 +238,8 @@ export interface AccountManagerOptions {
   env?: NodeJS.ProcessEnv;
   /** Explicit default directory for built-in Antigravity account (e.g. bridge `options.agyDir`). */
   defaultAgyDir?: string;
+  /** When enabled, AGY account selection and quota are owned by agy-rotate. */
+  agyRotate?: boolean;
   /** Additional Antigravity directories reserved against non-built-in accounts (e.g. desktop dir). */
   reservedAgyDirs?: readonly string[];
   findCli: (engine: CliEngine) => Promise<string | null>;
@@ -1362,6 +1364,9 @@ export class CliAccountManager {
     const engine = resolved.row.engine as CliAccountEngine;
     const checkDir = resolved.agyGeminiDir ?? resolved.effectiveDir;
     const probedAt = Date.now();
+    if (engine === "agy" && this.options.agyRotate) {
+      return commitRuntime({ status: "unknown", statusDetail: "账号和额度由 agy-rotate 账号池管理", probedAt });
+    }
     if (resolved.row.api) {
       const secret = this.apiSecret(resolved);
       if (!secret) return commitRuntime({ status: "conflict", statusDetail: "密钥不在这台电脑上，请重新填写", probedAt });

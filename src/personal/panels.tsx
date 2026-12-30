@@ -3,7 +3,7 @@ import { lazy, Suspense, useEffect, useId, useRef, useState, type ReactNode } fr
 import { Switch } from "./ui";
 import { AccountControls, AccountDeletion, useAccount } from "./auth";
 import { AccountMethods } from "./AccountMethods";
-import { BarChart3, BookOpen, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, SlidersHorizontal, Smartphone, UserRound } from "lucide-react";
+import { BarChart3, BookOpen, ChevronRight, Cpu, Globe, Info, KeyRound, Laptop, Lock, Network, Plug, SlidersHorizontal, Smartphone, UserRound, UsersRound } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
 import { api, desktop, type State } from "./api";
 import { Devices } from "./DevicesPanel";
@@ -20,6 +20,7 @@ import { disableNotifications, enableNotifications, notificationsEnabled, notifi
 
 const TeamSettings = lazy(() => import("./cli-agents/TeamSettings").then(module => ({ default: module.TeamSettings })));
 const StatsDashboard = lazy(() => import("./cli-agents/StatsDashboard").then(module => ({ default: module.StatsDashboard })));
+const AgyRotateSettings = lazy(() => import("./AgyRotateSettings").then(module => ({ default: module.AgyRotateSettings })));
 
 const THEME_OPTIONS = [
   { value: "system", label: "跟随系统" },
@@ -44,7 +45,9 @@ function deviceIcon(name: string) {
 export function SettingsPage({ state, openMemories, run, category, onCategory, mobileDetail = true, hideStatsNav = false, statsFocusDate, statsFocusNonce, secretFocusItemId, secretFocusNonce, theme, onTheme, refresh, setDialog, closeDialog }: { state: State; openMemories: (id?: string) => void; run: (fn: () => Promise<unknown>) => Promise<void>; category: SettingsCategory; onCategory: (category: SettingsCategory) => void; mobileDetail?: boolean; hideStatsNav?: boolean; statsFocusDate?: string | null; statsFocusNonce?: number; secretFocusItemId?: string | null; secretFocusNonce?: number; theme?: ThemePreference; onTheme?: (next: ThemePreference, origin?: { x: number; y: number }) => void; refresh: () => Promise<void>; setDialog: (node: ReactNode) => void; closeDialog: () => void }) {
   const sectionId = useId();
   const [visitedTeam, setVisitedTeam] = useState(false);
+  const [visitedAgyRotate, setVisitedAgyRotate] = useState(false);
   useEffect(() => { if (category === "team") setVisitedTeam(true); }, [category]);
+  useEffect(() => { if (category === "agyRotate") setVisitedAgyRotate(true); }, [category]);
   const pageRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (pageRef.current) pageRef.current.scrollTop = 0;
@@ -57,6 +60,7 @@ export function SettingsPage({ state, openMemories, run, category, onCategory, m
     { id: "secrets", label: SETTINGS_CATEGORY_LABELS.secrets, icon: Lock },
     { id: "connectors", label: SETTINGS_CATEGORY_LABELS.connectors, icon: Plug },
     { id: "devices", label: SETTINGS_CATEGORY_LABELS.devices, icon: Cpu },
+    { id: "agyRotate", label: SETTINGS_CATEGORY_LABELS.agyRotate, icon: UsersRound },
     { id: "team", label: SETTINGS_CATEGORY_LABELS.team, icon: Network },
     { id: "stats", label: SETTINGS_CATEGORY_LABELS.stats, icon: BarChart3 },
     { id: "about", label: SETTINGS_CATEGORY_LABELS.about, icon: Info },
@@ -98,6 +102,9 @@ export function SettingsPage({ state, openMemories, run, category, onCategory, m
         </section>
         <section id={`${sectionId}-devices`} hidden={category !== "devices"} aria-label="设备" className="preferences-panel">
           <Devices state={state} run={run} setDialog={setDialog} closeDialog={closeDialog} active={category === "devices"}/>
+        </section>
+        <section id={`${sectionId}-agyRotate`} hidden={category !== "agyRotate"} aria-label="AGY 账号池" className="preferences-panel">
+          {(visitedAgyRotate || category === "agyRotate") && <Suspense fallback={null}><AgyRotateSettings active={category === "agyRotate"} onOpenTeam={() => onCategory("team")}/></Suspense>}
         </section>
         <section id={`${sectionId}-team`} hidden={category !== "team"} aria-label="协作" className="preferences-panel">
           {(visitedTeam || category === "team") && <Suspense fallback={null}><TeamSettings active={category === "team"}/></Suspense>}

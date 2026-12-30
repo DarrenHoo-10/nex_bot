@@ -945,6 +945,12 @@ export interface CliAgentsCapability {
   version: 1;
   engines: CliEngine[];
   terminal: { name: "herdr-core"; version: string; ready: boolean; error?: string };
+  /** Device-local agy-rotate status. Credentials and endpoint values are never sent. */
+  agyRotate?: {
+    mode: "off" | "endpoint" | "shim";
+    configured: boolean;
+    error?: string;
+  };
   /** The CLI is installed but lacks the AGY version required for ACP. */
   agyNeedsUpdate?: boolean;
   /** engines whose `start` honours `forkFrom`; absent on executors that predate
@@ -2205,7 +2211,17 @@ function capability(value: unknown): CliAgentsCapability {
     }
   }
   const agyNeedsUpdate = optBool(o, "agyNeedsUpdate");
-  return { version: 1, engines, terminal, ...(o.turnLedger === 1 ? { turnLedger: 1 } : {}), ...(forkEngines ? { forkEngines } : {}), ...(features ? { features } : {}), ...(agyNeedsUpdate ? { agyNeedsUpdate } : {}) };
+  let agyRotate: CliAgentsCapability["agyRotate"] | undefined;
+  if (present(o, "agyRotate")) {
+    const rotate = rec(o.agyRotate);
+    const mode = oneOf(rotate.mode, ["off", "endpoint", "shim"] as const);
+    agyRotate = pick({
+      mode,
+      configured: bool(rotate.configured),
+      error: optStr(rotate, "error", CLI_LIMITS.message),
+    });
+  }
+  return { version: 1, engines, terminal, ...(o.turnLedger === 1 ? { turnLedger: 1 } : {}), ...(agyRotate ? { agyRotate } : {}), ...(forkEngines ? { forkEngines } : {}), ...(features ? { features } : {}), ...(agyNeedsUpdate ? { agyNeedsUpdate } : {}) };
 }
 
 function deviceView(value: unknown): CliDeviceView {

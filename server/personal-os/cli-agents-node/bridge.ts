@@ -82,6 +82,7 @@ import {
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { killCliTree, spawnCli } from "../../procs.ts";
 import { AgyError, AgyRuntime, type AgyAccountTarget } from "./agy.ts";
+import { agyRotateConfigFromEnv, type AgyRotateConfig } from "./agy-rotate.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
 import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
 import { CodexDesktopQueue } from "./codex-desktop-queue.ts";
@@ -786,12 +787,14 @@ export class CliAgentBridge {
   private readonly runtimeLaunchByPid = new Map<string, { launchId: string; scopeKey: string; address: string }>();
   private readonly storeCloseWaiters: Array<() => void> = [];
   private readonly accounts: CliAccountManager;
+  private readonly agyRotate: AgyRotateConfig;
   private accountProbeTimer: NodeJS.Timeout | null = null;
   private readonly accountAuth: CliAccountAuth;
   private readonly drivers: Map<CliEngine, HarnessDriver>;
 
   constructor(private readonly options: CliAgentBridgeOptions) {
     this.platform = options.platform ?? process.platform;
+    this.agyRotate = agyRotateConfigFromEnv(options.env ?? process.env, this.platform);
     this.injectedStdioProxy = options.stdioProxy instanceof StdioProxyClient ? options.stdioProxy : null;
     this.stdioProxyEnabled = this.injectedStdioProxy !== null
       || options.stdioProxy === true
@@ -843,6 +846,7 @@ export class CliAgentBridge {
       defaultAgyDir: agyDir,
       reservedAgyDirs,
       findCli: (engine) => this.findCli(engine),
+      agyRotate: this.agyRotate.mode !== "off",
       systemProxy: accountProxy,
       onChanged: (accounts) => {
         this.sendJson({ type: "cli.accounts", accounts });
@@ -906,6 +910,7 @@ export class CliAgentBridge {
       writers: options.agyWriters,
       env: options.agyDir ? { ...(options.env ?? process.env), ANTIGRAVITY_CLI_CONFIG_DIR: agyDir } : options.env ?? process.env,
       executable: () => this.cliPath("agy"),
+      agyRotate: this.agyRotate,
       origin: () => this.scope.origin,
       changed: () => this.discovery.reapply({ flush: true }),
       emit: (message) => this.emitRequestMessage(message),
@@ -1523,6 +1528,11 @@ export class CliAgentBridge {
       forkEngines: this.engines.map((entry) => entry.engine).filter((engine) => harnessFor(engine)?.features.fork === true),
       // Windows has no login shell whose aliases could be read.
       features: CLI_FEATURES.filter((feature) => feature !== "accountShell" || this.platform !== "win32"),
+      agyRotate: {
+        mode: this.agyRotate.mode,
+        configured: this.agyRotate.mode !== "off" && !this.agyRotate.error,
+        ...(this.agyRotate.error ? { error: this.agyRotate.error } : {}),
+      },
       ...(this.agyNeedsUpdate ? { agyNeedsUpdate: true } : {}),
       terminal: {
         name: "herdr-core",
@@ -7327,6 +7337,9 @@ export class CliAgentBridge {
 
   /** The installed CLI, or null. No retry and no cache reset: callers that can live without it use this. */
   private async findCli(engine: CliEngine): Promise<string | null> {
+    if (engine === "agy" && this.agyRotate.mode === "shim" && this.agyRotate.shimPath) {
+      return this.agyRotate.shimPath;
+    }
     const find = this.options.resolveCli ?? ((name: CliEngine) => resolveCli(name, { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}) }));
     try {
       return await find(engine);
@@ -7336,6 +7349,9 @@ export class CliAgentBridge {
   }
 
   private async cliPath(engine: CliEngine): Promise<string> {
+    if (engine === "agy" && this.agyRotate.mode === "shim" && this.agyRotate.shimPath) {
+      return this.agyRotate.shimPath;
+    }
     const find = this.options.resolveCli ?? ((name: CliEngine) => resolveCli(name, { platform: this.platform, ...(this.options.env ? { env: this.options.env } : {}) }));
     let file = await find(engine);
     if (!file && !this.options.resolveCli) {

@@ -88,4 +88,10 @@ describe("herdr-core environment", () => {
     expect(created).toHaveLength(1);
     expect("env" in created[0]).toBe(false);
   });
+
+  it("reports a valid device-local agy-rotate endpoint", async () => {
+    const bridge = make({ NEXBOT_AGY_ROTATE_ENDPOINT: "http://127.0.0.1:18121" });
+    await linked(bridge);
+    expect(bridge.capability().agyRotate).toEqual({ mode: "endpoint", configured: true });
+  });
 });

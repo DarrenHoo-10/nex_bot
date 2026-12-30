@@ -67,6 +67,7 @@ import {
 
 import { readBoard } from "./board.ts";
 import { readTimeline, timelineRange } from "./timeline.ts";
+import { agyRotateConfigFromEnv } from "../cli-agents-node/agy-rotate.ts";
 
 export interface CliRouteRequest {
   method: string;
@@ -204,6 +205,7 @@ export class CliAgentRoutes {
           };
           case "/api/cli-agents/teams": return this.teamsList(request);
           case "/api/cli-agents/team-settings": return this.teamSettings();
+          case "/api/cli-agents/agy-rotate": return this.agyRotateStatus();
           case "/api/cli-agents/dispatch-defaults": return { status: 200, body: this.dispatchDefaults.get() };
           case "/api/cli-agents/sessions/git": return await this.gitInfo(request);
           case "/api/cli-agents/file": return await this.fileView(request);
@@ -254,6 +256,7 @@ export class CliAgentRoutes {
       }
       if (teamPost) return await this.handleTeamPost(request, teamPost);
       switch (pathname) {
+        case "/api/cli-agents/agy-rotate/check": return await this.checkAgyRotate(data);
         case "/api/cli-agents/translation-settings": return { status: 200, body: this.translation.saveSettings(data) };
         case "/api/cli-agents/translate": return await this.translate(data);
         case "/api/cli-agents/start": return await this.start(request, data);
@@ -1773,6 +1776,52 @@ export class CliAgentRoutes {
     }
     return { status: 200, body: await tokendance.getActivity(identity, params, devices) };
   }
+
+  private agyRotateStatus(): CliRouteResult {
+    const config = agyRotateConfigFromEnv(process.env);
+    return {
+      status: 200,
+      body: {
+        mode: config.mode,
+        configured: config.mode !== "off" && !config.error,
+        endpoint: config.mode === "endpoint" ? config.endpoint ?? null : null,
+        shimConfigured: config.mode === "shim" && !config.error,
+        ...(config.error ? { configError: config.error } : {}),
+        runtime: "loaded",
+      },
+    };
+  }
+
+  private async checkAgyRotate(data: Record<string, unknown>): Promise<CliRouteResult> {
+    const value = typeof data.endpoint === "string" ? data.endpoint.trim() : "";
+    if (!value || value.length > 2048) return cliErrorResult("invalid");
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      return { status: 400, body: { error: "网关地址无效", code: "invalid" } };
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const loopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
+    if ((parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)) || parsed.username || parsed.password || parsed.search || parsed.hash || (parsed.pathname !== "/" && parsed.pathname !== "")) {
+      return { status: 400, body: { error: "只允许 HTTPS 网关地址，HTTP 仅限本机地址", code: "invalid" } };
+    }
+    const endpoint = parsed.origin;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8_000);
+    try {
+      const response = await fetch(`${endpoint}/healthz`, { signal: controller.signal, redirect: "error", headers: { Accept: "application/json" } });
+      await response.body?.cancel();
+      return {
+        status: 200,
+        body: { endpoint, reachable: true, healthy: response.status === 200, status: response.status },
+      };
+    } catch {
+      return { status: 200, body: { endpoint, reachable: false, healthy: false, status: null } };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 }
 
 const UNLINKED_NEX_IDENTITY_ERROR = "当前工作区尚未关联 NexorAI 账号";
@@ -1830,6 +1879,7 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/images",
   "/api/cli-agents/seen",
   "/api/cli-agents/draft",
+  "/api/cli-agents/agy-rotate/check",
 ]);
 
 const GET_ROUTES = new Set([
@@ -1850,6 +1900,7 @@ const GET_ROUTES = new Set([
   "/api/cli-agents/board",
   "/api/cli-agents/teams",
   "/api/cli-agents/team-settings",
+  "/api/cli-agents/agy-rotate",
   "/api/cli-agents/dispatch-defaults",
   "/api/cli-agents/sessions/git",
   "/api/cli-agents/notes",

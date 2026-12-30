@@ -31,6 +31,7 @@ export interface AgyProxiedSpawnOptions {
   cwd: string;
   env: NodeJS.ProcessEnv;
   profileArgs?: string[];
+  cloudCodeEndpoint?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -46,6 +47,14 @@ interface InternalProxiedInit {
   proc?: ProxiedProcess;
   initialId: number;
   capabilities: AgyRecord;
+}
+
+export function agyAcpArgs(profileArgs: readonly string[] = [], cloudCodeEndpoint?: string): string[] {
+  return [
+    "acp",
+    ...(cloudCodeEndpoint ? ["--cloud_code_endpoint", cloudCodeEndpoint] : []),
+    ...profileArgs,
+  ];
 }
 
 export class AgyAcp {
@@ -71,6 +80,7 @@ export class AgyAcp {
     private readonly inbound: Inbound,
     private readonly disconnected: () => void,
     profileArgs: string[] = [],
+    cloudCodeEndpoint?: string,
   ) {
     if (typeof executable !== "string") {
       this.proxyClient = executable.proxy;
@@ -81,7 +91,7 @@ export class AgyAcp {
       this.exited = new Promise((resolve) => { this.resolveExited = resolve; });
       return;
     }
-    this.child = spawnCli(executable, ["acp", ...profileArgs], {
+    this.child = spawnCli(executable, agyAcpArgs(profileArgs, cloudCodeEndpoint), {
       cwd, env: { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, stdio: ["pipe", "pipe", "pipe"],
     });
     this.child.stderr.resume();
@@ -114,7 +124,7 @@ export class AgyAcp {
       {
         engine: "agy",
         command: options.executable,
-        args: ["acp", ...(options.profileArgs ?? [])],
+        args: agyAcpArgs(options.profileArgs, options.cloudCodeEndpoint),
         cwd: options.cwd,
         env,
         metadata: options.metadata,
