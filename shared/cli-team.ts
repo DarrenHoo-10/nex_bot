@@ -1843,26 +1843,6 @@ function parsePendingRequest(value: unknown): CliTeamPendingRequest | undefined 
   };
 }
 
-const CLI_TEAM_STOP_KINDS: readonly CliTeamStopKind[] = ["quota", "auth", "network", "crashed", "no_report"];
-
-function parseStopReason(value: unknown): CliTeamStopReason | undefined {
-  const row = asRecord(value);
-  if (!row || typeof row.kind !== "string" || !(CLI_TEAM_STOP_KINDS as readonly string[]).includes(row.kind)) {
-    return undefined;
-  }
-  if (typeof row.text !== "string") return undefined;
-  const text = row.text.trim().slice(0, 120);
-  if (!text) return undefined;
-  const resetsAt = typeof row.resetsAt === "number" && Number.isFinite(row.resetsAt) && row.resetsAt > 0
-    ? Math.trunc(row.resetsAt)
-    : undefined;
-  return {
-    kind: row.kind as CliTeamStopKind,
-    text,
-    ...(resetsAt !== undefined ? { resetsAt } : {}),
-  };
-}
-
 export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   const row = asRecord(value);
   if (!row || typeof row.id !== "string" || typeof row.runId !== "string" || typeof row.name !== "string" || !isEngine(row.engine)) {

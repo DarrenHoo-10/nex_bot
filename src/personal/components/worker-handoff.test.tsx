@@ -586,7 +586,7 @@ describe("legacy Core fallback vs new A2A UI", () => {
         loadPreview: vi.fn(async () => ({
           brief: "任务全文",
           files: 1,
-          suggestions: [{ engine: "claude", accountId: "a1", accountName: "工作账号" }],
+          suggestions: [{ engine: "claude" as const, accountId: "a1", accountName: "工作账号" }],
         })),
         submitHandoff: vi.fn(async () => {
           throw new CliApiError("目标电脑未安装 claude", "invalid", 400, "目标电脑未安装 claude");
