@@ -790,3 +790,128 @@ async fn state_file_persists_hot_activations_merges_higher_epoch_and_removes_on_
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn startup_retries_transient_failures_skips_permanent_and_respects_deactivate() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FlakyFactory {
+        prepare_busy: Uuid,
+        prepare_busy_attempts: AtomicUsize,
+        run_occupied: Uuid,
+        run_occupied_attempts: AtomicUsize,
+        permanent_invalid: Uuid,
+        permanent_attempts: AtomicUsize,
+        deactivated_target: Uuid,
+        deactivated_attempts: AtomicUsize,
+        first_round_done: CancellationToken,
+    }
+
+    impl Factory for FlakyFactory {
+        fn prepare(
+            &self,
+            entry: config::Entry,
+            revoked: CancellationToken,
+            shutdown: CancellationToken,
+        ) -> BoxFuture<'_, Result<Application>> {
+            let wid = entry.wid;
+            Box::pin(async move {
+                if wid == self.prepare_busy {
+                    let n = self.prepare_busy_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= 2 {
+                        return Err(CoreError::Busy);
+                    }
+                } else if wid == self.permanent_invalid {
+                    self.permanent_attempts.fetch_add(1, Ordering::SeqCst);
+                    return Err(CoreError::Invalid);
+                }
+                let state = http::AppState::locked(shutdown)
+                    .with_service(entry)
+                    .with_service(revoked);
+                let router = Router::new().fallback(move || async move { format!("{wid}:ok") });
+                Ok(Application {
+                    state: Arc::new(state),
+                    router,
+                })
+            })
+        }
+
+        fn run(&self, state: Arc<http::AppState>, server: Server) -> Server {
+            let wid = state.service::<config::Entry>().unwrap().wid;
+            let run_occupied = self.run_occupied;
+            let deactivated_target = self.deactivated_target;
+            let fail_occupied = wid == run_occupied
+                && self.run_occupied_attempts.fetch_add(1, Ordering::SeqCst) == 0;
+            let fail_deactivated = if wid == deactivated_target {
+                let n = self.deactivated_attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    self.first_round_done.cancel();
+                }
+                n == 0
+            } else {
+                false
+            };
+            Box::pin(async move {
+                if fail_occupied || fail_deactivated {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "workspace lease unavailable",
+                    ));
+                }
+                server.await
+            })
+        }
+    }
+
+    let [a, b, c, d] = std::array::from_fn(|_| Uuid::new_v4());
+    let factory = Arc::new(FlakyFactory {
+        prepare_busy: a,
+        prepare_busy_attempts: AtomicUsize::new(0),
+        run_occupied: b,
+        run_occupied_attempts: AtomicUsize::new(0),
+        permanent_invalid: c,
+        permanent_attempts: AtomicUsize::new(0),
+        deactivated_target: d,
+        deactivated_attempts: AtomicUsize::new(0),
+        first_round_done: CancellationToken::new(),
+    });
+    let h = MultiWorkspaceHost::new(factory.clone(), key(1), key(2), key(3)).unwrap();
+    let entries = [a, b, c, d]
+        .into_iter()
+        .map(|wid| config::Entry { wid, epoch: 1 })
+        .collect();
+
+    let h_admin = h.clone();
+    let first_round = factory.first_round_done.clone();
+    let admin_deactivate = async move {
+        first_round.cancelled().await;
+        assert_eq!(change(&h_admin, d, 1, "deactivate").await, 200);
+    };
+    let startup = activate_startup(
+        &h,
+        entries,
+        Duration::from_millis(25),
+        Duration::from_millis(50),
+        Duration::from_secs(2),
+    );
+    tokio::join!(startup, admin_deactivate);
+
+    assert_eq!(request(&h, a).await.status(), StatusCode::OK);
+    assert_eq!(request(&h, b).await.status(), StatusCode::OK);
+    assert_eq!(
+        request(&h, c).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        request(&h, d).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(factory.prepare_busy_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(factory.run_occupied_attempts.load(Ordering::SeqCst), 2);
+    // Permanent config errors are never retried.
+    assert_eq!(factory.permanent_attempts.load(Ordering::SeqCst), 1);
+    // Admin-deactivated workspace is never resurrected by startup retries.
+    assert_eq!(factory.deactivated_attempts.load(Ordering::SeqCst), 1);
+
+    h.stop().await;
+}

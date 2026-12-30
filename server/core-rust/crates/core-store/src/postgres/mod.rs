@@ -167,15 +167,61 @@ fn number(n: u64) -> Result<i64> {
     n.try_into().map_err(|_| CoreError::Invalid)
 }
 
+/// Classification for a single `PgStore::try_activate` attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivationError {
+    /// Another live boot currently holds `control.lease` (`P7001 occupied`).
+    /// This boot has never acquired a lease and its permit is NOT revoked, so
+    /// startup callers may retry with bounded backoff until the old lease ends.
+    Occupied,
+    /// Transient database contention or timeout while claiming (`Busy`);
+    /// permit is NOT revoked and startup callers may retry.
+    Transient(CoreError),
+    /// Non-retryable activation error (`P7001 inactive`/`expired`/`stale`,
+    /// `Forbidden`, `Invalid`, or already-revoked permit).
+    Fatal(CoreError),
+}
+
+impl ActivationError {
+    pub fn core_error(self) -> CoreError {
+        match self {
+            Self::Occupied => CoreError::StaleFence,
+            Self::Transient(err) | Self::Fatal(err) => err,
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        matches!(self, Self::Occupied | Self::Transient(_))
+    }
+}
+
 // control.claim uses the same SQLSTATE for distinct lease failures. Only
 // log known literals before db_error collapses them into StaleFence.
-fn claim_error(error: sqlx::Error) -> CoreError {
-    if let Some(db) = error.as_database_error()
-        && let Some(reason) = claim_reason(db.code().as_deref(), db.message())
+fn classify_claim_error(error: sqlx::Error, log_retryable: bool) -> ActivationError {
+    let reason = error
+        .as_database_error()
+        .and_then(|db| claim_reason(db.code().as_deref(), db.message()));
+    let classified = if reason == Some("P7001 occupied") {
+        ActivationError::Occupied
+    } else {
+        match db_error(error) {
+            CoreError::Busy => ActivationError::Transient(CoreError::Busy),
+            other => ActivationError::Fatal(other),
+        }
+    };
+    if let Some(reason) = reason
+        && (!classified.retryable() || log_retryable)
     {
         eprintln!("WARN: control.claim failed ({reason})");
     }
-    db_error(error)
+    classified
+}
+
+fn classify_core_activation_error(error: CoreError) -> ActivationError {
+    match error {
+        CoreError::Busy => ActivationError::Transient(CoreError::Busy),
+        other => ActivationError::Fatal(other),
+    }
 }
 
 fn claim_reason(code: Option<&str>, message: &str) -> Option<&'static str> {
@@ -422,47 +468,107 @@ impl PgStore {
         tx.commit().await.map_err(db_error)
     }
 
+    /// Revoke local writer authority and voluntarily delete this boot's
+    /// PostgreSQL fencing lease after graceful drain completes. Returns
+    /// `Ok(true)` if this boot's lease row was deleted, or `Ok(false)` if this
+    /// store never activated a lease or was already superseded/expired.
+    pub async fn release(&self) -> Result<bool> {
+        self.revoke();
+        let Some(&epoch) = self.generation.get() else {
+            return Ok(false);
+        };
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let wid = self.permit.wid.to_string();
+        let bound: String = sqlx::query_scalar(
+            "SELECT set_config('app.wid',$1,true),set_config('lock_timeout','500ms',true),set_config('statement_timeout','1500ms',true),set_config('idle_in_transaction_session_timeout','1500ms',true),set_config('transaction_timeout','1500ms',true),set_config('jit','off',true)",
+        )
+        .bind(&wid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if bound != wid {
+            return Err(CoreError::Forbidden);
+        }
+        let released: bool = sqlx::query_scalar("SELECT control.release($1,$2,$3,$4)")
+            .bind(self.permit.cut_id)
+            .bind(number(self.permit.cut_epoch)?)
+            .bind(self.boot)
+            .bind(epoch)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(released)
+    }
+
     /// Single-flight ownership and crash recovery, once per process boot.
     pub async fn activate(&self) -> Result<()> {
+        match self.try_activate_inner(true).await {
+            Ok(()) => Ok(()),
+            Err(error) => self.checked(Err(error.core_error())),
+        }
+    }
+
+    /// Single activation attempt that preserves the distinction between a
+    /// retryable `P7001 occupied` / transient `Busy` failure (leaving the
+    /// permit unrevoked for bounded startup backoff) and a fatal failure.
+    pub async fn try_activate(&self) -> std::result::Result<(), ActivationError> {
+        self.try_activate_inner(false).await
+    }
+
+    async fn try_activate_inner(
+        &self,
+        log_retryable: bool,
+    ) -> std::result::Result<(), ActivationError> {
         if self.permit.revoked.is_cancelled() {
-            return Err(CoreError::StaleFence);
+            return Err(ActivationError::Fatal(CoreError::StaleFence));
         }
         let result = self
             .generation
             .get_or_try_init(|| async {
-                let mut tx = self.scoped(false).await?;
+                let mut tx = self
+                    .scoped(false)
+                    .await
+                    .map_err(classify_core_activation_error)?;
                 let epoch: i64 = sqlx::query_scalar("SELECT control.claim($1,$2,$3)")
                     .bind(self.permit.cut_id)
-                    .bind(number(self.permit.cut_epoch)?)
+                    .bind(number(self.permit.cut_epoch).map_err(ActivationError::Fatal)?)
                     .bind(self.boot)
                     .fetch_one(&mut *tx)
                     .await
-                    .map_err(claim_error)?;
+                    .map_err(|error| classify_claim_error(error, log_retryable))?;
                 if !self.edge {
                     sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
                         .bind(self.permit.cut_id)
-                        .bind(number(self.permit.cut_epoch)?)
+                        .bind(number(self.permit.cut_epoch).map_err(ActivationError::Fatal)?)
                         .bind(self.boot)
                         .bind(epoch)
                         .execute(&mut *tx)
                         .await
-                        .map_err(db_error)?;
-                    outbox::recover(&mut tx, self.permit.wid, epoch).await?;
+                        .map_err(|error| classify_core_activation_error(db_error(error)))?;
+                    outbox::recover(&mut tx, self.permit.wid, epoch)
+                        .await
+                        .map_err(classify_core_activation_error)?;
                     sqlx::query("UPDATE app.sync_head SET boot_id=$2 WHERE wid=$1 AND boot_id<>$2")
                         .bind(self.permit.wid)
                         .bind(self.boot)
                         .execute(&mut *tx)
                         .await
-                        .map_err(db_error)?;
+                        .map_err(|error| classify_core_activation_error(db_error(error)))?;
                 }
                 if self.permit.revoked.is_cancelled() {
-                    return Err(CoreError::StaleFence);
+                    return Err(ActivationError::Fatal(CoreError::StaleFence));
                 }
-                tx.commit().await.map_err(db_error)?;
+                tx.commit()
+                    .await
+                    .map_err(|error| classify_core_activation_error(db_error(error)))?;
                 Ok(epoch)
             })
             .await;
-        self.checked(result).map(|_| ())
+        if matches!(result, Err(ActivationError::Fatal(CoreError::StaleFence))) {
+            self.revoke();
+        }
+        result.map(|_| ())
     }
 
     fn matches(&self, ctx: &WorkspaceContext, f: &WriteFence) -> Result<()> {
