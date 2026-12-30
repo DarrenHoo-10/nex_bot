@@ -1,5 +1,5 @@
 use super::super::{
-    Checkpoint, Source, Watermark,
+    Checkpoint, Source, Watermark, diag,
     progress::{
         AnomalyCode, BatchFailureRequest, BatchKind, BatchStatus, CheckpointSummary,
         ConfirmOutcome, ConfirmedBatchRecord, InFlightBatch, InitStreamRequest, ProgressError,
@@ -142,6 +142,20 @@ fn record_inflight_failure(
         None
     };
     let anomaly = anomaly_for_failure(failure);
+    diag::emit(diag::Diagnostic {
+        stage: "schedule.inflight_failure",
+        failure,
+        anomaly: Some(anomaly),
+        kind: None,
+        op: None,
+        table: None,
+        sqlstate: None,
+        detail: Some(if fatal {
+            "fatal_needs_rebuild"
+        } else {
+            "transient_retry_wait"
+        }),
+    });
     let updated = store.with_store(|s| {
         s.record_batch_failure(&BatchFailureRequest {
             workspace_key: binding.workspace_key.clone(),

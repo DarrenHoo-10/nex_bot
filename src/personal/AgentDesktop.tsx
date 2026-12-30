@@ -3819,7 +3819,9 @@ export function AgentDesktop() {
       <div className="header-actions"/>
     </header>
     {!(settingsCategory === "about" && (wide || settingsDetailOpen)) && (
-      update?.status === "ready" && updater.installUpdate
+      update?.status === "installing" && desktop
+        ? <div role="status" className="update-banner">{update.waiting ? "正在等待后台任务完成后自动更新…" : update.version ? `正在准备更新至 ${update.version}…` : "正在准备更新…"}</div>
+        : update?.status === "ready" && updater.installUpdate
         ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" disabled={installingUpdate} onClick={triggerBannerInstall}>{installingUpdate ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button></div>
         : watchingUpdateDownload && update?.status === "downloading" && desktop
           ? <div role="status" className="update-banner">{`发现更新版本 ${update.version ?? ""}，正在下载${typeof update.progress === "number" ? ` ${Math.round(update.progress * 100)}%` : "…"}`}</div>
@@ -3892,7 +3894,9 @@ export function AgentDesktop() {
         </div>
       </header>
 
-      {update?.status === "ready" && updater.installUpdate
+      {update?.status === "installing" && desktop
+        ? <div role="status" className="update-banner">{update.waiting ? "正在等待后台任务完成后自动更新…" : update.version ? `正在准备更新至 ${update.version}…` : "正在准备更新…"}</div>
+        : update?.status === "ready" && updater.installUpdate
         ? <div role="status" className="update-banner">{desktop ? `新版本 ${update.version} 已就绪` : "网页有新版本"}<button type="button" disabled={installingUpdate} onClick={triggerBannerInstall}>{installingUpdate ? "正在更新…" : desktop ? "立即更新" : "刷新页面"}</button></div>
         : watchingUpdateDownload && update?.status === "downloading" && desktop
           ? <div role="status" className="update-banner">{`发现更新版本 ${update.version ?? ""}，正在下载${typeof update.progress === "number" ? ` ${Math.round(update.progress * 100)}%` : "…"}`}</div>

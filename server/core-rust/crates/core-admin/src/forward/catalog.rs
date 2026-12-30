@@ -399,6 +399,7 @@ impl SchemaAudit {
 pub enum CatalogError {
     InvalidCatalog(&'static str),
     IncompleteCatalog,
+    Busy,
     SourceQuery,
     SchemaRejected(SchemaAudit),
 }
@@ -408,6 +409,7 @@ impl fmt::Display for CatalogError {
         match self {
             Self::InvalidCatalog(code) => write!(f, "forward catalog invalid ({code})"),
             Self::IncompleteCatalog => f.write_str("forward catalog incomplete"),
+            Self::Busy => f.write_str("forward catalog source database busy"),
             Self::SourceQuery => f.write_str("forward catalog source query failed"),
             Self::SchemaRejected(audit) => write!(
                 f,
@@ -422,8 +424,13 @@ impl fmt::Display for CatalogError {
 impl std::error::Error for CatalogError {}
 
 impl From<rusqlite::Error> for CatalogError {
-    fn from(_: rusqlite::Error) -> Self {
-        Self::SourceQuery
+    fn from(err: rusqlite::Error) -> Self {
+        match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                Self::Busy
+            }
+            _ => Self::SourceQuery,
+        }
     }
 }
 

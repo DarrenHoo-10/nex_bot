@@ -25,7 +25,7 @@ pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
         name: WORK,
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Due,
+        schedule: jobs::Schedule::LongDue,
         stop: jobs::Stop::Drain(crate::http::DRAIN_TIMEOUT),
         wake_topics: &[WORK, core_store::postgres::topics::OUTBOX],
         run: |run| {

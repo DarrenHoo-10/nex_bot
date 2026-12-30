@@ -314,8 +314,18 @@ impl PgWrite {
         let action = match op {
             Edit::Delete => {
                 deleted = Some(now);
-                sqlx::query("UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND item_id=$2 AND status='pending'")
-                    .bind(wid).bind(id).execute(self.connection()).await.map_err(db_error)?;
+                let cli_expired: Vec<bool> = sqlx::query_scalar(
+                    "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND item_id=$2 AND status='pending'
+                     RETURNING (cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%')",
+                )
+                .bind(wid)
+                .bind(id)
+                .fetch_all(self.connection())
+                .await
+                .map_err(db_error)?;
+                if cli_expired.into_iter().any(|v| v) {
+                    self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+                }
                 "delete"
             }
             Edit::Restore => {
@@ -372,8 +382,18 @@ impl PgWrite {
             return Err(error(409, CHANGED));
         }
         // Tickets are capabilities for the value shown when issued, never a replacement value.
-        sqlx::query("UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND item_id=$2 AND kind='reveal' AND status='pending'")
-            .bind(wid).bind(id).execute(self.connection()).await.map_err(db_error)?;
+        let cli_expired: Vec<bool> = sqlx::query_scalar(
+            "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND item_id=$2 AND kind='reveal' AND status='pending'
+             RETURNING (cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%')",
+        )
+        .bind(wid)
+        .bind(id)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        if cli_expired.into_iter().any(|v| v) {
+            self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
+        }
         self.audit_vault(id, action, a, now).await?;
         self.vault_item(id, false).await
     }

@@ -5,16 +5,16 @@ use jobs::{Job, Owner, Phase, Run, Schedule, Stop};
 
 macro_rules! job {
     ($name:expr,$f:ident) => {
-        job!($name, $f, Stop::Cancel, &[$name])
+        job!($name, $f, Schedule::Due, Stop::Cancel, &[$name])
     };
-    ($name:expr,$f:ident,$stop:expr) => {
-        job!($name, $f, $stop, &[$name])
+    ($name:expr,$f:ident,$schedule:expr,$stop:expr) => {
+        job!($name, $f, $schedule, $stop, &[$name])
     };
-    ($name:expr,$f:ident,$stop:expr,$topics:expr) => {
+    ($name:expr,$f:ident,$schedule:expr,$stop:expr,$topics:expr) => {
         Job {
             name: $name,
             owner: Owner::Workspace,
-            schedule: Schedule::Due,
+            schedule: $schedule,
             stop: $stop,
             wake_topics: $topics,
             run: |r| Box::pin($f(r)),
@@ -25,19 +25,26 @@ pub const JOBS: &[Job] = &[
     job!(
         SEND,
         send,
+        Schedule::LongDue,
         Stop::Drain(crate::http::DRAIN_TIMEOUT),
         &[SEND, core_store::postgres::topics::FEISHU]
     ),
-    job!(RECEIVE_JOB, inbound),
+    job!(RECEIVE_JOB, inbound, Schedule::LongDue, Stop::Cancel),
     job!(PUBLISH, publish),
     job!(
         AUTHORIZE,
         authorize,
+        Schedule::LongDue,
         Stop::Drain(crate::http::DRAIN_TIMEOUT)
     ),
     job!("feishu.maintenance", maintenance),
-    job!(PROFILE, profile, Stop::Drain(crate::http::DRAIN_TIMEOUT)),
-    job!("feishu.groups", groups),
+    job!(
+        PROFILE,
+        profile,
+        Schedule::LongDue,
+        Stop::Drain(crate::http::DRAIN_TIMEOUT)
+    ),
+    job!("feishu.groups", groups, Schedule::LongDue, Stop::Cancel),
     job!("feishu.approvals", approvals),
     Job {
         name: PRIVATE,

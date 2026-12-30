@@ -97,6 +97,11 @@ impl Job {
 /// Shared bounded concurrency limiter for background job DB ticks across one
 /// or many workspaces (`MultiWorkspaceHost`), preserving shared `PgPool`
 /// capacity for foreground HTTP requests.
+///
+/// Waiters queue cooperatively in FIFO order on the semaphore without dropping
+/// their queue position or synthesizing `CoreError::Busy`. `acquire_timeout`
+/// serves as a floor for slow-wait diagnostics (minimum 15s) rather than a
+/// hard abort timeout.
 #[derive(Clone)]
 pub struct JobConcurrency {
     permits: std::sync::Arc<tokio::sync::Semaphore>,
@@ -105,6 +110,7 @@ pub struct JobConcurrency {
 
 impl JobConcurrency {
     pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(500);
+    const MIN_SLOW_WAIT_WARN: Duration = Duration::from_secs(15);
 
     pub fn new(permits: std::sync::Arc<tokio::sync::Semaphore>) -> Self {
         Self {
@@ -260,6 +266,9 @@ async fn serve_with_jobs(
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 const LOG_INTERVAL: Duration = Duration::from_secs(30);
+/// Upper bound for deterministic per-(workspace, job) startup stagger so all
+/// background jobs do not hammer the shared pool and workflow lock at `t = 0`.
+const MAX_STARTUP_STAGGER: Duration = Duration::from_millis(1000);
 /// New work ends a long backoff early, but never adds to a busy database.
 const WAKE_RETRY: Duration = Duration::from_secs(2);
 /// Upper bound for idle workspace fallback polling on `Schedule::Due` jobs.
@@ -319,10 +328,43 @@ impl IdleBackoff {
     }
 }
 
+fn job_hash(wid: uuid::Uuid, name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in wid.as_bytes().iter().chain(name.as_bytes()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn mix_u64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn startup_stagger(wid: uuid::Uuid, name: &str, schedule: &Schedule) -> Duration {
+    let cap = match schedule {
+        Schedule::LongLived(_) => return Duration::ZERO,
+        Schedule::Every(period) => (*period).min(MAX_STARTUP_STAGGER),
+        Schedule::Due | Schedule::ExactDue | Schedule::LongDue => MAX_STARTUP_STAGGER,
+    };
+    let cap_ms = cap.as_millis().min(u128::from(u64::MAX)) as u64;
+    if cap_ms <= 1 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(job_hash(wid, name) % cap_ms)
+}
+
 struct Retry {
     delay: Duration,
     next_log: Instant,
     next_panic: Instant,
+    busy_streak: u32,
+    attempt: u64,
+    jitter_seed: Option<u64>,
 }
 impl Retry {
     fn new() -> Self {
@@ -330,8 +372,22 @@ impl Retry {
             delay: FIRST_RETRY,
             next_log: Instant::now(),
             next_panic: Instant::now(),
+            busy_streak: 0,
+            attempt: 0,
+            jitter_seed: None,
         }
     }
+    fn with_jitter(wid: uuid::Uuid, name: &str) -> Self {
+        Self {
+            jitter_seed: Some(job_hash(wid, name)),
+            ..Self::new()
+        }
+    }
+    fn reset(&mut self) {
+        self.delay = FIRST_RETRY;
+        self.busy_streak = 0;
+    }
+    #[cfg(test)]
     fn failed(&mut self, job: &Job, reason: &str) -> Duration {
         let now = Instant::now();
         let delay = self.delay;
@@ -350,6 +406,49 @@ impl Retry {
             *next = now + LOG_INTERVAL;
         }
         delay
+    }
+    /// Production retry policy: applies bounded deterministic jitter (when
+    /// configured) so contending siblings spread out instead of colliding again,
+    /// and suppresses `WARN` on a single transient `"busy"` blip that recovers
+    /// on the next retry while always logging repeated `"busy"` streaks or any
+    /// non-`"busy"` error immediately (throttled to `LOG_INTERVAL`).
+    fn record_failure(&mut self, job: &Job, reason: &str) -> (Duration, bool) {
+        let now = Instant::now();
+        let base = self.delay;
+        self.delay = (base * 2).min(MAX_RETRY);
+        self.attempt = self.attempt.wrapping_add(1);
+        let delay = if let Some(seed) = self.jitter_seed {
+            let base_ms = base.as_millis().min(u128::from(u64::MAX)) as u64;
+            let span_ms = (base_ms / 2).max(1);
+            let jitter_ms = mix_u64(seed ^ self.attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                % span_ms;
+            base.saturating_add(Duration::from_millis(jitter_ms))
+                .min(MAX_RETRY)
+        } else {
+            base
+        };
+        if reason == "busy" {
+            self.busy_streak = self.busy_streak.saturating_add(1);
+        } else {
+            self.busy_streak = 0;
+        }
+        let suppress_transient_busy = reason == "busy" && self.busy_streak == 1;
+        // A busy database must not suppress the first panic diagnostic.
+        let next = if reason == "panic" {
+            &mut self.next_panic
+        } else {
+            &mut self.next_log
+        };
+        let mut logged = false;
+        if !suppress_transient_busy && now >= *next {
+            eprintln!(
+                "WARN: job {} failed ({reason}), retry in {delay:?}",
+                job.name
+            );
+            *next = now + LOG_INTERVAL;
+            logged = true;
+        }
+        (delay, logged)
     }
 }
 
@@ -387,7 +486,16 @@ fn install_job_hook() {
 async fn supervise(state: AppState, context: WorkspaceContext, job: &'static Job) -> Result<()> {
     let store = state.store()?;
     let revoked = store.revoked();
-    let mut retry = Retry::new();
+    let stagger = startup_stagger(context.wid(), job.name, &job.schedule);
+    if !stagger.is_zero() {
+        tokio::select! {
+            biased;
+            () = revoked.cancelled() => return Err(CoreError::StaleFence),
+            () = state.shutdown.cancelled() => return Ok(()),
+            () = sleep(stagger) => {},
+        }
+    }
+    let mut retry = Retry::with_jitter(context.wid(), job.name);
     let fence = loop {
         let call = Call {
             deadline: Instant::now() + Duration::from_secs(2),
@@ -402,7 +510,7 @@ async fn supervise(state: AppState, context: WorkspaceContext, job: &'static Job
         match result {
             Ok(fence) => break fence,
             Err(error) => {
-                let delay = retry.failed(job, category(&error));
+                let (delay, _) = retry.record_failure(job, category(&error));
                 tokio::select! {
                     ()=revoked.cancelled()=>return Err(CoreError::StaleFence),
                     ()=state.shutdown.cancelled()=>return Ok(()),
@@ -418,7 +526,7 @@ async fn supervise(state: AppState, context: WorkspaceContext, job: &'static Job
             store.subscribe_topics()
         }
     });
-    run_loop(state, context, fence, job, revoked, notices).await
+    run_loop_inner(state, context, fence, job, revoked, notices, true).await
 }
 
 type Notices = tokio::sync::broadcast::Receiver<core_store::postgres::Notice>;
@@ -434,19 +542,35 @@ async fn acquire_job_permit(
     let Some(limiter) = state.optional_service::<JobConcurrency>() else {
         return Ok(None);
     };
+    // Wait cooperatively in FIFO order so contention queues cleanly instead of
+    // timing out into fake `CoreError::Busy` 250ms retry storms.
     let acquire = limiter.permits.clone().acquire_owned();
-    tokio::select! {
-        biased;
-        () = revoked.cancelled() => Err(CoreError::StaleFence),
-        () = state.shutdown.cancelled() => Ok(None),
-        result = timeout(limiter.acquire_timeout, acquire) => match result {
-            Ok(Ok(permit)) => Ok(Some(permit)),
-            Ok(Err(_)) => Err(CoreError::Busy),
-            Err(_) => Err(CoreError::Busy),
-        },
+    tokio::pin!(acquire);
+    let slow_warn = limiter.acquire_timeout.max(JobConcurrency::MIN_SLOW_WAIT_WARN);
+    let mut warned = false;
+    loop {
+        tokio::select! {
+            biased;
+            () = revoked.cancelled() => return Err(CoreError::StaleFence),
+            () = state.shutdown.cancelled() => return Ok(None),
+            result = &mut acquire => {
+                return match result {
+                    Ok(permit) => Ok(Some(permit)),
+                    Err(_) => Err(CoreError::Busy),
+                };
+            }
+            () = sleep(slow_warn), if !warned => {
+                warned = true;
+                eprintln!(
+                    "WARN: job {} waiting over {slow_warn:?} for concurrency permit",
+                    job.name
+                );
+            }
+        }
     }
 }
 
+#[cfg(test)]
 async fn run_loop(
     state: AppState,
     context: WorkspaceContext,
@@ -455,10 +579,26 @@ async fn run_loop(
     revoked: CancellationToken,
     notices: Option<Notices>,
 ) -> Result<()> {
+    run_loop_inner(state, context, fence, job, revoked, notices, false).await
+}
+
+async fn run_loop_inner(
+    state: AppState,
+    context: WorkspaceContext,
+    fence: WriteFence,
+    job: &'static Job,
+    revoked: CancellationToken,
+    notices: Option<Notices>,
+    jitter: bool,
+) -> Result<()> {
     use futures_util::FutureExt;
     use std::panic::AssertUnwindSafe;
     install_job_hook();
-    let mut retry = Retry::new();
+    let mut retry = if jitter {
+        Retry::with_jitter(context.wid(), job.name)
+    } else {
+        Retry::new()
+    };
     let mut idle = IdleBackoff::new();
     let mut woke_by_timer = false;
     let mut recover = true;
@@ -478,7 +618,7 @@ async fn run_loop(
             Err(error) => {
                 idle.reset();
                 woke_by_timer = false;
-                let delay = retry.failed(job, category(&error));
+                let (delay, _) = retry.record_failure(job, category(&error));
                 let earliest = Instant::now() + delay.min(WAKE_RETRY);
                 let due = Instant::now() + delay;
                 tokio::select! {
@@ -531,14 +671,14 @@ async fn run_loop(
         let mut earliest = Instant::now() + FIRST_RETRY;
         let (due, wait_for_notice, backoff) = match result {
             Ok(_) if recover => {
-                retry.delay = FIRST_RETRY;
+                retry.reset();
                 idle.reset();
                 woke_by_timer = false;
                 recover = false;
                 continue;
             }
             Ok(Some(next)) => {
-                retry.delay = FIRST_RETRY;
+                retry.reset();
                 let due = if job.uses_idle_backoff() {
                     idle.schedule(Instant::now(), next, woke_by_timer)
                 } else {
@@ -548,11 +688,8 @@ async fn run_loop(
             }
             Ok(None) => {
                 idle.reset();
-                (
-                    Instant::now() + retry.failed(job, "missing due time"),
-                    None,
-                    false,
-                )
+                let (delay, _) = retry.record_failure(job, "missing due time");
+                (Instant::now() + delay, None, false)
             }
             Err(error) => {
                 idle.reset();
@@ -560,7 +697,7 @@ async fn run_loop(
                     recover = true;
                 }
                 let wake = wake.filter(|_| matches!(error, CoreError::Busy | CoreError::Timeout));
-                let delay = retry.failed(job, reason(&error));
+                let (delay, _) = retry.record_failure(job, reason(&error));
                 earliest = Instant::now() + delay.min(WAKE_RETRY);
                 (Instant::now() + delay, wake, true)
             }

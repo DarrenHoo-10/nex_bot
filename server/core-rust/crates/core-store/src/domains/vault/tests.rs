@@ -221,3 +221,290 @@ async fn fill_once_reopen_revoke_and_expire() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn cli_secret_cards_project_into_cli_requests_overview_and_emit_vault_cli_notices() {
+    use core_domain::{
+        domains::{
+            cli_environment::calls::{GroupScope, Live, Request},
+            sync_push::now_ms,
+        },
+        legacy_crypto::WorkspaceCipher,
+    };
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        let cipher = WorkspaceCipher::from_root(&[9; 32], None).expect("cipher");
+        let vault_key = VaultKey::from_root(&[9; 32], None).expect("vault key");
+        let session_key = "dev1:pi:sess1";
+        let other_key = "dev1:pi:sess2";
+        let socket = Uuid::new_v4();
+        let generation = Uuid::new_v4();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &format!(
+                "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+                 INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+                     VALUES(app.current_wid(),'dev1','personal','local-owner','Mac','linux','1','bound','[]',1,1,'{socket}');
+                 INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,hidden,first_seen_at,updated_at)
+                     VALUES(app.current_wid(),'{session_key}','dev1','pi','sess1','','/tmp','S1','idle',10,0,10,10),
+                           (app.current_wid(),'{other_key}','dev1','pi','sess2','','/tmp','S2','idle',10,0,10,10);"
+            ),
+        )
+        .await;
+
+        let mut topics = store.subscribe_topics();
+        let live = Live {
+            key: session_key.into(),
+            socket,
+            generation,
+            stopped: false,
+            live_in: "nexbot".into(),
+            via: "rpc".into(),
+            started_or_continued: true,
+            project: None,
+            group: GroupScope::Personal,
+        };
+
+        // Issue a CLI fill card via nex_vault_write.
+        let fill_frame = json!({
+            "type": "cli.secret.call",
+            "ref": "pi:sess1",
+            "command": "request",
+            "callId": "fill-1",
+            "args": {
+                "scene": "SiliconFlow Embedding & Rerank",
+                "form": {
+                    "fields": [
+                        {"key": "api_key", "label": "API Key", "type": "password", "required": true},
+                        {"key": "base_url", "label": "Base URL", "type": "url", "required": false}
+                    ]
+                }
+            }
+        });
+        let mut fill_req = Request::parse("dev1", &fill_frame).expect("parse");
+        fill_req.bind_write_check(std::sync::Arc::new(|| Ok(())));
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        let nex::Outcome::Saved(fill_card) = tx
+            .nex_vault_write(&vault_key, &live, &fill_req, "fill-1")
+            .await
+            .expect("fill")
+        else {
+            panic!("expected saved fill card");
+        };
+        let fill_rid = fill_card["requestId"].as_str().expect("rid").to_owned();
+        // Also create non-CLI and expired cards that must be excluded from CLI requests.
+        tx.vault_issue(
+            "bot:b1",
+            false,
+            &json!({"scene":"Bot Only","form":{"fields":[{"key":"k","label":"K","type":"password"}]}}),
+        )
+        .await
+        .expect("bot fill");
+        sqlx::query(
+            "INSERT INTO app.vault_requests(wid,id,kind,scene,form_json,requester,cli_request_id,status,created_at,expires_at)
+             VALUES($1,'expired-cli','fill','Old','{\"fields\":[{\"key\":\"k\",\"label\":\"K\",\"type\":\"password\",\"required\":true}]}'::jsonb,$2,'sec-req-expired','pending',1,2)",
+        )
+        .bind(db.wid)
+        .bind(format!("cli:{session_key}"))
+        .execute(tx.connection())
+        .await
+        .expect("expired");
+        // Seed a regular cli_agent_requests card on the same session to verify merge & sort.
+        let regular_created = fill_card["expiresAt"].as_i64().unwrap() - 86_400_000 - 10;
+        sqlx::query(
+            "INSERT INTO app.cli_agent_requests(wid,id,session_key,kind,tool,summary_json,status,created_at,expires_at)
+             VALUES($1,'perm-1',$2,'permission','Bash',$3,'pending',$4,$5)",
+        )
+        .bind(db.wid)
+        .bind(session_key)
+        .bind(cipher.encrypt_json(&json!({"summary":"run cmd"})).expect("enc"))
+        .bind(regular_created)
+        .bind(now_ms() + 60_000)
+        .execute(tx.connection())
+        .await
+        .expect("regular");
+        tx.commit().await.expect("commit");
+
+        let notice = topics.try_recv().expect("vault.cli notice");
+        assert_eq!(notice.topic, crate::postgres::topics::VAULT_CLI);
+
+        let mut read = store.read(&ctx).await.expect("read");
+        let all = read.cli_requests(None, &cipher).await.expect("all");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0]["id"], "perm-1");
+        let projected = &all[1];
+        assert!(
+            projected["id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("sec-req-"))
+        );
+        assert_eq!(projected["key"], session_key);
+        assert_eq!(projected["kind"], "secret-fill");
+        assert_eq!(projected["tool"], "nexbot:secret:fill");
+        assert_eq!(projected["summary"], "SiliconFlow Embedding & Rerank");
+        assert!(projected["createdAt"].is_i64());
+        assert_eq!(projected["expiresAt"], fill_card["expiresAt"]);
+        assert_eq!(projected["secret"]["requestId"], fill_rid);
+        assert_eq!(projected["secret"]["kind"], "fill");
+        assert_eq!(projected["secret"]["scene"], "SiliconFlow Embedding & Rerank");
+        assert_eq!(projected["secret"]["status"], "pending");
+        assert_eq!(projected["secret"]["update"], false);
+        assert!(projected["secret"].get("itemId").is_none());
+        assert_eq!(projected["secret"]["form"]["fields"].as_array().unwrap().len(), 2);
+
+        // Filtered by key: session_key sees both, other_key sees none.
+        assert_eq!(
+            read.cli_requests(Some(session_key), &cipher)
+                .await
+                .expect("for session")
+                .len(),
+            2
+        );
+        assert!(
+            read.cli_requests(Some(other_key), &cipher)
+                .await
+                .expect("for other")
+                .is_empty()
+        );
+        // Overview counts session_key as waiting even after regular card is removed.
+        drop(read);
+        let mut tx = store.write(&ctx, &f).await.expect("drop perm");
+        tx.lock_workflow().await.expect("lock");
+        sqlx::query("DELETE FROM app.cli_agent_requests WHERE wid=$1 AND id='perm-1'")
+            .bind(db.wid)
+            .execute(tx.connection())
+            .await
+            .expect("delete perm");
+        let overview = tx
+            .cli_overview(&["dev1".to_owned()], &[])
+            .await
+            .expect("overview");
+        assert_eq!(overview["waiting"], 1);
+        // Submit the fill card to create the secret item.
+        let submitted = tx
+            .vault_decide(
+                &vault_key,
+                &fill_rid,
+                Decision::Submit,
+                &json!({"values":{"api_key":"sk-fixture-secret-value"}}),
+                "user-sess",
+                Some("Mac"),
+            )
+            .await
+            .expect("submit");
+        let item_id = submitted["itemId"].as_str().expect("item").to_owned();
+        tx.commit().await.expect("submit commit");
+        while topics.try_recv().is_ok() {}
+
+        // Issue a CLI reveal card and verify secret-reveal projection + VAULT_CLI notice on Reveal.
+        let reveal_frame = json!({
+            "type": "cli.secret.call",
+            "ref": "pi:sess1",
+            "command": "reveal",
+            "callId": "rev-1",
+            "args": {"itemId": item_id}
+        });
+        let mut reveal_req = Request::parse("dev1", &reveal_frame).expect("parse reveal");
+        reveal_req.bind_write_check(std::sync::Arc::new(|| Ok(())));
+        let mut tx = store.write(&ctx, &f).await.expect("reveal write");
+        let nex::Outcome::Saved(reveal_card) = tx
+            .nex_vault_write(&vault_key, &live, &reveal_req, "rev-1")
+            .await
+            .expect("reveal issue")
+        else {
+            panic!("expected reveal card");
+        };
+        let reveal_rid = reveal_card["requestId"].as_str().expect("reveal rid").to_owned();
+        tx.commit().await.expect("reveal commit");
+        assert_eq!(
+            topics.try_recv().expect("reveal create notice").topic,
+            crate::postgres::topics::VAULT_CLI
+        );
+
+        let rows = store
+            .read(&ctx)
+            .await
+            .expect("read")
+            .cli_requests(Some(session_key), &cipher)
+            .await
+            .expect("cli requests");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["kind"], "secret-reveal");
+        assert_eq!(rows[0]["tool"], "nexbot:secret:reveal");
+        assert_eq!(rows[0]["secret"]["requestId"], reveal_rid);
+        assert_eq!(rows[0]["secret"]["kind"], "reveal");
+        assert_eq!(rows[0]["secret"]["itemId"], item_id);
+        assert_eq!(rows[0]["secret"]["update"], false);
+        assert_eq!(rows[0]["secret"]["status"], "pending");
+
+        // Deciding reveal must emit VAULT_CLI notice and remove card from cli_requests.
+        let mut tx = store.write(&ctx, &f).await.expect("decide reveal");
+        let revealed = tx
+            .vault_decide(&vault_key, &reveal_rid, Decision::Reveal, &Value::Null, "user-sess", None)
+            .await
+            .expect("revealed");
+        assert_eq!(revealed["values"]["api_key"], "sk-fixture-secret-value");
+        tx.commit().await.expect("reveal decide commit");
+        assert_eq!(
+            topics.try_recv().expect("reveal decide notice").topic,
+            crate::postgres::topics::VAULT_CLI
+        );
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .expect("read")
+                .cli_requests(Some(session_key), &cipher)
+                .await
+                .expect("empty")
+                .is_empty()
+        );
+
+        // Editing/deleting an item with a pending CLI reveal card expires it and notifies VAULT_CLI.
+        let reveal_frame2 = json!({
+            "type": "cli.secret.call",
+            "ref": "pi:sess1",
+            "command": "reveal",
+            "callId": "rev-2",
+            "args": {"itemId": item_id}
+        });
+        let mut reveal_req2 = Request::parse("dev1", &reveal_frame2).expect("parse reveal2");
+        reveal_req2.bind_write_check(std::sync::Arc::new(|| Ok(())));
+        let mut tx = store.write(&ctx, &f).await.expect("reveal2");
+        tx.nex_vault_write(&vault_key, &live, &reveal_req2, "rev-2")
+            .await
+            .expect("reveal2 issue");
+        tx.commit().await.expect("reveal2 commit");
+        while topics.try_recv().is_ok() {}
+        let mut tx = store.write(&ctx, &f).await.expect("patch");
+        tx.vault_edit(
+            &vault_key,
+            &item_id,
+            Edit::Patch,
+            &json!({"expectedVersion":1,"values":{"api_key":"sk-fixture-updated-value"}}),
+            &Audit::app("user:user-sess", None),
+        )
+        .await
+        .expect("patch");
+        tx.commit().await.expect("patch commit");
+        assert_eq!(
+            topics.try_recv().expect("patch expire notice").topic,
+            crate::postgres::topics::VAULT_CLI
+        );
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .expect("read")
+                .cli_requests(Some(session_key), &cipher)
+                .await
+                .expect("empty after patch")
+                .is_empty()
+        );
+    }
+    isolated(scenario).await;
+}

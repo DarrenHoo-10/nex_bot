@@ -17,6 +17,7 @@ mod tests;
 use super::{
     Source,
     catalog::{Catalog, CdcTablesPolicy},
+    diag,
     snapshot::{MANIFEST_FILENAME, MANIFEST_VERSION, SnapshotManifest},
     wire::{self, Batch, Binding, Block, Failure},
 };
@@ -124,34 +125,47 @@ pub(crate) fn project(
     }
 
     for (projection, task) in tasks {
-        match task {
+        let result = match task {
             ProjectionTask::Mapping(m) => {
-                emit_mapping_projection(&mut sink, &projection, &core, m, secrets)?;
+                emit_mapping_projection(&mut sink, &projection, &core, m, secrets)
             }
             ProjectionTask::ApprovalProofs => {
-                evidence::emit_approval_proofs(&mut sink, &guards.approvals)?;
+                evidence::emit_approval_proofs(&mut sink, &guards.approvals)
             }
             ProjectionTask::PiContextCheckpoints => {
-                evidence::emit_pi_context_checkpoints(&mut sink, core.conn())?;
+                evidence::emit_pi_context_checkpoints(&mut sink, core.conn())
             }
             ProjectionTask::PiConversationHandovers => {
-                evidence::emit_pi_conversation_handovers(&mut sink, core.conn())?;
+                evidence::emit_pi_conversation_handovers(&mut sink, core.conn())
             }
             ProjectionTask::PiProjectionEntries => {
-                evidence::emit_pi_projection_entries(&mut sink, runtime.conn())?;
+                evidence::emit_pi_projection_entries(&mut sink, runtime.conn())
             }
             ProjectionTask::PiProjections => {
-                evidence::emit_pi_projections(&mut sink, runtime.conn())?;
+                evidence::emit_pi_projections(&mut sink, runtime.conn())
             }
             ProjectionTask::ForgetJournal => {
-                evidence::emit_forget_journal(&mut sink, &guards.forget_entries)?;
+                evidence::emit_forget_journal(&mut sink, &guards.forget_entries)
             }
             ProjectionTask::Sequences => {
-                evidence::emit_sequences(&mut sink, &core, &core_maps)?;
+                evidence::emit_sequences(&mut sink, &core, &core_maps)
             }
             ProjectionTask::StockDelegations => {
-                evidence::emit_stock_delegations(&mut sink, &guards.stock_delegations)?;
+                evidence::emit_stock_delegations(&mut sink, &guards.stock_delegations)
             }
+        };
+        if let Err(err) = result {
+            diag::emit(diag::Diagnostic {
+                stage: "project.emit",
+                failure: err,
+                anomaly: None,
+                kind: Some(batch.kind()),
+                op: Some("PROJECT"),
+                table: Some(&projection),
+                sqlstate: None,
+                detail: Some("projection_failed"),
+            });
+            return Err(err);
         }
     }
 
@@ -317,9 +331,38 @@ fn emit_mapping_projection(
     let mut builder = sink.begin_projection(projection, columns)?;
     let mut after: Vec<Value> = Vec::new();
     loop {
-        let page = source
-            .page(mapping, &after, SOURCE_PAGE_LIMIT, secrets)
-            .map_err(map_import_error)?;
+        let page = match source.page(mapping, &after, SOURCE_PAGE_LIMIT, secrets) {
+            Ok(page) => page,
+            Err(ImportError::InvalidSource { table, column })
+                if column == "status" && is_live_running_usage(source.conn(), table) =>
+            {
+                diag::emit(diag::Diagnostic {
+                    stage: "project.mapping",
+                    failure: Failure::Busy,
+                    anomaly: None,
+                    kind: None,
+                    op: Some("SELECT"),
+                    table: Some(table),
+                    sqlstate: None,
+                    detail: Some("running_usage_in_flight"),
+                });
+                return Err(Failure::Busy);
+            }
+            Err(err) => {
+                let failure = map_import_error(err);
+                diag::emit(diag::Diagnostic {
+                    stage: "project.mapping",
+                    failure,
+                    anomaly: None,
+                    kind: None,
+                    op: Some("SELECT"),
+                    table: Some(mapping.source),
+                    sqlstate: None,
+                    detail: Some("source_page_failed"),
+                });
+                return Err(failure);
+            }
+        };
         if page.scanned == 0 {
             break;
         }
@@ -371,6 +414,35 @@ fn verify_user_preference_ciphertext(
         return Err(Failure::Integrity);
     }
     Ok(())
+}
+
+fn is_live_running_usage(conn: &rusqlite::Connection, table: &str) -> bool {
+    if !matches!(
+        table,
+        "assistant_usage" | "auto_approval_usage" | "cli_next_step_usage"
+    ) {
+        return false;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let stale_cutoff = now_ms.saturating_sub(86_400_000);
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS(
+                SELECT 1 FROM main.\"{table}\"
+                WHERE status = 'running'
+                  AND typeof(created_at) = 'integer'
+                  AND created_at > 0
+                  AND created_at > ?1
+             )"
+        ),
+        [stale_cutoff],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
 }
 
 pub(super) fn map_import_error(err: ImportError) -> Failure {

@@ -6,7 +6,8 @@
 //! `SET SESSION AUTHORIZATION`, and never treats an uncertain commit as success.
 
 use super::{
-    Checkpoint, progress,
+    Checkpoint, diag,
+    progress::{self, BatchKind},
     wire::{self, Failure},
 };
 use ring::digest::{Context, SHA256};
@@ -49,19 +50,23 @@ pub(crate) async fn apply(
     let batch_json = serde_json::to_value(batch).map_err(|_| Failure::Invalid)?;
     let checkpoint_json = serde_json::to_value(&batch.checkpoint).map_err(|_| Failure::Invalid)?;
 
-    let mut tx = pool.begin().await.map_err(map_db_error)?;
+    let batch_kind = batch.kind();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| map_db_error_at("target.apply", "BEGIN", None, Some(batch_kind), e))?;
     sqlx::query(LOCK_TIMEOUT_SQL)
         .execute(&mut *tx)
         .await
-        .map_err(map_db_error)?;
+        .map_err(|e| map_db_error_at("target.apply", "SET", None, Some(batch_kind), e))?;
     sqlx::query(APPLY_STATEMENT_TIMEOUT_SQL)
         .execute(&mut *tx)
         .await
-        .map_err(map_db_error)?;
+        .map_err(|e| map_db_error_at("target.apply", "SET", None, Some(batch_kind), e))?;
     sqlx::query(SYNC_COMMIT_SQL)
         .execute(&mut *tx)
         .await
-        .map_err(map_db_error)?;
+        .map_err(|e| map_db_error_at("target.apply", "SET", None, Some(batch_kind), e))?;
 
     let wid = batch.binding.target_wid;
     bind_wid(&mut tx, wid).await?;
@@ -73,8 +78,18 @@ pub(crate) async fn apply(
     .bind(wid)
     .fetch_one(&mut *tx)
     .await
-    .map_err(map_db_error)?;
+    .map_err(|e| map_db_error_at("target.apply", "SELECT", Some("control.principal"), Some(batch_kind), e))?;
     if !same_user || !is_import {
+        diag::emit(diag::Diagnostic {
+            stage: "target.apply",
+            failure: Failure::Permission,
+            anomaly: None,
+            kind: Some(batch_kind),
+            op: Some("VERIFY"),
+            table: Some("control.principal"),
+            sqlstate: None,
+            detail: Some("import_principal_denied"),
+        });
         return Err(Failure::Permission);
     }
     if !not_recovery {
@@ -90,8 +105,18 @@ pub(crate) async fn apply(
         .bind(batch.binding.cut_epoch)
         .fetch_one(&mut *tx)
         .await
-        .map_err(map_db_error)?;
+        .map_err(|e| map_db_error_at("target.apply", "LOCK", Some("control.authority"), Some(batch_kind), e))?;
     if !locked {
+        diag::emit(diag::Diagnostic {
+            stage: "target.apply",
+            failure: Failure::Binding,
+            anomaly: None,
+            kind: Some(batch_kind),
+            op: Some("LOCK"),
+            table: Some("control.authority"),
+            sqlstate: None,
+            detail: Some("forward_lock_denied"),
+        });
         return Err(Failure::Binding);
     }
 
@@ -130,7 +155,19 @@ pub(crate) async fn apply(
     .map_err(map_db_error)?;
 
     let prior_batch_id = match (&batch.base, existing_stream) {
-        (None, Some(_)) => return Err(Failure::Conflict),
+        (None, Some(_)) => {
+            diag::emit(diag::Diagnostic {
+                stage: "target.apply",
+                failure: Failure::Conflict,
+                anomaly: None,
+                kind: Some(batch_kind),
+                op: Some("SELECT"),
+                table: Some("control.forward_stream"),
+                sqlstate: None,
+                detail: Some("baseline_stream_already_exists"),
+            });
+            return Err(Failure::Conflict);
+        }
         (None, None) => {
             let non_empty: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM control.forward_block WHERE wid = $1)
@@ -139,20 +176,62 @@ pub(crate) async fn apply(
             .bind(wid)
             .fetch_one(&mut *tx)
             .await
-            .map_err(map_db_error)?;
+            .map_err(|e| map_db_error_at("target.apply", "SELECT", Some("control.forward_block"), Some(batch_kind), e))?;
             if non_empty {
+                diag::emit(diag::Diagnostic {
+                    stage: "target.apply",
+                    failure: Failure::Conflict,
+                    anomaly: None,
+                    kind: Some(batch_kind),
+                    op: Some("SELECT"),
+                    table: Some("control.forward_block"),
+                    sqlstate: None,
+                    detail: Some("baseline_target_non_empty"),
+                });
                 return Err(Failure::Conflict);
             }
             None
         }
-        (Some(_), None) => return Err(Failure::Conflict),
+        (Some(_), None) => {
+            diag::emit(diag::Diagnostic {
+                stage: "target.apply",
+                failure: Failure::Conflict,
+                anomaly: None,
+                kind: Some(batch_kind),
+                op: Some("SELECT"),
+                table: Some("control.forward_stream"),
+                sqlstate: None,
+                detail: Some("incremental_missing_baseline_stream"),
+            });
+            return Err(Failure::Conflict);
+        }
         (Some(expected_base), Some(stream)) => {
             if !stream.matches_binding(&batch.binding) {
+                diag::emit(diag::Diagnostic {
+                    stage: "target.apply",
+                    failure: Failure::Binding,
+                    anomaly: None,
+                    kind: Some(batch_kind),
+                    op: Some("VERIFY"),
+                    table: Some("control.forward_stream"),
+                    sqlstate: None,
+                    detail: Some("stream_binding_mismatch"),
+                });
                 return Err(Failure::Binding);
             }
             let current_cp: Checkpoint =
                 serde_json::from_value(stream.checkpoint.0).map_err(|_| Failure::Integrity)?;
             if current_cp != *expected_base || !batch.checkpoint.advances(&current_cp) {
+                diag::emit(diag::Diagnostic {
+                    stage: "target.apply",
+                    failure: Failure::Conflict,
+                    anomaly: None,
+                    kind: Some(batch_kind),
+                    op: Some("VERIFY"),
+                    table: Some("control.forward_stream"),
+                    sqlstate: None,
+                    detail: Some("stream_cas_mismatch"),
+                });
                 return Err(Failure::Conflict);
             }
             let prior_receipt_exists: bool = sqlx::query_scalar(
@@ -162,8 +241,18 @@ pub(crate) async fn apply(
             .bind(&stream.batch_id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(map_db_error)?;
+            .map_err(|e| map_db_error_at("target.apply", "SELECT", Some("control.forward_receipt"), Some(batch_kind), e))?;
             if !prior_receipt_exists {
+                diag::emit(diag::Diagnostic {
+                    stage: "target.apply",
+                    failure: Failure::Integrity,
+                    anomaly: None,
+                    kind: Some(batch_kind),
+                    op: Some("VERIFY"),
+                    table: Some("control.forward_receipt"),
+                    sqlstate: None,
+                    detail: Some("prior_receipt_missing"),
+                });
                 return Err(Failure::Integrity);
             }
             Some(stream.batch_id)
@@ -173,7 +262,7 @@ pub(crate) async fn apply(
     // Serially replace every affected projection (including empty part=0,rows=0 projections)
     // and read back metadata + SHA-256 of ciphertext before committing.
     for (projection, blocks) in groups {
-        replace_and_verify_projection(&mut tx, wid, projection, blocks).await?;
+        replace_and_verify_projection(&mut tx, wid, batch_kind, projection, blocks).await?;
     }
 
     let (xid_text, committed_at_ms): (String, i64) = sqlx::query_as(
@@ -181,7 +270,7 @@ pub(crate) async fn apply(
     )
     .fetch_one(&mut *tx)
     .await
-    .map_err(map_db_error)?;
+    .map_err(|e| map_db_error_at("target.apply", "SELECT", None, Some(batch_kind), e))?;
     if xid_text.is_empty() || committed_at_ms <= 0 {
         return Err(Failure::Integrity);
     }
@@ -199,7 +288,7 @@ pub(crate) async fn apply(
     .bind(committed_at_ms)
     .execute(&mut *tx)
     .await
-    .map_err(map_db_error)?;
+    .map_err(|e| map_db_error_at("target.apply", "INSERT", Some("control.forward_receipt"), Some(batch_kind), e))?;
 
     match prior_batch_id {
         None => {
@@ -217,7 +306,7 @@ pub(crate) async fn apply(
             .bind(Json(checkpoint_json))
             .execute(&mut *tx)
             .await
-            .map_err(map_db_error)?;
+            .map_err(|e| map_db_error_at("target.apply", "INSERT", Some("control.forward_stream"), Some(batch_kind), e))?;
         }
         Some(prev_id) => {
             let result = sqlx::query(
@@ -240,15 +329,27 @@ pub(crate) async fn apply(
             .bind(&prev_id)
             .execute(&mut *tx)
             .await
-            .map_err(map_db_error)?;
+            .map_err(|e| map_db_error_at("target.apply", "UPDATE", Some("control.forward_stream"), Some(batch_kind), e))?;
             if result.rows_affected() != 1 {
+                diag::emit(diag::Diagnostic {
+                    stage: "target.apply",
+                    failure: Failure::Conflict,
+                    anomaly: None,
+                    kind: Some(batch_kind),
+                    op: Some("UPDATE"),
+                    table: Some("control.forward_stream"),
+                    sqlstate: None,
+                    detail: Some("stream_update_rows_affected"),
+                });
                 return Err(Failure::Conflict);
             }
         }
     }
 
     // Commit and distinguish definitive DB rollbacks from ambiguous transport failures.
-    tx.commit().await.map_err(map_commit_error)?;
+    tx.commit()
+        .await
+        .map_err(|e| map_commit_error_at("target.apply", Some(batch_kind), e))?;
 
     // Independent post-COMMIT verification in a fresh read-only transaction.
     let confirmed = match lookup(pool, batch).await {
@@ -478,6 +579,7 @@ fn group_projections(blocks: &[wire::Block]) -> wire::Result<Vec<(&str, &[wire::
 async fn replace_and_verify_projection(
     conn: &mut PgConnection,
     wid: Uuid,
+    batch_kind: BatchKind,
     projection: &str,
     blocks: &[wire::Block],
 ) -> wire::Result<()> {
@@ -486,7 +588,7 @@ async fn replace_and_verify_projection(
         .bind(projection)
         .execute(&mut *conn)
         .await
-        .map_err(map_db_error)?;
+        .map_err(|e| map_db_error_at("target.block", "DELETE", Some(projection), Some(batch_kind), e))?;
 
     let mut expected_cipher_hashes = Vec::with_capacity(blocks.len());
     for block in blocks {
@@ -502,7 +604,7 @@ async fn replace_and_verify_projection(
         .bind(&block.ciphertext)
         .execute(&mut *conn)
         .await
-        .map_err(map_db_error)?;
+        .map_err(|e| map_db_error_at("target.block", "INSERT", Some(projection), Some(batch_kind), e))?;
         expected_cipher_hashes.push(sha256_hex(block.ciphertext.as_bytes())?);
     }
 
@@ -517,9 +619,19 @@ async fn replace_and_verify_projection(
     .bind(projection)
     .fetch_all(&mut *conn)
     .await
-    .map_err(map_db_error)?;
+    .map_err(|e| map_db_error_at("target.block", "SELECT", Some(projection), Some(batch_kind), e))?;
 
     if readback.len() != blocks.len() {
+        diag::emit(diag::Diagnostic {
+            stage: "target.block",
+            failure: Failure::Integrity,
+            anomaly: None,
+            kind: Some(batch_kind),
+            op: Some("VERIFY"),
+            table: Some(projection),
+            sqlstate: None,
+            detail: Some("readback_count_mismatch"),
+        });
         return Err(Failure::Integrity);
     }
     for ((part, rows_count, digest, byte_len, cipher_sha), (block, expected_sha)) in readback
@@ -533,6 +645,16 @@ async fn replace_and_verify_projection(
             || *byte_len != expected_len
             || cipher_sha != expected_sha
         {
+            diag::emit(diag::Diagnostic {
+                stage: "target.block",
+                failure: Failure::Integrity,
+                anomaly: None,
+                kind: Some(batch_kind),
+                op: Some("VERIFY"),
+                table: Some(projection),
+                sqlstate: None,
+                detail: Some("readback_content_mismatch"),
+            });
             return Err(Failure::Integrity);
         }
     }
@@ -592,6 +714,66 @@ fn encode_hex(bytes: &[u8]) -> wire::Result<String> {
         write!(out, "{b:02x}").map_err(|_| Failure::Integrity)?;
     }
     Ok(out)
+}
+
+fn map_db_error_at(
+    stage: &'static str,
+    op: &'static str,
+    table: Option<&str>,
+    kind: Option<BatchKind>,
+    error: sqlx::Error,
+) -> Failure {
+    let sqlstate = error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned());
+    let detail = if matches!(error, sqlx::Error::PoolTimedOut) {
+        Some("pool_timeout")
+    } else if sqlstate.is_some() {
+        Some("pg_error")
+    } else {
+        Some("transport_or_client_error")
+    };
+    let failure = map_db_error(error);
+    diag::emit(diag::Diagnostic {
+        stage,
+        failure,
+        anomaly: None,
+        kind,
+        op: Some(op),
+        table,
+        sqlstate: sqlstate.as_deref(),
+        detail,
+    });
+    failure
+}
+
+fn map_commit_error_at(
+    stage: &'static str,
+    kind: Option<BatchKind>,
+    error: sqlx::Error,
+) -> Failure {
+    let sqlstate = error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned());
+    let detail = if sqlstate.is_some() {
+        Some("pg_commit_rejected")
+    } else {
+        Some("commit_outcome_unknown")
+    };
+    let failure = map_commit_error(error);
+    diag::emit(diag::Diagnostic {
+        stage,
+        failure,
+        anomaly: None,
+        kind,
+        op: Some("COMMIT"),
+        table: None,
+        sqlstate: sqlstate.as_deref(),
+        detail,
+    });
+    failure
 }
 
 fn map_db_error(error: sqlx::Error) -> Failure {

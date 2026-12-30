@@ -139,6 +139,7 @@ export class ClientUpdater {
     this.readyOffer = undefined;
     this.readyFile = undefined;
     this.progress = undefined;
+    this.waiting = false;
     this.error = undefined;
     this.lastCheckedAt = 0;
     this.activeCheck = undefined;
@@ -146,9 +147,17 @@ export class ClientUpdater {
     this.activeBackgroundOnly = false;
   }
   state() {
-    return { status: this.status, current: this.version, version: this.offer?.version, progress: this.progress, error: this.error, notes: this.offer?.notes };
+    return {
+      status: this.status,
+      current: this.version,
+      version: this.offer?.version,
+      progress: this.progress,
+      ...(this.status === "installing" && this.waiting ? { waiting: true } : {}),
+      error: this.error,
+      notes: this.offer?.notes,
+    };
   }
-  set(status, extra = {}) { Object.assign(this, { status, ...extra }); this.changed(this.state()); }
+  set(status, extra = {}) { Object.assign(this, { waiting: false, ...extra, status }); this.changed(this.state()); }
   hasReadyFile() { return Boolean(this.readyOffer && this.readyFile && existsSync(this.readyFile)); }
   clearReady() {
     this.readyOffer = undefined;

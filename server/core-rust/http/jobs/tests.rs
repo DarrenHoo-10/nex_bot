@@ -737,3 +737,183 @@ async fn long_due_never_blocks_bounded_sibling_and_exact_due_keeps_deadline() {
         assert!(matches!(res, Ok(Ok(()))));
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn contended_concurrency_semaphore_queues_cooperatively_without_busy_retry() {
+    // Regression test: previously `acquire_job_permit` timed out after
+    // `acquire_timeout`, dropped its FIFO slot, synthesized `CoreError::Busy`,
+    // logged `failed (busy), retry in 250ms`, and slept 250ms. Cooperative FIFO
+    // waiting must unblock siblings immediately upon permit release.
+    const JOBS: &[Job] = &[
+        Job {
+            name: "contend.a",
+            owner: crate::OWNER,
+            schedule: Schedule::Every(Duration::from_secs(60)),
+            stop: Stop::Cancel,
+            wake_topics: &[],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                    run.state
+                        .service::<Probe>()?
+                        .events
+                        .send((false, Instant::now()))
+                        .expect("done a");
+                    Ok(None)
+                })
+            },
+        },
+        Job {
+            name: "contend.b",
+            owner: crate::OWNER,
+            schedule: Schedule::Every(Duration::from_secs(60)),
+            stop: Stop::Cancel,
+            wake_topics: &[],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                    run.state
+                        .service::<Probe>()?
+                        .events
+                        .send((false, Instant::now()))
+                        .expect("done b");
+                    Ok(None)
+                })
+            },
+        },
+        Job {
+            name: "contend.c",
+            owner: crate::OWNER,
+            schedule: Schedule::Every(Duration::from_secs(60)),
+            stop: Stop::Cancel,
+            wake_topics: &[],
+            run: |run| {
+                Box::pin(async move {
+                    if matches!(run.phase, Phase::Recover) {
+                        return Ok(None);
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                    run.state
+                        .service::<Probe>()?
+                        .events
+                        .send((false, Instant::now()))
+                        .expect("done c");
+                    Ok(None)
+                })
+            },
+        },
+    ];
+    let (base, _probe, mut rx) = fixture();
+    // Hold duration (200ms) is 4x acquire_timeout (50ms). With the old timeout-to-Busy
+    // behavior, queued siblings would fail at 50ms and incur >=250ms retry penalties.
+    let limiter = JobConcurrency::new(Arc::new(tokio::sync::Semaphore::new(1)))
+        .with_acquire_timeout(Duration::from_millis(50));
+    let state = base.with_service(limiter);
+    let revoked = CancellationToken::new();
+    let start = Instant::now();
+    let mut set = launch(&state, JOBS, &revoked, None);
+
+    let (_, t1) = rx.recv().await.expect("first completed");
+    let (_, t2) = rx.recv().await.expect("second completed");
+    let (_, t3) = rx.recv().await.expect("third completed");
+    // Three sequential 200ms ticks complete at exactly 200ms, 400ms, 600ms
+    // with zero artificial Busy backoff delay.
+    assert_eq!(t1 - start, Duration::from_millis(200));
+    assert_eq!(t2 - start, Duration::from_millis(400));
+    assert_eq!(t3 - start, Duration::from_millis(600));
+
+    state.shutdown.cancel();
+    while let Some(res) = set.join_next().await {
+        assert!(matches!(res, Ok(Ok(()))));
+    }
+}
+
+#[test]
+fn startup_stagger_spreads_jobs_within_bounds_and_skips_long_lived() {
+    assert_eq!(
+        startup_stagger(WID, "feishu.private", &Schedule::LongLived(Duration::from_secs(1))),
+        Duration::ZERO
+    );
+    let short_every = startup_stagger(WID, "cli.queue", &Schedule::Every(Duration::from_millis(300)));
+    assert!(short_every < Duration::from_millis(300));
+
+    let names = [
+        "cli.attention",
+        "cli.next_step",
+        "cli.queue",
+        "cli.team",
+        "routines.due",
+        "memory.due",
+        "vault.wake",
+        "wecom.collect",
+    ];
+    let mut distinct = std::collections::BTreeSet::new();
+    for wid in [WID, Uuid::from_u128(10), Uuid::from_u128(11)] {
+        for name in names {
+            let d = startup_stagger(wid, name, &Schedule::Due);
+            assert!(d < MAX_STARTUP_STAGGER, "{name} exceeded stagger cap: {d:?}");
+            distinct.insert(d);
+        }
+    }
+    assert!(
+        distinct.len() >= 12,
+        "expected startup stagger to spread across window, got only {} distinct values",
+        distinct.len()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_jitter_and_transient_busy_log_suppression() {
+    let job = Job {
+        name: "cli.attention",
+        owner: crate::OWNER,
+        schedule: Schedule::Every(Duration::from_secs(1)),
+        stop: Stop::Cancel,
+        wake_topics: &[],
+        run: |_| Box::pin(async { Ok(None) }),
+    };
+
+    // Single transient busy blip backs off with jitter and suppresses WARN when it recovers.
+    let mut r1 = Retry::with_jitter(WID, job.name);
+    let (d1, logged1) = r1.record_failure(&job, "busy");
+    assert!(!logged1, "single transient busy blip must not spam WARN");
+    assert!(d1 >= FIRST_RETRY && d1 < FIRST_RETRY + FIRST_RETRY / 2);
+    r1.reset();
+    let (d_after_reset, logged_after_reset) = r1.record_failure(&job, "busy");
+    assert!(!logged_after_reset);
+    assert!(d_after_reset >= FIRST_RETRY && d_after_reset < FIRST_RETRY + FIRST_RETRY / 2);
+
+    // Consecutive busy failures emit WARN on the 2nd attempt and throttle for LOG_INTERVAL.
+    let (d2, logged2) = r1.record_failure(&job, "busy");
+    assert!(logged2, "sustained busy streak must emit WARN on 2nd failure");
+    assert!(d2 >= FIRST_RETRY * 2 && d2 < FIRST_RETRY * 3);
+    let (d3, logged3) = r1.record_failure(&job, "busy");
+    assert!(!logged3, "subsequent busy warns must be throttled by LOG_INTERVAL");
+    assert!(d3 >= FIRST_RETRY * 4 && d3 <= MAX_RETRY);
+    tokio::time::advance(LOG_INTERVAL).await;
+    let (_d4, logged4) = r1.record_failure(&job, "busy");
+    assert!(logged4, "busy warn must resume after LOG_INTERVAL");
+
+    // Non-busy errors always log immediately on the first attempt.
+    let mut r_err = Retry::with_jitter(WID, "routines.due");
+    let (_, logged_timeout) = r_err.record_failure(&job, "timeout");
+    assert!(logged_timeout);
+    let (_, logged_panic) = r_err.record_failure(&job, "panic");
+    assert!(logged_panic);
+
+    // Jitter spreads identical-attempt retries across distinct (wid, job.name) pairs.
+    let mut delays = std::collections::BTreeSet::new();
+    for i in 1u128..=16 {
+        let mut r = Retry::with_jitter(Uuid::from_u128(i), "cli.queue");
+        let (d, _) = r.record_failure(&job, "busy");
+        assert!(d >= FIRST_RETRY && d < FIRST_RETRY + FIRST_RETRY / 2);
+        delays.insert(d);
+    }
+    assert!(delays.len() >= 6, "expected jitter to spread retry delays");
+}

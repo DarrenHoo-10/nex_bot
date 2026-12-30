@@ -1,7 +1,7 @@
 use super::{Selection, private};
 use crate::{
     forward::{
-        Checkpoint, Source, audit, baseline,
+        Checkpoint, Source, audit, baseline, diag,
         peer::Peers,
         progress::{BatchKind, ProgressStore, ProgressSummary, TargetCommitProof},
         project, reader,
@@ -193,6 +193,49 @@ impl Driver {
     }
 }
 
+fn map_observed_source_error(err: Failure) -> snapshot::SnapshotError {
+    match err {
+        Failure::Busy => snapshot::SnapshotError::Busy,
+        Failure::Source => snapshot::SnapshotError::Database,
+        Failure::Integrity => snapshot::SnapshotError::Integrity,
+        _ => snapshot::SnapshotError::Watermark,
+    }
+}
+
+/// Maps transient live-observe contention during pre-commit recheck to
+/// retryable `Failure::Busy` so an already-staged batch is retried rather than
+/// abandoned into `needs_rebuild`.
+fn classify_precommit_observe_error(err: Failure, kind: BatchKind) -> Failure {
+    match err {
+        Failure::Conflict => {
+            diag::emit(diag::Diagnostic {
+                stage: "commit.live_observe",
+                failure: Failure::Busy,
+                anomaly: None,
+                kind: Some(kind),
+                op: Some("OBSERVE"),
+                table: None,
+                sqlstate: None,
+                detail: Some("live_window_consistency"),
+            });
+            Failure::Busy
+        }
+        other => {
+            diag::emit(diag::Diagnostic {
+                stage: "commit.live_observe",
+                failure: other,
+                anomaly: None,
+                kind: Some(kind),
+                op: Some("OBSERVE"),
+                table: None,
+                sqlstate: None,
+                detail: Some("live_observe_failed"),
+            });
+            other
+        }
+    }
+}
+
 impl schedule::SyncDriver for Driver {
     fn observe(&self, binding: &Binding, deadline: StepDeadline) -> Result<schedule::ObservedPair> {
         check_time(deadline)?;
@@ -201,9 +244,9 @@ impl schedule::SyncDriver for Driver {
             selection.verify(core, runtime, cp)?;
             Ok(schedule::ObservedPair {
                 core: baseline::read_observed_source(core, &cp.core)
-                    .map_err(|_| snapshot::SnapshotError::Watermark)?,
+                    .map_err(map_observed_source_error)?,
                 runtime: baseline::read_observed_source(runtime, &cp.runtime)
-                    .map_err(|_| snapshot::SnapshotError::Watermark)?,
+                    .map_err(map_observed_source_error)?,
             })
         })
         .map_err(baseline::map_snapshot_error)
@@ -285,6 +328,16 @@ impl schedule::SyncDriver for Driver {
         let dir = stage.path().join("snapshot");
         let blocks = self.project_snapshot(&dir, batch, None)?;
         if wire::payload_digest(&blocks)? != batch.payload_digest {
+            diag::emit(diag::Diagnostic {
+                stage: "commit.reproject",
+                failure: Failure::Integrity,
+                anomaly: None,
+                kind: Some(batch.kind()),
+                op: Some("PROJECT"),
+                table: None,
+                sqlstate: None,
+                detail: Some("staged_payload_digest_mismatch"),
+            });
             return Err(Failure::Integrity);
         }
         let image = Image {
@@ -292,7 +345,9 @@ impl schedule::SyncDriver for Driver {
             blocks,
         };
         // Recovery may outlive the capture generation or a pending account deletion.
-        let live = self.observe(binding, deadline)?;
+        let live = self
+            .observe(binding, deadline)
+            .map_err(|err| classify_precommit_observe_error(err, batch.kind()))?;
         for (source, saved) in [
             (live.core, &batch.checkpoint.core),
             (live.runtime, &batch.checkpoint.runtime),
@@ -301,6 +356,16 @@ impl schedule::SyncDriver for Driver {
                 || source.head < saved.seq
                 || source.floor > saved.seq
             {
+                diag::emit(diag::Diagnostic {
+                    stage: "commit.live_check",
+                    failure: Failure::Rebuild,
+                    anomaly: None,
+                    kind: Some(batch.kind()),
+                    op: Some("VERIFY"),
+                    table: None,
+                    sqlstate: None,
+                    detail: Some("live_watermark_incompatible"),
+                });
                 return Err(Failure::Rebuild);
             }
         }
@@ -497,7 +562,11 @@ pub(super) fn once(path: &Path) -> Result<usize> {
             | AckRetryScheduled { failure, .. }
             | NeedsRebuild { failure } => {
                 failed = true;
-                eprintln!("shadow: {failure}");
+                if let Some(anomaly) = entry.summary.as_ref().and_then(|s| s.last_anomaly) {
+                    eprintln!("shadow: {failure} anomaly={}", anomaly.as_str());
+                } else {
+                    eprintln!("shadow: {failure}");
+                }
             }
         }
     }
@@ -505,4 +574,50 @@ pub(super) fn once(path: &Path) -> Result<usize> {
         return Err(Failure::Conflict);
     }
     Ok(report.accounts.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observed_source_busy_is_preserved_not_turned_into_watermark_rebuild() {
+        assert_eq!(
+            map_observed_source_error(Failure::Busy),
+            snapshot::SnapshotError::Busy
+        );
+        assert_eq!(
+            map_observed_source_error(Failure::Source),
+            snapshot::SnapshotError::Database
+        );
+        assert_eq!(
+            map_observed_source_error(Failure::Rebuild),
+            snapshot::SnapshotError::Watermark
+        );
+    }
+
+    #[test]
+    fn precommit_live_observe_consistency_contention_retries_as_busy() {
+        assert_eq!(
+            classify_precommit_observe_error(Failure::Conflict, BatchKind::Incremental),
+            Failure::Busy
+        );
+        assert_eq!(
+            classify_precommit_observe_error(Failure::Busy, BatchKind::Incremental),
+            Failure::Busy
+        );
+        // Genuine rebuild / privacy / binding failures remain fatal.
+        assert_eq!(
+            classify_precommit_observe_error(Failure::Rebuild, BatchKind::Incremental),
+            Failure::Rebuild
+        );
+        assert_eq!(
+            classify_precommit_observe_error(Failure::Privacy, BatchKind::Incremental),
+            Failure::Privacy
+        );
+        assert_eq!(
+            classify_precommit_observe_error(Failure::Binding, BatchKind::Incremental),
+            Failure::Binding
+        );
+    }
 }

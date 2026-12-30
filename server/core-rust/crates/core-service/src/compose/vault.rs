@@ -79,10 +79,17 @@ pub(super) fn install(state: http::AppState, auth: Arc<WorkspaceAuth>) -> Result
 pub(super) fn register_commands(state: &http::AppState, router: &mut dcp::Router) -> Result<()> {
     let store = state.store()?.clone();
     let key = state.service::<VaultKey>()?;
+    let hub = state
+        .optional_service::<domains::cli_sessions::Hub>()
+        .map(|h| h.as_ref().clone());
     let Entry::Vacant(slot) = router.providers.entry(Family::Secret) else {
         return Err(CoreError::Conflict);
     };
-    slot.insert(Arc::new(domains::vault::nex::NexSecrets { store, key }));
+    slot.insert(Arc::new(domains::vault::nex::NexSecrets {
+        store,
+        key,
+        hub,
+    }));
     Ok(())
 }
 
@@ -413,14 +420,18 @@ mod tests {
             .unwrap();
             assert_eq!(delivered, 3);
 
-            let cli_queued: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM app.cli_agent_outbox WHERE wid=$1 AND session_key='dev1:claude:sess1'",
+            let cli_outbox_body: String = sqlx::query_scalar(
+                "SELECT body FROM app.cli_agent_outbox WHERE wid=$1 AND session_key='dev1:claude:sess1'",
             )
             .bind(db.wid)
             .fetch_one(&db.admin)
             .await
             .unwrap();
-            assert_eq!(cli_queued, 1);
+            let cli_decoded: serde_json::Value = ws.cipher.decrypt_json(&cli_outbox_body).unwrap();
+            assert_eq!(
+                cli_decoded["actor"],
+                format!("secret:{}", cli_req["requestId"].as_str().unwrap())
+            );
 
             let ext_msg: String = sqlx::query_scalar(
                 "SELECT content FROM app.message WHERE wid=$1 AND bot_id='b-ext' AND source_key=$2",
