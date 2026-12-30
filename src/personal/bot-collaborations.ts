@@ -142,6 +142,18 @@ export function memberCanHandoff(member: BotCollaborationMember): boolean {
   return Boolean(!member.lead && !member.handedTo && member.canHandoff === true && member.runId);
 }
 
+export function handoffStartingText(
+  member: BotCollaborationMember,
+  members: readonly BotCollaborationMember[],
+  itemTitle?: string,
+): string {
+  if (member.activity && member.activity !== "接手中" && member.activity !== itemTitle) {
+    return member.activity;
+  }
+  const prev = member.takenFrom ? members.find((entry) => entry.name === member.takenFrom) : undefined;
+  return prev ? `等 ${memberLabel(prev.engine)} 停下后开始` : "正在启动";
+}
+
 export function memberState(member: BotCollaborationMember, waiting: boolean, alone = false): CollaborationState {
   if (member.handedTo) return { label: `已交给 ${member.handedTo}`, tone: "idle" };
   if (member.stop) return { label: formatTeamStopReason(member.stop) ?? "已停下", tone: "fail" };

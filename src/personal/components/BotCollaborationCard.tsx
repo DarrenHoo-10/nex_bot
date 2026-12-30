@@ -15,6 +15,7 @@ import {
   currentStep,
   decisionConflictMessage,
   formatCollaborationDuration,
+  handoffStartingText,
   isDecisionConflict,
   memberCanHandoff,
   memberLabel,
@@ -454,15 +455,10 @@ export function BotCollaborationCard({ item }: { item: BotCollaboration }) {
     const canHandOffNow = running && memberCanHandoff(member);
     const showPrimaryHandoff = canHandOffNow && Boolean(stopText || member.status === "failed" || member.status === "stopped");
     const showMoreHandoff = canHandOffNow && !showPrimaryHandoff;
-    const prevMember = member.takenFrom
-      ? item.members.find((entry) => entry.name === member.takenFrom)
-      : undefined;
     const subline = handedText
       ?? stopText
       ?? (member.takenFrom && member.status === "starting"
-        ? (!member.activity || member.activity === "接手中" || member.activity === item.title
-          ? (prevMember ? `等 ${memberLabel(prevMember.engine)} 停下后开始` : "正在启动")
-          : member.activity)
+        ? handoffStartingText(member, item.members, item.title)
         : (member.takenFrom && (!member.activity || member.activity === item.title) ? `接手自 ${member.takenFrom}` : member.activity));
     const showRightState = !stopText && !handedText;
     const rowMain = (

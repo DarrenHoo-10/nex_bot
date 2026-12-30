@@ -9,7 +9,7 @@ import { formatTeamStopReason } from "../cli-agents/team";
 import { userErrorText } from "../../lib/http-errors";
 import { RichText } from "../AgentDesktop";
 import { addBackStep } from "../android-back";
-import { collaborationOpen, memberCanHandoff, memberLabel, memberState, panelEntries, useCollaborations, type PanelEntry } from "../bot-collaborations";
+import { collaborationOpen, handoffStartingText, memberCanHandoff, memberLabel, memberState, panelEntries, useCollaborations, type PanelEntry } from "../bot-collaborations";
 import { CliApiError, fetchItems, sendMessage } from "../cli-agents/api";
 import { useSheetSwipeDown } from "../cli-agents/RequestCard";
 import { HarnessMark } from "../cli-agents/tokendance/HarnessMark";
@@ -391,7 +391,7 @@ export function BotCollaborationPanel({
     <div className="collab-panel-notice" data-tone="taken" role="status">
       <span className="collab-panel-notice-text">
         {member.status === "starting"
-          ? `接手中 · 正在停止 ${member.takenFrom}`
+          ? handoffStartingText(member, item.members, item.title)
           : member.status === "running"
             ? `接手中 · 接手自 ${member.takenFrom}`
             : `接手自 ${member.takenFrom}`}
@@ -437,9 +437,7 @@ export function BotCollaborationPanel({
           }}
         >
           {!key ? (
-            <p className="collab-quiet">
-              {member.takenFrom && member.status === "starting" ? "接手中，等待旧会话停止…" : "还没开始"}
-            </p>
+            <p className="collab-quiet">还没开始</p>
           ) : !entries ? (
             error ? null : <p className="collab-quiet">正在载入…</p>
           ) : !entries.length && !echoes.length ? (
