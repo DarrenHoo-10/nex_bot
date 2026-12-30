@@ -125,6 +125,7 @@ pub struct Services {
 #[derive(Clone, Copy)]
 pub enum Handler {
     Catalog,
+    Find,
     Reflect,
     Local(Local),
     ChatImage(ChatImage),
@@ -351,6 +352,16 @@ impl Registry {
     pub(super) fn bind_services(&self, services: Services) -> Result<()> {
         self.services.set(services).map_err(|_| CoreError::Conflict)
     }
+    #[cfg(test)]
+    pub(super) fn bind_memory(
+        &self,
+        store: PgStore,
+        config: &Arc<domains::memory::Config>,
+    ) -> Result<()> {
+        self.memory
+            .set((store, Arc::downgrade(config)))
+            .map_err(|_| CoreError::Conflict)
+    }
 }
 impl ToolBindings for Registry {
     fn model_media<'a>(
@@ -432,6 +443,7 @@ impl ToolBindings for Registry {
                     | Handler::Prepared(_)
                     | Handler::Stateful(_)
                     | Handler::Device(_)
+                    | Handler::Find
                     | Handler::Reflect
             ),
             gate: e.gate,
@@ -468,6 +480,7 @@ impl ToolBindings for Registry {
                 | Handler::Prepared(_)
                 | Handler::Stateful(_)
                 | Handler::Device(_)
+                | Handler::Find
                 | Handler::Reflect => {
                     return Ok(None);
                 }
@@ -488,6 +501,11 @@ impl ToolBindings for Registry {
     ) -> Pending<'a, Option<Outbound>> {
         Box::pin(async move {
             match self.entries.get(op.action.as_str()).map(|e| e.handler) {
+                Some(Handler::Find) => {
+                    memory::find_outbound(self.memory.get(), self.services.get(), w, tx, op)
+                        .await
+                        .map(Some)
+                }
                 Some(Handler::Reflect) => memory::reflection(self.memory.get(), w, tx, op)
                     .await
                     .map(Some),

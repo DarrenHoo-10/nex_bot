@@ -209,6 +209,9 @@ impl<M: Send> PgTx<M> {
                AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=m.conversation_id)
                AND (
                  (m.source_key LIKE 'knowledge-reminder:%' AND m.role='system' AND m.task_id IS NULL AND m.conversation_id IS NULL) OR
+                 (m.source_key LIKE 'memory-health:%' AND m.role='system' AND m.task_id IS NULL AND m.conversation_id IS NULL
+                  AND EXISTS(SELECT FROM app.memory_alerts a WHERE a.wid=$1 AND a.cleared_at IS NULL
+                             AND m.source_key='memory-health:'||a.todo_id)) OR
                  (m.source_key LIKE 'answer:%' AND m.role='assistant') OR
                  ((m.source_key LIKE 'job-report:%' OR (m.source_key LIKE 'routine-report:%' AND coalesce(t.status,'')<>'cancelled'))
                   AND (m.role='assistant' OR (m.role='system' AND m.kind='error')))

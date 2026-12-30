@@ -2,6 +2,7 @@ use super::*;
 
 mod automatic;
 mod core_refs;
+mod recall;
 pub(super) use automatic::{Access, CandidateQuery, Page, authorized, keys, owner_verified_refs};
 pub(super) use core_refs::permitted_residents;
 

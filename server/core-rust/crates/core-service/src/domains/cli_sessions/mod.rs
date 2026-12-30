@@ -1,5 +1,6 @@
 //! Workspace-scoped hub. D04 owns sockets, D25 owns CLI generations and receipts.
 mod answer;
+mod auto_context;
 mod environment;
 mod review;
 pub use environment::Environment;
@@ -168,6 +169,9 @@ struct Inner {
     lose_approval_ack: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     fail_overview_rebuild: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    test_auto_context: OnceLock<auto_context::TestAutoContextFn>,
+    auto_context: Mutex<auto_context::State>,
     overview: overview::OverviewState,
     sync: OnceLock<Weak<crate::domains::sync_push::Sync>>,
     cards: nex::Cards,
@@ -272,6 +276,9 @@ impl Hub {
             lose_approval_ack: Default::default(),
             #[cfg(test)]
             fail_overview_rebuild: Default::default(),
+            #[cfg(test)]
+            test_auto_context: OnceLock::new(),
+            auto_context: Mutex::default(),
             overview: Default::default(),
             sync: OnceLock::new(),
             cards: Mutex::default(),
@@ -778,6 +785,19 @@ impl Hub {
         args: Value,
         call: &Call,
     ) -> Result<Value> {
+        self.op_pinned_inner(ctx, source, target, op, args, call, None)
+            .await
+    }
+    pub(super) async fn op_pinned_inner(
+        &self,
+        ctx: &WorkspaceContext,
+        source: &str,
+        target: (&str, Option<Uuid>),
+        op: &str,
+        args: Value,
+        call: &Call,
+        direct_auto_context: Option<(&str, Option<&str>)>,
+    ) -> Result<Value> {
         let (device, pinned) = target;
         self.check(ctx)?;
         if source.is_empty() || !device_id(device) || !args.is_object() {
@@ -823,6 +843,22 @@ impl Hub {
         {
             return Err(err(CliErrorCode::Paused));
         }
+        let mut args = args;
+        let mut applied_prefix_len = 0usize;
+        let mut consume_after_dispatch = direct_auto_context.is_some();
+        if let Some((session_key, prefix_opt)) = direct_auto_context {
+            if tx.cli_auto_context_session(session_key).await?.disqualified {
+                self.consume_fresh_auto_context(session_key);
+                consume_after_dispatch = false;
+            } else if let Some(prefix) = prefix_opt
+                && let Some(orig) = args["text"].as_str()
+                && let Some(wrapped) =
+                    core_domain::domains::cli_sessions::auto_context::wrap_prompt(prefix, orig)
+            {
+                args["text"] = json!(wrapped);
+                applied_prefix_len = prefix.len();
+            }
+        }
         let actor = ctx.session().map_or("core", |s| s.id.as_str());
         let req = Operation {
             source,
@@ -838,31 +874,67 @@ impl Hub {
             Reservation::Replay(v) => return Ok(v),
             Reservation::New(id) => id,
         };
-        let mut args = args;
+        let fresh_start_cwd = (op == "start"
+            && self.is_private_owner_ctx(ctx)
+            && core_domain::domains::cli_sessions::auto_context::is_fresh_start_args(&args))
+        .then(|| args["cwd"].as_str().unwrap_or_default().trim().to_owned());
+        let stop_key = (op == "stop_session")
+            .then(|| args["ref"].as_str().map(|r| format!("{device}:{r}")))
+            .flatten();
         if op == "start"
             && let Some(fields) = args.as_object_mut()
         {
             fields.remove("parentId");
         }
         if matches!(op, "send" | "steer") {
-            self.deliver_media(&mut tx, device, &mut args).await?
+            self.deliver_media_with_prefix(&mut tx, device, &mut args, applied_prefix_len)
+                .await?;
         }
         let notify = self.0.receipts.subscribe();
-        self.commit_dispatch(
-            tx,
-            Dispatch {
-                device: device.into(),
-                id: id.clone(),
-                op: op.into(),
-                args,
-                timeout,
-            },
-            socket,
-            call,
-        )
-        .await?;
-        self.wait_op(ctx, (device, socket), &id, timeout, call, notify)
-            .await
+        let dispatched = self
+            .commit_dispatch(
+                tx,
+                Dispatch {
+                    device: device.into(),
+                    id: id.clone(),
+                    op: op.into(),
+                    args,
+                    timeout,
+                },
+                socket,
+                call,
+            )
+            .await;
+        if matches!(&dispatched, Ok(()) | Err(CoreError::UnknownEffect))
+            && consume_after_dispatch
+            && let Some((session_key, _)) = direct_auto_context
+        {
+            self.consume_fresh_auto_context(session_key);
+        }
+        dispatched?;
+        let result = self
+            .wait_op(ctx, (device, socket), &id, timeout, call, notify)
+            .await?;
+        if let Some(fallback_cwd) = fresh_start_cwd
+            && let Some(started_key) = result["key"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| result["ref"].as_str().map(|r| format!("{device}:{r}")))
+        {
+            let resolved_cwd = result["cwd"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or(fallback_cwd);
+            self.mark_fresh_auto_context(started_key, device, socket, resolved_cwd, ctx);
+        }
+        if result["stopped"] == true
+            && let Some(key) = stop_key
+        {
+            self.forget_fresh_auto_context(&key);
+        }
+        Ok(result)
     }
     async fn wait_op(
         &self,
@@ -929,6 +1001,16 @@ impl Hub {
         b: &Value,
         call: &Call,
     ) -> Result<Value> {
+        self.submit_with_state(ctx, None, key, b, call).await
+    }
+    pub(super) async fn submit_with_state(
+        &self,
+        ctx: &WorkspaceContext,
+        app: Option<&crate::http::AppState>,
+        key: &str,
+        b: &Value,
+        call: &Call,
+    ) -> Result<Value> {
         let resolved = self.0.store.read(ctx).await?.cli_resolve_board(key).await?;
         let key = resolved
             .as_ref()
@@ -989,7 +1071,8 @@ impl Hub {
             if human {
                 fields.insert("actor".into(), json!("user"));
                 fields.remove("noQueueFallback");
-            } else if !fields.contains_key("actor") {
+            } else if fields.get("actor").is_none_or(|actor| actor == "user") {
+                // A job cannot opt into owner-only recall via a supplied actor.
                 fields.insert("actor".into(), json!("core"));
             }
         }
@@ -1010,6 +1093,18 @@ impl Hub {
         }
         let hooks = self.0.teams.get().filter(|_| human);
         let (v, created) = tx.cli_submit_once(key, &body, &self.0.cipher).await?;
+        if human
+            && created
+            && body["regenerate"] != true
+            && body["delivery"] != "steer"
+            && let Some(entry_id) = v["messageId"].as_str()
+            && let Some(req_id) = body["requestId"].as_str()
+            && core_domain::domains::cli_sessions::auto_context::is_plain_human_send_request_id(
+                req_id,
+            )
+        {
+            self.remember_queued_auto_context(key, entry_id, ctx);
+        }
         if created && let Some(hooks) = hooks {
             hooks.team_user_input(&mut tx, key).await?;
         }
@@ -1046,7 +1141,7 @@ impl Hub {
         tx.commit().await?;
         let immediate = body["delivery"] != "queue";
         if v["status"] == "pending" {
-            let _ = self.pump(key).await;
+            let _ = self.pump_with_state(key, app, human.then_some(ctx)).await;
         }
         // Admission is durable. Never turn a failed notification into a
         // pre-dispatch error that invites the caller to send again.
@@ -1174,47 +1269,7 @@ impl Hub {
     }
 
     async fn pump(&self, key: &str) -> Result<()> {
-        let (d, _) = split(key)?;
-        let (socket, via) = {
-            let links = self.links()?;
-            let Some(l) = links.get(d).filter(|l| l.ready) else {
-                return Ok(());
-            };
-            (
-                l.socket,
-                l.sessions
-                    .get(key)
-                    .and_then(|s| s["sendVia"].as_str())
-                    .map(str::to_owned),
-            )
-        };
-        let mut tx = self.write(&self.0.job, &self.call()).await?;
-        if let Some(mut op) = tx
-            .cli_claim(key, socket, via.as_deref(), &self.0.cipher)
-            .await?
-        {
-            if matches!(op.op.as_str(), "start" | "continue") {
-                let links = self.links()?;
-                let l = links
-                    .get(d)
-                    .filter(|l| l.socket == socket && l.ready)
-                    .ok_or(err(CliErrorCode::Busy))?;
-                launch::validate(&self.0.job, &l.cap, &op.op, &op.args)?;
-            } else {
-                if !self
-                    .links()?
-                    .get(d)
-                    .is_some_and(|l| l.socket == socket && l.ready && l.sessions.contains_key(key))
-                {
-                    return Err(err(CliErrorCode::Busy));
-                }
-                self.deliver_media(&mut tx, d, &mut op.args).await?;
-            }
-            self.commit_dispatch(tx, op, socket, &self.call()).await?;
-        } else {
-            tx.commit().await?;
-        }
-        Ok(())
+        self.pump_with_state(key, None, None).await
     }
 }
 impl Sessions for Hub {
@@ -1468,7 +1523,10 @@ pub const JOBS: &[jobs::Job] = &[
                     if run.stop.is_cancelled() {
                         break;
                     }
-                    if h.pump(&key).await.is_err() {
+                    if h.pump_with_state(&key, Some(&run.state), None)
+                        .await
+                        .is_err()
+                    {
                         eprintln!("CLI queue dispatch deferred")
                     }
                 }
@@ -1487,6 +1545,8 @@ pub const JOBS: &[jobs::Job] = &[
         },
     },
 ];
+#[cfg(test)]
+mod auto_context_tests;
 #[cfg(test)]
 mod nex_tests;
 #[cfg(test)]

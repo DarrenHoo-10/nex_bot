@@ -21,6 +21,11 @@ async fn check(run: jobs::Run) -> Result<Option<Instant>> {
     if !raised.is_empty() {
         eprintln!("memory.health: raised {} alert(s)", raised.len());
     }
+    // Always retry outstanding todos, including rounds with no new alerts.
+    // A failed publication cannot roll back the health check or its todos.
+    let mut notices = store.write(&run.context, &run.fence).await?;
+    notices.publish_memory_stalls().await?;
+    notices.commit().await?;
     Ok(None)
 }
 

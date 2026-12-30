@@ -59,6 +59,7 @@ pub enum Action {
     /// Query only, never resubmit.
     Receipt,
 }
+pub mod auto_context;
 pub mod supervision;
 pub mod sync;
 

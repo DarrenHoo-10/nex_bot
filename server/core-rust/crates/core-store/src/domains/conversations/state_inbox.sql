@@ -41,7 +41,8 @@ LEFT JOIN LATERAL (
     AND m.content<>'[已遗忘]' AND trim(m.content)<>''
     AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=m.task_id)
     AND NOT EXISTS(SELECT FROM app.chat_external e WHERE e.conversation_id=m.conversation_id)
-    AND ((m.source_key LIKE 'knowledge-reminder:%' AND m.role='system' AND m.task_id IS NULL AND m.conversation_id IS NULL)
+    AND (((m.source_key LIKE 'knowledge-reminder:%' OR m.source_key LIKE 'memory-health:%')
+          AND m.role='system' AND m.task_id IS NULL AND m.conversation_id IS NULL)
       OR (m.source_key LIKE 'answer:%' AND m.role='assistant')
       OR ((m.source_key LIKE 'job-report:%' OR (m.source_key LIKE 'routine-report:%' AND k.status IS DISTINCT FROM 'cancelled'))
           AND (m.role='assistant' OR (m.role='system' AND m.kind='error'))))

@@ -238,7 +238,7 @@ async fn embed_pool(
     if now >= deadline {
         return Err(CoreError::Timeout);
     }
-    let prepared = tokio::time::timeout_at(
+    let prepared = Providers::timeout_at(
         deadline.min(now + Duration::from_secs(2)),
         lookup.prepare_embeddings(pool, 8),
     )
@@ -400,6 +400,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
         })
         .await
         .map_err(|_| CoreError::Timeout)??;
+        let providers = providers.measured(store, ctx, "workspace", "background");
         if providers.model().is_some() {
             let lookup = Search {
                 store,
