@@ -29,6 +29,10 @@ pub const TABLES: &[Mapping] = &[
                 nullable: true,
                 ..Column::new("api_json", Text)
             },
+            Column {
+                nullable: true,
+                ..Column::new("pool_json", Text)
+            },
             Column::new("team", Boolean),
         ],
     ),

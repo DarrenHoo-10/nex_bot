@@ -147,6 +147,7 @@ pub fn result(dev: &str, name: &str, expected: Option<&str>, v: &Value) -> Resul
             Ok(json!({"accounts":accounts::snapshot(dev,&v["accounts"])?}))
         }
         "account_shell_scan" => accounts::imports(&v["imports"]),
+        "account_pool_scan" => accounts::pool_import(v),
         "auth_start" | "auth_submit" => Ok(json!({"flow":accounts::flow(dev,&v["flow"])?})),
         "harness_status" => Ok(
             json!({"harnesses":array(&v["harnesses"],5)?.iter().map(harness).collect::<Result<Vec<_>>>()?}),

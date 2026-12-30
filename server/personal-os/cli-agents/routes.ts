@@ -293,6 +293,7 @@ export class CliAgentRoutes {
         case "/api/cli-agents/accounts/probe": return await this.probeAccounts(request, data);
         case "/api/cli-agents/accounts/shell-scan": return await this.shellAccounts(request, data);
         case "/api/cli-agents/accounts/shell-import": return await this.shellAccounts(request, data, true);
+        case "/api/cli-agents/accounts/pool-scan": return await this.scanAgyPool(request, data);
         case "/api/cli-agents/harnesses/status": return await this.harnessStatus(request, data);
         case "/api/cli-agents/harnesses/install": return await this.installHarness(request, data);
         case "/api/cli-agents/harnesses/upgrade": return await this.upgradeHarness(request, data);
@@ -1041,7 +1042,7 @@ export class CliAgentRoutes {
     if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
     return { status: 200, body: {
       accounts: this.hub.accounts(deviceId),
-      api: this.hub.hasFeature(deviceId, "accountApi"), shell: this.hub.hasFeature(deviceId, "accountShell"),
+      api: this.hub.hasFeature(deviceId, "accountApi"), shell: this.hub.hasFeature(deviceId, "accountShell"), pool: this.hub.hasFeature(deviceId, "agyPool"),
     } };
   }
 
@@ -1059,10 +1060,22 @@ export class CliAgentRoutes {
         return cliErrorResult("conflict", "该账号仍有绑定会话，仅支持修改名称；如需更改目录请新建账号");
       }
     }
-    // Never log the key.
-    this.store.audit("cli.account_upsert", "device", deviceId, { sessionId: request.sessionId, engine: input.engine, id: input.id, ...(input.api ? { baseUrl: input.api.baseUrl } : {}) });
+    // Never log the key or one-time access code.
+    this.store.audit("cli.account_upsert", "device", deviceId, {
+      sessionId: request.sessionId,
+      engine: input.engine,
+      id: input.id,
+      ...(input.api ? { baseUrl: input.api.baseUrl } : {}),
+      ...(input.agyPool ? { gatewayUrl: input.agyPool.gatewayUrl } : {}),
+    });
     const result = await this.hub.upsertAccount(request.sessionId, deviceId, input);
     return { status: 200, body: result };
+  }
+
+  private async scanAgyPool(request: CliRouteRequest, data: Record<string, unknown>): Promise<CliRouteResult> {
+    const { deviceId } = data;
+    if (!isCliDeviceId(deviceId)) return cliErrorResult("invalid");
+    return { status: 200, body: await this.hub.scanAgyPool(request.sessionId, deviceId) };
   }
 
   /** Endpoint and key pairs in the computer's shell aliases: what is there, or saving the chosen ones. */
@@ -1812,6 +1825,7 @@ const POST_ROUTES = new Set([
   "/api/cli-agents/accounts/probe",
   "/api/cli-agents/accounts/shell-scan",
   "/api/cli-agents/accounts/shell-import",
+  "/api/cli-agents/accounts/pool-scan",
   "/api/cli-agents/harnesses/status",
   "/api/cli-agents/harnesses/install",
   "/api/cli-agents/harnesses/upgrade",

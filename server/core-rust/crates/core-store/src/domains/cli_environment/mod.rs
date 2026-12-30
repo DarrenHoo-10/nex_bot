@@ -38,7 +38,7 @@ const ALIASES_REPO: &str = alias_listing!("AND device_id=$2 AND repo_root_key=$3
 const ALIAS_PATH: &str =
     "SELECT * FROM app.cli_worktree_aliases WHERE wid=$1 AND device_id=$2 AND path_key=$3";
 const ACCOUNTS:&str="SELECT jsonb_strip_nulls(jsonb_build_object('id',account_id,'name',name,'engine',engine,'builtIn',built_in,'isDefault',is_default,'sharedHome',shared_home,
- 'continuationKey',continuation_key,'dirLabel',dir_label,'status',status,'statusDetail',status_detail,'team',team)) AS account,quota_json,api_json
+ 'continuationKey',continuation_key,'dirLabel',dir_label,'status',status,'statusDetail',status_detail,'team',team)) AS account,quota_json,api_json,pool_json
  FROM app.cli_agent_accounts WHERE wid=$1 AND device_id=$2 ORDER BY engine,is_default DESC,built_in DESC,lower(name),account_id LIMIT 128";
 
 fn alias(r: PgRow) -> Result<Value> {
@@ -102,12 +102,12 @@ impl<M: Send> PgTx<M> {
         rows.into_iter()
             .map(|row| {
                 let mut a: Value = row.try_get("account").map_err(db_error)?;
-                for (col, key) in [("api_json", "api"), ("quota_json", "weekly")] {
+                for (col, key) in [("api_json", "api"), ("quota_json", "weekly"), ("pool_json", "agyPool")] {
                     if let Some(value) = row
                         .try_get::<Option<String>, _>(col)
                         .map_err(db_error)?
                         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                        && (key == "api" || value.as_array().is_some_and(|a| !a.is_empty()))
+                        && (key == "api" || key == "agyPool" || value.as_array().is_some_and(|a| !a.is_empty()))
                     {
                         a[key] = value
                     }
@@ -179,9 +179,9 @@ impl PgWrite {
         sqlx::query("SELECT id FROM app.devices WHERE wid=$1 AND id=$2 AND connection=$3 AND status='bound' FOR UPDATE")
  .bind(w).bind(dev).bind(socket).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||cli(Code::DeviceOffline,""))?;
         self.cli_clear_accounts(dev).await?;
-        sqlx::query(r#"INSERT INTO app.cli_agent_accounts(wid,device_id,account_id,engine,name,built_in,is_default,shared_home,continuation_key,dir_label,status,status_detail,quota_json,api_json,team,updated_at)
- SELECT $1,$2,id,engine,name,"builtIn","isDefault","sharedHome","continuationKey","dirLabel",status,"statusDetail",nullif(weekly::text,'[]'),api::text,coalesce(team,false),$4
- FROM jsonb_to_recordset($3::jsonb) AS a(id text,engine text,name text,"builtIn" boolean,"isDefault" boolean,"sharedHome" boolean,"continuationKey" text,"dirLabel" text,status text,"statusDetail" text,weekly jsonb,api jsonb,team boolean)"#)
+        sqlx::query(r#"INSERT INTO app.cli_agent_accounts(wid,device_id,account_id,engine,name,built_in,is_default,shared_home,continuation_key,dir_label,status,status_detail,quota_json,api_json,pool_json,team,updated_at)
+ SELECT $1,$2,id,engine,name,"builtIn","isDefault","sharedHome","continuationKey","dirLabel",status,"statusDetail",nullif(weekly::text,'[]'),api::text,"agyPool"::text,coalesce(team,false),$4
+ FROM jsonb_to_recordset($3::jsonb) AS a(id text,engine text,name text,"builtIn" boolean,"isDefault" boolean,"sharedHome" boolean,"continuationKey" text,"dirLabel" text,status text,"statusDetail" text,weekly jsonb,api jsonb,"agyPool" jsonb,team boolean)"#)
  .bind(w).bind(dev).bind(sqlx::types::Json(&accounts)).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
         Ok(accounts)
     }

@@ -1,13 +1,16 @@
 import { userErrorText } from "../../lib/http-errors";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Check, Copy, ExternalLink, KeyRound, LoaderCircle, Pencil, Plus, RefreshCw, SquareTerminal, Trash2, X } from "lucide-react";
+import { AlertCircle, ArrowLeft, Check, Copy, ExternalLink, KeyRound, LoaderCircle, Pencil, Plus, RefreshCw, SquareTerminal, Trash2, X } from "lucide-react";
 import {
   CLI_ACCOUNT_ENGINES,
+  cliAgyPoolGatewayUrl,
   cliApiBaseUrl,
+  defaultCliAccountId,
   isCliModel,
   supportsCliApi,
   type CliAccountEngine,
   type CliAccountView,
+  type CliAgyPoolLocalImport,
   type CliShellImport,
   type CliAuthFlowView,
   type CliAuthMethod,
@@ -19,9 +22,13 @@ import {
   cliErrorText,
   fetchAccounts,
   fetchAccountSupport,
+  fetchHarnessStatus,
+  fetchModels,
   importShellAccounts,
+  installHarness,
   probeAccounts,
   removeAccount,
+  scanAgyPool,
   scanShellAccounts,
   setDefaultAccount,
   upsertAccount,
@@ -56,9 +63,55 @@ export interface AccountManagerDialogProps {
 type View =
   | { kind: "list" }
   | { kind: "form"; engine: CliAccountEngine; editing?: CliAccountView }
+  | { kind: "pool"; editing?: CliAccountView }
   | { kind: "auth"; account: CliAccountView }
   | { kind: "shell" }
   | { kind: "confirmRemove"; account: CliAccountView };
+
+type PoolStepKey = "install" | "login" | "register" | "heartbeat" | "models";
+type PoolStepStatus = "pending" | "running" | "done" | "error";
+
+interface PoolStepState {
+  key: PoolStepKey;
+  label: string;
+  status: PoolStepStatus;
+  detail?: string;
+}
+
+interface PoolConnectState {
+  mode: "code" | "import" | "edit";
+  gatewayUrl: string;
+  accountName: string;
+  team: boolean;
+  accountId?: string;
+  modelCount?: number;
+  needsLogin?: boolean;
+  failedStep?: PoolStepKey;
+  done?: boolean;
+  steps: PoolStepState[];
+}
+
+const POOL_STEP_ORDER: readonly PoolStepKey[] = ["install", "login", "register", "heartbeat", "models"];
+
+function poolDefaultName(gatewayUrl: string): string {
+  const raw = gatewayUrl.trim();
+  if (!raw) return "";
+  try {
+    return new URL(raw).hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    return "";
+  }
+}
+
+function initialPoolSteps(mode: PoolConnectState["mode"]): PoolStepState[] {
+  return [
+    { key: "install", label: "检查 Antigravity CLI", status: "pending" },
+    { key: "login", label: "检查本机登录", status: "pending" },
+    { key: "register", label: mode === "import" ? "导入本机账号池" : mode === "edit" ? "更新账号池配置" : "注册账号池", status: "pending" },
+    { key: "heartbeat", label: "确认连接", status: "pending" },
+    { key: "models", label: "读取模型列表", status: "pending" },
+  ];
+}
 
 export function AccountManagerDialog({
   deviceId,
@@ -95,11 +148,15 @@ export function AccountManagerDialog({
   const [apiKey, setApiKey] = useState("");
   const [model, setModel] = useState(startsWith?.api?.model ?? "");
   const [team, setTeam] = useState(startsWith?.team === true);
-  const [support, setSupport] = useState({ api: false, shell: false });
+  const [support, setSupport] = useState({ api: false, shell: false, pool: false });
   const [shell, setShell] = useState<{ imports: CliShellImport[]; picked: ReadonlySet<string> } | null>(null);
   const [sharedHome, setSharedHome] = useState(true);
   const [configDir, setConfigDir] = useState("");
   const [mainDir, setMainDir] = useState("");
+  const [poolUrl, setPoolUrl] = useState("");
+  const [poolCode, setPoolCode] = useState("");
+  const [poolImport, setPoolImport] = useState<CliAgyPoolLocalImport | null>(null);
+  const [poolProgress, setPoolProgress] = useState<PoolConnectState | null>(null);
 
   // Auth input state
   const [codexMethod, setCodexMethod] = useState<CliAuthMethod>("device");
@@ -107,6 +164,9 @@ export function AccountManagerDialog({
   const [authInput, setAuthInput] = useState("");
 
   const expectedFlowRef = useRef<{ deviceId: string; accountId: string; flowId: string } | null>(null);
+  const poolRunRef = useRef(0);
+  const poolPendingResumeRef = useRef<(() => void) | null>(null);
+  const poolNameEditedRef = useRef(false);
   const onAccountsChangeRef = useRef(onAccountsChange);
   onAccountsChangeRef.current = onAccountsChange;
 
@@ -137,6 +197,21 @@ export function AccountManagerDialog({
     fetchAccountSupport(deviceId).then((next) => { if (live) setSupport(next); }).catch(() => undefined);
     return () => { live = false; };
   }, [deviceId]);
+
+  const refreshPoolImport = useCallback(() => {
+    if (!support.pool) return;
+    scanAgyPool(deviceId).then((next) => setPoolImport(next)).catch(() => undefined);
+  }, [deviceId, support.pool]);
+
+  useEffect(() => {
+    if (!support.pool) {
+      setPoolImport(null);
+      return;
+    }
+    let live = true;
+    scanAgyPool(deviceId).then((next) => { if (live) setPoolImport(next); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [deviceId, support.pool]);
 
   const prevRefreshKeyRef = useRef(refreshKey ?? 0);
   useEffect(() => {
@@ -169,6 +244,11 @@ export function AccountManagerDialog({
         if (msg.flow.phase === "succeeded") {
           expectedFlowRef.current = null;
           void refresh(false);
+          const resume = poolPendingResumeRef.current;
+          if (resume) {
+            poolPendingResumeRef.current = null;
+            resume();
+          }
         } else if (msg.flow.phase === "failed" || msg.flow.phase === "cancelled") {
           expectedFlowRef.current = null;
         }
@@ -214,6 +294,21 @@ export function AccountManagerDialog({
     setConfigDir("");
     setMainDir("");
     setView({ kind: "form", engine, editing });
+  };
+
+  const openPool = (editing?: CliAccountView) => {
+    poolRunRef.current += 1;
+    poolPendingResumeRef.current = null;
+    poolNameEditedRef.current = Boolean(editing);
+    setError("");
+    setFlow(null);
+    setPoolProgress(null);
+    setPoolUrl(editing?.agyPool?.gatewayUrl ?? "");
+    setPoolCode("");
+    setName(editing?.name ?? "");
+    setTeam(editing ? editing.team === true : true);
+    setView({ kind: "pool", editing });
+    refreshPoolImport();
   };
 
   const openAuth = (account: CliAccountView) => {
@@ -280,6 +375,206 @@ export function AccountManagerDialog({
     }
   };
 
+  const runPoolConnect = async (opts: {
+    mode: PoolConnectState["mode"];
+    gatewayUrl: string;
+    accountName: string;
+    team: boolean;
+    accessCode?: string;
+    existingId?: string;
+    existingIsDefault?: boolean;
+    startFrom?: PoolStepKey;
+    prevSteps?: PoolStepState[];
+  }) => {
+    const runId = ++poolRunRef.current;
+    poolPendingResumeRef.current = null;
+    const startIdx = POOL_STEP_ORDER.indexOf(opts.startFrom ?? "install");
+    let steps: PoolStepState[] = (opts.prevSteps ?? initialPoolSteps(opts.mode)).map((step, idx) =>
+      idx < startIdx ? { ...step, status: "done" } : { ...step, status: "pending", detail: undefined },
+    );
+    let connectedId = opts.existingId;
+
+    const pushProgress = (patch: Partial<PoolConnectState> = {}) => {
+      if (poolRunRef.current !== runId) return;
+      setPoolProgress({
+        mode: opts.mode,
+        gatewayUrl: opts.gatewayUrl,
+        accountName: opts.accountName,
+        team: opts.team,
+        ...(connectedId ? { accountId: connectedId } : {}),
+        steps: [...steps],
+        ...patch,
+      });
+    };
+
+    const setStep = (key: PoolStepKey, status: PoolStepStatus, detail?: string) => {
+      steps = steps.map((s) => (s.key === key ? { ...s, status, detail } : s));
+      pushProgress();
+    };
+
+    setBusy(true);
+    setError("");
+    pushProgress();
+
+    try {
+      // 1. Ensure Antigravity CLI is installed (auto-install if absent).
+      if (startIdx <= 0) {
+        setStep("install", "running");
+        const harnesses = await fetchHarnessStatus(deviceId).catch(() => []);
+        if (poolRunRef.current !== runId) return;
+        const agy = harnesses.find((h) => h.engine === "agy");
+        if (!agy?.installed) {
+          setStep("install", "running", "正在安装 Antigravity CLI…");
+          const installed = await installHarness(deviceId, "agy");
+          if (poolRunRef.current !== runId) return;
+          setStep("install", "done", installed.version ? `v${installed.version}` : "已安装");
+        } else {
+          setStep("install", "done", agy.version ? `v${agy.version}` : "已安装");
+        }
+      }
+
+      // 2. Ensure this computer has a local Antigravity Google sign-in.
+      if (startIdx <= 1) {
+        setStep("login", "running");
+        const builtInId = defaultCliAccountId("agy");
+        const probed = await probeAccounts(deviceId, builtInId, false).catch(() => accounts);
+        if (poolRunRef.current !== runId) return;
+        const builtIn = probed.find((a) => a.id === builtInId);
+        if (builtIn && builtIn.status === "unauth") {
+          setStep("login", "running", "需要先登录本机 Antigravity");
+          pushProgress({ needsLogin: true });
+          poolPendingResumeRef.current = () => {
+            void runPoolConnect({
+              ...opts,
+              existingId: connectedId,
+              startFrom: "register",
+              prevSteps: steps.map((s) => (s.key === "login" ? { ...s, status: "done", detail: "已登录" } : s)),
+            });
+          };
+          setBusy(false);
+          return;
+        }
+        setStep("login", "done", "已就绪");
+      }
+
+      // 3. Register / import / update pool account. Never re-register once connectedId is saved.
+      if (startIdx <= 2) {
+        setStep("register", "running");
+        const saved = await upsertAccount(deviceId, {
+          ...(connectedId ? { id: connectedId } : {}),
+          engine: "agy",
+          name: opts.accountName,
+          agyPool: {
+            gatewayUrl: opts.gatewayUrl,
+            ...(opts.mode === "import" ? { importLocal: true } : {}),
+            ...(opts.accessCode ? { accessCode: opts.accessCode } : {}),
+          },
+          ...((support.api || support.pool) && !opts.existingIsDefault ? { team: opts.team } : {}),
+        });
+        if (poolRunRef.current !== runId) return;
+        connectedId = saved.id;
+        setPoolCode("");
+        setStep("register", "done", opts.mode === "import" ? "已导入" : "已注册");
+      }
+
+      // 4. Confirm machine token with heartbeat.
+      if (startIdx <= 3) {
+        if (!connectedId) throw new Error("账号未保存");
+        setStep("heartbeat", "running");
+        const probedList = await probeAccounts(deviceId, connectedId, false);
+        if (poolRunRef.current !== runId) return;
+        const probed = probedList.find((a) => a.id === connectedId);
+        if (!probed || probed.status !== "ok") {
+          throw new Error(probed?.statusDetail || "账号池连接确认失败");
+        }
+        setStep("heartbeat", "done", "正常");
+      }
+
+      // 5. Read model list through the account pool.
+      if (startIdx <= 4) {
+        if (!connectedId) throw new Error("账号未保存");
+        setStep("models", "running");
+        const catalog = await fetchModels(deviceId, "agy", connectedId);
+        if (poolRunRef.current !== runId) return;
+        if (!catalog.models.length) throw new Error("账号池未返回可用模型");
+        setStep("models", "done", `${catalog.models.length} 个模型`);
+        await refresh(false);
+        refreshPoolImport();
+        pushProgress({ done: true, modelCount: catalog.models.length });
+      }
+    } catch (err) {
+      if (poolRunRef.current !== runId) return;
+      const failedStep = steps.find((s) => s.status === "running")?.key ?? opts.startFrom ?? "register";
+      const message = cliErrorText(err, "接入失败");
+      steps = steps.map((s) => (s.key === failedStep ? { ...s, status: "error", detail: message } : s));
+      pushProgress({ failedStep });
+      if (connectedId) void refresh(false);
+    } finally {
+      if (poolRunRef.current === runId) setBusy(false);
+    }
+  };
+
+  const startLocalPoolImport = (gatewayUrl: string) => {
+    const hostName = poolDefaultName(gatewayUrl) || accountHost(gatewayUrl);
+    const trimmedName = (view.kind === "pool" && poolNameEditedRef.current ? name.trim() : "") || hostName;
+    const allowTeam = view.kind === "pool" ? team : true;
+    setError("");
+    setFlow(null);
+    setPoolUrl(gatewayUrl);
+    setPoolCode("");
+    setName(trimmedName);
+    setTeam(allowTeam);
+    setView({ kind: "pool" });
+    void runPoolConnect({ mode: "import", gatewayUrl, accountName: trimmedName, team: allowTeam });
+  };
+
+  const submitPool = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (view.kind !== "pool" || busy) return;
+    const rawUrl = poolUrl.trim();
+    const normalizedUrl = cliAgyPoolGatewayUrl(rawUrl);
+    if (!rawUrl) { setError("请输入账号池地址"); return; }
+    if (!normalizedUrl) { setError("账号池地址必须是 HTTPS，本机回环地址可使用 HTTP"); return; }
+    const trimmedName = name.trim() || poolDefaultName(normalizedUrl);
+    if (!trimmedName) { setError("请输入名称"); return; }
+    const trimmedCode = poolCode.trim();
+    const editing = view.editing;
+    const urlChanged = Boolean(editing?.agyPool && editing.agyPool.gatewayUrl !== normalizedUrl);
+    if ((!editing || urlChanged) && !trimmedCode) {
+      setError("请输入接入码，或使用本机已接入的账号池");
+      return;
+    }
+    if (editing && !urlChanged && !trimmedCode && editing.status === "ok") {
+      // Name / team metadata edit only on an already-healthy pool account.
+      setBusy(true);
+      setError("");
+      try {
+        await upsertAccount(deviceId, {
+          id: editing.id,
+          engine: "agy",
+          name: trimmedName,
+          agyPool: { gatewayUrl: normalizedUrl },
+          ...((support.api || support.pool) && !editing.isDefault ? { team } : {}),
+        });
+        await refresh(false);
+        setView({ kind: "list" });
+      } catch (err) {
+        setError(cliErrorText(err, "保存失败"));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    void runPoolConnect({
+      mode: editing && !trimmedCode ? "edit" : "code",
+      gatewayUrl: normalizedUrl,
+      accountName: trimmedName,
+      team,
+      ...(trimmedCode ? { accessCode: trimmedCode } : {}),
+      ...(editing ? { existingId: editing.id, existingIsDefault: editing.isDefault } : {}),
+    });
+  };
+
   const handleSetDefault = async (account: CliAccountView) => {
     setBusy(true);
     setError("");
@@ -300,6 +595,7 @@ export function AccountManagerDialog({
     try {
       await removeAccount(deviceId, account.id);
       await refresh(false);
+      refreshPoolImport();
       setView({ kind: "list" });
     } catch (err) {
       setError(cliErrorText(err, "移除账号失败"));
@@ -376,6 +672,11 @@ export function AccountManagerDialog({
         if (updated.phase === "succeeded") {
           expectedFlowRef.current = null;
           void refresh(false);
+          const resume = poolPendingResumeRef.current;
+          if (resume) {
+            poolPendingResumeRef.current = null;
+            resume();
+          }
         } else if (updated.phase === "failed" || updated.phase === "cancelled") {
           expectedFlowRef.current = null;
         }
@@ -408,14 +709,18 @@ export function AccountManagerDialog({
     ? `${deviceName} · 账号`
     : view.kind === "form"
       ? (view.editing ? `编辑 ${view.editing.name}` : `添加 ${AGENT_LABEL[view.engine]} 账号`)
+      : view.kind === "pool" ? (view.editing ? `编辑 ${view.editing.name}` : "接入账号池")
       : view.kind === "shell" ? "从终端 alias 导入"
       : view.kind === "auth"
         ? `登录 ${view.account.name}`
         : `移除 ${view.account.name}`;
 
   const backToList = () => {
+    poolRunRef.current += 1;
+    poolPendingResumeRef.current = null;
     void cancelActiveFlow();
     setFlow(null);
+    setPoolProgress(null);
     setError("");
     setView({ kind: "list" });
   };
@@ -435,6 +740,27 @@ export function AccountManagerDialog({
           {view.kind === "list" && support.shell && (
             <button type="button" className="na-acc-shell-btn" onClick={() => void openShell()}>
               <SquareTerminal size={15} />从终端 alias 导入
+            </button>
+          )}
+          {view.kind === "list" && support.pool && poolImport?.available && poolImport.gatewayUrl && !poolImport.added && (
+            <div className="na-acc-pool-import">
+              <div className="na-acc-pool-import-main">
+                <span className="na-acc-pool-import-title">使用这台电脑已接入的账号池</span>
+                <span className="na-acc-card-sub" title={poolImport.gatewayUrl}>{accountHost(poolImport.gatewayUrl)}</span>
+              </div>
+              <button
+                type="button"
+                className="na-acc-btn is-primary"
+                disabled={busy}
+                onClick={() => startLocalPoolImport(poolImport.gatewayUrl!)}
+              >
+                一键接入
+              </button>
+            </div>
+          )}
+          {view.kind === "list" && support.pool && (
+            <button type="button" className="na-acc-shell-btn" onClick={() => openPool()}>
+              <KeyRound size={15} />接入账号池
             </button>
           )}
 
@@ -461,11 +787,12 @@ export function AccountManagerDialog({
                         <span className="na-acc-row-name">{acc.name}</span>
                         {defaultTag && <span className="na-acc-tag" data-tone="accent">{defaultTag}</span>}
                         {acc.api && <span className="na-acc-tag">API</span>}
+                        {acc.agyPool && <span className="na-acc-tag">账号池</span>}
                         {acc.team && !acc.isDefault && <span className="na-acc-tag">协作可用</span>}
                         {engine === "codex" && acc.sharedHome && !acc.builtIn && !acc.api && <span className="na-acc-tag">共享会话</span>}
                         {st && <span className="na-acc-tag" data-tone={st.tone}>{st.label}</span>}
                       </div>
-                      {!acc.api && (acc.dirLabel || acc.statusDetail) && (
+                      {!acc.api && !acc.agyPool && (acc.dirLabel || acc.statusDetail) && (
                         <div className="na-acc-card-sub" title={acc.statusDetail || acc.dirLabel}>
                           {acc.statusDetail || acc.dirLabel}
                         </div>
@@ -478,7 +805,27 @@ export function AccountManagerDialog({
                           设为默认
                         </button>
                       )}
-                      {!acc.api && <button
+                      {acc.agyPool && acc.status === "unauth" && /本机 Antigravity/.test(acc.statusDetail ?? "") && (
+                        <button
+                          type="button"
+                          className="na-acc-btn is-primary"
+                          disabled={busy}
+                          onClick={() => {
+                            const builtInAgy = accounts.find((a) => a.id === defaultCliAccountId("agy")) ?? acc;
+                            openAuth(builtInAgy);
+                          }}
+                        >
+                          <KeyRound size={13} />
+                          登录本机
+                        </button>
+                      )}
+                      {acc.agyPool && (acc.status === "conflict" || (acc.status === "unauth" && !/本机 Antigravity/.test(acc.statusDetail ?? ""))) && (
+                        <button type="button" className="na-acc-btn is-primary" disabled={busy} onClick={() => openPool(acc)}>
+                          <KeyRound size={13} />
+                          重新接入
+                        </button>
+                      )}
+                      {!acc.api && !acc.agyPool && <button
                         type="button"
                         className={`na-acc-btn${acc.status !== "ok" ? " is-primary" : ""}`}
                         disabled={busy}
@@ -488,7 +835,7 @@ export function AccountManagerDialog({
                         <KeyRound size={13} />
                         {acc.status === "ok" ? "重登" : "登录"}
                       </button>}
-                      <button type="button" className="na-acc-btn is-icon" aria-label="编辑" disabled={busy} onClick={() => openForm(engine, acc)}>
+                      <button type="button" className="na-acc-btn is-icon" aria-label="编辑" disabled={busy} onClick={() => (acc.agyPool ? openPool(acc) : openForm(engine, acc))}>
                         <Pencil size={13} />
                       </button>
                       {!acc.builtIn && (
@@ -510,6 +857,12 @@ export function AccountManagerDialog({
                   {([[false, "原生登录"], [true, "API 配置"]] as const).map(([value, label]) => (
                     <button key={label} type="button" role="radio" aria-checked={useApi === value} className={`na-dm-tab${useApi === value ? " is-active" : ""}`} onClick={() => { setError(""); setUseApi(value); }}>{label}</button>
                   ))}
+                </div>
+              )}
+              {!view.editing && support.pool && view.engine === "agy" && (
+                <div className="na-dm-tabs na-acc-kind" role="radiogroup" aria-label="账号类型">
+                  <button type="button" role="radio" aria-checked={true} className="na-dm-tab is-active">原生登录</button>
+                  <button type="button" role="radio" aria-checked={false} className="na-dm-tab" onClick={() => openPool()}>账号池</button>
                 </div>
               )}
               <label className="na-acc-field">
@@ -566,6 +919,211 @@ export function AccountManagerDialog({
                 <button type="submit" className="na-acc-btn is-primary" disabled={busy}>{busy ? "保存中…" : "保存"}</button>
               </div>
             </form>
+          )}
+
+          {view.kind === "pool" && !poolProgress && (
+            <form className="na-acc-form" onSubmit={(e) => void submitPool(e)}>
+              {!view.editing && (
+                <div className="na-dm-tabs na-acc-kind" role="radiogroup" aria-label="账号类型">
+                  <button type="button" role="radio" aria-checked={false} className="na-dm-tab" onClick={() => openForm("agy")}>原生登录</button>
+                  <button type="button" role="radio" aria-checked={true} className="na-dm-tab is-active">账号池</button>
+                </div>
+              )}
+              {!view.editing && poolImport?.available && poolImport.gatewayUrl && (
+                <div className="na-acc-pool-import">
+                  <div className="na-acc-pool-import-main">
+                    <span className="na-acc-pool-import-title">使用这台电脑已接入的账号池</span>
+                    <span className="na-acc-card-sub" title={poolImport.gatewayUrl}>{poolImport.gatewayUrl}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="na-acc-btn is-primary"
+                    disabled={busy}
+                    onClick={() => startLocalPoolImport(poolImport.gatewayUrl!)}
+                  >
+                    一键接入
+                  </button>
+                </div>
+              )}
+              <label className="na-acc-field">
+                <span>名称</span>
+                <input
+                  autoFocus
+                  maxLength={80}
+                  value={name}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setName(next);
+                    poolNameEditedRef.current = next.trim().length > 0;
+                  }}
+                  placeholder={poolDefaultName(poolUrl) || "默认使用地址主机名"}
+                />
+              </label>
+              <label className="na-acc-field">
+                <span>账号池地址</span>
+                <input
+                  inputMode="url"
+                  autoComplete="url"
+                  spellCheck={false}
+                  value={poolUrl}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setPoolUrl(next);
+                    if (!view.editing && !poolNameEditedRef.current) {
+                      setName(poolDefaultName(next));
+                    }
+                  }}
+                  placeholder="https://pool.example.com"
+                />
+              </label>
+              <label className="na-acc-field">
+                <span>接入码</span>
+                <input
+                  autoComplete="off"
+                  type="password"
+                  value={poolCode}
+                  onChange={(e) => setPoolCode(e.target.value)}
+                  placeholder={view.editing?.agyPool && view.editing.status === "ok" ? "已保存，留空不改" : "粘贴一次性接入码"}
+                />
+              </label>
+              {(support.api || support.pool) && !view.editing?.isDefault && (
+                <div className="na-acc-toggle">
+                  <span id="na-acc-pool-team">允许协作使用</span>
+                  <Switch size="sm" aria-labelledby="na-acc-pool-team" checked={team} onChange={(e) => setTeam(e.target.checked)} />
+                </div>
+              )}
+              <div className="na-acc-foot">
+                <button type="button" className="na-acc-btn" disabled={busy} onClick={() => setView({ kind: "list" })}>取消</button>
+                <button type="submit" className="na-acc-btn is-primary" disabled={busy}>
+                  {busy ? "接入中…" : view.editing?.agyPool && view.editing.status === "ok" && !poolCode.trim() ? "保存" : "接入"}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {view.kind === "pool" && poolProgress && (
+            <div className="na-acc-form">
+              <div className="na-acc-card">
+                <div className="na-acc-card-main">
+                  <div className="na-acc-row-head">
+                    <span className="na-acc-row-name">{poolProgress.accountName}</span>
+                    <span className="na-acc-tag">账号池</span>
+                  </div>
+                  <div className="na-acc-card-sub" title={poolProgress.gatewayUrl}>{accountHost(poolProgress.gatewayUrl)}</div>
+                </div>
+              </div>
+
+              <div className="na-acc-steps" aria-live="polite">
+                {poolProgress.steps.map((step) => (
+                  <div key={step.key} className="na-acc-step" data-state={step.status}>
+                    <span className="na-acc-step-icon">
+                      {step.status === "running" ? <LoaderCircle size={14} className="na-busy-icon" />
+                        : step.status === "done" ? <Check size={14} />
+                        : step.status === "error" ? <AlertCircle size={14} />
+                        : <span className="na-acc-step-dot" />}
+                    </span>
+                    <div className="na-acc-step-body">
+                      <span>{step.label}</span>
+                      {step.detail && <span className="na-acc-step-detail">{step.detail}</span>}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {poolProgress.needsLogin && (
+                <div className="na-acc-form">
+                  {!flow && (
+                    <div className="na-acc-foot">
+                      <button
+                        type="button"
+                        className="na-acc-btn is-primary"
+                        disabled={busy}
+                        onClick={() => {
+                          const builtIn = accounts.find((a) => a.id === defaultCliAccountId("agy")) ?? {
+                            id: defaultCliAccountId("agy"),
+                            engine: "agy",
+                            name: "默认",
+                            builtIn: true,
+                            isDefault: true,
+                            sharedHome: false,
+                            continuationKey: "",
+                            dirLabel: "",
+                            status: "unauth",
+                          };
+                          void startAuth(builtIn, "oauth");
+                        }}
+                      >
+                        使用 Google 登录
+                      </button>
+                    </div>
+                  )}
+                  {flow && flow.phase === "starting" && (
+                    <div className="na-acc-card-sub"><LoaderCircle size={14} className="na-busy-icon" /> 正在连接电脑…</div>
+                  )}
+                  {flow?.url && (
+                    <a className="na-acc-btn is-primary" href={flow.url} target="_blank" rel="noopener noreferrer">
+                      <ExternalLink size={14} />打开登录页面
+                    </a>
+                  )}
+                  {flow && flow.phase === "code_input" && (
+                    <form className="na-acc-form" onSubmit={(e) => void submitAuthValue(e)}>
+                      <label className="na-acc-field">
+                        <span>授权码或回调链接</span>
+                        <input autoFocus value={authInput} onChange={(e) => setAuthInput(e.target.value)} placeholder="粘贴到此处" />
+                      </label>
+                      <div className="na-acc-foot">
+                        <button type="submit" className="na-acc-btn is-primary" disabled={busy || !authInput.trim()}>
+                          {busy ? "验证中…" : "提交"}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                  {flow && (flow.phase === "failed" || flow.phase === "cancelled") && (
+                    <div className="na-acc-form">
+                      {flow.error && <div className="na-acc-error">{userErrorText(flow.error)}</div>}
+                      <div className="na-acc-foot">
+                        <button type="button" className="na-acc-btn" onClick={() => setFlow(null)}>重试登录</button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {poolProgress.done && (
+                <div className="na-acc-pool-connected">
+                  <span>已连接{poolProgress.modelCount ? ` · ${poolProgress.modelCount} 个模型` : ""}</span>
+                  <button type="button" className="na-acc-btn is-primary" onClick={backToList}>完成</button>
+                </div>
+              )}
+
+              {poolProgress.failedStep && (
+                <div className="na-acc-foot">
+                  {!poolProgress.accountId && (
+                    <button type="button" className="na-acc-btn" disabled={busy} onClick={() => setPoolProgress(null)}>
+                      返回修改
+                    </button>
+                  )}
+                  <button type="button" className="na-acc-btn" disabled={busy} onClick={backToList}>取消</button>
+                  <button
+                    type="button"
+                    className="na-acc-btn is-primary"
+                    disabled={busy}
+                    onClick={() => void runPoolConnect({
+                      mode: poolProgress.mode,
+                      gatewayUrl: poolProgress.gatewayUrl,
+                      accountName: poolProgress.accountName,
+                      team: poolProgress.team,
+                      ...(poolProgress.accountId ? { existingId: poolProgress.accountId } : {}),
+                      ...(poolProgress.failedStep === "register" && poolCode.trim() ? { accessCode: poolCode.trim() } : {}),
+                      startFrom: poolProgress.failedStep,
+                      prevSteps: poolProgress.steps,
+                    })}
+                  >
+                    重试
+                  </button>
+                </div>
+              )}
+            </div>
           )}
 
           {view.kind === "shell" && (
@@ -709,7 +1267,13 @@ export function AccountManagerDialog({
 
           {view.kind === "confirmRemove" && (
             <div className="na-acc-form">
-              <div className="na-acc-card-sub">{view.account.api ? "同时删除这台电脑上保存的 API Key，会话历史保留。" : "仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。"}</div>
+              <div className="na-acc-card-sub">
+                {view.account.api
+                  ? "同时删除这台电脑上保存的 API Key，会话历史保留。"
+                  : view.account.agyPool
+                    ? "同时删除这台电脑上保存的账号池令牌，不影响本机 agy-rotate 配置和会话历史。"
+                    : "仅从 NexBot 移除该账号配置，不删除电脑本地文件与会话历史。"}
+              </div>
               <div className="na-acc-foot">
                 <button type="button" className="na-acc-btn" disabled={busy} onClick={() => setView({ kind: "list" })}>取消</button>
                 <button type="button" className="na-acc-btn is-danger" disabled={busy} onClick={() => void handleRemove(view.account)}>

@@ -919,7 +919,28 @@ describe("operations", () => {
     ])).not.toContain(key);
 
     expect((await f.call("cli-agents/accounts/shell-import", { deviceId: device.id, ids: ["a"] })).status).toBe(200);
-    expect((await f.call(`cli-agents/accounts?deviceId=${device.id}`)).data).toEqual({ accounts: [{ ...view, deviceId: device.id }], api: true, shell: true });
+    expect((await f.call(`cli-agents/accounts?deviceId=${device.id}`)).data).toEqual({ accounts: [{ ...view, deviceId: device.id }], api: true, shell: true, pool: false });
+  });
+
+  it("passes an account pool's access code to its computer and keeps it out of every record", async () => {
+    const f = await fixture();
+    const device = await connectDevice(f, "pool-keys", { cap: { ...CAP, features: ["accounts", "accountApi", "agyPool"] } });
+    const accessCode = "pool-onetime-code-synthetic-9999";
+    const view = {
+      id: "acc_pool_1", engine: "agy", name: "pool.example.test", builtIn: false, isDefault: false, sharedHome: false, continuationKey: "k", dirLabel: "",
+      status: "ok", agyPool: { gatewayUrl: "https://pool.example.test" }, team: true,
+    };
+    device.onOp = (message) => message.op === "account_upsert" ? { ok: true, result: { account: view } } : defaultOp(message);
+    const input = { engine: "agy", name: "pool.example.test", team: true, agyPool: { gatewayUrl: "https://pool.example.test", accessCode } };
+    expect(await f.call("cli-agents/accounts/upsert", { deviceId: device.id, ...input })).toMatchObject({ status: 200, data: { account: view } });
+    expect(device.ops("account_upsert")[0].args).toEqual(input);
+    const opRows = f.app.store.all("SELECT args_json FROM cli_agent_ops");
+    const auditRows = f.app.store.all("SELECT details_json FROM audit_records");
+    expect(JSON.stringify([opRows, auditRows])).not.toContain(accessCode);
+    expect(JSON.parse(String(opRows[0]?.args_json ?? "{}"))).toMatchObject({
+      agyPool: { gatewayUrl: "https://pool.example.test", accessCode: "redacted" },
+    });
+    expect((await f.call(`cli-agents/accounts?deviceId=${device.id}`)).data).toMatchObject({ api: true, shell: false, pool: true });
   });
 
   it("refuses an endpoint and key for a computer whose NexBot would drop them", async () => {

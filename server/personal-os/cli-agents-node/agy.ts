@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -26,10 +26,21 @@ import { revisedUserText, type ReplacementControl } from "./regeneration.ts";
 import { appendItemText, buildAssistantItem, buildNoticeItem, buildThinkingItem, buildToolItem, buildUserItem, clipUnits, updateToolItem, type LocalSession } from "./items.ts";
 import { TranscriptReader, type ReaderPage } from "./reader.ts";
 import { AccountConfigError, HOST_AUTH_STRIP_ENV_VARS, assignEnvVars, stripEnvVars } from "./accounts.ts";
-import { AGY_MODELS_TIMEOUT_MS, agyIsolationEnv, readAgyTokenFile, remainingTimeoutMs, sameAgyDirIdentity, withAgyIsolatedHome, type AgyVerifiedDirIdentity } from "./agy-profile.ts";
+import {
+  AGY_MODELS_TIMEOUT_MS,
+  AGY_UNIFIED_MARKER_FILE,
+  agyIsolationEnv,
+  readAgyTokenFile,
+  remainingTimeoutMs,
+  removeDirBestEffort,
+  sameAgyDirIdentity,
+  withAgyIsolatedHome,
+  type AgyVerifiedDirIdentity,
+} from "./agy-profile.ts";
 import { normalizeFsKey } from "./codex-shadow-home.ts";
 import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
 import type { StdioProxyClient } from "./stdio-proxy.ts";
+import { agyPoolSessionId, type AgyPoolSessionProxy } from "./agy-pool.ts";
 
 const IDLE_MS = 5 * 60_000;
 /** Collaboration workers wait for the lead's next message (review fixes, rechecks); a cold resume costs a backend boot. */
@@ -54,6 +65,7 @@ export interface AgyAccountTarget {
   readonly dir: string;
   readonly builtIn: boolean;
   readonly accountId?: string;
+  readonly usesPool?: boolean;
 }
 
 interface AgyOptions {
@@ -85,6 +97,7 @@ interface AgyOptions {
   onProcessExited?: (pid: number) => void;
   /** Optional detached STDIO-RPC proxy (or getter) so running AGY turns survive hot-updates. */
   stdioProxy?: StdioProxyClient | (() => StdioProxyClient | undefined);
+  poolProxy?: (accountId: string, sessionId: string) => Promise<AgyPoolSessionProxy | undefined>;
 }
 
 interface Session {
@@ -92,6 +105,7 @@ interface Session {
   dir: string;
   readonly builtIn?: boolean;
   readonly accountId?: string;
+  readonly usesPool?: boolean;
   cwd: string;
   at: number;
   settings: CliLaunchOptions;
@@ -99,6 +113,7 @@ interface Session {
   title: string;
   model?: string;
   acp?: AgyAcp;
+  poolProxy?: AgyPoolSessionProxy;
   commands?: SkillOption[];
   closing?: Promise<void>;
   idle?: NodeJS.Timeout;
@@ -140,6 +155,7 @@ interface Request {
 
 function safeError(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
+  if (/账号池令牌已失效|账号池额度已用尽|账号池无法连接|账号池未接入/.test(message)) return message;
   if ((error instanceof AgyAcpError && error.rpcCode === -32000 && /auth/i.test(message)) || /sign.?in|authenticat|logged in|invalid_grant|oauth/i.test(message)) {
     return "请先在该电脑运行 agy 登录 Google";
   }
@@ -244,6 +260,52 @@ export function agyOptionValues(options: unknown): string[] {
 function nativeModel(response: AgyRecord): string | undefined {
   const config = chosenConfig(response, "model", "model");
   return agyModelId(config.currentValue ?? agyRecord(response.models).currentModelId);
+}
+
+export function modelsFromSessionResponse(response: AgyRecord): CliModelCatalog {
+  const thoughtOption = chosenConfig(response, "thought_level", "thought_level");
+  const thoughtLevels = CLI_EFFORTS.agy.filter((level) => agyOptionValues(thoughtOption.options).includes(level));
+  const models = new Map<string, CliModelCatalog["models"][number]>();
+  const addOption = (rawId: unknown, rawLabel: unknown) => {
+    const id = agyModelId(rawId);
+    if (!id) return;
+    const variant = EFFORT_SUFFIX.exec(id)?.[1];
+    const base = variant ? id.slice(0, -(variant.length + 1)) : id;
+    const rawText = agyString(rawLabel) || base;
+    const label = clipUnits(rawText.replace(/\s+\([^)]*\)$/, ""), CLI_MODEL_LIMITS.label) || base;
+    const row = models.get(base) ?? { id: base, label, efforts: [...thoughtLevels] };
+    if (variant && isCliEffort("agy", variant) && !row.efforts?.includes(variant)) row.efforts?.push(variant);
+    models.set(base, row);
+  };
+  const visit = (entries: unknown) => {
+    for (const entry of agyArray(entries)) {
+      if (typeof entry === "string") {
+        addOption(entry, entry);
+        continue;
+      }
+      const rec = agyRecord(entry);
+      if (rec.value !== undefined) addOption(rec.value, rec.name ?? rec.label ?? rec.value);
+      if (rec.modelId !== undefined) addOption(rec.modelId, rec.name ?? rec.label ?? rec.modelId);
+      if (Array.isArray(rec.options)) visit(rec.options);
+    }
+  };
+  const modelConfig = chosenConfig(response, "model", "model");
+  visit(modelConfig.options);
+  visit(agyRecord(response.models).availableModels);
+  const rows = [...models.values()].slice(0, CLI_MODEL_LIMITS.models);
+  for (const row of rows) row.efforts = CLI_EFFORTS.agy.filter((effort) => row.efforts?.includes(effort));
+  const currentRaw = nativeModel(response);
+  const currentVariant = currentRaw ? EFFORT_SUFFIX.exec(currentRaw)?.[1] : undefined;
+  const current = currentRaw && currentVariant ? currentRaw.slice(0, -(currentVariant.length + 1)) : currentRaw;
+  const rawThought = agyString(thoughtOption.currentValue);
+  const currentEffort = isCliEffort("agy", rawThought)
+    ? rawThought
+    : (currentVariant && isCliEffort("agy", currentVariant) ? currentVariant : undefined);
+  return {
+    models: rows,
+    ...(current ? { current } : {}),
+    ...(currentEffort ? { currentEffort } : {}),
+  };
 }
 
 /** Resolve only signed NexAgent media from the bound Core. Never put their ticket in AGY's transcript. */
@@ -418,7 +480,7 @@ export class AgyRuntime {
   canSurviveHandoff(id: string): boolean {
     if (this.disposed || !this.getStdioProxy()?.isConnected()) return false;
     const session = this.sessions.get(id);
-    if (!session || !session.id || !session.acp?.isProxied || session.closing) return false;
+    if (!session || !session.id || !session.acp?.isProxied || session.closing || session.poolProxy) return false;
     if ([...this.requests.values()].some((r) => r.session === session)) return false;
     return true;
   }
@@ -430,6 +492,7 @@ export class AgyRuntime {
       dir: session.dir,
       ...(session.builtIn !== undefined ? { builtIn: session.builtIn } : {}),
       ...(session.accountId ? { accountId: session.accountId } : {}),
+      ...(session.usesPool ? { usesPool: true } : {}),
       cwd: session.cwd,
       settings: session.settings,
       isWorker: session.isWorker,
@@ -476,9 +539,13 @@ export class AgyRuntime {
     }
     this.unsent.clear();
     const procs = [...this.processes];
+    const poolProxies = [...this.sessions.values()].map((s) => s.poolProxy).filter((p): p is AgyPoolSessionProxy => Boolean(p));
     this.processes.clear();
     this.sessions.clear();
-    await Promise.allSettled(procs.map((acp) => (acp.isProxied ? acp.detach() : acp.close())));
+    await Promise.allSettled([
+      ...procs.map((acp) => (acp.isProxied ? acp.detach() : acp.close())),
+      ...poolProxies.map((proxy) => proxy.close()),
+    ]);
   }
 
   /** Reclaims live (or recently exited with unread output) proxied AGY sessions after daemon boot. */
@@ -501,9 +568,10 @@ export class AgyRuntime {
       const dir = agyString(meta.dir) || this.options.dir;
       const builtIn = typeof meta.builtIn === "boolean" ? meta.builtIn : undefined;
       const accountId = agyString(meta.accountId) || undefined;
+      const usesPool = meta.usesPool === true ? true : undefined;
       const settings = agyRecord(meta.settings) as CliLaunchOptions;
       const isWorker = meta.isWorker === true;
-      const session = this.session(sessionId, cwd, settings, dir, isWorker, builtIn, accountId);
+      const session = this.session(sessionId, cwd, settings, dir, isWorker, builtIn, accountId, usesPool);
       session.title = agyString(meta.title);
       session.model = agyString(meta.model) || undefined;
       session.count = typeof meta.count === "number" && Number.isFinite(meta.count) ? meta.count : 0;
@@ -681,17 +749,22 @@ export class AgyRuntime {
     for (const session of this.sessions.values()) clearTimeout(session.idle);
     for (const request of Array.from(this.requests.values())) this.finishRequest(request, "gone", request.cancel);
     this.unsent.clear();
+    const poolProxies = [...this.sessions.values()].map((s) => s.poolProxy).filter((p): p is AgyPoolSessionProxy => Boolean(p));
     this.sessions.clear();
-    await Promise.allSettled([...this.processes].map((acp) => acp.close()));
+    await Promise.allSettled([
+      ...[...this.processes].map((acp) => acp.close()),
+      ...poolProxies.map((proxy) => proxy.close()),
+    ]);
   }
 
-  private normalizeTarget(target: string | AgyAccountTarget | undefined): { dir: string; builtIn?: boolean; accountId?: string } {
+  private normalizeTarget(target: string | AgyAccountTarget | undefined): { dir: string; builtIn?: boolean; accountId?: string; usesPool?: boolean } {
     if (!target) return { dir: this.options.dir };
     if (typeof target === "string") return { dir: target || this.options.dir };
     return {
       dir: target.dir || this.options.dir,
       builtIn: target.builtIn,
       ...(target.accountId ? { accountId: target.accountId } : {}),
+      ...(target.usesPool ? { usesPool: true } : {}),
     };
   }
 
@@ -699,11 +772,30 @@ export class AgyRuntime {
     if (!this.enabled) return { models: [] };
     const resolved = this.normalizeTarget(target);
     const key = resolved.dir;
+    const usesPool = resolved.usesPool === true;
     const isolated = this.isIsolatedTarget(key, resolved);
     const normKey = normalizeFsKey(key, this.options.platform);
-    const cacheKey = isolated
-      ? (resolved.accountId ? `acc:${resolved.accountId}:${normKey}` : `iso:${normKey}`)
-      : normKey;
+    const cacheKey = usesPool && resolved.accountId
+      ? `pool:${resolved.accountId}:${normKey}`
+      : isolated
+        ? (resolved.accountId ? `acc:${resolved.accountId}:${normKey}` : `iso:${normKey}`)
+        : normKey;
+    if (usesPool) {
+      if (!resolved.accountId || !this.options.poolProxy) {
+        throw new AgyError("invalid", "账号池未接入，请重新接入");
+      }
+      const now = Date.now();
+      const cached = this.catalogs.get(cacheKey);
+      if (cached && cached.until > now) return cached.result;
+      const result = this.readPoolModels(key, resolved.accountId, deadlineAt);
+      this.catalogs.set(cacheKey, { until: now + MODEL_TTL, result });
+      try {
+        return await result;
+      } catch (error) {
+        if (this.catalogs.get(cacheKey)?.result === result) this.catalogs.delete(cacheKey);
+        throw error;
+      }
+    }
     let tokenKey: string | undefined;
     let verifiedDir: AgyVerifiedDirIdentity | undefined;
     if (isolated) {
@@ -940,9 +1032,76 @@ export class AgyRuntime {
     return run(["models"], env, 0);
   }
 
+  /** Reads models through the account-pool local proxy via an ephemeral ACP `session/new` so
+   * model discovery uses the pool rather than bypassing it directly to Google. */
+  private async readPoolModels(dir: string, accountId: string, deadlineAt?: number): Promise<CliModelCatalog> {
+    const budget = remainingTimeoutMs(deadlineAt, AGY_MODELS_TIMEOUT_MS);
+    if (budget === null) throw new AgyError("invalid", "读取账号池模型超时，请重试");
+    const [executable, proxyEnv, tokenFile] = await Promise.all([
+      this.options.executable(),
+      this.proxyEnvironment(),
+      readAgyTokenFile(dir, this.options.env, this.options.platform),
+    ]);
+    const poolProxy = await this.options.poolProxy?.(accountId, agyPoolSessionId(accountId));
+    if (!poolProxy) throw new AgyError("invalid", "账号池未接入，请重新接入");
+
+    const scratch = await mkdtemp(path.join(os.tmpdir(), "nexbot-agy-pool-models-"));
+    const sensitiveFiles: string[] = [];
+    let acp: AgyAcp | undefined;
+    let createdId = "";
+    try {
+      if (this.options.platform !== "win32") await chmod(scratch, 0o700);
+      const envOverrides: Record<string, string> = { ...proxyEnv, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+      const args = ["--cloud_code_endpoint", poolProxy.endpoint];
+      if (tokenFile) {
+        // Stage only the local OAuth token into a throwaway HOME so probing models does not
+        // leave a scratch conversation in the user's real AGY history.
+        const cliDir = path.join(scratch, ".gemini", "antigravity-cli");
+        await mkdir(cliDir, { recursive: true, mode: 0o700 });
+        const stagedToken = path.join(cliDir, tokenFile.fileName);
+        sensitiveFiles.push(stagedToken);
+        await writeFile(stagedToken, tokenFile.raw, { encoding: "utf8", mode: 0o600 });
+        if (this.options.platform !== "win32") await chmod(stagedToken, 0o600);
+        if (tokenFile.unified) {
+          const stagedMarker = path.join(cliDir, AGY_UNIFIED_MARKER_FILE);
+          sensitiveFiles.push(stagedMarker);
+          await writeFile(stagedMarker, "", { encoding: "utf8", mode: 0o600 });
+          if (this.options.platform !== "win32") await chmod(stagedMarker, 0o600);
+        }
+        envOverrides.HOME = scratch;
+        envOverrides.USERPROFILE = scratch;
+        envOverrides.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+        envOverrides.AGY_ACP_FORCE_FILE_STORAGE = "1";
+      }
+      const env = this.isolatedBaseEnv(dir, envOverrides, false);
+      acp = new AgyAcp(executable, scratch, env, () => {}, () => {}, args);
+      await acp.initialize();
+      const response = await acp.request(
+        "session/new",
+        { cwd: scratch, mcpServers: [] },
+        remainingTimeoutMs(deadlineAt, AGY_MODELS_TIMEOUT_MS) ?? budget,
+      );
+      if (!tokenFile && isAgyId(response.sessionId)) createdId = response.sessionId;
+      const poolErr = poolProxy.lastError?.();
+      if (poolErr) throw new AgyError("invalid", poolErr.message);
+      const catalog = modelsFromSessionResponse(response);
+      if (!catalog.models.length) throw new AgyError("invalid", "无法从账号池读取可用模型列表");
+      return catalog;
+    } catch (error) {
+      const poolErr = poolProxy.lastError?.();
+      if (poolErr) throw new AgyError("invalid", poolErr.message);
+      throw operationError(error);
+    } finally {
+      await acp?.close().catch(() => {});
+      await poolProxy.close().catch(() => {});
+      if (createdId) await deleteAgyConversation(dir, createdId).catch(() => {});
+      await removeDirBestEffort(scratch, sensitiveFiles);
+    }
+  }
+
   async start(cwd: string, settings: CliLaunchOptions, team?: CliTeamStartMeta, target?: string | AgyAccountTarget): Promise<string> {
     const resolved = this.normalizeTarget(target);
-    const session = this.session("", cwd, settings, resolved.dir, Boolean(team), resolved.builtIn, resolved.accountId);
+    const session = this.session("", cwd, settings, resolved.dir, Boolean(team), resolved.builtIn, resolved.accountId, resolved.usesPool);
     await this.withConnectingDir(session.dir, async () => {
       const acp = await this.connect(session, false);
       if (this.disposed) {
@@ -987,6 +1146,7 @@ export class AgyRuntime {
       Boolean(this.options.isWorker?.(row.nativeId)),
       target?.builtIn,
       target?.accountId,
+      target?.usesPool,
     );
     await this.withConnectingDir(session.dir, async () => {
       const acp = await this.connect(session, true);
@@ -1107,7 +1267,8 @@ export class AgyRuntime {
     return true;
   }
 
-  private isIsolatedTarget(dir: string, target?: { readonly builtIn?: boolean }): boolean {
+  private isIsolatedTarget(dir: string, target?: { readonly builtIn?: boolean; readonly usesPool?: boolean }): boolean {
+    if (target?.usesPool) return false;
     if (target?.builtIn === false) return true;
     if (target?.builtIn === true) return false;
     return this.isIsolatedDir(dir);
@@ -1140,12 +1301,14 @@ export class AgyRuntime {
     isWorker = false,
     builtIn?: boolean,
     accountId?: string,
+    usesPool?: boolean,
   ): Session {
     return {
       id,
       dir,
       ...(builtIn !== undefined ? { builtIn } : {}),
       ...(accountId ? { accountId } : {}),
+      ...(usesPool ? { usesPool: true } : {}),
       cwd,
       settings,
       isWorker,
@@ -1203,9 +1366,23 @@ export class AgyRuntime {
       // The first command notification may share a read with the session/new reply.
       let initialCommands: AgyRecord | undefined;
       let acp: AgyAcp;
+      let poolProxy: AgyPoolSessionProxy | undefined;
       try {
-        const acpEnv = this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...teamEnv }, isolated);
+        const hostTokenFile = session.usesPool && !isolated
+          ? await readAgyTokenFile(launchDir, this.options.env, this.options.platform)
+          : null;
+        const poolAuthEnv: Record<string, string> = hostTokenFile
+          ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_ACP_FORCE_FILE_STORAGE: "1" }
+          : {};
+        const acpEnv = this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...poolAuthEnv, ...teamEnv }, isolated);
         const args = this.profileArgs(launchDir, isolated);
+        if (session.accountId && this.options.poolProxy) {
+          poolProxy = await this.options.poolProxy(session.accountId, session.id || pendingId);
+          if (poolProxy) args.push("--cloud_code_endpoint", poolProxy.endpoint);
+        }
+        if (session.usesPool && !poolProxy) {
+          throw new AgyError("invalid", "账号池未接入，请重新接入");
+        }
         const onInbound = (method: string, params: AgyRecord, request: string | number | undefined) => {
           if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
             initialCommands = params;
@@ -1222,10 +1399,12 @@ export class AgyRuntime {
             )
           : new AgyAcp(executable, session.cwd, acpEnv, onInbound, onDisc, args);
       } catch (error) {
+        await poolProxy?.close().catch(() => {});
         throw operationError(error);
       }
       this.processes.add(acp);
       session.acp = acp;
+      session.poolProxy = poolProxy;
       const abortIfDisposed = () => {
         if (!this.disposed) return;
         this.processes.delete(acp);
@@ -1259,12 +1438,17 @@ export class AgyRuntime {
           initialCommands = undefined;
           if (pendingId !== session.id) this.options.onTeamBound?.(pendingId, session.id);
         }
+        // Pre-session/new requests are metadata-only (loadCodeAssist, listExperiments, fetchAvailableModels, etc.);
+        // switching to the native session id here keeps every model turn and later resume on one sticky key.
+        session.poolProxy?.setSessionId?.(session.id);
         await this.configure(session, acp, session.settings, response, !resume);
         abortIfDisposed();
         void this.syncProxyMetadata(session);
         return acp;
       } catch (error) {
+        const poolErr = session.poolProxy?.lastError?.();
         await this.retire(session);
+        if (poolErr) throw new AgyError("invalid", poolErr.message);
         throw operationError(error);
       }
     });
@@ -1327,7 +1511,8 @@ export class AgyRuntime {
     clearTimeout(session.idle);
     for (const request of this.requests.values()) if (request.session === session) this.finishRequest(request, "gone");
     if (session.active) {
-      session.active.error = "Antigravity CLI 已断开，当前轮结果未知";
+      const poolErr = session.poolProxy?.lastError?.();
+      session.active.error = poolErr ? poolErr.message : "Antigravity CLI 已断开，当前轮结果未知";
       this.endTurn(session, session.active);
     }
     // Leave the process classified as ours until the child group is gone.
@@ -1346,6 +1531,8 @@ export class AgyRuntime {
   private async retire(session: Session): Promise<void> {
     const acp = session.acp;
     if (acp) await acp.close();
+    await session.poolProxy?.close().catch(() => {});
+    session.poolProxy = undefined;
     await session.closing;
   }
 
@@ -1405,6 +1592,7 @@ export class AgyRuntime {
     active.items.push({ ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) });
     active.version++;
     active.waiting++;
+    session.poolProxy?.clearLastError?.();
     const call = acp.prompt({ sessionId: id, prompt: content.prompt });
     active.promptIds.push(call.id);
     void this.syncProxyMetadata(session);
@@ -1452,7 +1640,10 @@ export class AgyRuntime {
       if (idx >= 0) turn.promptIds.splice(idx, 1);
     }
     turn.waiting--;
-    if (error) turn.error = safeError(error);
+    if (error) {
+      const poolErr = session.poolProxy?.lastError?.();
+      turn.error = poolErr ? poolErr.message : safeError(error);
+    }
     if (response.stopReason === "cancelled") {
       turn.stopping = true;
       turn.cancelled = true;

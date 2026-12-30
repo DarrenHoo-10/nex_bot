@@ -48,6 +48,7 @@ import {
   isGitObjectId,
   parseCliOpArgs,
   parseCliAccountApi,
+  parseCliAgyPool,
   parseCliAccountWeeklyWindow,
   CLI_BASIC_PERMISSION_MODES,
   CLI_PERMISSION_MODES,
@@ -57,6 +58,7 @@ import {
   type CliAgentsCapability,
   type CliAnswerDecision,
   type CliAccountApi,
+  type CliAgyPool,
   type CliAccountEngine,
   type CliAccountUpsertInput,
   type CliAccountView,
@@ -382,6 +384,13 @@ interface DeviceCliSyncState {
 export interface DeviceOnlineSyncOptions {
   syncRoundId: string;
   onCliDone?: () => void;
+}
+
+export function redactAccountUpsertArgs(args: CliOpArgs["account_upsert"]): CliOpArgs["account_upsert"] {
+  const redacted: CliOpArgs["account_upsert"] = { ...args };
+  if (redacted.api?.key) redacted.api = { ...redacted.api, key: "redacted" };
+  if (redacted.agyPool?.accessCode) redacted.agyPool = { ...redacted.agyPool, accessCode: "redacted" };
+  return redacted;
 }
 
 export class CliAgentHub {
@@ -3366,8 +3375,8 @@ export class CliAgentHub {
           ? { id: (parsed as CliOpArgs["answer"]).id, decision: (parsed as CliOpArgs["answer"]).decision, ...((parsed as CliOpArgs["answer"]).always ? { always: true } : {}) }
           : op === "auth_submit"
             ? { flowId: (parsed as CliOpArgs["auth_submit"]).flowId, redacted: true }
-            : op === "account_upsert" && (parsed as CliOpArgs["account_upsert"]).api?.key
-              ? { ...(parsed as CliOpArgs["account_upsert"]), api: { ...(parsed as CliOpArgs["account_upsert"]).api, key: "redacted" } }
+            : op === "account_upsert"
+              ? redactAccountUpsertArgs(parsed as CliOpArgs["account_upsert"])
             : op === "start" && (parsed as CliOpArgs["start"]).handoffContext !== undefined
               ? { ...(parsed as CliOpArgs["start"]), handoffContext: `<${(parsed as CliOpArgs["start"]).handoffContext!.length} chars>` }
               : parsed;
@@ -3665,8 +3674,13 @@ export class CliAgentHub {
   }
 
   async upsertAccount(actor: string, deviceId: string, input: CliAccountUpsertInput): Promise<CliOpResult["account_upsert"]> {
-    this.requireFeature(deviceId, input.api || input.team !== undefined ? "accountApi" : "accounts");
+    this.requireFeature(deviceId, input.agyPool ? "agyPool" : input.api || input.team !== undefined ? "accountApi" : "accounts");
     return this.op(actor, deviceId, null, "account_upsert", input);
+  }
+
+  async scanAgyPool(actor: string, deviceId: string): Promise<CliOpResult["account_pool_scan"]> {
+    this.requireFeature(deviceId, "agyPool");
+    return this.op(actor, deviceId, null, "account_pool_scan", {});
   }
 
   async scanShellAccounts(actor: string, deviceId: string): Promise<CliOpResult["account_shell_scan"]> {
@@ -4238,6 +4252,12 @@ export class CliAgentHub {
           api = parseCliAccountApi(JSON.parse(row.api_json)) ?? undefined;
         } catch { /* ignore malformed cached api metadata */ }
       }
+      let agyPool: CliAgyPool | undefined;
+      if (typeof row.pool_json === "string" && row.pool_json) {
+        try {
+          agyPool = parseCliAgyPool(JSON.parse(row.pool_json)) ?? undefined;
+        } catch { /* ignore malformed cached pool metadata */ }
+      }
       return {
         id: String(row.account_id),
         deviceId,
@@ -4252,6 +4272,7 @@ export class CliAgentHub {
         ...(row.status_detail !== null && row.status_detail !== undefined ? { statusDetail: String(row.status_detail) } : {}),
         ...(weekly ? { weekly } : {}),
         ...(api ? { api } : {}),
+        ...(agyPool ? { agyPool } : {}),
         ...(row.team === 1 ? { team: true } : {}),
       };
     });
@@ -4277,6 +4298,7 @@ export class CliAgentHub {
           status_detail: acc.statusDetail ?? null,
           quota_json: acc.weekly?.length ? JSON.stringify(acc.weekly) : null,
           api_json: acc.api ? JSON.stringify(acc.api) : null,
+          pool_json: acc.agyPool ? JSON.stringify(acc.agyPool) : null,
           team: acc.team ? 1 : 0,
           updated_at: ts,
         });
