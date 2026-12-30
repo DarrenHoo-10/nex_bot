@@ -9,7 +9,17 @@ import { existsSync } from "node:fs";
 import { lstat, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { CLI_BRANCH_LIMIT, CLI_LIMITS, isAbsoluteCwd, isCliBranchName, isGitObjectId, isSafeCliArg } from "../../../shared/cli-agents.ts";
+import {
+  CLI_BRANCH_LIMIT,
+  CLI_LIMITS,
+  CLI_WORKTREE_LIMIT,
+  classifyWorktreePath,
+  isAbsoluteCwd,
+  isCliBranchName,
+  isGitObjectId,
+  isSafeCliArg,
+  normalizeWorktreePathKey,
+} from "../../../shared/cli-agents.ts";
 import type { CliGitBranches, CliGitInfo, CliGitWorktree } from "../../../shared/cli-agents.ts";
 
 export interface DeviceGitOptions {
@@ -22,8 +32,20 @@ export interface DeviceGitOptions {
 
 const DEFAULT_TIMEOUT = 8000;
 
-function listedWorktrees(porcelain: string): CliGitWorktree[] {
-  const trees: CliGitWorktree[] = [];
+function worktreePriority(treePath: string, ownNexbotPrefix: string): number {
+  const classification = classifyWorktreePath(treePath);
+  if (classification.kind === "tool") return 2;
+  if (ownNexbotPrefix) {
+    const key = normalizeWorktreePathKey(treePath);
+    if (key.startsWith(ownNexbotPrefix) && !key.slice(ownNexbotPrefix.length).includes("/")) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+function listedWorktrees(porcelain: string): { worktrees: CliGitWorktree[]; truncated: boolean } {
+  const all: CliGitWorktree[] = [];
   for (const record of porcelain.split("\0\0")) {
     const fields = record.split("\0");
     if (!fields[0].startsWith("worktree ") || fields.includes("bare")) continue;
@@ -32,10 +54,21 @@ function listedWorktrees(porcelain: string): CliGitWorktree[] {
     if (fields.some((field) => field === "prunable" || field.startsWith("prunable "))) continue;
     const prefix = "branch refs/heads/";
     const branch = fields.find((field) => field.startsWith(prefix))?.slice(prefix.length, prefix.length + CLI_LIMITS.gitBranch);
-    trees.push({ path: checkout, ...(branch ? { branch } : {}) });
-    if (trees.length === CLI_BRANCH_LIMIT) break;
+    all.push({ path: checkout, ...(branch ? { branch } : {}) });
   }
-  return trees;
+  if (all.length <= 1) return { worktrees: all, truncated: false };
+  // Keep the main checkout at index 0 (`repoRoot`), then prioritize this repository's
+  // direct `.nexbot-worktrees/<repo>/` checkouts over other local trees and tool trees.
+  const [main, ...linked] = all;
+  const mainKey = normalizeWorktreePathKey(main.path);
+  const slash = mainKey.lastIndexOf("/");
+  const parent = slash > 0 ? mainKey.slice(0, slash) : "";
+  const repo = slash >= 0 ? mainKey.slice(slash + 1) : mainKey;
+  const ownNexbotPrefix = repo ? `${parent}/.nexbot-worktrees/${repo}/` : "";
+  linked.sort((a, b) => worktreePriority(a.path, ownNexbotPrefix) - worktreePriority(b.path, ownNexbotPrefix));
+  const ordered = [main, ...linked];
+  const truncated = ordered.length > CLI_WORKTREE_LIMIT;
+  return { worktrees: truncated ? ordered.slice(0, CLI_WORKTREE_LIMIT) : ordered, truncated };
 }
 
 function sanitizedEnv(options: DeviceGitOptions): NodeJS.ProcessEnv {
@@ -201,12 +234,14 @@ export class DeviceGit {
       if (current && rawNames.includes(current)) add(current);
       for (const preferred of ["main", "master"]) if (rawNames.includes(preferred)) add(preferred);
       for (const name of rawNames) add(name);
+      const listed = listedWorktrees(treesRaw);
       return {
         git: true,
         ...(current ? { current } : {}),
         ...(statusRaw.trim() ? { dirty: true } : {}),
         branches: ordered,
-        worktrees: listedWorktrees(treesRaw),
+        worktrees: listed.worktrees,
+        ...(listed.truncated ? { worktreesTruncated: true } : {}),
       };
     } catch {
       return { git: false, branches: [] };

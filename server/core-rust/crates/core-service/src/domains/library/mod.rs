@@ -443,7 +443,7 @@ async fn lookup(
     let q = text(&input.value["query"], 200)?;
     let mut hits = s.search(q, &[]);
     if hits.len() < 5 && q.chars().count() >= 2 {
-        let response = tokio::time::timeout(
+        let response = crate::domains::memory::Providers::timeout(
             Duration::from_secs(3),
             svc.search(&state, &ctx, q, None, 10),
         )

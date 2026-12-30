@@ -250,6 +250,8 @@ impl Environment {
             )
             .await?;
         tx.commit().await?;
+        h.forget_fresh_auto_context(request.key);
+        h.forget_fresh_auto_context(&plan.current);
         h.overview_mark_workbench_dirty();
         h.sync_overview_best_effort(ctx).await;
         h.publish_board().await?;

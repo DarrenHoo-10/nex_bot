@@ -21,6 +21,11 @@ pub trait Retrieval: Send + Sync {
     /// outcomes as UnknownEffect, Timeout or Internal. Other errors must be
     /// definite pre-dispatch failures or explicit refusals.
     fn embed<'a>(&'a self, texts: &'a [String]) -> Reply<'a, Option<Vec<Vector>>>;
+    /// Indexing and interactive searches share the same provider. Only
+    /// query failures count towards the interactive recall alert threshold.
+    fn embed_index<'a>(&'a self, texts: &'a [String]) -> Reply<'a, Option<Vec<Vector>>> {
+        self.embed(texts)
+    }
     fn rerank<'a>(&'a self, query: &'a str, texts: &'a [String]) -> Reply<'a, Option<Vec<f64>>>;
 }
 /// D27 returns one authorized snapshot including evidence. Apply the workspace,

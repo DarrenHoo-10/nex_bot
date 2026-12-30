@@ -159,9 +159,24 @@ impl Hub {
                     }
                 }
             }
+            for k in &deleted_keys {
+                self.forget_fresh_auto_context(k);
+            }
             self.emit(json!({"type":"list.delta","upserts":[],"removes":result["deletedKeys"]}));
             self.overview_on_deleted_keys(&deleted_keys);
         } else {
+            if path == "sessions/archive" {
+                for board in &plan {
+                    for k in board["keys"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                    {
+                        self.forget_fresh_auto_context(k);
+                    }
+                }
+            }
             self.overview_mark_workbench_dirty();
         }
         self.sync_overview_best_effort(ctx).await;

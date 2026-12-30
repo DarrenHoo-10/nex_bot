@@ -2205,10 +2205,10 @@ async fn case_11_waiting_dependency_handoff_dependency_failed_matches_normal_wai
 }
 
 // ============================================================================
-// T11-1: Upgrade 1047 -> 1049 backfills existing role grants & passes verify.sql.
+// T11-1: Upgrade 1049 -> 1051 backfills existing role grants & passes verify.sql.
 // ============================================================================
 #[tokio::test]
-async fn migration_1047_to_1049_grants_existing_roles_and_passes_verify() {
+async fn migration_1049_to_1051_grants_existing_roles_and_passes_verify() {
     use crate::postgres::fixture::before_team_handoff;
     use sqlx::Executor;
     use std::path::Path;
@@ -2217,7 +2217,7 @@ async fn migration_1047_to_1049_grants_existing_roles_and_passes_verify() {
         let shared_name = format!("shared_ho_{}", Uuid::new_v4().simple());
         let shared_pool = db.shared_role_pool(&[db.wid], &shared_name, 2).await;
 
-        // Provision site-level nex_controller / nex_return_reader as grants.sql does at 1047.
+        // Provision site-level nex_controller / nex_return_reader as grants.sql does at 1049.
         for (role, extra) in [
             ("nex_controller", "BYPASSRLS"),
             ("nex_return_reader", "BYPASSRLS"),
@@ -2251,7 +2251,7 @@ async fn migration_1047_to_1049_grants_existing_roles_and_passes_verify() {
             .await
             .unwrap();
 
-        // Apply 1049_cli_team_handoff.sql on the already-provisioned 1047 DB.
+        // Apply 1051_cli_team_handoff.sql on the already-provisioned 1049 DB.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
         crate::postgres::migrate(&db.admin, crate::postgres::Migration::Apply(&path))
             .await
@@ -2304,7 +2304,7 @@ async fn migration_1047_to_1049_grants_existing_roles_and_passes_verify() {
         .fetch_one(&db.admin)
         .await
         .unwrap();
-        assert!(verify_ok, "verify.sql table privilege checks must pass after 1047->1049 upgrade");
+        assert!(verify_ok, "verify.sql table privilege checks must pass after 1049->1051 upgrade");
 
         // 4) Runtime store can actually query app.cli_team_handoffs without 42501.
         let store = db.store().await;

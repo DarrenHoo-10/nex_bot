@@ -246,6 +246,10 @@ impl Hub {
         tx.cli_release_boards(&change).await?;
         let v = tx.cli_switch(&plan, &self.0.cipher).await?;
         tx.commit().await?;
+        self.forget_fresh_auto_context(&key);
+        if let Some(stopped) = plan["stoppedKey"].as_str() {
+            self.forget_fresh_auto_context(stopped);
+        }
         self.overview_mark_workbench_dirty();
         self.sync_overview_best_effort(ctx).await;
         self.publish_board().await?;
@@ -331,7 +335,9 @@ impl Hub {
         let account = args["accountId"].as_str().map(str::to_owned);
         let result = self.op(ctx, source, d, "continue", args, call).await?;
         let new = string(&result, "key")?;
+        self.forget_fresh_auto_context(current);
         if current != new {
+            self.forget_fresh_auto_context(new);
             let mut tx = self.write(ctx, call).await?;
             tx.cli_continue_board(
                 id,
@@ -347,6 +353,7 @@ impl Hub {
             self.sync_overview_best_effort(ctx).await;
             self.publish_board().await?;
         }
+        let _ = self.touch_worktree_for_session(ctx, new, call).await;
         Ok(json!({"key":new}))
     }
 }
