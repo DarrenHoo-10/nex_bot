@@ -16,6 +16,7 @@ import {
   createPlatformWindowOwnerInspector,
 } from "./desktop-inspect.ts";
 import { nodeRetentionSchema, pruneNodeCalls, retentionKey } from "./call-retention.ts";
+import { parseMacosVmStatUsedBytes } from "./host-memory.ts";
 import { CliAgentBridge, type CliAgentBridgeOptions } from "./cli-agents-node/bridge.ts";
 import { CollectorSidecarManager, type CollectorSidecarOptions, type CollectorWorkspaceOwner } from "./cli-agents-node/collector-sidecar.ts";
 import {
@@ -83,42 +84,7 @@ function linuxAvailableMemBytes(): number | undefined {
   return undefined;
 }
 
-/**
- * Parses macOS `vm_stat` output using Activity Monitor's "Memory Used" formula:
- *   App Memory (max(0, Anonymous - Purgeable)) + Wired + Occupied by Compressor.
- * Excludes reclaimable file-backed cache and purgeable pages so a healthy Mac
- * with large Cached Files is not misreported at 95%+ memory usage.
- */
-export function parseMacosVmStatUsedBytes(raw: string, memTotalBytes: number): number | undefined {
-  const pageMatch = /page size of (\d+) bytes/i.exec(raw);
-  const pageSize = pageMatch ? Number(pageMatch[1]) : 0;
-  if (!Number.isFinite(pageSize) || pageSize <= 0) return undefined;
-
-  const readPages = (label: string): number | undefined => {
-    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const match = new RegExp(`^${escaped}:\\s+(\\d+)\\.?\\s*$`, "m").exec(raw);
-    if (!match) return undefined;
-    const value = Number(match[1]);
-    return Number.isFinite(value) && value >= 0 ? value : undefined;
-  };
-
-  const wired = readPages("Pages wired down");
-  const compressed = readPages("Pages occupied by compressor") ?? 0;
-  const anonymous = readPages("Anonymous pages");
-  const purgeable = readPages("Pages purgeable") ?? 0;
-
-  let usedPages: number | undefined;
-  if (anonymous !== undefined && wired !== undefined) {
-    usedPages = Math.max(0, anonymous - purgeable) + wired + compressed;
-  } else {
-    const active = readPages("Pages active");
-    if (active !== undefined && wired !== undefined) {
-      usedPages = active + wired + compressed;
-    }
-  }
-  if (usedPages === undefined) return undefined;
-  return Math.max(0, Math.min(memTotalBytes, Math.round(usedPages * pageSize)));
-}
+export { parseMacosVmStatUsedBytes };
 
 const MACOS_VM_STAT_OPTS = { encoding: "utf8" as const, timeout: 1000, env: { ...process.env, LC_ALL: "C" } };
 
@@ -1135,6 +1101,11 @@ export class DeviceNode {
       const { metrics, cpu } = collectHostTelemetry(this.prevCpuSample, this.config?.root, { memUsedBytes, skipMacosVmStat: true });
       this.prevCpuSample = cpu;
       ws.send(JSON.stringify({ type: "telemetry", metrics }));
+      // macOS free pages alone exclude reclaimable caches. Leave pressure
+      // unknown when vm_stat failed instead of retiring healthy sessions.
+      if (process.platform !== "darwin" || memUsedBytes !== undefined) {
+        this.bridge?.reportHostMemory(metrics);
+      }
     } catch { /* ignore telemetry errors */ }
     finally {
       if (this.telemetryRunId === runId) this.telemetryInFlight = false;

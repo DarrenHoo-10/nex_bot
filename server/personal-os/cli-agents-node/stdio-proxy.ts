@@ -164,7 +164,7 @@ export class ProxiedProcess {
   async detach(): Promise<void> {
     if (this.detached) return;
     this.detached = true;
-    await this.client.detachProc(this.procId).catch(() => {});
+    await this.client.detachProc(this.procId, this).catch(() => {});
   }
 
   /** Explicitly kills the child process tree in `stdio-proxy-host`. */
@@ -203,6 +203,10 @@ export class StdioProxyClient {
 
   private socket: net.Socket | null = null;
   private connecting: Promise<void> | null = null;
+  private probing?: Promise<boolean>;
+  private generation = 0;
+
+  get connectionGeneration(): number { return this.generation; }
   private nextId = 0;
   private readonly pending = new Map<number, PendingRpc>();
   private readonly handlers = new Map<string, { proc: ProxiedProcess; callbacks: ProxiedProcessHandlers }>();
@@ -220,6 +224,9 @@ export class StdioProxyClient {
 
   get scopeKey(): string { return this.options.scopeKey; }
   get pid(): number | null { return this.hostPid; }
+  get hostIdentity(): string | undefined {
+    return this.hostPid && this.hostCreateTime ? [this.hostPid, this.hostCreateTime].join(":") : undefined;
+  }
 
   isConnected(): boolean {
     return this.socket !== null && !this.socket.destroyed && this.socket.writable;
@@ -227,7 +234,19 @@ export class StdioProxyClient {
 
   /** Connects to an already running proxy for this scope without spawning one. */
   async connectIfRunning(): Promise<boolean> {
+    if (this.connecting) {
+      await this.connecting;
+      return this.isConnected();
+    }
+    if (this.probing) return this.probing;
     if (this.isConnected()) return true;
+    const probe = this.probeExisting();
+    this.probing = probe;
+    try { return await probe; }
+    finally { if (this.probing === probe) this.probing = undefined; }
+  }
+
+  private async probeExisting(): Promise<boolean> {
     const state = readStdioProxyState(this.paths.statePath);
     const token = readStdioProxyToken(this.paths.tokenPath);
     if (!state || !token || state.scopeKey !== this.options.scopeKey) return false;
@@ -240,8 +259,10 @@ export class StdioProxyClient {
   }
 
   async ensureConnected(): Promise<void> {
-    if (this.isConnected()) return;
     if (this.connecting) return await this.connecting;
+    if (this.probing && await this.probing) return;
+    if (this.connecting) return await this.connecting;
+    if (this.isConnected()) return;
     this.connecting = this.connectOrSpawn().finally(() => {
       this.connecting = null;
     });
@@ -249,7 +270,7 @@ export class StdioProxyClient {
   }
 
   private async connectOrSpawn(): Promise<void> {
-    if (await this.connectIfRunning()) return;
+    if (await this.probeExisting()) return;
     const rawScript = this.hostScriptOverride ?? locateStdioProxyHost({ env: this.env });
     if (!rawScript) throw new Error("stdio-proxy-host script not found");
     const { scriptPath, hostHash } = stageStdioProxyHost(rawScript, {
@@ -335,6 +356,7 @@ export class StdioProxyClient {
   }
 
   private attachSocket(socket: net.Socket): void {
+    this.generation++;
     this.socket = socket;
     const decoder = new StringDecoder("utf8");
     let partial = "";
@@ -368,8 +390,9 @@ export class StdioProxyClient {
   }
 
   private dropSocket(socket: net.Socket, err: Error): void {
-    if (this.socket === socket) this.socket = null;
     try { socket.destroy(); } catch { /* ignore */ }
+    if (this.socket !== socket) return;
+    this.socket = null;
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer);
       this.pending.delete(id);
@@ -451,7 +474,8 @@ export class StdioProxyClient {
   async list(engine?: StdioProxyEngine): Promise<StdioProxyProcSummary[]> {
     if (!this.isConnected()) return [];
     const data = await this.rpc(engine ? { op: "list", engine } : { op: "list" });
-    return Array.isArray(data.procs) ? (data.procs as StdioProxyProcSummary[]) : [];
+    if (!Array.isArray(data.procs)) throw new Error("invalid stdio-proxy process list");
+    return data.procs as StdioProxyProcSummary[];
   }
 
   async spawn(params: StdioProxySpawnParams, callbacks: ProxiedProcessHandlers): Promise<ProxiedProcess> {
@@ -486,7 +510,11 @@ export class StdioProxyClient {
     callbacks: ProxiedProcessHandlers,
     afterSeq?: number,
   ): Promise<ProxiedProcess> {
-    await this.ensureConnected();
+    if (summary.engine === "agy") {
+      if (!this.isConnected()) throw new Error("stdio-proxy disconnected during discovery");
+    } else {
+      await this.ensureConnected();
+    }
     const proc = new ProxiedProcess(
       this,
       summary.id,
@@ -497,18 +525,29 @@ export class StdioProxyClient {
       summary.exited,
       summary.lastSeq,
     );
-    // Bind and register handler BEFORE rpc resolves because replay events follow immediately on the same stream.
+    // An old attach must never replace a newer controller's callbacks.
+    const socket = this.socket;
+    if (summary.engine === "agy" && this.handlers.has(summary.id)) throw new Error("stdio-proxy process already attached");
     callbacks.onBound?.(proc);
     this.handlers.set(summary.id, { proc, callbacks });
     try {
-      await this.rpc(
+      const data = await this.rpc(
         afterSeq !== undefined
           ? { op: "attach", procId: summary.id, afterSeq }
           : { op: "attach", procId: summary.id },
       );
+      // The host writes the attach reply BEFORE replay frames. Its next
+      // response on this same socket is a fence even across TCP chunks.
+      if (this.socket !== socket) throw new Error("stdio-proxy connection changed");
+      if (summary.engine === "agy" && (Number(data.replayCount) > 0 || (data.proc as StdioProxyProcSummary | undefined)?.exited)) {
+        await this.rpc({ op: "ping" }, 3_000);
+      }
+      if (this.socket !== socket || (!proc.isExited && this.handlers.get(summary.id)?.proc !== proc)) {
+        throw new Error("stdio-proxy attachment changed");
+      }
       return proc;
     } catch (err) {
-      this.handlers.delete(summary.id);
+      if (this.handlers.get(summary.id)?.proc === proc) this.handlers.delete(summary.id);
       throw err;
     }
   }
@@ -527,7 +566,8 @@ export class StdioProxyClient {
     await this.rpc({ op: "update_meta", procId, metadata }, 5_000);
   }
 
-  async detachProc(procId: string): Promise<void> {
+  async detachProc(procId: string, owner?: ProxiedProcess): Promise<void> {
+    if (owner && this.handlers.get(procId)?.proc !== owner) return;
     this.handlers.delete(procId);
     if (!this.isConnected()) return;
     await this.rpc({ op: "detach_proc", procId }, 3_000);
@@ -535,9 +575,9 @@ export class StdioProxyClient {
 
   async killProc(procId: string, graceMs = 750): Promise<boolean> {
     this.handlers.delete(procId);
-    if (!this.isConnected()) return true;
+    if (!this.isConnected()) return false;
     const data = await this.rpc({ op: "kill", procId, graceMs }, graceMs + 5_000);
-    return data.exited !== false;
+    return data.exited === true;
   }
 
   /**

@@ -86,6 +86,49 @@ pub(super) fn unrecorded_permission(
     cap.has("permissions").then_some("full")
 }
 
+pub(super) enum Inherit {
+    Continue,
+    Fork,
+    DesktopTakeover,
+}
+
+/// Callers supply only explicit options. A damaged record must never reach
+/// either the external-session default or the desktop takeover default.
+pub(super) fn inherit_settings(
+    args: &mut Value,
+    meta: &CliSessionMeta,
+    cap: &CliAgentsCapability,
+    human: bool,
+    action: Inherit,
+) -> Result<()> {
+    let engine = meta.engine.as_str();
+    if args.get("permissions").is_none() {
+        let recorded = meta.permissions.inherited()?;
+        let mode = match (action, recorded) {
+            (_, Some(mode @ ("readonly" | "plan"))) => {
+                if !supports_permission(cap, engine, mode) {
+                    return Err(err(CliErrorCode::Invalid));
+                }
+                Some(mode)
+            }
+            (Inherit::DesktopTakeover, _) => Some("full"),
+            (Inherit::Fork, Some("full")) if !human => None,
+            (Inherit::Continue, None) => unrecorded_permission(human, meta, cap),
+            (_, mode) => mode.filter(|p| supports_permission(cap, engine, p)),
+        };
+        if let Some(mode) = mode {
+            args["permissions"] = json!(mode);
+        }
+    }
+    if args.get("effort").is_none()
+        && cap.has("launchOptions")
+        && let Some(eff) = meta.effort.as_deref().filter(|e| valid_effort(engine, e))
+    {
+        args["effort"] = json!(eff);
+    }
+    Ok(())
+}
+
 pub(super) fn validate(
     ctx: &WorkspaceContext,
     cap: &CliAgentsCapability,
@@ -239,6 +282,44 @@ mod tests {
     }
 
     #[test]
+    fn damaged_permissions_never_default_to_full_or_drop_an_unsupported_restriction() {
+        let mut cap = CliAgentsCapability::parse(&json!({
+            "version":1, "engines":ENGINES, "features":["permissions","permissionModes","launchOptions"],
+            "terminal":{"name":"herdr-core","version":"1","ready":true}
+        })).unwrap();
+        let mut meta = CliSessionMeta {
+            engine: "agy".into(),
+            state: "stopped".into(),
+            live_in: Some("desktop".into()),
+            config_dir: String::new(),
+            permissions: CliSessionPermission::Unknown,
+            effort: Some("high".into()),
+        };
+        for action in [Inherit::Continue, Inherit::Fork, Inherit::DesktopTakeover] {
+            let mut args = json!({});
+            assert!(inherit_settings(&mut args, &meta, &cap, true, action).is_err());
+            assert!(args.get("permissions").is_none());
+        }
+        let mut args = json!({"permissions":"ask"});
+        inherit_settings(&mut args, &meta, &cap, true, Inherit::DesktopTakeover).unwrap();
+        assert_eq!(args, json!({"permissions":"ask","effort":"high"}));
+
+        meta.engine = "codex".into();
+        meta.permissions = CliSessionPermission::Unrecorded;
+        let mut args = json!({});
+        inherit_settings(&mut args, &meta, &cap, true, Inherit::Continue).unwrap();
+        assert_eq!(args["permissions"], "full");
+        meta.permissions = CliSessionPermission::Recovered("readonly".into());
+        let mut args = json!({"permissions":"full"});
+        inherit_settings(&mut args, &meta, &cap, true, Inherit::Continue).unwrap();
+        assert_eq!(args["permissions"], "full");
+        cap.features = Some(vec!["permissions".into()]);
+        for action in [Inherit::Continue, Inherit::Fork] {
+            assert!(inherit_settings(&mut json!({}), &meta, &cap, true, action).is_err());
+        }
+    }
+
+    #[test]
     fn agy_desktop_takeover_and_unrecorded_permission_match_node_policy() {
         assert!(is_agy_desktop_config_dir(
             r"C:\Users\Administrator\.gemini\antigravity"
@@ -272,7 +353,7 @@ mod tests {
             state: "stopped".into(),
             live_in: None,
             config_dir: r"C:\Users\Administrator\.gemini\antigravity".into(),
-            permissions: None,
+            permissions: CliSessionPermission::Unrecorded,
             effort: None,
         };
         assert!(is_agy_desktop_takeover(
@@ -316,7 +397,7 @@ mod tests {
             state: "idle".into(),
             live_in: Some("desktop".into()),
             config_dir: String::new(),
-            permissions: None,
+            permissions: CliSessionPermission::Unrecorded,
             effort: None,
         };
         assert!(is_agy_desktop_takeover(
@@ -332,7 +413,7 @@ mod tests {
             state: "stopped".into(),
             live_in: None,
             config_dir: r"C:\Users\Administrator\.gemini\antigravity-cli".into(),
-            permissions: None,
+            permissions: CliSessionPermission::Unrecorded,
             effort: None,
         };
         assert_eq!(
@@ -353,7 +434,7 @@ mod tests {
             state: "idle".into(),
             live_in: Some("nexbot".into()),
             config_dir: String::new(),
-            permissions: None,
+            permissions: CliSessionPermission::Unrecorded,
             effort: None,
         };
         assert_eq!(
@@ -366,7 +447,7 @@ mod tests {
             state: "running".into(),
             live_in: None,
             config_dir: String::new(),
-            permissions: None,
+            permissions: CliSessionPermission::Unrecorded,
             effort: None,
         };
         assert_eq!(unrecorded_permission(true, &running_ext, &cap_full), None);

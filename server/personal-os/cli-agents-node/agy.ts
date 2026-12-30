@@ -41,8 +41,31 @@ import { normalizeFsKey } from "./codex-shadow-home.ts";
 import { allocateOverlaySeq, overlayPage } from "./session-ledger.ts";
 import type { StdioProxyClient } from "./stdio-proxy.ts";
 import { agyPoolSessionId, type AgyPoolSessionProxy } from "./agy-pool.ts";
+import type { StdioProxyProcSummary } from "./stdio-proxy-protocol.ts";
+import {
+  evaluateMemoryPressure,
+  resolveMemoryPressureConfig,
+  sampleHostMemory,
+  selectPressureEvictionCandidates,
+  type AgyEvictionCandidate,
+  type AgyHostMemorySample,
+  type AgyMemoryPressureLevel,
+  type AgyMemoryPressureOptions,
+  type AgyMemoryPressureThresholds,
+  type AgyNormalizedMemorySample,
+  type AgyResolvedMemoryPressureConfig,
+} from "./agy-memory-pressure.ts";
 
-const IDLE_MS = 5 * 60_000;
+export type {
+  AgyHostMemorySample,
+  AgyMemoryPressureLevel,
+  AgyMemoryPressureOptions,
+  AgyMemoryPressureThresholds,
+  AgyNormalizedMemorySample,
+};
+
+/** Normal AGY sessions stay warm for 60 min so follow-up sends stay on the fast ACP path instead of cold-resuming. */
+export const AGY_IDLE_MS = 60 * 60_000;
 /** Collaboration workers wait for the lead's next message (review fixes, rechecks); a cold resume costs a backend boot. */
 export const AGY_WORKER_IDLE_MS = 60 * 60_000;
 /** Opening a conversation boots the backend, signs in and fetches models (≈3 s) before a resume loads the whole
@@ -98,6 +121,15 @@ interface AgyOptions {
   /** Optional detached STDIO-RPC proxy (or getter) so running AGY turns survive hot-updates. */
   stdioProxy?: StdioProxyClient | (() => StdioProxyClient | undefined);
   poolProxy?: (accountId: string, sessionId: string) => Promise<AgyPoolSessionProxy | undefined>;
+  scopeEpoch?: () => number;
+  /** Idle keepalive duration (ms) for normal AGY sessions. Defaults to `AGY_IDLE_MS` (60 min). */
+  idleMs?: number;
+  /** Idle keepalive duration (ms) for collaboration worker sessions. Defaults to `AGY_WORKER_IDLE_MS` (60 min). */
+  workerIdleMs?: number;
+  /** Optional host telemetry reader (e.g. DeviceNode's cached DeviceTelemetry) to reuse without extra OS probes. */
+  hostMemory?: () => AgyHostMemorySample | null | undefined;
+  /** Low-overhead host memory pressure reclamation policy for idle non-worker sessions. Pass `false` to disable. */
+  memoryPressure?: AgyMemoryPressureOptions | false;
 }
 
 interface Session {
@@ -108,6 +140,13 @@ interface Session {
   readonly usesPool?: boolean;
   cwd: string;
   at: number;
+  idleSince?: number;
+  activityEpoch: number;
+  inFlightOps: number;
+  connecting: number;
+  opening?: Promise<AgyAcp>;
+  reclaiming: boolean;
+  evicting: boolean;
   settings: CliLaunchOptions;
   isWorker: boolean;
   title: string;
@@ -132,6 +171,7 @@ interface Turn {
   waiting: number;
   stopping: boolean;
   cancelTimer?: NodeJS.Timeout;
+  recoveryAttempted?: boolean;
   cancelled?: boolean;
   completed: boolean;
   error?: string;
@@ -359,8 +399,25 @@ export class AgyRuntime {
   private extraDirs: string[] = [];
   private scans?: Promise<void>;
   private readonly scanErrors = new Map<string, unknown>();
+  private readonly memoryConfig: AgyResolvedMemoryPressureConfig | null;
+  private memoryMonitorTimer?: NodeJS.Timeout;
+  private memoryMonitorDueAt = Number.POSITIVE_INFINITY;
+  private memoryMonitorGeneration = 0;
+  private memoryCheckInFlight?: Promise<string[]>;
+  private reportedMemory?: AgyNormalizedMemorySample;
+  private cachedFallbackMemory?: AgyNormalizedMemorySample;
+  private lastEvictAt = Number.NEGATIVE_INFINITY;
+  private reclaimingCount = 0;
+  private recovery?: {
+    proxy: StdioProxyClient;
+    generation: number;
+    epoch: number;
+    listed: Promise<Map<string, Promise<void>>>;
+  };
 
-  constructor(private readonly options: AgyOptions) {}
+  constructor(private readonly options: AgyOptions) {
+    this.memoryConfig = resolveMemoryPressureConfig(options.memoryPressure);
+  }
 
   enable(): void { this.enabled = true; }
 
@@ -368,12 +425,46 @@ export class AgyRuntime {
     this.extraDirs = dirs.filter((d) => d && d !== this.options.dir && d !== this.options.desktopDir);
   }
 
-  async stopSession(id: string): Promise<boolean> {
+  /**
+   * Accepts a host memory sample from existing telemetry (e.g. `DeviceNode`'s
+   * periodic `DeviceTelemetry`) so AGY memory-pressure reclamation reuses it
+   * without spawning duplicate OS probes.
+   */
+  reportHostMemory(sample: AgyHostMemorySample): void {
+    if (this.disposed || this.memoryConfig === null) return;
+    const now = this.now();
+    const normalized = evaluateMemoryPressure(sample, now, this.memoryConfig.thresholds);
+    if (!normalized) return;
+    if (now - normalized.sampledAt > this.memoryConfig.sampleTtlMs) return;
+    if (!this.reportedMemory || normalized.sampledAt >= this.reportedMemory.sampledAt) {
+      this.reportedMemory = normalized;
+    }
+    if (normalized.level === "none") return;
+    if (normalized.sampledAt <= this.lastEvictAt) return;
+    if (now - this.lastEvictAt < this.memoryConfig.evictCooldownMs) return;
+    const minIdleMs = normalized.level === "critical"
+      ? this.memoryConfig.criticalMinIdleMs
+      : this.memoryConfig.highMinIdleMs;
+    if (!this.hasPotentialPressureVictim(now, undefined, minIdleMs)) return;
+    void this.reclaimUnderMemoryPressure("reported");
+  }
+
+  /** Runs a single-flight host memory pressure check and retires eligible LRU idle non-worker sessions if needed. */
+  checkMemoryPressure(): Promise<string[]> {
+    return this.reclaimUnderMemoryPressure("manual");
+  }
+
+  async stopSession(id: string, force = true): Promise<boolean> {
+    if (this.options.stdioProxy) await this.readySession(id);
     const session = this.sessions.get(id);
     if (!session) return false;
-    clearTimeout(session.idle);
-    await this.retire(session);
-    this.sessions.delete(id);
+    if (!force && session.active) throw new AgyError("busy", "session_busy");
+    this.clearIdleTimer(session);
+    await this.withSessionOp(session, async () => {
+      await this.retire(session);
+      if (this.sessions.get(id) === session) this.sessions.delete(id);
+    });
+    this.syncMemoryMonitor();
     this.options.changed();
     return true;
   }
@@ -480,7 +571,7 @@ export class AgyRuntime {
   canSurviveHandoff(id: string): boolean {
     if (this.disposed || !this.getStdioProxy()?.isConnected()) return false;
     const session = this.sessions.get(id);
-    if (!session || !session.id || !session.acp?.isProxied || session.closing || session.poolProxy) return false;
+    if (!session || !session.id || !session.acp?.isProxied || session.acp.needsReattach || session.closing || session.evicting || session.reclaiming || session.poolProxy) return false;
     if ([...this.requests.values()].some((r) => r.session === session)) return false;
     return true;
   }
@@ -498,6 +589,8 @@ export class AgyRuntime {
       isWorker: session.isWorker,
       title: session.title,
       ...(session.model ? { model: session.model } : {}),
+      lastActivityAt: session.at,
+      ...(session.idleSince !== undefined ? { idleSince: session.idleSince } : {}),
       capabilities: session.acp?.capabilities ?? {},
       nextRpcId: session.acp?.nextRpcId ?? 0,
       allowed: [...session.allowed],
@@ -528,10 +621,13 @@ export class AgyRuntime {
   async detachForHandoff(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopMemoryMonitor();
+    this.reportedMemory = undefined;
+    this.cachedFallbackMemory = undefined;
     const proxied = [...this.sessions.values()].filter((s) => s.acp?.isProxied);
     await Promise.allSettled(proxied.map((s) => this.syncProxyMetadata(s)));
     for (const session of this.sessions.values()) {
-      clearTimeout(session.idle);
+      this.clearIdleTimer(session);
       clearTimeout(session.active?.cancelTimer);
     }
     for (const request of Array.from(this.requests.values())) {
@@ -548,110 +644,248 @@ export class AgyRuntime {
     ]);
   }
 
-  /** Reclaims live (or recently exited with unread output) proxied AGY sessions after daemon boot. */
-  async reclaim(): Promise<void> {
-    const proxy = this.getStdioProxy();
-    if (this.disposed || !proxy?.isConnected()) return;
-    const list = await proxy.list("agy").catch(() => []);
-    let reclaimedAny = false;
+  /** Only discovery is shared. Commands await their own session's replay, not unrelated children. */
+  private async inventory(proxy: StdioProxyClient, epoch: number): Promise<Map<string, Promise<void>>> {
+    const validScope = () => !this.disposed && (this.options.scopeEpoch?.() ?? 0) === epoch && this.getStdioProxy() === proxy;
+    const connected = await proxy.connectIfRunning();
+    if (!validScope()) throw new AgyError("paused", "会话作用域已变更");
+    if (!connected) return new Map();
+    const generation = proxy.connectionGeneration;
+    const cached = this.recovery;
+    if (cached && cached.proxy === proxy && cached.generation === generation && cached.epoch === epoch) return cached.listed;
+    const current = () => validScope() && proxy.isConnected() && proxy.connectionGeneration === generation;
+    const listed = this.listAndAttach(proxy, current);
+    const record = { proxy, generation, epoch, listed };
+    this.recovery = record;
+    const invalidate = () => { if (this.recovery === record) this.recovery = undefined; };
+    void listed.then((jobs) => {
+      for (const job of jobs.values()) void job.catch(invalidate);
+    }, invalidate);
+    return listed;
+  }
+
+  private async listAndAttach(proxy: StdioProxyClient, current: () => boolean): Promise<Map<string, Promise<void>>> {
+    const list = await proxy.list("agy");
+    if (!current()) throw new AgyError("busy", "会话连接已变更");
+    const liveIds = new Set(list.map((proc) => proc.id));
+    for (const session of this.sessions.values()) {
+      const acp = session.acp;
+      if (acp?.needsReattach && acp.procId && !liveIds.has(acp.procId)) acp.confirmMissing(proxy);
+    }
+    const jobs = new Map<string, Promise<void>>();
+    const bySession = new Map<string, StdioProxyProcSummary>();
     for (const summary of list) {
-      const meta = agyRecord(summary.metadata);
-      const sessionId = agyString(meta.sessionId);
-      if (!isAgyId(sessionId) || this.sessions.has(sessionId)) {
-        if (!sessionId && !summary.exited) {
-          // Orphaned process that never completed session/new before crash: clean up.
-          void proxy.killProc(summary.id, 500).catch(() => {});
-        }
+      const id = agyString(agyRecord(summary.metadata).sessionId);
+      if (!isAgyId(id)) {
+        if (!id && !summary.exited && !this.connectingDirs.size) void proxy.killProc(summary.id, 500).catch(() => {});
         continue;
       }
-      const cwd = agyString(meta.cwd) || this.options.dir;
-      const dir = agyString(meta.dir) || this.options.dir;
-      const builtIn = typeof meta.builtIn === "boolean" ? meta.builtIn : undefined;
-      const accountId = agyString(meta.accountId) || undefined;
-      const usesPool = meta.usesPool === true ? true : undefined;
-      const settings = agyRecord(meta.settings) as CliLaunchOptions;
-      const isWorker = meta.isWorker === true;
-      const session = this.session(sessionId, cwd, settings, dir, isWorker, builtIn, accountId, usesPool);
-      session.title = agyString(meta.title);
-      session.model = agyString(meta.model) || undefined;
-      session.count = typeof meta.count === "number" && Number.isFinite(meta.count) ? meta.count : 0;
-      if (Array.isArray(meta.allowed)) {
-        for (const entry of meta.allowed) if (typeof entry === "string") session.allowed.add(entry);
+      const prior = bySession.get(id);
+      if (prior && !prior.exited && !summary.exited) {
+        const conflict = Promise.reject<void>(new AgyError("busy", "同一会话有多个运行进程"));
+        jobs.set(id, conflict);
+      } else if (!prior || prior.exited) {
+        bySession.set(id, summary);
       }
+    }
+    for (const [id, summary] of bySession) {
+      if (jobs.has(id)) continue;
+      this.reclaimingCount++;
+      this.clearMemoryMonitorTimer();
+      const job = this.attachSession(proxy, id, summary, current).finally(() => {
+        this.reclaimingCount--;
+        this.syncMemoryMonitor();
+      });
+      jobs.set(id, job);
+    }
+    return jobs;
+  }
 
-      const acp = AgyAcp.createAttached(
-        proxy,
-        summary,
-        {
-          nextRpcId: typeof meta.nextRpcId === "number" ? meta.nextRpcId : 0,
-          capabilities: agyRecord(meta.capabilities),
-        },
-        (method, params, request) => this.onRpc(session, acp, method, params, request),
-        () => this.disconnected(session, acp),
-      );
-      this.processes.add(acp);
-      session.acp = acp;
+  async reclaim(): Promise<void> {
+    if (this.disposed) return;
+    const proxy = this.getStdioProxy();
+    if (!proxy) return;
+    const jobs = await this.inventory(proxy, this.options.scopeEpoch?.() ?? 0);
+    await Promise.allSettled(jobs.values());
+  }
 
-      const activeMeta = meta.activeTurn && typeof meta.activeTurn === "object" ? agyRecord(meta.activeTurn) : null;
-      if (activeMeta) {
-        const rawItems = Array.isArray(activeMeta.items) ? (activeMeta.items as CliItem[]) : [];
-        const calls = new Map<string, Extract<CliItem, { kind: "tool" }>>();
-        const toolById = new Map<string, Extract<CliItem, { kind: "tool" }>>();
-        let lastText: Turn["lastText"];
-        for (const item of rawItems) {
-          if (item.kind === "tool") toolById.set(item.id, item);
-          if (item.kind === "assistant" || item.kind === "thinking") lastText = item;
-          else lastText = undefined;
+  private async readySession(id: string): Promise<void> {
+    const epoch = this.options.scopeEpoch?.() ?? 0;
+    const proxy = this.getStdioProxy();
+    const scopeChanged = () => this.disposed || epoch !== (this.options.scopeEpoch?.() ?? 0) || proxy !== this.getStdioProxy();
+    if (proxy) {
+      try {
+        const jobs = await this.inventory(proxy, epoch);
+        await jobs.get(id);
+      } catch (error) {
+        if (scopeChanged()) throw new AgyError("paused", "会话作用域已变更");
+        if (error instanceof AgyError) throw error;
+        throw new AgyError("busy", "Antigravity 会话正在恢复，请稍后重试");
+      }
+    }
+    if (scopeChanged()) {
+      throw new AgyError("paused", "会话作用域已变更");
+    }
+    const session = this.sessions.get(id);
+    if (session?.reclaiming || session?.acp?.needsReattach || (session?.acp && !session.acp.belongsTo(proxy))) {
+      if (session?.acp?.needsReattach) this.recovery = undefined;
+      throw new AgyError("busy", "尚未确认原 Antigravity 进程状态");
+    }
+  }
+
+  private async attachSession(proxy: StdioProxyClient, sessionId: string, summary: StdioProxyProcSummary, current: () => boolean): Promise<void> {
+    const meta = agyRecord(summary.metadata);
+    const activeMeta = meta.activeTurn && typeof meta.activeTurn === "object" ? agyRecord(meta.activeTurn) : null;
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      if (existing.reclaiming) throw new AgyError("busy", "会话正在接管");
+      const prior = existing.acp;
+      if (existing.closing || existing.opening || existing.evicting) return;
+      if (!prior || prior.procId !== summary.id || !prior.belongsTo(proxy)) {
+        if (summary.exited) return;
+        throw new AgyError("busy", "无法确认原会话进程");
+      }
+      if (!prior.needsReattach) return;
+      // Only the original client owns the in-flight RPC promises. An active
+      // child with no matching turn must never be admitted as an idle writer.
+      if (activeMeta && !existing.active && !summary.exited) {
+        throw new AgyError("unknown", "原会话仍在运行，无法确认本轮结果");
+      }
+      existing.reclaiming = true;
+      try {
+        await prior.reattach(proxy, summary);
+        if (!existing.acp && current()) return;
+        if (!current() || this.sessions.get(sessionId) !== existing || existing.acp !== prior) {
+          throw new AgyError("busy", "原会话已变更");
         }
-        if (Array.isArray(activeMeta.callIds)) {
-          for (const pair of activeMeta.callIds) {
-            if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
-              const found = toolById.get(pair[1]);
-              if (found) calls.set(pair[0], found);
-            }
+        if (meta.isWorker === true || this.options.isWorker?.(sessionId)) existing.isWorker = true;
+        if (!existing.active) this.restoreIdleTimer(existing);
+        void this.syncProxyMetadata(existing);
+        this.options.changed();
+      } finally {
+        existing.reclaiming = false;
+      }
+      return;
+    }
+
+    const cwd = agyString(meta.cwd) || this.options.dir;
+    const dir = agyString(meta.dir) || this.options.dir;
+    const builtIn = typeof meta.builtIn === "boolean" ? meta.builtIn : undefined;
+    const accountId = agyString(meta.accountId) || undefined;
+    const usesPool = meta.usesPool === true ? true : undefined;
+    const settings = agyRecord(meta.settings) as CliLaunchOptions;
+    const isWorker = meta.isWorker === true || Boolean(this.options.isWorker?.(sessionId));
+    const now = this.now();
+    const session = this.session(sessionId, cwd, settings, dir, isWorker, builtIn, accountId, usesPool);
+    const savedAt = typeof meta.lastActivityAt === "number" && Number.isFinite(meta.lastActivityAt) && meta.lastActivityAt > 0
+      ? Math.min(now, meta.lastActivityAt)
+      : undefined;
+    if (savedAt !== undefined) session.at = savedAt;
+    session.reclaiming = true;
+    session.title = agyString(meta.title);
+    session.model = agyString(meta.model) || undefined;
+    session.count = typeof meta.count === "number" && Number.isFinite(meta.count) ? meta.count : 0;
+    if (Array.isArray(meta.allowed)) {
+      for (const entry of meta.allowed) if (typeof entry === "string") session.allowed.add(entry);
+    }
+
+    const acp = AgyAcp.createAttached(
+      proxy,
+      summary,
+      {
+        nextRpcId: typeof meta.nextRpcId === "number" ? meta.nextRpcId : 0,
+        capabilities: agyRecord(meta.capabilities),
+      },
+      (method, params, request) => this.onRpc(session, acp, method, params, request),
+      () => this.disconnected(session, acp),
+    );
+    session.acp = acp;
+
+    if (activeMeta) {
+      const rawItems = Array.isArray(activeMeta.items) ? (activeMeta.items as CliItem[]) : [];
+      const calls = new Map<string, Extract<CliItem, { kind: "tool" }>>();
+      const toolById = new Map<string, Extract<CliItem, { kind: "tool" }>>();
+      let lastText: Turn["lastText"];
+      for (const item of rawItems) {
+        if (item.kind === "tool") toolById.set(item.id, item);
+        if (item.kind === "assistant" || item.kind === "thinking") lastText = item;
+        else lastText = undefined;
+      }
+      if (Array.isArray(activeMeta.callIds)) {
+        for (const pair of activeMeta.callIds) {
+          if (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string") {
+            const found = toolById.get(pair[1]);
+            if (found) calls.set(pair[0], found);
           }
         }
-        const promptIds = Array.isArray(activeMeta.promptIds)
-          ? activeMeta.promptIds.filter((v): v is number => typeof v === "number" && Number.isInteger(v) && v > 0)
-          : [];
-        const turn: Turn = {
-          baseUnit: typeof activeMeta.baseUnit === "number" ? activeMeta.baseUnit : -1,
-          nextSlot: typeof activeMeta.nextSlot === "number" ? activeMeta.nextSlot : rawItems.length,
-          startedAt: typeof activeMeta.startedAt === "number" ? activeMeta.startedAt : Date.now(),
-          waiting: promptIds.length || (typeof activeMeta.waiting === "number" ? activeMeta.waiting : 0),
-          stopping: activeMeta.stopping === true,
-          completed: false,
-          version: 1,
-          items: [...rawItems],
-          calls,
-          lastText,
-          promptIds: [...promptIds],
-        };
-        session.active = turn;
-        session.tails.push(turn);
-        for (const rpcId of promptIds) {
-          const resultPromise = acp.reattachPrompt(rpcId);
-          void resultPromise.then(
-            (result) => this.promptSettled(session, turn, result, undefined, rpcId),
-            (error) => this.promptSettled(session, turn, {}, error, rpcId),
-          );
-        }
       }
-
-      this.sessions.set(sessionId, session);
-      try {
-        await acp.startAttach();
-        if (!session.active) this.armIdle(session);
-        reclaimedAny = true;
-      } catch {
-        this.processes.delete(acp);
-        this.sessions.delete(sessionId);
+      const promptIds: unknown[] = Array.isArray(activeMeta.promptIds) ? activeMeta.promptIds : [];
+      if (!promptIds.length || !promptIds.every((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0) ||
+          new Set(promptIds).size !== promptIds.length ||
+          (typeof activeMeta.waiting === "number" && activeMeta.waiting !== promptIds.length)) {
+        throw new AgyError("unknown", "无法确认原会话的运行状态");
       }
+      const turn: Turn = {
+        baseUnit: typeof activeMeta.baseUnit === "number" ? activeMeta.baseUnit : -1,
+        nextSlot: typeof activeMeta.nextSlot === "number" ? activeMeta.nextSlot : rawItems.length,
+        startedAt: typeof activeMeta.startedAt === "number" ? activeMeta.startedAt : now,
+        waiting: promptIds.length,
+        stopping: activeMeta.stopping === true,
+        completed: false,
+        version: 1,
+        items: [...rawItems],
+        calls,
+        lastText,
+        promptIds: [...promptIds],
+      };
+      session.active = turn;
+      session.tails.push(turn);
+      for (const rpcId of promptIds) {
+        const resultPromise = acp.reattachPrompt(rpcId);
+        void resultPromise.then(
+          (result) => this.promptSettled(session, turn, result, undefined, rpcId),
+          (error) => this.promptSettled(session, turn, {}, error, rpcId),
+        );
+      }
+    } else {
+      // Restore only pre-existing idle time. Replay can end a turn before startAttach resolves.
+      session.idleSince = typeof meta.idleSince === "number" && Number.isFinite(meta.idleSince) && meta.idleSince > 0
+        ? Math.min(now, meta.idleSince)
+        : savedAt;
     }
-    if (reclaimedAny) {
+
+    this.processes.add(acp);
+    this.sessions.set(sessionId, session);
+    try {
+      await acp.startAttach();
+      if (!session.acp && current()) {
+        session.reclaiming = false;
+        return;
+      }
+      if (!current() || this.sessions.get(sessionId) !== session || session.acp !== acp) {
+        throw new AgyError("busy", "接管期间会话已变更");
+      }
+      session.reclaiming = false;
+      if (!session.active) this.restoreIdleTimer(session);
       this.enable();
       this.options.changed();
+    } catch (error) {
+      session.reclaiming = false;
+      if (this.sessions.get(sessionId) === session && session.acp === acp) {
+        this.clearIdleTimer(session);
+        this.sessions.delete(sessionId);
+      }
+      this.processes.delete(acp);
+      void acp.detach().catch(() => {});
+      throw error;
     }
+  }
+
+  private restoreIdleTimer(session: Session): void {
+    const now = this.now();
+    session.idleSince ??= now;
+    const elapsed = Math.max(0, now - session.idleSince);
+    this.armIdle(session, Math.max(0, this.idleLimitMs(this.isWorkerSession(session)) - elapsed));
   }
 
   /** Live OS PIDs of NexBot-managed AGY ACP child processes (device-only). */
@@ -735,24 +969,45 @@ export class AgyRuntime {
 
   /** Cancels open AGY requests and drops buffered closures on scope switch without emitting to the new scope. */
   clearRequestsForScopeSwitch(): void {
+    this.recovery = undefined;
     this.unsent.clear();
     for (const request of Array.from(this.requests.values())) {
       if (!this.requests.delete(request.wire.id)) continue;
       clearTimeout(request.timer);
       for (const reply of request.replies) void reply(request.cancel).catch(() => {});
     }
+    // A disconnected proxy does not send an exit event on scope change.
+    // Drop its callbacks and timers without stopping the old scope's child.
+    for (const [id, session] of this.sessions) {
+      const acp = session.acp;
+      if (!acp?.isProxied) continue;
+      this.sessions.delete(id);
+      this.clearIdleTimer(session);
+      clearTimeout(session.active?.cancelTimer);
+      this.processes.delete(acp);
+      void acp.detach().catch(() => {});
+    }
+    this.syncMemoryMonitor();
     this.options.changed();
   }
 
   async close(): Promise<void> {
     this.disposed = true;
-    for (const session of this.sessions.values()) clearTimeout(session.idle);
+    this.stopMemoryMonitor();
+    this.reportedMemory = undefined;
+    this.cachedFallbackMemory = undefined;
+    for (const session of this.sessions.values()) {
+      this.clearIdleTimer(session);
+      clearTimeout(session.active?.cancelTimer);
+    }
     for (const request of Array.from(this.requests.values())) this.finishRequest(request, "gone", request.cancel);
     this.unsent.clear();
     const poolProxies = [...this.sessions.values()].map((s) => s.poolProxy).filter((p): p is AgyPoolSessionProxy => Boolean(p));
     this.sessions.clear();
+    const procs = [...this.processes];
+    this.processes.clear();
     await Promise.allSettled([
-      ...[...this.processes].map((acp) => acp.close()),
+      ...procs.map((acp) => acp.close()),
       ...poolProxies.map((proxy) => proxy.close()),
     ]);
   }
@@ -1102,40 +1357,62 @@ export class AgyRuntime {
   async start(cwd: string, settings: CliLaunchOptions, team?: CliTeamStartMeta, target?: string | AgyAccountTarget): Promise<string> {
     const resolved = this.normalizeTarget(target);
     const session = this.session("", cwd, settings, resolved.dir, Boolean(team), resolved.builtIn, resolved.accountId, resolved.usesPool);
-    await this.withConnectingDir(session.dir, async () => {
-      const acp = await this.connect(session, false);
-      if (this.disposed) {
-        this.processes.delete(acp);
-        if (session.acp === acp) session.acp = undefined;
-        void acp.close().catch(() => {});
-        throw new AgyError("paused", "本机控制已暂停");
-      }
-      this.sessions.set(session.id, session);
+    await this.withSessionOp(session, async () => {
+      await this.withConnectingDir(session.dir, async () => {
+        const acp = await this.connect(session, false);
+        if (this.disposed) {
+          this.processes.delete(acp);
+          if (session.acp === acp) session.acp = undefined;
+          void acp.close().catch(() => {});
+          throw new AgyError("paused", "本机控制已暂停");
+        }
+        const now = this.now();
+        session.at = now;
+        session.idleSince = now;
+        this.sessions.set(session.id, session);
+      });
     });
-    this.armIdle(session);
+    void this.syncProxyMetadata(session);
     this.options.changed();
+    this.maybeCheckMemoryPressureOnSpawn(session.id);
     return session.id;
   }
 
   async resume(row: Pick<LocalSession, "nativeId" | "cwd" | "configDir">, settings: CliLaunchOptions, target?: AgyAccountTarget): Promise<void> {
+    if (this.options.stdioProxy) await this.readySession(row.nativeId);
     if (!isAgyId(row.nativeId)) throw new AgyError("not_found", "找不到 Antigravity CLI 会话");
     const known = this.sessions.get(row.nativeId);
     if (known) {
       if (!known.isWorker && this.options.isWorker?.(row.nativeId)) known.isWorker = true;
-      if (!Object.keys(settings).length) return;
+      if (!Object.keys(settings).length) {
+        if (!known.active && known.acp && known.inFlightOps === 0 && known.connecting === 0) {
+          const now = this.now();
+          known.at = now;
+          known.idleSince = now;
+          known.activityEpoch += 1;
+          this.armIdle(known);
+        }
+        return;
+      }
       if (known.active) throw new AgyError("busy", "等当前轮结束后再更改 Antigravity 设置");
-      const acp = await this.connect(known, true);
+      const hadAcp = Boolean(known.acp);
       try {
-        const effectiveSettings = settings.model && settings.effort === undefined && known.settings.effort
-          ? { ...settings, effort: known.settings.effort }
-          : settings;
-        await this.configure(known, acp, effectiveSettings);
+        await this.withSessionOp(known, async () => {
+          const acp = await this.connect(known, true);
+          const effectiveSettings = settings.model && settings.effort === undefined && known.settings.effort
+            ? { ...settings, effort: known.settings.effort }
+            : settings;
+          await this.configure(known, acp, effectiveSettings);
+          const now = this.now();
+          known.at = now;
+          known.idleSince = now;
+        });
       } catch (error) {
         throw operationError(error);
       } finally {
-        this.armIdle(known);
         this.options.changed();
       }
+      if (!hadAcp && known.acp) this.maybeCheckMemoryPressureOnSpawn(known.id);
       return;
     }
     const session = this.session(
@@ -1148,18 +1425,24 @@ export class AgyRuntime {
       target?.accountId,
       target?.usesPool,
     );
-    await this.withConnectingDir(session.dir, async () => {
-      const acp = await this.connect(session, true);
-      if (this.disposed) {
-        this.processes.delete(acp);
-        if (session.acp === acp) session.acp = undefined;
-        void acp.close().catch(() => {});
-        throw new AgyError("paused", "本机控制已暂停");
-      }
-      this.sessions.set(session.id, session);
+    await this.withSessionOp(session, async () => {
+      await this.withConnectingDir(session.dir, async () => {
+        const acp = await this.connect(session, true);
+        if (this.disposed) {
+          this.processes.delete(acp);
+          if (session.acp === acp) session.acp = undefined;
+          void acp.close().catch(() => {});
+          throw new AgyError("paused", "本机控制已暂停");
+        }
+        const now = this.now();
+        session.at = now;
+        session.idleSince = now;
+        this.sessions.set(session.id, session);
+      });
     });
-    this.armIdle(session);
+    void this.syncProxyMetadata(session);
     this.options.changed();
+    this.maybeCheckMemoryPressureOnSpawn(session.id);
   }
 
   private async refreshAfterMutation(targetDir: string): Promise<void> {
@@ -1175,14 +1458,18 @@ export class AgyRuntime {
 
   /** Natively archives or restores an Antigravity conversation in `annotations/<id>.pbtxt`. */
   async archiveSession(id: string, dir: string, archived: boolean): Promise<void> {
+    if (this.options.stdioProxy) await this.readySession(id);
     if (!isAgyId(id)) throw new AgyError("not_found", "找不到 Antigravity 会话");
     const session = this.sessions.get(id);
     if (archived) {
       if (session?.active) throw new AgyError("busy", "会话正在运行，请先停止后再归档");
       if (session) {
-        clearTimeout(session.idle);
-        await this.retire(session);
-        this.sessions.delete(id);
+        this.clearIdleTimer(session);
+        await this.withSessionOp(session, async () => {
+          await this.retire(session);
+          if (this.sessions.get(id) === session) this.sessions.delete(id);
+        });
+        this.syncMemoryMonitor();
       }
     }
     const targetDir = dir || this.sessionDir(id);
@@ -1193,15 +1480,19 @@ export class AgyRuntime {
 
   /** Permanently deletes a local Antigravity conversation after confirming no live writer holds it. */
   async deleteSession(id: string, dir: string): Promise<void> {
+    if (this.options.stdioProxy) await this.readySession(id);
     if (!isAgyId(id)) throw new AgyError("not_found", "找不到 Antigravity 会话");
     const session = this.sessions.get(id);
     if (session?.active) throw new AgyError("busy", "会话正在运行，请先停止后再删除");
     const targetDir = dir || this.sessionDir(id);
     await this.requireAvailableWriter(id, targetDir);
     if (session) {
-      clearTimeout(session.idle);
-      await this.retire(session);
-      this.sessions.delete(id);
+      this.clearIdleTimer(session);
+      await this.withSessionOp(session, async () => {
+        await this.retire(session);
+        if (this.sessions.get(id) === session) this.sessions.delete(id);
+      });
+      this.syncMemoryMonitor();
     }
     await deleteAgyConversation(targetDir, id);
     await this.refreshAfterMutation(targetDir);
@@ -1312,7 +1603,12 @@ export class AgyRuntime {
       cwd,
       settings,
       isWorker,
-      at: Date.now(),
+      at: this.now(),
+      activityEpoch: 0,
+      inFlightOps: 0,
+      connecting: 0,
+      reclaiming: false,
+      evicting: false,
       title: "",
       tails: [],
       allowed: new Set(),
@@ -1321,137 +1617,188 @@ export class AgyRuntime {
     };
   }
 
+  private async withSessionOp<T>(session: Session, fn: () => Promise<T>): Promise<T> {
+    session.inFlightOps += 1;
+    session.activityEpoch += 1;
+    if (!session.active) {
+      session.idleSince = undefined;
+      this.clearIdleTimer(session);
+    }
+    this.syncMemoryMonitor();
+    try {
+      return await fn();
+    } finally {
+      session.inFlightOps = Math.max(0, session.inFlightOps - 1);
+      if (
+        !this.disposed &&
+        session.id &&
+        this.sessions.get(session.id) === session &&
+        session.acp &&
+        !session.active &&
+        session.inFlightOps === 0 &&
+        session.connecting === 0 &&
+        !session.closing &&
+        !session.evicting &&
+        !session.reclaiming &&
+        session.idle === undefined
+      ) {
+        session.idleSince = this.now();
+        this.armIdle(session);
+      } else {
+        this.syncMemoryMonitor();
+      }
+    }
+  }
+
   private async connect(session: Session, resume: boolean): Promise<AgyAcp> {
+    if (session.reclaiming || session.acp?.needsReattach) throw new AgyError("busy", "会话正在恢复");
+    if (session.opening) return await session.opening;
     if (session.acp) return session.acp;
-    return await this.withConnectingDir(session.dir, async () => {
-      await session.closing;
-      if (session.acp) return session.acp;
-      if (!this.enabled || this.disposed) throw new AgyError("cli_missing", "请安装或更新到 Antigravity CLI 1.5.15 以上");
-      const isolated = this.isIsolatedTarget(session.dir, session);
-      const verifyDirNow = async (): Promise<AgyVerifiedDirIdentity | undefined> => {
-        if (!this.options.verifyIsolatedDir) return undefined;
-        try {
-          const id = await this.options.verifyIsolatedDir(session.dir, session.accountId);
-          return id ?? undefined;
-        } catch (error) {
-          if (error instanceof AgyError) throw error;
-          const code = error instanceof AccountConfigError ? error.code : "conflict";
-          throw new AgyError(code, error instanceof Error ? error.message : "账号目录无效或发生冲突");
-        }
-      };
-      let initialIdentity: AgyVerifiedDirIdentity | undefined;
-      if (isolated) {
-        initialIdentity = await verifyDirNow();
-        const token = await readAgyTokenFile(initialIdentity?.effectiveReal ?? session.dir, this.options.env, this.options.platform);
-        if (!token) throw new AgyError("invalid", "请先在该电脑登录该 Antigravity 账号");
-      }
-      const pendingId = session.id || randomUUID();
-      const [executable, proxy, teamEnv] = await Promise.all([
-        this.options.executable(),
-        this.proxyEnvironment(),
-        this.options.teamEnv ? this.options.teamEnv(pendingId, session.isWorker).catch(() => ({})) : Promise.resolve({}),
-      ]);
-      if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
-      let launchDir = session.dir;
-      if (isolated) {
-        const finalIdentity = await verifyDirNow();
-        if ((initialIdentity || finalIdentity) && !sameAgyDirIdentity(initialIdentity, finalIdentity)) {
-          throw new AgyError("conflict", "账号目录发生变更，请重试");
-        }
-        launchDir = finalIdentity?.effectiveReal ?? initialIdentity?.effectiveReal ?? session.dir;
-        const finalToken = await readAgyTokenFile(launchDir, this.options.env, this.options.platform);
-        if (!finalToken) throw new AgyError("invalid", "请先在该电脑登录该 Antigravity 账号");
-      }
-      if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
-      // The first command notification may share a read with the session/new reply.
-      let initialCommands: AgyRecord | undefined;
-      let acp: AgyAcp;
-      let poolProxy: AgyPoolSessionProxy | undefined;
+    let finished = false;
+    let openPromise!: Promise<AgyAcp>;
+    openPromise = (async () => {
+      session.connecting += 1;
+      session.activityEpoch += 1;
+      session.idleSince = undefined;
+      this.clearIdleTimer(session);
+      this.syncMemoryMonitor();
       try {
-        const hostTokenFile = session.usesPool && !isolated
-          ? await readAgyTokenFile(launchDir, this.options.env, this.options.platform)
-          : null;
-        const poolAuthEnv: Record<string, string> = hostTokenFile
-          ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_ACP_FORCE_FILE_STORAGE: "1" }
-          : {};
-        const acpEnv = this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...poolAuthEnv, ...teamEnv }, isolated);
-        const args = this.profileArgs(launchDir, isolated);
-        if (session.accountId && this.options.poolProxy) {
-          poolProxy = await this.options.poolProxy(session.accountId, session.id || pendingId);
-          if (poolProxy) args.push("--cloud_code_endpoint", poolProxy.endpoint);
-        }
-        if (session.usesPool && !poolProxy) {
-          throw new AgyError("invalid", "账号池未接入，请重新接入");
-        }
-        const onInbound = (method: string, params: AgyRecord, request: string | number | undefined) => {
-          if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
-            initialCommands = params;
-          } else this.onRpc(session, acp, method, params, request);
-        };
-        const onDisc = () => this.disconnected(session, acp);
-        const proxyClient = this.getStdioProxy();
-        acp = proxyClient
-          ? await AgyAcp.spawnProxied(
-              proxyClient,
-              { executable, cwd: session.cwd, env: acpEnv, profileArgs: args, metadata: this.proxyMetadataFor(session) },
-              onInbound,
-              onDisc,
-            )
-          : new AgyAcp(executable, session.cwd, acpEnv, onInbound, onDisc, args);
-      } catch (error) {
-        await poolProxy?.close().catch(() => {});
-        throw operationError(error);
+        return await this.withConnectingDir(session.dir, async () => {
+          await session.closing;
+          if (session.acp) return session.acp;
+          if (!this.enabled || this.disposed) throw new AgyError("cli_missing", "请安装或更新到 Antigravity CLI 1.5.15 以上");
+          const isolated = this.isIsolatedTarget(session.dir, session);
+          const verifyDirNow = async (): Promise<AgyVerifiedDirIdentity | undefined> => {
+            if (!this.options.verifyIsolatedDir) return undefined;
+            try {
+              const id = await this.options.verifyIsolatedDir(session.dir, session.accountId);
+              return id ?? undefined;
+            } catch (error) {
+              if (error instanceof AgyError) throw error;
+              const code = error instanceof AccountConfigError ? error.code : "conflict";
+              throw new AgyError(code, error instanceof Error ? error.message : "账号目录无效或发生冲突");
+            }
+          };
+          let initialIdentity: AgyVerifiedDirIdentity | undefined;
+          if (isolated) {
+            initialIdentity = await verifyDirNow();
+            const token = await readAgyTokenFile(initialIdentity?.effectiveReal ?? session.dir, this.options.env, this.options.platform);
+            if (!token) throw new AgyError("invalid", "请先在该电脑登录该 Antigravity 账号");
+          }
+          const pendingId = session.id || randomUUID();
+          const [executable, proxy, teamEnv] = await Promise.all([
+            this.options.executable(),
+            this.proxyEnvironment(),
+            this.options.teamEnv ? this.options.teamEnv(pendingId, session.isWorker).catch(() => ({})) : Promise.resolve({}),
+          ]);
+          if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
+          let launchDir = session.dir;
+          if (isolated) {
+            const finalIdentity = await verifyDirNow();
+            if ((initialIdentity || finalIdentity) && !sameAgyDirIdentity(initialIdentity, finalIdentity)) {
+              throw new AgyError("conflict", "账号目录发生变更，请重试");
+            }
+            launchDir = finalIdentity?.effectiveReal ?? initialIdentity?.effectiveReal ?? session.dir;
+            const finalToken = await readAgyTokenFile(launchDir, this.options.env, this.options.platform);
+            if (!finalToken) throw new AgyError("invalid", "请先在该电脑登录该 Antigravity 账号");
+          }
+          if (this.disposed) throw new AgyError("paused", "本机控制已暂停");
+          // The first command notification may share a read with the session/new reply.
+          let initialCommands: AgyRecord | undefined;
+          let acp: AgyAcp;
+          let poolProxy: AgyPoolSessionProxy | undefined;
+          try {
+            const hostTokenFile = session.usesPool && !isolated
+              ? await readAgyTokenFile(launchDir, this.options.env, this.options.platform)
+              : null;
+            const poolAuthEnv: Record<string, string> = hostTokenFile
+              ? { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_ACP_FORCE_FILE_STORAGE: "1" }
+              : {};
+            const acpEnv = this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...poolAuthEnv, ...teamEnv }, isolated);
+            const args = this.profileArgs(launchDir, isolated);
+            if (session.accountId && this.options.poolProxy) {
+              poolProxy = await this.options.poolProxy(session.accountId, session.id || pendingId);
+              if (poolProxy) args.push("--cloud_code_endpoint", poolProxy.endpoint);
+            }
+            if (session.usesPool && !poolProxy) {
+              throw new AgyError("invalid", "账号池未接入，请重新接入");
+            }
+            const onInbound = (method: string, params: AgyRecord, request: string | number | undefined) => {
+              if (!session.id && request === undefined && method === "session/update" && agyRecord(params.update).sessionUpdate === "available_commands_update") {
+                initialCommands = params;
+              } else this.onRpc(session, acp, method, params, request);
+            };
+            const onDisc = () => this.disconnected(session, acp);
+            const proxyClient = this.getStdioProxy();
+            acp = proxyClient
+              ? await AgyAcp.spawnProxied(
+                  proxyClient,
+                  { executable, cwd: session.cwd, env: acpEnv, profileArgs: args, metadata: this.proxyMetadataFor(session) },
+                  onInbound,
+                  onDisc,
+                )
+              : new AgyAcp(executable, session.cwd, acpEnv, onInbound, onDisc, args);
+          } catch (error) {
+            await poolProxy?.close().catch(() => {});
+            throw operationError(error);
+          }
+          this.processes.add(acp);
+          session.acp = acp;
+          session.poolProxy = poolProxy;
+          const abortIfDisposed = () => {
+            if (!this.disposed) return;
+            this.processes.delete(acp);
+            if (session.acp === acp) session.acp = undefined;
+            void acp.close().finally(() => {
+              if (acp.pid) this.options.onProcessExited?.(acp.pid);
+            }).catch(() => {});
+            throw new AgyError("paused", "本机控制已暂停");
+          };
+          try {
+            await acp.initialize();
+            abortIfDisposed();
+            const base: Record<string, unknown> = { cwd: session.cwd, mcpServers: [] };
+            const native = agyRecord(acp.capabilities.sessionCapabilities);
+            const method = resume && native.resume && typeof native.resume === "object" ? "session/resume" : "session/load";
+            if (resume && method === "session/load" && acp.capabilities.loadSession !== true) {
+              throw new AgyError("invalid", "此 Antigravity CLI 版本无法续接会话");
+            }
+            if (!resume && !session.isWorker) {
+              const prompt = sessionInstruction(this.options.teamConfig?.().dispatchMode ?? "prompt");
+              if (prompt) base._meta = { antigravity: { systemPrompt: { append: prompt } } };
+            }
+            const response = resume
+              ? await acp.request(method, { ...base, sessionId: session.id }, AGY_SESSION_OPEN_MS)
+              : await acp.request("session/new", base, AGY_SESSION_OPEN_MS);
+            abortIfDisposed();
+            if (!resume) {
+              if (!isAgyId(response.sessionId)) throw new AgyError("invalid", "Antigravity CLI 返回了无效会话");
+              session.id = response.sessionId;
+              if (initialCommands) this.onRpc(session, acp, "session/update", initialCommands, undefined);
+              initialCommands = undefined;
+              if (pendingId !== session.id) this.options.onTeamBound?.(pendingId, session.id);
+            }
+            session.poolProxy?.setSessionId?.(session.id);
+            await this.configure(session, acp, session.settings, response, !resume);
+            abortIfDisposed();
+            void this.syncProxyMetadata(session);
+            return acp;
+          } catch (error) {
+            const poolErr = session.poolProxy?.lastError?.();
+            await this.retire(session);
+            if (poolErr) throw new AgyError("invalid", poolErr.message);
+            throw operationError(error);
+          }
+        });
+      } finally {
+        finished = true;
+        session.connecting = Math.max(0, session.connecting - 1);
+        if (session.opening === openPromise) session.opening = undefined;
+        this.syncMemoryMonitor();
       }
-      this.processes.add(acp);
-      session.acp = acp;
-      session.poolProxy = poolProxy;
-      const abortIfDisposed = () => {
-        if (!this.disposed) return;
-        this.processes.delete(acp);
-        if (session.acp === acp) session.acp = undefined;
-        void acp.close().finally(() => {
-          if (acp.pid) this.options.onProcessExited?.(acp.pid);
-        }).catch(() => {});
-        throw new AgyError("paused", "本机控制已暂停");
-      };
-      try {
-        await acp.initialize();
-        abortIfDisposed();
-        const base: Record<string, unknown> = { cwd: session.cwd, mcpServers: [] };
-        const native = agyRecord(acp.capabilities.sessionCapabilities);
-        const method = resume && native.resume && typeof native.resume === "object" ? "session/resume" : "session/load";
-        if (resume && method === "session/load" && acp.capabilities.loadSession !== true) {
-          throw new AgyError("invalid", "此 Antigravity CLI 版本无法续接会话");
-        }
-        if (!resume && !session.isWorker) {
-          const prompt = sessionInstruction(this.options.teamConfig?.().dispatchMode ?? "prompt");
-          if (prompt) base._meta = { antigravity: { systemPrompt: { append: prompt } } };
-        }
-        const response = resume
-          ? await acp.request(method, { ...base, sessionId: session.id }, AGY_SESSION_OPEN_MS)
-          : await acp.request("session/new", base, AGY_SESSION_OPEN_MS);
-        abortIfDisposed();
-        if (!resume) {
-          if (!isAgyId(response.sessionId)) throw new AgyError("invalid", "Antigravity CLI 返回了无效会话");
-          session.id = response.sessionId;
-          if (initialCommands) this.onRpc(session, acp, "session/update", initialCommands, undefined);
-          initialCommands = undefined;
-          if (pendingId !== session.id) this.options.onTeamBound?.(pendingId, session.id);
-        }
-        // Pre-session/new requests are metadata-only (loadCodeAssist, listExperiments, fetchAvailableModels, etc.);
-        // switching to the native session id here keeps every model turn and later resume on one sticky key.
-        session.poolProxy?.setSessionId?.(session.id);
-        await this.configure(session, acp, session.settings, response, !resume);
-        abortIfDisposed();
-        void this.syncProxyMetadata(session);
-        return acp;
-      } catch (error) {
-        const poolErr = session.poolProxy?.lastError?.();
-        await this.retire(session);
-        if (poolErr) throw new AgyError("invalid", poolErr.message);
-        throw operationError(error);
-      }
-    });
+    })();
+    if (!finished) session.opening = openPromise;
+    return await openPromise;
   }
 
   private async configure(session: Session, acp: AgyAcp, settings: CliLaunchOptions, initial?: AgyRecord, newSession = false): Promise<void> {
@@ -1505,16 +1852,33 @@ export class AgyRuntime {
   }
 
   private disconnected(session: Session, acp: AgyAcp): void {
-    if (session.acp !== acp) return;
+    if (!acp || session.acp !== acp) return;
+    if (acp.needsReattach) {
+      this.recovery = undefined;
+      this.clearIdleTimer(session);
+      session.activityEpoch++;
+      this.syncMemoryMonitor();
+      // Keep ownership, the active turn and its original RPCs. A stale
+      // controller must not close a child now owned by its successor.
+      if (session.active && !session.active.recoveryAttempted && !session.reclaiming &&
+          !this.disposed && this.options.linked?.() && acp.belongsTo(this.getStdioProxy())) {
+        session.active.recoveryAttempted = true;
+        void this.reclaim().catch(() => {});
+      }
+      return;
+    }
     session.acp = undefined;
     session.commands = undefined;
-    clearTimeout(session.idle);
+    session.idleSince = undefined;
+    session.activityEpoch += 1;
+    this.clearIdleTimer(session);
     for (const request of this.requests.values()) if (request.session === session) this.finishRequest(request, "gone");
     if (session.active) {
       const poolErr = session.poolProxy?.lastError?.();
       session.active.error = poolErr ? poolErr.message : "Antigravity CLI 已断开，当前轮结果未知";
       this.endTurn(session, session.active);
     }
+    this.syncMemoryMonitor();
     // Leave the process classified as ours until the child group is gone.
     const closing = Promise.resolve().then(() => acp.close());
     session.closing = closing;
@@ -1523,118 +1887,444 @@ export class AgyRuntime {
         this.processes.delete(acp);
         if (acp.pid) this.options.onProcessExited?.(acp.pid);
         if (session.closing === closing) session.closing = undefined;
+        this.syncMemoryMonitor();
       },
       () => { /* Retain the failure so this session cannot acquire a second writer. */ },
     );
   }
 
-  private async retire(session: Session): Promise<void> {
-    const acp = session.acp;
-    if (acp) await acp.close();
-    await session.poolProxy?.close().catch(() => {});
-    session.poolProxy = undefined;
+  private async retire(session: Session, targetAcp?: AgyAcp): Promise<void> {
+    const acp = targetAcp ?? session.acp;
+    if (acp && (!targetAcp || session.acp === targetAcp)) await acp.close();
+    if (!targetAcp || session.acp === targetAcp) {
+      await session.poolProxy?.close().catch(() => {});
+      session.poolProxy = undefined;
+    }
     await session.closing;
   }
 
-  private armIdle(session: Session): void {
-    clearTimeout(session.idle);
-    if (!session.acp || this.disposed) return;
+  private idleLimitMs(isWorker: boolean): number {
+    const configured = isWorker ? this.options.workerIdleMs : this.options.idleMs;
+    if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
+      return Math.trunc(configured);
+    }
+    return isWorker ? AGY_WORKER_IDLE_MS : AGY_IDLE_MS;
+  }
+
+  private isWorkerSession(session: Session): boolean {
+    if (session.isWorker) return true;
+    if (session.id && this.options.isWorker?.(session.id)) {
+      session.isWorker = true;
+      return true;
+    }
+    return false;
+  }
+
+  private hasPendingRequest(session: Session): boolean {
+    for (const request of this.requests.values()) {
+      if (request.session === session) return true;
+    }
+    return false;
+  }
+
+  private isSessionIdleAndUnprotected(session: Session): boolean {
+    if (!session.id || !session.acp || session.acp.needsReattach) return false;
+    if (session.active) return false;
+    if (session.closing || session.evicting || session.reclaiming || session.opening) return false;
+    if (session.connecting > 0 || session.inFlightOps > 0) return false;
+    if (this.hasPendingRequest(session)) return false;
+    if (session.acp.hasPendingRequests) return false;
+    if (session.tails.some((turn) => !turn.completed)) return false;
+    return true;
+  }
+
+  private isEvictableUnderPressure(session: Session, now: number, minIdleMs: number): boolean {
+    if (this.disposed || this.reclaimingCount > 0) return false;
+    if (this.isWorkerSession(session)) return false;
+    if (!this.isSessionIdleAndUnprotected(session)) return false;
+    const idleSince = session.idleSince ?? session.at;
+    return now - idleSince >= minIdleMs;
+  }
+
+  private clearIdleTimer(session: Session): void {
+    if (session.idle !== undefined) {
+      clearTimeout(session.idle);
+      session.idle = undefined;
+    }
+  }
+
+  private async retireIdleSession(
+    session: Session,
+    targetAcp: AgyAcp,
+    expectedEpoch: number,
+    reason: "idle" | "memory_pressure",
+  ): Promise<boolean> {
+    // Re-verify synchronously right before starting retirement so no active, pending,
+    // starting/closing, recovering, or worker session can be killed across an await boundary.
+    if (this.disposed) return false;
+    if (this.sessions.get(session.id) !== session) return false;
+    if (session.acp !== targetAcp) return false;
+    if (session.activityEpoch !== expectedEpoch) return false;
+    if (reason === "memory_pressure" && (this.reclaimingCount > 0 || this.isWorkerSession(session))) return false;
+    if (!this.isSessionIdleAndUnprotected(session)) return false;
+
+    session.evicting = true;
+    this.clearIdleTimer(session);
+    try {
+      await this.retire(session, targetAcp);
+    } catch {
+      // Keep the rejected closing promise on the managed session to block a second writer.
+      return false;
+    } finally {
+      session.evicting = false;
+      this.syncMemoryMonitor();
+    }
+    if (
+      !this.disposed &&
+      this.sessions.get(session.id) === session &&
+      !session.active &&
+      !session.acp &&
+      !session.closing &&
+      !session.opening &&
+      session.connecting === 0 &&
+      session.inFlightOps === 0 &&
+      !session.reclaiming
+    ) {
+      session.tails = session.tails.filter((turn) => !turn.completed || Boolean(turn.error));
+      if (!this.isWorkerSession(session) && session.count === 0 && !this.native.get(session.id)?.row.transcript) {
+        this.sessions.delete(session.id);
+        this.options.changed();
+      }
+    }
+    return true;
+  }
+
+  private clearMemoryMonitorTimer(): void {
+    if (this.memoryMonitorTimer !== undefined) {
+      clearTimeout(this.memoryMonitorTimer);
+      this.memoryMonitorTimer = undefined;
+    }
+    this.memoryMonitorDueAt = Number.POSITIVE_INFINITY;
+  }
+
+  private stopMemoryMonitor(): void {
+    this.memoryMonitorGeneration += 1;
+    this.clearMemoryMonitorTimer();
+  }
+
+  private hasLiveIdleNonWorkerSession(): boolean {
+    for (const session of this.sessions.values()) {
+      if (!this.isWorkerSession(session) && this.isSessionIdleAndUnprotected(session)) return true;
+    }
+    return false;
+  }
+
+  private hasPotentialPressureVictim(now: number, excludeId?: string, minIdleMs?: number): boolean {
+    if (this.disposed || this.memoryConfig === null || this.reclaimingCount > 0) return false;
+    const thresholdMs = minIdleMs ?? this.memoryConfig.criticalMinIdleMs;
+    for (const session of this.sessions.values()) {
+      if (excludeId && session.id === excludeId) continue;
+      if (this.isEvictableUnderPressure(session, now, thresholdMs)) return true;
+    }
+    return false;
+  }
+
+  private collectEvictionCandidates(now: number, minIdleMs: number): AgyEvictionCandidate[] {
+    const candidates: AgyEvictionCandidate[] = [];
+    for (const session of this.sessions.values()) {
+      if (!this.isEvictableUnderPressure(session, now, minIdleMs)) continue;
+      candidates.push({
+        id: session.id,
+        idleSince: session.idleSince ?? session.at,
+        lastActivityAt: session.at,
+      });
+    }
+    return candidates;
+  }
+
+  private syncMemoryMonitor(urgent = false): void {
+    if (this.disposed || this.memoryConfig === null || this.reclaimingCount > 0) {
+      this.clearMemoryMonitorTimer();
+      return;
+    }
+    const now = this.now();
+    let earliestEligibleAt = Number.POSITIVE_INFINITY;
+    for (const session of this.sessions.values()) {
+      if (this.isWorkerSession(session) || !this.isSessionIdleAndUnprotected(session)) continue;
+      const eligibleAt = (session.idleSince ?? session.at) + this.memoryConfig.criticalMinIdleMs;
+      if (eligibleAt < earliestEligibleAt) earliestEligibleAt = eligibleAt;
+    }
+    if (!Number.isFinite(earliestEligibleAt)) {
+      this.clearMemoryMonitorTimer();
+      return;
+    }
+    if (this.memoryCheckInFlight) return;
+    const baseInterval = urgent ? this.memoryConfig.recheckIntervalMs : this.memoryConfig.checkIntervalMs;
+    const cooldownRemaining = this.lastEvictAt === Number.NEGATIVE_INFINITY
+      ? 0
+      : Math.max(0, this.lastEvictAt + this.memoryConfig.evictCooldownMs - now);
+    const eligibleWait = Math.max(0, earliestEligibleAt - now);
+    const delay = Math.max(1, baseInterval, cooldownRemaining, eligibleWait);
+    const nextDueAt = now + delay;
+    if (this.memoryMonitorTimer !== undefined && this.memoryMonitorDueAt <= nextDueAt) return;
+    this.clearMemoryMonitorTimer();
+    const generation = this.memoryMonitorGeneration;
+    this.memoryMonitorDueAt = nextDueAt;
+    this.memoryMonitorTimer = setTimeout(() => {
+      this.memoryMonitorTimer = undefined;
+      this.memoryMonitorDueAt = Number.POSITIVE_INFINITY;
+      if (this.disposed || generation !== this.memoryMonitorGeneration) return;
+      void this.reclaimUnderMemoryPressure("timer");
+    }, delay);
+    this.memoryMonitorTimer.unref();
+  }
+
+  private maybeCheckMemoryPressureOnSpawn(excludeId?: string): void {
+    if (this.disposed || this.memoryConfig === null || this.reclaimingCount > 0 || this.memoryCheckInFlight) return;
+    const now = this.now();
+    if (this.lastEvictAt !== Number.NEGATIVE_INFINITY && now - this.lastEvictAt < this.memoryConfig.evictCooldownMs) return;
+    if (!this.hasPotentialPressureVictim(now, excludeId)) return;
+    void this.reclaimUnderMemoryPressure("spawn");
+  }
+
+  private async getHostMemorySample(
+    now: number,
+    config: AgyResolvedMemoryPressureConfig,
+    trigger: "timer" | "reported" | "spawn" | "manual",
+  ): Promise<AgyNormalizedMemorySample | null> {
+    const isReusable = (sample: AgyNormalizedMemorySample | null | undefined, ttlMs: number): sample is AgyNormalizedMemorySample =>
+      Boolean(sample && now - sample.sampledAt <= ttlMs && sample.sampledAt > this.lastEvictAt);
+
+    let external: AgyNormalizedMemorySample | null = null;
+    if (isReusable(this.reportedMemory, config.sampleTtlMs)) {
+      external = this.reportedMemory;
+    }
+    if (this.options.hostMemory) {
+      try {
+        const pulled = evaluateMemoryPressure(this.options.hostMemory(), now, config.thresholds);
+        if (isReusable(pulled, config.sampleTtlMs) && (!external || pulled.sampledAt >= external.sampledAt)) {
+          external = pulled;
+        }
+      } catch {
+        // Ignore failing external telemetry getter and fall back safely.
+      }
+    }
+    if (external) return external;
+
+    const fallbackTtl = trigger === "spawn" ? Math.min(config.sampleTtlMs, 10_000) : 0;
+    if (fallbackTtl > 0 && isReusable(this.cachedFallbackMemory, fallbackTtl)) {
+      return this.cachedFallbackMemory;
+    }
+
+    let raw: AgyHostMemorySample | null | undefined;
+    try {
+      raw = config.sampleMemory
+        ? await config.sampleMemory()
+        : await sampleHostMemory({ platform: process.platform, env: this.options.env, now });
+    } catch {
+      return null;
+    }
+    const normalized = evaluateMemoryPressure(raw, this.now(), config.thresholds);
+    if (normalized) this.cachedFallbackMemory = normalized;
+    return normalized;
+  }
+
+  private reclaimUnderMemoryPressure(trigger: "timer" | "reported" | "spawn" | "manual"): Promise<string[]> {
+    if (this.disposed || this.memoryConfig === null) return Promise.resolve([]);
+    if (this.memoryCheckInFlight) return this.memoryCheckInFlight;
+    const config = this.memoryConfig;
+    const generation = this.memoryMonitorGeneration;
+    this.clearMemoryMonitorTimer();
+    const startNow = this.now();
+    if (
+      this.reclaimingCount > 0 ||
+      !this.hasPotentialPressureVictim(startNow) ||
+      (this.lastEvictAt !== Number.NEGATIVE_INFINITY && startNow - this.lastEvictAt < config.evictCooldownMs)
+    ) {
+      this.syncMemoryMonitor(false);
+      return Promise.resolve([]);
+    }
+    let finished = false;
+    let run!: Promise<string[]>;
+    run = (async (): Promise<string[]> => {
+      let urgentRecheck = false;
+      try {
+        const sample = await this.getHostMemorySample(startNow, config, trigger);
+        if (this.disposed || generation !== this.memoryMonitorGeneration || this.reclaimingCount > 0) return [];
+        if (!sample || sample.level === "none") return [];
+
+        const evalNow = this.now();
+        const candidates = this.collectEvictionCandidates(evalNow, config.criticalMinIdleMs);
+        const selected = selectPressureEvictionCandidates(candidates, sample.level, evalNow, config);
+        if (selected.length === 0) return [];
+
+        const evicted: string[] = [];
+        for (const candidate of selected) {
+          if (this.disposed || generation !== this.memoryMonitorGeneration || this.reclaimingCount > 0) break;
+          const session = this.sessions.get(candidate.id);
+          if (!session || !session.acp) continue;
+          const minIdleMs = sample.level === "critical" ? config.criticalMinIdleMs : config.highMinIdleMs;
+          const checkNow = this.now();
+          if (!this.isEvictableUnderPressure(session, checkNow, minIdleMs)) continue;
+          const idleSince = session.idleSince ?? session.at;
+          const targetAcp = session.acp;
+          const epoch = session.activityEpoch;
+          const ok = await this.retireIdleSession(session, targetAcp, epoch, "memory_pressure");
+          if (!ok) continue;
+          this.lastEvictAt = this.now();
+          this.cachedFallbackMemory = undefined;
+          evicted.push(candidate.id);
+          try {
+            config.onEvicted?.({
+              sessionId: candidate.id,
+              level: sample.level,
+              idleMs: Math.max(0, checkNow - idleSince),
+              sample,
+            });
+          } catch {
+            // Never break reclamation over an observer error.
+          }
+        }
+        if (evicted.length > 0 && this.hasLiveIdleNonWorkerSession()) {
+          urgentRecheck = true;
+        }
+        return evicted;
+      } finally {
+        finished = true;
+        if (this.memoryCheckInFlight === run) this.memoryCheckInFlight = undefined;
+        this.syncMemoryMonitor(urgentRecheck);
+      }
+    })();
+    if (!finished) this.memoryCheckInFlight = run;
+    return run;
+  }
+
+  private armIdle(session: Session, delayOverride?: number): void {
+    this.clearIdleTimer(session);
+    if (!session.acp || this.disposed) {
+      this.syncMemoryMonitor();
+      return;
+    }
+    const acp = session.acp;
+    if (session.idleSince === undefined) session.idleSince = this.now();
+    const delay = delayOverride !== undefined
+      ? Math.max(0, Math.trunc(delayOverride))
+      : this.idleLimitMs(this.isWorkerSession(session));
     session.idle = setTimeout(() => {
-      // a turn still running when the timer fires: look again after another idle period
-      if (session.active) return this.armIdle(session);
-      void this.retire(session).then(() => {
-        if (!session.active && !session.acp) {
-          session.tails = session.tails.filter((turn) => !turn.completed || Boolean(turn.error));
-        }
-        if (!session.isWorker && !session.active && !session.acp && session.count === 0 && !this.native.get(session.id)?.row.transcript) {
-          this.sessions.delete(session.id);
-          this.options.changed();
-        }
-      }).catch(() => {});
-    }, session.isWorker ? AGY_WORKER_IDLE_MS : IDLE_MS);
+      session.idle = undefined;
+      if (this.disposed || session.acp !== acp || this.sessions.get(session.id) !== session) {
+        this.syncMemoryMonitor();
+        return;
+      }
+      // A turn, approval, or in-flight operation is active when the timer fires: look again after another idle period.
+      if (!this.isSessionIdleAndUnprotected(session)) {
+        if (session.acp === acp && !this.disposed) this.armIdle(session);
+        return;
+      }
+      void this.retireIdleSession(session, acp, session.activityEpoch, "idle");
+    }, delay);
     session.idle.unref();
+    this.syncMemoryMonitor();
   }
 
   async send(id: string, text: string, steer = false, replacement?: ReplacementControl): Promise<{ turn: number; started: boolean }> {
+    if (this.options.stdioProxy) await this.readySession(id);
     const session = this.sessions.get(id);
     if (!session) throw new AgyError("stopped", "请先继续此 Antigravity CLI 会话");
     let turn = session.active;
     if (steer && (!turn || turn.stopping)) throw new AgyError("turn_changed", "目标轮次已经结束");
     if (replacement && (steer || !turn || turn.stopping || !session.acp)) throw new AgyError("turn_changed", "目标轮次已经结束");
     if (!steer && !replacement && turn) throw new AgyError("busy", "当前轮次还在运行");
-    const acp = await this.connect(session, true);
-    const content = await promptContent(text, this.options.origin(), agyRecord(acp.capabilities.promptCapabilities).image === true);
-    if (steer && session.active !== turn) throw new AgyError("turn_changed", "目标轮次已经结束");
-    const bound = () => this.sessions.get(id) === session && session.acp === acp && replacement?.current();
-    if (replacement) {
-      if (!bound() || !turn || session.active !== turn || turn.stopping) throw new AgyError("turn_changed", "目标轮次已经结束");
-      await replacement.interrupt();
-      if (!bound() || !turn.cancelled || turn.error || session.active) throw new AgyError("turn_changed", "目标轮次已经结束");
-      turn = undefined;
-    }
-    clearTimeout(session.idle);
-    if (!turn) {
-      const baseUnit = (await agyLastStep(session.dir, id)) ?? -1;
-      if (replacement && !bound()) throw new AgyError("turn_changed", "目标轮次已经结束");
-      if (session.active) throw new AgyError("busy", "当前轮次还在运行");
-      turn = { baseUnit, nextSlot: 0, startedAt: Date.now(), waiting: 0, stopping: false, completed: false, version: 0, items: [], calls: new Map(), promptIds: [] };
-      session.active = turn;
-      session.tails.push(turn);
-      if (session.tails.length > MAX_RECENT_TURNS) session.tails.shift();
-      session.count += 1;
-    }
-    const active = turn;
-    const turnNumber = session.count;
-    const ts = Date.now();
-    session.title ||= clipUnits(revisedUserText(content.text).trim().split("\n", 1)[0], CLI_LIMITS.title);
-    session.at = ts;
-    active.lastText = undefined;
-    active.items.push({ ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) });
-    active.version++;
-    active.waiting++;
-    session.poolProxy?.clearLastError?.();
-    const call = acp.prompt({ sessionId: id, prompt: content.prompt });
-    active.promptIds.push(call.id);
-    void this.syncProxyMetadata(session);
-    void call.result.then(
-      (result) => this.promptSettled(session, active, result, undefined, call.id),
-      (error) => this.promptSettled(session, active, {}, error, call.id),
-    );
-    this.options.changed();
-    try { await call.written; } catch { throw new AgyError("unknown", "写入 Antigravity CLI 的结果未知"); }
-    return { turn: turnNumber, started: !steer };
+    const hadAcp = Boolean(session.acp);
+    const result = await this.withSessionOp(session, async () => {
+      const acp = await this.connect(session, true);
+      const content = await promptContent(text, this.options.origin(), agyRecord(acp.capabilities.promptCapabilities).image === true);
+      if (steer && session.active !== turn) throw new AgyError("turn_changed", "目标轮次已经结束");
+      const current = () => !this.disposed && this.sessions.get(id) === session && session.acp === acp &&
+        !session.reclaiming && !acp.needsReattach && acp.belongsTo(this.getStdioProxy());
+      if (!current()) throw new AgyError("busy", "会话已变更");
+      const bound = () => current() && replacement?.current();
+      if (replacement) {
+        if (!bound() || !turn || session.active !== turn || turn.stopping) throw new AgyError("turn_changed", "目标轮次已经结束");
+        await replacement.interrupt();
+        if (!bound() || !turn.cancelled || turn.error || session.active) throw new AgyError("turn_changed", "目标轮次已经结束");
+        turn = undefined;
+      }
+      this.clearIdleTimer(session);
+      if (!turn) {
+        const baseUnit = (await agyLastStep(session.dir, id)) ?? -1;
+        if (!current()) throw new AgyError("busy", "会话已变更");
+        if (replacement && !bound()) throw new AgyError("turn_changed", "目标轮次已经结束");
+        if (session.active) throw new AgyError("busy", "当前轮次还在运行");
+        turn = { baseUnit, nextSlot: 0, startedAt: this.now(), waiting: 0, stopping: false, completed: false, version: 0, items: [], calls: new Map(), promptIds: [] };
+        session.active = turn;
+        session.tails.push(turn);
+        if (session.tails.length > MAX_RECENT_TURNS) session.tails.shift();
+        session.count += 1;
+      }
+      const active = turn;
+      const turnNumber = session.count;
+      const ts = this.now();
+      session.title ||= clipUnits(revisedUserText(content.text).trim().split("\n", 1)[0], CLI_LIMITS.title);
+      session.at = ts;
+      session.idleSince = undefined;
+      active.lastText = undefined;
+      active.items.push({ ...buildUserItem({ id: randomUUID(), ts, text: content.text }), seq: allocateOverlaySeq(active, session.tails) });
+      active.version++;
+      active.waiting++;
+      session.poolProxy?.clearLastError?.();
+      const call = acp.prompt({ sessionId: id, prompt: content.prompt });
+      active.promptIds.push(call.id);
+      void this.syncProxyMetadata(session);
+      void call.result.then(
+        (res) => this.promptSettled(session, active, res, undefined, call.id),
+        (error) => this.promptSettled(session, active, {}, error, call.id),
+      );
+      this.options.changed();
+      try { await call.written; } catch { throw new AgyError("unknown", "写入 Antigravity CLI 的结果未知"); }
+      return { turn: turnNumber, started: !steer };
+    });
+    if (!hadAcp && session.acp) this.maybeCheckMemoryPressureOnSpawn(session.id);
+    return result;
   }
 
   async interrupt(id: string): Promise<{ outcome: string }> {
+    if (this.options.stdioProxy) await this.readySession(id);
     const session = this.sessions.get(id);
     const turn = session?.active;
     if (!session?.acp || !turn) throw new AgyError("turn_changed", "目标轮次已经结束");
+    const acp = session.acp;
     turn.stopping = true;
-    try { await session.acp.cancel(id); } catch { throw new AgyError("unknown", "Antigravity CLI 停止结果未知"); }
-    for (const request of this.requests.values()) if (request.session === session) this.finishRequest(request, "gone", request.cancel);
-    if (session.active === turn && !turn.cancelTimer) {
-      turn.cancelTimer = setTimeout(() => {
-        if (session.active === turn) void this.retire(session).catch(() => {});
-      }, CANCEL_GRACE_MS);
-      turn.cancelTimer.unref();
-    }
+    await this.withSessionOp(session, async () => {
+      try { await acp.cancel(id); } catch { throw new AgyError("unknown", "Antigravity CLI 停止结果未知"); }
+      for (const request of this.requests.values()) if (request.session === session) this.finishRequest(request, "gone", request.cancel);
+      if (session.active === turn && !turn.cancelTimer) {
+        turn.cancelTimer = setTimeout(() => {
+          if (session.active === turn) void this.retire(session).catch(() => {});
+        }, CANCEL_GRACE_MS);
+        turn.cancelTimer.unref();
+      }
+    });
     return { outcome: "sent" };
   }
 
   async answer(args: CliOpArgs["answer"]): Promise<{ outcome: string }> {
     const request = this.requests.get(args.id);
-    if (!request) throw new AgyError("not_found", "此请求已关闭");
-    const result = request.answer(args);
-    this.finishRequest(request, "nexbot");
-    const outcomes = await Promise.allSettled(request.replies.map((reply) => reply(result)));
-    if (!outcomes.some((outcome) => outcome.status === "fulfilled")) {
-      throw new AgyError("unknown", "Antigravity CLI 未确认答复");
-    }
-    return { outcome: "delivered" };
+    if (request && this.options.stdioProxy) await this.readySession(request.session.id);
+    if (!request || this.requests.get(args.id) !== request) throw new AgyError("not_found", "此请求已关闭");
+    return await this.withSessionOp(request.session, async () => {
+      const result = request.answer(args);
+      this.finishRequest(request, "nexbot");
+      const outcomes = await Promise.allSettled(request.replies.map((reply) => reply(result)));
+      if (!outcomes.some((outcome) => outcome.status === "fulfilled")) {
+        throw new AgyError("unknown", "Antigravity CLI 未确认答复");
+      }
+      return { outcome: "delivered" };
+    });
   }
 
   private promptSettled(session: Session, turn: Turn, response: AgyRecord, error?: unknown, rpcId?: number): void {
-    if (session.active !== turn) return;
+    if (this.disposed || this.sessions.get(session.id) !== session || session.active !== turn) return;
     if (rpcId !== undefined) {
       const idx = turn.promptIds.indexOf(rpcId);
       if (idx >= 0) turn.promptIds.splice(idx, 1);
@@ -1655,17 +2345,20 @@ export class AgyRuntime {
     if (session.active !== turn) return;
     clearTimeout(turn.cancelTimer);
     for (const request of this.requests.values()) if (request.session === session) this.finishRequest(request, "gone");
+    const endedAt = this.now();
     if (turn.error) {
-      turn.items.push({ ...buildNoticeItem({ id: randomUUID(), ts: Date.now(), level: "error", text: turn.error }), seq: allocateOverlaySeq(turn, session.tails) });
+      turn.items.push({ ...buildNoticeItem({ id: randomUUID(), ts: endedAt, level: "error", text: turn.error }), seq: allocateOverlaySeq(turn, session.tails) });
     } else if (turn.stopping) {
-      turn.items.push({ kind: "turn", id: randomUUID(), ts: Date.now(), phase: "aborted", seq: allocateOverlaySeq(turn, session.tails) });
+      turn.items.push({ kind: "turn", id: randomUUID(), ts: endedAt, phase: "aborted", seq: allocateOverlaySeq(turn, session.tails) });
     }
     for (const tool of turn.calls.values()) if (tool.status === "running") tool.status = turn.stopping || turn.error ? "error" : "ok";
     turn.version++;
     turn.completed = true;
-    turn.endedAt = Date.now();
+    turn.endedAt = endedAt;
     session.active = undefined;
-    session.at = turn.endedAt;
+    session.at = endedAt;
+    session.idleSince = session.acp ? endedAt : undefined;
+    session.activityEpoch += 1;
     void this.syncProxyMetadata(session);
     this.armIdle(session);
     this.options.changed();
@@ -1677,6 +2370,7 @@ export class AgyRuntime {
       if (rpcId !== undefined) void acp.refuse(rpcId, -32602).catch(() => {});
       return;
     }
+    session.activityEpoch += 1;
     if (method === "session/update" && rpcId === undefined) {
       this.update(session, agyRecord(params.update));
       return;
@@ -1831,6 +2525,8 @@ export class AgyRuntime {
     timer.unref();
     const request: Request = { wire, timer, session, nativeKey, cancel, replies: [reply], answer, announced: false };
     this.requests.set(wire.id, request);
+    session.activityEpoch += 1;
+    this.syncMemoryMonitor();
     this.options.changed();
     if (this.isLinked() && this.emitMessage({ type: "cli.request", ...wire })) {
       request.announced = true;
@@ -1849,6 +2545,7 @@ export class AgyRuntime {
       const sent = (this.isLinked() || resolvedBy === "gone") && this.emitMessage({ type: "cli.request.resolved", id: request.wire.id, by: resolvedBy });
       if (!sent) this.recordUnsent(request.wire.id, resolvedBy);
     }
+    this.syncMemoryMonitor();
     this.options.changed();
   }
 

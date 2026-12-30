@@ -74,7 +74,7 @@ app.setName(fixtureMode || (process.platform === "darwin" && profile) ? `NexBot 
 app.setPath("userData", effectiveUserData);
 if (process.platform === "win32") app.setAppUserModelId(activeAppUserModelId);
 const defaultOrigin = process.env.NEX_CLIENT_DEFAULT_ORIGIN || "https://bot.nexorai.com.cn";
-let device, daemon, daemonModule, dpapiCodec, updater, tray, quitting = false, shuttingDown = false, installing = false;
+let device, daemon, daemonModule, dpapiCodec, updater, tray, quitting = false, shuttingDown = false, stopAllInFlight = false, installing = false;
 let waitingForUpdateIdle = false, quitRequest;
 let window, saved, origin, connectionError = "", resuming = false, loginEpoch = 0, repointed = false, needsCleanStorageOnResume = false;
 let daemonResumePending = false, daemonResumeHint;
@@ -133,20 +133,37 @@ const ensureProcessExits = (ms) => {
   if (!installing) hardExitTimer.unref?.();
 };
 const quitApp = () => {
+  stopAllInFlight = false;
   quitting = true;
   ensureProcessExits(installing ? 4000 : 5000);
   app.quit();
 };
+const hideUiImmediatelyForQuit = (choice) => {
+  clearSensitiveClipboard();
+  if (choice === "stop_all") {
+    shuttingDown = true;
+    stopAllInFlight = true;
+  } else {
+    quitting = true;
+  }
+  resetFloat();
+  try { if (window && !window.isDestroyed()) window.hide(); } catch { /* ignore */ }
+  tray?.destroy();
+  tray = undefined;
+};
 // Tray "退出 NexBot" asks the user BEFORE touching tray or arming hardExitTimer; Cancel has ZERO side effects (§4.1 / S2.41).
+// Choosing either quit option hides all windows/float/tray immediately while teardown runs asynchronously in the background.
 const requestUserQuit = createWindowsQuitCoordinator({
   isBusy: () => quitting || shuttingDown || (installing && !waitingForUpdateIdle),
   hasActiveSessionOrDaemon: async () => {
-    const hasActiveDaemon = daemon
-      ? await daemon.hasActiveBackgroundDaemon().catch(() => Boolean(saved))
-      : Boolean(saved && device);
-    return Boolean(saved || hasActiveDaemon);
+    if (saved) return true;
+    if (!daemon) return Boolean(saved && device);
+    const probe = daemon.hasActiveBackgroundDaemon().catch(() => false);
+    const bounded = new Promise((resolve) => setTimeout(() => resolve(true), 500).unref?.());
+    return Boolean(await Promise.race([probe, bounded]));
   },
   showDialog: (opts) => (window && !window.isDestroyed() ? dialog.showMessageBox(window, opts) : dialog.showMessageBox(opts)),
+  onBeginQuit: hideUiImmediatelyForQuit,
   stopAllAndVerify: async () => {
     if (daemon) {
       return daemon.stopAllAndVerify(90_000);
@@ -156,12 +173,8 @@ const requestUserQuit = createWindowsQuitCoordinator({
     }
     return { verified: true };
   },
-  showError: async (title, detail) => {
-    if (window && !window.isDestroyed()) {
-      await dialog.showMessageBox(window, { type: "error", title, message: detail, buttons: ["确定"] });
-    } else {
-      dialog.showErrorBox(title, detail);
-    }
+  onStopUnverified: (detail) => {
+    console.warn("[nexbot-client] background stop did not fully verify before quit:", detail);
   },
   detachOnly: () => { daemon?.detach(); },
   quitApp,
@@ -741,7 +754,7 @@ else {
       else activateExistingWindow([window]);
     }
   });
-  app.on("window-all-closed", () => { if (quitting || !tray) app.quit(); });
+  app.on("window-all-closed", () => { if (!stopAllInFlight && (quitting || !tray)) app.quit(); });
   // Windows WM_QUERYENDSESSION: non-interactive GUI-only graceful detach without prompting (§4.1).
   app.on("session-end", () => {
     clearSensitiveClipboard();
@@ -753,6 +766,7 @@ else {
     clearSensitiveClipboard();
     quitting = true;
     resetFloat();
+    try { if (window && !window.isDestroyed()) window.hide(); } catch { /* ignore */ }
     tray?.destroy();
     tray = undefined;
     ensureProcessExits(installing ? 4000 : 5000);

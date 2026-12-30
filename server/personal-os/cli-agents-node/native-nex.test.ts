@@ -226,6 +226,9 @@ describe("native skills and stale nex-open cleanup", () => {
     for (const text of [winSkill, posixSkill]) {
       expect(text).toContain("NEX_SESSION");
       expect(text).toContain("nexbot_native");
+      expect(text).toContain("最近汇报");
+      expect(text).toContain("nex_send");
+      expect(text).toContain("独立审查不能交给原实现者");
       expect(text).toContain("guide");
       expect(text).toContain("devices");
       expect(text).toContain("--device");

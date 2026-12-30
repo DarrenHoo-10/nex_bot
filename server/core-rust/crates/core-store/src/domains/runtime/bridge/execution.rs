@@ -1,10 +1,12 @@
 use super::*;
-use core_domain::domains::runtime::catalog;
+use core_domain::domains::{bots::skills, runtime::catalog};
 use core_domain::ports::Call;
 
 mod context;
 mod group;
 mod media;
+mod prepared;
+pub use prepared::PromptCache;
 
 impl TaskModels<PgWrite> for Workspace {
     fn task_model<'a>(
@@ -45,6 +47,20 @@ impl TaskModels<PgWrite> for Workspace {
     }
 }
 
+fn masked_skills(masks: &core_domain::domains::vault::Masks) -> Value {
+    let skills = skills::CATALOG
+        .skills
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            s["version"] = json!(1);
+            s["builtin"] = json!(true);
+            s
+        })
+        .collect();
+    masks.mask_deep(&Value::Array(skills)).0
+}
+
 impl Workspace {
     async fn prompt(
         &self,
@@ -52,8 +68,8 @@ impl Workspace {
         conversation: &str,
         bot: &str,
         task: Option<&str>,
-    ) -> Result<catalog::Prompt> {
-        use core_domain::domains::{bots::skills, runtime::source::Source};
+    ) -> Result<(catalog::Prompt, i64)> {
+        use core_domain::domains::runtime::source::Source;
         let (name,instructions,version,iso):(String,String,i64,String)=get!(tx,
             "SELECT b.name,b.instructions,b.version,
             to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
@@ -65,7 +81,7 @@ impl Workspace {
         let grants = self
             .tool_grants(tx, bot, task.map(|id| (id, caller)))
             .await?;
-        let (_, masks) = tx.vault_mask_snapshot(&self.vault).await?;
+        let (epoch, masks) = tx.vault_mask_snapshot(&self.vault).await?;
         let profile = json!({"id":bot,"name":name,"instructions":instructions,"version":version});
         let public = caller.public;
         let external = scope.external();
@@ -77,11 +93,6 @@ impl Workspace {
         };
         let public_child = public && group.is_none() && caller.role == catalog::Origin::Group;
         let isolated = group.is_some() || public_child || caller.source == Source::Unknown;
-        let (peers, peer_status) = if isolated {
-            (json!([]), json!({}))
-        } else {
-            context::directory(tx.bot_directory(private).await?, bot, &masks)
-        };
         let devices = if private && grants.permits("device.inventory")? {
             let devices = self.tools.prompt_devices(tx, grants.phone).await?;
             masks.mask_deep(&Value::Array(devices)).0
@@ -118,11 +129,6 @@ impl Workspace {
                     .push_str(&context::topic(tx, bot, conversation, audience, &masks).await?);
             }
         }
-        let memory = if isolated || !caller.permits("memory.find") {
-            String::new()
-        } else {
-            masks.redact(&tx.prompt_memory(bot, !private).await?)
-        };
         let history = if isolated {
             String::new()
         } else {
@@ -135,38 +141,53 @@ impl Workspace {
         } else {
             String::new()
         };
-        let skills = skills::CATALOG
-            .skills
-            .iter()
-            .cloned()
-            .map(|mut s| {
-                s["version"] = json!(1);
-                s["builtin"] = json!(true);
-                s
-            })
-            .collect();
-        Ok(catalog::Prompt {
-            grants,
-            profile: masks.mask_deep(&profile).0,
-            peers,
-            peer_status,
-            devices,
-            skills: masks.mask_deep(&Value::Array(skills)).0,
-            connectors,
-            memory,
-            history,
-            topic_note,
-            topic_volatile,
-            finance_evidence: String::new(),
-            iso,
-            zone: self.zone.clone(),
-            kept,
-            external,
-            public,
-            group,
-            discussion,
-            public_child,
-        })
+        let cached = if !isolated && task.is_some() {
+            prepared::current(tx, conversation, bot, &scope, epoch, &masks).await?
+        } else {
+            None
+        };
+        let (peers, peer_status, skills, memory) = if let Some(hit) = cached {
+            (hit.peers, hit.status, hit.skills, hit.memory)
+        } else {
+            let (peers, status) = if isolated {
+                (json!([]), json!({}))
+            } else {
+                context::directory(tx.bot_directory(private).await?, bot, &masks)
+            };
+            (peers, status, masked_skills(&masks), None)
+        };
+        let memory = if isolated || !caller.permits("memory.find") {
+            String::new()
+        } else if let Some(memory) = memory {
+            memory
+        } else {
+            masks.redact(&tx.prompt_memory(bot, !private).await?)
+        };
+        Ok((
+            catalog::Prompt {
+                grants,
+                profile: masks.mask_deep(&profile).0,
+                peers,
+                peer_status,
+                devices,
+                skills,
+                connectors,
+                memory,
+                history,
+                topic_note,
+                topic_volatile,
+                finance_evidence: String::new(),
+                iso,
+                zone: self.zone.clone(),
+                kept,
+                external,
+                public,
+                group,
+                discussion,
+                public_child,
+            },
+            epoch,
+        ))
     }
 
     async fn feishu_prompt_context(
@@ -379,10 +400,12 @@ impl Dependencies<PgWrite> for Workspace {
         work: &'a Candidate,
     ) -> Pending<'a, RunOptions> {
         Box::pin(async move {
-            let prompt = self
+            let (prompt, epoch) = self
                 .prompt(tx, &work.conversation, &work.bot, work.task.as_deref())
                 .await?;
             let (system_prompt, volatile_prompt) = prompt.parts()?;
+            // Permit delivery has the equivalent check in RunMaskPorts.
+            tx.check_vault_mask_epoch(epoch).await?;
             Ok(RunOptions {
                 deadline: now() + 30 * 60 * 1000,
                 tools: vec![],
@@ -431,7 +454,7 @@ impl Dependencies<PgWrite> for Workspace {
                     return Err(CoreError::StaleFence);
                 }
             }
-            let prompt = self
+            let (prompt, _) = self
                 .prompt(tx, &run.conversation, &run.bot, run.task.as_deref())
                 .await?;
             Ok(Permit {

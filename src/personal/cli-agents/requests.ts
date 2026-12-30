@@ -18,6 +18,12 @@ const closedShowMs = (record: RequestRecord) => record.by === "timeout" ? Infini
 export interface RequestRecord {
   view: CliRequestView;
   closed: boolean;
+  /** Optimistically closed locally while the background answer request is still settling. */
+  optimistic?: boolean;
+  /** True once Core confirmed resolution via WebSocket (`request.resolved`). */
+  serverConfirmed?: boolean;
+  /** Reopened after a background answer submission failed; render minimized instead of re-popping a modal. */
+  reopenedAfterFailure?: boolean;
   /** A local not_found can be reversed by the next authoritative request list. */
   inferredGone?: boolean;
   /** what this page answered, when it was this page */
@@ -53,7 +59,7 @@ function put(store: RequestStore, key: CliSessionKey, records: RequestRecord[]):
 
 // A refusal reconciled after reconnect reissues the same ID with a newer creation time.
 function reissued(record: RequestRecord, view: CliRequestView): boolean {
-  return record.by === "nexbot" && (!record.decision || record.outcome === "unknown") &&
+  return record.by === "nexbot" && Boolean(!record.decision || record.outcome === "unknown" || record.optimistic) &&
     view.tool === "request_user_input_async" && record.view.tool === view.tool &&
     record.view.id === view.id && record.view.key === view.key && view.createdAt > record.view.createdAt;
 }
@@ -130,32 +136,79 @@ export function dropOpen(store: RequestStore): RequestStore {
   return changed ? next : store;
 }
 
-function close(store: RequestStore, key: CliSessionKey, id: string, patch: Pick<RequestRecord, "by" | "decision" | "always" | "outcome" | "inferredGone">): RequestStore {
+function close(
+  store: RequestStore,
+  key: CliSessionKey,
+  id: string,
+  patch: Pick<RequestRecord, "by" | "decision" | "always" | "outcome" | "inferredGone" | "optimistic" | "serverConfirmed">,
+): RequestStore {
   const current = store.get(key);
-  // The WebSocket close often arrives before the HTTP receipt.
-  const record = current?.find(entry => entry.view.id === id && (!entry.closed ||
-    (patch.outcome && entry.by === "nexbot" && !entry.decision)));
+  // The WebSocket close often arrives before the HTTP receipt, or an optimistic local close is being confirmed.
+  const record = current?.find(entry => entry.view.id === id && (
+    !entry.closed
+    || entry.optimistic
+    || (patch.outcome && entry.by === "nexbot" && !entry.decision)
+  ));
   if (!current || !record) return store;
   const rest = current.filter((entry) => entry !== record);
-  return put(store, key, [...rest, { ...record, closed: true, closedAt: Date.now(), ...patch }]);
+  const nextRecord: RequestRecord = {
+    ...record,
+    closed: true,
+    closedAt: record.closed && record.closedAt ? record.closedAt : Date.now(),
+    ...patch,
+    reopenedAfterFailure: undefined,
+  };
+  return put(store, key, [...rest, nextRecord]);
 }
 
 export function inferRequestGone(store: RequestStore, key: CliSessionKey, id: string): RequestStore {
-  return close(store, key, id, { by: "gone", inferredGone: true });
+  const record = store.get(key)?.find((entry) => entry.view.id === id);
+  if (record?.serverConfirmed) return store;
+  return close(store, key, id, { by: "gone", inferredGone: true, optimistic: false });
 }
 
 export function resolveRequest(store: RequestStore, key: CliSessionKey, id: string, by: CliRequestResolvedBy): RequestStore {
-  const record = store.get(key)?.find((entry) => entry.view.id === id);
+  const list = store.get(key);
+  const record = list?.find((entry) => entry.view.id === id);
   if (record?.inferredGone) {
-    return put(store, key, store.get(key)!.map(row => row === record ? { ...row, by, inferredGone: false } : row));
+    return put(store, key, list!.map(row => row === record ? { ...row, by, inferredGone: false, optimistic: false, serverConfirmed: true } : row));
   }
-  // an answer from this page already said who closed it and with what
-  if (record?.closed) return store;
-  return close(store, key, id, { by });
+  // An optimistic answer from this page already recorded what was chosen; just mark server confirmation.
+  if (record?.closed) {
+    if (record.optimistic || !record.serverConfirmed) {
+      return put(store, key, list!.map(row => row === record ? { ...row, optimistic: false, serverConfirmed: true } : row));
+    }
+    return store;
+  }
+  return close(store, key, id, { by, optimistic: false, serverConfirmed: true });
 }
 
-export function markAnswered(store: RequestStore, key: CliSessionKey, id: string, decision: CliAnswerDecision, always?: boolean, outcome?: string): RequestStore {
-  return close(store, key, id, { by: "nexbot", decision, ...(outcome ? { outcome } : {}), ...(always && decision === "allow" ? { always: true } : {}) });
+export function markAnswered(
+  store: RequestStore,
+  key: CliSessionKey,
+  id: string,
+  decision: CliAnswerDecision,
+  always?: boolean,
+  outcome?: string,
+  optimistic = false,
+): RequestStore {
+  return close(store, key, id, {
+    by: "nexbot",
+    decision,
+    optimistic,
+    ...(outcome ? { outcome } : {}),
+    ...(always && decision === "allow" ? { always: true } : {}),
+  });
+}
+
+/** Reopens an optimistically answered request when background submission definitively failed and Core did not resolve it. */
+export function reopenRequest(store: RequestStore, key: CliSessionKey, id: string, createdAt?: number): RequestStore {
+  const list = store.get(key);
+  const record = list?.find((entry) => entry.view.id === id);
+  if (!list || !record || !record.closed || record.serverConfirmed) return store;
+  if (createdAt !== undefined && record.view.createdAt !== createdAt) return store;
+  const rest = list.filter((entry) => entry !== record);
+  return put(store, key, [...rest, { view: record.view, closed: false, reopenedAfterFailure: true }]);
 }
 
 /** Hides lapsed cards once the user retries, dismisses them, or sends another message.
@@ -189,6 +242,7 @@ export function cardState(record: RequestRecord, now: number): CardState {
     case "timeout": return "expired";
     default:
       if (record.view.tool === "request_user_input_async" && record.decision === "allow") {
+        if (record.optimistic && !record.outcome) return "answered";
         return record.outcome === "ok" ? "delivered" : record.outcome === "queued" ? "queued" : "unconfirmed";
       }
       if (record.decision === "deny") return "denied";

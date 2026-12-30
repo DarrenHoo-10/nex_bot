@@ -163,6 +163,13 @@ describe("StdioProxyHost + StdioProxyClient", () => {
       },
     );
 
+    await expect(client1.spawn(
+      { engine: "agy", command: process.execPath, args: [workerScript], cwd: dir,
+        env: process.env, metadata: { sessionId: "sess-1" } },
+      { onLine: () => {}, onExit: () => {}, onTransportClosed: () => {} },
+    )).rejects.toThrow("session_busy");
+    expect(await client1.list("agy")).toHaveLength(1);
+
     // Send a request whose reply will arrive AFTER client1 detaches.
     await proc1.writeLine(JSON.stringify({ op: "delayed", id: 42 }));
     await proc1.detach();

@@ -117,11 +117,16 @@ export function createWindowsQuitCoordinator(options: {
   isBusy?: () => boolean;
   hasActiveSessionOrDaemon: () => boolean | Promise<boolean>;
   showDialog(opts: Record<string, unknown>): Promise<{ response: number }>;
+  onBeginQuit?: (choice: "detach_only" | "stop_all") => void;
   stopAllAndVerify: () => Promise<{ verified?: boolean; error?: string }>;
-  showError: (title: string, message: string) => void | Promise<void>;
+  showError?: (title: string, message: string) => void | Promise<void>;
+  onStopUnverified?: (detail: string, result: { verified?: boolean; error?: string }) => void;
   detachOnly: () => void;
   quitApp: () => void;
-}): () => Promise<{ action: "ignored" | "cancel" | "detach_only" | "stop_all" | "stop_failed"; result?: unknown }>;
+}): () => Promise<{
+  action: "ignored" | "cancel" | "detach_only" | "stop_all";
+  pending?: Promise<{ verified?: boolean; error?: string }>;
+}>;
 
 export function probeSelfCodeSignature(options: {
   winIpcHelper?: string;

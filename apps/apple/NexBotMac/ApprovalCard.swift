@@ -141,16 +141,12 @@ struct ApprovalCard: View {
 
     private func decide(_ decision: ToolApprovalDecision) {
         guard !busy else { return }
-        busyChoice = decision
         error = nil
+        let targetApproval = approval
+        let store = workspace
+        if decision == .discuss { onDiscuss() }
         Task {
-            do {
-                try await workspace.decide(approval, decision: decision)
-                if decision == .discuss { onDiscuss() }
-            } catch {
-                self.error = CoreError.wrap(error).message
-            }
-            busyChoice = nil
+            try? await store.decide(targetApproval, decision: decision)
         }
     }
 }

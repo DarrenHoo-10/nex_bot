@@ -1259,6 +1259,8 @@ async fn full_outbound_channel_unwinds_supervision_before_admission() {
     }).await;
 }
 
+#[path = "permission_tests.rs"]
+mod permission_tests;
 #[path = "link_review.rs"]
 mod review;
 

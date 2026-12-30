@@ -498,6 +498,10 @@ impl Dependencies<PgWrite> for RunMaskPorts {
             let masks = self.masks_for(tx).await?;
             if !masks.is_empty() {
                 permit.prompt.profile = masks.mask_deep(&permit.prompt.profile).0;
+                permit.prompt.peers = masks.mask_deep(&permit.prompt.peers).0;
+                permit.prompt.peer_status = masks.mask_deep(&permit.prompt.peer_status).0;
+                permit.prompt.skills = masks.mask_deep(&permit.prompt.skills).0;
+                permit.prompt.devices = masks.mask_deep(&permit.prompt.devices).0;
                 permit.prompt.connectors = masks.mask_deep(&permit.prompt.connectors).0;
                 permit.prompt.topic_note = masks.redact(&permit.prompt.topic_note);
                 permit.prompt.topic_volatile = masks.redact(&permit.prompt.topic_volatile);

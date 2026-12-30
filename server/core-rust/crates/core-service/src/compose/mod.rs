@@ -226,7 +226,11 @@ impl Application {
                 .await
                 .map_err(|_| io::Error::other("workspace memory journal unavailable"))
         };
-        http::supervise_checked(state, registry, admitted, server).await
+        runtime::supervise(
+            state,
+            http::supervise_checked(state, registry, admitted, server),
+        )
+        .await
     }
 }
 

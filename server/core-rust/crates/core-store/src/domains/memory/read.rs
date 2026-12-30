@@ -1,7 +1,9 @@
 use super::*;
 
 mod automatic;
+mod core_refs;
 pub(super) use automatic::{Access, CandidateQuery, Page, authorized, keys, owner_verified_refs};
+pub(super) use core_refs::permitted_residents;
 
 pub(super) const SOURCES: &str = r#"
  hidden AS MATERIALIZED (
@@ -99,15 +101,38 @@ const DOCUMENT: &str = r#"
  'generated',coalesce(d.source_json::jsonb->>'origin','')='nexagent-decisions' OR coalesce(d.source_json::jsonb->>'generatedBy','')='nexagent-decisions',
  'bookId',d.book_id,'summary',d.summary,'contentHash',d.content_hash,'pageSlug',d.page_slug,
  'bookSlug',(SELECT k.slug FROM app.kb_books k WHERE k.wid=d.wid AND k.id=d.book_id AND k.owner_user_id=$1 AND k.status='active' AND k.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='matchedKbBooks'))) extra
+"#;
+const DOCUMENT_FROM: &str = r#"
  FROM app.memory_documents d JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
  WHERE (d.scope='workspace' OR EXISTS(SELECT FROM app.bots b WHERE b.id=d.bot_id AND b.owner_user_id=$1 AND b.status<>'deleted')) AND "#;
+
+fn restrict_document(body: &mut String, has_books: bool, unified: bool) {
+    if has_books {
+        body.push_str(" AND (d.book_id IS NULL OR EXISTS(SELECT FROM app.kb_books k WHERE k.wid=d.wid AND k.id=d.book_id AND k.status='active' AND k.owner_user_id=d.owner_user_id");
+        if unified {
+            body.push_str(" AND k.scope='workspace'");
+        }
+        body.push_str("))");
+    } else {
+        body.push_str(" AND d.book_id IS NULL");
+    }
+    if unified {
+        body.push_str(" AND d.scope='workspace' AND d.id NOT LIKE 'nexagent-%' AND coalesce(d.source_json::jsonb->>'origin','')<>'nexagent-decisions' AND coalesce(d.source_json::jsonb->>'generatedBy','')<>'nexagent-decisions'");
+    }
+}
+// Keep the authorization graph restricted to the scan page, including
+// inherited grants on evidence beyond that page.
+pub(super) fn exact_keys(seed: &str) -> String {
+    automatic::exact_keys(seed)
+}
+
 pub(super) fn permitted_memories() -> String {
     select(Pool::Memory, true).replace("$12", "true")
 }
 fn select(pool: Pool, exact: bool) -> String {
     match pool {
         Pool::Note => format!("{NOTE} {DOCUMENT_VISIBLE}))"),
-        Pool::Document => format!("{DOCUMENT} {DOCUMENT_VISIBLE}"),
+        Pool::Document => format!("{DOCUMENT} {DOCUMENT_FROM} {DOCUMENT_VISIBLE}"),
         Pool::Message => format!(
             "WITH {SOURCES} SELECT id,role title,content,1::bigint AS version,created_at updated_at,'{{}}'::jsonb extra FROM originals WHERE bot_id=$3"
         ),
@@ -175,30 +200,28 @@ impl<M: Send> PgTx<M> {
         if pool == Pool::Note && !reader.bot.is_empty() && !reader.search_allowed {
             return Ok(None);
         }
-        let mut body = select(pool, filter.exact);
         if matches!(self.context().principal(), Principal::ExternalBot(_))
             && !matches!(pool, Pool::Document | Pool::Note)
         {
             return Ok(None);
         }
+        // Each automatic path supplies its own candidate seed below.
+        let mut body = if pool == Pool::Memory {
+            String::new()
+        } else {
+            select(pool, filter.exact)
+        };
         if pool == Pool::Document {
             let has_books: bool = val!(self, "SELECT to_regclass('app.kb_books') IS NOT NULL");
-            if has_books {
-                body.push_str(" AND (d.book_id IS NULL OR EXISTS(SELECT FROM app.kb_books k WHERE k.wid=d.wid AND k.id=d.book_id AND k.status='active' AND k.owner_user_id=d.owner_user_id AND (NOT $15 OR k.scope='workspace')))");
-            } else {
-                body.push_str(" AND d.book_id IS NULL");
-            }
-            if filter.unified
+            let unified = filter.unified
                 || matches!(
                     self.context().principal(),
                     Principal::Device(_) | Principal::ExternalBot(_)
-                )
-            {
-                if filter.project_only {
-                    return Ok(None);
-                }
-                body.push_str(" AND d.scope='workspace' AND d.id NOT LIKE 'nexagent-%' AND coalesce(d.source_json::jsonb->>'origin','')<>'nexagent-decisions' AND coalesce(d.source_json::jsonb->>'generatedBy','')<>'nexagent-decisions'");
+                );
+            if unified && filter.project_only {
+                return Ok(None);
             }
+            restrict_document(&mut body, has_books, unified);
         }
         if pool == Pool::Note {
             // The note and its source document share one erasure set. In a
@@ -269,6 +292,15 @@ impl<M: Send> PgTx<M> {
             }
         }
         if pool == Pool::Memory {
+            if filter.exact
+                && filter.metadata_only
+                && !filter.missing_vector
+                && filter.query.is_none()
+                && (1..=512).contains(&filter.ids.len())
+            {
+                let body = core_refs::headers();
+                return self.hydrate(reader, pool, filter, limit, body, &[]).await;
+            }
             let mut page = Page::default();
             let limit = limit.clamp(0, 512);
             let mut rows = Vec::new();
@@ -513,99 +545,9 @@ impl<M: Send> PgTx<M> {
             search_allowed: allowed,
         })
     }
-    /// D26's owner-only bookshelf receives no unverified or stale quotation.
-    pub async fn library_materials(&mut self, owner: &str) -> Result<(bool, Vec<Value>)> {
-        self.check_owner(owner)?;
-        if !matches!(
-            self.context().principal(),
-            Principal::User(_) | Principal::Job(_)
-        ) {
-            return Err(CoreError::Forbidden);
-        }
-        self.library_visible_materials(owner, None).await
-    }
-
-    // Called only after the public library check or the scoped D22 check.
-    pub(super) async fn library_visible_materials(
-        &mut self,
-        owner: &str,
-        bound: Option<&[String]>,
-    ) -> Result<(bool, Vec<Value>)> {
-        let enabled = self.memory_settings(owner).await?["enabled"] == 1;
-        let verified = owner_verified_refs();
-        let sql=format!("WITH {SOURCES}, candidates AS MATERIALIZED (
-      SELECT m.*,t.owner AS topic_owner,t.sensitivity AS topic_sensitivity,
-       coalesce(to_jsonb(b)->>'name',b.id) AS name
-      FROM app.assistant_memories m JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
-      WHERE m.wid=app.current_wid() AND m.status='active' AND b.status<>'deleted' AND b.owner_user_id=$1
-        AND m.kind IN ('topic','fact','experience') AND t.role IS DISTINCT FROM 'container'
-        AND ($5::text[] IS NULL OR (
-          'memory:'||m.id=ANY($5) AND m.sensitivity='normal' AND t.sensitivity IS DISTINCT FROM 'restricted'
-          AND NOT EXISTS(SELECT FROM app.assistant_memory_refs r
-              WHERE r.wid=m.wid AND r.memory_id=m.id AND r.history_version IS NULL
-                AND (('message:'||r.ref_id)=ANY($5)) IS NOT TRUE)))
-        AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='memories' AND h.ids ? m.id)
-     ), {verified}, valid AS MATERIALIZED (
-       SELECT m.* FROM candidates m JOIN leaves l ON l.wid=m.wid AND l.id=m.id
-     ), current_material AS MATERIALIZED (
-       SELECT v.* FROM valid v WHERE NOT EXISTS(
-        SELECT FROM app.assistant_topic_evidence e LEFT JOIN valid f ON f.wid=e.wid AND e.memory_id=f.id
-        WHERE e.wid=v.wid AND e.topic_id=v.id AND (f.id IS NULL OR f.kind='topic' OR (v.topic_owner='bot' AND v.bot_id<>f.bot_id)
-         OR (f.kind='experience' AND (v.bot_id<>f.bot_id OR v.topic_owner='user'))))
-     ), covered_evidence AS MATERIALIZED (
-       SELECT DISTINCT e.wid,e.memory_id FROM app.assistant_topic_evidence e
-       JOIN current_material t ON t.wid=e.wid AND t.id=e.topic_id
-     ), topic_evidence AS MATERIALIZED (
-       SELECT e.wid,e.topic_id,bool_or(f.sensitivity='restricted') AS has_restricted,
-        jsonb_agg(jsonb_build_object('content',f.content,'updatedAt',f.updated_at,'assistant',f.name,'origin',CASE WHEN f.asserted_by='user' THEN 'user' ELSE 'assistant' END)
-          ORDER BY e.added_at DESC,e.legacy_seq DESC) AS item_evidence,
-        jsonb_agg(jsonb_build_object('item',jsonb_build_object('id','memory:'||f.id,'title',f.title,'kind',f.kind,'content',f.content,'updatedAt',f.updated_at),'refs',f.refs_json::jsonb,'botId',f.bot_id,'version',f.version,'evidence','[]'::jsonb)
-          ORDER BY e.legacy_seq DESC) AS raw_evidence
-       FROM app.assistant_topic_evidence e JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id
-       GROUP BY e.wid,e.topic_id
-     )
-     SELECT jsonb_build_object('item',jsonb_build_object('id','memory:'||v.id,'kind',v.kind,'title',v.title,'content',v.content,
-        'updatedAt',v.updated_at,'scope',CASE WHEN v.sensitivity='restricted' OR v.topic_sensitivity='restricted'
-           OR coalesce(te.has_restricted,false)
-           THEN 'restricted' WHEN v.topic_owner='user' THEN 'workspace' ELSE 'bot' END,
-        'assistants',jsonb_build_array(v.name),'origin',CASE WHEN v.kind='topic' THEN 'summary' WHEN v.asserted_by='user' THEN 'user' ELSE 'assistant' END,
-        'evidence',coalesce(te.item_evidence,'[]')),
-        'botId',v.bot_id,'contributor',v.name,'aboutUser',coalesce(v.about='user',false),'createdAt',v.created_at,'version',v.version,'refs',v.refs_json::jsonb,
-        'evidence',coalesce(te.raw_evidence,'[]'))
-        FROM current_material v LEFT JOIN topic_evidence te ON te.wid=v.wid AND te.topic_id=v.id
-        WHERE NOT EXISTS(SELECT FROM covered_evidence ce WHERE ce.wid=v.wid AND ce.memory_id=v.id)
-        AND ($3::bigint IS NULL OR v.updated_at<$3 OR (v.updated_at=$3 AND v.id>$4))
-        ORDER BY v.updated_at DESC,v.id LIMIT 256");
-        let mut results = vec![];
-        let mut after: Option<(i64, String)> = None;
-        loop {
-            let batch: Vec<Value> = vals!(
-                self,
-                &sql,
-                owner,
-                false,
-                after.as_ref().map(|x| x.0),
-                after.as_ref().map(|x| &x.1),
-                bound
-            );
-            if let Some(v) = batch.last() {
-                after = Some((
-                    v["item"]["updatedAt"].as_i64().ok_or(CoreError::Internal)?,
-                    string(&v["item"], "id")
-                        .strip_prefix("memory:")
-                        .ok_or(CoreError::Internal)?
-                        .to_owned(),
-                ));
-            }
-            let done = batch.len() < 256;
-            results.extend(batch);
-            if done {
-                break;
-            }
-        }
-        Ok((enabled, results))
-    }
 }
+
+mod library;
 
 impl<M: Send> PgTx<M> {
     /// Only expose versions behind a current, authorized note. A stale id must

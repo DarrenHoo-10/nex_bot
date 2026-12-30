@@ -11,6 +11,12 @@
 - 新工具只在提案检查点确认后发 ToolIntent。恢复中的未决调用只发 ToolLookup，按持久 callId 查原收据。RunSpec.pending_calls 由父端传入 approval、executing 或 settled，必须与未决集合匹配。ToolPending 更新其状态。未证实的外部结果返回 UnknownEffect，禁止自动重发。D09 可封存主人私聊设备中断为不可重放的 interrupted，并给出说明让模型继续回答。仅模型在途的取消正常返回 Cancelled。状态变化由父端先持久化。媒体只传引用，MediaRead 按 attachmentRef、offset、limit 请求，父端在同一区内验权，回 MediaChunk 的 offset、Base64 data 和 eof。单图片 32 MiB，并发上限 4，支持空尾片。过期时回 Failure(media_unavailable)，执行器代入占位文字。
 - 父端保留身份、模型连接版本、输入收据、密钥、数据库和工具执行权。子进程只继承 Windows 所需 SystemRoot，HOME、PI_CODING_AGENT_DIR 和临时目录均重新设置。stderr 按读取批次限频，只输出 run 哈希前缀，每秒最多一条。强杀后前台最多等待 5 秒，未证实组空即移交后台回收并保留临时目录和名额。启动器仍须提供低权账号、独立文件权限、出网策略和系统资源限额。部署者按实测内存设置槽数。
 
+## 单次预热
+
+发布构建在启动器显式提供 `CORE_PI_RUNNER` 且路径符合随包 Pi 入口时默认尝试预热。设置 `CORE_PI_PREWARM=0` 可关闭，开发环境设置 `CORE_PI_PREWARM=1` 可启用。测试和 `compose-fixtures` 跳过预热。维护任务及 PDF 仍按原路径启动。
+
+一个宿主进程最多保留一个空闲预热执行器。它只加载公共依赖，独享临时目录，在收到父端握手前不装载任务。空闲进程只供创建它的工作区领取一次，运行结束后销毁。加载失败、无法安全继承代理配置、没有就绪进程或交接超过 25 毫秒时走冷启动。已交接并开始握手的任务沿用原有错误处理，避免重复调用。空闲超过两分钟会回收，不循环拉起。
+
 ## 时限与退出
 
 将 `Timeouts::default()` 和 `Reaper::new()` 注入监督器。握手默认 180 秒，涵盖进程启动后的协商、全部历史传输和 SDK 初始化。首次加载较慢的模块及多页历史时，允许比一次运行期停顿更长的等待时间。运行期每 5 秒发一次 Ping，连续 90 秒收不到合法帧才判失联，给 Node 同步 JSON 解析、垃圾回收和调度停顿预留 18 个周期。运行期单次写入默认 120 秒，父端消费队列等待默认 180 秒，避免把磁盘或 Core 背压当成心跳失败。上述预算均受任务绝对截止时间及取消信号约束。相应错误为 handshake_timeout、heartbeat_timeout、write_timeout、consumer_timeout。异常退出只记录运行标识摘要、阶段、退出码或信号。

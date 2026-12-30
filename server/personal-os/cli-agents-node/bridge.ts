@@ -81,7 +81,7 @@ import {
 } from "../../../shared/cli-images.ts";
 import { decodeTermFrame } from "../../../shared/cli-agent-frames.ts";
 import { killCliTree, spawnCli } from "../../procs.ts";
-import { AgyError, AgyRuntime, type AgyAccountTarget } from "./agy.ts";
+import { AgyError, AgyRuntime, type AgyAccountTarget, type AgyHostMemorySample } from "./agy.ts";
 import { AgyPoolProxy } from "./agy-pool.ts";
 import { agyConfigDir, type agyWriters } from "./agy-native.ts";
 import { CodexDaemons, DaemonError, codexQueueEmpty, forkCodexThread, prepareCodexThread, proxyConnector, updateCodexThreadNames, type CodexDaemonOptions } from "./codex-daemon.ts";
@@ -996,6 +996,7 @@ export class CliAgentBridge {
           close: () => proxy.close(),
         };
       },
+      scopeEpoch: () => this.scopeEpoch,
       stdioProxy: () => this.ensureScopedStdioProxy(),
     });
     this.zcode = new ZcodeRuntime({
@@ -1558,6 +1559,10 @@ export class CliAgentBridge {
     return this.reprobing;
   }
 
+  reportHostMemory(sample: AgyHostMemorySample): void {
+    if (!this.detached) this.agy.reportHostMemory(sample);
+  }
+
   capability(): CliAgentsCapability {
     const available = this.binaryPath() !== null || this.options.hc !== undefined;
     return {
@@ -1654,7 +1659,14 @@ export class CliAgentBridge {
     const scopeChanged = !this.injectedStdioProxy && this.stdioProxyScopeKey !== scopeKey;
     const proxy = this.ensureScopedStdioProxy();
     if (!proxy) return;
-    if (!scopeChanged && this.stdioProxyReclaim) return;
+    if (!scopeChanged && this.stdioProxyReclaim && proxy.isConnected()) {
+      // Other engines may have reconnected the same client since the last
+      // link. AGY deduplicates discovery by connection generation.
+      const task = Promise.allSettled([this.stdioProxyReclaim, this.agy.reclaim()]).then(() => {});
+      this.stdioProxyReclaim = task;
+      this.track(task);
+      return;
+    }
     const epoch = this.scopeEpoch;
     const task = (async () => {
       try {
@@ -5853,7 +5865,7 @@ export class CliAgentBridge {
             return { stopped: true };
           }
           if (parsed.engine === "agy") {
-            const stopped = await this.agy.stopSession(parsed.nativeId);
+            const stopped = await this.agy.stopSession(parsed.nativeId, q.force === true);
             if (!stopped && row && row.state !== "stopped") {
               throw new OpFailure("unknown", "无法结束 Antigravity 会话");
             }

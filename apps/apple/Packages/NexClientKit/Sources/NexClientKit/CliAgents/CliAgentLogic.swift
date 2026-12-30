@@ -1921,6 +1921,12 @@ public enum CliTranscript {
 public struct CliRequestRecord: Sendable, Hashable, Identifiable {
     public var view: CliRequest
     public var closed: Bool
+    /// Optimistically closed locally while the background answer request is still settling.
+    public var optimistic: Bool
+    /// True once Core confirmed resolution via WebSocket (`request.resolved`).
+    public var serverConfirmed: Bool
+    /// Reopened after a background answer failed; display minimized instead of re-popping a modal.
+    public var reopenedAfterFailure: Bool
     /// What this app answered, when it was this app.
     public var decision: CliDecision?
     public var outcome: String?
@@ -1932,8 +1938,20 @@ public struct CliRequestRecord: Sendable, Hashable, Identifiable {
     /// Hidden after the user retried, dismissed it, or sent a follow-up message.
     public var dismissed: Bool
     public var id: String { view.id }
-    public init(view: CliRequest, closed: Bool = false, decision: CliDecision? = nil, always: Bool = false, by: CliResolvedBy? = nil, closedAt: Int? = nil, dismissed: Bool = false) {
+    public init(
+        view: CliRequest,
+        closed: Bool = false,
+        decision: CliDecision? = nil,
+        always: Bool = false,
+        by: CliResolvedBy? = nil,
+        closedAt: Int? = nil,
+        dismissed: Bool = false,
+        optimistic: Bool = false,
+        serverConfirmed: Bool = false,
+        reopenedAfterFailure: Bool = false
+    ) {
         self.view = view; self.closed = closed; self.decision = decision; self.always = always; self.by = by; self.closedAt = closedAt; self.dismissed = dismissed
+        self.optimistic = optimistic; self.serverConfirmed = serverConfirmed; self.reopenedAfterFailure = reopenedAfterFailure
     }
 }
 
@@ -1982,7 +2000,7 @@ public struct CliRequestStore: Sendable, Equatable {
 
     // Core reissues a refused answer with the same ID and expiry but a newer creation time.
     private func reissued(_ record: CliRequestRecord, _ view: CliRequest) -> Bool {
-        record.by == .nexbot && (record.decision == nil || record.outcome == "unknown") &&
+        record.by == .nexbot && (record.decision == nil || record.outcome == "unknown" || record.optimistic) &&
             view.tool == "request_user_input_async" && record.view.tool == view.tool &&
             record.id == view.id && record.view.key == view.key && view.createdAt > record.view.createdAt
     }
@@ -2024,26 +2042,74 @@ public struct CliRequestStore: Sendable, Equatable {
         if next != records { records = next }
     }
 
-    private mutating func close(_ key: CliSessionKey, _ id: String, by: CliResolvedBy?, decision: CliDecision?, always: Bool = false, outcome: String? = nil) {
-        // The HTTP receipt may follow the socket close. Preserve terminal and timeout resolutions.
+    private mutating func close(
+        _ key: CliSessionKey,
+        _ id: String,
+        by: CliResolvedBy?,
+        decision: CliDecision?,
+        always: Bool = false,
+        outcome: String? = nil,
+        optimistic: Bool = false,
+        serverConfirmed: Bool? = nil
+    ) {
+        // The HTTP receipt may follow the socket close, or an optimistic local close is being confirmed.
         guard let list = records[key], let at = list.firstIndex(where: {
-            $0.id == id && (!$0.closed || (outcome != nil && $0.by == .nexbot && $0.decision == nil))
+            $0.id == id && (!$0.closed || $0.optimistic || (outcome != nil && $0.by == .nexbot && $0.decision == nil))
         }) else { return }
         var record = list[at]
-        record.outcome = outcome
-        record.closed = true; record.by = by; record.decision = decision; record.always = always && decision == .allow
-        record.closedAt = Int(Date().timeIntervalSince1970 * 1000)
+        if let outcome { record.outcome = outcome }
+        let wasClosed = record.closed
+        record.closed = true
+        record.by = by
+        record.decision = decision
+        record.always = always && decision == .allow
+        record.optimistic = optimistic
+        if let serverConfirmed { record.serverConfirmed = serverConfirmed }
+        record.reopenedAfterFailure = false
+        if !wasClosed || record.closedAt == nil {
+            record.closedAt = Int(Date().timeIntervalSince1970 * 1000)
+        }
         var rest = list; rest.remove(at: at)
         put(key, rest + [record])
     }
 
     public mutating func resolve(_ key: CliSessionKey, _ id: String, by: CliResolvedBy) {
-        if records[key]?.first(where: { $0.id == id })?.closed == true { return }
-        close(key, id, by: by, decision: nil)
+        if var list = records[key], let at = list.firstIndex(where: { $0.id == id }), list[at].closed {
+            if list[at].optimistic || !list[at].serverConfirmed {
+                list[at].optimistic = false
+                list[at].serverConfirmed = true
+                put(key, list)
+            }
+            return
+        }
+        close(key, id, by: by, decision: nil, optimistic: false, serverConfirmed: true)
     }
 
-    public mutating func markAnswered(_ key: CliSessionKey, _ id: String, _ decision: CliDecision, always: Bool = false, outcome: String? = nil) {
-        close(key, id, by: .nexbot, decision: decision, always: always, outcome: outcome)
+    public mutating func markAnswered(
+        _ key: CliSessionKey,
+        _ id: String,
+        _ decision: CliDecision,
+        always: Bool = false,
+        outcome: String? = nil,
+        optimistic: Bool = false
+    ) {
+        close(key, id, by: .nexbot, decision: decision, always: always, outcome: outcome, optimistic: optimistic)
+    }
+
+    public mutating func inferGone(_ key: CliSessionKey, _ id: String, createdAt: Int? = nil) {
+        guard let list = records[key], let record = list.first(where: { $0.id == id }), !record.serverConfirmed else { return }
+        if let createdAt, record.view.createdAt != createdAt { return }
+        close(key, id, by: .gone, decision: nil, optimistic: false)
+    }
+
+    /// Reopens an optimistically answered request when background submission definitively failed and Core did not resolve it.
+    public mutating func reopen(_ key: CliSessionKey, _ id: String, createdAt: Int? = nil) {
+        guard let list = records[key], let at = list.firstIndex(where: { $0.id == id }) else { return }
+        let record = list[at]
+        guard record.closed, !record.serverConfirmed else { return }
+        if let createdAt, record.view.createdAt != createdAt { return }
+        var rest = list; rest.remove(at: at)
+        put(key, rest + [CliRequestRecord(view: record.view, closed: false, reopenedAfterFailure: true)])
     }
 
     /// Hides lapsed cards once the user retries, dismisses them, or sends another message.
@@ -2082,6 +2148,7 @@ public struct CliRequestStore: Sendable, Equatable {
         case .timeout?: return .expired
         default:
             if record.view.tool == "request_user_input_async", record.decision == .allow {
+                if record.optimistic && record.outcome == nil { return .answered }
                 return record.outcome == "ok" ? .delivered : record.outcome == "queued" ? .queued : .unconfirmed
             }
             if record.decision == .deny { return .denied }

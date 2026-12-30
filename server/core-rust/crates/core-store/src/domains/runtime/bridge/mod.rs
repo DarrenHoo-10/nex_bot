@@ -224,6 +224,7 @@ pub use messages::{FileServices, MailQueries, MailServices, TodoServices};
 mod workspace;
 pub use workspace::Workspace;
 mod execution;
+pub use execution::PromptCache;
 mod tools;
 pub(in crate::domains::runtime) use tools::client_input;
 pub use tools::{ToolBindings, ToolContext, ToolGate, ToolRule, ToolScope};
