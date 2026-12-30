@@ -8,6 +8,7 @@ import type { GroupChats } from "./groups.ts";
 import type { AgentModule } from "./agents.ts";
 import { chatAttachmentReference } from "../../shared/chat-attachments.ts";
 import { TASK_CHAT, type MemoryOrganizer } from "./memory-organizer.ts";
+import { A2ATaskCoordinator } from "./a2a-tasks.ts";
 import {
   externalBotPlatformMeta,
   isExternalBotPlatform,
@@ -94,6 +95,8 @@ export class ExternalBotModule {
   private closed = false;
   /** Optional provider returning active CLI/NexAgent sessions on a device for lease renewal. */
   workloadOnDevice?: (deviceId: string) => { activeSessions: number; runningSessions: number } | undefined;
+  /** Optional runtime callback when an asynchronous external delegation receives a reply or expires. */
+  onDelegationSettled?: () => void;
   /** Background work the bots find in their inbox as `task:` chats. */
   tasks?: MemoryOrganizer;
 
@@ -1131,7 +1134,10 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
       if (published.delegation) {
         const waiter = this.dmReplyWaiters.get(published.delegation);
         if (waiter) waiter(true);
-        else this.drainDelegations();
+        else {
+          this.onDelegationSettled?.();
+          this.drainDelegations();
+        }
       }
       this.changed();
       return { ok: true, chatId, messageId: published.messageId, seq: published.seq };
@@ -1234,23 +1240,46 @@ Muse 云电脑在空闲约 60 分钟后会进入休眠并暂停 \`hooks\` 轮询
             AND NOT EXISTS(SELECT 1 FROM agent_jobs j WHERE j.conversation_id=c.id AND j.stopped_at IS NOT NULL)
             AND NOT EXISTS(SELECT 1 FROM tasks t JOIN group_task_origins o ON o.task_id=t.id
               WHERE t.conversation_id=c.id AND o.execution=1)`, conversation, bot);
-        if (active && !row.reply_id) {
+        const a2a = new A2ATaskCoordinator(this.store);
+        if (!row.reply_id) {
           const notice = `外部 Bot「${name}」超过 24 小时未回复，本次委派已结束。`;
-          this.store.transaction(() => {
-            this.agents.publish(bot, "system", "activity", notice, source, null, null, now(), conversation);
-            this.store.message(conversation, null, "system", notice, source);
+          if (active) {
+            this.store.transaction(() => {
+              this.agents.publish(bot, "system", "activity", notice, source, null, null, now(), conversation);
+              this.store.message(conversation, null, "system", notice, source);
+            });
+            this.changed();
+          }
+          a2a.settleExternalDelegation({
+            callId: String(row.call_id),
+            outcome: "failed",
+            error: notice,
           });
-          this.changed();
-        } else if (active && !this.store.get(
-          "SELECT 1 FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", conversation, source,
-        )) {
-          // systemInput otherwise steers an active task or falls back to the main conversation.
-          if (this.store.get("SELECT 1 FROM tasks WHERE conversation_id=? AND ended_at IS NULL", conversation)) continue;
-          const reply = this.store.get("SELECT content FROM visible_agent_messages WHERE id=? AND bot_id=?", row.reply_id, row.bot_id);
-          if (reply && !this.agents.systemInput(bot, conversation, this.replyMaterial(name, String(reply.content)),
-            source, String(row.session_id), `收到外部 Bot「${name}」的回复`)) continue;
+        } else {
+          const reply = this.store.get("SELECT id, content FROM visible_agent_messages WHERE id=? AND bot_id=?", row.reply_id, row.bot_id);
+          a2a.settleExternalDelegation({
+            callId: String(row.call_id),
+            outcome: "succeeded",
+            result: {
+              agentId: String(row.bot_id),
+              name,
+              external: true,
+              status: "succeeded",
+              messageId: String(row.reply_id),
+              result: reply ? this.replyMaterial(name, String(reply.content)) : "已收到外部助手回复",
+            },
+          });
+          if (active && !this.store.get(
+            "SELECT 1 FROM conversation_inputs WHERE conversation_id=? AND client_message_id=?", conversation, source,
+          )) {
+            // systemInput otherwise steers an active task or falls back to the main conversation.
+            if (this.store.get("SELECT 1 FROM tasks WHERE conversation_id=? AND ended_at IS NULL", conversation)) continue;
+            if (reply && !this.agents.systemInput(bot, conversation, this.replyMaterial(name, String(reply.content)),
+              source, String(row.session_id), `收到外部 Bot「${name}」的回复`)) continue;
+          }
         }
         this.store.run("UPDATE external_bot_delegations SET closed_at=? WHERE call_id=? AND closed_at IS NULL", now(), row.call_id);
+        this.onDelegationSettled?.();
       } catch {
         // A transient failure for one conversation must not block replies to others.
       }

@@ -429,6 +429,7 @@ export async function createPersonalApp(options: AppOptions) {
   externalBots.workloadOnDevice = deviceId => cliHub.deviceWorkloads().get(deviceId);
   agents.sendExternal = (botId, content, clientId) => externalBots.sendOwnerDirectMessage(botId, content, clientId);
   runtime.delegateExternal = (req) => externalBots.delegateFromAssistant(req);
+  externalBots.onDelegationSettled = () => runtime.completeExternalDelegations();
   const organizer = new MemoryOrganizer({
     chosen: () => runtime.memory.personal.globalSettings().organizerBotId as string | null ?? undefined,
     reachable: botId => externalBots.reachable(botId),
@@ -492,7 +493,7 @@ export async function createPersonalApp(options: AppOptions) {
     storeImage: (deviceId, bytes) => cliImages.upload(deviceId, options.publicOrigin ?? "", bytes),
     publish: (botId, content, sourceKey) => { agents.publish(botId, "system", "activity", content, sourceKey); },
     changed: (scope) => { notifyAttention?.(); if (scope === "dispatch") collaborationChanged(); else changed(); },
-  });
+  }, undefined, undefined, { a2a: runtime.a2a });
   const cliAttention = new CliAttention(store, cliHub, botLinks, () => changed(), { debounceMs: attentionDebounceMs });
   notifyAttention = () => cliAttention.notify();
   cliSupervisor.onActionChange = notifyAttention;
@@ -505,7 +506,7 @@ export async function createPersonalApp(options: AppOptions) {
   const cliDispatchDefaults = new CliDispatchDefaultsStore(store);
   const cliImages = new CliImages(store, options.key);
   const cliWorkbench = new CliAgentWorkbench(cliHub, store, cliImages);
-  const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench);
+  const cliTeams = new CliAgentTeamScheduler(cliHub, store, cliWorkbench, { a2a: runtime.a2a });
   async function stopDispatchSessions(actor: string, dispatch: { session_key?: unknown; team_runs_json?: unknown }, excludeRunId?: string) {
     const key = String(dispatch.session_key);
     const runIds = new Set<string>();
@@ -3117,7 +3118,7 @@ export async function createPersonalApp(options: AppOptions) {
     inspectInFlight: inspectHandoffInFlight,
     beginStopBackground,
   };
-  return { server, store, stateBody, vault, push, runtime, agents, externalBots, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, handoff, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: trackedRoute, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
+  return { server, store, stateBody, vault, push, runtime, a2a: runtime.a2a, agents, externalBots, routines, jobs, todos, groups, gateway, cliHub, cliWorkbench, cliTeams, cliSecrets, cliTodos, cliMemoryKb, cliNextStep, cliSupervisor, botLinks, cliAttention, cliInputGuard, cliStream, computerPreview, dictation, cliRoutes, handleUpgrade, node, identity, connectors, monitors, finance, stockHistory, feishu, wecom, handoff, setFeishuAccounts(handler:typeof feishuAccounts){feishuAccounts=handler;}, setSecretEventHook(hook: typeof secretEventHook) { secretEventHook = hook; }, origin, handleRequest: trackedRoute, changed, setRequestRouter(router: typeof requestRouter) { requestRouter = router; }, async close() {
     if (closePromise) return closePromise;
     closePromise = (async () => {
       if (handoffDrainPromise) await handoffDrainPromise.catch(() => undefined);

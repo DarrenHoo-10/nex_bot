@@ -749,12 +749,13 @@ function usage() {
     "可用设备:   nex devices | nex wake <设备名或ID>",
     "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | guide",
     "跨设备派发: 先用 nex devices 查看在线/休眠电脑与设备 ID（休眠云电脑可先 nex wake <设备> 唤醒，或直接加 --device <设备名或ID> --cwd <目标目录> 按需唤醒并派发；路径须为目标电脑上的绝对路径或带引号的 ~/ 路径）。",
-    "工人命令:   task | ask | report | escalate | inbox | note",
+    "工人命令:   task | ask [--assignment <编号>] | report [--assignment <编号>] | escalate [--assignment <编号>] | inbox | note [--assignment <编号>]",
     "首次派活:   nex start <agent> --run-title <协作名> --title <工人任务> --file <任务>",
     "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
     "审查裁决:   nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>",
     "更换审查者: nex decide <实现者> extend --assignment <编号> --review <agent> [--review-model <模型>] [--review-effort <强度>]，每个关卡最多 extend 两次",
-    "审查汇报:   nex report [--assignment <指派编号>] [--verdict pass|fail] --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
+    "工人汇报:   nex report [--assignment <指派编号>] [--verdict pass|fail] --outcome succeeded|failed --brief <简报> --file <报告路径> [--findings <JSON 数组文件路径或带引号的数组>]",
+    "提问升级:   nex ask [--assignment <指派编号>] --text <问题> | nex escalate [--assignment <指派编号>] --file <路径>",
     "密钥命令:   secret list | show | request | reveal | run | put | rename | delete",
     "待办命令:   todo list | show",
     "查找事项:   find <问题> | find --open <标识> | find --source <标识> [--json]",
@@ -860,7 +861,7 @@ function parseCliArgs(argv) {
         (["start", "decide"].includes(positional[0]) && ["review", "review-model", "review-effort"].includes(name)) ||
         (positional[0] === "start" && (name === "review-rounds" || name === "run-title")) ||
         (positional[0] === "report" && name === "verdict") ||
-        (["decide", "report"].includes(positional[0]) && name === "assignment") ||
+        (["decide", "report", "ask", "escalate", "note"].includes(positional[0]) && name === "assignment") ||
         (positional[0] === "start" && (name === "device" || name === "cwd" || name === "in" || name === "account")) ||
         ((positional[0] === "agents" || positional[0] === "models" || positional[0] === "wake") && name === "device") ||
         (positional[0] === "models" && name === "account");
@@ -2253,7 +2254,11 @@ const TOOLS = [
     name: "nex_ask", command: "ask", description: "向主会话提问并结束本轮等待答复（工人用）。",
     inputSchema: {
       type: "object",
-      properties: { text: { type: "string" }, options: { type: "string" } },
+      properties: {
+        assignmentId: { type: "string", description: "当前指派编号，取自当前 nex_task（多轮跟进、自动审查或转派时必传）" },
+        text: { type: "string" },
+        options: { type: "string" },
+      },
       required: ["text"],
     },
   },
@@ -2263,7 +2268,7 @@ const TOOLS = [
       type: "object",
       properties: {
         outcome: { type: "string", enum: ["succeeded", "failed"] },
-        assignmentId: { type: "string", description: "自动审查流程必传，取自当前 nex_task" },
+        assignmentId: { type: "string", description: "当前指派编号，取自当前 nex_task（多轮跟进、自动审查或转派时必传）" },
         verdict: { type: "string", enum: ["pass", "fail"], description: "审查完成必传，fail 必须附具体 findings，pass 不得附问题" },
         brief: { type: "string", description: "面向用户展示的 1–3 句精炼简报（实现者说明实现了哪些功能/修复了哪些 bug；审查员说明发现了几个 P1/P2 问题）" },
         body: { type: "string", description: "汇报正文（直接传 UTF-8 字符串，供主会话决策使用）" },
@@ -2284,7 +2289,10 @@ const TOOLS = [
     name: "nex_escalate", command: "escalate", description: "任务卡住时向主会话升级求助（工人用）。",
     inputSchema: {
       type: "object",
-      properties: { body: { type: "string", description: "升级说明正文" } },
+      properties: {
+        assignmentId: { type: "string", description: "当前指派编号，取自当前 nex_task（多轮跟进、自动审查或转派时必传）" },
+        body: { type: "string", description: "升级说明正文" },
+      },
       required: ["body"],
     },
   },
@@ -2292,7 +2300,10 @@ const TOOLS = [
     name: "nex_note", command: "note", description: "记录进度备注，不叫醒主会话（工人用）。",
     inputSchema: {
       type: "object",
-      properties: { text: { type: "string" } },
+      properties: {
+        assignmentId: { type: "string", description: "当前指派编号，取自当前 nex_task（多轮跟进、自动审查或转派时必传；仅单轮无审查非转派首次指派可兼容省略）" },
+        text: { type: "string" },
+      },
       required: ["text"],
     },
   },

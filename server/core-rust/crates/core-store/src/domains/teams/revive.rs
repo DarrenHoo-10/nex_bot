@@ -200,8 +200,15 @@ impl PgWrite {
         let w = self.team_member(worker).await?;
         let follow = op["follow"] == true;
         if self.team_revive(&w, now, follow).await? && follow {
-            self.team_follow_up(cipher, &task, worker, s(op, "text"), now)
-                .await?;
+            self.team_follow_up_with_id(
+                cipher,
+                &task,
+                worker,
+                s(op, "text"),
+                now,
+                op["nextAssignmentId"].as_str(),
+            )
+            .await?;
         }
         Ok(())
     }

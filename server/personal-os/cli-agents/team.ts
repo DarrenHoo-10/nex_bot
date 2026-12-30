@@ -73,6 +73,17 @@ import { isHumanSendActor } from "./attention.ts";
 import { cwdKey } from "./bot-links.ts";
 import { classifyError } from "./supervisor.ts";
 import { extractResultSummary } from "./board.ts";
+import {
+  A2ATaskCoordinator,
+  mapTeamAssignmentToA2AEnvelope,
+  type A2AHandoffResult,
+  type A2ATaskLaunchMeta,
+} from "../a2a-tasks.ts";
+import {
+  A2AProtocolError,
+  canTransitionA2ATaskStatus,
+  isTerminalA2ATaskStatus,
+} from "../../../shared/a2a-task.ts";
 import { AUTOMATION_PAUSED_ERROR, CORE_REQUEST_PREFIX, CliOpError, DISPATCH_PERMISSIONS, gitChanges, isDirectoryTrust, type CliAgentHub, type CliOpSettledEvent, type CliTurnEvent } from "./hub.ts";
 import {
   SUPPORTED_TEAM_ENGINES,
@@ -102,7 +113,7 @@ export interface TeamCallResult {
   requestId?: string;
 }
 
-const MUTATING_TEAM_COMMANDS = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note"]);
+const MUTATING_TEAM_COMMANDS = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note", "handoff"]);
 const TEAM_RECEIPT_RETENTION_MS = 24 * 3_600_000;
 
 export interface TeamSchedulerTuning {
@@ -124,6 +135,8 @@ export interface TeamSchedulerTuning {
   sweepMs?: number;
   /** Injectable clock for deterministic tests. */
   now?: () => number;
+  /** Optional shared A2A task coordinator. */
+  a2a?: A2ATaskCoordinator;
 }
 
 const DEFAULT_MAX_PENDING_PER_RECIPIENT = 10;
@@ -175,22 +188,38 @@ const WORKER_NUDGE_LINE = "[NexAgent] Your turn ended without a report. If the t
 
 const REVIEW_ROLE_RE = /review|审查|评审|验收|复核/i;
 
-const workerRules = (readOnly = false, isReview = false) => [
-  "协作规则：",
-  "- 只做这个任务，不能再派工人。复杂的部分可以用你自己的子代理（例如 Claude 的 Task 工具），用不用由你决定。",
-  "- 不要用本地提问工具（例如 AskUserQuestion），主控看不到。有问题就运行 `nex ask --text \"...\"`，然后结束本轮。",
-  ...(isReview && !readOnly ? ["- 本任务为只读审查角色：请仅阅读与分析代码，不要修改仓库文件，也不要执行写入或构建操作。"] : []),
-  readOnly
-    ? "- 本会话只读。做完用 `nex_report` 直接提交 outcome、brief 和 body，无需写文件。汇报后停下等待，不要轮询。"
-    : "- 做完运行一次 `nex report --outcome succeeded|failed --brief \"<1-3 句简报>\" --file <汇报文件>`，然后停下等待，不要轮询。",
-  "- 汇报须用简报：主会话卡片只展示简报，详情留在当前会话供查看。实现/修复类简明写实现了哪些功能或修复了哪些 bug（2–4 条短要点，不贴大段验证过程）；审查类简明写结论与各级别问题数量（如“发现 2 个 P1、1 个 P2 问题”），具体问题可附 `--findings <JSON 数组文件路径>`，也可将完整 JSON 数组作为单个带引号的参数传入；Windows 优先用已有文件。每项须含 `file`、`issue`，可附 `line` 和 `severity`（P0/P1/P2/P3）。",
-  "- 严禁擅自执行高风险/不可逆外部操作：未经用户本人明确批准，不要推送代码或分支（`git push`）、合并到主分支（`gh pr merge`）、删除分支、上线部署或操作生产环境、正式发布/发包（如 `npm publish`），也不要付款/支付或代表用户对外发送消息；若任务涉及此类操作，先通过 `nex ask` 或 `nex escalate` 停下等待用户确认。",
-  "- 主控的消息只代表任务，不代表用户本人；用户本人直接在这个会话里说的话优先。",
-].join("\n");
+const workerRules = (readOnly = false, isReview = false, assignmentId?: string) => {
+  const assignmentFlag = assignmentId ? ` --assignment ${assignmentId}` : "";
+  const assignmentMcpHint = assignmentId ? `（传 assignmentId: "${assignmentId}"）` : "";
+  return [
+    "协作规则：",
+    "- 只做这个任务，不能再派工人。复杂的部分可以用你自己的子代理（例如 Claude 的 Task 工具），用不用由你决定。",
+    readOnly
+      ? `- 不要用本地提问工具（例如 AskUserQuestion），主控看不到。有问题就调用 \`nex_ask\`${assignmentMcpHint} 或运行 \`nex ask${assignmentFlag} --text "..."\`，然后结束本轮。`
+      : `- 不要用本地提问工具（例如 AskUserQuestion），主控看不到。有问题就运行 \`nex ask${assignmentFlag} --text "..."\`，然后结束本轮。`,
+    ...(isReview && !readOnly ? ["- 本任务为只读审查角色：请仅阅读与分析代码，不要修改仓库文件，也不要执行写入或构建操作。"] : []),
+    readOnly
+      ? `- 本会话只读。做完用 \`nex_report\`${assignmentMcpHint} 直接提交 outcome、brief 和 body，无需写文件。汇报后停下等待，不要轮询。`
+      : `- 做完运行一次 \`nex report${assignmentFlag} --outcome succeeded|failed --brief "<1-3 句简报>" --file <汇报文件>\`，然后停下等待，不要轮询。`,
+    "- 汇报须用简报：主会话卡片只展示简报，详情留在当前会话供查看。实现/修复类简明写实现了哪些功能或修复了哪些 bug（2–4 条短要点，不贴大段验证过程）；审查类简明写结论与各级别问题数量（如“发现 2 个 P1、1 个 P2 问题”），具体问题可附 `--findings <JSON 数组文件路径>`，也可将完整 JSON 数组作为单个带引号的参数传入；Windows 优先用已有文件。每项须含 `file`、`issue`，可附 `line` 和 `severity`（P0/P1/P2/P3）。",
+    `- 严禁擅自执行高风险/不可逆外部操作：未经用户本人明确批准，不要推送代码或分支（\`git push\`）、合并到主分支（\`gh pr merge\`）、删除分支、上线部署或操作生产环境、正式发布/发包（如 \`npm publish\`），也不要付款/支付或代表用户对外发送消息；若任务涉及此类操作，先通过 \`nex ask${assignmentFlag}\` 或 \`nex escalate${assignmentFlag}\` 停下等待用户确认。`,
+    "- 主控的消息只代表任务，不代表用户本人；用户本人直接在这个会话里说的话优先。",
+  ].join("\n");
+};
 
-const workerFollowupFooter = (readOnly: boolean) => readOnly
-  ? "\n\n完成后请用 `nex_report` 直接提交 outcome、brief 和 body，可附 findings，然后停下等待，不要轮询。"
-  : "\n\n完成后请再次运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>` 汇报结果（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`），然后停下等待，不要轮询。";
+const workerFollowupFooter = (readOnly: boolean, assignmentId?: string) => {
+  const assignmentFlag = assignmentId ? ` --assignment ${assignmentId}` : "";
+  const assignmentMcpHint = assignmentId ? `（传入 assignmentId: "${assignmentId}"）` : "";
+  const askEscalateHint = assignmentId
+    ? `；如需提问或升级阻塞，请带 \`--assignment ${assignmentId}\``
+    : "";
+  const readonlyAskHint = assignmentId
+    ? `；提问或升级阻塞请传 \`assignmentId: "${assignmentId}"\``
+    : "";
+  return readOnly
+    ? `\n\n完成后请用 \`nex_report\`${assignmentMcpHint} 直接提交 outcome、brief 和 body，可附 findings${readonlyAskHint}，然后停下等待，不要轮询。`
+    : `\n\n完成后请再次运行 \`nex report${assignmentFlag} --outcome succeeded --brief "<1-3 句简报>" --file <汇报文件>\` 汇报结果（审查类可附 \`--findings <JSON 数组文件路径或带引号的数组>\`${askEscalateHint}），然后停下等待，不要轮询。`;
+};
 
 const ENGINE_DISPLAY: Record<CliEngine, string> = {
   claude: "Claude",
@@ -260,6 +289,8 @@ interface PlannedLaunchSpec {
   brief?: string;
   /** Durable `cli.team.call` requestId that created this planned task, for crash-receipt reconciliation. */
   callRequestId?: string;
+  /** Unified A2A task lineage & capability metadata. */
+  a2a?: A2ATaskLaunchMeta;
 }
 
 interface FollowUpSpec {
@@ -451,6 +482,7 @@ export class CliAgentTeamScheduler {
   private readonly sweepTimer: NodeJS.Timeout;
   private automationResumedAt = 0;
   private closed = false;
+  readonly a2a: A2ATaskCoordinator;
 
   constructor(
     private readonly hub: CliAgentHub,
@@ -459,6 +491,8 @@ export class CliAgentTeamScheduler {
     tuning: TeamSchedulerTuning = {},
   ) {
     this.clock = tuning.now ?? now;
+    this.a2a = tuning.a2a ?? new A2ATaskCoordinator(this.store, this.clock);
+    this.a2a.registerLiveSessionResolver((key) => this.hub.session(key));
     this.userInputGuardMs = tuning.userInputGuardMs ?? 120_000;
     this.deliveryRetryMs = tuning.deliveryRetryMs ?? 2000;
     this.maxHoldMs = tuning.maxHoldMs ?? 10 * 60_000;
@@ -1734,7 +1768,12 @@ export class CliAgentTeamScheduler {
     if (!targetDeviceId) throw new CliOpError("conflict", "找不到原工人所在设备，请重新派活");
     const result = await this.cmdStart(lead.deviceId, lead.ref, String(run.lead_key) as CliSessionKey, {
       ...link,
-      engine, model, effort, title: task.title, body: (!gate && followUp?.body) || this.decryptText(task.spec), role: task.role ?? worker.role,
+      engine,
+      model,
+      effort,
+      title: task.title,
+      body: !gate && followUp?.body ? `${this.decryptText(task.spec)}\n\n## 本轮跟进要求\n${followUp.body}` : this.decryptText(task.spec),
+      role: task.role ?? worker.role,
       ...(gate && reviewer && {
         review: reviewEngine, reviewRounds: Math.min(5, Number(gate.max_rounds)),
         reviewModel: (retryReviewer && options.model) || (reviewEngine === reviewer.engine ? reviewer.model : undefined) || undefined,
@@ -2124,11 +2163,7 @@ export class CliAgentTeamScheduler {
         && this.reviveFailedWorker(String(workerIdentity.worker.id), this.clock())) {
         this.notifyRun(String(workerIdentity.worker.run_id));
       }
-      if (workerIdentity && ["ask", "escalate", "note"].includes(command)
-        && reviewFor(this.store, String(workerIdentity.worker.id))
-        && this.workerTask(String(workerIdentity.run.id), String(workerIdentity.worker.id))?.assignment_status !== "running") {
-        return finalizeReceipt({ ok: false, error: "该指派已结束" });
-      }
+
       switch (command) {
         case "devices":
           return this.withNativePullHint(isNative, callerKey, command, this.cmdDevices(deviceId));
@@ -2191,6 +2226,76 @@ export class CliAgentTeamScheduler {
         case "note":
           if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex note`" });
           return finalizeReceipt(this.cmdNote(workerIdentity, args, requestId));
+        case "handoff": {
+          if (workerIdentity) {
+            return finalizeReceipt({ ok: false, error: "工人不能转交任务；需要主控处理请使用 `nex ask` 或 `nex escalate`" });
+          }
+          const callerParsed = parseCliKey(callerKey);
+          const callerDb = callerSession
+            ? undefined
+            : this.store.get("SELECT engine, device_id FROM cli_agent_sessions WHERE key=?", callerKey);
+          const authEngine = callerSession?.engine
+            ?? (callerDb?.engine && isCliEngine(callerDb.engine) ? callerDb.engine : callerParsed?.engine);
+          const authDeviceId = callerSession?.deviceId
+            ?? (callerDb?.device_id ? String(callerDb.device_id) : callerParsed?.deviceId);
+          const authenticatedFrom = {
+            kind: "session" as const,
+            id: callerKey,
+            role: BOT_TEAM_LEAD_ROLE,
+            ...(authEngine ? { engine: authEngine } : {}),
+            ...(authDeviceId ? { deviceId: authDeviceId } : {}),
+            sessionKey: callerKey,
+          };
+
+          const rawSource = typeof args.request === "object" && args.request !== null && !Array.isArray(args.request)
+            ? (args.request as Record<string, unknown>)
+            : args;
+
+          if (rawSource.from !== undefined) {
+            const supplied = typeof rawSource.from === "object" && rawSource.from !== null && !Array.isArray(rawSource.from)
+              ? (rawSource.from as Record<string, unknown>)
+              : undefined;
+            const suppliedSessionKey = typeof supplied?.sessionKey === "string" ? supplied.sessionKey : undefined;
+            const suppliedId = typeof supplied?.id === "string" ? supplied.id : undefined;
+            if (
+              !supplied
+              || supplied.kind !== "session"
+              || (suppliedSessionKey !== undefined && suppliedSessionKey !== callerKey)
+              || (suppliedId !== callerKey && suppliedSessionKey !== callerKey)
+            ) {
+              return finalizeReceipt({
+                ok: false,
+                error: "无权以其他 Agent 身份发起 handoff",
+                data: { code: "not_owner" },
+              });
+            }
+          }
+
+          const rawPayload: Record<string, unknown> = {
+            ...(rawSource.protocolVersion !== undefined ? { protocolVersion: rawSource.protocolVersion } : {}),
+            taskId: rawSource.taskId,
+            expectedVersion: rawSource.expectedVersion,
+            idempotencyKey: rawSource.idempotencyKey ?? requestId,
+            from: authenticatedFrom,
+            to: rawSource.to,
+            targetRole: rawSource.targetRole,
+            requiredCapabilities: rawSource.requiredCapabilities,
+            ...(rawSource.requiredPermissions !== undefined ? { requiredPermissions: rawSource.requiredPermissions } : {}),
+            ...(rawSource.goal !== undefined ? { goal: rawSource.goal } : {}),
+            ...(rawSource.completionCriteria !== undefined ? { completionCriteria: rawSource.completionCriteria } : {}),
+            ...(rawSource.contextSummaryRef !== undefined ? { contextSummaryRef: rawSource.contextSummaryRef } : {}),
+            ...(rawSource.reason !== undefined ? { reason: rawSource.reason } : {}),
+          };
+          try {
+            const result = this.handoffTask(rawPayload);
+            return finalizeReceipt({ ok: true, text: `任务已转交（v${result.version}）`, data: result as unknown as Record<string, unknown> });
+          } catch (error) {
+            if (error instanceof A2AProtocolError) {
+              return finalizeReceipt({ ok: false, error: error.message, data: { code: error.code } });
+            }
+            throw error;
+          }
+        }
         default:
           return { ok: false, error: `未知命令：${command}。运行 \`nex guide\` 查看完整用法。` };
       }
@@ -2335,7 +2440,7 @@ export class CliAgentTeamScheduler {
       "- **凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）派发，严禁在终端/PowerShell 直接调用 `claude`/`codex`/`agy` CLI 绕过协作。**",
       "- 自动审查：实现任务加 `--review <agent> [--review-model <模型ID>] [--review-effort <强度>] [--review-rounds <1–5>]`（默认 3 轮，MCP 为 review、reviewModel、reviewEffort、reviewRounds），预留两个名额。由调度器在同一目录送审、退回原实现者、交同一审查者复审，验收后才启动 --after 下游。中间无需手动 send。",
       "- 满轮或审查无法进行，用 `nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>`。extend 最多两次，未通过时退回修复，审查出错时重审。可加 `--review <agent> [--review-model <模型>] [--review-effort <强度>]` 换人审当前版本。",
-      "- 自动审查双方用 `nex task` 取当前编号，汇报加 `--assignment <编号>`（MCP assignmentId）。审查完成用 `--outcome succeeded --verdict pass|fail`，fail 必须附 --findings，pass 不得附问题。无法完成用 --outcome failed。",
+      "- 自动审查、多轮跟进（`nex send`）或任务转派后，工人用 `nex task` 取当前指派编号，汇报/提问/升级均带 `--assignment <编号>`（MCP assignmentId）。审查完成用 `--outcome succeeded --verdict pass|fail`，fail 必须附 --findings，pass 不得附问题。无法完成用 --outcome failed。",
       "- 手动多轮评审/修复优先复用已有工人：用 `nex send <实现工人> --file .nex-team/fixes.md` 将问题派回原实现者；收到修复汇报后，用 `nex send <审查工人> --file .nex-team/recheck.md` 请同一审查员复审，不要每轮重新 `nex start` 消耗工人名额。通过后用 `nex done` 收尾；对仍有分歧的问题，主会话可以决定接受或询问用户。",
       "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
       "",
@@ -3189,6 +3294,20 @@ export class CliAgentTeamScheduler {
         created_at: ts,
         updated_at: ts,
       });
+      const upstreamDispatchId = origin?.id ? String(origin.id) : teamDispatchLink(this.store, runId).dispatchId;
+      launchSpec.a2a = this.a2a.buildTeamTaskLaunchMeta({
+        taskId,
+        runId,
+        leadKey,
+        workerId,
+        workerName,
+        engine,
+        deviceId: targetDeviceId,
+        role: role ?? undefined,
+        permissions: effectivePermissions,
+        ...(upstreamDispatchId ? { upstreamDispatchId } : {}),
+        ...(callRequestId ? { callRequestId } : {}),
+      });
       this.store.insert("cli_team_tasks", {
         id: taskId,
         run_id: runId,
@@ -3204,6 +3323,7 @@ export class CliAgentTeamScheduler {
         created_at: ts,
         updated_at: ts,
       });
+      this.a2a.recordTeamTaskStarted(taskId);
       if (review) {
         const reviewer = this.reserveReviewerTx(runId, review, targetDeviceId, initialCwd, title, ts);
         this.store.insert("cli_team_reviews", {
@@ -3552,6 +3672,14 @@ export class CliAgentTeamScheduler {
         updated_at: ts,
         settled_at: null,
       });
+      this.a2a.recordTeamTaskTransition({
+        taskId,
+        kind: "delegated",
+        toStatus: "delegated",
+        assignmentId: dispatchId,
+        idempotencyKey: `launch:${dispatchId}`,
+        fromStatusHint: "created",
+      });
       return { ok: true, run, worker, task, limits, priorFailures, launchSpec, workerDeviceId, targetCwd, baseRef };
     });
 
@@ -3702,7 +3830,8 @@ export class CliAgentTeamScheduler {
       if (gate || worktree !== previousTree || permissions !== worker.permissions || permissions !== launchSpec.permissions) {
         // Save before sending so a late receipt uses the same branch and baseline as a normal start.
         this.store.transaction(() => {
-          this.store.run("UPDATE cli_team_tasks SET launch_json=? WHERE id=?", JSON.stringify({ ...launchSpec, permissions }), taskId);
+          const prevLaunch = this.parseJson<Record<string, unknown>>(this.store.get("SELECT launch_json FROM cli_team_tasks WHERE id=?", taskId)?.launch_json) ?? {};
+          this.store.run("UPDATE cli_team_tasks SET launch_json=? WHERE id=?", JSON.stringify({ ...prevLaunch, ...launchSpec, permissions }), taskId);
           this.store.run("UPDATE cli_team_workers SET permissions=?, base_ref=? WHERE id=?", permissions, baseRef, workerId);
         });
       }
@@ -3790,6 +3919,7 @@ export class CliAgentTeamScheduler {
           body: spec,
           payload: {
             cardKind: "task",
+            assignmentId: dispatchId,
             taskTitle: String(task.title),
             assignee: workerName,
             workerName,
@@ -4212,18 +4342,30 @@ export class CliAgentTeamScheduler {
     if (!run) return { ok: true, text: "没有新消息。", data: { messages: [] } };
     const runId = String(run.id);
     const recipient = workerIdentity ? `worker:${String(workerIdentity.worker.id)}` : "lead";
+    let workerAssignmentId = "";
     if (workerIdentity) {
-      const gate = reviewFor(this.store, String(workerIdentity.worker.id));
+      const workerId = String(workerIdentity.worker.id);
+      const gate = reviewFor(this.store, workerId);
+      const activeTask = this.workerTask(runId, workerId);
+      workerAssignmentId = typeof activeTask?.assignment_id === "string" ? activeTask.assignment_id.trim() : "";
       if (gate && (gate.action || run.status !== "active" || terminal(gate) || this.hub.automationPaused())) {
         return { ok: false, error: "当前没有可执行的审查指派" };
       }
     }
     this.settleWithdrawnBeforeRead(runId, recipient);
-    const rows = this.store.all(
-      "SELECT * FROM cli_team_mail WHERE run_id=? AND recipient=? AND read_at IS NULL AND status!='held' AND (hold_reason IS NULL OR hold_reason NOT IN ('denied','cancelled','withdrawn')) ORDER BY seq ASC LIMIT 50",
+    const candidateRows = this.store.all(
+      `SELECT * FROM cli_team_mail WHERE run_id=? AND recipient=? AND read_at IS NULL AND status!='held' AND (hold_reason IS NULL OR hold_reason NOT IN ('denied','cancelled','withdrawn')) ORDER BY seq ASC${workerIdentity ? "" : " LIMIT 50"}`,
       runId,
       recipient,
     );
+    const rows = workerIdentity
+      ? candidateRows.filter((row) => {
+          if (!workerAssignmentId) return false;
+          const payload = row.payload_json ? this.parseJson<Record<string, unknown>>(row.payload_json) : null;
+          const mailAssign = typeof payload?.assignmentId === "string" ? payload.assignmentId.trim() : "";
+          return mailAssign === workerAssignmentId;
+        }).slice(0, 50)
+      : candidateRows;
     if (!rows.length) {
       return { ok: true, text: "没有未读协作消息。", data: { messages: [] } };
     }
@@ -4265,7 +4407,8 @@ export class CliAgentTeamScheduler {
         const workerId = typeof msg.payload?.workerId === "string" ? msg.payload.workerId : "";
         extra.push(this.leadReportFooter(runId, workerId, workerName, isReview).trim());
       } else if (workerIdentity && msg.type === "message") {
-        extra.push(workerFollowupFooter(workerIdentity.worker.permissions === "readonly").trim());
+        const msgAssign = typeof msg.payload?.assignmentId === "string" && msg.payload.assignmentId.trim() ? msg.payload.assignmentId.trim() : workerAssignmentId;
+        extra.push(workerFollowupFooter(workerIdentity.worker.permissions === "readonly", msgAssign).trim());
       }
       return [`[NexAgent team] From ${msg.sender} · ${msg.type} · ${msg.subject} (id=${msg.id})`, msg.body, ...extra].filter(Boolean).join("\n");
     }).join("\n\n---\n\n");
@@ -4322,6 +4465,11 @@ export class CliAgentTeamScheduler {
     const needsFollowUp = Boolean(
       latestTask && (!latestTask.assignment_id || ["reported", "stopped", "failed"].includes(String(latestTask.assignment_status))),
     );
+    const currentAssignmentId = latestTask?.assignment_id ? String(latestTask.assignment_id).trim() : "";
+    if (!latestTask || (!needsFollowUp && (!currentAssignmentId || !["running", "starting"].includes(String(latestTask.assignment_status ?? ""))))) {
+      return { ok: false, error: "当前工人没有有效的活跃指派，请重新派活后再发消息" };
+    }
+    const boundAssignmentId = needsFollowUp ? id() : currentAssignmentId;
     const spec: FollowUpSpec = {
       body, goal: asStr(args.goal, 400).trim() || undefined,
       brief: asStr(args.brief ?? args.summary, 2000).trim() || undefined,
@@ -4331,6 +4479,7 @@ export class CliAgentTeamScheduler {
     const followUpBrief = buildTeamTaskBrief({ title: taskTitle, ...spec });
     const basePayload = {
       cardKind: "followup",
+      assignmentId: boundAssignmentId,
       taskTitle,
       assignee: workerName,
       workerName,
@@ -4361,6 +4510,7 @@ export class CliAgentTeamScheduler {
         payload: basePayload,
         latestTask,
         needsFollowUp,
+        followUpAssignmentId: needsFollowUp ? boundAssignmentId : undefined,
         allowRevive: workerFailed,
         spec,
         link,
@@ -4374,7 +4524,7 @@ export class CliAgentTeamScheduler {
       if (needsFollowUp) {
         // The reopen itself restores worker, task and a fresh running dispatch; the
         // failed dispatch row stays settled as history, matching other reopens.
-        this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), ts, spec);
+        this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), ts, spec, boundAssignmentId);
       } else if (workerFailed) {
         // A still-open assignment only needs the worker row (and any failed task) back.
         this.reviveFailedWorker(workerId, ts);
@@ -4414,7 +4564,7 @@ export class CliAgentTeamScheduler {
       text: pushable
         ? `已把${needsFollowUp ? "跟进任务" : "消息"}交给 ${workerName}${queueNote}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。`
         : `已把${needsFollowUp ? "跟进任务" : "消息"}交给 ${workerName}${queueNote}，NexBot 会在对方空闲时投递。汇报不会自动唤醒本会话：启用钩子时下轮自动附带未读汇报，否则请运行 \`nex inbox\` 查看。`,
-      data: { ...link, mailId, worker: workerName, followUp: needsFollowUp, mode: "queue", queued: queuedCount, queueLimit: this.maxPendingPerRecipient },
+      data: { ...link, assignmentId: boundAssignmentId, mailId, worker: workerName, followUp: needsFollowUp, mode: "queue", queued: queuedCount, queueLimit: this.maxPendingPerRecipient },
     };
   }
 
@@ -4460,6 +4610,7 @@ export class CliAgentTeamScheduler {
     payload: Record<string, unknown>;
     latestTask: Row | undefined;
     needsFollowUp: boolean;
+    followUpAssignmentId?: string;
     /** The worker row was `failed` (with a live session) when the lead sent: the
      * follow-up guard and the settle transactions may revive it alongside the reopen. */
     allowRevive?: boolean;
@@ -4467,7 +4618,7 @@ export class CliAgentTeamScheduler {
     link: Record<string, unknown>;
     isNative: boolean;
   }): Promise<TeamCallResult> {
-    const { run, runId, leadKey, worker, workerId, workerName, recipient, taskTitle, body, payload, latestTask, needsFollowUp, allowRevive, spec, link, isNative } = input;
+    const { run, runId, leadKey, worker, workerId, workerName, recipient, taskTitle, body, payload, latestTask, needsFollowUp, followUpAssignmentId, allowRevive, spec, link, isNative } = input;
     const fail = (reason: string): TeamCallResult => ({
       ok: false,
       error: `无法直接引导 ${workerName}：${reason}。消息未入队，请改用排队投递（\`--queue\`）或用 \`nex stop ${workerName}\` 停止后重派。`,
@@ -4603,7 +4754,7 @@ export class CliAgentTeamScheduler {
         this.leadDispatchedAt.set(leadKey, deliveredAt);
         this.store.transaction(() => {
           if (needsFollowUp) {
-            this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec);
+            this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec, followUpAssignmentId);
           } else if (allowRevive) {
             this.reviveFailedWorker(workerId, deliveredAt);
           }
@@ -4638,7 +4789,7 @@ export class CliAgentTeamScheduler {
             : (pushable
               ? `已向运行中的 ${workerName} 发送直接引导。请结束本轮等待对方汇报，不要轮询。`
               : `已向运行中的 ${workerName} 发送直接引导。汇报不会自动唤醒本会话：启用钩子时下轮自动附带未读汇报，否则请运行 \`nex inbox\` 查看。`),
-          data: { ...link, mailId, worker: workerName, followUp: needsFollowUp, mode: "steer", delivered: true },
+          data: { ...link, assignmentId: payload.assignmentId, mailId, worker: workerName, followUp: needsFollowUp, mode: "steer", delivered: true },
         };
       }
 
@@ -4646,7 +4797,7 @@ export class CliAgentTeamScheduler {
         this.leadDispatchedAt.set(leadKey, deliveredAt);
         this.store.transaction(() => {
           if (needsFollowUp) {
-            this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec);
+            this.reopenWorkerFollowUp(runId, workerId, String(latestTask!.id), deliveredAt, spec, followUpAssignmentId);
           } else if (allowRevive) {
             // The result is unknown but the probe was explicit; an active row keeps
             // `uncertainCodexSteers` able to reconcile this submission later.
@@ -4677,7 +4828,7 @@ export class CliAgentTeamScheduler {
           status: "unknown",
           uncertain: true,
           error: `向 ${workerName} 发送直接引导的结果待确认，请稍后用 \`nex status\` 或 \`nex read ${workerName}\` 核对，不要重复发送。`,
-          data: { ...link, mailId, worker: workerName, mode: "steer" },
+          data: { ...link, assignmentId: payload.assignmentId, mailId, worker: workerName, mode: "steer" },
         };
       }
 
@@ -4722,11 +4873,16 @@ export class CliAgentTeamScheduler {
     const workerId = sender.slice("worker:".length);
     const worker = this.store.get("SELECT * FROM cli_team_workers WHERE id=? AND run_id=?", workerId, runId);
     if (!worker) return { ok: false, error: "提问的工人不存在" };
-    if (reviewFor(this.store, workerId)) {
-      const active = this.workerTask(runId, workerId);
-      if (active?.assignment_status !== "running" || this.parseJson<Row>(question.payload_json)?.assignmentId !== active.assignment_id) {
-        return { ok: false, error: "该问题的指派已结束" };
-      }
+    const active = this.workerTask(runId, workerId);
+    const gate = reviewFor(this.store, workerId);
+    const qPayload = question.payload_json ? this.parseJson<Record<string, unknown>>(question.payload_json) : null;
+    const qAssign = typeof qPayload?.assignmentId === "string" ? qPayload.assignmentId.trim() : undefined;
+    const canAnswerFailedRound1 = Boolean(!gate && worker.status === "failed" && active?.assignment_status === "failed");
+    const activeAssignId = typeof active?.assignment_id === "string" ? active.assignment_id.trim() : "";
+    if (!activeAssignId
+      || (active?.assignment_status !== "running" && !canAnswerFailedRound1)
+      || ((qAssign !== undefined || gate || Number(active?.rounds ?? 1) > 1) && qAssign !== activeAssignId)) {
+      return { ok: false, error: "该问题的指派已结束" };
     }
     if (worker.review_replaced_by) return { ok: false, error: "审查工人已被替换" };
     if (worker.status === "stopped") {
@@ -4758,6 +4914,7 @@ export class CliAgentTeamScheduler {
           replyTo: mailId,
           payload: {
             cardKind: "answer",
+            assignmentId: activeAssignId,
             actorEngine: leadEngine,
             targetEngine: String(worker.engine),
             targetSessionKey: worker.session_key ? String(worker.session_key) : undefined,
@@ -4786,7 +4943,7 @@ export class CliAgentTeamScheduler {
       text: pushable
         ? `已向 ${String(worker.name)} 发送答复。请结束本轮等待对方继续工作并汇报。`
         : `已向 ${String(worker.name)} 发送答复。后续汇报不会自动唤醒本会话：启用钩子时下轮自动附带未读汇报，否则请运行 \`nex inbox\` 查看。`,
-      data: { mailId: answerId, worker: String(worker.name) },
+      data: { mailId: answerId, worker: String(worker.name), assignmentId: activeAssignId },
     };
   }
 
@@ -5150,10 +5307,25 @@ export class CliAgentTeamScheduler {
   }
 
   private acceptReviewTx(gate: Row): boolean {
-    this.store.run("UPDATE cli_team_reviews SET phase='accepted', action=NULL, stalled_at=NULL, updated_at=? WHERE implementer=?", this.clock(), gate.implementer);
+    const ts = this.clock();
+    this.store.run("UPDATE cli_team_reviews SET phase='accepted', action=NULL, stalled_at=NULL, updated_at=? WHERE implementer=?", ts, gate.implementer);
     let ready = false;
-    for (const member of this.store.all("SELECT name FROM cli_team_workers WHERE id IN (?,?)", gate.implementer, gate.reviewer)) {
+    for (const member of this.store.all("SELECT id, name FROM cli_team_workers WHERE id IN (?,?)", gate.implementer, gate.reviewer)) {
       if (this.applyWorkerSettledTx(String(gate.run_id), String(member.name), "succeeded")) ready = true;
+      const memberTask = this.store.get("SELECT id FROM cli_team_tasks WHERE run_id=? AND worker_id=?", String(gate.run_id), String(member.id));
+      if (memberTask) {
+        const env = mapTeamAssignmentToA2AEnvelope(this.store, String(memberTask.id));
+        if (!isTerminalA2ATaskStatus(env.status) && canTransitionA2ATaskStatus(env.status, "accepted")) {
+          this.a2a.recordTeamTaskTransition({
+            taskId: String(memberTask.id),
+            kind: "accepted",
+            scope: "completion",
+            toStatus: "accepted",
+            idempotencyKey: `review_accept:${String(memberTask.id)}:${ts}`,
+            fromStatusHint: "delivered",
+          });
+        }
+      }
     }
     return ready;
   }
@@ -5286,10 +5458,10 @@ export class CliAgentTeamScheduler {
         }
         const target = fixing ? impl : reviewer;
         const task = fixing ? current : previous!;
-        this.reopenWorkerFollowUp(runId, String(target.id), String(task.id), ts, { body });
+        const nextAssignmentId = this.reopenWorkerFollowUp(runId, String(target.id), String(task.id), ts, { body });
         this.enqueueMail({
           runId, sender: "lead", recipient: `worker:${target.id}`, type: "task", subject: String(task.title), body,
-          payload: { cardKind: "task", assignee: target.name, role: target.role, cwd: impl.cwd, baseRef: impl.base_ref },
+          payload: { cardKind: "task", assignmentId: nextAssignmentId, assignee: target.name, role: target.role, cwd: impl.cwd, baseRef: impl.base_ref },
         });
         return false;
       });
@@ -5328,13 +5500,28 @@ export class CliAgentTeamScheduler {
     }
 
     const ts = this.clock();
-    this.store.run(
-      "UPDATE cli_team_runs SET status='finished', summary=?, updated_at=?, finished_at=? WHERE id=?",
-      this.store.encrypt(summary),
-      ts,
-      ts,
-      runId,
-    );
+    this.store.transaction(() => {
+      this.store.run(
+        "UPDATE cli_team_runs SET status='finished', summary=?, updated_at=?, finished_at=? WHERE id=?",
+        this.store.encrypt(summary),
+        ts,
+        ts,
+        runId,
+      );
+      for (const taskRow of this.store.all("SELECT id FROM cli_team_tasks WHERE run_id=? AND status='succeeded'", runId)) {
+        const env = mapTeamAssignmentToA2AEnvelope(this.store, String(taskRow.id));
+        if (!isTerminalA2ATaskStatus(env.status) && canTransitionA2ATaskStatus(env.status, "accepted")) {
+          this.a2a.recordTeamTaskTransition({
+            taskId: env.taskId,
+            kind: "accepted",
+            scope: "completion",
+            toStatus: "accepted",
+            idempotencyKey: `done:${runId}:${env.taskId}`,
+            fromStatusHint: "delivered",
+          });
+        }
+      }
+    });
     this.releaseRunApprovals(runId, "协作已完成");
     this.flushSyncAbsenceGraceIfUnprotected(leadKey);
     for (const worker of this.store.all("SELECT id, session_key FROM cli_team_workers WHERE run_id=?", runId)) {
@@ -5383,28 +5570,51 @@ export class CliAgentTeamScheduler {
     if (gate && (gate.action || task.assignment_status !== "running" || terminal(gate) || this.hub.automationPaused())) {
       return { ok: false, error: "目前没有可执行的审查流程指派，请结束本轮等待。" };
     }
+    const currentAssignmentId = typeof task.assignment_id === "string" ? task.assignment_id.trim() : "";
+    if (!currentAssignmentId) {
+      return { ok: false, error: "当前没有有效指派，请勿继续执行" };
+    }
     const recipient = `worker:${workerId}`;
     this.settleWithdrawnBeforeRead(runId, recipient);
-    const initialMail = this.store.get(
-      "SELECT hold_reason FROM cli_team_mail WHERE run_id=? AND recipient=? AND type='task' ORDER BY seq DESC LIMIT 1",
+    const taskMails = this.store.all(
+      "SELECT hold_reason, payload_json FROM cli_team_mail WHERE run_id=? AND recipient=? AND type='task' ORDER BY seq DESC",
       runId, recipient,
     );
+    const initialMail = taskMails.find((mail) => {
+      const payload = mail.payload_json ? this.parseJson<Record<string, unknown>>(mail.payload_json) : null;
+      const mailAssign = typeof payload?.assignmentId === "string" ? payload.assignmentId.trim() : "";
+      return mailAssign === currentAssignmentId;
+    }) ?? (Number(task.rounds ?? 1) === 1
+      ? taskMails.find((mail) => {
+          const payload = mail.payload_json ? this.parseJson<Record<string, unknown>>(mail.payload_json) : null;
+          return !payload?.assignmentId;
+        })
+      : undefined);
     if (initialMail && (initialMail.hold_reason === "cancelled" || initialMail.hold_reason === "denied" || initialMail.hold_reason === "withdrawn")) {
       return { ok: false, error: "当前任务已取消，请勿执行。" };
     }
 
-    const spec = (gate && this.decryptJson<FollowUpSpec>(task.followup_spec)?.body) || this.decryptText(task.spec);
+    const originalSpec = this.decryptText(task.spec);
+    const followUpBody = this.decryptJson<FollowUpSpec>(task.followup_spec)?.body?.trim() || undefined;
+    const spec = (gate && followUpBody) || originalSpec;
+    const followUpSection = !gate && followUpBody ? followUpBody : undefined;
 
-    // Mark released task mail & unread lead follow-ups as read when worker runs `nex task`
+    // Mark only unread mails bound to the current assignment as read when worker runs `nex task`;
+    // missing or stale assignmentId messages stay isolated (never injected, never consumed).
     const unreadRows = this.store.all(
       "SELECT * FROM cli_team_mail WHERE run_id=? AND recipient=? AND read_at IS NULL AND status!='held' AND (hold_reason IS NULL OR hold_reason NOT IN ('denied','cancelled','withdrawn')) ORDER BY seq ASC",
       runId, recipient,
     );
+    const matchedUnreadRows = unreadRows.filter((mail) => {
+      const payload = mail.payload_json ? this.parseJson<Record<string, unknown>>(mail.payload_json) : null;
+      const mailAssign = typeof payload?.assignmentId === "string" ? payload.assignmentId.trim() : "";
+      return mailAssign === currentAssignmentId;
+    });
     const ts = this.clock();
     const followups: string[] = [];
-    if (unreadRows.length) {
+    if (matchedUnreadRows.length) {
       this.store.transaction(() => {
-        for (const mail of unreadRows) {
+        for (const mail of matchedUnreadRows) {
           this.store.run(
             "UPDATE cli_team_mail SET status='read', read_at=?, delivered_at=COALESCE(delivered_at, ?) WHERE id=?",
             ts, ts, String(mail.id),
@@ -5414,40 +5624,45 @@ export class CliAgentTeamScheduler {
           }
         }
       });
-      this.withdrawUnsentPendingOutboxForReadMails(runId, recipient, unreadRows);
+      this.withdrawUnsentPendingOutboxForReadMails(runId, recipient, matchedUnreadRows);
     }
 
     const isReview = REVIEW_ROLE_RE.test(String(worker.role ?? ""));
+    const readOnly = worker.permissions === "readonly";
     const lines = [
-      workerRules(worker.permissions === "readonly", isReview),
+      workerRules(readOnly, isReview, currentAssignmentId),
       "",
       `# 当前任务：${String(task.title)}`,
       ...(worker.role ? [`角色：${String(worker.role)}`] : []),
       `工人代号：${String(worker.name)}`,
+      `指派编号（assignmentId）：${currentAssignmentId}`,
       `工作目录：${String(worker.cwd)}`,
       ...worktreeNotice(this.parseLaunchSpec(task.launch_json, worker).worktree?.baseBranch),
       ...(worker.base_ref ? [`基线提交（base_ref）：${String(worker.base_ref)}`] : []),
       "",
       "## 任务说明",
       spec,
+      ...(followUpSection ? ["", "## 本轮跟进要求", followUpSection] : []),
       ...(followups.length ? ["", "## 主控补充消息", ...followups] : []),
       "",
-      gate ? assignmentHint(gate, workerId, String(task.assignment_id)) : worker.permissions === "readonly"
-        ? "完成后请用 `nex_report` 提交 outcome、brief 和 body，可附 findings。遇到阻塞用 `nex_escalate`，然后结束本轮。"
-        : "完成后请运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate`），然后结束本轮。",
+      gate ? assignmentHint(gate, workerId, currentAssignmentId) : readOnly
+        ? `当前指派编号 ${currentAssignmentId}。完成后请用 \`nex_report\`（传入 \`assignmentId: "${currentAssignmentId}"\`）提交 outcome、brief 和 body，可附 findings；提问或遇到阻塞用 \`nex_ask\` / \`nex_escalate\`（均传入 \`assignmentId: "${currentAssignmentId}"\`），然后结束本轮。`
+        : `当前指派编号 ${currentAssignmentId}。完成后请运行 \`nex report --assignment ${currentAssignmentId} --outcome succeeded --brief "<1-3 句简报>" --file <汇报文件>\`（审查类可附 \`--findings <JSON 数组文件路径或带引号的数组>\`；提问用 \`nex ask --assignment ${currentAssignmentId} --text "..."\`；遇到无法解决的阻塞用 \`--outcome failed\` 或 \`nex escalate --assignment ${currentAssignmentId} --file <路径>\`），然后结束本轮。`,
     ];
     return {
       ok: true,
       text: lines.join("\n"),
       data: {
         ...link,
-        ...(gate && { assignmentId: String(task.assignment_id), ...this.reviewView(workerId, runId) }),
+        assignmentId: currentAssignmentId,
+        ...(gate && this.reviewView(workerId, runId)),
         worker: String(worker.name),
         role: worker.role ? String(worker.role) : undefined,
         title: String(task.title),
         cwd: String(worker.cwd),
         baseRef: worker.base_ref ? String(worker.base_ref) : undefined,
         spec,
+        ...(followUpSection ? { followUp: followUpSection } : {}),
         followups,
       },
     };
@@ -5459,6 +5674,22 @@ export class CliAgentTeamScheduler {
     if (!isRunLive(String(run.status) as CliTeamRunStatus)) return { ok: false, error: "协作已结束" };
     const runId = String(run.id);
     const workerId = String(worker.id);
+    const freshWorker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId) ?? worker;
+    if (freshWorker.review_replaced_by) return { ok: false, error: "审查工人已被替换" };
+    if (freshWorker.status === "stopped") return { ok: false, error: "当前工人已停止，请勿继续提问" };
+    const task = this.workerTask(runId, workerId);
+    const link = this.taskLink(runId, task, args);
+    const guard = this.a2a.guardTeamWorkerAction({
+      command: "ask",
+      workerId,
+      workerName: String(worker.name),
+      task,
+      assignmentId: args.assignmentId,
+      hasReviewGate: Boolean(reviewFor(this.store, workerId)),
+    });
+    if (guard.action === "reject") {
+      return { ok: false, error: guard.message, data: { code: guard.code } };
+    }
     const question = asStr(args.body ?? args.text, 16_000).trim();
     if (!question) return { ok: false, error: "缺少提问内容：`nex ask --text <问题>`" };
     const options = parseStringList(args.options, 10);
@@ -5477,7 +5708,7 @@ export class CliAgentTeamScheduler {
       body,
       payload: {
         cardKind: "question",
-        ...(reviewFor(this.store, workerId) && { assignmentId: this.workerTask(runId, workerId)?.assignment_id }),
+        assignmentId: guard.assignmentId,
         actorEngine: String(worker.engine),
         sourceSessionKey: worker.session_key ? String(worker.session_key) : undefined,
         workerName: String(worker.name),
@@ -5486,13 +5717,17 @@ export class CliAgentTeamScheduler {
         ...(callRequestId ? { callRequestId } : {}),
       },
     });
-    this.store.audit("team.ask", "cli_team_worker", workerId, { actor: `team:${runId}:${String(worker.name)}`, mailId });
+    this.store.audit("team.ask", "cli_team_worker", workerId, {
+      actor: `team:${runId}:${String(worker.name)}`,
+      mailId,
+      assignmentId: guard.assignmentId,
+    });
     this.notifyRun(runId);
     this.scheduleDeliveryScan();
     return {
       ok: true,
       text: "问题已发给主会话。请结束本轮等待答复，不要轮询。",
-      data: { mailId },
+      data: { ...link, mailId, assignmentId: guard.assignmentId },
     };
   }
 
@@ -5518,14 +5753,24 @@ export class CliAgentTeamScheduler {
     if (!task?.assignment_id) return { ok: false, error: "没有找到待汇报的指派" };
     const link = this.taskLink(runId, task, args);
     const gate = reviewFor(this.store, workerId);
-    if ((gate || args.assignmentId !== undefined) && args.assignmentId !== task.assignment_id) {
-      return { ok: false, error: "指派编号缺失或已过期，请核对 nex task，禁止用新编号补交旧报告" };
+    const priorResult = task.assignment_status === "reported" ? this.decryptJson<StoredTaskResult>(task.result) : undefined;
+    const reportGuard = this.a2a.guardTeamReport({
+      runId,
+      workerId,
+      workerName: String(worker.name),
+      task,
+      assignmentId: args.assignmentId,
+      expectedVersion: args.expectedVersion,
+      outcome,
+      verdict: args.verdict,
+      hasReviewGate: Boolean(gate),
+      priorResult,
+    });
+    if (reportGuard.action === "reject") {
+      return { ok: false, error: reportGuard.message, data: { code: reportGuard.code } };
     }
-    if (task.assignment_status === "reported") {
+    if (reportGuard.action === "idempotent") {
       return { ok: true, text: "本次指派已经汇报过，无需重复提交。请停下等待主会话安排。", data: { ...link, idempotent: true } };
-    }
-    if (task.assignment_status !== "running" && task.assignment_status !== "starting") {
-      return { ok: false, error: `当前指派状态为 ${String(task.assignment_status)}，无法提交汇报` };
     }
 
     if (gate) {
@@ -5634,11 +5879,26 @@ export class CliAgentTeamScheduler {
           WHEN delivery_request_id LIKE 'team-steer:%' AND (status='queued' OR hold_reason='uncertain') THEN status
           ELSE 'read' END WHERE run_id=? AND recipient=? AND status IN ('pending','queued','held')`, ts, runId, `worker:${workerId}`);
         if (outcome === "failed" && workerId === gate.reviewer) {
+          this.a2a.recordTeamTaskTransition({
+            taskId,
+            kind: "failed",
+            toStatus: "failed",
+            assignmentId: reportGuard.assignmentId,
+            idempotencyKey: `report:${reportGuard.assignmentId}:failed`,
+            ...(rawBlocker ? { reason: rawBlocker } : {}),
+          });
           mailId = this.reviewerErrorTx(gate, rawBlocker || summary, String(task.assignment_id));
           return;
         }
         if (outcome === "succeeded") {
           if (workerId === gate.implementer) {
+            this.a2a.recordTeamTaskTransition({
+              taskId,
+              kind: "review_requested",
+              toStatus: "review_requested",
+              assignmentId: reportGuard.assignmentId,
+              idempotencyKey: `report:${reportGuard.assignmentId}:review_requested`,
+            });
             if (gate.pending_phase) {
               this.closeDecisionTx(gate);
               // The lead stopped the reserved reviewer before the work was ready.
@@ -5651,6 +5911,14 @@ export class CliAgentTeamScheduler {
             return;
           }
           if (storedResult.verdict === "fail") {
+            this.a2a.recordTeamTaskTransition({
+              taskId,
+              kind: "delivered",
+              toStatus: "delivered",
+              assignmentId: reportGuard.assignmentId,
+              idempotencyKey: `report:${reportGuard.assignmentId}:review_fail`,
+              reason: summary,
+            });
             if (Number(gate.round) >= Number(gate.max_rounds)) {
               mailId = this.requestDecisionTx(gate, "fail", summary, String(task.assignment_id), findingList(findings));
             } else {
@@ -5659,6 +5927,13 @@ export class CliAgentTeamScheduler {
             return;
           }
           if (storedResult.verdict !== "pass") throw new CliOpError("invalid", "缺少审查通过结论");
+          this.a2a.recordTeamTaskTransition({
+            taskId,
+            kind: "delivered",
+            toStatus: "delivered",
+            assignmentId: reportGuard.assignmentId,
+            idempotencyKey: `report:${reportGuard.assignmentId}:delivered`,
+          });
           if (gate.implementer_inputs) {
             this.store.run("UPDATE cli_team_reviews SET action='recheck', stalled_at=NULL, updated_at=? WHERE reviewer=?", ts, workerId);
             return;
@@ -5695,6 +5970,41 @@ export class CliAgentTeamScheduler {
         },
       });
       if (!gate || outcome === "failed") readyDownstream = this.applyWorkerSettledTx(runId, String(worker.name), outcome);
+      if (outcome === "failed") {
+        this.a2a.recordTeamTaskTransition({
+          taskId,
+          kind: "failed",
+          toStatus: "failed",
+          assignmentId: reportGuard.assignmentId,
+          idempotencyKey: `report:${reportGuard.assignmentId}:failed`,
+          ...(rawBlocker ? { reason: rawBlocker } : {}),
+        });
+      } else if (gate && workerId === gate.implementer) {
+        this.a2a.recordTeamTaskTransition({
+          taskId,
+          kind: "review_requested",
+          toStatus: "review_requested",
+          assignmentId: reportGuard.assignmentId,
+          idempotencyKey: `report:${reportGuard.assignmentId}:review_requested`,
+        });
+      } else if (gate && workerId === gate.reviewer && storedResult.verdict === "fail") {
+        this.a2a.recordTeamTaskTransition({
+          taskId,
+          kind: "delivered",
+          toStatus: "delivered",
+          assignmentId: reportGuard.assignmentId,
+          idempotencyKey: `report:${reportGuard.assignmentId}:review_fail`,
+          reason: summary,
+        });
+      } else if (!gate) {
+        this.a2a.recordTeamTaskTransition({
+          taskId,
+          kind: "delivered",
+          toStatus: "delivered",
+          assignmentId: reportGuard.assignmentId,
+          idempotencyKey: `report:${reportGuard.assignmentId}:delivered`,
+        });
+      }
     });
 
     this.clearNudge(workerId);
@@ -5726,6 +6036,22 @@ export class CliAgentTeamScheduler {
     if (!isRunLive(String(run.status) as CliTeamRunStatus)) return { ok: false, error: "当前协作已结束" };
     const runId = String(run.id);
     const workerId = String(worker.id);
+    const freshWorker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId) ?? worker;
+    if (freshWorker.review_replaced_by) return { ok: false, error: "审查工人已被替换" };
+    if (freshWorker.status === "stopped") return { ok: false, error: "当前工人已停止，请勿继续上报阻塞" };
+    const task = this.workerTask(runId, workerId);
+    const link = this.taskLink(runId, task, args);
+    const guard = this.a2a.guardTeamWorkerAction({
+      command: "escalate",
+      workerId,
+      workerName: String(worker.name),
+      task,
+      assignmentId: args.assignmentId,
+      hasReviewGate: Boolean(reviewFor(this.store, workerId)),
+    });
+    if (guard.action === "reject") {
+      return { ok: false, error: guard.message, data: { code: guard.code } };
+    }
     const body = asStr(args.body ?? args.text, 32_000).trim();
     if (!body) return { ok: false, error: "缺少升级说明：`nex escalate --file <路径>` 或 `--text`" };
     const rawBrief = asStr(args.brief ?? args.summary, 2000).trim() || undefined;
@@ -5757,6 +6083,7 @@ export class CliAgentTeamScheduler {
       body,
       payload: {
         cardKind: "escalation",
+        assignmentId: guard.assignmentId,
         actorEngine: String(worker.engine),
         actorLabel: String(worker.name),
         sourceSessionKey: worker.session_key ? String(worker.session_key) : undefined,
@@ -5769,29 +6096,55 @@ export class CliAgentTeamScheduler {
         ...(callRequestId ? { callRequestId } : {}),
       },
     });
-    this.store.audit("team.escalate", "cli_team_worker", workerId, { actor: `team:${runId}:${String(worker.name)}`, mailId });
+    this.store.audit("team.escalate", "cli_team_worker", workerId, {
+      actor: `team:${runId}:${String(worker.name)}`,
+      mailId,
+      assignmentId: guard.assignmentId,
+    });
     this.notifyRun(runId);
     this.scheduleDeliveryScan();
     return {
       ok: true,
       text: "已向主会话上报阻塞。请停下等待主会话处理。",
-      data: { mailId },
+      data: { ...link, mailId, assignmentId: guard.assignmentId },
     };
   }
 
   private cmdNote(identity: { worker: Row; run: Row }, args: Record<string, unknown>, callRequestId?: string): TeamCallResult {
     const { worker, run } = identity;
+    if (!isRunLive(String(run.status) as CliTeamRunStatus)) {
+      return { ok: false, error: "当前协作已结束" };
+    }
+    const runId = String(run.id);
+    const workerId = String(worker.id);
+    const freshWorker = this.store.get("SELECT * FROM cli_team_workers WHERE id=?", workerId) ?? worker;
+    if (freshWorker.review_replaced_by) return { ok: false, error: "审查工人已被替换" };
+    if (freshWorker.status === "stopped") return { ok: false, error: "当前工人已停止，无法记录进度" };
+    const task = this.workerTask(runId, workerId);
+    const link = this.taskLink(runId, task, args);
+    const guard = this.a2a.guardTeamWorkerAction({
+      command: "note",
+      workerId,
+      workerName: String(worker.name),
+      task,
+      assignmentId: args.assignmentId,
+      hasReviewGate: Boolean(reviewFor(this.store, workerId)),
+    });
+    if (guard.action === "reject") {
+      return { ok: false, error: guard.message, data: { code: guard.code } };
+    }
     const text = asStr(args.text ?? args.body, 2000).trim();
     if (!text) return { ok: false, error: "缺少进度内容：`nex note --text <进度>`" };
     const ts = this.clock();
     this.store.run("UPDATE cli_team_workers SET progress_note=?,progress_at=?,updated_at=? WHERE id=?",
       this.store.encrypt(text), ts, ts, worker.id);
     this.store.audit("team.note", "cli_team_worker", String(worker.id), {
-      actor: `team:${String(run.id)}:${String(worker.name)}`,
+      actor: `team:${runId}:${String(worker.name)}`,
+      assignmentId: guard.assignmentId,
       length: text.length,
       ...(callRequestId ? { callRequestId } : {}),
     });
-    return { ok: true, text: "已记录进度（不会打扰主会话）。" };
+    return { ok: true, text: "已记录进度（不会打扰主会话）。", data: { ...link, assignmentId: guard.assignmentId } };
   }
 
   // ---------------------------------------------------------------------------
@@ -6368,7 +6721,7 @@ export class CliAgentTeamScheduler {
                 `UPDATE cli_team_mail
                  SET status=CASE WHEN status='read' THEN 'read' ELSE 'delivered' END,
                      hold_reason=NULL, outbox_id=?, delivered_at=COALESCE(delivered_at, ?)
-                 WHERE id=? AND (status='queued' OR (status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')))`,
+                 WHERE id=? AND (status='queued' OR (status='read' AND (hold_reason IS NULL OR hold_reason='uncertain')))` ,
                 submitted.messageId,
                 deliveredAt,
                 idItem,
@@ -6949,7 +7302,7 @@ export class CliAgentTeamScheduler {
           ...(taskBrief.brief ? { brief: taskBrief.brief } : {}),
         };
         const fullBody = prependTeamSenderHeader([
-          workerRules(workerRow?.permissions === "readonly", REVIEW_ROLE_RE.test(String(payload.role ?? ""))),
+          workerRules(workerRow?.permissions === "readonly", REVIEW_ROLE_RE.test(String(payload.role ?? "")), typeof payload.assignmentId === "string" ? payload.assignmentId : undefined),
           "",
           `任务：${taskTitle}`,
           payload.cwd ? `目录：${String(payload.cwd)}` : "",
@@ -7073,7 +7426,7 @@ export class CliAgentTeamScheduler {
         : isLead && type === "report"
           ? this.leadReportFooter(runId, workerId, footerWorkerName, cardKind === "review")
           : !isLead && type === "message"
-            ? workerFollowupFooter(workerRow?.permissions === "readonly")
+            ? workerFollowupFooter(workerRow?.permissions === "readonly", typeof payload.assignmentId === "string" ? payload.assignmentId : undefined)
             : "";
       const bodyWithDetails = leadExtra.length ? `${body}\n\n${leadExtra.join("\n")}` : body;
       const fullText = buildTeamEnvelope(cardMeta, `[NexAgent team] From ${senderLabel} · ${type} · ${String(first.subject)}\n\n${bodyWithDetails}${footer}`);
@@ -7929,6 +8282,7 @@ export class CliAgentTeamScheduler {
             body: spec,
             payload: {
               cardKind: "task",
+              assignmentId: dispatchId,
               taskTitle: String(row.task_title),
               assignee: workerName,
               workerName,
@@ -8057,6 +8411,12 @@ export class CliAgentTeamScheduler {
     if (nudgedTurn === null) {
       if (this.hub.automationPaused()) return;
       // First silent turn: send one fixed nudge
+      const nudgeTask = this.store.get("SELECT rounds FROM cli_team_tasks WHERE id=?", String(dispatch.task_id));
+      const nudgeBody = gate
+        ? `${WORKER_NUDGE_LINE}\n${assignmentHint(gate, workerId, dispatchId)}`
+        : Number(nudgeTask?.rounds ?? 1) > 1
+          ? `${WORKER_NUDGE_LINE}\n当前指派编号 ${dispatchId}，请带 --assignment ${dispatchId} 汇报或提问（MCP 传 assignmentId）。`
+          : WORKER_NUDGE_LINE;
       this.store.transaction(() => {
         this.store.run("UPDATE cli_team_dispatches SET nudged_turn=?, updated_at=? WHERE id=?", turn, this.clock(), dispatchId);
         this.enqueueMail({
@@ -8065,8 +8425,8 @@ export class CliAgentTeamScheduler {
           recipient: `worker:${workerId}`,
           type: "notice",
           subject: "请汇报任务结果",
-          body: gate ? `${WORKER_NUDGE_LINE}\n${assignmentHint(gate, workerId, dispatchId)}` : WORKER_NUDGE_LINE,
-          payload: { cardKind: "nudge", workerName: String(worker.name) },
+          body: nudgeBody,
+          payload: { cardKind: "nudge", assignmentId: dispatchId, workerName: String(worker.name) },
         });
       });
       this.scheduleDeliveryScan();
@@ -8683,8 +9043,15 @@ export class CliAgentTeamScheduler {
     this.stoppedTimers.delete(workerId);
   }
 
-  private reopenWorkerFollowUp(runId: string, workerId: string, taskId: string, ts: number, spec: FollowUpSpec): void {
-    const dispatchId = id();
+  private reopenWorkerFollowUp(
+    runId: string,
+    workerId: string,
+    taskId: string,
+    ts: number,
+    spec: FollowUpSpec,
+    assignmentIdOverride?: string,
+  ): string {
+    const dispatchId = assignmentIdOverride ?? id();
     this.store.run("UPDATE cli_team_workers SET status='active', progress_note=NULL, progress_at=NULL, updated_at=? WHERE id=?", ts, workerId);
     this.store.run("UPDATE cli_team_tasks SET status='running', rounds=rounds+1, updated_at=? WHERE id=?", ts, taskId);
     this.store.insert("cli_team_dispatches", {
@@ -8703,6 +9070,19 @@ export class CliAgentTeamScheduler {
       settled_at: null,
     });
     this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
+    const currentEnv = mapTeamAssignmentToA2AEnvelope(this.store, taskId);
+    if (!isTerminalA2ATaskStatus(currentEnv.status) && canTransitionA2ATaskStatus(currentEnv.status, "in_progress")) {
+      this.a2a.recordTeamTaskTransition({
+        taskId,
+        kind: "accepted",
+        scope: "intake",
+        toStatus: "in_progress",
+        assignmentId: dispatchId,
+        idempotencyKey: `reopen:${dispatchId}`,
+        bumpVersion: true,
+      });
+    }
+    return dispatchId;
   }
 
   private withdrawTeamOutboxEntries(sessionKey: string): void {
@@ -8873,7 +9253,18 @@ export class CliAgentTeamScheduler {
       ...(parsed?.effort ? { effort: parsed.effort } : worker.effort ? { effort: String(worker.effort) } : {}),
       ...(typeof parsed?.goal === "string" && parsed.goal.trim() ? { goal: parsed.goal.trim() } : {}),
       ...(typeof parsed?.brief === "string" && parsed.brief.trim() ? { brief: parsed.brief.trim() } : {}),
+      ...(typeof parsed?.callRequestId === "string" && parsed.callRequestId.trim() ? { callRequestId: parsed.callRequestId.trim() } : {}),
+      ...(parsed?.a2a && typeof parsed.a2a === "object" ? { a2a: parsed.a2a as A2ATaskLaunchMeta } : {}),
     };
+  }
+
+  /** Transfers task control or execution to another lead or execution agent with unified A2A validation. */
+  handoffTask(request: unknown): A2AHandoffResult {
+    const result = this.a2a.handoff(request);
+    if (result.envelope.runId) {
+      this.notifyRun(result.envelope.runId);
+    }
+    return result;
   }
 
   private parseJson<T>(raw: unknown): T | null {

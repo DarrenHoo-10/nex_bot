@@ -296,13 +296,7 @@ impl PgWrite {
             cipher,
             facts,
         };
-        let mut result = if !c.worker.is_null()
-            && matches!(cmd, "ask" | "escalate" | "note")
-            && !self.team_gate(s(&c.worker, "id")).await?.is_null()
-            && self.team_task(s(&c.worker, "id")).await?["assignment_status"] != "running"
-        {
-            fail("该指派已结束")
-        } else if let Some(error) = deny(cmd, !c.worker.is_null(), call.native) {
+        let mut result = if let Some(error) = deny(cmd, !c.worker.is_null(), call.native) {
             fail(error)
         } else {
             match cmd {

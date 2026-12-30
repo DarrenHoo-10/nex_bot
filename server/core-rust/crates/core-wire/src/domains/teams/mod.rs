@@ -1,4 +1,5 @@
 //! Device team frames. Only the authenticated DCP link supplies a device ID.
+pub use crate::a2a as task_a2a;
 use serde::Deserialize;
 use serde_json::{Value, json};
 

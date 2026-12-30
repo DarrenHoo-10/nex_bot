@@ -1090,8 +1090,15 @@ impl PgWrite {
                             && task["assignment_status"] == "reported"
                             && self.team_member(worker).await?["status"] == "active"
                         {
-                            self.team_follow_up(cipher, &task, worker, s(op, "text"), now)
-                                .await?;
+                            self.team_follow_up_with_id(
+                                cipher,
+                                &task,
+                                worker,
+                                s(op, "text"),
+                                now,
+                                op["nextAssignmentId"].as_str(),
+                            )
+                            .await?;
                         }
                     }
                     let msg = if op["idle"] == true {
@@ -1106,7 +1113,7 @@ impl PgWrite {
                     };
                     success(
                         msg,
-                        json!({"runId":run,"taskId":op["taskId"],"mailId":op["mailId"],"worker":name,"followUp":follow,"mode":"steer","delivered":true}),
+                        json!({"runId":run,"taskId":op["taskId"],"assignmentId":op["payload"]["assignmentId"],"mailId":op["mailId"],"worker":name,"followUp":follow,"mode":"steer","delivered":true}),
                     )
                 } else {
                     reply.clone()
@@ -1230,7 +1237,7 @@ impl PgWrite {
                 now
             );
             let spec = cipher.decrypt(s(&row, "spec"))?;
-            self.team_mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":spec.as_str(),"payload":{"cardKind":"task","goal":op["goal"],"brief":op["brief"],"taskTitle":op["title"],"role":op["args"]["team"]["role"],"baseRef":reply["baseRef"],"baseBranch":op["args"]["worktree"]["baseBranch"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
+            self.team_mail(cipher,run,json!({"type":"task","subject":op["title"],"sender":"lead","recipient":format!("worker:{worker}"),"body":spec.as_str(),"payload":{"cardKind":"task","assignmentId":dispatch,"goal":op["goal"],"brief":op["brief"],"taskTitle":op["title"],"role":op["args"]["team"]["role"],"baseRef":reply["baseRef"],"baseBranch":op["args"]["worktree"]["baseBranch"],"workerName":name,"targetSessionKey":key,"cwd":cwd}}),now).await?;
             let mut data = op["data"].clone();
             data["sessionKey"] = key.into();
             data["cwd"] = cwd.into();

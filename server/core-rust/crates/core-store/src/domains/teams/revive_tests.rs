@@ -234,7 +234,7 @@ case!(self_op_respects_stop, |tx, c| {
             c
         )
         .await?["ok"],
-        true
+        false
     );
     assert_eq!(status(tx).await?["worker"], "stopped");
 });
@@ -462,4 +462,159 @@ case!(asking_marks_the_open_turn_and_cancels_its_nudge, |tx, c| {
         );
         assert_eq!(state, json!([turn, null]));
     }
+});
+
+case!(ordinary_followup_preserves_spec_and_isolates_assignment_mails, |tx, c| {
+    let orig_spec = c.encrypt("original readonly spec")?;
+    let stale_body = c.encrypt("stale body")?;
+    let missing_body = c.encrypt("missing assign body")?;
+    exec!(
+        tx,
+        "UPDATE app.cli_team_workers SET status='active' WHERE wid=app.current_wid() AND id='w'"
+    );
+    exec!(
+        tx,
+        "UPDATE app.cli_team_tasks SET status='reported', spec=$1 WHERE wid=app.current_wid() AND id='t'",
+        orig_spec
+    );
+    exec!(
+        tx,
+        "UPDATE app.cli_team_dispatches SET status='reported',settled_at=5 WHERE wid=app.current_wid() AND id='a'"
+    );
+    let sent = tx
+        .team_call(
+            &command(LEAD, "send", json!({"worker":"worker","text":"round 2 followup"})),
+            &facts(LEAD, "idle"),
+            c,
+        )
+        .await?;
+    assert_eq!(sent["ok"], true, "{sent}");
+    let assign2 = sent["data"]["assignmentId"].as_str().unwrap_or_default().to_owned();
+    assert!(!assign2.is_empty());
+    assert_ne!(assign2, "a");
+
+    // Seed stale round-1 and missing-assignmentId unread mails; `nex task` must neither inject nor consume them.
+    exec!(
+        tx,
+        "INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,payload_json,status,created_at)
+         VALUES(app.current_wid(),'stale-a','r',90,'lead','worker:w','message','stale',$1,'{\"assignmentId\":\"a\"}','pending',9),
+               (app.current_wid(),'missing-a','r',91,'lead','worker:w','message','missing',$2,'{\"cardKind\":\"followup\"}','pending',10)",
+        stale_body,
+        missing_body
+    );
+
+    let details = tx
+        .team_call(&command(KEY, "task", json!({})), &facts(KEY, "running"), c)
+        .await?;
+    assert_eq!(details["ok"], true, "{details}");
+    assert_eq!(details["data"]["assignmentId"], assign2);
+    assert_eq!(details["data"]["spec"], "original readonly spec");
+    assert_eq!(details["data"]["followUp"], "round 2 followup");
+    let body_text = details["text"].as_str().unwrap_or_default();
+    assert!(body_text.contains("## 任务说明\noriginal readonly spec"));
+    assert!(body_text.contains("## 本轮跟进要求\nround 2 followup"));
+    assert!(body_text.contains(&format!("--assignment {assign2}")));
+    assert!(!body_text.contains("stale body"));
+    assert!(!body_text.contains("missing assign body"));
+
+    let unconsumed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM app.cli_team_mail WHERE wid=app.current_wid() AND id IN ('stale-a','missing-a') AND read_at IS NULL",
+    )
+    .fetch_one(tx.connection())
+    .await
+    .map_err(db_error)?;
+    assert_eq!(unconsumed, 2);
+
+    // Round 2 ask/escalate/note all require matching assignmentId; missing/stale note must not mutate progress_note.
+    assert_eq!(
+        tx.team_call(&command(KEY, "ask", json!({"text":"no assign"})), &facts(KEY, "running"), c).await?["ok"],
+        false
+    );
+    assert_eq!(
+        tx.team_call(&command(KEY, "note", json!({"text":"no assign note"})), &facts(KEY, "running"), c).await?["ok"],
+        false
+    );
+    assert_eq!(
+        tx.team_call(&command(KEY, "note", json!({"assignmentId":"a","text":"stale note"})), &facts(KEY, "running"), c).await?["ok"],
+        false
+    );
+    assert!(one!(tx, "SELECT to_jsonb(progress_note) FROM app.cli_team_workers WHERE wid=app.current_wid() AND id='w'").is_null());
+    assert_eq!(
+        tx.team_call(&command(KEY, "escalate", json!({"assignmentId":"a","body":"stale"})), &facts(KEY, "running"), c).await?["ok"],
+        false
+    );
+    assert_eq!(
+        tx.team_call(&command(KEY, "note", json!({"assignmentId":assign2,"text":"r2 note"})), &facts(KEY, "running"), c).await?["ok"],
+        true
+    );
+    assert_eq!(
+        tx.team_call(&command(KEY, "note", json!({"assignmentId":"a","text":"overwrite"})), &facts(KEY, "running"), c).await?["ok"],
+        false
+    );
+    let saved_note_enc = one!(tx, "SELECT to_jsonb(progress_note) FROM app.cli_team_workers WHERE wid=app.current_wid() AND id='w'");
+    assert_eq!(c.decrypt(saved_note_enc.as_str().unwrap_or_default())?.as_str(), "r2 note");
+    assert_eq!(
+        tx.team_call(&command(KEY, "ask", json!({"assignmentId":assign2,"text":"ok"})), &facts(KEY, "running"), c).await?["ok"],
+        true
+    );
+    assert_eq!(
+        tx.team_call(&command(KEY, "report", json!({"outcome":"succeeded","assignmentId":assign2,"brief":"r2"})), &facts(KEY, "idle"), c).await?["ok"],
+        true
+    );
+    assert_eq!(
+        tx.team_call(&command(KEY, "ask", json!({"assignmentId":assign2,"text":"late"})), &facts(KEY, "idle"), c).await?["ok"],
+        false
+    );
+    assert_eq!(
+        tx.team_call(&command(KEY, "escalate", json!({"assignmentId":assign2,"body":"late"})), &facts(KEY, "idle"), c).await?["ok"],
+        false
+    );
+    assert_eq!(
+        tx.team_call(&command(KEY, "note", json!({"assignmentId":assign2,"text":"late"})), &facts(KEY, "idle"), c).await?["ok"],
+        false
+    );
+});
+case!(duplicate_report_compares_outcome_and_verdict, |tx, c| {
+    exec!(tx, "UPDATE app.cli_team_workers SET status='active' WHERE wid=app.current_wid() AND id='w'");
+    exec!(tx, "UPDATE app.cli_team_tasks SET status='running' WHERE wid=app.current_wid() AND id='t'");
+    exec!(tx, "UPDATE app.cli_team_dispatches SET status='running', settled_at=NULL WHERE wid=app.current_wid() AND id='a'");
+
+    let first = tx.team_call(&command(KEY, "report", json!({"outcome":"succeeded","body":"done"})), &facts(KEY, "idle"), c).await?;
+    assert_eq!(first["ok"], true, "{first}");
+
+    let same = tx.team_call(&command(KEY, "report", json!({"outcome":"succeeded","body":"retry same"})), &facts(KEY, "idle"), c).await?;
+    assert_eq!(same["ok"], true, "{same}");
+    assert_eq!(same["data"]["idempotent"], true);
+
+    let diff_outcome = tx.team_call(&command(KEY, "report", json!({"outcome":"failed","body":"flip failed"})), &facts(KEY, "idle"), c).await?;
+    assert_eq!(diff_outcome["ok"], false, "{diff_outcome}");
+    assert_eq!(diff_outcome["data"]["code"], "idempotency_conflict");
+
+    // Gated reviewer assignment: identical verdict replay succeeds idempotently; differing/missing verdict conflicts.
+    exec!(tx, "UPDATE app.cli_team_workers SET session_key='dev:pi:impl', cwd='/src' WHERE wid=app.current_wid() AND id='review'");
+    exec!(tx, "UPDATE app.cli_team_tasks SET status='running', result=NULL WHERE wid=app.current_wid() AND id='t'");
+    exec!(tx, "UPDATE app.cli_team_dispatches SET status='running', settled_at=NULL, review_result=NULL WHERE wid=app.current_wid() AND id='a'");
+    gate(tx, "review", "reviewing", None).await?;
+    let mut f = facts(KEY, "idle");
+    f.sessions.insert("dev:pi:impl".into(), json!({"state":"idle","online":true,"synced":true,"turn":1}));
+    let findings = json!([{"file":"src/a.rs","issue":"bug","severity":"P1"}]);
+
+    let r1 = tx.team_call(&command(KEY, "report", json!({"outcome":"succeeded","assignmentId":"a","verdict":"fail","findings":findings,"body":"found bug"})), &f, c).await?;
+    assert_eq!(r1["ok"], true, "{r1}");
+
+    let r_same = tx.team_call(&command(KEY, "report", json!({"outcome":"succeeded","assignmentId":"a","verdict":"fail","findings":findings,"body":"retry same"})), &f, c).await?;
+    assert_eq!(r_same["ok"], true, "{r_same}");
+    assert_eq!(r_same["data"]["idempotent"], true);
+
+    let r_diff_verdict = tx.team_call(&command(KEY, "report", json!({"outcome":"succeeded","assignmentId":"a","verdict":"pass","body":"flip pass"})), &f, c).await?;
+    assert_eq!(r_diff_verdict["ok"], false, "{r_diff_verdict}");
+    assert_eq!(r_diff_verdict["data"]["code"], "idempotency_conflict");
+
+    let r_missing_verdict = tx.team_call(&command(KEY, "report", json!({"outcome":"succeeded","assignmentId":"a","body":"missing verdict"})), &f, c).await?;
+    assert_eq!(r_missing_verdict["ok"], false, "{r_missing_verdict}");
+    assert_eq!(r_missing_verdict["data"]["code"], "idempotency_conflict");
+
+    let r_diff_outcome = tx.team_call(&command(KEY, "report", json!({"outcome":"failed","assignmentId":"a","body":"flip failed"})), &f, c).await?;
+    assert_eq!(r_diff_outcome["ok"], false, "{r_diff_outcome}");
+    assert_eq!(r_diff_outcome["data"]["code"], "idempotency_conflict");
 });

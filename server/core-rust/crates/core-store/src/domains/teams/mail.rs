@@ -132,8 +132,11 @@ impl PgWrite {
         if c.run.is_null() {
             return Ok(success("没有新消息。", json!({"messages":[]})));
         }
+        let mut worker_assign = String::new();
+        let worker_readonly = !c.worker.is_null() && c.worker["permissions"] == "readonly";
         if !c.worker.is_null() {
-            let g = self.team_gate(s(&c.worker, "id")).await?;
+            let worker_id = s(&c.worker, "id");
+            let g = self.team_gate(worker_id).await?;
             if !g.is_null()
                 && (!g["action"].is_null()
                     || c.run["status"] != "active"
@@ -142,9 +145,26 @@ impl PgWrite {
             {
                 return Ok(fail("当前没有可执行的审查指派"));
             }
+            let active_task = self.team_task(worker_id).await?;
+            worker_assign = s(&active_task, "assignment_id").trim().to_owned();
         }
         self.team_restore_mail(run, Some(&recipient(c))).await?;
-        for m in self.team_unread(c).await?.into_iter().take(50) {
+        let unread = self.team_unread(c).await?;
+        let filtered: Vec<V> = if c.worker.is_null() {
+            unread.into_iter().take(50).collect()
+        } else if worker_assign.is_empty() {
+            vec![]
+        } else {
+            unread
+                .into_iter()
+                .filter(|m| {
+                    let payload = parse(m, "payload_json");
+                    payload["assignmentId"].as_str().map(str::trim) == Some(worker_assign.as_str())
+                })
+                .take(50)
+                .collect()
+        };
+        for m in filtered {
             let mid = s(&m, "id");
             let sender = s(&m, "label");
             let ty = s(&m, "type");
@@ -166,6 +186,16 @@ impl PgWrite {
                 text.push_str(&format!(
                     "\n回复方式：`nex reply {mid} --text \"<你的答复>\"`"
                 ))
+            } else if !c.worker.is_null() && ty == "message" {
+                let msg_assign = payload["assignmentId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(&worker_assign);
+                text.push_str(&format!(
+                    "\n{}",
+                    help::worker_followup_footer(worker_readonly, msg_assign)
+                ));
             }
             items.push(json!({"id":mid,"seq":m["seq"],"sender":sender,"type":ty,"subject":title,"body":body.as_str(),"payload":payload,"createdAt":m["created_at"]}))
         }
@@ -202,28 +232,63 @@ impl PgWrite {
         {
             return Ok(fail("目前没有可执行的审查流程指派，请结束本轮等待。"));
         }
+        let assign = s(&task, "assignment_id").trim().to_owned();
+        if assign.is_empty() {
+            return Ok(fail("当前没有有效指派，请勿继续执行"));
+        }
         self.team_restore_mail(run, Some(&recipient(c))).await?;
-        let initial = one!(
+        let task_mails = rows!(
             self,
-            "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND type='task' ORDER BY seq DESC LIMIT 1",
+            "SELECT to_jsonb(m) FROM app.cli_team_mail m WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND type='task' ORDER BY seq DESC",
             run,
             recipient(c)
         );
-        if matches!(
-            s(&initial, "hold_reason"),
-            "cancelled" | "denied" | "withdrawn"
-        ) {
+        let initial = task_mails
+            .iter()
+            .find(|m| {
+                parse(m, "payload_json")["assignmentId"]
+                    .as_str()
+                    .map(str::trim)
+                    == Some(assign.as_str())
+            })
+            .or_else(|| {
+                (task["rounds"].as_i64().unwrap_or(1) == 1)
+                    .then(|| {
+                        task_mails
+                            .iter()
+                            .find(|m| parse(m, "payload_json")["assignmentId"].is_null())
+                    })
+                    .flatten()
+            });
+        if initial.is_some_and(|m| {
+            matches!(s(m, "hold_reason"), "cancelled" | "denied" | "withdrawn")
+        }) {
             return Ok(fail("当前任务已取消，请勿执行。"));
         }
-        let mut spec = c.cipher.decrypt(s(&task, "spec"))?.to_string();
-        if !gate.is_null()
-            && let Some(enc) = task["followup_spec"].as_str()
-        {
-            let follow: V = c.cipher.decrypt_json(enc)?;
-            spec = s(&follow, "body").into()
-        }
+        let original_spec = c.cipher.decrypt(s(&task, "spec"))?.to_string();
+        let follow_body = task["followup_spec"]
+            .as_str()
+            .map(|enc| c.cipher.decrypt_json::<V>(enc))
+            .transpose()?
+            .and_then(|v| {
+                v["body"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let spec = if !gate.is_null() {
+            follow_body.clone().unwrap_or_else(|| original_spec.clone())
+        } else {
+            original_spec
+        };
+        let follow_section = if gate.is_null() { follow_body } else { None };
         let mut followups = vec![];
         for m in self.team_unread(c).await? {
+            let payload = parse(&m, "payload_json");
+            if payload["assignmentId"].as_str().map(str::trim) != Some(assign.as_str()) {
+                continue;
+            }
             self.team_consume(c, &m).await?;
             if m["type"] != "task" {
                 followups.push(format!(
@@ -235,7 +300,7 @@ impl PgWrite {
             }
         }
         let mut data = compact(
-            json!({"runId":run,"taskId":task["id"],"worker":w["name"],"role":w["role"],"title":task["title"],"cwd":w["cwd"],"baseRef":w["base_ref"],"spec":spec,"followups":followups}),
+            json!({"runId":run,"taskId":task["id"],"assignmentId":assign,"worker":w["name"],"role":w["role"],"title":task["title"],"cwd":w["cwd"],"baseRef":w["base_ref"],"spec":spec,"followUp":follow_section,"followups":followups}),
         );
         let role = s(w, "role");
         let read_only = w["permissions"] == "readonly";
@@ -243,36 +308,38 @@ impl PgWrite {
             || ["审查", "评审", "验收", "复核"]
                 .iter()
                 .any(|k| role.contains(k));
-        let mut text = help::worker_rules(read_only, review);
+        let mut text = help::worker_rules(read_only, review, Some(&assign));
         text.push_str(&format!("\n\n# 当前任务：{}", s(&task, "title")));
         if !role.is_empty() {
             text.push_str(&format!("\n角色：{role}"))
         }
         text.push_str(&format!(
-            "\n工人代号：{}\n工作目录：{}",
+            "\n工人代号：{}\n指派编号（assignmentId）：{}\n工作目录：{}",
             s(w, "name"),
+            assign,
             s(w, "cwd")
         ));
         if let Some(base) = w["base_ref"].as_str() {
             text.push_str(&format!("\n基线提交（base_ref）：{base}"))
         }
         text.push_str(&format!("\n\n## 任务说明\n{spec}\n"));
+        if let Some(ref follow) = follow_section {
+            text.push_str(&format!("\n## 本轮跟进要求\n{follow}\n"));
+        }
         if !followups.is_empty() {
             text.push_str(&format!("\n## 主控补充消息\n{}\n", followups.join("\n")))
         }
         if !gate.is_null() {
-            let assign = s(&task, "assignment_id");
-            data["assignmentId"] = assign.into();
             data["phase"] = gate["phase"].clone();
             data["reviewRound"] = gate["round"].clone();
             data["reviewRounds"] = gate["max_rounds"].clone();
-            text.push_str(&format!("本次指派编号 {assign}。仅用这个编号汇报：nex report --assignment {assign} --outcome succeeded --brief \"<简报>\"（MCP nex_report 传 assignmentId）。\n"));
+            text.push_str(&format!("本次指派编号 {assign}。汇报、提问与升级均使用这个编号：nex report --assignment {assign} --outcome succeeded --brief \"<简报>\"（MCP nex_report 传 assignmentId）；提问或升级阻塞用 nex ask --assignment {assign} --text \"...\" / nex escalate --assignment {assign} --file <路径>。\n"));
             text.push_str(if gate["reviewer"]==worker{"完成审查必须加 --verdict pass（无问题）或 --verdict fail（必须用 --findings 附 JSON 数组，逐项给出 file、issue、severity，可含 line）。无法审查用 --outcome failed。"}else{"汇报前停止全部写入和后台写入任务。无法完成用 --outcome failed。"});
             text.push_str("\n汇报后立即结束本轮。")
         } else if read_only {
-            text.push_str("\n完成后请用 `nex_report` 提交 outcome、brief 和 body，可附 findings。遇到阻塞用 `nex_escalate`，然后结束本轮。")
+            text.push_str(&format!("\n当前指派编号 {assign}。完成后请用 `nex_report`（传入 `assignmentId: \"{assign}\"`）提交 outcome、brief 和 body，可附 findings；提问或遇到阻塞用 `nex_ask` / `nex_escalate`（均传入 `assignmentId: \"{assign}\"`），然后结束本轮。"))
         } else {
-            text.push_str("\n完成后请运行 `nex report --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate`），然后结束本轮。")
+            text.push_str(&format!("\n当前指派编号 {assign}。完成后请运行 `nex report --assignment {assign} --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>`（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`；提问用 `nex ask --assignment {assign} --text \"...\"`；遇到无法解决的阻塞用 `--outcome failed` 或 `nex escalate --assignment {assign} --file <路径>`），然后结束本轮。"))
         }
         Ok(success(text, data))
     }
@@ -282,6 +349,47 @@ impl PgWrite {
         let run = c.run_id();
         if !matches!(s(&c.run, "status"), "active" | "paused") {
             return Ok(fail("当前协作已结束"));
+        }
+        if c.call.command == "ask" && c.run["status"] == "paused" {
+            return Ok(fail("协作已暂停，等待用户恢复"));
+        }
+        if !c.worker["review_replaced_by"].is_null() {
+            return Ok(fail("审查工人已被替换"));
+        }
+        if c.worker["status"] == "stopped" {
+            return Ok(fail("当前工人已停止，请勿继续操作"));
+        }
+        let t = self.team_task(worker).await?;
+        let assign = s(&t, "assignment_id").trim().to_owned();
+        if t.is_null() || assign.is_empty() {
+            return Ok(fail("没有找到进行中的指派"));
+        }
+        if matches!(s(&t, "status"), "cancelled" | "blocked") {
+            return Ok(fail("当前任务已取消或阻塞，请勿继续操作"));
+        }
+        if t["assignment_status"] != "running" {
+            return Ok(fail("该指派已结束"));
+        }
+        let gate = self.team_gate(worker).await?;
+        let launch_json = parse(&t, "launch_json");
+        let handoff_count = launch_json["a2a"]["handoffCount"].as_i64().unwrap_or(0);
+        let has_superseded = launch_json["a2a"]["supersededAssignments"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty());
+        let explicit_required =
+            !gate.is_null() || t["rounds"].as_i64().unwrap_or(1) > 1 || handoff_count > 0 || has_superseded;
+        if let Some(raw_assign) = a.get("assignmentId") {
+            let req_assign = raw_assign.as_str().map(str::trim).unwrap_or("");
+            let superseded = launch_json["a2a"]["supersededAssignments"]
+                .as_array()
+                .is_some_and(|items| {
+                    items.iter().any(|v| v.as_str().map(str::trim) == Some(req_assign))
+                });
+            if req_assign.is_empty() || superseded || req_assign != assign.as_str() {
+                return Ok(fail("指派编号缺失或已过期，请核对 nex task，禁止用旧编号提交操作"));
+            }
+        } else if explicit_required {
+            return Ok(fail("指派编号缺失或已过期，请核对 nex task，禁止用旧编号提交操作"));
         }
         let (ty, subject, answer) = match c.call.command.as_str() {
             "note" => {
@@ -296,12 +404,12 @@ impl PgWrite {
                     c.cipher.encrypt(&text)?,
                     c.now
                 );
-                return Ok(json!({"ok":true,"text":"已记录进度（不会打扰主会话）。"}));
+                return Ok(success(
+                    "已记录进度（不会打扰主会话）。",
+                    json!({"assignmentId":assign}),
+                ));
             }
             "ask" => {
-                if c.run["status"] == "paused" {
-                    return Ok(fail("协作已暂停，等待用户恢复"));
-                }
                 if body(a).is_empty() {
                     return Ok(fail("缺少提问内容：`nex ask --text <问题>`"));
                 }
@@ -336,9 +444,8 @@ impl PgWrite {
         if ty == "question" && !options.is_empty() {
             content.push_str(&format!("\n\n可选项：{}", options.join(" / ")))
         }
-        let t = self.team_task(worker).await?;
-        let mid=self.team_mail(c.cipher,run,json!({"sender":recipient(c),"recipient":"lead","type":ty,"subject":format!("{subject} · {}",s(&c.worker,"title")),"body":content,"payload":compact(json!({"workerName":c.worker["name"],"role":c.worker["role"],"brief":a["brief"],"sourceSessionKey":c.key,"actorEngine":c.worker["engine"],"assignmentId":t["assignment_id"],"options":strings(&a["options"],10),"callRequestId":c.request,"blocker":a["blocker"],"needsHelp":a["needsHelp"]}))}),c.now).await?;
-        Ok(success(answer, json!({"mailId":mid})))
+        let mid=self.team_mail(c.cipher,run,json!({"sender":recipient(c),"recipient":"lead","type":ty,"subject":format!("{subject} · {}",s(&c.worker,"title")),"body":content,"payload":compact(json!({"workerName":c.worker["name"],"role":c.worker["role"],"brief":a["brief"],"sourceSessionKey":c.key,"actorEngine":c.worker["engine"],"assignmentId":assign,"options":strings(&a["options"],10),"callRequestId":c.request,"blocker":a["blocker"],"needsHelp":a["needsHelp"]}))}),c.now).await?;
+        Ok(success(answer, json!({"mailId":mid,"assignmentId":assign})))
     }
     pub(super) async fn team_lead_message(&mut self, c: &Command<'_>) -> Result<V> {
         let a = c.args();
@@ -438,20 +545,35 @@ impl PgWrite {
             return Ok(fail(format!("工人 {name} 尚未启动完成，无法发送消息")));
         }
         let task = self.team_task(worker).await?;
+        let gate = self.team_gate(worker).await?;
         let follow = task["assignment_status"] == "reported"
             || !reply
                 && failed
                 && !task.is_null()
                 && (task["assignment_id"].is_null()
                     || matches!(s(&task, "assignment_status"), "failed" | "stopped"));
+        let assign_id = s(&task, "assignment_id").trim().to_owned();
         let q = parse(&question, "payload_json");
-        if reply
-            && !q["assignmentId"].is_null()
-            && (q["assignmentId"] != task["assignment_id"] || follow)
+        if reply {
+            let q_assign = q["assignmentId"].as_str().map(str::trim);
+            let can_answer_failed = gate.is_null() && failed && task["assignment_status"] == "failed";
+            if assign_id.is_empty()
+                || (task["assignment_status"] != "running" && !can_answer_failed)
+                || ((q_assign.is_some()
+                    || !gate.is_null()
+                    || task["rounds"].as_i64().unwrap_or(1) > 1)
+                    && q_assign != Some(assign_id.as_str()))
+            {
+                return Ok(fail("该问题的指派已结束"));
+            }
+        } else if task.is_null()
+            || (!follow
+                && (assign_id.is_empty()
+                    || !matches!(s(&task, "assignment_status"), "running" | "starting")))
         {
-            return Ok(fail("该问题的指派已结束"));
+            return Ok(fail("当前工人没有有效的活跃指派，请重新派活后再发消息"));
         }
-        if follow && !self.team_gate(worker).await?.is_null() {
+        if follow && !gate.is_null() {
             return Ok(fail(
                 "该工人由审查流程调度，不能手动开启新一轮。待裁决时请用 nex decide。",
             ));
@@ -497,15 +619,16 @@ impl PgWrite {
                 c.now
             );
         }
+        let bound_assign = if follow { id() } else { assign_id.clone() };
         if follow && !steer {
-            self.team_follow_up(c.cipher, &task, worker, &text, c.now)
+            self.team_follow_up_with_id(c.cipher, &task, worker, &text, c.now, Some(&bound_assign))
                 .await?;
         }
-        let mid=self.team_mail(c.cipher,run,json!({"sender":"lead","recipient":to,"type":if reply{"answer"}else{"message"},"replyTo":question["id"],"subject":format!("{} · {}",if reply{"答复"}else if follow{"跟进要求"}else{"补充说明"},s(&task,"title")),"body":text,"mode":mode,"reviveAt":(steer && failed).then(||w["updated_at"].clone()),"receipt":steer.then(||c.receipt()),"follow":follow,"previous":task["assignment_id"],"taskId":task["id"],"idle":c.facts.sessions.get(s(&w,"session_key")).is_some_and(|v|v["state"]=="idle"),"payload":compact(json!({"deliveryMode":mode,"callRequestId":c.request,"workerName":name,"role":w["role"],"taskTitle":task["title"],"steerActivityAt":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["lastActivityAt"])),"previousEnd":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["turnDeviceEndedAt"]))}))}),c.now).await?;
+        let mid=self.team_mail(c.cipher,run,json!({"sender":"lead","recipient":to,"type":if reply{"answer"}else{"message"},"replyTo":question["id"],"subject":format!("{} · {}",if reply{"答复"}else if follow{"跟进要求"}else{"补充说明"},s(&task,"title")),"body":text,"mode":mode,"reviveAt":(steer && failed).then(||w["updated_at"].clone()),"receipt":steer.then(||c.receipt()),"follow":follow,"previous":task["assignment_id"],"nextAssignmentId":(follow && steer).then_some(bound_assign.as_str()),"taskId":task["id"],"idle":c.facts.sessions.get(s(&w,"session_key")).is_some_and(|v|v["state"]=="idle"),"payload":compact(json!({"assignmentId":&bound_assign,"deliveryMode":mode,"callRequestId":c.request,"workerName":name,"role":w["role"],"taskTitle":task["title"],"steerActivityAt":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["lastActivityAt"])),"previousEnd":steer.then(||c.facts.sessions.get(s(&w,"session_key")).map(|session|&session["turnDeviceEndedAt"]))}))}),c.now).await?;
         if reply {
             return Ok(success(
                 format!("已向 {name} 发送答复。请结束本轮等待对方继续工作并汇报。"),
-                json!({"mailId":mid,"worker":name}),
+                json!({"mailId":mid,"worker":name,"assignmentId":bound_assign}),
             ));
         }
         if steer {
@@ -516,7 +639,7 @@ impl PgWrite {
                 "已把{}交给 {name}，NexBot 会在对方空闲时投递，投递失败会通知你。请结束本轮等待对方汇报，不要轮询。",
                 if follow { "跟进任务" } else { "消息" }
             ),
-            json!({"runId":run,"taskId":task["id"],"mailId":mid,"worker":name,"followUp":follow,"mode":mode,"queued":count+1,"queueLimit":10}),
+            json!({"runId":run,"taskId":task["id"],"assignmentId":bound_assign,"mailId":mid,"worker":name,"followUp":follow,"mode":mode,"queued":count+1,"queueLimit":10}),
         ))
     }
     pub(super) async fn team_follow_up(
@@ -527,10 +650,22 @@ impl PgWrite {
         text: &str,
         now: i64,
     ) -> Result<String> {
+        self.team_follow_up_with_id(cipher, task, w, text, now, None)
+            .await
+    }
+    pub(super) async fn team_follow_up_with_id(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        task: &V,
+        w: &str,
+        text: &str,
+        now: i64,
+        assignment_override: Option<&str>,
+    ) -> Result<String> {
         self.team_can_assign(s(task, "run_id")).await?;
         let member = self.team_member(w).await?;
         self.team_can_use_key(s(&member, "session_key")).await?;
-        let assignment = id();
+        let assignment = assignment_override.map(str::to_owned).unwrap_or_else(id);
         exec!(
             self,
             "INSERT INTO app.cli_team_dispatches(wid,id,task_id,worker_id,status,followup_spec,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'running',$4,$5,$5)",

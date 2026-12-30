@@ -201,11 +201,22 @@ impl PgWrite {
         if !args["accountId"].is_null() {
             args["account"] = args["accountId"].clone();
         }
-        args["body"] = cipher.decrypt(s(&t, "spec"))?.to_string().into();
-        if let Some(enc) = t["followup_spec"].as_str() {
-            let f: V = cipher.decrypt_json(enc)?;
-            args["body"] = f["body"].clone()
-        }
+        let base_spec = cipher.decrypt(s(&t, "spec"))?.to_string();
+        args["body"] = if gate.is_null() {
+            if let Some(enc) = t["followup_spec"].as_str() {
+                let f: V = cipher.decrypt_json(enc)?;
+                let follow = s(&f, "body").trim();
+                if follow.is_empty() {
+                    base_spec.into()
+                } else {
+                    format!("{base_spec}\n\n## 本轮跟进要求\n{follow}").into()
+                }
+            } else {
+                base_spec.into()
+            }
+        } else {
+            base_spec.into()
+        };
         if !gate.is_null() {
             let critic = self.team_member(s(&gate, "reviewer")).await?;
             args["review"] = critic["engine"].clone();

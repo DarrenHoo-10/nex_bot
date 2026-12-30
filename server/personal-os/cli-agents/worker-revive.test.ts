@@ -283,8 +283,26 @@ describe("self-op revival", () => {
     const app = await fixture();
     seed(app, { workerStatus: "stopped" });
     const res = await teams(app).handleCall(DEV, WORKER_REF, "note", { text: "还在" });
-    expect(res.ok).toBe(true);
+    expect(res.ok).toBe(false);
     expect(workerStatus(app)).toBe("stopped");
+  });
+
+  it("note rejects finished runs, reported assignments, and mismatched assignmentId", async () => {
+    const finished = await fixture();
+    seed(finished, { runStatus: "finished", dispatchStatus: "running", workerStatus: "active" });
+    const finRes = await teams(finished).handleCall(DEV, WORKER_REF, "note", { text: "迟到备注" });
+    expect(finRes.ok).toBe(false);
+
+    const reported = await fixture();
+    seed(reported, { workerStatus: "active", dispatchStatus: "reported" });
+    const repRes = await teams(reported).handleCall(DEV, WORKER_REF, "note", { text: "汇报后备注", assignmentId: "d1" });
+    expect(repRes.ok).toBe(false);
+
+    const running = await fixture();
+    seed(running, { workerStatus: "active", dispatchStatus: "running" });
+    const mismatchRes = await teams(running).handleCall(DEV, WORKER_REF, "note", { text: "旧指派备注", assignmentId: "stale-d0" });
+    expect(mismatchRes.ok).toBe(false);
+    expect((await teams(running).handleCall(DEV, WORKER_REF, "note", { text: "有效备注", assignmentId: "d1" })).ok).toBe(true);
   });
 
   it("a self op on a finished run stays historical", async () => {

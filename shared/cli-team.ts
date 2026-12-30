@@ -386,10 +386,10 @@ export function visibleTeamWorkers<T extends Pick<CliTeamWorkerView, "status"> &
 const TEAM_HEADER_LINE_RE = /^\s*(?:\[NexAgent team\]\s+From\s+[^\n]+|\[来自协作 Team，不是用户本人\])(?:\r?\n)*/;
 const TEAM_WORKER_RULES_RE = /^\s*协作规则\s*[:：]\s*(?:\r?\n-\s[^\n]*)+(?:\r?\n)*/;
 const TEAM_POINTER_LINE_RE = /^\s*\[NexAgent\]\s+(?:The lead assigned you a task\.[\s\S]*|You have \d+ new team messages?\.[\s\S]*)$/;
-const TEAM_FOOTER_LINE_RE = /(?:\r?\n)+(?:如需跟进请运行|如果修改请运行|主控提示（|答复方式：|完成后请(?:再次)?运行|全部完成后运行)[^\n]*\s*$/;
+const TEAM_FOOTER_LINE_RE = /(?:\r?\n)+(?:当前指派编号\s+[^\n]*|如需跟进请运行|如果修改请运行|主控提示（|答复方式：|完成后请(?:再次)?(?:运行|用)|全部完成后运行)[^\n]*\s*$/;
 const REVIEW_STOP_HEADING_RE = /^(?:#{1,6}\s*|\*\*)?(?:验证范围|测试范围|测试情况|测试结果|复现环境|环境说明|验证记录|检查范围|详细过程|详细日志|verification(?:\s+scope)?|test(?:ing)?(?:\s+scope|\s+plan)?|environment)\b/i;
 const REPORT_STOP_HEADING_RE = /^(?:#{1,6}\s*|\*\*)?(?:验证范围|详细日志|完整输出|修改细节|verification(?:\s+scope)?|detailed\s+logs?|raw\s+output)\b/i;
-const TASK_META_LINE_RE = /^(?:任务|目录|工作目录|基线提交(?:（[^）]*）)?|工人代号|角色)\s*[:：]\s*[^\n]*$/;
+const TASK_META_LINE_RE = /^(?:任务|目录|工作目录|基线提交(?:（[^）]*）)?|工人代号|角色|指派编号(?:（[^）]*）)?)\s*[:：]\s*[^\n]*$/;
 const TASK_SPEC_HEADING_RE = /^#{1,6}\s*(?:当前任务\s*[:：].*|任务说明|任务详情)\s*$/;
 const TASK_GOAL_LINE_RE = /^(?:[-*•]\s*|\d+[.)、]\s*)?(?:\*\*)?(?:任务目标|目标|目的|goal|objective)\s*[:：]\s*(.+)$/i;
 const TASK_GOAL_HEADING_RE = /^#{1,6}\s*(?:任务目标|目标|目的|goal|objective)\b/i;
@@ -1081,7 +1081,7 @@ export function parsePureNexCommand(command: unknown): ParsedPureNexCommand | nu
       } else if (["run-title", "review", "review-model", "review-effort", "review-rounds", "assignment", "verdict"].includes(name)) {
         if (scopedFlags.has(name)) return null;
         scopedFlags.add(name);
-        const allowed = name === "assignment" ? ["report", "decide"] : name === "verdict" ? ["report"]
+        const allowed = name === "assignment" ? ["report", "decide", "ask", "escalate", "note"] : name === "verdict" ? ["report"]
           : name === "review-rounds" || name === "run-title" ? ["start"] : ["start", "decide"];
         if (!allowed.includes(sub)) return null;
         const value = eq > 2 ? tok.slice(eq + 1) : tokens[++i];

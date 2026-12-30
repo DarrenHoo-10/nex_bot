@@ -1,4 +1,5 @@
 //! Versioned protocol types. These are data, never authorization.
+pub mod a2a;
 pub mod content;
 pub mod cut_probe;
 pub mod domains;

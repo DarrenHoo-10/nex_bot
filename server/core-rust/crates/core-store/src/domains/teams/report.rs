@@ -50,12 +50,28 @@ impl PgWrite {
         }
         let task = self.team_task(worker).await?;
         let gate = self.team_gate(worker).await?;
-        let assign = s(&task, "assignment_id");
+        let assign = s(&task, "assignment_id").trim();
         let task_id = s(&task, "id");
         if assign.is_empty() {
             return Ok(fail("没有找到待汇报的指派"));
         }
-        if (!gate.is_null() || a.get("assignmentId").is_some()) && a["assignmentId"] != assign
+        let launch_json = parse(&task, "launch_json");
+        let handoff_count = launch_json["a2a"]["handoffCount"].as_i64().unwrap_or(0);
+        let has_superseded = launch_json["a2a"]["supersededAssignments"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty());
+        let req_assign = a.get("assignmentId").and_then(V::as_str).map(str::trim);
+        let assign_superseded = req_assign.is_some_and(|id| {
+            launch_json["a2a"]["supersededAssignments"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|v| v.as_str().map(str::trim) == Some(id)))
+        });
+        if (!gate.is_null()
+            || task["rounds"].as_i64().unwrap_or(1) > 1
+            || handoff_count > 0
+            || has_superseded
+            || a.get("assignmentId").is_some())
+            && (assign_superseded || req_assign != Some(assign))
             || a.get("round").is_some_and(|n| *n != gate["round"])
         {
             return Ok(fail(
@@ -63,10 +79,64 @@ impl PgWrite {
             ));
         }
         if task["assignment_status"] == "reported" {
-            return Ok(success(
-                "本次指派已经汇报过，无需重复提交。请停下等待主会话安排。",
-                json!({"runId":run,"taskId":task_id,"idempotent":true}),
-            ));
+            let encrypted_result = task["result"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let fallback_review_result = if encrypted_result.is_none() && !gate.is_null() {
+                one!(
+                    self,
+                    "SELECT to_jsonb(review_result) FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND id=$1",
+                    assign
+                )
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+            } else {
+                None
+            };
+            let prior = if let Some(enc) = encrypted_result.or(fallback_review_result) {
+                Some(c.cipher.decrypt_json::<V>(&enc)?)
+            } else {
+                None
+            };
+            let prior_outcome = prior
+                .as_ref()
+                .and_then(|v| v["outcome"].as_str())
+                .map(|v| v.trim().to_lowercase())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    matches!(s(&task, "status"), "succeeded" | "failed")
+                        .then(|| s(&task, "status").to_owned())
+                });
+            let prior_verdict = prior
+                .as_ref()
+                .and_then(|v| v["verdict"].as_str())
+                .map(|v| v.trim().to_lowercase())
+                .filter(|v| !v.is_empty());
+            let req_verdict = a.get("verdict").filter(|v| !v.is_null()).map(|v| {
+                v.as_str()
+                    .map(|raw| raw.trim().to_lowercase())
+                    .filter(|raw| !raw.is_empty())
+                    .unwrap_or_else(|| "__invalid__".into())
+            });
+            let same_outcome = prior_outcome.as_deref().is_none_or(|po| po == outcome);
+            let same_verdict = if prior.is_some() {
+                req_verdict == prior_verdict
+            } else {
+                true
+            };
+            if same_outcome && same_verdict {
+                return Ok(success(
+                    "本次指派已经汇报过，无需重复提交。请停下等待主会话安排。",
+                    json!({"runId":run,"taskId":task_id,"idempotent":true}),
+                ));
+            }
+            return Ok(json!({
+                "ok": false,
+                "error": "该指派已提交过不同结论的汇报，不能以新结果覆盖已结算记录",
+                "data": { "code": "idempotency_conflict" },
+            }));
         }
         if !matches!(s(&task, "assignment_status"), "running" | "starting") {
             return Ok(fail(format!(

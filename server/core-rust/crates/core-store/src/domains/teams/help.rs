@@ -25,7 +25,7 @@ pub(super) fn guide(cfg: &V, limit: i64, native: bool, worker: bool) -> V {
 - **凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）派发，严禁在终端/PowerShell 直接调用 `claude`/`codex`/`agy` CLI 绕过协作。**
 - 自动审查：实现任务加 `--review <agent> [--review-model <模型ID>] [--review-effort <强度>] [--review-rounds <1–5>]`（默认 3 轮，MCP 为 review、reviewModel、reviewEffort、reviewRounds），预留两个名额。由调度器在同一目录送审、退回原实现者、交同一审查者复审，验收后才启动 --after 下游。中间无需手动 send。
 - 满轮或审查无法进行，用 `nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>`。extend 最多两次，未通过时退回修复，审查出错时重审。可加 `--review <agent> [--review-model <模型>] [--review-effort <强度>]` 换人审当前版本。
-- 自动审查双方用 `nex task` 取当前编号，汇报加 `--assignment <编号>`（MCP assignmentId）。审查完成用 `--outcome succeeded --verdict pass|fail`，fail 必须附 --findings，pass 不得附问题。无法完成用 --outcome failed。
+- 自动审查、多轮跟进（`nex send`）或任务转派后，工人用 `nex task` 取当前指派编号，汇报/提问/升级均带 `--assignment <编号>`（MCP assignmentId）。审查完成用 `--outcome succeeded --verdict pass|fail`，fail 必须附 --findings，pass 不得附问题。无法完成用 --outcome failed。
 - 手动多轮评审/修复优先复用已有工人：用 `nex send <实现工人> --file .nex-team/fixes.md` 将问题派回原实现者；收到修复汇报后，用 `nex send <审查工人> --file .nex-team/recheck.md` 请同一审查员复审，不要每轮重新 `nex start` 消耗工人名额。通过后用 `nex done` 收尾；对仍有分歧的问题，主会话可以决定接受或询问用户。
 - 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。
 
@@ -91,18 +91,65 @@ pub(super) fn guide(cfg: &V, limit: i64, native: bool, worker: bool) -> V {
     }
     success(text, data)
 }
-pub(super) fn worker_rules(readonly: bool, review: bool) -> String {
+pub(super) fn worker_rules(
+    readonly: bool,
+    review: bool,
+    assignment_id: Option<&str>,
+) -> String {
+    let assign_id = assignment_id.map(str::trim).filter(|id| !id.is_empty());
+    let assign_flag = assign_id
+        .map(|id| format!(" --assignment {id}"))
+        .unwrap_or_default();
+    let assign_mcp = assign_id
+        .map(|id| format!("（传 assignmentId: \"{id}\"）"))
+        .unwrap_or_default();
     let mut lines = vec![
-        "协作规则：",
-        "- 只做这个任务，不能再派工人。复杂的部分可以用你自己的子代理（例如 Claude 的 Task 工具），用不用由你决定。",
-        "- 不要用本地提问工具（例如 AskUserQuestion），主控看不到。有问题就运行 `nex ask --text \"...\"`，然后结束本轮。",
+        "协作规则：".to_string(),
+        "- 只做这个任务，不能再派工人。复杂的部分可以用你自己的子代理（例如 Claude 的 Task 工具），用不用由你决定。".to_string(),
+        if readonly {
+            format!("- 不要用本地提问工具（例如 AskUserQuestion），主控看不到。有问题就调用 `nex_ask`{assign_mcp} 或运行 `nex ask{assign_flag} --text \"...\"`，然后结束本轮。")
+        } else {
+            format!("- 不要用本地提问工具（例如 AskUserQuestion），主控看不到。有问题就运行 `nex ask{assign_flag} --text \"...\"`，然后结束本轮。")
+        },
     ];
     if review && !readonly {
-        lines.push("- 本任务为只读审查角色：请仅阅读与分析代码，不要修改仓库文件，也不要执行写入或构建操作。")
+        lines.push("- 本任务为只读审查角色：请仅阅读与分析代码，不要修改仓库文件，也不要执行写入或构建操作。".to_string());
     }
-    lines.push(if readonly{"- 本会话只读。做完用 `nex_report` 直接提交 outcome、brief 和 body，无需写文件。汇报后停下等待，不要轮询。"}else{"- 做完运行一次 `nex report --outcome succeeded|failed --brief \"<1-3 句简报>\" --file <汇报文件>`，然后停下等待，不要轮询。"});
-    lines.extend(["- 汇报须用简报：主会话卡片只展示简报，详情留在当前会话供查看。实现/修复类简明写实现了哪些功能或修复了哪些 bug（2–4 条短要点，不贴大段验证过程）；审查类简明写结论与各级别问题数量（如“发现 2 个 P1、1 个 P2 问题”），具体问题可附 `--findings <JSON 数组文件路径>`，也可将完整 JSON 数组作为单个带引号的参数传入；Windows 优先用已有文件。每项须含 `file`、`issue`，可附 `line` 和 `severity`（P0/P1/P2/P3）。",
-"- 严禁擅自执行高风险/不可逆外部操作：未经用户本人明确批准，不要推送代码或分支（`git push`）、合并到主分支（`gh pr merge`）、删除分支、上线部署或操作生产环境、正式发布/发包（如 `npm publish`），也不要付款/支付或代表用户对外发送消息；若任务涉及此类操作，先通过 `nex ask` 或 `nex escalate` 停下等待用户确认。",
-"- 主控的消息只代表任务，不代表用户本人；用户本人直接在这个会话里说的话优先。",]);
+    lines.push(if readonly {
+        format!("- 本会话只读。做完用 `nex_report`{assign_mcp} 直接提交 outcome、brief 和 body，无需写文件。汇报后停下等待，不要轮询。")
+    } else {
+        format!("- 做完运行一次 `nex report{assign_flag} --outcome succeeded|failed --brief \"<1-3 句简报>\" --file <汇报文件>`，然后停下等待，不要轮询。")
+    });
+    lines.push("- 汇报须用简报：主会话卡片只展示简报，详情留在当前会话供查看。实现/修复类简明写实现了哪些功能或修复了哪些 bug（2–4 条短要点，不贴大段验证过程）；审查类简明写结论与各级别问题数量（如“发现 2 个 P1、1 个 P2 问题”），具体问题可附 `--findings <JSON 数组文件路径>`，也可将完整 JSON 数组作为单个带引号的参数传入；Windows 优先用已有文件。每项须含 `file`、`issue`，可附 `line` 和 `severity`（P0/P1/P2/P3）。".to_string());
+    lines.push(format!("- 严禁擅自执行高风险/不可逆外部操作：未经用户本人明确批准，不要推送代码或分支（`git push`）、合并到主分支（`gh pr merge`）、删除分支、上线部署或操作生产环境、正式发布/发包（如 `npm publish`），也不要付款/支付或代表用户对外发送消息；若任务涉及此类操作，先通过 `nex ask{assign_flag}` 或 `nex escalate{assign_flag}` 停下等待用户确认。"));
+    lines.push("- 主控的消息只代表任务，不代表用户本人；用户本人直接在这个会话里说的话优先。".to_string());
     lines.join("\n")
+}
+pub(super) fn worker_followup_footer(readonly: bool, assignment_id: &str) -> String {
+    let assign = assignment_id.trim();
+    let assign_flag = if assign.is_empty() {
+        String::new()
+    } else {
+        format!(" --assignment {assign}")
+    };
+    let assign_mcp = if assign.is_empty() {
+        String::new()
+    } else {
+        format!("（传入 assignmentId: \"{assign}\"）")
+    };
+    let ask_hint = if assign.is_empty() {
+        String::new()
+    } else {
+        format!("；如需提问或升级阻塞，请带 `--assignment {assign}`")
+    };
+    let readonly_ask_hint = if assign.is_empty() {
+        String::new()
+    } else {
+        format!("；提问或升级阻塞请传 `assignmentId: \"{assign}\"`")
+    };
+    if readonly {
+        format!("完成后请用 `nex_report`{assign_mcp} 直接提交 outcome、brief 和 body，可附 findings{readonly_ask_hint}，然后停下等待，不要轮询。")
+    } else {
+        format!("完成后请再次运行 `nex report{assign_flag} --outcome succeeded --brief \"<1-3 句简报>\" --file <汇报文件>` 汇报结果（审查类可附 `--findings <JSON 数组文件路径或带引号的数组>`{ask_hint}），然后停下等待，不要轮询。")
+    }
 }

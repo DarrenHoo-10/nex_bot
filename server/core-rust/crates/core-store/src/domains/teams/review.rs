@@ -448,7 +448,7 @@ impl PgWrite {
                     turn
                 ) > 0
                 {
-                    self.team_mail(cipher,run,json!({"sender":"nex","recipient":format!("worker:{target}"),"type":"notice","subject":"等待汇报","body":"[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate."}),now).await?;
+                    self.team_mail(cipher,run,json!({"sender":"nex","recipient":format!("worker:{target}"),"type":"notice","subject":"等待汇报","body":"[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate.","payload":{"cardKind":"nudge","assignmentId":s(&task,"assignment_id")}}),now).await?;
                 }
             }
             return Ok(());
@@ -562,8 +562,8 @@ impl PgWrite {
                 .await?;
         } else {
             let t = if reviewing { &prior } else { &current };
-            self.team_follow_up(cipher, t, target, &text, now).await?;
-            self.team_mail(cipher,run,json!({"type":"task","sender":"lead","recipient":format!("worker:{target}"),"subject":t["title"],"body":text,"payload":{"cardKind":"task","cwd":author["cwd"]}}),now).await?;
+            let next_assign = self.team_follow_up(cipher, t, target, &text, now).await?;
+            self.team_mail(cipher,run,json!({"type":"task","sender":"lead","recipient":format!("worker:{target}"),"subject":t["title"],"body":text,"payload":{"cardKind":"task","assignmentId":next_assign,"cwd":author["cwd"]}}),now).await?;
         }
         Ok(())
     }

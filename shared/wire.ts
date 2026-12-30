@@ -782,3 +782,5 @@ export type ServerFrame =
   /** The config status object spread flat into the frame; its full typing
    * is the deferred client-model extraction (see j1-phase-bc-progress). */
   | ({ kind: "config" } & Record<string, unknown>);
+
+export * from "./a2a-task.ts";

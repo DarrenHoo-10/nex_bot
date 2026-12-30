@@ -57,7 +57,7 @@ export function terminal(gate: Row): boolean {
 
 export function assignmentHint(gate: Row, workerId: string, assignmentId: string): string {
   return [
-    `本次指派编号 ${assignmentId}。仅用这个编号汇报：nex report --assignment ${assignmentId} --outcome succeeded --brief "<简报>"（MCP nex_report 传 assignmentId）。`,
+    `本次指派编号 ${assignmentId}。汇报、提问与升级均使用这个编号：nex report --assignment ${assignmentId} --outcome succeeded --brief "<简报>"（MCP nex_report 传 assignmentId）；提问或升级阻塞用 nex ask --assignment ${assignmentId} --text "..." / nex escalate --assignment ${assignmentId} --file <路径>。`,
     gate.reviewer === workerId
       ? "完成审查必须加 --verdict pass（无问题）或 --verdict fail（必须用 --findings 附 JSON 数组，逐项给出 file、issue、severity，可含 line）。无法审查用 --outcome failed。"
       : "汇报前停止全部写入和后台写入任务。无法完成用 --outcome failed。",

@@ -119,3 +119,15 @@ export interface BotTeamRole {
 export const BOT_TEAM_ROLES_MAX = 6;
 export const BOT_TEAM_LEAD_ROLE = "把关";
 export const BOT_TEAM_ROLE_NAMES = [BOT_TEAM_LEAD_ROLE, "实现", "审查"] as const;
+
+export type {
+  A2AAgentRef,
+  A2AContextSummaryRef,
+  A2APermissionScope,
+  A2ATaskEnvelope,
+  A2ATaskEvent,
+  A2ATaskEventKind,
+  A2ATaskHandoffRequest,
+  A2ATaskStatus,
+  A2AWorkspaceRef,
+} from "./a2a-task.ts";

@@ -33,6 +33,7 @@ import { CORE_REQUEST_PREFIX, CliOpError, gitChanges, isDirectoryTrust, type Cli
 import { LEADING_BOT_SENDER_HEADER, prependBotSenderHeader } from "./sender-label.ts";
 import { askForShots, collectShots, mergeShots, noteShotsTask, openShotsDir, shotIds, shotsLine, shotsReminder, splitShots, storedShots } from "./dispatch-shots.ts";
 import { UNCLAIMED_TEAM_RUN } from "./team-links.ts";
+import { A2ATaskCoordinator } from "../a2a-tasks.ts";
 import { DISPATCH_DONE_WHEN_MAX, DISPATCH_TITLE_MAX, REVIEW_QUESTION_MAX, type ApproveVerdict } from "./tool-args.ts";
 
 /** How long after a turn end the cache gets to receive the closing text (as the supervisor waits). */
@@ -90,6 +91,7 @@ export interface BotLinksOptions {
   deliveryRetryMs?: number;
   approvalTimeoutMs?: number;
   clock?: () => number;
+  a2a?: A2ATaskCoordinator;
 }
 
 const WINDOWS_DRIVE = /^[A-Za-z]:[\\/]/;
@@ -361,6 +363,7 @@ export class BotLinks {
   private readonly deliveryRetryMs: number;
   private readonly approvalTimeoutMs: number;
   private readonly clock: () => number;
+  readonly a2a: A2ATaskCoordinator;
   private closed = false;
 
   constructor(
@@ -377,6 +380,7 @@ export class BotLinks {
     this.deliveryRetryMs = options.deliveryRetryMs ?? DELIVERY_RETRY_MS;
     this.approvalTimeoutMs = options.approvalTimeoutMs ?? BOT_APPROVAL_TIMEOUT_MS;
     this.clock = options.clock ?? now;
+    this.a2a = options.a2a ?? new A2ATaskCoordinator(this.store, this.clock);
     this.off = hub.onTurnEnd((event) => this.onTurn(event));
     this.offTeam = hub.onTeam((message) => this.onTeam(message));
     this.offList = hub.onList((delta) => this.onList(delta));
@@ -617,6 +621,14 @@ export class BotLinks {
       );
       if (!row || row.answer_pending) return null;
       this.store.run("UPDATE bot_cli_dispatches SET status='accepted',question=NULL,updated_at=? WHERE id=? AND status='needs_user'", this.clock(), dispatchId);
+      this.a2a.recordBotDispatchTransition({
+        dispatchId,
+        kind: "accepted",
+        scope: "completion",
+        toStatus: "accepted",
+        idempotencyKey: `dispatch:${dispatchId}:user_accept:${this.clock()}`,
+        fromStatusHint: "blocked",
+      });
       this.store.audit("agent.dispatch.accept", "bot", String(row.bot_id), { dispatchId, key: row.session_key });
       return row;
     });
@@ -654,6 +666,14 @@ export class BotLinks {
         this.clock(), row.id,
       ).changes;
       if (!changed) return null;
+      const preStatus = String(row.status);
+      this.a2a.recordBotDispatchTransition({
+        dispatchId: String(row.id),
+        kind: "cancelled",
+        toStatus: "cancelled",
+        idempotencyKey: `dispatch:${String(row.id)}:cancel:${this.clock()}`,
+        fromStatusHint: preStatus === "needs_user" ? "blocked" : preStatus === "reviewing" ? "review_requested" : "in_progress",
+      });
       this.store.audit("agent.dispatch.cancel", "bot", String(row.bot_id), { dispatchId: String(row.id), key: String(row.session_key) });
       return {
         id: String(row.id),
@@ -848,6 +868,16 @@ export class BotLinks {
       this.store.run("UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE session_key=? AND status='needs_user' AND id!=?", this.clock(), key, dispatchId);
       this.activeBotSessions.delete(key);
       const savedTitle = Array.from(title).slice(0, DISPATCH_TITLE_MAX).join("");
+      this.a2a.recordBotDispatchCreated({
+        dispatchId,
+        botId,
+        sessionKey: key,
+        parentTaskId: typeof call.task_id === "string" && call.task_id.trim() ? call.task_id.trim() : null,
+        title: savedTitle,
+        criteria,
+        conversationId: conversationId === null ? null : String(conversationId),
+        createdAt: Number(this.store.get("SELECT created_at FROM bot_cli_dispatches WHERE id=?", dispatchId)?.created_at ?? this.clock()),
+      });
       if (!group) this.hooks.publish(botId, `已派发到 NexAgent：${savedTitle}`, `cli-dispatch-start:${dispatchId}`);
       this.hooks.changed("dispatch");
       return { sent: true, key, dispatchId, ...(queued && { queued: true }) };
@@ -871,6 +901,15 @@ export class BotLinks {
         "UPDATE bot_cli_dispatches SET status='running',after_turn=?,base_turn=?,base_ended_at=?,prompt_hash=?,sent_at=?,question=NULL,updated_at=? WHERE id=?",
         base.afterTurn, base.baseTurn, base.baseEndedAt, hash, at, at, open.id,
       );
+      if (open.status === "needs_user") {
+        this.a2a.recordBotDispatchTransition({
+          dispatchId: String(open.id),
+          kind: "progress",
+          toStatus: "in_progress",
+          idempotencyKey: `dispatch:${String(open.id)}:answer:${at}`,
+          fromStatusHint: "blocked",
+        });
+      }
       noteShotsTask(this.store, String(open.id), call.task_id);
       return { touched: open, written: nextWritten };
     });
@@ -930,10 +969,25 @@ export class BotLinks {
       }
       if (row.bot_id !== botId) throw new Error(`这一单由 ${this.name(String(row.bot_id))} 派出，只有它能验收`);
       if (args.dispatchId !== undefined && args.dispatchId !== row.id) throw new Error("派活已变更，请重新确认 dispatchId");
+      if (args.expectedVersion !== undefined) {
+        const currentEnv = this.a2a.resolveEnvelope(`dispatch:${String(row.id)}`);
+        if (typeof args.expectedVersion !== "number" || !Number.isSafeInteger(args.expectedVersion) || args.expectedVersion !== currentEnv.version) {
+          throw new Error(`派活版本已变更（当前 v${currentEnv.version}），请重新确认`);
+        }
+      }
       const dispatchId = String(row.id), at = this.clock();
       if (verdict === "cancelled") {
         const changed = this.store.run(`UPDATE bot_cli_dispatches SET status='cancelled',updated_at=? WHERE id=? AND status IN ${ACTIVE}`, at, dispatchId).changes;
         if (!changed) throw new Error("该会话没有进行中的派活");
+        const preStatus = String(row.status);
+        this.a2a.recordBotDispatchTransition({
+          dispatchId,
+          kind: "cancelled",
+          toStatus: "cancelled",
+          idempotencyKey: `dispatch:${dispatchId}:review_cancel:${at}`,
+          ...(text ? { reason: text } : {}),
+          fromStatusHint: preStatus === "needs_user" ? "blocked" : preStatus === "reviewing" ? "review_requested" : "in_progress",
+        });
         return { kind: "cancelled" as const, dispatchId };
       }
       if (row.status === "running") throw new Error("这一单还在进行中，等这一轮结果回来后再验收");
@@ -941,18 +995,35 @@ export class BotLinks {
       if (verdict === "accepted") {
         const changed = this.store.run("UPDATE bot_cli_dispatches SET status='accepted',updated_at=? WHERE id=? AND status='reviewing'", at, dispatchId).changes;
         if (!changed) throw new Error("该会话没有待验收的派活");
+        this.a2a.recordBotDispatchTransition({
+          dispatchId,
+          kind: "accepted",
+          scope: "completion",
+          toStatus: "accepted",
+          idempotencyKey: `dispatch:${dispatchId}:review_accept:${at}`,
+          fromStatusHint: "review_requested",
+        });
         return { kind: "accepted" as const, dispatchId };
       }
       if (verdict === "rework") {
         const folder = openShotsDir(row), body = folder ? askForShots(text, shotsReminder(folder)) : text;
         noteShotsTask(this.store, dispatchId, taskId);
-        return { ...this.prepareRework(row, body), text: body };
+        const preparedRework = this.prepareRework(row, body);
+        return { ...preparedRework, text: body, reworkAt: at };
       }
       const question = cut(text, REVIEW_QUESTION_MAX);
       const options = args.options === undefined ? null : JSON.stringify(askOptions(args.options));
       const changed = this.store.run(`UPDATE bot_cli_dispatches SET status='needs_user',question=?,question_id=?,options_json=?,
         answered_id=NULL,answer_ref=NULL,updated_at=? WHERE id=? AND status='reviewing'`, question, id(), options, at, dispatchId).changes;
       if (!changed) throw new Error("该会话没有待验收的派活");
+      this.a2a.recordBotDispatchTransition({
+        dispatchId,
+        kind: "blocked",
+        toStatus: "blocked",
+        idempotencyKey: `dispatch:${dispatchId}:needs_user:${at}`,
+        reason: question,
+        fromStatusHint: "review_requested",
+      });
       return { kind: "needs_user" as const, dispatchId, row, question };
     });
 
@@ -975,6 +1046,15 @@ export class BotLinks {
         this.hooks.changed("dispatch");
         throw error;
       }
+      this.a2a.recordBotDispatchTransition({
+        dispatchId: prepared.dispatchId,
+        kind: "accepted",
+        scope: "intake",
+        toStatus: "in_progress",
+        idempotencyKey: `dispatch:${prepared.dispatchId}:rework:${prepared.reworkAt}`,
+        ...(text ? { reason: text } : {}),
+        bumpVersion: true,
+      });
       this.hooks.changed("dispatch");
       return { reviewed: true, key, dispatchId: prepared.dispatchId, status: "running", reworks: Number(prepared.row.rework_count) + 1 };
     }
@@ -1691,6 +1771,14 @@ export class BotLinks {
       question, id(), this.clock(), row.id, row.sent_at,
     ).changes;
     if (!changed) return;
+    this.a2a.recordBotDispatchTransition({
+      dispatchId: String(row.id),
+      kind: "blocked",
+      toStatus: "blocked",
+      idempotencyKey: `dispatch:${String(row.id)}:recovery_blocked:${String(row.sent_at)}`,
+      reason: question,
+      fromStatusHint: "in_progress",
+    });
     this.clearTimer(String(row.id));
     if (!row.group_id) this.hooks.publish(String(row.bot_id), `需要你决定（${row.title}）：${question}`, `cli-dispatch-recovery:${row.id}:${row.sent_at}`);
     this.hooks.changed("dispatch");
@@ -1766,6 +1854,14 @@ export class BotLinks {
       turn ?? null, text, text, this.clock(), this.clock(), row.id, row.after_turn, row.sent_at,
     ).changes;
     if (!changed) return;
+    this.a2a.recordBotDispatchTransition({
+      dispatchId: String(row.id),
+      kind: "review_requested",
+      toStatus: "review_requested",
+      idempotencyKey: `dispatch:${String(row.id)}:fail_review:${String(row.sent_at)}`,
+      reason: text,
+      fromStatusHint: "in_progress",
+    });
     this.clearTimer(String(row.id));
     this.hooks.changed("dispatch");
     this.drain();
@@ -1924,7 +2020,16 @@ export class BotLinks {
       for (const picture of shotIds(shots)) this.store.run("UPDATE cli_agent_images SET published=1 WHERE id=?", picture);
       // Advance the prompt and turn baseline before committing. A concurrent drain must never
       // see a reviewing row when the worker is about to receive automatic rework.
-      if (!rework) return { kind: "review" as const };
+      if (!rework) {
+        this.a2a.recordBotDispatchTransition({
+          dispatchId,
+          kind: "review_requested",
+          toStatus: "review_requested",
+          idempotencyKey: `dispatch:${dispatchId}:review_req:${String(row.sent_at)}`,
+          fromStatusHint: "in_progress",
+        });
+        return { kind: "review" as const };
+      }
       const body = folder ? askForShots(rework, shotsReminder(folder)) : rework;
       return { ...this.prepareRework({ ...row, status: "reviewing" }, body), text: body };
     });
