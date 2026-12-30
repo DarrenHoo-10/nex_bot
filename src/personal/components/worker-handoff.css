@@ -191,6 +191,9 @@
 }
 
 .handoff-brief-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   margin: 0;
   padding: 0 12px 12px;
   max-height: 200px;
@@ -200,6 +203,28 @@
   font-size: 12.5px;
   line-height: 1.6;
   color: var(--muted-foreground);
+}
+
+.handoff-brief-section {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.handoff-brief-heading {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--foreground);
+}
+
+.handoff-brief-text {
+  margin: 0;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

@@ -39,6 +39,35 @@ export interface WorkerHandoffDialogProps {
 
 const UNCERTAIN_STATUSES = new Set([0, 408, 502, 504]);
 
+interface BriefSection {
+  heading?: string;
+  body: string;
+}
+
+function parseBriefSections(raw: string): BriefSection[] {
+  const text = raw.trim();
+  if (!text) return [];
+  const sections: BriefSection[] = [];
+  let heading: string | undefined;
+  let lines: string[] = [];
+  const flush = () => {
+    const body = lines.join("\n").trim();
+    if (heading || body) sections.push({ ...(heading ? { heading } : {}), body });
+    lines = [];
+  };
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^##\s+(.+?)\s*$/.exec(line);
+    if (match) {
+      flush();
+      heading = match[1];
+    } else {
+      lines.push(line);
+    }
+  }
+  flush();
+  return sections;
+}
+
 function isDarkDocument(): boolean {
   if (typeof document === "undefined") return false;
   if (document.documentElement.dataset.dark === "1") return true;
@@ -249,7 +278,18 @@ export function WorkerHandoffDialog({
                 ) : null}
                 <ChevronDown size={15} className="handoff-brief-chevron" aria-hidden="true" />
               </summary>
-              <pre className="handoff-brief-body">{preview?.brief?.trim() || "暂无交接摘要"}</pre>
+              <div className="handoff-brief-body">
+                {(() => {
+                  const sections = parseBriefSections(preview?.brief ?? "");
+                  if (!sections.length) return <div className="handoff-brief-text">暂无交接摘要</div>;
+                  return sections.map((section, idx) => (
+                    <div className="handoff-brief-section" key={`${section.heading ?? "body"}:${idx}`}>
+                      {section.heading ? <h4 className="handoff-brief-heading">{section.heading}</h4> : null}
+                      {section.body ? <div className="handoff-brief-text">{section.body}</div> : null}
+                    </div>
+                  ));
+                })()}
+              </div>
             </details>
           </>
         )}

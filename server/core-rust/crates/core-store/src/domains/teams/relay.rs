@@ -261,12 +261,13 @@ impl<M: Send> PgTx<M> {
         let ids: Vec<&str> = list.iter().map(|d| s(d, "id")).collect();
         let mut history = History::default();
         let mut runs = HashSet::new();
-        for row in rows!(self,"SELECT coalesce(to_jsonb(w),'{}')||jsonb_build_object('owner',d.id,'linked',r.id,'live',r.status IN ('active','paused'),'lead_cwd',r.cwd,'link_round',link.value->'round','summary',CASE WHEN (link.value->>'round')=d.rework_count::text THEN r.summary END,'reviewer',g.reviewer,'implementer',g.implementer,'phase',g.phase,'round',g.round,'max',g.max_rounds,'decision',g.decision_id,'task_status',t.status,'task_title',t.title,'rounds',t.rounds,'result',t.result)
+        for row in rows!(self,"SELECT coalesce(to_jsonb(w),'{}')||jsonb_build_object('owner',d.id,'linked',r.id,'live',r.status IN ('active','paused'),'lead_cwd',r.cwd,'link_round',link.value->'round','summary',CASE WHEN (link.value->>'round')=d.rework_count::text THEN r.summary END,'reviewer',g.reviewer,'implementer',g.implementer,'phase',g.phase,'round',g.round,'max',g.max_rounds,'decision',g.decision_id,'task_status',t.status,'task_title',t.title,'rounds',t.rounds,'result',t.result,'handoff_status',h.status)
  FROM app.bot_cli_dispatches d CROSS JOIN LATERAL jsonb_array_elements(d.team_runs_json::jsonb) WITH ORDINALITY link(value,ord)
  JOIN app.cli_team_runs r ON (r.wid,r.id,r.lead_key)=(d.wid,link.value->>'id',d.session_key)
  LEFT JOIN app.cli_team_workers w ON (w.wid,w.run_id)=(r.wid,r.id)
  LEFT JOIN app.cli_team_reviews g ON (g.wid,g.run_id)=(w.wid,w.run_id) AND w.id IN (g.implementer,g.reviewer)
  LEFT JOIN LATERAL(SELECT t.status,t.title,t.rounds,t.result FROM app.cli_team_tasks t WHERE (t.wid,t.worker_id)=(w.wid,w.id) ORDER BY (t.status='running') DESC,t.legacy_seq DESC LIMIT 1)t ON true
+ LEFT JOIN LATERAL(SELECT h.status FROM app.cli_team_handoffs h WHERE (h.wid,h.new_worker_id)=(w.wid,w.id) ORDER BY h.created_at DESC LIMIT 1)h ON true
  WHERE d.wid=app.current_wid() AND d.id=ANY($1) ORDER BY d.id,link.ord,w.created_at,w.legacy_seq",&ids){
  runs.insert(s(&row,"linked").to_owned());
  history.workers.entry(s(&row,"owner").into()).or_default().push(row);
@@ -448,8 +449,16 @@ impl History {
             } else {
                 s(&result, "summary").to_owned()
             };
+            let handoff_activity: String;
             let task = if handoff_pending {
-                "接手中"
+                if w["handoff_status"] == "launching" {
+                    "正在启动"
+                } else if let Some(prev) = prev_worker {
+                    handoff_activity = format!("等 {} 停下后开始", views::label(s(prev, "engine")));
+                    handoff_activity.as_str()
+                } else {
+                    "正在启动"
+                }
             } else {
                 match s(&w, "phase") {
                     "fixing" if active => "按意见修改",

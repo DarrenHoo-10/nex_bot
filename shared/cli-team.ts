@@ -194,9 +194,40 @@ function parseStopReason(value: unknown): CliTeamStopReason | undefined {
   return { kind: row.kind as CliTeamStopKind, text: row.text, ...(typeof row.resetsAt === "number" ? { resetsAt: row.resetsAt } : {}) };
 }
 
-export function formatCliTeamStopReason(reason: CliTeamStopReason): string {
-  if (reason.kind === "quota" && reason.resetsAt && !reason.text.includes("恢复")) {
-    return `${reason.text} · 约 ${new Date(reason.resetsAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 恢复`;
+function localDateParts(at: number, timeZone?: string): { year: number; month: number; day: number; hour: string; minute: string } {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    ...(timeZone ? { timeZone } : {}),
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).formatToParts(new Date(at));
+  const val = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return {
+    year: Number(val("year")),
+    month: Number(val("month")),
+    day: Number(val("day")),
+    hour: val("hour").padStart(2, "0"),
+    minute: val("minute").padStart(2, "0"),
+  };
+}
+
+/** Formats a team stop reason for UI display. For `quota` with `resetsAt`, always formats
+ * in the viewer's local timezone (ignoring Core's reporting-zone wording in `reason.text`). */
+export function formatCliTeamStopReason(reason: CliTeamStopReason, now = Date.now(), timeZone?: string): string {
+  if (reason.kind === "quota" && typeof reason.resetsAt === "number" && Number.isFinite(reason.resetsAt)) {
+    if (reason.resetsAt <= now) return `${TEAM_STOP_TEXT.quota} · 应已恢复`;
+    const target = localDateParts(reason.resetsAt, timeZone);
+    const current = localDateParts(now, timeZone);
+    const dayDiff = Math.round(
+      (Date.UTC(target.year, target.month - 1, target.day) - Date.UTC(current.year, current.month - 1, current.day)) / 86_400_000,
+    );
+    const clock = `${target.hour}:${target.minute}`;
+    if (dayDiff <= 0) return `${TEAM_STOP_TEXT.quota} · 约 ${clock} 恢复`;
+    if (dayDiff === 1) return `${TEAM_STOP_TEXT.quota} · 约明天 ${clock} 恢复`;
+    return `${TEAM_STOP_TEXT.quota} · 约 ${target.month}月${target.day}日 ${clock} 恢复`;
   }
   return reason.text;
 }

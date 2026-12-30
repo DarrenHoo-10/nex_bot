@@ -124,8 +124,8 @@ export interface CliTeamHandoffResult {
   run?: CliTeamRunView | null;
 }
 
-export function formatTeamStopReason(stop?: CliTeamStopReason): string | null {
-  return stop ? formatCliTeamStopReason(stop) : null;
+export function formatTeamStopReason(stop?: CliTeamStopReason, now?: number, timeZone?: string): string | null {
+  return stop ? formatCliTeamStopReason(stop, now, timeZone) : null;
 }
 
 export function parseTeamHandoffPreview(value: unknown): CliTeamHandoffPreview | null {

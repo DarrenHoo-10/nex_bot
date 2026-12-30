@@ -120,10 +120,23 @@ const baseCollab = (overrides: Partial<BotCollaboration> = {}): BotCollaboration
   ...overrides,
 });
 
+const FUTURE_SAME_DAY_0312 = (() => {
+  const now = new Date();
+  const target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 3, 12, 0, 0);
+  if (target.getTime() > now.getTime()) return { now: now.getTime(), dt: target.getTime(), expected: "额度用完 · 约 03:12 恢复" };
+  target.setDate(target.getDate() + 1);
+  return { now: now.getTime(), dt: target.getTime(), expected: "额度用完 · 约明天 03:12 恢复" };
+})();
+
 describe("shared A2A contract helpers", () => {
   it("formats stop reasons with optional reset time via shared contract formatter", () => {
-    const dt = new Date(2026, 11, 29, 3, 12, 0, 0).getTime();
-    expect(formatTeamStopReason({ kind: "quota", text: "额度用完", resetsAt: dt })).toBe("额度用完 · 约 03:12 恢复");
+    const baseNow = Date.UTC(2026, 0, 1, 5, 0, 0); // 13:00 Asia/Shanghai
+    const sameDay = Date.UTC(2026, 0, 1, 8, 12, 0); // 16:12 Asia/Shanghai
+    const tomorrow = Date.UTC(2026, 0, 1, 19, 12, 0); // 明天 03:12 Asia/Shanghai
+    expect(formatTeamStopReason({ kind: "quota", text: "额度用完，约 16:12 恢复", resetsAt: sameDay }, baseNow, "Asia/Shanghai")).toBe("额度用完 · 约 16:12 恢复");
+    expect(formatTeamStopReason({ kind: "quota", text: "额度用完，约 16:12 恢复", resetsAt: sameDay }, baseNow, "America/Los_Angeles")).toBe("额度用完 · 约明天 00:12 恢复");
+    expect(formatTeamStopReason({ kind: "quota", text: "额度用完，约 03:12 恢复", resetsAt: tomorrow }, baseNow, "Asia/Shanghai")).toBe("额度用完 · 约明天 03:12 恢复");
+    expect(formatTeamStopReason({ kind: "quota", text: "额度用完，约 12:00 恢复", resetsAt: baseNow - 1000 }, baseNow, "Asia/Shanghai")).toBe("额度用完 · 应已恢复");
     expect(formatTeamStopReason({ kind: "auth", text: "登录失效" })).toBe("登录失效");
     expect(formatTeamStopReason(undefined)).toBeNull();
   });
@@ -190,7 +203,7 @@ describe("shared A2A contract helpers", () => {
 
 describe("WorkerHandoffDialog interactions", () => {
   const samplePreview: CliTeamHandoffPreview = {
-    brief: "原任务：实现登录限流\n未提交文件：server/auth/rate-limit.ts",
+    brief: "## 原任务全文\n实现登录限流\n\n## 未提交文件清单（2 个）\n- M server/auth/rate-limit.ts",
     files: 2,
     suggestions: [
       { engine: "codex", accountId: "acc-codex", accountName: "默认" },
@@ -223,11 +236,15 @@ describe("WorkerHandoffDialog interactions", () => {
     });
     await flush();
 
-    // Brief is collapsed by default.
+    // Brief is collapsed by default, renders ## headings cleanly without raw markdown markers.
     const details = container.querySelector<HTMLDetailsElement>("details.handoff-brief")!;
     expect(details.open).toBe(false);
     expect(details.textContent).toContain("交接内容");
     expect(details.textContent).toContain("2 个未提交文件");
+    const headings = [...details.querySelectorAll(".handoff-brief-heading")].map((el) => el.textContent);
+    expect(headings).toEqual(["原任务全文", "未提交文件清单（2 个）"]);
+    expect(details.querySelector(".handoff-brief-body")?.textContent).not.toContain("## ");
+    expect(details.querySelector(".handoff-brief-body")?.textContent).toContain("- M server/auth/rate-limit.ts");
 
     // Default confirm button targets recommended first item (Codex).
     const confirmBtn = () => container.querySelector<HTMLButtonElement>("button.handoff-confirm")!;
@@ -306,7 +323,7 @@ describe("legacy Core fallback vs new A2A UI", () => {
   });
 
   it("shows inline stop reason, primary handoff button, dimmed handedTo row, and normal worker more menu in BotCollaborationCard", async () => {
-    const dt = new Date(2026, 11, 29, 3, 12, 0, 0).getTime();
+    const dt = FUTURE_SAME_DAY_0312.dt;
     const item = baseCollab({
       members: [
         baseMember({ name: "lead", lead: true, engine: "claude", role: "把关", sessionKey: LEAD_KEY }),
@@ -314,7 +331,7 @@ describe("legacy Core fallback vs new A2A UI", () => {
           name: "agy-1",
           runId: "run-1",
           status: "stopped",
-          stop: { kind: "quota", text: "额度用完", resetsAt: dt },
+          stop: { kind: "quota", text: "额度用完，约 03:12 恢复", resetsAt: dt },
           canHandoff: true,
         }),
         baseMember({
@@ -353,7 +370,7 @@ describe("legacy Core fallback vs new A2A UI", () => {
       ));
     });
 
-    expect(container.textContent).toContain("额度用完 · 约 03:12 恢复");
+    expect(container.textContent).toContain(FUTURE_SAME_DAY_0312.expected);
     expect(container.textContent).toContain("已交给 claude-2");
     expect(container.textContent).toContain("Codex → Claude 接手");
     // Only one primary handoff button (for the stopped worker); normal worker uses the more menu.
@@ -367,7 +384,7 @@ describe("legacy Core fallback vs new A2A UI", () => {
   });
 
   it("merges retry into handoff in TeamPanel for new Core and displays stop reason on SessionList worker row", async () => {
-    const dt = new Date(2026, 11, 29, 3, 12, 0, 0).getTime();
+    const dt = FUTURE_SAME_DAY_0312.dt;
     const run: CliTeamRunView = {
       id: "run-new",
       leadKey: LEAD_KEY,
@@ -389,7 +406,7 @@ describe("legacy Core fallback vs new A2A UI", () => {
           permissions: "full",
           status: "stopped",
           phase: "needs_decision",
-          stop: { kind: "quota", text: "额度用完", resetsAt: dt },
+          stop: { kind: "quota", text: "额度用完，约 03:12 恢复", resetsAt: dt },
           canHandoff: true,
           createdAt: 1001,
           updatedAt: 1002,
@@ -442,7 +459,7 @@ describe("legacy Core fallback vs new A2A UI", () => {
       }));
     });
 
-    expect(container.textContent).toContain("额度用完 · 约 03:12 恢复");
+    expect(container.textContent).toContain(FUTURE_SAME_DAY_0312.expected);
     expect(container.textContent).toContain("已交给 claude-2");
     expect(container.textContent).toContain("接手中");
     expect(container.textContent).toContain("接手自 codex-1");
@@ -470,12 +487,12 @@ describe("legacy Core fallback vs new A2A UI", () => {
       await act(async () => { toggleBtn.click(); });
     }
     const workerRow = container.querySelector(`[data-session-key="${AGY_KEY}"]`);
-    expect(workerRow?.textContent).toContain("额度用完 · 约 03:12 恢复");
+    expect(workerRow?.textContent).toContain(FUTURE_SAME_DAY_0312.expected);
     expect(workerRow?.textContent).not.toContain("失败");
   });
 
-  it("shows 接手中 for gated starting handoff, shows 5-minute stop failure with retryable handoff, displays 400 errors directly, and keeps legacy TeamPanel retry controls", async () => {
-    // 1. Review-gated replacement in `starting` while old session is stopping must show "接手中" (not "实现中").
+  it("shows 接手中 on right and 等 AGY 停下后开始 / 正在启动 on subline without duplication, plus 5-minute failure rollback and legacy fallback", async () => {
+    // 1. Review-gated replacement in `starting` while old session is stopping must show "接手中" on right and "等 AGY 停下后开始" on subline (never duplicate "接手中").
     const startingItem = baseCollab({
       members: [
         baseMember({ name: "lead", lead: true, engine: "claude", role: "把关", sessionKey: LEAD_KEY }),
@@ -513,9 +530,28 @@ describe("legacy Core fallback vs new A2A UI", () => {
         createElement(BotCollaborationCard, { item: startingItem }),
       ));
     });
-    expect(container.textContent).toContain("接手中");
+    const codexRow = container.querySelector('[data-worker="codex-2"]')!;
+    expect(codexRow.querySelector(".collab-state")?.textContent).toBe("接手中");
+    expect(codexRow.querySelector(".collab-member-copy")?.textContent).toContain("等 AGY 停下后开始");
+    expect(codexRow.querySelector(".collab-member-copy")?.textContent).not.toContain("接手中");
     expect(container.textContent).toContain("AGY → Codex 接手中");
     expect(container.textContent).not.toContain("实现中");
+
+    // 1b. When old session is stopped and new session is launching, subline shows "正在启动".
+    const launchingItem = baseCollab({
+      ...startingItem,
+      members: startingItem.members.map((m) => (m.name === "codex-2" ? { ...m, activity: "正在启动" } : m)),
+    });
+    await act(async () => {
+      root.render(createElement(
+        CollaborationContext.Provider,
+        { value: store },
+        createElement(BotCollaborationCard, { item: launchingItem }),
+      ));
+    });
+    const launchingRow = container.querySelector('[data-worker="codex-2"]')!;
+    expect(launchingRow.querySelector(".collab-state")?.textContent).toBe("接手中");
+    expect(launchingRow.querySelector(".collab-member-copy")?.textContent).toContain("正在启动");
 
     // 2. 5-minute stop failure rollback: shows failure reason and restores primary "换人接手" button.
     const failedRun: CliTeamRunView = {

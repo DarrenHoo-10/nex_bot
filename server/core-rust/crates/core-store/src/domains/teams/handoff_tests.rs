@@ -1717,14 +1717,34 @@ async fn case_10_collaboration_card_handed_to_and_taken_from_directions() {
         assert_eq!(new_m["takenFrom"], "agy-1");
         assert!(new_m["handedTo"].is_null());
         assert_eq!(new_m["status"], "starting");
-        assert_eq!(new_m["activity"], "接手中");
+        assert_eq!(new_m["activity"], "等 AGY 停下后开始");
 
-        // Confirm stop and start codex-1 -> directions stay accurate after launch!
+        // Confirm stop and sweep into `launching` (before start settles) -> activity becomes "正在启动".
         let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(key1).unwrap()["state"] = "stopped".into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let cards_launching = store
+            .read(&owner_ctx)
+            .await
+            .unwrap()
+            .team_panel(&cipher, &facts, "/api/bots/collaborations", &json!({}))
+            .await
+            .unwrap();
+        let launching_m = cards_launching["collaborations"][0]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "codex-1")
+            .unwrap();
+        assert_eq!(launching_m["status"], "starting");
+        assert_eq!(launching_m["activity"], "正在启动");
+
+        // Settle start for codex-1 -> directions stay accurate after launch!
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
         claim_and_settle_all(&mut tx, &cipher, |op| {
             if op["op"] == "start" {
                 json!({"ok": true, "sessionKey": "dev:codex:c10w2", "cwd": "/repo"})
