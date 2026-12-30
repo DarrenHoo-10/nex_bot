@@ -547,23 +547,33 @@ impl<M: Send> PgTx<M> {
         AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='memories' AND h.ids ? m.id)
      ), {verified}, valid AS MATERIALIZED (
        SELECT m.* FROM candidates m JOIN leaves l ON l.wid=m.wid AND l.id=m.id
-     ), current_material AS (
+     ), current_material AS MATERIALIZED (
        SELECT v.* FROM valid v WHERE NOT EXISTS(
         SELECT FROM app.assistant_topic_evidence e LEFT JOIN valid f ON f.wid=e.wid AND e.memory_id=f.id
         WHERE e.wid=v.wid AND e.topic_id=v.id AND (f.id IS NULL OR f.kind='topic' OR (v.topic_owner='bot' AND v.bot_id<>f.bot_id)
          OR (f.kind='experience' AND (v.bot_id<>f.bot_id OR v.topic_owner='user'))))
+     ), covered_evidence AS MATERIALIZED (
+       SELECT DISTINCT e.wid,e.memory_id FROM app.assistant_topic_evidence e
+       JOIN current_material t ON t.wid=e.wid AND t.id=e.topic_id
+     ), topic_evidence AS MATERIALIZED (
+       SELECT e.wid,e.topic_id,bool_or(f.sensitivity='restricted') AS has_restricted,
+        jsonb_agg(jsonb_build_object('content',f.content,'updatedAt',f.updated_at,'assistant',f.name,'origin',CASE WHEN f.asserted_by='user' THEN 'user' ELSE 'assistant' END)
+          ORDER BY e.added_at DESC,e.legacy_seq DESC) AS item_evidence,
+        jsonb_agg(jsonb_build_object('item',jsonb_build_object('id','memory:'||f.id,'title',f.title,'kind',f.kind,'content',f.content,'updatedAt',f.updated_at),'refs',f.refs_json::jsonb,'botId',f.bot_id,'version',f.version,'evidence','[]'::jsonb)
+          ORDER BY e.legacy_seq DESC) AS raw_evidence
+       FROM app.assistant_topic_evidence e JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id
+       GROUP BY e.wid,e.topic_id
      )
      SELECT jsonb_build_object('item',jsonb_build_object('id','memory:'||v.id,'kind',v.kind,'title',v.title,'content',v.content,
         'updatedAt',v.updated_at,'scope',CASE WHEN v.sensitivity='restricted' OR v.topic_sensitivity='restricted'
-           OR EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id WHERE e.wid=v.wid AND e.topic_id=v.id AND f.sensitivity='restricted')
+           OR coalesce(te.has_restricted,false)
            THEN 'restricted' WHEN v.topic_owner='user' THEN 'workspace' ELSE 'bot' END,
         'assistants',jsonb_build_array(v.name),'origin',CASE WHEN v.kind='topic' THEN 'summary' WHEN v.asserted_by='user' THEN 'user' ELSE 'assistant' END,
-        'evidence',coalesce((SELECT jsonb_agg(jsonb_build_object('content',f.content,'updatedAt',f.updated_at,'assistant',f.name,'origin',CASE WHEN f.asserted_by='user' THEN 'user' ELSE 'assistant' END)
-           ORDER BY e.added_at DESC,e.legacy_seq DESC) FROM app.assistant_topic_evidence e JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id WHERE e.wid=v.wid AND e.topic_id=v.id),'[]')),
+        'evidence',coalesce(te.item_evidence,'[]')),
         'botId',v.bot_id,'contributor',v.name,'aboutUser',coalesce(v.about='user',false),'createdAt',v.created_at,'version',v.version,'refs',v.refs_json::jsonb,
-        'evidence',coalesce((SELECT jsonb_agg(jsonb_build_object('item',jsonb_build_object('id','memory:'||f.id,'title',f.title,'kind',f.kind,'content',f.content,'updatedAt',f.updated_at),'refs',f.refs_json::jsonb,'botId',f.bot_id,'version',f.version,'evidence','[]'::jsonb) ORDER BY e.legacy_seq DESC)
-        FROM app.assistant_topic_evidence e JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id WHERE e.wid=v.wid AND e.topic_id=v.id),'[]'))
-        FROM current_material v WHERE NOT EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN current_material t ON t.wid=e.wid AND t.id=e.topic_id WHERE e.wid=v.wid AND e.memory_id=v.id)
+        'evidence',coalesce(te.raw_evidence,'[]'))
+        FROM current_material v LEFT JOIN topic_evidence te ON te.wid=v.wid AND te.topic_id=v.id
+        WHERE NOT EXISTS(SELECT FROM covered_evidence ce WHERE ce.wid=v.wid AND ce.memory_id=v.id)
         AND ($3::bigint IS NULL OR v.updated_at<$3 OR (v.updated_at=$3 AND v.id>$4))
         ORDER BY v.updated_at DESC,v.id LIMIT 256");
         let mut results = vec![];
