@@ -131,8 +131,8 @@ async fn history_and_report_replay() {
         tx.finance_import(&h,&b,0,&HistoryPage::parse(&v2,0,2).unwrap()).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx=store.read(&ctx).await.unwrap();
-        let mut writer=store.write(&ctx,&fence).await.unwrap();
-        writer.lock_workflow().await.unwrap();
+        let mut writer=db.admin.begin().await.unwrap();
+        sqlx::query("SELECT FROM app.stock_history_aliases LIMIT 1 FOR UPDATE").fetch_one(&mut *writer).await.unwrap();
         let view=tokio::time::timeout(std::time::Duration::from_secs(1),
             tx.finance_messages(&h,"topic",None,None)).await.unwrap().unwrap();
         drop(writer);
@@ -155,7 +155,6 @@ async fn history_and_report_replay() {
         };
         tokio::join!(test_catalog(),test_catalog());
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert!(!tx.finance_busy(s(&view["conversationId"])).await.unwrap());
         let object=format!("compact:{}",s(&view["conversationId"]));
         let attempt=tx.finance_start(&object,"old",None).await.unwrap();
@@ -606,7 +605,6 @@ async fn deleting_from_agents_cannot_resurrect_a_topic_or_stall_the_next_page() 
         tx.finance_import(&h, &b, 0, &page).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let first = tx.finance_resolve(&h, "via-hook").await.unwrap();
         let old = tx.finance_resolve(&h, "legacy").await.unwrap();
         tx.delete_topic("b", &first, &Local).await.unwrap();

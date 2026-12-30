@@ -238,7 +238,6 @@ async fn removed_app_cleans_ten_thousand_parts_by_index_and_resumes() {
             sqlx::query(&format!("ANALYZE app.{table}")).execute(&db.admin).await.unwrap();
         }
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let ids=(1..=64).map(|id|id.to_string()).collect::<Vec<_>>();
         for sql in [REMOVED_PARTS, REMOVE_WAITING, REMOVE_RECONCILIATIONS, REMOVE_PARTS] {
             let statement=format!("EXPLAIN (FORMAT JSON) {sql}");
@@ -261,7 +260,6 @@ async fn removed_app_cleans_ten_thousand_parts_by_index_and_resumes() {
         for pass in 1..=157 {
             let start=std::time::Instant::now();
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             assert!(tx.feishu_maintenance().await.unwrap());
             tx.commit().await.unwrap();
             slowest=slowest.max(start.elapsed());
@@ -271,7 +269,6 @@ async fn removed_app_cleans_ten_thousand_parts_by_index_and_resumes() {
             }
         }
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.feishu_maintenance().await.unwrap();
         tx.commit().await.unwrap();
         let app:String=sqlx::query_scalar("SELECT app_id FROM app.feishu_delivery_parts").fetch_one(&db.admin).await.unwrap();
@@ -407,7 +404,6 @@ async fn owner_state_and_retirement_remove_bindings_before_draining_history() {
         assert_eq!(owner,CleanupOwner::D19);
         for _ in 0..2{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             assert!(tx.feishu_claim_profile().await.unwrap().is_none());
             assert!(cleaner.clean(&mut tx,Cleanup{bot:"bot",operation:"retire",phase:Phase::Finish,cursor:""}).await.unwrap().next.is_none());
             assert!(cleaner.verify(&mut tx,"retire","bot").await.unwrap());

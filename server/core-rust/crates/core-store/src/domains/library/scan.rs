@@ -187,7 +187,6 @@ impl PgWrite {
     }
 
     pub async fn library_scan_missing(&mut self, mem: &dyn MemoryWrite<Self>) -> Result<()> {
-        self.lock_workflow().await?;
         if !self.library_needs_scan().await? {
             return Ok(());
         }

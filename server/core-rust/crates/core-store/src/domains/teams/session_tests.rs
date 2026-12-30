@@ -28,18 +28,15 @@ async fn turn_dedup_rollback_disconnect_reconnect_and_replaced_dispatch() {
         db.seed(&store, &ctx, &f, SEED).await;
         let event = json!({"type":"cli.turn","turn":2,"endedAt":9,"reason":"error","error":"429"});
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert!(tx.cli_accept_end(KEY, &event).await.unwrap());
         tx.team_turn(&c, KEY, &event).await.unwrap();
         drop(tx);
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert!(tx.cli_accept_end(KEY, &event).await.unwrap());
         tx.team_turn(&c, KEY, &event).await.unwrap();
         assert!(!tx.cli_accept_end(KEY, &event).await.unwrap());
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let w = tx.team_member("w").await.unwrap();
         let now = tx.team_time().await.unwrap();
         let mut live = json!({"state":"idle","turn":2,"online":false,"synced":true});
@@ -117,7 +114,6 @@ async fn deletion_fences_assignment_rechecks_ownership_and_settles_once() {
         db.seed(&store, &ctx, &f, SEED).await;
         let leads = [LEAD.to_string()];
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         exec!(
             tx,
             "UPDATE app.cli_team_dispatches SET status='unknown' WHERE wid=app.current_wid()"
@@ -138,7 +134,6 @@ async fn deletion_fences_assignment_rechecks_ownership_and_settles_once() {
             .unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(tx.team_can_assign("r").await, Err(CoreError::Busy));
         let task = tx.team_task("w").await?;
         assert_eq!(
@@ -153,7 +148,6 @@ async fn deletion_fences_assignment_rechecks_ownership_and_settles_once() {
         );
         drop(tx);
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(tx.team_workers(&leads, true).await.unwrap(), workers);
         tx.cli_release_boards("guard").await.unwrap();
         let result = tx
@@ -165,7 +159,6 @@ async fn deletion_fences_assignment_rechecks_ownership_and_settles_once() {
             .unwrap();
         drop(tx);
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(tx.team_run(LEAD).await.unwrap()["status"], "active");
         assert_eq!(tx.team_can_assign("r").await, Err(CoreError::Busy));
         tx.cli_release_boards("guard").await.unwrap();
@@ -201,7 +194,6 @@ async fn authorization_pins_decrypted_mail_target_account_and_live_generation() 
        INSERT INTO app.cli_links(wid,device_id,socket) VALUES(app.current_wid(),'dev','{socket}');
        INSERT INTO app.cli_turn_end(wid,session_key,turn,ended_at) VALUES(app.current_wid(),'dev:pi:w',2,9);")).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let mid=tx.team_mail(&c,"r",json!({"recipient":"worker:w","sender":"lead","type":"notice","body":"test","subject":"demo"}),10).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
@@ -333,7 +325,6 @@ async fn delayed_turn_uses_server_arrival_and_never_nudges_an_invisible_session(
            INSERT INTO app.cli_team_reviews(wid,run_id,implementer,reviewer,phase,max_rounds,updated_at)
               VALUES(app.current_wid(),'r','w','review','implementing',2,1);")).await;
         let mut tx=store.write(&ctx,&f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         for (i,sql) in ["UPDATE app.cli_agent_workbench SET archived=1",
           "UPDATE app.cli_agent_sessions SET hidden=1","UPDATE app.cli_agent_sessions SET state='stopped'",
           "UPDATE app.cli_agent_sessions SET state='idle'"].iter().enumerate(){

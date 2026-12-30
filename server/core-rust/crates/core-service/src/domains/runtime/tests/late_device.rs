@@ -14,7 +14,6 @@ pub(super) async fn send_read_only(d: &Driver) -> Operation {
     tx.propose(&run, &intent, &Fake).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx = d.tx().await;
-    tx.lock_workflow().await.unwrap();
     let attempt = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
     let op = tx.begin_effect(&attempt, &Fake).await.unwrap().unwrap();
     tx.commit().await.unwrap();

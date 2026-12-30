@@ -122,7 +122,6 @@ impl ConnectorEvents for Dependencies {
         event: Delivery<'a>,
     ) -> Pending<'a, Option<String>> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let masked = tx
                 .vault_redact(&self.workspace.vault, event.content)
                 .await?;

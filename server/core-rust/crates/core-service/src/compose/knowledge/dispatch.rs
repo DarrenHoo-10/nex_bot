@@ -56,7 +56,7 @@ fn selections(settings: &Value) -> impl Iterator<Item = Value> + '_ {
 }
 
 // A sizing hint only. Resolve version, permissions and actual limits again
-// under the workflow lock before any paid call. No API key needs opening here.
+// in the write transaction before any paid call. No API key needs opening here.
 pub(super) async fn window(tx: &mut PgRead) -> Result<usize> {
     use core_domain::domains::models::{Use, limits::Scope};
     let settings = tx.memory_settings(OWNER).await?;
@@ -214,7 +214,6 @@ impl Model {
     async fn execute(&self, req: Request, fence: &WriteFence) -> Result<Option<Value>> {
         let prepared = self.prepare(&req).await;
         let mut tx = self.store.write(&self.job, fence).await?;
-        tx.lock_workflow().await?;
         let current = self.valid(&mut tx, &req).await?;
         let (config, send) = match prepared {
             Ok(value) if current => value,

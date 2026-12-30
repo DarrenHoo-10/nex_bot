@@ -29,7 +29,6 @@ async fn settle(
     if matches!(proof, Evidence::Unknown) || matches!(proof,Evidence::Absent(s) if socket!=Some(s))
     {
         let mut tx = store.write(ctx, fence).await?;
-        tx.lock_workflow().await?;
         tx.cli_settle(dev, row.source, Some(Code::Unknown)).await?;
         tx.commit().await?;
         return Ok(false);

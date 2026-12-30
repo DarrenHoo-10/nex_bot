@@ -311,7 +311,6 @@ impl Gateway {
 }
 impl Request<'_> {
     async fn require_bound(&self, tx: &mut PgWrite, id: &str) -> Result<Option<Uuid>> {
-        tx.lock_workflow().await?;
         let device = tx
             .devices(&self.g.owner, Some(id))
             .await?

@@ -6,6 +6,7 @@ use crate::{
 };
 
 mod batches;
+mod receipts;
 
 fn reply(part: i64) -> Intent<'static> {
     Intent {
@@ -203,7 +204,6 @@ impl Hooks<PgWrite, PgRead> for Fixture {
     }
     fn connector<'a>(&'a self, tx: &'a mut PgWrite, op: Connector<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             match op {
                 Connector::Create { id, .. } => {
                     sqlx::query("INSERT INTO app.personal_connectors(wid,id,name,url,transport,kind,created_at) VALUES(app.current_wid(),$1,'fixture','','http','feishu',1)")
@@ -297,7 +297,6 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
             .unwrap()
         };
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         // A crash after inserting the receipt must roll back the nonce and
         // message too. Reusing that exact request must then succeed.
         let first_env = nonce();
@@ -395,7 +394,6 @@ async fn signed_receiver_ack_retry_and_topic_cursor() {
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         assert!(tx.feishu_next_inbound().await.unwrap().is_none());
-        tx.lock_workflow().await.unwrap();
         tx.drain_chat(&Local).await.unwrap();
         tx.commit().await.unwrap();
         let (task, conv): (String, String) = sqlx::query_as(
@@ -576,7 +574,6 @@ async fn group_scope_delivery_tools_and_late_gateway_receipt() {
  INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,task_id,created_at,state,conversation_id) VALUES(app.current_wid(),'a','g','m','group','member','task',1,'routed','conv')").await;
         let vault = VaultKey::from_root(&[8; 32], None).unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(
             tx.feishu_origin("task").await.unwrap().unwrap()["chat_id"],
             "g"
@@ -996,7 +993,6 @@ async fn image_upload_then_revocation_and_card_replay() {
         db.seed(&store,&ctx,&f,"INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,task_id,created_at,state,conversation_id) VALUES(app.current_wid(),'a','c','m','p2p','alice','task',1,'routed','conv')").await;
         let vault = VaultKey::from_root(&[7; 32], None).unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let sticker = tx
             .feishu_sticker("create", &json!({"name":"icon","data":"iVBORw0KGgo="}))
             .await
@@ -1304,7 +1300,6 @@ async fn group_cache_reads_do_not_schedule_or_lock() {
 }
 
 async fn private_input(tx: &mut PgWrite, id: &str, kind: &str, data: Value, media: Media) {
-    tx.lock_workflow().await.unwrap();
     let payload=json!({"message":{"message_type":kind,"parent_id":media.parent.as_ref().map(|_|"previous"),"content":data.to_string()}}).to_string();
     sqlx::query("INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,state,payload) VALUES(app.current_wid(),'a','c',$1,'p2p','alice',1,'pending',$2)").bind(id).bind(&payload).execute(tx.connection()).await.unwrap();
     let (x, _) = tx.feishu_next_inbound().await.unwrap().unwrap();
@@ -1486,7 +1481,13 @@ async fn management_receipts_variants_and_all_destinations() {
         db.seed(&store,&ctx,&f,"INSERT INTO app.feishu_group_settings(wid,app_id,chat_id,updated_at) VALUES(app.current_wid(),'a','g',1);
         INSERT INTO app.feishu_destinations(wid,app_id,chat_id,chat_type,actor_open_id) SELECT app.current_wid(),'a','g'||i,'group','alice' FROM generate_series(1,1001) i").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
+        receipts::seed_tasks(&mut tx).await;
+        receipts::seed_calls(
+            &mut tx,
+            "task",
+            &["update", "update_defaults", "update_group", "delete"],
+        )
+        .await;
         let s = tx
             .feishu_sticker("create", &json!({"name":"yes","data":"iVBORw0KGgo="}))
             .await
@@ -1609,7 +1610,6 @@ async fn chat_sticker_and_download_are_scoped_and_receipted() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let cipher = WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap();
         let raw = "iVBORw0KGgo=";
         let fixture = || {
@@ -1621,9 +1621,7 @@ async fn chat_sticker_and_download_are_scoped_and_receipted() {
         };
         let picture = fixture();
         let file = picture.file.id.clone();
-        tx.save_attachment(picture, "fixture", 0, None)
-            .await
-            .unwrap();
+        tx.save_attachment(picture, "fixture", None).await.unwrap();
         let sent = tx
             .send_chat(
                 Submission {
@@ -1647,6 +1645,7 @@ async fn chat_sticker_and_download_are_scoped_and_receipted() {
         .await
         .unwrap();
         let task = sent.task_id.unwrap();
+        receipts::seed_calls(&mut tx, &task, &["save", "fetch"]).await;
         let args = json!({"attachmentId":file});
         let result = tx
             .feishu_chat_sticker(&task, "save", &args, raw)
@@ -1667,17 +1666,17 @@ async fn chat_sticker_and_download_are_scoped_and_receipted() {
             object: None,
         };
         let result = tx
-            .feishu_tool_image(&task, "fetch", "digest", image(), 0)
+            .feishu_tool_image(&task, "fetch", "digest", image())
             .await
             .unwrap();
         assert_eq!(
             result,
-            tx.feishu_tool_image(&task, "fetch", "digest", image(), 0)
+            tx.feishu_tool_image(&task, "fetch", "digest", image())
                 .await
                 .unwrap()
         );
         assert!(
-            tx.feishu_tool_image(&task, "fetch", "changed", image(), 0)
+            tx.feishu_tool_image(&task, "fetch", "changed", image())
                 .await
                 .is_err()
         );
@@ -1846,7 +1845,6 @@ async fn parked_private_inbound_probes_twice_and_excludes_strangers() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,state,payload,attempts)
             VALUES(app.current_wid(),'a','c','m','p2p','stranger',1,'pending','{}',9)").execute(tx.connection()).await.unwrap();
         for attempt in 9..=11 {
@@ -1891,7 +1889,6 @@ async fn deleted_inline_topic_jev_names_and_avatar_digest() {
  INSERT INTO app.feishu_group_settings(wid,app_id,chat_id,updated_at,trigger,conversation_id,avatar_url) VALUES(app.current_wid(),'a','g',1,'jev','gone','avatar');
  INSERT INTO app.feishu_topic_aliases(wid,app_id,chat_id,alias,conversation_id,root_id) VALUES(app.current_wid(),'a','g','root','gone','root')").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let mut q = Query {
             id: "connector".into(),
             chat: "g".into(),
@@ -1929,7 +1926,6 @@ async fn shared_report_identity_and_disabled_private_destination() {
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let vault = VaultKey::from_root(&[5; 32], None).unwrap();
         let scope = Scope {
             app_id: "shared".into(),
@@ -2010,7 +2006,6 @@ async fn job_reports_follow_origin_and_masked_delegated_approval_is_app_only() {
  INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,created_at)
  VALUES(app.current_wid(),'delegate','call','job-task','bot','other','child','delegated','job-task',1,'running','{}',1)").await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let vault = VaultKey::from_root(&[5; 32], None).unwrap();
         let values = core_domain::domains::vault::merge(
             &json!({"fields":[{"key":"sample","label":"sample","type":"text"}]}),
@@ -2628,7 +2623,6 @@ async fn deleted_feishu_topic_purges_chat_history_and_preserves_unrouted_and_oth
             "message": {"chat_type": "p2p", "chat_id": "c", "message_id": "om_secret", "message_type": "text", "content": json!({"text": "秘密口令-ALPHA-999"}).to_string()}
         });
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query(
             "INSERT INTO app.personal_feishu_messages(wid,app_id,chat_id,message_id,chat_type,sender_open_id,created_at,payload)
              VALUES(app.current_wid(),'a','c','om_secret','p2p','alice',1,$1)",

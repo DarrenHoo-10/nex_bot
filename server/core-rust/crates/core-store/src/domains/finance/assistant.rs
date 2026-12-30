@@ -59,7 +59,6 @@ impl PgWrite {
         &mut self,
         links: &(dyn Links<PgWrite> + 'static),
     ) -> Result<String> {
-        self.lock_workflow().await?;
         let bound: Option<String> = sqlx::query_scalar(
             "SELECT bot_id FROM app.agent_roles WHERE wid=$1 AND workspace_id='personal'
              AND owner_user_id='local-owner' AND role='finance_assistant' FOR SHARE",

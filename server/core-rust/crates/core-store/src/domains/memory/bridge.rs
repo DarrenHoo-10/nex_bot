@@ -294,7 +294,6 @@ impl LibraryBridge {
         self.load(tx, false, false, &[]).await
     }
     pub async fn locked_snapshot(&self, tx: &mut PgWrite) -> Result<LibrarySnapshot> {
-        tx.lock_workflow().await?;
         self.load(tx, true, false, &[]).await
     }
 }
@@ -358,10 +357,25 @@ impl<M: Send> PgTx<M> {
         let [source] = lib::wiki::array(&m["refs"]) else {
             return Ok(());
         };
-        let q:Option<String>=opt!(self,"SELECT content FROM app.chat_visible WHERE NOT EXISTS(SELECT FROM app.memory_pending_targets z WHERE z.kind='tasks' AND z.target_id=chat_visible.task_id) AND owner_user_id=$1 AND bot_id=$2 AND id=$3 AND role='user' AND kind='message'
-    AND length(content)<=320 AND content<>'[已遗忘]' AND id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages')
-    AND encode(sha256(convert_to(content,'UTF8')),'hex')=$4 AND NOT EXISTS(SELECT FROM app.memory_pending_reviews WHERE message_ids::jsonb ? $3)",
-    owner,string(m,"botId"),string(source,"id"),string(source,"hash"));
+        // The digest accelerates validation only. The visible view and both
+        // privacy barriers still decide whether we may quote this source.
+        let q: Option<String> = opt!(
+            self,
+            "SELECT m.content FROM app.chat_visible m
+             JOIN app.message src ON src.wid=app.current_wid() AND src.id=m.id
+             WHERE m.owner_user_id=$1 AND m.bot_id=$2 AND m.id=$3
+               AND m.role='user' AND m.kind='message' AND src.content_hash=$4
+               AND length(m.content)<=320 AND m.content<>'[已遗忘]'
+               AND NOT EXISTS(SELECT FROM app.memory_pending_targets z
+                   WHERE z.wid=src.wid AND z.kind='tasks' AND z.target_id=m.task_id)
+               AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages')
+               AND NOT EXISTS(SELECT FROM app.memory_pending_reviews j
+                   WHERE j.wid=src.wid AND j.message_ids::jsonb ? $3)",
+            owner,
+            string(m, "botId"),
+            string(source, "id"),
+            string(source, "hash")
+        );
         if let Some(text) = q
             && !text.trim().is_empty()
             && !restricted(&text)
@@ -466,7 +480,6 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
         at: i64,
     ) -> Reply<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let owner = self.authorize(tx).await?;
             self.apply_page(tx, owner, change, actor, at).await
         })
@@ -478,7 +491,6 @@ impl MemoryWrite<PgWrite> for LibraryBridge {
         input: &'a Value,
     ) -> Reply<'a, Value> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let owner = self.authorize(tx).await?;
             let regroup = matches!(tx.context().principal(),Principal::Job(name) if name=="workspace")
                 && op == "project-move-notes"

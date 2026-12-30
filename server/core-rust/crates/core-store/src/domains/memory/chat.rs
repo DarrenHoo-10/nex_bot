@@ -78,8 +78,7 @@ impl PgWrite {
     }
 
     pub(crate) async fn remove_closed_topic(&mut self, bot: &str, root: &str) -> Result<Value> {
-        self.lock_workflow().await?;
-        self.lock_inbox(bot).await?;
+        self.authorize_inbox(bot).await?;
         let closed:Vec<String>=vals!(self,"SELECT c.id FROM app.conversations c
             WHERE c.wid=app.current_wid() AND c.status='deleted' AND (c.id=$1 OR c.id IN
                 (SELECT conversation_id FROM app.agent_topic_children WHERE wid=c.wid AND root_conversation_id=$1))

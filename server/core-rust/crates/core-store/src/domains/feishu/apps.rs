@@ -127,7 +127,6 @@ impl PgWrite {
         shared: Option<&str>,
         hooks: &Services,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         if action == "save" {
             let app = text(&v["appId"], 100)?;
@@ -353,7 +352,6 @@ impl PgWrite {
         attempt: Uuid,
         leased: bool,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         if leased {
             return Err(CoreError::Forbidden);
         }
@@ -449,7 +447,6 @@ impl PgWrite {
         shared: Option<&str>,
         hooks: &Services,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         let row: Option<Uuid> = opt!(
             self,

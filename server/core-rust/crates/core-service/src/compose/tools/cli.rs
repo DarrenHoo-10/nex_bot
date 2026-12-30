@@ -180,7 +180,6 @@ async fn list_snapshot(
     let proof = finance_proof(services, op, call).await?;
     let fence = services.job.claim(&services.store, call).await?;
     let mut tx = services.store.write(&services.job, &fence).await?;
-    tx.lock_workflow().await?;
     let info = dispatch::locked_call(services, &mut tx, op, prior, proof.as_ref()).await?;
     let scope = tx
         .team_bot_list_scope(

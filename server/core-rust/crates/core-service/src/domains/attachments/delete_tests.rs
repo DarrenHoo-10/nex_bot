@@ -76,7 +76,6 @@ async fn delete_window(db: Database, lost: bool) {
     // Imported pending key with no outbox yet must reject part zero.
     assert_eq!(post(0).await, StatusCode::CONFLICT);
     let mut tx = store.write(&ctx, &f).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     tx.queue_deletions(now_ms()).await.unwrap();
     let attempt = tx.claim_due(DELETE, 1).await.unwrap().pop().unwrap();
     tx.commit().await.unwrap();
@@ -101,7 +100,7 @@ async fn delete_window(db: Database, lost: bool) {
     };
     let writers = async {
         // Stop the actual worker before DELETE and after the reply but
-        // before registration. Other writers can lock the workflow both times.
+        // before registration. Other writers can reserve unrelated objects both times.
         for sent in [false, true] {
             gate.wait().await;
             let reserved: bool = sqlx::query_scalar(
@@ -180,7 +179,7 @@ async fn legacy_first_part_blocks_delete_and_ready_puts_and_all_rounds_are_guard
             }),
         };
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.save_attachment(input(0), "fixture", 0, Some(&key))
+        tx.save_attachment(input(0), "fixture", Some(&key))
             .await
             .unwrap();
         assert!(tx.object_referenced(&key).await.unwrap());
@@ -197,10 +196,9 @@ async fn legacy_first_part_blocks_delete_and_ready_puts_and_all_rounds_are_guard
         )
         .await;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert!(tx.object_referenced(&key).await.unwrap());
         assert!(matches!(
-            tx.save_attachment(input(1), "fixture", 0, Some(&key)).await,
+            tx.save_attachment(input(1), "fixture", Some(&key)).await,
             Err(CoreError::Conflict)
         ));
         for (kind, payload) in [(PUT, "ready-put"), (DELETE, "later-round")] {

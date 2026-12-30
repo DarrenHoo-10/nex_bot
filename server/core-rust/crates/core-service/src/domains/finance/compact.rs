@@ -67,7 +67,7 @@ impl Work<'_> {
             return Err(CoreError::Invalid);
         }
         // Summarization is repeatable. Compare the original projection
-        // and summary under the workflow lock before applying the result.
+        // and summary in the write transaction before applying the result.
         let summary = timeout(
             Duration::from_secs(30),
             h.assistant
@@ -78,7 +78,6 @@ impl Work<'_> {
         self.recheck(binding, Some(session)).await?;
         self.api.verify_binding(binding).await?;
         let mut tx = self.write().await?;
-        tx.lock_workflow().await?;
         tx.finance_current(binding).await?;
         if tx.finance_busy(&conv).await?
             || tx.finance_resolve(h, legacy).await? != conv

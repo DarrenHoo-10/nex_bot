@@ -232,11 +232,9 @@ async fn legacy_unknown_device_is_neither_replayed_nor_a_lock_on_new_work() {
         tx.commit().await.unwrap();
         empty_outbox(&db).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let key = tx.device_intent("device.call", "new", "dev").await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let attempt = tx.device_claim(&key).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
@@ -259,7 +257,6 @@ async fn legacy_unknown_device_is_neither_replayed_nor_a_lock_on_new_work() {
             .unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let attempt = tx.device_claim(&key).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
@@ -472,7 +469,6 @@ async fn legacy_finished_and_cancelled_device_calls_never_replay_or_wake() {
 
         // Native outbox state still takes precedence before begin_device_call creates a device_calls row.
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.device_intent("device.call", "native-new", "dev")
             .await
             .unwrap();
@@ -651,7 +647,6 @@ async fn historical_group_deliveries_survive_recovery_and_normal_drain() {
         empty_outbox(&db).await;
         for recover in [true, false] {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             tx.recover_effects().await.unwrap();
             assert!(!tx.drain_groups(&svc, recover).await.unwrap());
             assert!(tx.claim_due("groups.external", 1).await.unwrap().is_empty());

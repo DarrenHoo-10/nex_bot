@@ -290,17 +290,21 @@ async fn topic_tombstone_rejects_late_drains_and_scrubs_attached_context() {
 }
 
 #[tokio::test]
-async fn workflow_serializes_chat_admission_but_not_export() {
+async fn admission_pins_only_the_target_inbox_and_allows_export() {
     isolated(|db| async move {
         let (store, c, f) = setup(&db).await;
+        let mut seed = store.write(&c, &f).await.unwrap();
+        seed.lock_inbox("b").await.unwrap();
+        seed.commit().await.unwrap();
         let available = || async {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT pg_try_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
+            sqlx::query(
+                "SELECT 1 FROM app.inbox WHERE wid=$1 AND bot_id='b' FOR UPDATE SKIP LOCKED",
             )
             .bind(db.wid)
-            .fetch_one(&db.admin)
+            .fetch_optional(&db.admin)
             .await
             .unwrap()
+            .is_some()
         };
         let mut tx = store.write(&c, &f).await.unwrap();
         let accepted = tx
@@ -393,7 +397,6 @@ async fn imported_retry_restores_override_and_legacy_request_hash() {
                 bot_default: default,
             };
             let mut tx = store.write(&c, &f).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             tx.remember_selection(&task, &selection).await.unwrap();
             sqlx::query("UPDATE app.tasks SET status=$2,ended_at=created_at+1 WHERE id=$1")
                 .bind(&task)

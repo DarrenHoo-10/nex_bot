@@ -21,7 +21,6 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
         work: jobs::Start<'a>,
     ) -> Pending<'a, (String, String)> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let parent = if let Some(task) = work.origin {
                 Some(origin(tx, task).await?)
             } else {
@@ -79,7 +78,6 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
     }
     fn accept<'a>(&'a self, tx: &'a mut PgWrite, input: jobs::Input<'a>) -> Pending<'a, String> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let prior: Option<(String, String)> = get!(
                 tx,
                 "SELECT bot_id,authorized_session_id FROM app.tasks WHERE conversation_id=$1 ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",
@@ -90,7 +88,6 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
                 .session
                 .or_else(|| input.system.then_some(last.as_str()))
                 .ok_or(CoreError::Forbidden)?;
-            tx.lock_inbox(&bot).await?;
             let task = tx
                 .accept_chat(
                     input.conversation,
@@ -153,7 +150,6 @@ impl<A: Jobs + JobFacts<PgWrite>> jobs::Runtime<PgWrite> for Bridge<A> {
         origin: Option<&'a str>,
     ) -> Pending<'a, bool> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let (parent, bot, session) =
                 self::origin(tx, origin.ok_or(CoreError::Forbidden)?).await?;
             if parent != conversation {
@@ -342,7 +338,6 @@ SELECT a.parent_task_id FROM app.a2a_messages a JOIN parents p ON p.id=a.child_t
     }
     fn task<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str, op: &'static str) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             match op {
                 "cancel" => cancel(tx, &*self.chat, task, "群组任务已停止").await,
                 "recover" | "resume" => {
@@ -369,7 +364,6 @@ SELECT a.parent_task_id FROM app.a2a_messages a JOIN parents p ON p.id=a.child_t
                 // Discard that material and wake a new pass after commit. The
                 // marker and cursor change survive or roll back together.
                 let conv = info["conversationId"].as_str().ok_or(CoreError::Invalid)?;
-                tx.lock_workflow().await?;
                 if exec!(
                     tx,
                     "WITH restart AS (
@@ -422,7 +416,6 @@ SELECT a.parent_task_id FROM app.a2a_messages a JOIN parents p ON p.id=a.child_t
 impl<A: ExternalWake> vault::Wake<PgWrite> for Bridge<A> {
     fn route<'a>(&'a self, tx: &'a mut PgWrite, row: &'a Value) -> Pending<'a, vault::Delivery> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             if required(row, "target_kind")? != "bot" {
                 return self.adjacent.external(tx, row).await;
             }
@@ -438,7 +431,7 @@ impl<A: ExternalWake> vault::Wake<PgWrite> for Bridge<A> {
             if !live {
                 return Ok(vault::Delivery::Dead);
             }
-            tx.lock_inbox(bot).await?;
+            tx.authorize_inbox(bot).await?;
             if self.chat.external(tx, bot).await? {
                 return self.adjacent.external(tx, row).await;
             }

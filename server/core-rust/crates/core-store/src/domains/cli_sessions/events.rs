@@ -142,16 +142,91 @@ impl PgWrite {
         }
         Ok(expired)
     }
+    pub(super) fn cli_card_closed(&mut self) {
+        self.notify_push_activity();
+        self.notify_on_commit(crate::postgres::topics::CLI_REQUESTS);
+        // Wake the regular claim path. It rechecks all other cards, turn
+        // waits, queue pauses and operation ownership before any dispatch.
+        self.notify_on_commit(crate::postgres::topics::CLI_QUEUE);
+    }
+
+    /// Older versions reopened even definitive stale-question refusals.
+    /// Only the latest operation for this exact device/session/call and
+    /// request lifetime can repair a row. No inference from directory state.
+    pub async fn cli_reconcile_codex_answers(
+        &mut self,
+        device: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        let closed: Vec<(String, String, String)> = sqlx::query_as(
+            "WITH evidence AS (
+                SELECT r.id,r.session_key,r.created_at,r.decision_json,o.status
+                FROM app.cli_agent_requests r
+                JOIN LATERAL (
+                    SELECT status,error_code,args_json::jsonb->>'decision' AS decision
+                    FROM app.cli_agent_ops
+                    WHERE wid=r.wid AND session_key=r.session_key AND device_id=$1
+                      AND op='answer' AND created_at>=r.created_at AND args_json::jsonb->>'id'=r.id
+                    ORDER BY created_at DESC,legacy_seq DESC LIMIT 1
+                ) o ON true
+                WHERE r.wid=app.current_wid() AND r.status='pending'
+                  AND split_part(r.session_key,':',1)=$1 AND split_part(r.session_key,':',2)='codex'
+                  AND r.kind='question' AND r.tool='request_user_input_async'
+                  AND (o.status='succeeded' OR (o.status='failed' AND
+                    (o.error_code='not_found' OR (o.error_code='turn_changed' AND o.decision='allow'))))
+            )
+            UPDATE app.cli_agent_requests r
+            SET status=CASE WHEN e.status='succeeded' THEN 'answered' ELSE 'resolved' END,
+                decided_by=CASE WHEN e.status='succeeded' THEN 'nexbot' ELSE 'terminal' END,
+                decision_json=CASE WHEN e.status='succeeded' THEN r.decision_json END
+            FROM evidence e
+            WHERE r.wid=app.current_wid() AND r.id=e.id AND r.session_key=e.session_key
+              AND r.created_at=e.created_at AND r.status='pending'
+              AND r.decision_json IS NOT DISTINCT FROM e.decision_json
+            RETURNING r.session_key,r.id,r.decided_by",
+        )
+        .bind(device)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        if !closed.is_empty() {
+            self.cli_card_closed();
+        }
+        Ok(closed)
+    }
+
     pub async fn cli_resolve(
         &mut self,
         id: &str,
         device: &str,
         by: &str,
     ) -> Result<Option<String>> {
-        let resolved: Option<String> = sqlx::query_scalar("UPDATE app.cli_agent_requests SET status='resolved',decided_by=$3 WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%' RETURNING session_key")
- .bind(id).bind(device).bind(by).fetch_optional(self.connection()).await.map_err(db_error)?;
+        // A locally uncertain answer suppresses retries but can still be
+        // followed by a real terminal closure. Preserve that stronger proof
+        // before a late retryable failure can reopen the question.
+        let resolved: Option<String> = sqlx::query_scalar(
+            "UPDATE app.cli_agent_requests a SET status='resolved',decided_by=$3
+             WHERE a.wid=app.current_wid() AND a.id=$1 AND split_part(a.session_key,':',1)=$2
+               AND a.tool NOT LIKE 'nexbot:%'
+               AND (a.id NOT LIKE 'codex-ask:%' OR (split_part(a.session_key,':',2)='codex'
+                    AND a.kind='question' AND a.tool='request_user_input_async'))
+               AND (a.status='pending' OR (a.status='answered' AND a.decided_by='nexbot'
+                   AND a.kind='question' AND a.tool='request_user_input_async'
+                   AND split_part(a.session_key,':',2)='codex' AND (
+                       SELECT o.status FROM app.cli_agent_ops o WHERE o.wid=a.wid
+                       AND o.session_key=a.session_key AND o.device_id=$2 AND o.op='answer'
+                       AND o.created_at>=a.created_at AND o.args_json::jsonb->>'id'=a.id
+                       ORDER BY o.created_at DESC,o.legacy_seq DESC LIMIT 1
+                   )='unknown'))
+             RETURNING a.session_key",
+        )
+        .bind(id)
+        .bind(device)
+        .bind(by)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
         if resolved.is_some() {
-            self.notify_push_activity();
+            self.cli_card_closed();
         }
         Ok(resolved)
     }
@@ -270,7 +345,9 @@ impl<M> PgTx<M> {
         sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM app.cli_agent_requests
             WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2
-              AND tool NOT LIKE 'nexbot:%')",
+              AND tool NOT LIKE 'nexbot:%'
+              AND (id NOT LIKE 'codex-ask:%' OR (kind='question' AND tool='request_user_input_async'
+                  AND split_part(session_key,':',2)='codex' AND status IN ('pending','answered'))))",
         )
         .bind(id)
         .bind(device)
@@ -439,14 +516,39 @@ impl<M> PgTx<M> {
         device: &str,
         op: &str,
     ) -> Result<Option<(String, String)>> {
-        sqlx::query_as("SELECT session_key,args_json::jsonb->>'id' FROM app.cli_agent_ops WHERE wid=app.current_wid() AND id=$1 AND device_id=$2 AND op='answer' AND session_key IS NOT NULL AND args_json::jsonb->>'id' IS NOT NULL
+        sqlx::query_as(
+            "SELECT a.session_key,a.id FROM app.cli_agent_ops o
+            JOIN app.cli_agent_requests a ON a.wid=o.wid AND a.session_key=o.session_key
+              AND a.id=o.args_json::jsonb->>'id' AND a.created_at<=o.created_at
+            WHERE o.wid=app.current_wid() AND o.id=$1 AND o.device_id=$2 AND o.op='answer'
+              AND split_part(a.session_key,':',1)=$2 AND a.tool NOT LIKE 'nexbot:%'
+              AND NOT EXISTS(SELECT FROM app.cli_agent_ops newer WHERE newer.wid=o.wid
+                  AND newer.session_key=o.session_key AND newer.op='answer'
+                  AND newer.created_at>=a.created_at AND newer.legacy_seq>o.legacy_seq AND newer.args_json::jsonb->>'id'=a.id)
             UNION ALL
             SELECT a.session_key,a.id FROM app.cli_agent_ops o
             JOIN app.cli_op_receipts r ON r.wid=o.wid AND r.op_id=o.id
             JOIN app.cli_agent_requests a ON a.wid=r.wid AND r.source_key='triage_answer:'||a.id
             WHERE o.wid=app.current_wid() AND o.id=$1 AND o.device_id=$2 AND o.status='failed'
-            AND a.status='pending' AND a.tool='nexbot:triage'")
-            .bind(op).bind(device).fetch_optional(self.connection()).await.map_err(db_error)
+            AND a.status='pending' AND a.tool='nexbot:triage'",
+        )
+        .bind(op)
+        .bind(device)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)
+    }
+    pub async fn cli_card_resolved_by(&mut self, key: &str, id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT coalesce(decided_by,'nexbot') FROM app.cli_agent_requests
+             WHERE wid=app.current_wid() AND session_key=$1 AND id=$2
+               AND status IN ('answered','resolved','expired')",
+        )
+        .bind(key)
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)
     }
 }
 

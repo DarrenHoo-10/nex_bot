@@ -16,7 +16,6 @@ impl Cleaner<PgWrite> for LibraryCleanup {
             if page.phase != Phase::Memories {
                 return Err(CoreError::Invalid);
             }
-            tx.lock_workflow().await?;
             let w = tx.context().wid();
             let bot = page.bot;
             let active: bool = sqlx::query_scalar(

@@ -32,7 +32,12 @@ impl PgWrite {
         .fetch_one(self.connection())
         .await
         .map_err(db_error)?;
-        self.account_route_by_wid(wid).await?.ok_or(CoreError::Busy)
+        // A concurrent withdrawal or tombstone can win between the function
+        // call and this read. Never pass a replacement binding to activation.
+        self.account_return_route(wid)
+            .await?
+            .filter(|route| route.issuer == signup.provider.base && route.subject == signup.subject)
+            .ok_or(CoreError::Forbidden)
     }
 
     /// Called only after W has acknowledged readiness and session issuance

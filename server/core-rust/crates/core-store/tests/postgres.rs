@@ -319,12 +319,12 @@ async fn ordered_events_notify_only_after_commit() {
             store.read(&ctx).await.expect("read").cursor().await,
             Ok(Cursor(0))
         );
-        assert_eq!(b.commit().await.expect("b").cursor, Cursor(1));
-        assert_eq!(a.commit().await.expect("a").cursor, Cursor(2));
+        assert_eq!(b.commit().await.expect("b").cursor, Some(Cursor(1)));
+        assert_eq!(a.commit().await.expect("a").cursor, Some(Cursor(2)));
         assert!(
             (0..3)
                 .map(|_| notices.try_recv().expect("notice"))
-                .any(|n| n.topic == "todos" && n.cursor == Cursor(2))
+                .any(|n| n.topic == "todos" && n.cursor == Some(Cursor(2)))
         );
         let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM app.sync_event ORDER BY seq")
             .fetch_all(&db.admin)
@@ -346,7 +346,7 @@ async fn ordered_events_notify_only_after_commit() {
 }
 
 #[tokio::test]
-async fn edge_uses_private_control_tables_and_revision() {
+async fn edge_notices_use_topics_without_a_workspace_cursor() {
     async fn scenario(db: core_store::postgres::fixture::Database) {
         let store = db.edge_store().await;
         let ctx = workspace(db.wid, 1).0;
@@ -366,8 +366,19 @@ async fn edge_uses_private_control_tables_and_revision() {
             VALUES(app.current_wid(),'id','user',app.current_wid(),clock_timestamp(),1)",
         )
         .await;
-        let tx = store.write(&ctx, &f).await.expect("write");
-        assert_eq!(tx.commit().await.expect("commit").cursor, Cursor(1));
+        let mut notices = store.subscribe();
+        let published = store.watch_sync();
+        let mut tx = store.write(&ctx, &f).await.expect("write");
+        assert_eq!(tx.cursor().await, Err(CoreError::Forbidden));
+        tx.notify_on_commit("feishu.card");
+        assert_eq!(tx.commit().await.expect("commit").cursor, None);
+        let notice = notices.try_recv().expect("card wake");
+        assert_eq!(
+            (notice.wid, notice.topic, notice.cursor),
+            (db.wid, "feishu.card", None)
+        );
+        assert!(notices.try_recv().is_err());
+        assert!(!published.has_changed().unwrap());
     }
     isolated(scenario).await;
 }
@@ -977,6 +988,9 @@ mod shared_pg {
                   AND has_function_privilege(current_user,'control.protection_frozen(uuid)','EXECUTE')
                   AND has_function_privilege(current_user,'app.stock_origin_live(uuid,uuid,uuid,bigint)','EXECUTE')
                   AND has_function_privilege(current_user,'control.reconcile_effect(text,uuid,text,text,text,text)','EXECUTE')
+                  AND has_function_privilege(current_user,'control.publish_sync()','EXECUTE')
+                  AND has_function_privilege(current_user,'control.finish_sync(uuid,boolean)','EXECUTE')
+                  AND NOT has_table_privilege(current_user,'control.sync_outbox','SELECT,INSERT,UPDATE,DELETE')
                   AND NOT has_table_privilege(current_user,'control.account_route','SELECT')
                   AND NOT has_table_privilege(current_user,'control.account_sessions','SELECT')
                   AND NOT has_table_privilege(current_user,'control.identity','SELECT')
@@ -1168,7 +1182,10 @@ mod shared_pg {
             })
             .await
             .expect("append b");
-            assert_eq!(tx_b.commit().await.expect("commit b").cursor, Cursor(1));
+            assert_eq!(
+                tx_b.commit().await.expect("commit b").cursor,
+                Some(Cursor(1))
+            );
 
             // Server-side freeze of wid_a leaves wid_b completely healthy.
             sqlx::query("SELECT control.freeze($1,$2,1)")
@@ -1204,7 +1221,10 @@ mod shared_pg {
                 })
                 .await
                 .expect("append b2");
-            assert_eq!(tx_b2.commit().await.expect("commit b2").cursor, Cursor(2));
+            assert_eq!(
+                tx_b2.commit().await.expect("commit b2").cursor,
+                Some(Cursor(2))
+            );
         })
         .await;
     }
@@ -1421,7 +1441,7 @@ mod shared_pg {
             let fence = ctx.claim(&store, &call()).await.expect("claim");
             db.seed(&store, &ctx, &fence, HEAD).await;
 
-            // 1. subscribe() keeps "state" for SSE; subscribe_topics() suppresses "state"
+            // 1. subscribe() announces published state. subscribe_topics() suppresses it
             //    and emits fine-grained topics plus "outbox" when effects commit.
             let mut sse = store.subscribe();
             let mut jobs = store.subscribe_topics();
@@ -1456,7 +1476,7 @@ mod shared_pg {
             while let Ok(n) = sse.try_recv() {
                 sse_topics.push(n.topic);
             }
-            assert!(sse_topics.contains(&core_store::postgres::topics::STATE));
+            assert!(!sse_topics.contains(&core_store::postgres::topics::STATE));
             assert!(sse_topics.contains(&core_store::postgres::topics::CLI_QUEUE));
 
             let mut job_topics = Vec::new();

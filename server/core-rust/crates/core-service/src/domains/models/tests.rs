@@ -401,7 +401,6 @@ async fn models_routes_and_recovery() {
     let foreign=core_store::test_support::workspace(Uuid::new_v4(),1).0;
     assert!(store.read(&foreign).await.is_err());
     let mut tx=store.write(&ctx,&fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     let bot=Bot{id:"b",connection:None,external:false};
     let c=tx.task_model(&key,&bot,None,None).await.unwrap();
     assert!(!c.image_input);

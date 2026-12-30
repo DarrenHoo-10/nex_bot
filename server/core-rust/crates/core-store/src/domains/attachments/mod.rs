@@ -1,6 +1,10 @@
 mod lifecycle;
 pub use lifecycle::*;
+mod media;
+pub use media::{MediaSweep, ObjectOwner};
 mod objects;
+mod sweep;
+pub use sweep::AttachmentSweep;
 mod results;
 use crate::{
     ReadTx,
@@ -324,16 +328,18 @@ impl<M: Send> PgTx<M> {
 
     pub async fn attachment_blob(&mut self, id: &str) -> Result<Blob> {
         let w = self.context().wid();
-        if let Some((key,digest))=sqlx::query_as::<_,(String,String)>("SELECT object_key,ciphertext_hash FROM app.attachment_objects WHERE wid=$1 AND attachment_id=$2")
- .bind(w).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?{return Ok(Blob::Remote{key,digest})}
+        // Legacy imports can contain both an object descriptor and local
+        // bytes. Prefer the latter until the verified PUT transaction commits.
         let pieces=sqlx::query_scalar::<_,String>("SELECT ciphertext FROM (
  SELECT -1 AS part,ciphertext FROM app.attachment_bytes WHERE wid=$1 AND id=$2 UNION ALL
  SELECT part,ciphertext FROM app.archive_part p JOIN app.archive_upload a USING(wid,id) WHERE p.wid=$1 AND p.id=$2 AND a.complete
  ) b ORDER BY part").bind(w).bind(id).fetch_all(self.connection()).await.map_err(db_error)?;
-        if pieces.is_empty() {
-            return Err(bad("附件存储不可用"));
+        if !pieces.is_empty() {
+            return Ok(Blob::Local(pieces));
         }
-        Ok(Blob::Local(pieces))
+        let (key,digest)=sqlx::query_as("SELECT object_key,ciphertext_hash FROM app.attachment_objects WHERE wid=$1 AND attachment_id=$2")
+            .bind(w).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||bad("附件存储不可用"))?;
+        Ok(Blob::Remote { key, digest })
     }
     pub async fn annotations(
         &mut self,
@@ -347,49 +353,27 @@ impl<M: Send> PgTx<M> {
  .bind(w).bind(bot).bind(revision).bind(prefix.unwrap_or(revision)).fetch_all(self.connection()).await.map_err(db_error)?
  .into_iter().map(|(id,start,end,c)|Ok(Annotation{id,start,end,body:key.decrypt(&c)?.to_string()})).collect()
     }
-    pub async fn attachment_revision(&mut self, bot: &str) -> Result<i64> {
-        let wid = self.context().wid();
-        Ok(sqlx::query_scalar(
-            "SELECT revision FROM app.attachment_revision WHERE wid=$1 AND bot_id=$2",
-        )
-        .bind(wid)
-        .bind(bot)
-        .fetch_optional(self.connection())
-        .await
-        .map_err(db_error)?
-        .unwrap_or(0))
-    }
 }
 impl PgWrite {
     pub async fn cancel_archive(&mut self, id: &str, bot: &str, session: &str) -> Result<()> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         sqlx::query("DELETE FROM app.archive_upload WHERE wid=$1 AND id=$2 AND bot_id=$3 AND session_id=$4 AND NOT complete").bind(w).bind(id).bind(bot).bind(session).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
-    async fn quota(&mut self, size: i64, cli: i64) -> Result<()> {
-        let w = self.context().wid();
-        let used:i64=sqlx::query_scalar("SELECT ((SELECT coalesce(sum(size),0) FROM app.chat_attachments WHERE wid=$1)+(SELECT coalesce(sum(size),0) FROM app.archive_upload WHERE wid=$1 AND NOT complete))::bigint")
- .bind(w).fetch_one(self.connection()).await.map_err(db_error)?;
-        if cli < 0 || size <= 0 || used.saturating_add(cli).saturating_add(size) > 200 * MB as i64 {
-            return Err(bad("附件空间已满"));
-        }
-        Ok(())
-    }
-    /// D25 also takes lock_workflow before changing the shared byte quota.
     pub async fn save_attachment(
         &mut self,
         upload: Upload,
         session: &str,
-        cli: i64,
         object_key: Option<&str>,
     ) -> Result<ArchiveResult> {
-        self.lock_workflow().await?;
         let Upload {
             file,
             ciphertext,
             part,
         } = upload;
+        if !(1..=MAX_ARCHIVE as i64).contains(&file.size) {
+            return Err(bad("文件超过上传限制"));
+        }
         let w = self.context().wid();
         let at = now_ms();
         if !self.attachment_bot(&file.bot_id, true).await? {
@@ -431,7 +415,6 @@ impl PgWrite {
                 if part.index != 0 {
                     return Err(bad("请从头重试上传压缩包"));
                 }
-                self.quota(file.size, cli).await?;
                 sqlx::query("INSERT INTO app.archive_upload(wid,id,bot_id,session_id,name,size,mime,updated,object_key) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)")
  .bind(w).bind(&file.id).bind(&file.bot_id).bind(session).bind(&file.name).bind(file.size).bind(&file.mime).bind(at).bind(object_key).execute(self.connection()).await.map_err(db_error)?;
             }
@@ -476,7 +459,6 @@ impl PgWrite {
             }
             self.insert_file(&file, session, at).await?;
         } else {
-            self.quota(file.size, cli).await?;
             self.insert_file(&file, session, at).await?;
             sqlx::query("INSERT INTO app.attachment_bytes VALUES($1,$2,$3)")
                 .bind(w)
@@ -507,16 +489,24 @@ impl PgWrite {
         {
             return Err(bad("最多添加 5 个附件"));
         }
-        let mut out = vec![];
+        if ids.is_empty() {
+            return Ok(String::new());
+        }
+        let files:Vec<(String,String)>=sqlx::query_as(
+            "SELECT c.id,c.name FROM app.chat_attachments c
+             LEFT JOIN app.attachment_retained r ON r.wid=c.wid AND r.attachment_id=c.id AND c.bot_id IS NULL
+             WHERE c.wid=$1 AND c.id=ANY($2) AND coalesce(c.bot_id,r.subject_id)=$3 AND coalesce(c.session_id,'')=$4")
+            .bind(self.context().wid()).bind(ids).bind(bot).bind(session)
+            .fetch_all(self.connection()).await.map_err(db_error)?;
+        let files = files
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            let r = self
-                .attachment(id)
-                .await?
-                .filter(|r| r.session == session && r.file.bot_id == bot)
-                .ok_or(bad("附件不可用，请重新上传"))?;
+            let name = files.get(id).ok_or(bad("附件不可用，请重新上传"))?;
             out.push(format!(
                 "[{}](/api/attachments/{id})",
-                r.file.name.replace(['[', ']', '\\'], "_")
+                name.replace(['[', ']', '\\'], "_")
             ));
         }
         Ok(out.join("\n"))
@@ -529,7 +519,6 @@ impl PgWrite {
         message: &str,
     ) -> Result<()> {
         let w = self.context().wid();
-        self.lock_workflow().await?;
         let keys=sqlx::query_scalar::<_,String>("SELECT object_key FROM app.attachment_objects WHERE wid=$1 AND attachment_id=ANY($2)
             UNION SELECT object_key FROM app.pending_attachment_uploads WHERE wid=$1 AND attachment_id=ANY($2) ORDER BY object_key")
             .bind(w).bind(ids).fetch_all(self.connection()).await.map_err(db_error)?;
@@ -563,7 +552,6 @@ impl PgWrite {
         remove: bool,
         key: &WorkspaceCipher,
     ) -> Result<Vec<Annotation>> {
-        self.lock_workflow().await?;
         if !self.attachment_bot(bot, false).await? {
             return Err(error(404, "助手不存在"));
         }

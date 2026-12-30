@@ -68,7 +68,6 @@ async fn dispatch(run: &jobs::Run, request: Request) -> Result<Reply> {
             evidence_hash,
         } => {
             let mut tx = store.write(&run.context, &run.fence).await?;
-            tx.lock_workflow().await?;
             tx.resolve_device_review_hash(
                 &gateway.owner,
                 &review,

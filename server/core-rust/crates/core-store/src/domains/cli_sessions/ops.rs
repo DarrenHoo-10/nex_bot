@@ -178,7 +178,6 @@ impl PgWrite {
         req: &Operation<'_>,
         cipher: &WorkspaceCipher,
     ) -> Result<Reservation> {
-        self.lock_workflow().await?;
         if req.source.starts_with("triage_answer:") {
             // Keep the original waiter's receipt by op_id. Only definitive
             // rejections allow a new decision on the same card.
@@ -264,6 +263,17 @@ impl PgWrite {
             }
             meta["parentId"] = json!(parent);
         }
+        // cli_submit writes the workbench queue without touching the session.
+        // Pin only this board before checking automatic supervision eligibility.
+        if req.source.starts_with("supervision:")
+            && let Some(key) = key.as_deref()
+            && let Some(board) = self.cli_resolve_board(key).await?
+        {
+            let live = self.cli_lock_board(field(&board, "id")?).await?;
+            if live["session_key"] != key {
+                return Err(CoreError::Conflict);
+            }
+        }
         if matches!(req.op, "send" | "steer") {
             meta["length"] = json!(field(req.args, "text")?.encode_utf16().count());
             meta["sendVia"] = json!(req.via);
@@ -320,7 +330,6 @@ impl PgWrite {
         v: &Value,
         cipher: &WorkspaceCipher,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         let id = field(v, "opId")?;
         let row:Option<(String,String,String,Option<String>)>=sqlx::query_as("SELECT op,status,args_json,session_key FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND id=$2 FOR UPDATE")
  .bind(device).bind(id).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -410,14 +419,8 @@ impl PgWrite {
         }
         let now = now_ms();
         sqlx::query("UPDATE app.cli_agent_ops SET status=$2,error_code=$3,finished_at=$4,session_key=$5 WHERE wid=app.current_wid() AND id=$1").bind(id).bind(state).bind(code).bind(now).bind(&target).execute(self.connection()).await.map_err(db_error)?;
-        if op == "answer"
-            && (ok || uncertain)
-            && let Some(card) = args["id"].as_str()
-        {
-            sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='nexbot' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
-        }
-        if op == "answer" && state == "failed" {
-            self.cli_release_answer(id, &args).await?;
+        if op == "answer" {
+            self.cli_settle_answer(id, state, code).await?;
         }
         if !uncertain && !ok && code != Some("unknown") {
             self.cli_release_triage(id).await?;
@@ -442,10 +445,49 @@ impl PgWrite {
         Ok(valid)
     }
 
-    async fn cli_release_answer(&mut self, op: &str, args: &Value) -> Result<()> {
-        sqlx::query("UPDATE app.cli_agent_requests SET decision_json=NULL,status='pending',decided_by=NULL
-            WHERE wid=app.current_wid() AND id=$1 AND (status='pending' OR (status='answered' AND decided_by='nexbot')) AND tool NOT LIKE 'nexbot:%'")
-            .bind(field(args,"id")?).execute(self.connection()).await.map_err(db_error)?;
+    /// A late reply may settle its own op but cannot change a newer
+    /// decision or reopen a card already retired by the terminal.
+    async fn cli_settle_answer(&mut self, op: &str, state: &str, code: Option<&str>) -> Result<()> {
+        let failed = state == "failed";
+        let status: Option<String> = sqlx::query_scalar(
+            "WITH decision AS (
+                SELECT o.wid,o.id,o.session_key,o.device_id,o.created_at,o.legacy_seq,
+                    a.id AS card,
+                    ($3='turn_changed' AND split_part(o.session_key,':',2)='codex'
+                      AND o.args_json::jsonb->>'decision'='allow'
+                      AND a.kind='question' AND a.tool='request_user_input_async')
+                    OR ($3='not_found' AND (split_part(o.session_key,':',2)='codex'
+                      OR a.tool='TerminalPrompt')) AS closed
+                FROM app.cli_agent_ops o JOIN app.cli_agent_requests a
+                  ON a.wid=o.wid AND a.session_key=o.session_key AND a.id=o.args_json::jsonb->>'id'
+                WHERE o.wid=app.current_wid() AND o.id=$1 AND o.op='answer'
+            )
+            UPDATE app.cli_agent_requests a SET
+              status=CASE WHEN NOT $2 THEN 'answered' WHEN o.closed THEN 'resolved' ELSE 'pending' END,
+              decided_by=CASE WHEN NOT $2 THEN 'nexbot' WHEN o.closed THEN 'terminal' END,
+              decision_json=CASE WHEN NOT $2 THEN a.decision_json END
+            FROM decision o WHERE a.wid=o.wid AND a.id=o.card AND a.session_key=o.session_key
+              AND split_part(a.session_key,':',1)=o.device_id AND a.created_at<=o.created_at
+              AND a.tool NOT LIKE 'nexbot:%'
+              AND (a.status='pending' OR ($2 AND a.status='answered' AND a.decided_by='nexbot'))
+              AND NOT EXISTS (
+                  SELECT FROM app.cli_agent_ops newer WHERE newer.wid=o.wid AND newer.session_key=o.session_key
+                  AND newer.op='answer' AND newer.args_json::jsonb->>'id'=o.card
+                  AND newer.created_at>=a.created_at AND newer.legacy_seq>o.legacy_seq)
+            RETURNING a.status",
+        )
+        .bind(op)
+        .bind(failed)
+        .bind(code)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if matches!(status.as_deref(), Some("resolved" | "answered")) {
+            self.cli_card_closed();
+        }
+        if !failed {
+            return Ok(());
+        }
         // Keep the failing receipt for its waiter but free the card id for a new decision.
         sqlx::query(
             "UPDATE app.cli_op_receipts SET source_key='rejected-answer:'||op_id
@@ -470,7 +512,6 @@ impl PgWrite {
     /// Preserve the receipt and queue binding for the next directory round.
     /// The device may already have replied while the writer was flushing.
     pub async fn cli_write_unknown(&mut self, id: &str, socket: Uuid) -> Result<()> {
-        self.lock_workflow().await?;
         let key: Option<Option<String>> = sqlx::query_scalar(
             "UPDATE app.cli_agent_ops o SET status='unknown',finished_at=$3
              FROM app.cli_op_receipts r WHERE o.wid=app.current_wid() AND o.id=$1
@@ -516,8 +557,7 @@ impl PgWrite {
         c: &WorkspaceCipher,
         producer: bool,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
-        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
             "UPDATE app.cli_agent_ops o
             SET status='failed',error_code='not_sent',finished_at=$3,missing_socket=NULL
             FROM app.cli_op_receipts r WHERE o.wid=app.current_wid() AND o.id=$1
@@ -529,7 +569,7 @@ impl PgWrite {
             AND (o.op<>'answer' OR NOT $4 OR EXISTS(SELECT FROM app.cli_agent_requests a
                 WHERE a.wid=o.wid AND a.id=o.args_json::jsonb->>'id' AND a.session_key=o.session_key
                   AND a.status='pending' AND a.decision_json IS NOT NULL))
-            RETURNING o.op,o.args_json,o.session_key",
+            RETURNING o.op,o.session_key",
         )
         .bind(id)
         .bind(socket)
@@ -538,15 +578,12 @@ impl PgWrite {
         .fetch_optional(self.connection())
         .await
         .map_err(db_error)?;
-        let Some((op, meta, key)) = row else {
+        let Some((op, key)) = row else {
             return Ok(false);
         };
         if op == "answer" {
-            self.cli_release_answer(
-                id,
-                &serde_json::from_str(&meta).map_err(|_| CoreError::Internal)?,
-            )
-            .await?;
+            self.cli_settle_answer(id, "failed", Some("not_sent"))
+                .await?;
         }
         self.cli_release_triage(id).await?;
         sqlx::query("UPDATE app.cli_agent_supervision_actions a SET status='failed',reason='not_executed',finished_at=$2
@@ -662,7 +699,6 @@ mod tests {
             &Value::Null
         ));
     }
-
     #[test]
     fn account_upsert_meta_omits_access_code_and_api_key() {
         let pool_args = json!({
@@ -699,6 +735,7 @@ mod tests {
         assert_eq!(api_meta["engine"], "claude");
         assert_eq!(api_meta["id"], "acc_api_1");
     }
+
 }
 
 #[test]

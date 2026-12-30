@@ -49,7 +49,6 @@ impl PgWrite {
         svc: &Services<'_>,
         job: &Dispatch,
     ) -> Result<(Value, Masks)> {
-        self.lock_workflow().await?;
         trusted(self.context())?;
         if job.kind != "fetch" || !self.external_fetch_live(job).await? {
             return Err(CoreError::Forbidden);
@@ -92,7 +91,6 @@ impl PgWrite {
         err: &CoreError,
     ) -> Result<()> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         if !started {
             self.sending(a).await?;
         }
@@ -111,7 +109,6 @@ impl PgWrite {
         body: Option<&Value>,
     ) -> Result<()> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let result = if let Some(v) = body {
             self.finish(a, Outcome::Sent(&a.payload_ref)).await?;
             json!({"response":key.encrypt_json(v)?})

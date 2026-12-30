@@ -60,8 +60,6 @@ impl<A: Send + Sync, M: Send> routines::Reader<PgTx<M>> for Bridge<A> {
 impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
     fn ensure<'a>(&'a self, tx: &'a mut PgWrite, bot: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
-            // Keep the global lock order: workflow -> bot -> inbox (same as D06/D07).
-            tx.lock_workflow().await?;
             let profile = self
                 .adjacent
                 .profile(tx, bot)
@@ -70,7 +68,7 @@ impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
             if profile.external || !profile.ready {
                 return Err(CoreError::Forbidden);
             }
-            tx.lock_inbox(bot).await?;
+            tx.authorize_inbox(bot).await?;
             self.chat.selection(tx, bot).await?;
             Ok(())
         })
@@ -129,7 +127,6 @@ impl<A: Admission> routines::Runtime<PgWrite> for Bridge<A> {
     }
     fn report<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let row:Option<(String,String,String,String,i64)>=get!(tx,"SELECT t.bot_id,t.conversation_id,t.status,t.result_summary,t.run_generation FROM app.tasks t JOIN app.agent_task_links a ON t.id=a.task_id
  WHERE t.id=$1 AND a.origin='routine' AND t.ended_at IS NOT NULL AND t.result_summary IS NOT NULL AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=t.id)
  AND NOT EXISTS(SELECT FROM app.message WHERE source_key IN ('routine-report:'||t.id,'answer:'||t.id,'error:'||t.id)) FOR UPDATE OF t",task);

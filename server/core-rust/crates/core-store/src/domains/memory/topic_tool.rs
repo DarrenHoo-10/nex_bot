@@ -182,7 +182,6 @@ impl PgWrite {
         task: &str,
         args: &Value,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(r.owner)?;
         if r.public {
             return Err(error("群聊中不能查看或调整记忆主题"));
@@ -673,7 +672,6 @@ impl PgWrite {
         target: &str,
         topic: &str,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.check_manager("local-owner")?;
         let reader = Reader {
             owner: "local-owner",

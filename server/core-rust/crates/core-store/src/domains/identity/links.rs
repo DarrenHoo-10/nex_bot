@@ -365,7 +365,6 @@ impl PgWrite {
         old: Option<&str>,
         new: Option<&str>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let external =
             sqlx::query_scalar("SELECT bot_id FROM app.external_bots WHERE wid=app.current_wid()")
                 .fetch_all(self.connection())

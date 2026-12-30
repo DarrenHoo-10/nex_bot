@@ -174,36 +174,33 @@ async fn change(
 const CHANNEL_STOP: Duration = Duration::from_secs(5);
 pub const JOBS: &[jobs::Job] = &[
     jobs::Job {
-        name: "wecom.collect",
+        name: "wecom.delivery",
         owner: jobs::Owner::Workspace,
-        schedule: jobs::Schedule::Every(Duration::from_secs(3)),
+        schedule: jobs::Schedule::Every(Duration::from_secs(300)),
         stop: jobs::Stop::Cancel,
-        wake_topics: &["wecom.collect", core_store::postgres::topics::WECOM],
+        wake_topics: &[core_store::postgres::topics::WECOM],
         run: |run| {
             Box::pin(async move {
-                let db = run.state.store()?;
-                let mut queued = false;
-                loop {
-                    let mut more = false;
+                if matches!(run.phase, jobs::Phase::Recover) {
+                    let db = run.state.store()?;
                     for approvals in [true, false] {
-                        if db
-                            .read(&run.context)
-                            .await?
-                            .wecom_new_candidates(approvals)
-                            .await?
-                        {
+                        loop {
+                            if run.stop.is_cancelled() {
+                                return Ok(None);
+                            }
                             let mut tx = db.write(&run.context, &run.fence).await?;
-                            more |= tx.wecom_collect(approvals).await?;
+                            let more = tx.wecom_collect(approvals).await?;
                             tx.commit().await?;
-                            queued = true;
+                            if !more {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
                         }
                     }
-                    if !more || run.stop.is_cancelled() {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
                 }
-                if queued && let Ok(api) = run.state.service::<Wecom>() {
+                // Receiver startup and its retry timer both read the durable
+                // queue, so an in-process wake is only a latency optimization.
+                if let Ok(api) = run.state.service::<Wecom>() {
                     api.outbound.notify_waiters();
                 }
                 Ok(None)

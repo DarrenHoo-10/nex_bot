@@ -66,7 +66,7 @@ pub(super) async fn empty(pool: &PgPool, s: &State) -> Result<()> {
         "SELECT format('%I.%I',n.nspname,c.relname)
         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace=n.oid
         WHERE (n.nspname='app' OR (n.nspname='control' AND c.relname NOT IN
-            ('workspace','authority','principal','legacy_binding','bot_table_policy')))
+            ('workspace','authority','principal','principal_binding','legacy_binding','bot_table_policy')))
         AND c.relkind IN ('r','p') AND NOT c.relispartition ORDER BY 1",
     )
     .fetch_all(&mut *tx)

@@ -98,7 +98,7 @@ impl<M> PgTx<M> {
 }
 
 impl PgWrite {
-    /// Caller holds the workflow lock. Settle the D23 mail in this same transaction.
+    /// Settle the D23 mail in this same transaction.
     pub async fn cli_settle_steer(&mut self, input: &Value, c: &WorkspaceCipher) -> Result<bool> {
         let key = field(input, "sessionKey")?;
         let id = field(input, "outboxId")?;

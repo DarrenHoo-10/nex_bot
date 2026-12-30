@@ -49,7 +49,6 @@ impl PgWrite {
         port: &dyn Runtime<PgWrite>,
         d: &Decision<'_>,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         d.validate()?;
         let id:Option<String>=sqlx::query_scalar("SELECT a.tool_call_id FROM app.approvals a
           JOIN app.legacy_approval_proof p ON (p.wid,p.approval_id,p.tool_call_id)=(a.wid,a.id,a.tool_call_id)

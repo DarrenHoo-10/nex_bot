@@ -73,6 +73,8 @@ pub async fn verify_control_role(conn: &mut PgConnection) -> Result<()> {
     let registry = Registry::registered()?;
     let mut public = registry.public.all_targets()?;
     // Non-source bookkeeping granted to import by control.provision.
+    // edge_head is retained only for restoring existing snapshots. Neither
+    // sync_outbox nor the subject/role bindings are import write targets.
     public.extend(
         [
             "control.identity_nonce",
@@ -102,7 +104,32 @@ pub async fn verify_control_role(conn: &mut PgConnection) -> Result<()> {
     if !valid {
         return Err(Error::Database);
     }
+    verify_memory_schema(conn).await?;
     stock::verify_grants(conn).await
+}
+
+// An empty snapshot cannot exercise the triggers or the stored expressions.
+// The controller can check the catalogs without executing any app function.
+pub(super) async fn verify_memory_schema(conn: &mut PgConnection) -> Result<()> {
+    let ready: bool = sqlx::query_scalar(
+        "SELECT
+           (SELECT count(*)=2 FROM pg_catalog.pg_attribute
+            WHERE attrelid IN ('app.message'::regclass,'app.conversation_episodes'::regclass)
+              AND attname='content_hash' AND attgenerated='s' AND attnotnull AND NOT attisdropped)
+           AND (SELECT count(*)=6 FROM pg_catalog.pg_trigger
+                WHERE tgrelid IN ('app.assistant_memories'::regclass,'app.assistant_memory_versions'::regclass)
+                  AND tgname IN ('memory_refs_insert','memory_refs_update','memory_refs_delete')
+                  AND tgfoid='app.index_assistant_memory_refs()'::regprocedure AND tgenabled IN ('O','A'))
+           AND (SELECT bool_and(c.relrowsecurity AND c.relforcerowsecurity)
+                FROM pg_catalog.pg_partition_tree('app.assistant_memory_refs') t
+                JOIN pg_catalog.pg_class c ON c.oid=t.relid) IS TRUE",
+    )
+    .fetch_one(conn)
+    .await?;
+    if !ready {
+        return Err(Error::Database);
+    }
+    Ok(())
 }
 
 impl Destination {
@@ -235,7 +262,7 @@ async fn empty_outside(conn: &mut PgConnection, allowed: &[Uuid], primary: Uuid)
          FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
          WHERE n.nspname IN ('app','control') AND c.relkind IN ('r','p') AND NOT c.relispartition
            AND NOT(n.nspname='control' AND c.relname IN
-            ('workspace','authority','principal','legacy_binding','bot_table_policy','import_batch'))")
+            ('workspace','authority','principal','principal_binding','legacy_binding','bot_table_policy','import_batch'))")
         .fetch_all(&mut *conn).await?;
     // The gateway never owns application data. Even an existing sealed
     // gateway batch cannot make an edge wid valid in app.*.
@@ -273,6 +300,64 @@ async fn empty_outside(conn: &mut PgConnection, allowed: &[Uuid], primary: Uuid)
                 return Err(Error::BatchConflict);
             }
         }
+    }
+    Ok(())
+}
+
+/// 1035 is not a SQLite input or an importer write target. Check each JSON
+/// position, even nulls and repeated references, and reject surplus rows
+/// (including orphans) without materializing the workspace's JSON in Rust.
+pub(super) async fn verify_memory_refs(pool: &PgPool, wid: Uuid) -> Result<()> {
+    let mut expected = 0_i64;
+    for (parent, version) in [
+        ("app.assistant_memories", "r.history_version IS NULL"),
+        (
+            "app.assistant_memory_versions",
+            "r.history_version=p.version",
+        ),
+    ] {
+        let sql = format!(
+            "WITH page AS MATERIALIZED (
+               SELECT id,version,legacy_seq,refs_json::jsonb AS refs FROM {parent}
+               WHERE wid=$1 AND legacy_seq >= $2 ORDER BY legacy_seq LIMIT $3
+             )
+             SELECT max(p.legacy_seq),count(x.ord),count(hit.ord)
+             FROM page p
+             LEFT JOIN LATERAL jsonb_array_elements(p.refs) WITH ORDINALITY x(item,ord) ON true
+             LEFT JOIN LATERAL (
+               SELECT r.ord FROM app.assistant_memory_refs r
+               WHERE r.wid=$1 AND r.memory_id=p.id AND {version} AND r.ord=x.ord
+                 AND r.ref_id IS NOT DISTINCT FROM (x.item->>'id')
+                 AND r.ref_hash IS NOT DISTINCT FROM (x.item->>'hash')
+                 AND r.ref_bot_id IS NOT DISTINCT FROM (x.item->>'botId')
+               LIMIT 1
+             ) hit ON true"
+        );
+        let mut start = i64::MIN;
+        loop {
+            let (last, rows, matched): (Option<i64>, i64, i64) = sqlx::query_as(&sql)
+                .bind(wid)
+                .bind(start)
+                .bind(i64::from(CHUNK))
+                .fetch_one(pool)
+                .await?;
+            if rows != matched {
+                return Err(Error::Integrity);
+            }
+            expected = expected.checked_add(rows).ok_or(Error::Integrity)?;
+            let Some(next) = last.and_then(|n| n.checked_add(1)) else {
+                break;
+            };
+            start = next;
+        }
+    }
+    let actual: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM app.assistant_memory_refs WHERE wid=$1")
+            .bind(wid)
+            .fetch_one(pool)
+            .await?;
+    if actual != expected {
+        return Err(Error::Integrity);
     }
     Ok(())
 }

@@ -140,6 +140,11 @@ impl Resources for Directory {
         }
     }
 
+    fn archived_image_object(&self, id: &str) -> Result<String> {
+        self.objects()?
+            .key(&core_store::domains::attachments::ObjectOwner::Cli.object_id(id))
+    }
+
     fn signed_get(&self, object: &str) -> Result<Option<String>> {
         self.storage
             .objects

@@ -610,29 +610,16 @@ async fn reclaims_real_version_and_deduplicates_business_rejections() {
     isolated(scenario).await
 }
 #[tokio::test]
-async fn statement_cursor_and_bounded_recovery_purge() {
+async fn bulk_inbox_recovery_and_purge_leave_edge_head_empty() {
     async fn scenario(db: crate::postgres::fixture::Database) {
         let store = db.edge_store().await;
         let ctx = workspace(db.wid, 1).0;
         let f = ctx.claim(&store, &call()).await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
         let a = socket_fixture(&mut tx).await;
-        let before: i64 =
-            sqlx::query_scalar("SELECT cursor_value FROM control.edge_head WHERE wid=$1")
-                .bind(db.wid)
-                .fetch_one(tx.connection())
-                .await
-                .unwrap();
         sqlx::query("INSERT INTO control.feishu_router_inbox(wid,app_id,tenant_key,chat_id,message_id,payload,state,target_issuer,target_subject)
             SELECT $1,'app','tenant','direct',i::text,'{}','pending','fixture','principal' FROM generate_series(1,500) i").bind(db.wid).execute(tx.connection()).await.unwrap();
-        let after: i64 =
-            sqlx::query_scalar("SELECT cursor_value FROM control.edge_head WHERE wid=$1")
-                .bind(db.wid)
-                .fetch_one(tx.connection())
-                .await
-                .unwrap();
-        assert_eq!(after, before + 1);
-        tx.commit().await.unwrap();
+        assert!(tx.commit().await.unwrap().cursor.is_none());
         for n in [128, 256, 384, 500] {
             let mut tx = store.write(&ctx, &f).await.unwrap();
             assert_eq!(tx.recover_feishu().await.unwrap(), n < 500);
@@ -661,6 +648,11 @@ async fn statement_cursor_and_bounded_recovery_purge() {
             assert_eq!(count, n);
             tx.commit().await.unwrap();
         }
+        let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM control.edge_head)")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert!(empty);
     }
     isolated(scenario).await
 }
@@ -676,15 +668,13 @@ async fn card_lane_does_not_wait_for_ordinary_message() {
             .await
             .unwrap();
         sqlx::query("INSERT INTO control.feishu_router_inbox(wid,app_id,tenant_key,chat_id,message_id,payload,state,target_issuer,target_subject,actor_open_id,target_wid,identity_version,binding_version,kind,next_at)
-            VALUES($1,'app','tenant','direct','card','{}','pending','fixture','principal','alice',$1,1,1,'card',10)").bind(db.wid).execute(tx.connection()).await.unwrap();
+            VALUES($1,'app','tenant','direct','card:click','{}','pending','fixture','principal','alice',$1,1,1,'card',10)").bind(db.wid).execute(tx.connection()).await.unwrap();
         let route = RouteTarget {
             wid: db.wid,
             target: Target::Legacy,
         };
-        assert_eq!(
-            tx.next_feishu(route, 20).await.unwrap().unwrap().kind,
-            "card"
-        );
+        let card = tx.next_feishu(route, 20).await.unwrap().unwrap();
+        assert_eq!(card.kind, "card");
         assert_eq!(
             tx.next_feishu_lane(route, 20, false)
                 .await
@@ -694,6 +684,37 @@ async fn card_lane_does_not_wait_for_ordinary_message() {
             "old"
         );
         assert_eq!(tx.feishu_lane_due(db.wid, true).await.unwrap(), Some(5020));
+        tx.commit().await.unwrap();
+
+        let mut notices = store.subscribe_topics();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let receipt = Receipt {
+            receipt_id: "ack".into(),
+            digest: card.digest.clone(),
+            source_key: card.source_key.clone(),
+            response: Some(json!({"toast":{"content":"ok","type":"success"}})),
+        };
+        assert!(tx.finish_feishu(&card, Some(&receipt)).await.unwrap());
+        assert!(notices.try_recv().is_err());
+        assert!(tx.commit().await.unwrap().cursor.is_none());
+        let notice = notices.try_recv().unwrap();
+        assert_eq!(notice.wid, db.wid);
+        assert_eq!(notice.topic, "feishu.card");
+        assert!(notice.cursor.is_none());
+        let mut read = store.read(&ctx).await.unwrap();
+        let click = Incoming::parse(
+            "app",
+            &json!({"header":{"event_id":"click"},"event":{
+                "operator":{"tenant_key":"tenant","open_id":"alice"},
+                "context":{"open_chat_id":"direct"}
+            }}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            read.feishu_card_result(&click).await.unwrap(),
+            receipt.response
+        );
     }
     isolated(scenario).await
 }
@@ -861,10 +882,10 @@ async fn gateway_registration_replays_without_new_events_or_stale_ack() {
                 .await
                 .unwrap();
         assert_eq!(recorded, ("sent".into(), outcome.message_id.clone()));
-        let cursor = store.read(&ctx).await.unwrap().cursor().await.unwrap();
+        let mut notices = store.subscribe_topics();
         store.register_result(&ctx, &fence, &sent).await.unwrap();
         store.register_result(&ctx, &fence, &ack).await.unwrap();
-        assert!(store.read(&ctx).await.unwrap().cursor().await.unwrap() == cursor);
+        assert!(notices.try_recv().is_err());
         let other = Outcome {
             message_id: Some("om_other".into()),
             ..outcome.clone()

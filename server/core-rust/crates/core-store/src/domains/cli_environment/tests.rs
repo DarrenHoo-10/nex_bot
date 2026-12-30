@@ -115,7 +115,6 @@ async fn pre_dispatch_cancellation_releases_claim_and_sending_without_retry() {
         for sending in [false,true]{
             let source=Uuid::new_v4();
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let a=tx.cli_journal(source,"user",socket,&op).await.unwrap();
             tx.commit().await.unwrap();
             if sending{
@@ -162,4 +161,125 @@ async fn fixed_flow_deadline_and_actor_scoped_cancellation() {
         assert!(!tx.cli_update_flow("d",socket,&mut event).await.unwrap());
         tx.commit().await.unwrap();
     }).await
+}
+
+#[tokio::test]
+async fn concurrent_starts_leave_one_challenge_and_reused_ids_cannot_retire_peers() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let socket = Uuid::new_v4();
+        let flow = |id: &'static str| Flow {
+            device: "d",
+            id,
+            socket,
+            actor: "owner",
+        };
+        let args = json!({"accountId":"same","method":"device"});
+        let first = flow("one");
+        let second = flow("two");
+        let peer = flow("peer");
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.cli_reserve_flow(
+            &peer,
+            "auth_start",
+            &json!({"accountId":"other","method":"device"}),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let start = async |f: &Flow<'_>| -> Result<()> {
+            let mut tx = store.write(&ctx, &fence).await?;
+            tx.cli_reserve_flow(f, "auth_start", &args).await?;
+            tx.commit().await.map(|_| ())
+        };
+        let (a, b) = tokio::join!(start(&first), start(&second));
+        assert!(a.is_ok() || b.is_ok());
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_ne!(
+            tx.cli_visible_flow(&first).await.unwrap(),
+            tx.cli_visible_flow(&second).await.unwrap()
+        );
+        let replacement = flow("new");
+        tx.cli_reserve_flow(&replacement, "auth_start", &args)
+            .await
+            .unwrap();
+        assert!(
+            tx.cli_reserve_flow(&peer, "auth_start", &args)
+                .await
+                .is_err()
+        );
+        assert!(tx.cli_visible_flow(&replacement).await.unwrap());
+        assert!(tx.cli_visible_flow(&peer).await.unwrap());
+        assert!(!tx.cli_visible_flow(&first).await.unwrap());
+        assert!(!tx.cli_visible_flow(&second).await.unwrap());
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn binding_and_remove_validate_the_same_target_across_dispatch_and_receipt() {
+    use core_domain::legacy_crypto::WorkspaceCipher;
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let socket = Uuid::new_v4();
+        db.seed(&store,&ctx,&fence,&format!("INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+            INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
+              VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,'{socket}');
+            INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,created_at,updated_at)
+              VALUES(app.current_wid(),'board','d:pi:key','d','pi',1,1);
+            INSERT INTO app.cli_agent_accounts(wid,device_id,account_id,engine,name,built_in,is_default,shared_home,continuation_key,status,updated_at)
+              SELECT app.current_wid(),d,id,'pi',id,false,false,false,'dir','ok',1
+              FROM (VALUES('d','first'),('d','second'),('peer','second')) AS x(d,id)")).await;
+        let cipher = WorkspaceCipher::from_root(&[17;32],None).unwrap();
+        let switch = |target:&str, version:i64| json!({"id":"board","expectedVersion":version,"key":"d:pi:key","mode":"bind","accountId":target});
+        let mut removing = store.write(&ctx,&fence).await.unwrap();
+        let observed = removing.cli_account_revision("d","first").await.unwrap();
+        assert!(!removing.cli_account_referenced("d","first",&cipher).await.unwrap());
+        let mut binding = store.write(&ctx,&fence).await.unwrap();
+        binding.cli_switch(&switch("first",1),&cipher).await.unwrap();
+        binding.commit().await.unwrap();
+        assert!(removing.cli_validate_account_revision("d","first",observed).await.is_err());
+        drop(removing);
+
+        let source = Uuid::new_v4();
+        let data = json!({"deviceId":"d","id":"second"});
+        let op = Operation::parse("accounts/remove",&data).unwrap();
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        let revision = tx.cli_account_revision("d","second").await.unwrap();
+        assert!(!tx.cli_account_referenced("d","second",&cipher).await.unwrap());
+        tx.cli_validate_account_revision("d","second",revision).await.unwrap();
+        let attempt = tx.cli_journal(source,"owner",socket,&op).await.unwrap();
+        tx.commit().await.unwrap();
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        tx.sending(&attempt).await.unwrap();
+        tx.commit().await.unwrap();
+        for code in [Some(Code::Unknown),None] {
+            let mut tx = store.write(&ctx,&fence).await.unwrap();
+            assert!(tx.cli_check_account_available("d","second").await.is_err());
+            tx.cli_check_account_available("d","first").await.unwrap();
+            tx.cli_check_account_available("peer","second").await.unwrap();
+            assert_eq!(tx.cli_switch(&switch("second",2),&cipher).await,Err(CoreError::Busy));
+            drop(tx);
+            let mut tx = store.write(&ctx,&fence).await.unwrap();
+            assert!(tx.cli_settle("d",source,code).await.unwrap());
+            tx.commit().await.unwrap();
+        }
+        let mut tx = store.write(&ctx,&fence).await.unwrap();
+        let left:Vec<(String,String)> = sqlx::query_as("SELECT device_id,account_id FROM app.cli_agent_accounts ORDER BY device_id")
+            .fetch_all(tx.connection()).await.unwrap();
+        assert_eq!(left,vec![("d".to_owned(),"first".to_owned()),("peer".to_owned(),"second".to_owned())]);
+        assert_eq!(tx.cli_switch(&switch("second",2),&cipher).await,Err(CoreError::Busy));
+    }).await;
 }

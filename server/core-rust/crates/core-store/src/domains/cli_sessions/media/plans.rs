@@ -50,7 +50,6 @@ async fn scenario(db: Database) {
     }
     store.renew(&ctx, &fence).await.unwrap();
     let mut tx = store.write(&ctx, &fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     macro_rules! plan {
         ($sql:ident $(,$arg:expr)*)=>{
             {

@@ -128,7 +128,7 @@ pub trait Sources<T: Writer>: Send + Sync {
         true
     }
     /// Optional short-lived view for a single authenticated task call. The
-    /// writer must recheck each attempt and its grants under the workflow lock.
+    /// writer must recheck each attempt and its grants in the write transaction.
     /// Never persist or share the view with another call.
     fn prepare<'a>(
         &'a self,

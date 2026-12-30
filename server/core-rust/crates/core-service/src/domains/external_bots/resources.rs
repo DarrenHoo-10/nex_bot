@@ -73,7 +73,7 @@ impl Run<'_> {
                 .filter(|v| !v.is_empty())
             && let ext::Response::Json(start) = &mut reply
         {
-            // Use a new credential check, workflow lock and group exclusion
+            // Use a new credential check and group exclusion
             // snapshot for the first prompt, exactly like a standalone send.
             let send = Request {
                 op: Op::SendCli,

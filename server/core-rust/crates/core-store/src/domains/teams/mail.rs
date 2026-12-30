@@ -483,6 +483,7 @@ impl PgWrite {
                 "{name} 的待投递协作消息队列已满（{count}/10 条），请等待对方处理后再发，或按需用 `--steer` 直接引导 / `nex stop {name}` 停止后重派"
             )));
         }
+        self.team_apply_run(&c.run, c.now, false).await?;
         if failed && !steer && !self.team_revive(&w, c.now, follow).await? {
             return Ok(fail(format!(
                 "工人 {name} 失败且无法恢复，请用 `nex start` 重新派活"

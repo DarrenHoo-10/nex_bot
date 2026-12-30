@@ -32,6 +32,13 @@ fn object_records_and_tickets() {
     assert!(b.signed_get(&path).is_err());
     assert!(a.form(&path, 55, now_ms() + 10000).unwrap()["policy"].is_string());
     assert!(a.key("../x").is_err());
+    let legacy = a.key("legacy_file").unwrap();
+    a.validate(&legacy).unwrap();
+    assert!(!legacy.contains("legacy_file"));
+    assert!(
+        a.validate(&path.replace("abcd.enc", "legacy_file.enc"))
+            .is_err()
+    );
 }
 fn storage(core: &str) -> oss::Oss {
     oss::Oss::new(
@@ -107,14 +114,14 @@ impl References<PgRead, PgWrite> for Proof {
                 && b.is_none_or(|v| v == r.file.bot_id))
         })
     }
+    fn sweep_retained<'a>(&'a self, _: &'a mut PgRead, row: &'a Record) -> Pending<'a, bool> {
+        Box::pin(async { Ok(row.message.is_some()) })
+    }
     fn retained<'a>(&'a self, _: &'a mut PgWrite, r: &'a Record) -> Pending<'a, bool> {
         Box::pin(async { Ok(r.message.is_some()) })
     }
-    fn cli_bytes<'a>(&'a self, _: &'a mut PgWrite) -> Pending<'a, i64> {
-        Box::pin(async { Ok(0) })
-    }
-    fn cli_object<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, bool> {
-        Box::pin(async { Ok(false) })
+    fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
+        Box::pin(tx.cli_object(key))
     }
     fn snapshot<'a>(
         &'a self,
@@ -179,19 +186,17 @@ async fn durable_multipart_and_concurrent_annotations() {
         let mut tx = store.write(&ctx, &f).await.unwrap();
         for _ in 0..2 {
             assert!(matches!(
-                tx.save_attachment(part(0, "a"), "s", 0, None)
-                    .await
-                    .unwrap(),
+                tx.save_attachment(part(0, "a"), "s", None).await.unwrap(),
                 ArchiveResult::Next { next_part: 1 }
             ))
         }
         assert!(
-            tx.save_attachment(part(0, "different"), "s", 0, None)
+            tx.save_attachment(part(0, "different"), "s", None)
                 .await
                 .is_err()
         );
         assert!(
-            tx.save_attachment(part(1, "b"), "other", 0, None)
+            tx.save_attachment(part(1, "b"), "other", None)
                 .await
                 .is_err()
         );
@@ -202,13 +207,10 @@ async fn durable_multipart_and_concurrent_annotations() {
         let mut tx = store.write(&ctx, &f).await.unwrap();
         for _ in 0..2 {
             assert!(matches!(
-                tx.save_attachment(part(1, "b"), "s", 0, None)
-                    .await
-                    .unwrap(),
+                tx.save_attachment(part(1, "b"), "s", None).await.unwrap(),
                 ArchiveResult::Complete { .. }
             ))
         }
-        assert_eq!(tx.attachment_revision("b").await.unwrap(), 1);
         assert!(
             matches!(tx.attachment_blob(&upload_id).await.unwrap(),Blob::Local(v) if v.len()==2)
         );
@@ -478,7 +480,7 @@ async fn isolated_oss_range_withdraw_and_retry() {
         let recovered = input.file.id.clone();
         let key = files.objects.as_ref().unwrap().key(&recovered).unwrap();
         let payload = input.ciphertext.clone();
-        tx.save_attachment(input, "fixture", 0, Some(&key))
+        tx.save_attachment(input, "fixture", Some(&key))
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -624,7 +626,7 @@ async fn lost_multipart_and_delete_replies_recover_without_reencrypting() {
                     digest: format!("part{index}"),
                 }),
             };
-            tx.save_attachment(input, "fixture", 0, Some(&key))
+            tx.save_attachment(input, "fixture", Some(&key))
                 .await
                 .unwrap();
         }
@@ -825,31 +827,87 @@ async fn blocked_uploads_do_not_starve_probes_or_deletions() {
         let at = now_ms();
         let mut seen = std::collections::HashSet::new();
         for _ in 0..4 {
+            let page = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .unknown_objects(at)
+                .await
+                .unwrap();
+            let competing = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .unknown_objects(at)
+                .await
+                .unwrap();
             let mut tx = store.write(&ctx, &f).await.unwrap();
-            let probes = tx.unknown_objects(at).await.unwrap();
+            let probes = tx.reserve_object_probes(page).await.unwrap();
             assert_eq!(probes.len(), 16);
             for a in probes {
                 assert!(seen.insert(a.payload_ref))
             }
             tx.commit().await.unwrap();
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            assert!(
+                tx.reserve_object_probes(competing)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            tx.commit().await.unwrap();
         }
         assert_eq!(seen.len(), 64);
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .unknown_objects(at + 59999)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let page = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .unknown_objects(at + 60000)
+            .await
+            .unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        assert!(tx.unknown_objects(at + 59999).await.unwrap().is_empty());
-        assert_eq!(tx.unknown_objects(at + 60000).await.unwrap().len(), 16);
+        assert_eq!(tx.reserve_object_probes(page).await.unwrap().len(), 16);
         tx.commit().await.unwrap();
         db.seed(
             &store,
             &ctx,
             &f,
-            "UPDATE app.attachment_probe SET checks=8,next_check=0",
+            "UPDATE app.attachment_probe SET checks=8,next_check=9223372036854775807",
         )
         .await;
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .unknown_objects(now_ms())
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        assert!(tx.unknown_objects(now_ms()).await.unwrap().is_empty());
         let key = object_effect(PUT, "12").unwrap();
         tx.resume_object_probe(&key).await.unwrap();
-        let resumed = tx.unknown_objects(now_ms()).await.unwrap();
+        tx.commit().await.unwrap();
+        let page = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .unknown_objects(now_ms())
+            .await
+            .unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let resumed = tx.reserve_object_probes(page).await.unwrap();
         assert_eq!(resumed.len(), 1);
         assert_eq!(resumed[0].payload_ref, "12");
         assert_eq!(
@@ -860,27 +918,34 @@ async fn blocked_uploads_do_not_starve_probes_or_deletions() {
     isolated(run).await
 }
 #[tokio::test]
-async fn quota_serializes_two_competing_uploads() {
+async fn parallel_uploads_ignore_legacy_workspace_usage() {
     isolated(|db| async move {
         let store = db.store().await;
         let (ctx, _) = workspace(db.wid, 1);
         let f = ctx.claim(&store, &call()).await.unwrap();
         db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.chat_attachments(wid,id,name,mime,size)
+             VALUES(app.current_wid(),'old','legacy','application/octet-stream',209715200)",
+        )
+        .await;
         let save = || async {
             let mut tx = store.write(&ctx, &f).await.unwrap();
             let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
             let input =
                 upload(&json!({"botId":"b","name":"a.txt","data":"YQ=="}), &cipher).unwrap();
-            let result = tx
-                .save_attachment(input, "fixture", (200 * MB - 1) as i64, None)
-                .await;
+            let result = tx.save_attachment(input, "fixture", None).await;
             if result.is_ok() {
                 tx.commit().await.unwrap();
             }
             result.map(|_| ())
         };
         let (a, b) = tokio::join!(save(), save());
-        assert!(matches!((a,b),(Ok(()),Err(e))|(Err(e),Ok(())) if e==bad("附件空间已满")));
+        a.unwrap();
+        b.unwrap();
     })
     .await
 }
@@ -1039,7 +1104,8 @@ async fn sweep_isolates_bad_rows_and_bounds_deletion_scan() {
         db.seed(&store, &ctx, &f, MESSAGES).await;
         db.seed(&store,&ctx,&f,"INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at,message_id)
           VALUES(app.current_wid(),'bad/key','b','fixture','bad','text/plain',1,1,'m'),
-                (app.current_wid(),'abcd','b','fixture','ok','text/plain',1,2,'m')").await;
+                (app.current_wid(),'abcd','b','fixture','ok','text/plain',1,2,'m');
+          INSERT INTO app.attachment_bytes SELECT wid,id,'fixture' FROM app.chat_attachments").await;
         let proof = Arc::new(Proof(ctx.clone(), AtomicBool::new(true)));
         let oss = storage("workspace");
         let key = oss.key("abcd").unwrap();
@@ -1205,7 +1271,6 @@ async fn lifecycle_cleanup_tracks_private_objects_and_never_duplicates_legacy_de
                 .is_err()
         );
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert!(tx.stage_object("new", "key1", 1).await.is_err());
         assert!(tx.confirm_object("new", "key1", "hash").await.is_err());
         assert!(tx.attach_avatar_object("new", "key1").await.is_err());
@@ -1519,3 +1584,5 @@ mod batch_tests;
 mod delete_tests;
 #[path = "lifecycle_tests.rs"]
 mod lifecycle_tests;
+#[path = "media_tests.rs"]
+mod media_tests;

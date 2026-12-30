@@ -400,11 +400,12 @@ impl<M: Send> PgTx<M> {
                 m.bot_id = $7
                 OR ($6::text IS NOT NULL AND m.id = $6)
                 OR EXISTS(
-                  SELECT FROM jsonb_array_elements(m.refs_json::jsonb) r
-                  LEFT JOIN app.message msg ON msg.wid=m.wid AND msg.id=r->>'id' AND msg.bot_id=$7
-                  LEFT JOIN app.conversation_episodes ep ON ep.wid=m.wid
-                    AND starts_with(r->>'id','episode:') AND ep.id=substr(r->>'id',9) AND ep.bot_id=$7
-                  WHERE msg.id IS NOT NULL OR ep.id IS NOT NULL
+                  SELECT FROM app.assistant_memory_refs r
+                  LEFT JOIN app.message msg ON msg.wid=r.wid AND msg.id=r.ref_id AND msg.bot_id=$7
+                  LEFT JOIN app.conversation_episodes ep ON ep.wid=r.wid
+                    AND starts_with(r.ref_id,'episode:') AND ep.id=substr(r.ref_id,9) AND ep.bot_id=$7
+                  WHERE r.wid=m.wid AND r.memory_id=m.id AND r.history_version IS NULL
+                    AND (msg.id IS NOT NULL OR ep.id IS NOT NULL)
                 )
               )";
         let live = read::authorized(seed, read::Access::Bot, "true");
@@ -446,6 +447,7 @@ impl<M: Send> PgTx<M> {
         ) {
             return Ok(vec![]);
         }
+        let verified = read::owner_verified_refs();
         let sources = read::SOURCES.replace(
             "b.status<>'deleted'",
             "b.status<>'deleted' AND ($7::text IS NULL OR b.id<>$7)",
@@ -473,11 +475,12 @@ impl<M: Send> PgTx<M> {
                   m.bot_id = $6
                   OR ($5::text IS NOT NULL AND m.id = $5)
                   OR EXISTS(
-                    SELECT FROM jsonb_array_elements(m.refs_json::jsonb) r
-                    LEFT JOIN app.message msg ON msg.wid=m.wid AND msg.id=r->>'id' AND msg.bot_id=$6
-                    LEFT JOIN app.conversation_episodes ep ON ep.wid=m.wid
-                      AND starts_with(r->>'id','episode:') AND ep.id=substr(r->>'id',9) AND ep.bot_id=$6
-                    WHERE msg.id IS NOT NULL OR ep.id IS NOT NULL
+                    SELECT FROM app.assistant_memory_refs r
+                    LEFT JOIN app.message msg ON msg.wid=r.wid AND msg.id=r.ref_id AND msg.bot_id=$6
+                    LEFT JOIN app.conversation_episodes ep ON ep.wid=r.wid
+                      AND starts_with(r.ref_id,'episode:') AND ep.id=substr(r.ref_id,9) AND ep.bot_id=$6
+                    WHERE r.wid=m.wid AND r.memory_id=m.id AND r.history_version IS NULL
+                      AND (msg.id IS NOT NULL OR ep.id IS NOT NULL)
                   )
                 )
             ),
@@ -489,7 +492,7 @@ impl<M: Send> PgTx<M> {
               JOIN app.assistant_topic_evidence e ON e.wid=m.wid AND e.topic_id=m.id
             ),
             candidates AS MATERIALIZED (
-              SELECT m.wid, m.id, m.bot_id, m.kind, m.content, m.refs_json, t.owner AS topic_owner
+              SELECT m.wid, m.id, m.bot_id, m.kind, t.owner AS topic_owner
               FROM needed n
               JOIN app.assistant_memories m ON m.wid=n.wid AND m.id=n.id
               JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
@@ -507,31 +510,10 @@ impl<M: Send> PgTx<M> {
                   SELECT FROM hidden h
                   WHERE (h.kind='memories' AND h.ids ? m.id) OR (h.kind='bots' AND h.ids ? m.bot_id)
                 )
-                AND jsonb_array_length(m.refs_json::jsonb)>0
             ),
-            source_ids AS MATERIALIZED (
-              SELECT DISTINCT ref->>'id' AS id
-              FROM candidates m CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) ref
-            ),
-            source_hashes AS MATERIALIZED (
-              SELECT
-                (SELECT jsonb_object_agg(s.id,jsonb_build_array(s.bot_id,encode(sha256(convert_to(s.content,'UTF8')),'hex')))
-                 FROM originals s WHERE s.id=ANY(ARRAY(SELECT id FROM source_ids))) AS msgs,
-                (SELECT jsonb_object_agg('episode:'||e.id,jsonb_build_array(e.bot_id,encode(sha256(convert_to(e.body,'UTF8')),'hex')))
-                 FROM episodes e WHERE e.id=ANY(ARRAY(SELECT substr(id,9) FROM source_ids WHERE starts_with(id,'episode:')))) AS briefs
-            ),
+            {verified},
             valid AS MATERIALIZED (
-              SELECT m.* FROM candidates m
-              WHERE NOT EXISTS(
-                SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
-                WHERE (
-                  ((SELECT msgs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
-                   AND ((SELECT msgs FROM source_hashes)->(ref->>'id')->>0=m.bot_id OR m.topic_owner='user'))
-                  OR
-                  ((SELECT briefs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
-                   AND ((SELECT briefs FROM source_hashes)->(ref->>'id')->>0=m.bot_id OR m.topic_owner='user'))
-                ) IS NOT TRUE
-              )
+              SELECT m.* FROM candidates m JOIN leaves l ON l.wid=m.wid AND l.id=m.id
             ),
             complete AS (
               SELECT v.* FROM valid v

@@ -179,7 +179,7 @@ async fn dst_collapse_restart_and_one_dispatch() {
         let now = due + 7 * DAY + 1000;
         let tick = async |at: i64| {
             let mut tx = store.write(&ctx, &fence).await?;
-            tx.routines_lock().await?;
+            tx.routines_now().await?;
             tx.routine_tick_at(&Adapter, at).await?;
             tx.commit().await?;
             Ok::<(), CoreError>(())
@@ -263,7 +263,7 @@ async fn imported_slot_cannot_dispatch_again_even_with_a_stale_cursor() {
             INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
             VALUES(app.current_wid(),'slot','legacy',1,300001,'succeeded','old-task',300001,'plan','test','monitor','schedule',1,5);").await;
         let mut tx = store.write(&ctx, &fence).await.expect("tx");
-        tx.routines_lock().await.expect("lock");
+        tx.routines_now().await.expect("lock");
         tx.routine_tick_at(&Adapter, 300002)
             .await
             .expect("cross cut");
@@ -296,7 +296,7 @@ async fn imported_daily_same_date_and_external_bot_do_not_dispatch() {
         (app.current_wid(),'stale','r',1,1792140900000,'pending',1,'p','x','report','schedule',0,5),
         (app.current_wid(),'manual','e',1,1,'pending',1,'p','x','report','manual',0,5);").await;
         let mut tx = store.write(&ctx, &f).await.expect("start");
-        tx.routines_lock().await.expect("lock");
+        tx.routines_now().await.expect("lock");
         tx.routine_tick_at(&Adapter, 1792141200001)
             .await
             .expect("tick");
@@ -348,7 +348,7 @@ async fn retry_failures_report_and_broken_dispatch_is_isolated() {
           (app.current_wid(),'broken','b',1,4,'pending',NULL,1,'broken','x','monitor','schedule',0,5,999,NULL),
           (app.current_wid(),'other','d',1,5,'pending',NULL,1,'works','x','monitor','schedule',0,5,999,NULL);").await;
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.routines_lock().await.expect("lock");
+        tx.routines_now().await.expect("lock");
         assert!(
             !tx.routine_can_start(&Adapter, "routine:t2", false)
                 .await
@@ -387,7 +387,6 @@ async fn daily_reschedule_only_counts_executed_slots() {
             ("cancelled", 1, 0),
         ] {
             let mut tx = store.write(&ctx, &f).await.expect("write");
-            tx.lock_workflow().await.expect("workflow");
             let mut data = json!({"id":"plan","botId":"b","name":"check","prompt":"x","scheduleKind":"daily","localTime":"09:00","timeZone":"Asia/Shanghai"});
             tx.configure_routine(&Adapter, &data, "UTC")
                 .await
@@ -397,7 +396,7 @@ async fn daily_reschedule_only_counts_executed_slots() {
             let due = next_daily(
                 "09:10",
                 "Asia/Shanghai",
-                tx.routines_lock().await.expect("clock"),
+                tx.routines_now().await.expect("clock"),
             )
             .expect("daily");
             sqlx::query("INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts)
@@ -435,7 +434,7 @@ async fn busy_dispatch_rolls_back_only_that_item_and_backs_off_after_commit() {
             SELECT app.current_wid(),id,id,CASE WHEN id='b' THEN 'busy' ELSE 'ok' END,'x','interval',60000,'UTC',1,10,1,1,'monitor' FROM app.bots WHERE id IN ('b','c');").await;
         for ms in [250, 500, 1000] {
             let mut tx = store.write(&ctx, &f).await.expect("write");
-            tx.routines_lock().await.expect("lock");
+            tx.routines_now().await.expect("lock");
             tx.routine_tick_at(&Adapter, 11).await.expect("tick");
             assert_eq!(
                 tx.commit_workflow_batch(DUE).await,
@@ -475,7 +474,7 @@ async fn twelve_locked_plans_yield_to_foreground_and_resume_past_the_locks() {
             .bind(db.wid).fetch_all(&mut *holder).await.expect("lock plans");
         assert_eq!(locks.len(), 12);
         let mut batch = store.write(&ctx, &f).await.expect("background");
-        batch.routines_lock().await.expect("workflow");
+        batch.routines_now().await.expect("clock");
         let worker = async {
             batch.routine_tick_at(&Adapter, 15).await.expect("tick");
             assert!(batch.batch_full());
@@ -487,25 +486,30 @@ async fn twelve_locked_plans_yield_to_foreground_and_resume_past_the_locks() {
         let foreground = async {
             let mut writer = store.write(&ctx, &f).await.expect("foreground");
             let start = Instant::now();
-            writer
-                .lock_workflow()
-                .await
-                .expect("foreground must not starve");
+            // Retry the one resource after a bounded row-lock timeout.
+            let due = loop {
+                writer.begin_item().await.unwrap();
+                let result = sqlx::query_scalar::<_,i64>("UPDATE app.agent_routines SET name='updated' WHERE wid=$1 AND id='plan1' RETURNING next_due_at")
+                    .bind(db.wid).fetch_one(writer.connection()).await.map_err(crate::postgres::db_error);
+                match writer.end_item(result).await.unwrap() {
+                    Ok(due) => break due,
+                    Err(CoreError::Busy) if start.elapsed() < Duration::from_secs(1) => continue,
+                    Err(err) => panic!("unexpected {err:?}"),
+                }
+            };
             let elapsed = start.elapsed();
             eprintln!(
                 "G5_FOREGROUND twelve locked plans: {} ms",
                 elapsed.as_millis()
             );
             assert!(elapsed < Duration::from_millis(1200));
-            let due:i64=sqlx::query_scalar("UPDATE app.agent_routines SET name='updated' WHERE wid=$1 AND id='plan1' RETURNING next_due_at")
-                .bind(db.wid).fetch_one(writer.connection()).await.expect("first sibling committed");
             assert_eq!(due, 60001);
             writer.commit().await.expect("foreground commit");
         };
         tokio::join!(worker, foreground);
         for _ in 0..8 {
             let mut tx = store.write(&ctx, &f).await.expect("resume");
-            tx.routines_lock().await.expect("workflow");
+            tx.routines_now().await.expect("clock");
             tx.routine_tick_at(&Adapter, 15).await.expect("tick");
             let reached: bool = sqlx::query_scalar(
                 "SELECT next_due_at>15 FROM app.agent_routines WHERE wid=$1 AND id='plan14'",
@@ -534,12 +538,680 @@ async fn twelve_locked_plans_yield_to_foreground_and_resume_past_the_locks() {
         );
         holder.rollback().await.expect("unlock");
         let mut tx = store.write(&ctx, &f).await.expect("wrap");
-        tx.routines_lock().await.expect("lock");
+        tx.routines_now().await.expect("lock");
         tx.routine_tick_at(&Adapter, 15).await.expect("retry");
         tx.commit_workflow_batch(DUE).await.expect("commit retry");
         let count:i64=sqlx::query_scalar("SELECT count(*) FROM app.routine_occurrences WHERE wid=$1 AND attempt=1 AND status='running'")
             .bind(db.wid).fetch_one(&db.admin).await.expect("settled");
         assert_eq!(count, 14);
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn advance_and_expire_skip_concurrent_pause_delete_and_reschedule() {
+    use crate::postgres::PgStore;
+    use core_domain::access::WriteFence;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct AllowAll;
+    impl Runtime<PgWrite> for AllowAll {
+        fn ensure<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start<'a>(&'a self, tx: &'a mut PgWrite, w: Work<'a>) -> Pending<'a, Admission> {
+            Adapter.start(tx, w)
+        }
+        fn evidence<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, Evidence> {
+            Adapter.evidence(tx, task)
+        }
+        fn cancel<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            task: &'a str,
+            reason: &'static str,
+        ) -> Pending<'a, ()> {
+            Adapter.cancel(tx, task, reason)
+        }
+        fn report<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
+            Adapter.report(tx, task)
+        }
+        fn audit<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            a: &'static str,
+            id: &'a str,
+            d: Value,
+        ) -> Pending<'a, ()> {
+            Adapter.audit(tx, a, id, d)
+        }
+    }
+
+    struct RacingRuntime {
+        store: PgStore,
+        ctx: WorkspaceContext,
+        fence: WriteFence,
+        advance_fired: AtomicBool,
+        expire_fired: AtomicBool,
+        rescheduled_due: Mutex<Option<i64>>,
+        reported: Mutex<Vec<String>>,
+    }
+
+    impl Runtime<PgWrite> for RacingRuntime {
+        fn ensure<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start<'a>(&'a self, tx: &'a mut PgWrite, w: Work<'a>) -> Pending<'a, Admission> {
+            Adapter.start(tx, w)
+        }
+        fn evidence<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, Evidence> {
+            Adapter.evidence(tx, task)
+        }
+        fn cancel<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            task: &'a str,
+            reason: &'static str,
+        ) -> Pending<'a, ()> {
+            Adapter.cancel(tx, task, reason)
+        }
+        fn report<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
+            Box::pin(async move {
+                self.reported.lock().unwrap().push(task.to_owned());
+                if task == "routine:exp_sync" && !self.expire_fired.swap(true, Ordering::SeqCst) {
+                    let mut tx2 = self.store.write(&self.ctx, &self.fence).await?;
+                    tx2.change_routine(
+                        &AllowAll,
+                        "delete",
+                        &json!({"id":"r_exp_cancel","version":1}),
+                        "UTC",
+                    )
+                    .await?;
+                    tx2.commit().await?;
+                }
+                Ok(())
+            })
+        }
+        fn audit<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            action: &'static str,
+            id: &'a str,
+            _: Value,
+        ) -> Pending<'a, ()> {
+            Box::pin(async move {
+                if action == "routine.advance_failed"
+                    && id == "r_trigger"
+                    && !self.advance_fired.swap(true, Ordering::SeqCst)
+                {
+                    let mut tx2 = self.store.write(&self.ctx, &self.fence).await?;
+                    tx2.change_routine(
+                        &AllowAll,
+                        "toggle",
+                        &json!({"id":"r_pause","version":1,"enabled":false}),
+                        "UTC",
+                    )
+                    .await?;
+                    tx2.change_routine(
+                        &AllowAll,
+                        "delete",
+                        &json!({"id":"r_delete","version":1}),
+                        "UTC",
+                    )
+                    .await?;
+                    tx2.configure_routine(
+                        &AllowAll,
+                        &json!({
+                            "id":"r_resched",
+                            "botId":"d",
+                            "name":"rescheduled",
+                            "prompt":"x",
+                            "scheduleKind":"interval",
+                            "intervalMinutes":10,
+                            "version":1
+                        }),
+                        "UTC",
+                    )
+                    .await?;
+                    tx2.configure_routine(
+                        &AllowAll,
+                        &json!({
+                            "id":"r_edited_fail",
+                            "botId":"c",
+                            "name":"fixed",
+                            "prompt":"x",
+                            "scheduleKind":"daily",
+                            "localTime":"09:00",
+                            "timeZone":"UTC",
+                            "version":1
+                        }),
+                        "UTC",
+                    )
+                    .await?;
+                    let due: i64 = sqlx::query_scalar(
+                        "SELECT next_due_at FROM app.agent_routines WHERE wid=$1 AND id='r_resched'",
+                    )
+                    .bind(self.ctx.wid())
+                    .fetch_one(tx2.connection())
+                    .await
+                    .map_err(db_error)?;
+                    *self.rescheduled_due.lock().unwrap() = Some(due);
+                    tx2.commit().await?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+        let mut clock = store.write(&ctx, &fence).await.expect("clock tx");
+        let now = clock.routines_now().await.expect("clock");
+        drop(clock);
+        let due_base = now - 60_000;
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,local_time,time_zone,enabled,next_due_at,version,created_at,task_kind) VALUES
+                (app.current_wid(),'r_trigger','b','bad','x','daily',NULL,'09:00','Bad/Zone',1,{d0},1,1,'report'),
+                (app.current_wid(),'r_pause','b','pause','x','interval',300000,NULL,'UTC',1,{d1},1,1,'monitor'),
+                (app.current_wid(),'r_delete','c','del','x','interval',300000,NULL,'UTC',1,{d2},1,1,'monitor'),
+                (app.current_wid(),'r_resched','d','old','x','interval',300000,NULL,'UTC',1,{d3},1,1,'monitor'),
+                (app.current_wid(),'r_edited_fail','c','bad2','x','daily',NULL,'09:00','Bad/Zone',1,{d4},1,1,'report');",
+                d0 = due_base,
+                d1 = due_base + 1,
+                d2 = due_base + 2,
+                d3 = due_base + 3,
+                d4 = due_base + 4,
+            ),
+        )
+        .await;
+
+        let racing = RacingRuntime {
+            store: store.clone(),
+            ctx: ctx.clone(),
+            fence: fence.clone(),
+            advance_fired: AtomicBool::new(false),
+            expire_fired: AtomicBool::new(false),
+            rescheduled_due: Mutex::new(None),
+            reported: Mutex::new(Vec::new()),
+        };
+
+        let mut tx = store.write(&ctx, &fence).await.expect("tick tx");
+        tx.routines_now().await.expect("now");
+        tx.routine_tick_at(&racing, now).await.expect("tick");
+        tx.commit().await.expect("commit");
+        assert!(racing.advance_fired.load(Ordering::SeqCst));
+
+        let rescheduled_due = racing
+            .rescheduled_due
+            .lock()
+            .unwrap()
+            .expect("rescheduled due");
+        let rows: Vec<(String, i64, i64, Option<i64>, Option<i64>, String)> = sqlx::query_as(
+            "SELECT id, enabled, version, deleted_at, next_due_at, time_zone
+             FROM app.agent_routines WHERE wid=$1 ORDER BY id",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("plans");
+        for (id, enabled, version, deleted_at, next_due_at, tz) in rows {
+            match id.as_str() {
+                "r_trigger" => assert_eq!((enabled, version), (0, 1)),
+                "r_pause" => {
+                    assert_eq!((enabled, version), (0, 2));
+                    assert!(deleted_at.is_none());
+                }
+                "r_delete" => {
+                    assert_eq!((enabled, version), (0, 2));
+                    assert!(deleted_at.is_some());
+                }
+                "r_resched" => {
+                    assert_eq!((enabled, version), (1, 2));
+                    assert_eq!(next_due_at, Some(rescheduled_due));
+                }
+                "r_edited_fail" => {
+                    assert_eq!((enabled, version), (1, 2));
+                    assert_eq!(tz, "UTC");
+                }
+                other => panic!("unexpected plan {other}"),
+            }
+        }
+        let occ_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.routine_occurrences WHERE wid=$1")
+                .bind(db.wid)
+                .fetch_one(&db.admin)
+                .await
+                .expect("no stale occurrences");
+        assert_eq!(occ_count, 0);
+
+        // Concurrent cancel during routines.expire must not overwrite 'cancelled' or report.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind) VALUES
+              (app.current_wid(),'r_exp_sync','b','sync','x','interval',300000,'UTC',0,NULL,1,1,'monitor'),
+              (app.current_wid(),'r_exp_cancel','c','cancel','x','interval',300000,'UTC',1,9999999999999,1,1,'monitor');
+             INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES
+              (app.current_wid(),'c:exp_sync','b','local-owner','open'),
+              (app.current_wid(),'c:exp_cancel','c','local-owner','open');
+             INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at) VALUES
+              (app.current_wid(),'routine:exp_sync','b','local-owner','c:exp_sync','failed',1,100),
+              (app.current_wid(),'routine:exp_cancel','c','local-owner','c:exp_cancel','failed',1,100);
+             INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,task_id,created_at,name,prompt,task_kind,trigger_source,attempt,max_attempts,expires_at,retry_at) VALUES
+              (app.current_wid(),'occ_exp_sync','r_exp_sync',1,1,'retrying','routine:exp_sync',1,'sync','x','monitor','schedule',1,5,2,2),
+              (app.current_wid(),'occ_exp_cancel','r_exp_cancel',1,2,'retrying','routine:exp_cancel',1,'cancel','x','monitor','schedule',1,5,3,3);",
+        )
+        .await;
+
+        let mut tx = store.write(&ctx, &fence).await.expect("expire tx");
+        tx.routines_now().await.expect("now");
+        tx.routine_tick_at(&racing, 10).await.expect("expire tick");
+        tx.commit().await.expect("expire commit");
+        assert!(racing.expire_fired.load(Ordering::SeqCst));
+
+        let states: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, status FROM app.routine_occurrences
+             WHERE wid=$1 AND id IN ('occ_exp_sync','occ_exp_cancel') ORDER BY id",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("expire states");
+        assert_eq!(
+            states,
+            vec![
+                ("occ_exp_cancel".into(), "cancelled".into()),
+                ("occ_exp_sync".into(), "failed".into()),
+            ]
+        );
+        assert_eq!(
+            *racing.reported.lock().unwrap(),
+            vec!["routine:exp_sync".to_owned()]
+        );
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn ready_rechecks_concurrent_cancel_reschedule_and_rolls_back_on_dispatch_conflict() {
+    use crate::postgres::PgStore;
+    use core_domain::access::WriteFence;
+    use std::sync::Mutex;
+
+    struct AllowAll;
+    impl Runtime<PgWrite> for AllowAll {
+        fn ensure<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start<'a>(&'a self, tx: &'a mut PgWrite, w: Work<'a>) -> Pending<'a, Admission> {
+            Adapter.start(tx, w)
+        }
+        fn evidence<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, Evidence> {
+            Adapter.evidence(tx, task)
+        }
+        fn cancel<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            task: &'a str,
+            reason: &'static str,
+        ) -> Pending<'a, ()> {
+            Adapter.cancel(tx, task, reason)
+        }
+        fn report<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
+            Adapter.report(tx, task)
+        }
+        fn audit<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            a: &'static str,
+            id: &'a str,
+            d: Value,
+        ) -> Pending<'a, ()> {
+            Adapter.audit(tx, a, id, d)
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum MidStartAction {
+        Toggle {
+            plan: &'static str,
+        },
+        Delete {
+            plan: &'static str,
+        },
+        Reschedule {
+            plan: &'static str,
+            bot: &'static str,
+        },
+    }
+
+    struct ReadyRace {
+        store: PgStore,
+        ctx: WorkspaceContext,
+        fence: WriteFence,
+        trigger_source: &'static str,
+        action: MidStartAction,
+        started: Mutex<Vec<String>>,
+        reported: Mutex<Vec<String>>,
+    }
+
+    impl Runtime<PgWrite> for ReadyRace {
+        fn ensure<'a>(&'a self, _: &'a mut PgWrite, _: &'a str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start<'a>(&'a self, tx: &'a mut PgWrite, w: Work<'a>) -> Pending<'a, Admission> {
+            Box::pin(async move {
+                let matched = w.source == self.trigger_source;
+                self.started.lock().unwrap().push(w.source.to_owned());
+                let admitted = Adapter.start(tx, w).await?;
+                if matched {
+                    let mut tx2 = self.store.write(&self.ctx, &self.fence).await?;
+                    match self.action {
+                        MidStartAction::Toggle { plan } => {
+                            tx2.change_routine(
+                                &AllowAll,
+                                "toggle",
+                                &json!({"id":plan,"version":1,"enabled":false}),
+                                "UTC",
+                            )
+                            .await?;
+                        }
+                        MidStartAction::Delete { plan } => {
+                            tx2.change_routine(
+                                &AllowAll,
+                                "delete",
+                                &json!({"id":plan,"version":1}),
+                                "UTC",
+                            )
+                            .await?;
+                        }
+                        MidStartAction::Reschedule { plan, bot } => {
+                            tx2.configure_routine(
+                                &AllowAll,
+                                &json!({
+                                    "id":plan,
+                                    "botId":bot,
+                                    "name":"resched",
+                                    "prompt":"x",
+                                    "scheduleKind":"interval",
+                                    "intervalMinutes":10,
+                                    "version":1
+                                }),
+                                "UTC",
+                            )
+                            .await?;
+                        }
+                    }
+                    tx2.commit().await?;
+                }
+                Ok(admitted)
+            })
+        }
+        fn evidence<'a>(&'a self, tx: &'a mut PgWrite, task: &'a str) -> Pending<'a, Evidence> {
+            Adapter.evidence(tx, task)
+        }
+        fn cancel<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            task: &'a str,
+            reason: &'static str,
+        ) -> Pending<'a, ()> {
+            Adapter.cancel(tx, task, reason)
+        }
+        fn report<'a>(&'a self, _: &'a mut PgWrite, task: &'a str) -> Pending<'a, ()> {
+            Box::pin(async move {
+                self.reported.lock().unwrap().push(task.to_owned());
+                Ok(())
+            })
+        }
+        fn audit<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            a: &'static str,
+            id: &'a str,
+            d: Value,
+        ) -> Pending<'a, ()> {
+            Adapter.audit(tx, a, id, d)
+        }
+    }
+
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &fence, SEED).await;
+
+        // 1. Mid-port.start pause, delete, and reschedule must roll back port.start writes
+        //    completely and leave the occurrence cancelled (never running or failed).
+        for (plan, occ, source, action) in [
+            (
+                "rp_pause",
+                "occ_pause",
+                "routine:occ_pause",
+                MidStartAction::Toggle { plan: "rp_pause" },
+            ),
+            (
+                "rp_delete",
+                "occ_delete",
+                "routine:occ_delete",
+                MidStartAction::Delete { plan: "rp_delete" },
+            ),
+            (
+                "rp_resched",
+                "occ_resched",
+                "routine:occ_resched",
+                MidStartAction::Reschedule {
+                    plan: "rp_resched",
+                    bot: "b",
+                },
+            ),
+        ] {
+            db.seed(
+                &store,
+                &ctx,
+                &fence,
+                &format!(
+                    "INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+                     VALUES(app.current_wid(),'{plan}','b','ok','x','interval',300000,'UTC',1,9999999999999,1,1,'monitor');
+                     INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,expires_at,attempt,max_attempts)
+                     VALUES(app.current_wid(),'{occ}','{plan}',1,10,'pending',1,'ok','x','monitor','schedule',999,0,5);"
+                ),
+            )
+            .await;
+
+            let race = ReadyRace {
+                store: store.clone(),
+                ctx: ctx.clone(),
+                fence: fence.clone(),
+                trigger_source: source,
+                action,
+                started: Mutex::new(Vec::new()),
+                reported: Mutex::new(Vec::new()),
+            };
+            let mut tx = store.write(&ctx, &fence).await.expect("ready tx");
+            tx.routines_now().await.expect("now");
+            tx.routine_tick_at(&race, 20).await.expect("tick");
+            tx.commit().await.expect("commit");
+
+            let (status, task_id, attempt): (String, Option<String>, i64) = sqlx::query_as(
+                "SELECT status, task_id, attempt FROM app.routine_occurrences WHERE wid=$1 AND id=$2",
+            )
+            .bind(db.wid)
+            .bind(occ)
+            .fetch_one(&db.admin)
+            .await
+            .expect("occ state");
+            assert_eq!(
+                (status.as_str(), task_id, attempt),
+                ("cancelled", None, 0),
+                "{plan}"
+            );
+            let leaked_tasks: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM app.tasks WHERE wid=$1 AND id=$2")
+                    .bind(db.wid)
+                    .bind(source)
+                    .fetch_one(&db.admin)
+                    .await
+                    .expect("no leaked tasks");
+            assert_eq!(leaked_tasks, 0, "{plan}");
+            let leaked_convs: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM app.conversations WHERE wid=$1 AND id=$2")
+                    .bind(db.wid)
+                    .bind(source)
+                    .fetch_one(&db.admin)
+                    .await
+                    .expect("no leaked conversations");
+            assert_eq!(leaked_convs, 0, "{plan}");
+            let attempts: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.routine_occurrence_attempts WHERE wid=$1 AND occurrence_id=$2",
+            )
+            .bind(db.wid)
+            .bind(occ)
+            .fetch_one(&db.admin)
+            .await
+            .expect("no attempts");
+            assert_eq!(attempts, 0, "{plan}");
+            assert!(race.reported.lock().unwrap().is_empty(), "{plan}");
+        }
+
+        // 2. Concurrent pause before an item reaches port.start skips dispatch without invoking port.start.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind) VALUES
+              (app.current_wid(),'rp_first','b','first','x','interval',300000,'UTC',1,9999999999999,1,1,'monitor'),
+              (app.current_wid(),'rp_second','c','second','x','interval',300000,'UTC',1,9999999999999,1,1,'monitor');
+             INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,expires_at,attempt,max_attempts) VALUES
+              (app.current_wid(),'occ_first','rp_first',1,10,'pending',1,'first','x','monitor','schedule',999,0,5),
+              (app.current_wid(),'occ_second','rp_second',1,11,'pending',1,'second','x','monitor','schedule',999,0,5);",
+        )
+        .await;
+        let race = ReadyRace {
+            store: store.clone(),
+            ctx: ctx.clone(),
+            fence: fence.clone(),
+            trigger_source: "routine:occ_first",
+            action: MidStartAction::Toggle { plan: "rp_second" },
+            started: Mutex::new(Vec::new()),
+            reported: Mutex::new(Vec::new()),
+        };
+        let mut tx = store.write(&ctx, &fence).await.expect("precheck tx");
+        tx.routines_now().await.expect("now");
+        tx.routine_tick_at(&race, 20).await.expect("tick");
+        tx.commit().await.expect("commit");
+        assert_eq!(
+            *race.started.lock().unwrap(),
+            vec!["routine:occ_first".to_owned()]
+        );
+        let second_status: String = sqlx::query_scalar(
+            "SELECT status FROM app.routine_occurrences WHERE wid=$1 AND id='occ_second'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("second cancelled");
+        assert_eq!(second_status, "cancelled");
+
+        // 3. Concurrent duplicate ready ticks on the same pending occurrence dispatch once
+        //    without marking the running occurrence as failed.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+             VALUES(app.current_wid(),'rp_dup','d','dup','x','interval',300000,'UTC',1,9999999999999,1,1,'monitor');
+             INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,expires_at,attempt,max_attempts)
+             VALUES(app.current_wid(),'occ_dup','rp_dup',1,10,'pending',1,'dup','x','monitor','schedule',999,0,5);",
+        )
+        .await;
+        let run_tick = || async {
+            let mut tx = store.write(&ctx, &fence).await?;
+            tx.routines_now().await?;
+            tx.routine_tick_at(&AllowAll, 20).await?;
+            tx.commit().await?;
+            Ok::<(), CoreError>(())
+        };
+        let (left, right) = tokio::join!(run_tick(), run_tick());
+        left.expect("left");
+        right.expect("right");
+        let dup_state: (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, task_id, attempt FROM app.routine_occurrences WHERE wid=$1 AND id='occ_dup'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("dup state");
+        assert_eq!(
+            dup_state,
+            ("running".into(), Some("routine:occ_dup".into()), 1)
+        );
+        let dup_attempts: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.routine_occurrence_attempts WHERE wid=$1 AND occurrence_id='occ_dup'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("single attempt");
+        assert_eq!(dup_attempts, 1);
+
+        // 4. Failure after UPDATE routine_occurrences (e.g. attempt insert violation) rolls back
+        //    port.start's conversation/task completely before marking the occurrence failed.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
+             VALUES(app.current_wid(),'c:prior_attempt','c','local-owner','open');
+             INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+             VALUES(app.current_wid(),'prior_attempt','c','local-owner','c:prior_attempt','failed',1,100);
+             INSERT INTO app.agent_routines(wid,id,bot_id,name,prompt,schedule_kind,interval_ms,time_zone,enabled,next_due_at,version,created_at,task_kind)
+             VALUES(app.current_wid(),'rp_rb','c','rb','x','interval',300000,'UTC',1,9999999999999,1,1,'monitor');
+             INSERT INTO app.routine_occurrences(wid,id,routine_id,routine_version,scheduled_at,status,created_at,name,prompt,task_kind,trigger_source,expires_at,attempt,max_attempts)
+             VALUES(app.current_wid(),'occ_rb','rp_rb',1,10,'pending',1,'rb','x','monitor','schedule',999,0,5);
+             INSERT INTO app.routine_occurrence_attempts(wid,occurrence_id,attempt,task_id,status,error,started_at,finished_at)
+             VALUES(app.current_wid(),'occ_rb',1,'prior_attempt','failed',NULL,1,2);",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.expect("rb tx");
+        tx.routines_now().await.expect("now");
+        tx.routine_tick_at(&AllowAll, 20).await.expect("rb tick");
+        tx.commit().await.expect("rb commit");
+        let rb_state: (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, task_id, attempt FROM app.routine_occurrences WHERE wid=$1 AND id='occ_rb'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("rb state");
+        assert_eq!(rb_state, ("failed".into(), None, 0));
+        let rb_tasks: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.tasks WHERE wid=$1 AND id='routine:occ_rb'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("rb rolled back task");
+        assert_eq!(rb_tasks, 0);
+        let rb_convs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.conversations WHERE wid=$1 AND id='routine:occ_rb'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("rb rolled back conv");
+        assert_eq!(rb_convs, 0);
     }
     isolated(scenario).await;
 }

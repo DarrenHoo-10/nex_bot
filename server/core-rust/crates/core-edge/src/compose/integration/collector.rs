@@ -35,6 +35,74 @@ pub(super) async fn counts(db: &Database, wid: Uuid) -> (i64, i64, i64, i64) {
     ).bind(wid).fetch_one(&db.admin).await.unwrap()
 }
 
+async fn stats_response(headers: HeaderMap, uri: axum::http::Uri) -> Json<Value> {
+    assert_eq!(headers["x-nex-user-id"], "one");
+    assert_eq!(headers["x-nex-signature"].len(), 64);
+    let endpoint = uri.path().strip_prefix("/td/api/internal/nex/").unwrap();
+    Json(match endpoint {
+        "summary" => json!({"metrics":{"tokenTotal":42}}),
+        "calendar" => json!({"days":[]}),
+        "hourly-distribution" => json!({"hours":[]}),
+        "filter-options" => json!({"agents":["codex"]}),
+        "trends/tokens" => json!({"points":[]}),
+        "breakdowns/models" => json!({"items":[{"key":"example-model"}]}),
+        "breakdowns/agents" => json!({"items":[]}),
+        "skills" => json!({"items":[{"name":"example-skill","useCount":4}]}),
+        "devices" => json!({"devices":[]}),
+        "activity" => json!({"items":[{"agentId":"codex","tokenTotal":42}]}),
+        "quotas" => {
+            json!({"devices":[{"installationId":"sample","agents":[{"harnessId":"codex","status":"unavailable"}]}]})
+        }
+        _ => panic!("unexpected stats endpoint"),
+    })
+}
+
+// Use the same injected peer as collector.bootstrap. No process environment
+// or external service should affect the result of a workspace stats request.
+pub(super) async fn check_dashboard(
+    client: &reqwest::Client,
+    origin: &str,
+    token: &str,
+    enabled: bool,
+) {
+    let base = format!("{origin}/api/cli-agents/stats");
+    assert_eq!(
+        client
+            .get(format!("{base}/overview"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    for (tab, field, expected) in [
+        ("overview", "/summary/totalTokens", json!(42)),
+        ("models", "/models/0/key", json!("example-model")),
+        ("skills", "/items/0/useCount", json!(4)),
+        ("activity", "/items/0/agentId", json!("codex")),
+        ("quotas", "/devices/0/installationId", json!("sample")),
+    ] {
+        let page = client
+            .get(format!("{base}/{tab}?range=today"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(page["configured"], enabled, "{tab}");
+        assert!(page.get("error").is_none(), "{tab}");
+        if enabled {
+            assert_eq!(page.pointer(field), Some(&expected), "{tab}");
+        } else {
+            assert!(page.pointer(field).is_none(), "{tab}");
+        }
+    }
+}
+
 pub(super) struct Probe {
     addr: SocketAddr,
     returned: Arc<AtomicUsize>,
@@ -92,8 +160,9 @@ impl Probe {
                 }))
             }
         };
-        let service =
-            Router::new().route("/td/api/internal/nex/collector-bootstrap", post(handler));
+        let service = Router::new()
+            .route("/td/api/internal/nex/collector-bootstrap", post(handler))
+            .route("/td/api/internal/nex/{*endpoint}", get(stats_response));
         let task = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
         Self {
             addr,

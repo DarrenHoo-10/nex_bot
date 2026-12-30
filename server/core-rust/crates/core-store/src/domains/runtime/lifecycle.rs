@@ -2,10 +2,19 @@ use super::*;
 use crate::domains::conversations::Services;
 
 impl<M: Send> crate::postgres::PgTx<M> {
-    /// Returns active `(vault_item_id, ciphertext)` pairs for incremental
-    /// monotonic `runMask` synchronization without re-decrypting unchanged rows.
-    pub async fn vault_mask_rows(&mut self) -> Result<Vec<(String, String)>> {
-        self.mask_rows().await
+    /// Only the owner's chat or its named topic may receive live SSE.
+    pub async fn stream_topic(&mut self, task: &str) -> Result<Option<bool>> {
+        let caller = self.tool_caller(task).await?;
+        let visible = caller.role == catalog::Origin::Owner
+            && (caller.source.owner()
+                || caller.topic.is_some()
+                    && matches!(
+                        caller.source,
+                        source::Source::PublicTopic
+                            | source::Source::ChannelOwner
+                            | source::Source::ChannelOther
+                    ));
+        Ok(visible.then_some(caller.topic.is_some()))
     }
 
     /// Returns the active `delivery_run` ID recorded on an executing tool call.
@@ -28,7 +37,6 @@ impl PgRead {
 }
 impl PgWrite {
     pub async fn control_task(&mut self, task: &str, resume: bool, hooks: &Services) -> Result<()> {
-        self.lock_workflow().await?;
         let row: Option<(String, String)> = get!(
             self,
             "SELECT bot_id,owner_user_id FROM app.tasks WHERE id=$1",
@@ -41,9 +49,11 @@ impl PgWrite {
             if resume && self.retired_task(task).await? {
                 return Err(CoreError::Forbidden);
             }
-            self.lock_inbox(&bot).await?;
+            self.authorize_inbox(&bot).await?;
             if !resume {
-                return self.stop_tasks(&[task.into()], "用户取消", hooks).await;
+                self.stop_tasks(&[task.into()], "用户取消", hooks).await?;
+                self.notify_on_commit("runtime.stop");
+                return Ok(());
             }
             if exec!(
                 self,
@@ -62,9 +72,8 @@ impl PgWrite {
     }
 
     /// Reap abandoned leases even when the workspace owner itself stayed up.
-    /// Read first, then take the normal inbox > lease > task lock sequence.
+    /// Expiry closes the selected generation only, even on a late retry.
     pub async fn reap_expired_runs(&mut self, ports: &Ports) -> Result<BatchProgress> {
-        self.lock_workflow().await?;
         if self.batch_full() {
             return Ok(BatchProgress::new(true));
         }
@@ -124,24 +133,26 @@ impl PgWrite {
     /// Complete a persisted manual stop before any rescheduling. A late
     /// result cannot match the generation increment performed by D07.
     pub async fn drain_stops(&mut self, ports: &Ports) -> Result<BatchProgress> {
-        self.lock_workflow().await?;
         if self.batch_full() {
             return Ok(BatchProgress::new(true));
         }
-        let jobs: Vec<(String,)> = rows!(
+        // Do not claim a whole page. Other workers can settle unrelated
+        // tasks while the callbacks for this page run.
+        let mut jobs: Vec<(String,String,i64)> = rows!(
             self,
-            "SELECT t.id FROM app.tasks t WHERE t.status='cancelling' AND t.ended_at IS NULL
+            "SELECT t.id,t.bot_id,t.run_generation FROM app.tasks t WHERE t.status='cancelling' AND t.ended_at IS NULL
                AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='stop' AND b.item=t.id AND b.next_ms>$1)
-               ORDER BY t.created_at,t.legacy_seq LIMIT 32 FOR UPDATE SKIP LOCKED",now()
+               ORDER BY t.created_at,t.legacy_seq LIMIT 32",now()
         );
+        jobs.sort_by(|a, b| a.1.cmp(&b.1));
         let mut batch = BatchProgress::new(jobs.len() == 32);
-        for (task,) in &jobs {
+        for (task, bot, generation) in &jobs {
             if self.batch_full() {
                 batch.more = true;
                 break;
             }
             self.begin_item().await?;
-            let result = self.finalize_stop(task, ports).await;
+            let result = self.finalize_stop(task, bot, *generation, ports).await;
             batch.record(
                 self.finish_runtime_item("stop", task, now(), result.map(|_| true))
                     .await?,
@@ -149,25 +160,42 @@ impl PgWrite {
         }
         Ok(batch)
     }
-    async fn finalize_stop(&mut self, task: &str, ports: &Ports) -> Result<()> {
+    async fn finalize_stop(
+        &mut self,
+        task: &str,
+        bot: &str,
+        generation: i64,
+        ports: &Ports,
+    ) -> Result<()> {
+        // Clear only this task's slot. The per-item savepoint rolls back
+        // both changes if the callback fails.
+        exec!(
+            self,
+            "UPDATE app.inbox SET active_task_id=NULL WHERE bot_id=$1 AND active_task_id=$2 AND EXISTS(SELECT FROM app.tasks WHERE id=$2 AND status='cancelling' AND run_generation=$3 AND ended_at IS NULL)",
+            bot,
+            task,
+            generation
+        );
+        let ended = now();
+        if exec!(
+            self,
+            "UPDATE app.tasks SET status='cancelled',ended_at=$2,version=version+1
+             WHERE id=$1 AND status='cancelling' AND run_generation=$3 AND ended_at IS NULL",
+            task,
+            ended,
+            generation
+        ) != 1
+        {
+            // Another worker already completed it. Never repeat its callbacks.
+            return Ok(());
+        }
         exec!(
             self,
             "UPDATE app.task_runs SET status='interrupted',ended_at=$2 WHERE task_id=$1 AND ended_at IS NULL",
             task,
-            now()
+            ended
         );
         exec!(self, "DELETE FROM app.run_lease WHERE task_id=$1", task);
-        exec!(
-            self,
-            "UPDATE app.tasks SET status='cancelled',ended_at=$2,version=version+1 WHERE id=$1 AND status='cancelling'",
-            task,
-            now()
-        );
-        exec!(
-            self,
-            "UPDATE app.inbox SET active_task_id=NULL WHERE active_task_id=$1",
-            task
-        );
         // Preserve unknown external evidence for a late matching receipt.
         // A stopped task cannot consume another result. Its pending IDs
         // would otherwise be looked up under the *next* task forever.
@@ -187,7 +215,7 @@ impl PgWrite {
     /// Called once on boot before any work is admitted. A claimed effect can
     /// return to ready, but a sending mutation is never inferred safe from EOF.
     pub async fn recover_runs(&mut self, ports: &Ports) -> Result<()> {
-        self.lock_workflow().await?;
+        self.invalidate_runtime();
         self.recover_effects().await?;
         let at = now();
         exec!(
@@ -245,88 +273,48 @@ impl PgWrite {
         Ok(())
     }
 
-    /// Appends an already-masked stream chunk (from `OwnedStreamMasker`) to
-    /// `app.chat_dispatch.stream_text` and returns the SSE delta payload using
-    /// the post-mask UTF-16 offset of `stream_text`.
-    pub async fn append_stream_text(
+    /// The stream is a disposable preview. A restart discards both the saved
+    /// prefix and the unsaved tail; the next generation starts at offset zero
+    /// from its durable checkpoint. No preview can become a reply on its own.
+    pub async fn append_stream_batch(
         &mut self,
         run: &Run,
-        masked: &str,
-    ) -> Result<Option<(bool, core_wire::domains::sync_push::Delta)>> {
-        self.assert_run(run).await?;
-        let task = run.task.as_ref().ok_or(CoreError::Forbidden)?;
-        if masked.is_empty() {
-            return Ok(None);
-        }
-        let current: String = val!(
-            self,
-            "SELECT stream_text FROM app.chat_dispatch WHERE task_id=$1 FOR UPDATE",
-            task
-        );
-        let offset = current.encode_utf16().count() as u64;
-        self.write_stream_delta(task, offset, masked).await
-    }
-
-    pub async fn stream_run(
-        &mut self,
-        run: &Run,
-        offset: u64,
+        saved_bytes: i64,
         text: &str,
-        ports: &Ports,
-    ) -> Result<Option<(bool, core_wire::domains::sync_push::Delta)>> {
-        self.assert_run(run).await?;
+    ) -> Result<()> {
         let task = run.task.as_ref().ok_or(CoreError::Forbidden)?;
-        let current: String = val!(
-            self,
-            "SELECT stream_text FROM app.chat_dispatch WHERE task_id=$1 FOR UPDATE",
-            task
-        );
-        if current.encode_utf16().count() as u64 != offset {
-            return Err(CoreError::Conflict);
+        if saved_bytes < 0 || text.is_empty() {
+            return Err(CoreError::Invalid);
         }
-        let masked = ports.visible(self, run, text).await?;
-        if masked.is_empty() {
-            return Ok(None);
-        }
-        self.write_stream_delta(task, offset, &masked).await
-    }
-
-    async fn write_stream_delta(
-        &mut self,
-        task: &str,
-        offset: u64,
-        masked: &str,
-    ) -> Result<Option<(bool, core_wire::domains::sync_push::Delta)>> {
-        exec!(
+        let epoch = number(self.fence().epoch())?;
+        if exec!(
             self,
-            "UPDATE app.chat_dispatch SET stream_text=stream_text||$2 WHERE task_id=$1",
+            "UPDATE app.chat_dispatch d SET stream_text=d.stream_text || $3
+            WHERE d.task_id=$1 AND octet_length(d.stream_text)=$2::bigint
+            AND EXISTS(SELECT FROM app.run_lease l JOIN app.tasks t ON t.id=l.task_id
+              WHERE l.task_id=d.task_id AND l.run_id=$4 AND l.generation=$5 AND l.owner_epoch=$6
+              AND t.run_generation=l.generation AND t.status='running' AND t.ended_at IS NULL)",
             task,
-            masked
-        );
-        self.notify_on_commit("runtime.delta");
-        // Only an owner's chat or its named topic can be streamed. Never
-        // route a background, group or unclassified task to the main chat.
-        let caller = self.tool_caller(task).await?;
-        if caller.role != catalog::Origin::Owner
-            || !(caller.source.owner()
-                || caller.topic.is_some()
-                    && matches!(
-                        caller.source,
-                        source::Source::PublicTopic
-                            | source::Source::ChannelOwner
-                            | source::Source::ChannelOther
-                    ))
+            saved_bytes,
+            text,
+            &run.id,
+            run.generation,
+            epoch
+        ) != 1
         {
-            return Ok(None);
+            return Err(CoreError::StaleFence);
         }
-        Ok(Some((
-            caller.topic.is_some(),
-            core_wire::domains::sync_push::Delta {
-                task_id: task.to_owned(),
-                offset,
-                text: masked.to_owned(),
-            },
-        )))
+        // Stop, recovery and close clear this same dispatch row. If the
+        // UPDATE waited on one, its subquery may still have seen the old
+        // statement snapshot (even with an identical empty prefix). Check
+        // again in a fresh snapshot before allowing this transaction out.
+        if let Err(error) = self.assert_run(run).await {
+            // Even a caller that catches the error must not commit the append.
+            self.check_before_commit(std::sync::Arc::new(|| Err(CoreError::StaleFence)));
+            return Err(error);
+        }
+        self.notify_on_commit("runtime.delta");
+        Ok(())
     }
 
     pub async fn finish_run(
@@ -335,7 +323,6 @@ impl PgWrite {
         output: &[Content],
         ports: &Ports,
     ) -> Result<i64> {
-        self.lock_workflow().await?;
         let through = self.assert_run(run).await?;
         if let Some(task) = &run.task {
             let unresolved:bool=val!(self,"SELECT EXISTS(SELECT FROM app.pending_tool WHERE conversation_id=$1 AND through=$2) OR
@@ -354,20 +341,31 @@ impl PgWrite {
                 })
                 .collect::<String>();
             let text = ports.visible(self, run, &text).await?;
-            let again:bool=val!(self,"SELECT EXISTS(SELECT FROM app.runtime_input_deliveries d JOIN app.conversation_inputs i ON i.id=d.input_id
-              WHERE i.task_id=$1 AND i.status='accepted' AND d.status IN ('pending','applied'))",task);
             self.publish_result(run, task, "answer", &text).await?;
-            if again {
-                exec!(
-                    self,
-                    "UPDATE app.tasks SET status='queued',version=version+1 WHERE id=$1",
-                    task
-                );
-                self.notify_on_commit(DISPATCH);
-            } else {
-                self.terminate_task(task, "succeeded", &text, ports).await?;
-                self.schedule_maintenance(&run.conversation, false, 0)
-                    .await?;
+            // A steering input advances task.version before adding deliveries.
+            // Re-read on a lost race so an accepted input is never stranded on
+            // a succeeded task. Only the winning transition runs callbacks.
+            loop {
+                let (version, again): (i64,bool) = get!(self,"SELECT t.version,EXISTS(
+                  SELECT FROM app.runtime_input_deliveries d JOIN app.conversation_inputs i ON i.id=d.input_id
+                  WHERE i.task_id=t.id AND i.status='accepted' AND d.status IN ('pending','applied'))
+                  FROM app.tasks t WHERE t.id=$1 AND t.status='running' AND t.run_generation=$2 AND t.ended_at IS NULL",
+                  task,run.generation).ok_or(CoreError::StaleFence)?;
+                if exec!(self,"UPDATE app.tasks SET status=CASE WHEN $4 THEN 'queued' ELSE 'succeeded' END,
+                  ended_at=CASE WHEN $4 THEN NULL ELSE $5::bigint END,
+                  result_summary=CASE WHEN $4 THEN result_summary ELSE $6 END,version=version+1
+                  WHERE id=$1 AND run_generation=$2 AND version=$3 AND status='running' AND ended_at IS NULL",
+                  task,run.generation,version,again,now(),&text) != 1 {
+                    continue;
+                }
+                if again {
+                    self.notify_on_commit(DISPATCH);
+                } else {
+                    self.on_terminated(task, "succeeded", ports).await?;
+                    self.schedule_maintenance(&run.conversation, false, 0)
+                        .await?;
+                }
+                break;
             }
         }
         self.close_run(run, "ended").await?;
@@ -417,24 +415,42 @@ impl PgWrite {
         }
         Ok(())
     }
+    async fn transition_run_task(
+        &mut self,
+        task: &str,
+        generation: i64,
+        status: &str,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        if exec!(self,"UPDATE app.tasks SET status=$3,result_summary=coalesce($4,result_summary),version=version+1
+            WHERE id=$1 AND run_generation=$2 AND status='running' AND ended_at IS NULL",
+            task,generation,status,summary) != 1 { return Err(CoreError::StaleFence); }
+        Ok(())
+    }
     async fn terminate_task(
         &mut self,
         task: &str,
+        generation: i64,
         status: &str,
         text: &str,
         ports: &Ports,
     ) -> Result<()> {
         let changed = exec!(
             self,
-            "UPDATE app.tasks SET status=$2,ended_at=$3,result_summary=$4,version=version+1 WHERE id=$1 AND ended_at IS NULL",
+            "UPDATE app.tasks SET status=$2,ended_at=$3,result_summary=$4,version=version+1 WHERE id=$1 AND ended_at IS NULL AND run_generation=$5 AND status='running'",
             task,
             status,
             now(),
-            text
+            text,
+            generation
         );
         if changed != 1 {
             return Err(CoreError::StaleFence);
         }
+        self.on_terminated(task, status, ports).await
+    }
+
+    async fn on_terminated(&mut self, task: &str, status: &str, ports: &Ports) -> Result<()> {
         exec!(
             self,
             "UPDATE app.inbox SET active_task_id=NULL WHERE active_task_id=$1",
@@ -484,7 +500,26 @@ impl PgWrite {
                 );
             }
         }
-        exec!(self, "DELETE FROM app.run_lease WHERE run_id=$1", &run.id);
+        self.release_run(run, status, None).await
+    }
+    async fn release_run(
+        &mut self,
+        run: &Run,
+        status: &str,
+        expected_tip: Option<i64>,
+    ) -> Result<()> {
+        if exec!(
+            self,
+            "DELETE FROM app.run_lease WHERE run_id=$1 AND generation=$2 AND owner_epoch=$3
+             AND ($4::bigint IS NULL OR through=$4)",
+            &run.id,
+            run.generation,
+            number(self.fence().epoch())?,
+            expected_tip
+        ) != 1
+        {
+            return Err(CoreError::StaleFence);
+        }
         self.audit_run(
             "run.end",
             "run",
@@ -493,14 +528,107 @@ impl PgWrite {
         )
         .await
     }
+    /// A withdrawal advanced the session after claim, before the supervisor
+    /// started. Lost authority, stops and expired leases have their own owners.
+    pub async fn requeue_unstarted_run(&mut self, run: &Run, ports: &Ports) -> Result<()> {
+        let advanced: bool = val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.session_checkpoint
+                WHERE conversation_id=$1 AND through>$2)",
+            &run.conversation,
+            run.through
+        );
+        if !advanced || self.assert_run(run).await? != run.through {
+            return Err(CoreError::StaleFence);
+        }
+        if let Some(task) = &run.task {
+            // A ready tool from a previous approval can dispatch independently
+            // of startup. Win the same task generation before checking effects.
+            self.advance_execution(task, run.generation).await?;
+        }
+        let issued: bool = val!(
+            self,
+            "SELECT EXISTS(SELECT FROM app.model_invocations WHERE run_id=$1)",
+            &run.id
+        );
+        if issued || self.assert_run(run).await? != run.through {
+            return Err(CoreError::StaleFence);
+        }
+        // Back off across successive withdrawals without consuming model retries.
+        let due = now() + 1000;
+        if let Some(task) = &run.task {
+            let active: bool = val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.tool_calls
+                WHERE task_id=$1 AND status IN ('executing','unknown'))",
+                task
+            );
+            if active {
+                return self
+                    .interrupt_run(run, RunOutcome::UnknownEffect, ports)
+                    .await;
+            }
+            self.transition_run_task(task, run.generation, "queued", None)
+                .await?;
+            if exec!(
+                self,
+                "UPDATE app.task_runs SET status='interrupted',ended_at=$3
+                WHERE id=$1 AND run_no=$2 AND task_id=$4 AND status='active' AND ended_at IS NULL",
+                &run.id,
+                run.generation,
+                now(),
+                task
+            ) != 1
+                || exec!(
+                    self,
+                    "UPDATE app.chat_dispatch SET due_ms=greatest(due_ms,$2)
+                    WHERE task_id=$1",
+                    task,
+                    due
+                ) != 1
+            {
+                return Err(CoreError::StaleFence);
+            }
+            self.notify_on_commit(DISPATCH);
+        } else {
+            if exec!(
+                self,
+                "UPDATE app.maintenance_runs SET status='interrupted',ended_at=$2
+                WHERE id=$1 AND status='active'",
+                &run.id,
+                now()
+            ) != 1
+                || exec!(
+                    self,
+                    "UPDATE app.runtime_maintenance_due SET due_ms=greatest(due_ms,$3)
+                    WHERE conversation_id=$1 AND generation=$2",
+                    &run.conversation,
+                    run.generation,
+                    due
+                ) != 1
+            {
+                return Err(CoreError::StaleFence);
+            }
+            self.notify_on_commit(MAINTAIN);
+        }
+        self.release_run(run, "interrupted", Some(run.through))
+            .await
+    }
+
     pub async fn interrupt_run(
         &mut self,
         run: &Run,
         outcome: RunOutcome,
         ports: &Ports,
     ) -> Result<()> {
-        self.lock_workflow().await?;
-        self.assert_run(run).await?;
+        // The reaper also uses this path after the deadline.
+        self.check_lease(run, false).await?;
+        if let Some(task) = &run.task {
+            // Settle a stable set of effects even if a worker was preparing
+            // its dispatch concurrently with an expiry or runner failure.
+            self.advance_execution(task, run.generation).await?;
+        }
+        self.invalidate_runtime();
         exec!(
             self,
             "UPDATE app.model_invocations SET status=$3,finished_at=$2 WHERE run_id=$1 AND status='in_flight'",
@@ -537,19 +665,12 @@ impl PgWrite {
                     "UPDATE app.tool_calls SET status='unknown',version=version+1 WHERE task_id=$1 AND status='executing'",
                     task
                 );
-                exec!(
-                    self,
-                    "UPDATE app.tasks SET status='needs_reconciliation',result_summary=$2,version=version+1 WHERE id=$1",
-                    task,
-                    text
-                );
+                self.transition_run_task(task,run.generation,"needs_reconciliation",Some(text)).await?;
                 self.publish_result(run, task, "error", text).await?;
             } else if decision == RunOutcome::AwaitingApproval {
-                exec!(
-                    self,
-                    "UPDATE app.tasks SET status=CASE WHEN EXISTS(SELECT FROM app.tool_calls WHERE task_id=$1 AND status='awaiting_approval') THEN 'awaiting_approval' ELSE 'queued' END,version=version+1 WHERE id=$1",
-                    task
-                );
+                let waiting:bool=val!(self,"SELECT EXISTS(SELECT FROM app.tool_calls WHERE task_id=$1 AND status='awaiting_approval')",task);
+                let status=if waiting {"awaiting_approval"} else {"queued"};
+                self.transition_run_task(task,run.generation,status,None).await?;
             } else if code.transient()
                 && run.deadline > now()
                 && exec!(
@@ -560,16 +681,12 @@ impl PgWrite {
                     now()
                 ) == 1
             {
-                exec!(
-                    self,
-                    "UPDATE app.tasks SET status='queued',version=version+1 WHERE id=$1",
-                    task
-                );
+                self.transition_run_task(task, run.generation, "queued", None).await?;
                 self.notify_on_commit(DISPATCH);
             } else {
                 self.publish_result(run, task, "error", text).await?;
                 self.terminate_task(
-                    task,
+                    task,run.generation,
                     if code == FailureCode::Cancelled {
                         "cancelled"
                     } else {

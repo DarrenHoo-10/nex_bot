@@ -114,7 +114,6 @@ async fn save(
     .map_err(|_| CoreError::Internal)??;
     files.auth.recheck(&ctx, &call).await?;
     let mut tx = app.store()?.write(&ctx, &fence).await?;
-    tx.lock_workflow().await?;
     let bot = match &input {
         Archive::Cancel(_, bot) => bot,
         Archive::Part(data) => &data.file.bot_id,
@@ -132,13 +131,7 @@ async fn save(
                 .map(|o| o.key(&data.file.id))
                 .transpose()?;
 
-            if data.part.as_ref().is_none_or(|p| p.index == 0)
-                && objects::sweep_page(&mut tx, &files, now_ms(), None).await?
-            {
-                tx.notify_on_commit("attachments.archive");
-            }
-            let cli = files.references.cli_bytes(&mut tx).await?;
-            tx.save_attachment(data, id, cli, key.as_deref()).await?
+            tx.save_attachment(data, id, key.as_deref()).await?
         }
     };
     tx.commit().await?;
@@ -298,7 +291,7 @@ impl Files {
 
 /// Best-effort background persistence for a staged attachment whose encrypted
 /// local bytes were already committed in Postgres. Always runs outside any DB
-/// transaction or workflow lock; failures leave the D14 `attachment.put` outbox
+/// transaction. Background failures leave the D14 `attachment.put` outbox
 /// intact for retry while the local encrypted copy remains readable.
 pub(crate) async fn persist_staged(
     app: AppState,

@@ -7,7 +7,6 @@ pub struct Media {
     pub images: Vec<ChatImage>,
     pub sticker: Option<Value>,
     pub members: Option<Value>,
-    pub cli_bytes: i64,
 }
 pub struct ChatImage {
     pub key: String,
@@ -192,12 +191,7 @@ impl PgWrite {
             let link = format!("[{}](/api/attachments/{id})", file.name);
             self.begin_item().await?;
             let saved = self
-                .save_attachment(
-                    image.upload,
-                    session,
-                    media.cli_bytes,
-                    image.object.as_deref(),
-                )
+                .save_attachment(image.upload, session, image.object.as_deref())
                 .await;
             match self.end_item(saved).await? {
                 Ok(_) => {
@@ -303,7 +297,6 @@ impl PgWrite {
         args: &Value,
         encoded: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let key = text(&args["attachmentId"], 100)?;
         let record = self.feishu_sticker_source(task, key).await?;
         let digest = hash(&core_domain::legacy_digest::canonical(&json!([
@@ -313,10 +306,6 @@ impl PgWrite {
         ])));
         if let Some(saved) = self.feishu_tool_result(call, &digest).await? {
             return Ok(saved);
-        }
-        let (data, _) = sticker_bytes(encoded)?;
-        if encoded.starts_with("data:") || data.len() as i64 != record.file.size {
-            return Err(CoreError::Invalid);
         }
         let stem = record
             .file
@@ -329,9 +318,21 @@ impl PgWrite {
             None if !stem.is_empty() => clip(stem, 80),
             _ => "表情包",
         };
-        let saved=self.feishu_sticker("create",&json!({"name":name,"tags":args["tags"],"usageHint":args["usageHint"],"data":encoded})).await?;
+        let input = PreparedSticker::parse(&json!({
+            "name":name,"tags":args["tags"],"usageHint":args["usageHint"],"data":encoded
+        }))?;
+        if encoded.starts_with("data:")
+            || input
+                .image
+                .as_ref()
+                .is_none_or(|(data, _)| data.len() as i64 != record.file.size)
+        {
+            return Err(CoreError::Invalid);
+        }
+        let saved = self.create_feishu_sticker(input).await?;
         let result = json!({"ok":true,"stickerId":saved["sticker"]["id"],"name":saved["sticker"]["name"],"created":saved["created"]});
-        self.feishu_save_result(call, &digest, &result).await?;
+        self.record_feishu_result(Some(task), call, &digest, &result)
+            .await?;
         Ok(result)
     }
     pub async fn feishu_tool_image(
@@ -340,13 +341,11 @@ impl PgWrite {
         call: &str,
         digest: &str,
         image: ChatImage,
-        cli: i64,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let (bot, conv, session) = self.feishu_task_chat(task).await?;
         let generation: i64 = opt!(
             self,
-            "SELECT run_generation FROM app.tasks WHERE wid=$1 AND id=$2 AND ended_at IS NULL FOR UPDATE",
+            "SELECT run_generation FROM app.tasks WHERE wid=$1 AND id=$2 AND ended_at IS NULL AND status<>'cancelling'",
             self.context().wid(),
             task
         )
@@ -362,7 +361,7 @@ impl PgWrite {
         let label = format!("[{}]({link})", file.name);
         let result = json!({"attachmentId":file.id,"url":link,"name":file.name,"mime":file.mime,"size":file.size});
         let id = file.id.clone();
-        self.save_attachment(image.upload, &session, cli, image.object.as_deref())
+        self.save_attachment(image.upload, &session, image.object.as_deref())
             .await?;
         let message = self
             .publish_chat_at(
@@ -381,7 +380,8 @@ impl PgWrite {
             .await?;
         self.bind_attachments(&[id], &bot, &session, &message)
             .await?;
-        self.feishu_save_result(call, digest, &result).await?;
+        self.record_feishu_result(Some(task), call, digest, &result)
+            .await?;
         Ok(result)
     }
 }

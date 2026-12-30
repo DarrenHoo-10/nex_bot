@@ -23,7 +23,6 @@ async fn run(db: core_store::postgres::fixture::Database) {
     )
     .await;
     let mut tx = old.write(&ctx, &fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     for kind in ["device.call", "attachment.put"] {
         tx.enqueue(Effect {
             wid: db.wid,
@@ -50,7 +49,6 @@ async fn run(db: core_store::postgres::fixture::Database) {
     db.seed(&old,&ctx,&fence,&format!("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
         VALUES(app.current_wid(),'d','personal','local-owner','test','linux','1','bound','[]',1,1,'{socket}')")).await;
     let mut tx = old.write(&ctx, &fence).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     tx.cli_link("d", socket).await.unwrap();
     let key = "d:pi:sample";
     use serde_json::json;

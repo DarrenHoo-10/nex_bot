@@ -1,6 +1,6 @@
 import Foundation
 
-public struct CliReviewIssue: Sendable, Hashable, Decodable {
+public struct CliReviewIssue: Sendable, Hashable, Codable {
     public let severity: String
     public let issue: String
     public var severe: Bool { ["p0", "p1", "critical", "high"].contains(severity.lowercased()) }

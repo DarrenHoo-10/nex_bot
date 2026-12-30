@@ -152,6 +152,7 @@ async fn query(
     LegacyQuery(q): LegacyQuery<HashMap<String, String>>,
 ) -> Reply {
     let h = app.service::<Hub>()?;
+    h.bind_sync_from_state(&app);
     h.owner(&ctx, &call).await?;
     response(h.query(&ctx, path(&uri), json!(q), &call).await)
 }
@@ -163,6 +164,7 @@ async fn change(
     input: LegacyJson<Value>,
 ) -> Reply {
     let h = app.service::<Hub>()?;
+    h.bind_sync_from_state(&app);
     h.owner(&ctx, &call).await?;
     response(h.change(&ctx, path(&uri), input.value, &call).await)
 }
@@ -244,9 +246,16 @@ impl Hub {
                 for id in tx.cli_live_queues().await? {
                     queues.push(tx.cli_queue(&id, c).await?)
                 }
-                Ok(
-                    json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":tx.cli_requests(None,c).await?,"queues":queues,"paused":tx.cli_paused().await?}),
-                )
+                let teams = if let Some(hooks) = self.0.teams.get() {
+                    hooks.team_runs_snapshot(&mut tx).await?
+                } else {
+                    None
+                };
+                let mut body = json!({"sessions":sessions,"devices":devices,"workbench":wb,"deletedKeys":deleted,"requests":tx.cli_requests(None,c).await?,"queues":queues,"paused":tx.cli_paused().await?});
+                if let Some(runs) = teams {
+                    body["teams"] = json!(runs);
+                }
+                Ok(body)
             }
             "session-summary" => {
                 let k = string(&q, "key")?;
@@ -498,7 +507,7 @@ impl Hub {
             }
             "fork" => self.assist_http(ctx, path, &b, call).await,
             "notes" | "notes/delete" | "notes/update" => {
-                let mut tx = self.write_workflow(ctx, call).await?;
+                let mut tx = self.write(ctx, call).await?;
                 let result = tx.cli_note(path, &b, c).await?;
                 tx.commit().await?;
                 Ok(result)
@@ -558,8 +567,13 @@ impl Hub {
                         }
                         args["forkFrom"] = json!(r);
                         if args.get("permissions").is_none() || args.get("effort").is_none() {
-                            let inherited =
-                                self.0.store.read(ctx).await?.cli_session_settings(k).await?;
+                            let inherited = self
+                                .0
+                                .store
+                                .read(ctx)
+                                .await?
+                                .cli_session_settings(k)
+                                .await?;
                             self.awake(ctx, d, &source, call).await?;
                             let cap = self.links()?.get(d).map(|l| l.cap.clone());
                             if let Some(cap) = cap {
@@ -698,7 +712,7 @@ impl Hub {
                         return Err(err(CliErrorCode::CliMissing));
                     }
                 }
-                let mut tx = self.write_workflow(ctx, call).await?;
+                let mut tx = self.write(ctx, call).await?;
                 let queue = tx.cli_compact(&key, &b, c).await?;
                 tx.commit().await?;
                 self.emit(json!({"type":"queue","queue":queue}));
@@ -728,7 +742,7 @@ impl Hub {
                 Ok(json!({"device":self.devices(ctx).await?.iter().find(|x|x["id"]==d)}))
             }
             p if p.starts_with("queue/") => {
-                let mut tx = self.write_workflow(ctx, call).await?;
+                let mut tx = self.write(ctx, call).await?;
                 let v = tx.cli_edit(path, &b, c).await?;
                 if path == "queue/edit"
                     && b["text"]
@@ -763,14 +777,29 @@ impl Hub {
             }
             _ => {
                 let mut tx = self.write(ctx, call).await?;
-                tx.lock_workflow().await?;
                 let v = tx.cli_mark(path, &b).await?;
                 tx.commit().await?;
                 if path == "seen" {
                     self.emit(self.0.store.read(ctx).await?.cli_attention().await?);
+                    self.overview_mark_attention_dirty(None);
+                    self.sync_overview_best_effort(ctx).await;
                 } else if path == "hide" {
                     let upserts = self.sessions(ctx, Some(&key)).await?;
                     self.emit(json!({"type":"list.delta","upserts":upserts,"removes":[]}));
+                    let mut devices = std::collections::HashSet::new();
+                    if let Some(arr) = b["keys"].as_array() {
+                        for item in arr.iter().filter_map(Value::as_str) {
+                            if let Some((d, _)) = session_key(item) {
+                                devices.insert(d.to_owned());
+                            }
+                        }
+                    } else if let Some((d, _)) = session_key(&key) {
+                        devices.insert(d.to_owned());
+                    }
+                    if !devices.is_empty() {
+                        self.overview_mark_sessions_dirty(devices);
+                        self.sync_overview_best_effort(ctx).await;
+                    }
                 }
                 if v.get("session").is_some() {
                     self.publish_board().await?

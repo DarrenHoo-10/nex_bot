@@ -301,7 +301,6 @@ async fn oauth_consume_refresh_race_and_revocation() {
         let ticket = a.or(b).expect("one");
         let dispatch = async || {
             let mut tx = store.write(&worker, &f).await.expect("tx");
-            tx.lock_workflow().await.expect("workflow");
             let mut due = tx.claim_due(WORK, 5).await.expect("due");
             assert_eq!(due.len(), 1);
             let a = due.remove(0);
@@ -365,7 +364,6 @@ async fn oauth_consume_refresh_race_and_revocation() {
             let (a, checked, _) = dispatch().await;
             let mut tx = store.write(&worker, &f).await.expect("worker");
             if restart {
-                tx.lock_workflow().await.expect("workflow");
                 tx.finish(&a, Outcome::Unknown)
                     .await
                     .expect("restart recovery");
@@ -375,7 +373,6 @@ async fn oauth_consume_refresh_race_and_revocation() {
                     .await
                     .expect("recover");
                 tx = store.write(&worker, &f).await.expect("inspect");
-                tx.lock_workflow().await.expect("workflow");
             } else {
                 tx.settle_connector(&svc, &checked, &a, Completion::Unknown)
                     .await
@@ -488,7 +485,7 @@ async fn oauth_consume_refresh_race_and_revocation() {
         };
         assert_eq!(answer["structured"]["body"], "hello");
         assert_eq!(answer["structured"]["snippet"], "[redacted] [redacted]");
-        let now = tx.connector_lock().await.expect("clock");
+        let now = tx.connector_now().await.expect("clock");
         let current = tx
             .connector(get(&data, "id").expect("id"))
             .await
@@ -603,7 +600,6 @@ async fn hook_poll_delivery_once_after_takeover() {
         };
         tx.commit().await.expect("queued");
         let mut tx = store.write(&worker, &f).await.expect("claim");
-        tx.lock_workflow().await.expect("workflow");
         let identify = tx.claim_due(WORK, 1).await.expect("due").remove(0);
         tx.commit().await.expect("claim");
         let checked = verify_work(&store, &worker, &svc, &identify).await;
@@ -613,7 +609,6 @@ async fn hook_poll_delivery_once_after_takeover() {
         let removed = "DELETE FROM app.personal_connector_monitors";
         for change in [off, removed] {
             let mut tx = store.write(&worker, &f).await.expect("start");
-            tx.lock_workflow().await.expect("workflow");
             sqlx::query(change)
                 .execute(tx.connection())
                 .await
@@ -652,7 +647,6 @@ async fn hook_poll_delivery_once_after_takeover() {
         let result = provider::execute(&mock, svc.config, &task).await;
         for change in [off, removed] {
             let mut tx = store.write(&worker, &f).await.expect("finish");
-            tx.lock_workflow().await.expect("workflow");
             sqlx::query(change)
                 .execute(tx.connection())
                 .await
@@ -723,7 +717,6 @@ async fn hook_poll_delivery_once_after_takeover() {
         let store = db.fresh_store().await;
         let f = worker.claim(&store, &call()).await.expect("restart");
         let mut tx = store.write(&worker, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("workflow");
         let mut attempts = tx.claim_due(WORK, 5).await.expect("due");
         assert_eq!(attempts.len(), 1);
         let attempt = attempts.remove(0);
@@ -907,7 +900,6 @@ async fn expired_wrong_session_and_cancelled_exchange_never_bind() {
                 continue;
             }
             let mut tx = store.write(&worker, &fence).await.expect("sender");
-            tx.lock_workflow().await.expect("workflow");
             let a = tx.claim_due(WORK, 1).await.expect("due").remove(0);
             tx.commit().await.expect("claim committed");
             let checked = verify_work(&store, &worker, &svc, &a).await;
@@ -961,7 +953,6 @@ async fn read_only_checks_while_locked_and_damaged_credential_removal() {
             key: &VaultKey::from_root(&[2; 32], None).expect("key"),
         };
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("workflow");
         let mut read = store.read(&ctx).await.expect("snapshot");
         for id in ["gh", "mail", "custom"] {
             assert_eq!(
@@ -1026,7 +1017,6 @@ async fn cleanup_plan_is_bounded_and_preserves_unknown() {
             "connector_finished",
         ]) {
             let mut tx = store.write(&ctx, &f).await.expect("tx");
-            tx.lock_workflow().await.expect("workflow");
             let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN (COSTS OFF) {sql}"))
                 .bind(db.wid)
                 .bind(10001_i64)
@@ -1071,7 +1061,6 @@ async fn corrupt_device_poll_isolated_and_busy_before_send_is_retryable() {
             .encrypt_json(&json!({"deviceCode":"fixture"}))
             .expect("device");
         let mut tx = store.write(&worker, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("workflow");
         sqlx::query("INSERT INTO app.connector_oauth(wid,id,session_id,session_version,provider,redirect,expires_at,status,device,poll_after,interval_ms)
             VALUES($1,'bad','owner',1,'github','',9999999999999,'pending','corrupt',0,5000),
             ($1,'good','owner',1,'github','',9999999999999,'pending',$2,1,5000)")
@@ -1082,7 +1071,6 @@ async fn corrupt_device_poll_isolated_and_busy_before_send_is_retryable() {
             .await
             .expect("one bad item");
         let mut tx = store.write(&worker, &f).await.expect("inspect");
-        tx.lock_workflow().await.expect("workflow");
         let states: Vec<String> =
             sqlx::query_scalar("SELECT status FROM app.connector_oauth WHERE wid=$1 ORDER BY id")
                 .bind(db.wid)
@@ -1169,7 +1157,6 @@ async fn github_rotating_refresh_unknown_requests_reconnect_without_clearing_cre
                     .await
                     .expect("recover");
                 tx = store.write(&worker, &f).await.expect("inspect");
-                tx.lock_workflow().await.expect("workflow");
             } else {
                 if matches!(mode, "session_changed" | "expired") {
                     let changed = sqlx::query(
@@ -1352,7 +1339,6 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
                 .expect("wrong version")
         );
         let mut write = store.write(&ctx, &f).await.expect("write");
-        write.lock_workflow().await.expect("lock");
         assert!(port.session(&mut write, "owner", 1).await.expect("valid"));
         let mut revoke = store.write(&ctx, &f).await.expect("revoke");
         let update = "UPDATE app.user_sessions SET revoked_at=1 WHERE wid=$1 AND id='owner'";
@@ -1370,7 +1356,6 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
 
         // Rotate the very same session while the old read snapshot is open.
         let mut rotate = store.write(&ctx, &f).await.expect("rotate");
-        rotate.lock_workflow().await.expect("lock");
         let next = core_domain::domains::identity::Facts {
             session: "owner".into(),
             version: 2,
@@ -1391,7 +1376,6 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
 
         let mut read = store.read(&ctx).await.expect("rotated snapshot");
         let mut write = store.write(&ctx, &f).await.expect("rotated write");
-        write.lock_workflow().await.expect("lock");
         for (version, expected) in [(1, false), (2, true)] {
             assert_eq!(
                 port.session(&mut read, "owner", version).await,
@@ -1414,7 +1398,6 @@ async fn identity_link_checks_both_transactions_and_locks_only_while_writing() {
         let mut read = store.read(&ctx).await.expect("new snapshot");
         assert!(!port.session(&mut read, "owner", 2).await.expect("revoked"));
         let mut write = store.write(&ctx, &f).await.expect("new write");
-        write.lock_workflow().await.expect("lock");
         assert!(!port.session(&mut write, "owner", 2).await.expect("revoked"));
     }
     isolated(scenario).await;
@@ -1449,7 +1432,6 @@ async fn two_github_scans_share_one_refresh_on_expiry_and_on_first_unauthorized(
                 .await
                 .expect("schedule");
             let mut tx = store.write(&ctx, &f).await.expect("tick");
-            tx.lock_workflow().await.expect("workflow");
             let due = tx.claim_due(WORK, 8).await.expect("due");
             tx.commit().await.expect("claim");
             due
@@ -1467,7 +1449,7 @@ async fn two_github_scans_share_one_refresh_on_expiry_and_on_first_unauthorized(
         };
         for expired in [true, false] {
             let mut tx = store.write(&ctx, &f).await.expect("setup");
-            let now = tx.connector_lock().await.expect("lock");
+            let now = tx.connector_now().await.expect("lock");
             let credential=svc.key.encrypt_json(&json!({"accessToken":"old","refreshToken":"rotation","expiresAt":if expired{now-1}else{now+28800000}})).expect("key");
             sqlx::query("UPDATE app.personal_connectors SET credential=$2 WHERE wid=$1")
                 .bind(db.wid)
@@ -1646,7 +1628,6 @@ async fn locked_unknown_work_does_not_starve_later_scans() {
             key: &VaultKey::from_root(&[2; 32], None).expect("key"),
         };
         let mut tx = store.write(&ctx, &f).await.expect("fixture");
-        tx.lock_workflow().await.expect("lock");
         sqlx::query("UPDATE app.personal_connectors SET credential=$2 WHERE wid=$1")
             .bind(db.wid)
             .bind(

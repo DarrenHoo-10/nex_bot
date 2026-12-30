@@ -255,7 +255,6 @@ async fn ten_thousand_documents_and_notes_invalidate_by_statement() {
                     "{statement} WHERE {key} IN (SELECT '{prefix}'||i FROM generate_series(1,{n})i)"
                 );
                 let mut tx = store.write(&ctx, &fence).await.unwrap();
-                tx.lock_workflow().await.unwrap();
                 measured(&mut tx, op, &sql, n).await;
                 verify(&mut tx, op, prefix, n).await;
                 // Roll back so both sizes and every operation see the same projection.
@@ -406,7 +405,7 @@ async fn graph_diff_leaves_unchanged_and_unrelated_edges_untouched() {
             let (store,ctx,fence)=(store.clone(),ctx.clone(),fence.clone());
             async move{
                 let mut tx=store.write(&ctx,&fence).await.unwrap();
-                tx.library_lock().await.unwrap();
+                tx.ensure_library_settings().await.unwrap();
                 tx.library_links(&book).await.unwrap();
                 tx.commit().await.unwrap();
             }
@@ -443,7 +442,7 @@ async fn deleted_matter_keeps_only_a_name_reservation_until_content_erasure() {
             INSERT INTO app.matter_pages SELECT wid,id,CASE id WHEN 'a' THEN '' ELSE 'repo' END,'[1]','private',true,1,'[2]','[3]',1,'{ \"edits\":1}',1 FROM app.memory_documents").await;
         sqlx::raw_sql(ATTACH).execute(&db.admin).await.unwrap();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         sqlx::query("UPDATE app.memory_documents SET status='deleted'").execute(tx.connection()).await.unwrap();
         tx.library_forget_pages(&["a","b","c"]).await.unwrap();
         let summaries:i64=sqlx::query_scalar("SELECT count(*) FROM app.memory_documents WHERE summary<>''")

@@ -1,4 +1,4 @@
-//! Register the end under D25's workflow lock. Device reads happen after
+//! Register the end in the D25 transaction. Device reads happen after
 //! commit. A dead process leaves a due row that another sweep can resume.
 use super::*;
 
@@ -22,7 +22,6 @@ impl PgWrite {
         if !matches!(self.context().principal(), Principal::Job(_)) {
             return Err(CoreError::Forbidden);
         }
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let candidate=one!(self,"WITH due AS (
             SELECT d.wid,d.id FROM app.bot_cli_dispatches d
@@ -56,7 +55,6 @@ impl PgWrite {
         if !matches!(self.context().principal(), Principal::Job(_)) {
             return Err(CoreError::Forbidden);
         }
-        self.lock_workflow().await?;
         let key = s(plan, "key");
         if !self.team_session_available(key).await? {
             return Ok(false);

@@ -3,12 +3,12 @@ use axum::{
     body::{Body, Bytes},
     http::HeaderMap,
 };
-use core_store::postgres::Notice;
+use core_store::events::Cursor;
 use core_wire::domains::sync_push::{Delta, Snapshot};
 use futures_util::stream;
 use std::{collections::HashMap, convert::Infallible, sync::Mutex};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::{Instant, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -61,6 +61,15 @@ impl Streams {
             .entry(wid)
             .or_insert_with(|| watch::channel(0).0)
             .subscribe()
+    }
+    /// Read the workspace's current in-memory revision without creating a watch
+    /// entry or emitting notifications.
+    pub(crate) fn live_revision(&self, wid: Uuid) -> i64 {
+        self.1
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&wid)
+            .map_or(0, |tx| *tx.borrow())
     }
     pub fn notify_change(&self, wid: Uuid) {
         self.1
@@ -154,7 +163,7 @@ struct Connection {
     bot: String,
     conversation: String,
     rx: mpsc::Receiver<Packet>,
-    notices: broadcast::Receiver<Notice>,
+    published: watch::Receiver<Option<Cursor>>,
     revoked: CancellationToken,
     slow: CancellationToken,
     first: Option<Bytes>,
@@ -264,10 +273,12 @@ impl Connection {
                     result.map_err(|_| CoreError::Busy)?;
                     None
                 },
-                notice = self.notices.recv() => match notice {
-                    Ok(n) if n.wid != self.ctx.wid() || n.topic != "state" || n.cursor.0 <= self.cursor as u64 => continue,
-                    Err(broadcast::error::RecvError::Closed) => return Err(CoreError::Busy),
-                    _ => None,
+                result = self.published.changed() => {
+                    result.map_err(|_| CoreError::Busy)?;
+                    if self.published.borrow_and_update().is_none_or(|seq| seq.0 <= self.cursor as u64) {
+                        continue;
+                    }
+                    None
                 },
                 packet = self.rx.recv() => Some(packet.ok_or(CoreError::Busy)?),
             };
@@ -326,8 +337,8 @@ pub(super) async fn open(
     let session = session(&ctx)?.to_owned();
     let sync = app.service::<Sync>()?;
     // Register before opening the snapshot. A commit racing the handshake is
-    // covered by either REPEATABLE READ or the buffered notice (possibly both).
-    let notices = app.store()?.subscribe();
+    // covered by either REPEATABLE READ or the per-workspace watch (possibly both).
+    let published = app.store()?.watch_sync();
     let key = Uuid::new_v4();
     let (sender, rx) = mpsc::channel(64);
     let revoked = CancellationToken::new();
@@ -344,7 +355,7 @@ pub(super) async fn open(
         bot: String::new(),
         conversation: String::new(),
         rx,
-        notices,
+        published,
         revoked: revoked.clone(),
         slow: slow.clone(),
         first: None,

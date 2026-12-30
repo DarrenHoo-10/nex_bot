@@ -184,15 +184,26 @@ fn dispatch_config(raw: &V, old: &V, per_bot: bool) -> Result<V> {
 }
 impl<M> PgTx<M> {
     pub(super) async fn team_defaults(&mut self) -> Result<V> {
-        let v = one!(
-            self,
-            "SELECT settings_json::jsonb FROM app.cli_dispatch_defaults WHERE wid=app.current_wid() AND id=1"
-        );
-        Ok(if v.is_object() {
-            v
-        } else {
-            json!({"global":empty(),"bots":{}})
-        })
+        Ok(self.team_defaults_snapshot().await?.1)
+    }
+    async fn team_defaults_snapshot(&mut self) -> Result<(Option<String>, V)> {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT settings_json FROM app.cli_dispatch_defaults WHERE wid=app.current_wid() AND id=1"
+        ).fetch_optional(self.connection()).await.map_err(db_error)?;
+        let v: V = raw
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| CoreError::Internal)?
+            .unwrap_or_default();
+        Ok((
+            raw,
+            if v.is_object() {
+                v
+            } else {
+                json!({"global":empty(),"bots":{}})
+            },
+        ))
     }
 }
 impl PgRead {
@@ -210,20 +221,35 @@ impl PgWrite {
     }
     async fn configure(&mut self, team: Option<&Snapshot>, a: &V) -> Result<V> {
         owner(self.context(), false)?;
-        self.lock_workflow().await?;
+        // Reapply the patch to the winning document on a lost CAS. A missing
+        // row has a NULL token, so two first saves cannot overwrite each other.
+        for _ in 0..12 {
+            if let Some(result) = self.configure_once(team, a).await? {
+                return Ok(result);
+            }
+        }
+        Err(CoreError::Busy)
+    }
+    async fn configure_once(&mut self, team: Option<&Snapshot>, a: &V) -> Result<Option<V>> {
         let now = self.team_time().await?;
         let result = if let Some(facts) = team {
-            let mut cfg = patch(self.team_settings().await?, a);
+            let (raw, saved) = self.team_settings_snapshot().await?;
+            let mut cfg = patch(saved, a);
             installed(&mut cfg, facts);
-            exec!(
+            if exec!(
                 self,
-                "INSERT INTO app.cli_team_settings(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,$1,$2) ON CONFLICT(wid,id) DO UPDATE SET settings_json=excluded.settings_json,updated_at=excluded.updated_at",
+                "INSERT INTO app.cli_team_settings(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,$1,$2)
+                 ON CONFLICT(wid,id) DO UPDATE SET settings_json=excluded.settings_json,updated_at=excluded.updated_at
+                 WHERE cli_team_settings.settings_json=$3",
                 cfg.to_string(),
-                now
-            );
+                now,
+                raw
+            ) == 0 {
+                return Ok(None);
+            }
             json!({"settings":cfg})
         } else {
-            let mut cfg = self.team_defaults().await?;
+            let (raw, mut cfg) = self.team_defaults_snapshot().await?;
             if a.get("botId").is_some() {
                 let bot = s(a, "botId").trim();
                 if bot.is_empty() || bot.len() > 128 {
@@ -251,16 +277,21 @@ impl PgWrite {
             } else {
                 return Err(invalid("请提供 global 或 botId/config"));
             }
-            exec!(
+            if exec!(
                 self,
-                "INSERT INTO app.cli_dispatch_defaults(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,$1,$2) ON CONFLICT(wid,id) DO UPDATE SET settings_json=excluded.settings_json,updated_at=excluded.updated_at",
+                "INSERT INTO app.cli_dispatch_defaults(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,$1,$2)
+                 ON CONFLICT(wid,id) DO UPDATE SET settings_json=excluded.settings_json,updated_at=excluded.updated_at
+                 WHERE cli_dispatch_defaults.settings_json=$3",
                 cfg.to_string(),
-                now
-            );
+                now,
+                raw
+            ) == 0 {
+                return Ok(None);
+            }
             cfg
         };
         self.team_changed(now).await?;
-        Ok(result)
+        Ok(Some(result))
     }
 }
 #[cfg(test)]

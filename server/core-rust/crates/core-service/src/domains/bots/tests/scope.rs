@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn retirement_rejects_unregistered_writes_and_preview_tracks_late_domains() {
+async fn retirement_accepts_late_history_then_rejects_new_writes() {
     isolated(retirement_scope).await;
 }
 async fn retirement_scope(db: Database) {
@@ -13,13 +13,11 @@ async fn retirement_scope(db: Database) {
         "INSERT INTO app.agent_journal(wid,task_id,bot_id,objective,result,created_at) VALUES(app.current_wid(),'t',$1,'o','r',1)",
         "INSERT INTO app.file_annotations(wid,bot_id,revision,id,\"start\",\"end\",ciphertext) VALUES(app.current_wid(),$1,'v','a',0,1,'cipher')",
     ];
-    for (i, sql) in writes.iter().enumerate() {
-        let ticket = preview(&app, &bot, "delete").await;
+    let ticket = preview(&app, &bot, "delete").await;
+    for sql in writes {
         db.seed(store, &ctx, &fence, &sql.replace("$1", &format!("'{bot}'")))
             .await;
-        assert_eq!(execute(&app, &ticket, &format!("stale-{i}")).await.0, 409);
     }
-    let ticket = preview(&app, &bot, "delete").await;
     assert_eq!(execute(&app, &ticket, "delete").await.0, 202);
     for sql in [
         writes[0].replace("'t'", "'new'"),
@@ -128,7 +126,7 @@ async fn partition_scope(db: Database) {
         "{error}"
     );
     sqlx::query(
-        "UPDATE control.bot_table_policy SET scope_mode='revision',category='清理'
+        "UPDATE control.bot_table_policy SET scope_mode='guard',category='清理'
         WHERE relation_name='app.scope_child'",
     )
     .execute(&db.admin)
@@ -150,38 +148,22 @@ async fn partition_scope(db: Database) {
     let app = crate::http::router(&[ROUTES], state.clone());
     let store = state.store().unwrap();
     let bot = create(&app, "partitioned").await;
-    let revision = "SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=$1 AND bot_id=$2";
-    let mut expected: i64 = sqlx::query_scalar(revision)
-        .bind(db.wid)
-        .bind(&bot)
-        .fetch_one(&db.admin)
-        .await
-        .unwrap();
     let targets = ["scope_z", "scope_m", "scope_a", "scope_child"];
     for (k, table) in targets.iter().enumerate() {
         // Leave one row per target for the post-retirement UPDATE checks.
-        for (delta, sql) in [
-            (
-                2,
-                format!(
-                    "INSERT INTO app.{table}(wid,bot_id,k) VALUES
-                (app.current_wid(),'{bot}',{k}),(app.current_wid(),'{bot}',{})",
-                    k + 10
-                ),
+        db.seed(
+            store,
+            &ctx,
+            &fence,
+            &format!(
+                "INSERT INTO app.{table}(wid,bot_id,k) VALUES
+                (app.current_wid(),'{bot}',{k}),(app.current_wid(),'{bot}',{other});
+             UPDATE app.{table} SET v=1 WHERE k={k};
+             DELETE FROM app.{table} WHERE k={other}",
+                other = k + 10
             ),
-            (1, format!("UPDATE app.{table} SET v=1 WHERE k={k}")),
-            (1, format!("DELETE FROM app.{table} WHERE k={}", k + 10)),
-        ] {
-            db.seed(store, &ctx, &fence, &sql).await;
-            expected += delta;
-            let actual: i64 = sqlx::query_scalar(revision)
-                .bind(db.wid)
-                .bind(&bot)
-                .fetch_one(&db.admin)
-                .await
-                .unwrap();
-            assert_eq!(actual, expected, "{table} {sql}");
-        }
+        )
+        .await;
     }
     let ticket = preview(&app, &bot, "delete").await;
     assert_eq!(execute(&app, &ticket, "retire-partitions").await.0, 202);
@@ -232,13 +214,6 @@ async fn hot_sessions(db: Database) {
         INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)
             SELECT app.current_wid(),'i'||n,'personal','local-owner','{bot}','c'||n,'t'||n,'s','m'||n,1,'start','[1]',repeat('a',64),'accepted',1 FROM generate_series(1,2) n;")).await;
     let ticket = preview(&app, &bot, "delete").await;
-    let revision = "SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=$1 AND bot_id=$2";
-    let before: i64 = sqlx::query_scalar(revision)
-        .bind(db.wid)
-        .bind(&bot)
-        .fetch_one(&db.admin)
-        .await
-        .unwrap();
     let updates = [
         "UPDATE app.tasks SET version=version+1 WHERE bot_id=$1 AND conversation_id=$2",
         "UPDATE app.runtime_sessions SET version=version+1 WHERE bot_id=$1 AND conversation_id=$2",
@@ -270,13 +245,6 @@ async fn hot_sessions(db: Database) {
                 .rows_affected();
             assert_eq!(n, 1);
         }
-        let visible: i64 = sqlx::query_scalar(revision)
-            .bind(db.wid)
-            .bind(&bot)
-            .fetch_one(&mut **tx)
-            .await
-            .unwrap();
-        assert_eq!(visible, before);
     }
     let mut retire = store.write(&ctx, &fence).await.unwrap();
     let blocked = retire
@@ -293,22 +261,37 @@ async fn hot_sessions(db: Database) {
     let (a, b) = tokio::join!(first.commit(), second.commit());
     a.unwrap();
     b.unwrap();
-    let after: i64 = sqlx::query_scalar(revision)
-        .bind(db.wid)
-        .bind(&bot)
-        .fetch_one(&db.admin)
-        .await
-        .unwrap();
-    assert_eq!(after, before + 6);
-    assert_eq!(execute(&app, &ticket, "stale").await.0, 409);
-    let fresh = preview(&app, &bot, "delete").await;
-    assert_eq!(execute(&app, &fresh, "retired").await.0, 202);
+    assert_eq!(execute(&app, &ticket, "retired").await.0, 202);
     for statement in updates {
         assert_retired(&db, &fence, &bot, &statement.replace("$2", "'c1'")).await;
     }
-    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM control.pending_bot_revision")
-        .fetch_one(&db.admin)
-        .await
-        .unwrap();
-    assert_eq!(queued, 0);
+}
+
+#[tokio::test]
+async fn normal_writes_leave_imported_preview_counters_untouched() {
+    isolated(|db| async move {
+        let (state,ctx,fence,_) = state(&db).await;
+        let store = state.store().unwrap();
+        let app = crate::http::router(&[ROUTES],state.clone());
+        let bot = create(&app,"snapshot").await;
+        db.seed(store,&ctx,&fence,&format!("
+            INSERT INTO app.bot_lifecycle_revisions VALUES(app.current_wid(),'{bot}',5);
+            INSERT INTO app.attachment_revision VALUES(app.current_wid(),'{bot}',6);
+            INSERT INTO app.todo_lifecycle_revisions VALUES(app.current_wid(),'{bot}',7);
+            INSERT INTO app.chat_attachments(wid,id,name,mime,size,bot_id,session_id,created_at)
+              VALUES(app.current_wid(),'a','a.txt','text/plain',1,'{bot}','s',1);
+            INSERT INTO app.todos(wid,id,workspace_id,owner_user_id,title,bot_id,priority,status,created_at,updated_at)
+              VALUES(app.current_wid(),'td','personal','local-owner','todo','{bot}','普通','todo',1,1);
+            UPDATE app.todos SET title='changed' WHERE id='td';
+            DELETE FROM app.chat_attachments WHERE id='a'")).await;
+        let counts:(i64,i64,i64,bool) = sqlx::query_as(
+            "SELECT (SELECT revision FROM app.bot_lifecycle_revisions WHERE wid=$1 AND bot_id=$2),
+                    (SELECT revision FROM app.attachment_revision WHERE wid=$1 AND bot_id=$2),
+                    (SELECT revision FROM app.todo_lifecycle_revisions WHERE wid=$1 AND bot_id=$2),
+                    to_regclass('control.pending_bot_revision') IS NULL AND NOT EXISTS (
+                      SELECT FROM pg_trigger WHERE tgname IN ('bot_scope_delete',
+                           'lifecycle_scope_todos','routine_lifecycle','lifecycle_scope_chat_attachments','flush_bot_revisions'))"
+        ).bind(db.wid).bind(&bot).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(counts,(5,6,7,true));
+    }).await;
 }

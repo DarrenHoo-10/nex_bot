@@ -171,7 +171,6 @@ impl PgWrite {
     /// confirmed session on success, including a replay after a reconnect.
     pub async fn team_bot_started(&mut self, request: &str, session: &str) -> Result<()> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let Some((device, _)) = session.split_once(':') else {
             return Err(CoreError::Invalid);
         };
@@ -223,7 +222,6 @@ impl PgWrite {
     /// the bot stopped without issuing another cli.send.
     pub async fn team_answer_completed(&mut self, bot: &str, reference: &str) -> Result<()> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         if exec!(
             self,
@@ -293,7 +291,6 @@ impl PgWrite {
         a: &V,
     ) -> Result<V> {
         owner(self.context(), true)?;
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let token = field(a, &["id"], 128);
         let key = s(a, "key").trim();
@@ -424,7 +421,6 @@ impl PgWrite {
         a: &V,
         prepared: Option<(&str, usize)>,
     ) -> Result<V> {
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         trusted(self.context())?;
         let BotScope {
@@ -774,7 +770,6 @@ impl PgWrite {
         captures: Option<shots::Batch>,
     ) -> Result<bool> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         let mut d = one!(
             self,

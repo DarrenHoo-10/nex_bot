@@ -26,10 +26,6 @@ impl<M: Send> PgTx<M> {
         );
         Ok(rows.iter().map(sticker).collect())
     }
-    pub async fn feishu_image(&mut self, key: &str) -> Result<(Vec<u8>, String)> {
-        let w = self.context().wid();
-        row!(self,"SELECT i.bytes,s.mime FROM app.feishu_images i JOIN app.feishu_stickers s ON s.wid=i.wid AND s.id=i.sticker_id WHERE i.wid=$1 AND i.sticker_id=$2",w,key).ok_or(CoreError::Legacy{status:404,message:"表情包图片不存在".into(),code:None})
-    }
     pub async fn feishu_destinations(&mut self) -> Result<Value> {
         let w = self.context().wid();
         Ok(Value::Array(list!(
@@ -43,14 +39,19 @@ impl<M: Send> PgTx<M> {
     pub async fn feishu_subscriptions(&mut self) -> Result<Value> {
         Ok(json!([]))
     }
-    pub async fn feishu_defaults(&mut self, configured: bool) -> Result<Value> {
+    async fn feishu_default_row(&mut self) -> Result<Option<(String, i64, i64)>> {
         let w = self.context().wid();
-        let existing: Option<(String, i64, i64)> = row!(
+        Ok(row!(
             self,
             "SELECT config_json,version,updated_at FROM app.feishu_jev_settings WHERE wid=$1 AND id=1",
             w
-        );
-        let (raw, version, ts) = existing.unwrap_or_else(|| ("{}".into(), 1, 0));
+        ))
+    }
+    pub async fn feishu_defaults(&mut self, configured: bool) -> Result<Value> {
+        let (raw, version, ts) = self
+            .feishu_default_row()
+            .await?
+            .unwrap_or_else(|| ("{}".into(), 1, 0));
         let patch = jev::merge(json!({}), &parse(&raw));
         Ok(
             json!({"config":jev::merge(jev::defaults(),&patch),"overrides":patch,"version":version,"updatedAt":(ts>0).then_some(ts),"apiKeyConfigured":configured}),
@@ -111,26 +112,49 @@ impl<M: Send> PgTx<M> {
  }).collect())
     }
 }
-impl PgWrite {
-    async fn lock_feishu_settings(&mut self) -> Result<()> {
-        let w = self.context().wid();
-        exec!(
-            self,
-            "INSERT INTO app.feishu_limits(wid) VALUES($1) ON CONFLICT DO NOTHING",
-            w
-        );
-        let _: Uuid = val!(
-            self,
-            "SELECT wid FROM app.feishu_limits WHERE wid=$1 FOR UPDATE",
-            w
-        );
-        Ok(())
+/// Validate and hash image bodies before opening the HTTP write transaction.
+pub struct PreparedSticker {
+    name: String,
+    tags: String,
+    hint: String,
+    file: Option<String>,
+    image_key: Option<String>,
+    app: Option<String>,
+    digest: String,
+    pub(super) image: Option<(Vec<u8>, String)>,
+}
+
+impl PreparedSticker {
+    pub fn parse(v: &Value) -> Result<Self> {
+        let name = text(&v["name"], 80)?.to_owned();
+        let raw = value(&v["data"]).trim();
+        let file = v["stickerFileKey"].as_str().filter(|s| !s.is_empty());
+        let image = (!raw.is_empty()).then(|| sticker_bytes(raw)).transpose()?;
+        let digest = match (&image, file) {
+            (Some((bytes, _)), _) => image_digest(bytes),
+            (None, Some(k)) => hash(&format!("feishu_sticker:{k}")),
+            _ => return Err(error("请提供表情包图片或飞书表情标识")),
+        };
+        Ok(Self {
+            name,
+            tags: json!(words(&v["tags"], 24, 32)).to_string(),
+            hint: clip(value(&v["usageHint"]).trim(), 200).into(),
+            file: file.map(str::to_owned),
+            image_key: v["imageKey"].as_str().map(str::to_owned),
+            app: v["appId"].as_str().map(str::to_owned),
+            digest,
+            image,
+        })
     }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+impl PgWrite {
     pub async fn feishu_sticker(&mut self, action: &str, v: &Value) -> Result<Value> {
         let w = self.context().wid();
-        self.lock_feishu_settings().await?;
-        let hint = clip(value(&v["usageHint"]).trim(), 200);
-        let tags = json!(words(&v["tags"], 24, 32)).to_string();
         if action == "update" || action == "delete" {
             let key = text(&v["id"], 100)?;
             if action == "delete" {
@@ -143,8 +167,11 @@ impl PgWrite {
                 {
                     return Err(error("表情包不存在"));
                 }
+                self.notify_on_commit(IMAGES);
                 return Ok(json!({"ok":true}));
             }
+            let hint = clip(value(&v["usageHint"]).trim(), 200);
+            let tags = json!(words(&v["tags"], 24, 32)).to_string();
             let name = v.get("name").map(|s| text(s, 80)).transpose()?;
             exec!(
                 self,
@@ -163,71 +190,62 @@ impl PgWrite {
                 .ok_or(error("表情包不存在"))?;
             return Ok(json!({"sticker":row}));
         }
-        let name = text(&v["name"], 80)?;
-        let raw = value(&v["data"]).trim();
-        let file = v["stickerFileKey"].as_str().filter(|s| !s.is_empty());
-        let image = (!raw.is_empty()).then(|| sticker_bytes(raw)).transpose()?;
-        let (kind, digest) = match (&image, file) {
-            (Some((bytes, _)), _) => (
-                if file.is_some() {
-                    "feishu_sticker"
-                } else {
-                    "local_image"
-                },
-                image_digest(bytes),
-            ),
-            (None, Some(k)) => ("feishu_sticker", hash(&format!("feishu_sticker:{k}"))),
-            _ => return Err(error("请提供表情包图片或飞书表情标识")),
+        self.create_feishu_sticker(PreparedSticker::parse(v)?).await
+    }
+
+    pub async fn create_feishu_sticker(&mut self, input: PreparedSticker) -> Result<Value> {
+        let w = self.context().wid();
+        let PreparedSticker {
+            name,
+            tags,
+            hint,
+            file,
+            image_key,
+            app,
+            digest,
+            image,
+        } = input;
+        let kind = if file.is_some() {
+            "feishu_sticker"
+        } else {
+            "local_image"
         };
-        let old: Option<String> = opt!(
+        // A concurrent INSERT can win after the statement snapshot. Fetch
+        // its id in a new statement, also covering legacy duplicate hashes.
+        let mut key = id();
+        let created = exec!(
             self,
-            "SELECT id FROM app.feishu_stickers WHERE wid=$1 AND content_hash=$2 ORDER BY id LIMIT 1",
+            "INSERT INTO app.feishu_stickers(wid,id,name,tags_json,usage_hint,source_kind,mime,content_hash,created_at,updated_at)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)
+             ON CONFLICT(wid,content_hash) WHERE managed_digest DO NOTHING",
             w,
-            &digest
-        );
-        let created = old.is_none();
-        let key = old.unwrap_or_else(id);
-        if created {
-            let count: i64 = val!(
+            &key,
+            name,
+            tags,
+            hint,
+            kind,
+            image.as_ref().map_or("image/png", |i| i.1.as_str()),
+            &digest,
+            now()
+        ) == 1;
+        if !created {
+            key = opt!(
                 self,
-                "SELECT COUNT(*) FROM app.feishu_stickers WHERE wid=$1",
-                w
-            );
-            if count >= 200 {
-                return Err(error("表情包数量已达上限（最多 200 个）"));
-            }
-            let size: i64 = val!(
-                self,
-                "SELECT COALESCE(SUM(octet_length(bytes)),0)::bigint FROM app.feishu_images WHERE wid=$1",
-                w
-            );
-            if size + image.as_ref().map_or(0, |i| i.0.len() as i64) > 100 * 1024 * 1024 {
-                return Err(error("表情包总容量已达上限（最多 100 MB）"));
-            }
+                "SELECT id FROM app.feishu_stickers WHERE wid=$1 AND content_hash=$2 ORDER BY id LIMIT 1",
+                w,
+                &digest
+            ).ok_or(CoreError::Conflict)?;
+        } else if let Some((bytes, _)) = image {
             exec!(
                 self,
-                "INSERT INTO app.feishu_stickers(wid,id,name,tags_json,usage_hint,source_kind,mime,content_hash,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)",
+                "INSERT INTO app.feishu_images(wid,sticker_id,bytes) VALUES($1,$2,$3)",
                 w,
                 &key,
-                name,
-                tags,
-                hint,
-                kind,
-                image.as_ref().map_or("image/png", |i| i.1.as_str()),
-                digest,
-                now()
+                bytes
             );
-            if let Some((bytes, _)) = image {
-                exec!(
-                    self,
-                    "INSERT INTO app.feishu_images VALUES($1,$2,$3)",
-                    w,
-                    &key,
-                    bytes
-                );
-            }
+            self.notify_on_commit(IMAGES);
         }
-        if let (Some(f), Some(app)) = (file, v["appId"].as_str().filter(|s| !s.is_empty())) {
+        if let (Some(f), Some(app)) = (file, app.as_deref().filter(|s| !s.is_empty())) {
             exec!(
                 self,
                 "INSERT INTO app.feishu_sticker_keys(wid,sticker_id,app_id,sticker_file_key,updated_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid,sticker_id,app_id) DO UPDATE SET sticker_file_key=excluded.sticker_file_key,updated_at=excluded.updated_at",
@@ -238,7 +256,7 @@ impl PgWrite {
                 now()
             );
         }
-        if let (Some(k), Some(app)) = (v["imageKey"].as_str(), v["appId"].as_str()) {
+        if let (Some(k), Some(app)) = (image_key, app) {
             exec!(
                 self,
                 "INSERT INTO app.feishu_sticker_keys(wid,sticker_id,app_id,image_key,updated_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(wid,sticker_id,app_id) DO UPDATE SET image_key=excluded.image_key,updated_at=excluded.updated_at",
@@ -253,7 +271,7 @@ impl PgWrite {
             .feishu_stickers(Some(&key))
             .await?
             .pop()
-            .ok_or(CoreError::Internal)?;
+            .ok_or(CoreError::Conflict)?;
         Ok(json!({"created":created,"sticker":row}))
     }
     pub async fn feishu_subscribe(&mut self, _: &Value) -> Result<Value> {
@@ -261,26 +279,45 @@ impl PgWrite {
     }
     pub async fn save_feishu_defaults(&mut self, v: &Value, configured: bool) -> Result<Value> {
         let w = self.context().wid();
-        self.lock_feishu_settings().await?;
-        let prev = self.feishu_defaults(configured).await?;
-        if !prev["updatedAt"].is_null()
-            && v.get("version").is_some()
-            && number(&v["version"]) != number(&prev["version"])
-        {
-            return Err(error("Jev 默认配置已变化，请刷新后重试"));
+        let prev = self.feishu_default_row().await?;
+        // GET exposes version 1 even before the first save. Consume it on
+        // insert too, so two clients holding that initial snapshot cannot win.
+        let version = prev.as_ref().map_or(1, |row| row.1);
+        let stale = || error("Jev 默认配置已变化，请刷新后重试");
+        if v.get("version").is_some() && number(&v["version"]) != Some(version) {
+            return Err(stale());
         }
         let patch = if v["reset"] == true {
             json!({})
         } else {
-            jev::merge(prev["overrides"].clone(), v.get("config").unwrap_or(v))
+            let base = prev
+                .as_ref()
+                .map_or_else(|| json!({}), |row| jev::merge(json!({}), &parse(&row.0)));
+            jev::merge(base, v.get("config").unwrap_or(v))
         };
-        exec!(
-            self,
-            "INSERT INTO app.feishu_jev_settings AS j VALUES($1,1,$2,1,$3) ON CONFLICT(wid,id) DO UPDATE SET config_json=excluded.config_json,version=j.version+1,updated_at=excluded.updated_at",
-            w,
-            patch.to_string(),
-            now()
-        );
+        let written = if prev.is_some() {
+            exec!(
+                self,
+                "UPDATE app.feishu_jev_settings SET config_json=$2,version=version+1,updated_at=$3
+                 WHERE wid=$1 AND id=1 AND version=$4",
+                w,
+                patch.to_string(),
+                now(),
+                version
+            )
+        } else {
+            exec!(
+                self,
+                "INSERT INTO app.feishu_jev_settings(wid,id,config_json,version,updated_at)
+                 VALUES($1,1,$2,2,$3) ON CONFLICT(wid,id) DO NOTHING",
+                w,
+                patch.to_string(),
+                now()
+            )
+        };
+        if written != 1 {
+            return Err(stale());
+        }
         self.feishu_defaults(configured).await
     }
     pub async fn save_feishu_group(&mut self, v: &Value, configured: bool) -> Result<Value> {

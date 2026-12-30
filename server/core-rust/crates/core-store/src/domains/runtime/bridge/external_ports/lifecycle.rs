@@ -38,7 +38,6 @@ async fn revoke(tx: &mut PgWrite, bot: &str) -> Result<()> {
 }
 
 pub(super) async fn directory(tx: &mut PgWrite, change: Directory<'_>) -> Result<()> {
-    tx.lock_workflow().await?;
     match change {
         Directory::Code { digest, expires } => {
             core_domain::domains::routines::trusted(tx.context())?;
@@ -95,7 +94,6 @@ impl Workspace {
         tx: &mut PgWrite,
         change: Lifecycle<'_>,
     ) -> Result<Option<ext::Created>> {
-        tx.lock_workflow().await?;
         match change {
             Lifecycle::Pair(p) => {
                 if !matches!(tx.context().principal(),Principal::Callback(s) if s=="external.pair")

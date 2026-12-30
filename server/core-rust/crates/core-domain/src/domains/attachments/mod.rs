@@ -48,8 +48,12 @@ pub trait References<R, W>: Send + Sync {
         record: &'a Record,
         bot: Option<&'a str>,
     ) -> Pending<'a, bool>;
+    /// D14 only. An adapter without read-side retention proofs must fail closed.
+    /// D06 still needs retained() to see its own uncommitted cleanup changes.
+    fn sweep_retained<'a>(&'a self, _tx: &'a mut R, _record: &'a Record) -> Pending<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
     fn retained<'a>(&'a self, tx: &'a mut W, record: &'a Record) -> Pending<'a, bool>;
-    fn cli_bytes<'a>(&'a self, tx: &'a mut W) -> Pending<'a, i64>;
     fn cli_object<'a>(&'a self, tx: &'a mut W, key: &'a str) -> Pending<'a, bool>;
     fn tool<'a>(&'a self, tx: &'a mut R, id: &'a str) -> Pending<'a, Option<Tool>>;
     fn snapshot<'a>(

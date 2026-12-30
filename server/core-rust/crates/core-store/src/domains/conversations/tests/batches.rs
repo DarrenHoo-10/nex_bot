@@ -607,7 +607,6 @@ async fn forgetting_ten_thousand_bot_messages_fences_once_then_scrubs_in_pages()
         store.renew(&c,&f).await.unwrap();
         let start = Instant::now();
         let mut tx = store.write(&c,&f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let all: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM app.chat_visible WHERE bot_id='b' AND content<>'[已遗忘]'"
         ).fetch_all(tx.connection()).await.unwrap();
@@ -691,7 +690,6 @@ async fn topic_deletion_retires_finance_history_in_the_same_commit() {
         assert_eq!(staged,(true,true,true));
         drop(tx);
         let mut tx=store.write(&c,&f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let restored:(bool,bool,bool)=sqlx::query_as(state).bind(conv).fetch_one(tx.connection()).await.unwrap();
         assert_eq!(restored,(false,false,false));
         tx.delete_topic("b",conv,&Local).await.unwrap();

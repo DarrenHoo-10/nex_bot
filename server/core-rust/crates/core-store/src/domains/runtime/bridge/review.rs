@@ -27,7 +27,6 @@ pub(super) async fn apply(
     review: &ReceiptReview,
     verdict: Resolution,
 ) -> Result<()> {
-    tx.lock_workflow().await?;
     let (owner, session, reviewer) = match tx.context().principal() {
         Principal::User(owner) => {
             let session = core_domain::domains::sync_push::session(tx.context())?;
@@ -172,12 +171,15 @@ async fn finish(
     // Stopping a task settles its read-only calls at once, before the device
     // answers. Closing the device side then must not rewrite that result.
     if !settled {
-        tx.write_result(&ToolResult {
-            call_id: review.call.clone(),
-            outcome: ToolOutcome::Cancelled,
-            result: json!({"error":message}),
-            media: vec![],
-        })
+        tx.write_result(
+            super::super::effects::ResultFence::Reconcile(version),
+            &ToolResult {
+                call_id: review.call.clone(),
+                outcome: ToolOutcome::Cancelled,
+                result: json!({"error":message}),
+                media: vec![],
+            },
+        )
         .await?;
     }
     exec!(tx,"INSERT INTO app.call_reconciliations(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,

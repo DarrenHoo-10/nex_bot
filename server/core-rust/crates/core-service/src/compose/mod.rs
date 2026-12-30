@@ -91,7 +91,7 @@ const fn jobs(apple: bool) -> [&'static [http::jobs::Job]; 29] {
         if apple {
             domains::sync_push::JOBS
         } else {
-            domains::sync_push::JOBS.split_at(1).0
+            domains::sync_push::JOBS.split_at(2).0
         },
         domains::identity::JOBS,
         domains::dictation::JOBS,
@@ -483,7 +483,16 @@ async fn compose_checked_with_concurrency(
     ))));
     let delivery = Arc::new(cli::Delivery::default());
     let hub = cli::hub(&state, job.clone(), delivery.clone())?;
-    let mut gateway = devices::gateway(owner, links.clone(), collector, delivery.clone(), &ports);
+    // The collector grant and the dashboard must use the same workspace
+    // configuration, including when the embedding host supplies it directly.
+    let stats = collector.map(Arc::new);
+    let mut gateway = devices::gateway(
+        owner,
+        links.clone(),
+        stats.clone(),
+        delivery.clone(),
+        &ports,
+    );
     gateway.ports.cli = Some(Arc::new(hub.clone()));
     sync.push = apple.map(|apple| {
         apple.install(
@@ -536,7 +545,14 @@ async fn compose_checked_with_concurrency(
     };
     // All D24 routes require this exact Hub. Installation binds the DCP
     // writer, translation Assistance and the receipt reader before serving HTTP.
-    let state = cli::install(state, hub, auth.clone(), job.clone(), model_network.clone())?;
+    let state = cli::install(
+        state,
+        hub,
+        auth.clone(),
+        job.clone(),
+        model_network.clone(),
+        stats,
+    )?;
     let state = auto_approval::install(state, auth, job.clone(), model_network)
         .inspect_err(|_| eprintln!("W missing D09 automatic review dependencies"))?;
     let registry = state.service::<Arc<tools::Registry>>()?;

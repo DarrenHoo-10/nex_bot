@@ -11,7 +11,6 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         live: impl FnOnce(&str) -> Option<(Uuid, Uuid, Value)> + Send,
     ) -> Result<Option<Review>> {
-        self.lock_workflow().await?;
         let row: Option<Value> = sqlx::query_scalar(
             "SELECT to_jsonb(r) FROM app.cli_agent_requests r
           JOIN app.cli_agent_sessions s ON (s.wid,s.key)=(r.wid,r.session_key)
@@ -151,7 +150,6 @@ impl PgWrite {
         socket: Uuid,
         cipher: &WorkspaceCipher,
     ) -> Result<Option<Dispatch>> {
-        self.lock_workflow().await?;
         let Some((device, _)) = session_key(key) else {
             return Err(CoreError::Invalid);
         };

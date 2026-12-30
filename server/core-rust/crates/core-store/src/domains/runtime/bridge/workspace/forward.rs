@@ -1,6 +1,9 @@
 use super::*;
 use crate::domains::conversations::ForwardSnapshot;
-use crate::domains::{attachments::Blob, groups::PreparedUpload};
+use crate::domains::{
+    attachments::{Blob, ObjectOwner},
+    groups::PreparedUpload,
+};
 use core_domain::domains::{
     attachments::{self, Upload},
     conversations::{format_entry, forward_hash, selected, text, user},
@@ -95,6 +98,44 @@ async fn group_rows<M: Send>(tx: &mut PgTx<M>, group: &str, ids: &[String]) -> R
     Ok(rows)
 }
 
+async fn forward_files<M: Send>(
+    tx: &mut PgTx<M>,
+    source: &str,
+    group: bool,
+    messages: &[String],
+) -> Result<Vec<(String, File)>> {
+    if !group {
+        return Ok(tx
+            .message_attachments(source, messages, true)
+            .await?
+            .into_iter()
+            .map(|f| (f.message.unwrap_or_default(), f.file))
+            .collect());
+    }
+    let rows: Vec<(String, String, String, String, i64)> = rows!(
+        tx,
+        "SELECT message_id,id,name,mime,size FROM app.group_files WHERE wid=app.current_wid()
+         AND group_id=$1 AND message_id=ANY($2) ORDER BY legacy_seq",
+        source,
+        messages
+    );
+    Ok(rows
+        .into_iter()
+        .map(|(message, id, name, mime, size)| {
+            (
+                message,
+                File {
+                    id,
+                    name,
+                    mime,
+                    size,
+                    bot_id: String::new(),
+                },
+            )
+        })
+        .collect())
+}
+
 impl PgRead {
     /// Fetch remote ciphertext only after this read transaction has ended.
     /// The writer repeats the source check and compares the key and digest.
@@ -104,11 +145,12 @@ impl PgRead {
     ) -> Result<Option<ForwardSnapshot>> {
         owner(self).await?;
         selected(&mut selection)?;
-        let bot = text(selection.bot_id.as_deref().unwrap_or_default(), 100)?;
+        let (source, group) = match (&selection.bot_id, &selection.group_id) {
+            (Some(bot), None) => (text(bot, 100)?, false),
+            (None, Some(group)) => (text(group, 100)?, true),
+            _ => return Err(CoreError::Forbidden),
+        };
         let client = text(&selection.client_id, 160)?;
-        if selection.group_id.is_some() {
-            return Err(CoreError::Forbidden);
-        }
         if val!(
             self,
             "SELECT EXISTS(SELECT FROM app.message_forward_receipts WHERE wid=app.current_wid() AND id=$1)",
@@ -116,29 +158,45 @@ impl PgRead {
         ) {
             return Ok(None);
         }
-        self.bot_profile(bot).await?;
-        chat_rows(self, bot, &selection.message_ids).await?;
-        let files = self
-            .message_attachments(bot, &selection.message_ids, true)
-            .await?;
+        if group {
+            group_rows(self, source, &selection.message_ids).await?;
+        } else {
+            self.bot_profile(source).await?;
+            chat_rows(self, source, &selection.message_ids).await?;
+        }
+        let files = forward_files(self, source, group, &selection.message_ids).await?;
         let mut ids = Vec::new();
         let mut sizes = HashMap::new();
+        // Bound the aggregate held in memory by this single forward request.
         let mut budget = 200 * attachments::MB;
-        for row in &files {
-            let size = usize::try_from(row.file.size).map_err(|_| CoreError::Invalid)?;
-            budget = budget.checked_sub(size).ok_or(CoreError::TooLarge)?;
+        for (_, file) in &files {
+            let size = usize::try_from(file.size).map_err(|_| CoreError::Invalid)?;
+            if !group {
+                budget = budget.checked_sub(size).ok_or(CoreError::TooLarge)?;
+            }
             if !(1..=attachments::MAX_ARCHIVE).contains(&size) {
                 return Err(CoreError::TooLarge);
             }
-            sizes.insert(row.file.id.clone(), size);
-            ids.push(row.file.id.clone());
+            sizes.insert(file.id.clone(), size);
+            ids.push(file.id.clone());
         }
-        let objects: Vec<(String, String, String)> = rows!(
-            self,
-            "SELECT attachment_id,object_key,ciphertext_hash FROM app.attachment_objects
-            WHERE wid=app.current_wid() AND attachment_id=ANY($1)",
-            ids
-        );
+        let objects: Vec<(String, String, String)> = if group {
+            rows!(
+                self,
+                "SELECT id,object_key,ciphertext_hash FROM app.group_files
+                WHERE wid=app.current_wid() AND id=ANY($1) AND object_key IS NOT NULL",
+                ids
+            )
+        } else {
+            rows!(
+                self,
+                "SELECT attachment_id,object_key,ciphertext_hash FROM app.attachment_objects o
+                WHERE wid=app.current_wid() AND attachment_id=ANY($1)
+                AND NOT EXISTS(SELECT FROM app.attachment_bytes b WHERE (b.wid,b.id)=(o.wid,o.attachment_id))
+                AND NOT EXISTS(SELECT FROM app.archive_upload a WHERE (a.wid,a.id)=(o.wid,o.attachment_id) AND a.complete)",
+                ids
+            )
+        };
         if objects.is_empty() {
             return Ok(None);
         }
@@ -146,25 +204,29 @@ impl PgRead {
             .into_iter()
             .map(|(id, key, digest)| {
                 let size = *sizes.get(&id).ok_or_else(changed)?;
-                Ok((id, key, digest, size))
+                let object_id = if group {
+                    // Local group files are read one message at a time.
+                    budget = budget.checked_sub(size).ok_or(CoreError::TooLarge)?;
+                    ObjectOwner::Group.object_id(&id)
+                } else {
+                    id
+                };
+                Ok((object_id, key, digest, size))
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Some(ForwardSnapshot {
             objects,
             client: client.to_owned(),
-            bot: bot.to_owned(),
+            source: source.to_owned(),
+            group,
             messages: selection.message_ids,
-            files: files
-                .into_iter()
-                .map(|f| (f.message.unwrap_or_default(), f.file))
-                .collect(),
+            files,
         }))
     }
 }
 
 impl PgWrite {
     pub async fn recheck_forward(&mut self, snapshot: ForwardSnapshot) -> Result<()> {
-        self.lock_workflow().await?;
         if val!(
             self,
             "SELECT EXISTS(SELECT FROM app.message_forward_receipts WHERE wid=app.current_wid() AND id=$1)",
@@ -172,14 +234,9 @@ impl PgWrite {
         ) {
             return Ok(());
         }
-        let files = self
-            .message_attachments(&snapshot.bot, &snapshot.messages, true)
-            .await?;
-        if files
-            .into_iter()
-            .map(|f| (f.message.unwrap_or_default(), f.file))
-            .ne(snapshot.files)
-        {
+        let files =
+            forward_files(self, &snapshot.source, snapshot.group, &snapshot.messages).await?;
+        if files != snapshot.files {
             return Err(changed());
         }
         Ok(())
@@ -246,9 +303,7 @@ impl Workspace {
             ciphertext: self.cipher.encrypt(encoded)?,
             part: None,
         };
-        let cli = tx.cli_bytes().await?;
-        tx.save_attachment(upload, session, cli, key.as_deref())
-            .await?;
+        tx.save_attachment(upload, session, key.as_deref()).await?;
         Ok(copy)
     }
     pub(super) async fn forward_chat_files(
@@ -257,7 +312,6 @@ impl Workspace {
         target: &str,
         entries: &mut [(String, String)],
     ) -> Result<()> {
-        tx.lock_workflow().await?;
         let session = owner(tx).await?;
         self.profile_row(tx, target).await?;
         let ids = entries.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
@@ -359,10 +413,7 @@ impl Workspace {
         let job = id();
         exec!(tx,"INSERT INTO app.message_deletion_jobs(wid,id,group_id,message_ids,created_at,completed_at)
             VALUES(app.current_wid(),$1,$2,$3,$4,$4)",&job,group,json!(removed).to_string(),at);
-        exec!(
-            tx,
-            "UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1 WHERE wid=app.current_wid()"
-        );
+        exec!(tx, "SELECT control.mark_sync_privacy()");
         Ok(json!({"ok":true,"jobId":job}))
     }
 }
@@ -400,7 +451,6 @@ impl Workspace {
         action: &str,
         s: &Selection,
     ) -> Result<Value> {
-        tx.lock_workflow().await?;
         let session = owner(tx).await?;
         let group = s.group_id.as_deref().map(|s| text(s, 100)).transpose()?;
         let bot = s.bot_id.as_deref().map(|s| text(s, 100)).transpose()?;
@@ -462,11 +512,12 @@ impl Workspace {
         }
         if let Some(target) = to_bot {
             self.profile_row(tx, target).await?;
-            tx.lock_inbox(target).await?;
-            if let Some(conv) = topic
-                && tx.topic_scope(target, conv).await?.2 != "open"
-            {
-                return Err(invalid("目标话题已关闭"));
+            if let Some(conv) = topic {
+                if tx.topic_scope(target, conv).await?.2 != "open" {
+                    return Err(invalid("目标话题已关闭"));
+                }
+            } else {
+                tx.authorize_inbox(target).await?;
             }
         }
         let masks = tx.vault_masks(&self.vault).await?;
@@ -481,9 +532,25 @@ impl Workspace {
                     )),
                     files: Vec::new(),
                 };
-                let files:Vec<(String,String,i64,String)>=rows!(tx,"SELECT name,mime,size,ciphertext FROM app.group_files
+                let files:Vec<(String,String,String,i64,String,Option<String>,Option<String>)>=rows!(tx,
+                    "SELECT id,name,mime,size,ciphertext,object_key,ciphertext_hash FROM app.group_files
                     WHERE wid=app.current_wid() AND group_id=$1 AND message_id=$2 ORDER BY legacy_seq",group,&message);
-                for (name, mime, size, ciphertext) in files {
+                for (id, name, mime, size, local, key, digest) in files {
+                    let ciphertext = match (key, digest) {
+                        (None, None) => local,
+                        (Some(key), Some(digest)) => {
+                            let (before, expected, cipher) = tx
+                                .forward_files()
+                                .objects
+                                .remove(&ObjectOwner::Group.object_id(&id))
+                                .ok_or_else(changed)?;
+                            if before != key || expected != digest {
+                                return Err(changed());
+                            }
+                            cipher
+                        }
+                        _ => return Err(changed()),
+                    };
                     let name = masks.redact(&name);
                     let encoded = attachments::forward_payload(
                         [Ok(self.vault.decrypt(&ciphertext)?.to_string())],
@@ -527,7 +594,9 @@ impl Workspace {
         } else {
             let target = to_group.ok_or(CoreError::Invalid)?;
             let bot = bot.ok_or(CoreError::Invalid)?;
-            tx.lock_inbox(bot).await?;
+            let owner = tx.authorize_inbox(bot).await?;
+            tx.advance_forward_sources(bot, &owner, &s.message_ids)
+                .await?;
             let rows = chat_rows(tx, bot, &s.message_ids).await?;
             let files = tx.message_attachments(bot, &s.message_ids, true).await?;
             let mut entries = Vec::new();

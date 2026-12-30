@@ -374,7 +374,6 @@ impl Request<'_> {
             }
             _ => {
                 let mut tx = self.write().await?;
-                tx.lock_workflow().await?;
                 let account = m.authorize(&mut tx, bot, action).await?;
                 if matches!(action, Action::Config | Action::Save)
                     && matches!(account.network, Network::Public { .. })
@@ -383,7 +382,6 @@ impl Request<'_> {
                     self.preflight(&account.network, &v["endpoint"]).await?;
                     self.recheck().await?;
                     tx = self.write().await?;
-                    tx.lock_workflow().await?;
                     if m.authorize(&mut tx, bot, action).await? != account {
                         return Err(CoreError::Forbidden);
                     }

@@ -34,25 +34,58 @@ macro_rules! retry_connected {
 
 // Match the device's recent-resolution window. A terminal answer can
 // cancel creation while the worker is still waiting for a database lock.
+struct RecentResolution {
+    id: String,
+    provisional: bool,
+}
+
 #[derive(Default, Clone)]
-struct Resolutions(Arc<Mutex<std::collections::VecDeque<String>>>);
+struct Resolutions(Arc<Mutex<std::collections::VecDeque<RecentResolution>>>);
 impl Resolutions {
     fn remember(&self, id: &str) -> Result<()> {
+        self.record(id, false)
+    }
+    fn record(&self, id: &str, provisional: bool) -> Result<()> {
         let mut recent = self.0.lock().map_err(|_| CoreError::Internal)?;
-        recent.retain(|v| v != id);
-        recent.push_back(id.to_owned());
+        if provisional && recent.iter().any(|entry| entry.id == id) {
+            return Ok(());
+        }
+        recent.retain(|entry| entry.id != id);
+        recent.push_back(RecentResolution {
+            id: id.to_owned(),
+            provisional,
+        });
         if recent.len() > 512 {
             recent.pop_front();
         }
         Ok(())
     }
+    // A different card can have been committed while a snapshot of this
+    // session was in flight. Order the final filter and broadcast against
+    // remember(), including resolutions coming from the reply reader.
+    fn publish(
+        &self,
+        hub: &Hub,
+        key: &str,
+        mut rows: Vec<Value>,
+        rejected: Option<&str>,
+    ) -> Result<()> {
+        let mut recent = self.0.lock().map_err(|_| CoreError::Internal)?;
+        if let Some(id) = rejected {
+            recent.retain(|entry| !entry.provisional || entry.id != id);
+        }
+        rows.retain(|row| !recent.iter().any(|entry| row["id"] == entry.id.as_str()));
+        hub.emit(json!({"type":"requests","key":key,"requests":rows}));
+        Ok(())
+    }
+
     fn contains(&self, id: &str) -> Result<bool> {
         Ok(self
             .0
             .lock()
             .map_err(|_| CoreError::Internal)?
             .iter()
-            .any(|v| v == id))
+            .any(|entry| entry.id == id))
     }
 }
 
@@ -181,12 +214,18 @@ impl Cli for Hub {
     fn offline(&self, d: &str, socket: Uuid) {
         self.close_terms(socket);
         self.cancel_queries(socket);
-        if let Ok(mut l) = self.links()
+        let removed = if let Ok(mut l) = self.links()
             && l.get(d).is_some_and(|s| s.socket == socket)
         {
             l.remove(d);
+            true
+        } else {
+            false
+        };
+        if removed {
             self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
             self.emit(json!({"type":"offline","deviceId":d,"socket":socket}));
+            self.overview_device_offline(d);
         }
     }
     fn synced(&self, d: &str, round: Uuid) {
@@ -268,7 +307,6 @@ impl Hub {
         let job = &self.0.job;
         retry_busy!(async {
             let mut tx = self.write(job, &self.call()).await?;
-            tx.lock_workflow().await?;
             tx.cli_link(d, socket).await?;
             if !self.current(d, socket) {
                 return Ok(());
@@ -351,6 +389,7 @@ impl Hub {
                     l.ready = true
                 }
                 frames.synced = true;
+                self.overview_device_ready(d).await;
                 self.send_team_config(d, socket).await?;
                 continue;
             }
@@ -400,14 +439,14 @@ impl Hub {
                 if v["full"] != true && round.seq.is_some_and(|s| s >= seq) {
                     return Ok(());
                 }
-                let mut tx = self.write_workflow(job, &self.call()).await?;
+                let frame = core_store::domains::cli_sessions::PreparedDirectory::parse(d, v)?;
                 let team = self.0.teams.get().filter(|_| v["full"] == true);
-                tx.lock_workflow().await?;
-                tx.cli_connected(d, socket).await?;
-                let removes = tx.cli_directory(d, v).await?;
+                let mut tx = self.write(job, &self.call()).await?;
+                let removes = tx.apply_directory_frame(frame, socket).await?;
                 let accepted = tx.cli_visible_upserts(d, v).await?;
                 let mut full = None;
-                let orphans = if v["full"] == true {
+                let mut repaired = vec![];
+                let mut orphans = if v["full"] == true {
                     let mut evidence = HashMap::new();
                     for session in v["upserts"].as_array().ok_or(CoreError::Invalid)? {
                         let key = format!(
@@ -426,17 +465,23 @@ impl Hub {
                     tx.cli_reconcile_changes(d, socket, &evidence, &self.0.cipher)
                         .await?;
                     full = Some(evidence);
+                    repaired = tx.cli_reconcile_codex_answers(d).await?;
                     tx.cli_close_orphans(d).await?
                 } else {
                     vec![]
                 };
+                let mut unheld_any = false;
                 if let Some(hooks) = team {
+                    for (key, id, _) in &repaired {
+                        hooks.team_request_closed(&mut tx, key, id).await?;
+                    }
                     for (key, id) in &orphans {
                         hooks.team_request_closed(&mut tx, key, id).await?;
                     }
                     for (key, id) in tx.cli_held_requests(d).await? {
                         if !hooks.team_approval_held(&mut tx, &key, &id).await? {
                             tx.cli_hold_request(&key, &id, false).await?;
+                            unheld_any = true;
                         }
                     }
                 }
@@ -445,8 +490,15 @@ impl Hub {
                 }
                 tx.commit().await?;
                 if self.current(d, socket) {
-                    for (key, id) in orphans {
+                    for (key, id) in &orphans {
                         self.emit(json!({"type":"request.resolved","id":id,"key":key,"by":"gone"}));
+                    }
+                    for (key, id, by) in repaired {
+                        if let Some(lane) = approvals.as_ref() {
+                            lane.resolved.remember(&id)?;
+                        }
+                        self.emit(json!({"type":"request.resolved","id":id,"key":key,"by":by}));
+                        orphans.push((key, id));
                     }
                 }
                 let initial = round.seq.is_none() && round.id.is_none();
@@ -457,6 +509,7 @@ impl Hub {
                 }
                 let mut upserts = vec![];
                 let mut samples = vec![];
+                let mut overview_upserts = vec![];
                 if let Some(l) = self.links()?.get_mut(d).filter(|l| l.socket == socket) {
                     let mut previous = if v["full"] == true {
                         std::mem::take(&mut l.sessions)
@@ -493,6 +546,11 @@ impl Hub {
                         s["key"] = json!(k);
                         s["deviceId"] = json!(d);
                         s["online"] = json!(true);
+                        overview_upserts.push((
+                            k.clone(),
+                            OverviewSessionState::parse(s["state"].as_str().unwrap_or("")),
+                            extra["hidden"] == true,
+                        ));
                         l.turns
                             .insert(k.clone(), extra["turn"].as_i64().unwrap_or_default());
                         l.observe(&k, &s);
@@ -515,6 +573,15 @@ impl Hub {
                     self.0.receipts.send_modify(|n| *n = n.wrapping_add(1));
                 }
                 if self.current(d, socket) {
+                    self.overview_directory_updated(
+                        d,
+                        v["full"] == true,
+                        &overview_upserts,
+                        &removes,
+                        &orphans,
+                        unheld_any,
+                    )
+                    .await;
                     if !samples.is_empty() {
                         let streams = self.0.streams.lock().map_err(|_| CoreError::Internal)?;
                         for sample in samples {
@@ -540,7 +607,7 @@ impl Hub {
             "cli.reconcile.page.done" => {
                 let mut next = round.clone();
                 if let Some(p) = next.finish_page(v) {
-                    let mut tx = self.write_workflow(job, &self.call()).await?;
+                    let mut tx = self.write(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     tx.cli_missing(d, &p.missing).await?;
                     if next.directory && !p.missing.is_empty() {
@@ -583,6 +650,7 @@ impl Hub {
                     changed,
                     queue: key,
                     card,
+                    card_resolved_by,
                     session_settings,
                 } = self
                     .0
@@ -612,16 +680,25 @@ impl Hub {
                 if let Some((key, id)) = card
                     && changed
                 {
-                    if status == "failed" {
+                    if let Some(by) = card_resolved_by {
+                        if let Some(lane) = approvals.as_ref() {
+                            lane.resolved
+                                .record(&id, status == "unknown" && by == "nexbot")?;
+                        }
+                        self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":by}));
+                        self.overview_remove_cli_request(&key, &id).await;
+                    } else {
+                        // A definitive refusal can reopen an uncertain answer.
+                        self.overview_mark_requests_dirty();
                         if let Ok(mut read) = self.0.store.read(job).await
                             && let Ok(rows) = read.cli_requests(Some(&key), &self.0.cipher).await
                         {
-                            self.emit(json!({"type":"requests","key":key,"requests":rows}));
+                            if let Some(lane) = approvals.as_ref() {
+                                lane.resolved.publish(self, &key, rows, Some(&id))?;
+                            } else {
+                                self.emit(json!({"type":"requests","key":key,"requests":rows}));
+                            }
                         }
-                    } else {
-                        self.emit(
-                            json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}),
-                        );
                     }
                     let _ = self.publish_summary().await;
                 }
@@ -671,6 +748,13 @@ impl Hub {
                         if let Some(view) = updated {
                             self.emit(json!({"type":"list.delta","upserts":[view],"removes":[]}));
                         }
+                    }
+                    if status == "succeeded"
+                        && (v["result"]["ref"].as_str().and_then(session_ref).is_some()
+                            || v["result"]["key"].is_string())
+                    {
+                        self.overview_mark_workbench_dirty();
+                        self.sync_overview_best_effort(job).await;
                     }
                     self.emit(json!({"type":"settled","opId":v["opId"]}));
                 }
@@ -922,7 +1006,7 @@ impl Hub {
                         .is_some_and(|s| !s.is_empty())
             }) {
                 retry_connected!(self, d, socket, None, async {
-                    let mut tx = self.write_workflow(job, &self.call()).await?;
+                    let mut tx = self.write(job, &self.call()).await?;
                     tx.cli_connected(d, socket).await?;
                     tx.cli_confirm_items(key, items, &self.0.cipher).await?;
                     if self.current(d, socket) {
@@ -978,6 +1062,7 @@ impl Hub {
         if origin == observation && self.current(d, socket) {
             self.emit(json!({"type":"request.resolved","key":key,"id":v["id"],"by":v["by"]}));
         }
+        self.overview_remove_cli_request(&key, id).await;
         Ok(())
     }
 
@@ -994,7 +1079,7 @@ impl Hub {
             return Ok(());
         }
         let job = &self.0.job;
-        let mut tx = self.write_workflow(job, &self.call()).await?;
+        let mut tx = self.write(job, &self.call()).await?;
         tx.cli_connected(d, socket).await?;
         if resolved.contains(id)? {
             return Ok(());
@@ -1091,7 +1176,16 @@ impl Hub {
             Err(error) => return Err(error),
         }
         if self.current(d, socket) && !resolved.contains(id)? {
-            self.emit(json!({"type":"requests","key":key,"requests":requests}));
+            resolved.publish(self, key, requests, None)?;
+            if let Some(expires) = created {
+                self.overview_add_cli_request(key, id, expires).await;
+                if resolved.contains(id)? {
+                    self.overview_remove_cli_request(key, id).await;
+                }
+            }
+        } else {
+            self.overview_mark_requests_dirty();
+            self.sync_overview_best_effort(job).await;
         }
         Ok(())
     }
@@ -1099,9 +1193,7 @@ impl Hub {
     async fn ingest(&self, d: &str, socket: Uuid, key: &str, v: &Value) -> Result<()> {
         let job = &self.0.job;
         let mut tx = self.write(job, &self.call()).await?;
-        if v["type"] != "cli.turns" {
-            tx.lock_workflow().await?;
-        }
+        if v["type"] != "cli.turns" {}
         tx.cli_connected(d, socket).await?;
         if v["type"] == "cli.turns" {
             tx.cli_event(key, v, &self.0.cipher, "", "").await?;
@@ -1149,14 +1241,17 @@ impl Hub {
             return Ok(());
         }
         tx.commit().await?;
-        if v["type"] == "cli.turn"
-            && let Some(link) = self
+        if v["type"] == "cli.turn" {
+            let turn = v["turn"].as_i64().ok_or(CoreError::Invalid)?;
+            if let Some(link) = self
                 .links()?
                 .get_mut(d)
                 .filter(|l| l.socket == socket && l.sessions.contains_key(key))
-        {
-            link.turns
-                .insert(key.into(), v["turn"].as_i64().ok_or(CoreError::Invalid)?);
+            {
+                link.turns.insert(key.into(), turn);
+            }
+            self.overview_mark_attention_dirty(Some(key));
+            self.sync_overview_best_effort(&self.0.job).await;
         }
         Ok(())
     }
@@ -1174,10 +1269,7 @@ impl Hub {
     ) -> mpsc::Receiver<(String, Uuid, Value)> {
         let session = json!({"engine":"codex","nativeId":"desk","cwd":"/repo","configDir":"","state":"waiting",
             "permissions":"default","liveIn":"terminal","terminal":"main","title":"test","lastActivityAt":1});
-        let mut tx = self
-            .write_workflow(&self.0.job, &self.call())
-            .await
-            .unwrap();
+        let mut tx = self.write(&self.0.job, &self.call()).await.unwrap();
         tx.cli_link("d", socket).await.unwrap();
         tx.cli_directory("d", &json!({"full":true,"upserts":[session],"removes":[]}))
             .await

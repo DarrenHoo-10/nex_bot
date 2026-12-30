@@ -139,7 +139,7 @@ async fn failed_receipt_restores_pending_inputs_and_notifications() {
         model.error.store(true, Ordering::SeqCst);
         let mut notices = store.subscribe();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         for n in 0..3 {
             assert!(!tx.batch_full());
             let f = Flight {
@@ -194,7 +194,7 @@ async fn regroup_and_local_moves_resume_past_busy_ids_without_losing_their_numbe
                     m.6.lock().unwrap().blocked_moves.clear();
                 }
                 let mut tx=store.write(&ctx,&fence).await.unwrap();
-                tx.library_lock().await.unwrap();
+                tx.ensure_library_settings().await.unwrap();
                 let mut inv=tx.library_projects(&m).await.unwrap();
                 inv.source.compose_bot=Some("b".into());
                 if local {
@@ -244,7 +244,7 @@ async fn automatic_merge_keeps_history_until_the_last_locked_page_moves() {
                 m.6.lock().unwrap().blocked_moves.clear();
             }
             let mut tx = store.write(&ctx,&fence).await.unwrap();
-            tx.library_lock().await.unwrap();
+            tx.ensure_library_settings().await.unwrap();
             let mut inv = tx.library_projects(&m).await.unwrap();
             inv.source.compose_bot=Some("b".into());
             regroup::regroup(&mut tx,&svc,&workers,&mut inv,200+pass*300_000).await.unwrap();
@@ -298,7 +298,7 @@ async fn locked_folder_rows_keep_their_place_but_do_not_block_another_folder() {
             .collect::<Vec<_>>();
         let legacy = (0, String::new());
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         tx.library_folders(&folders, &legacy, 0).await.unwrap();
         tx.commit().await.unwrap();
         let mut locked = db.admin.begin().await.unwrap();
@@ -309,7 +309,7 @@ async fn locked_folder_rows_keep_their_place_but_do_not_block_another_folder() {
         let mut locked = Some(locked);
         for pass in 0..2 {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.library_lock().await.unwrap();
+            tx.ensure_library_settings().await.unwrap();
             let cursors = tx.library_folders(&folders, &legacy, 0).await.unwrap();
             assert_eq!(cursors.len(), 13);
             for c in cursors {
@@ -357,13 +357,12 @@ async fn done_before_late_reply() {
         let before=get().await.unwrap();
         assert_eq!(before,(String::new(),false));
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert!(tx.library_reconciled(string(&f["key"])).await.unwrap());
         tx.commit().await.unwrap();
         model.pending.store(false,Ordering::SeqCst);
         let req=json!({"action":"update","slug":"manual","title":"采用试验数据","conclusion":"用户已定","aliases":[],"open":"跟进试验","ongoing":true});
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let inv=tx.library_projects(&m).await.unwrap();
         let p=tx.library_protected(&m,&inv.books[0].pages[0]).await.unwrap();
         let r=serde_json::from_value::<work::PageRef>(f["pages"][0].clone()).unwrap();
@@ -438,13 +437,13 @@ async fn whole_book_delete_checks_members_before_removing_ten_thousand_projectio
             id:format!("doc-{i}"),version:1,slug:format!("page-{i}"),..Default::default()
         })));
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let inv=tx.library_projects(&m).await.unwrap();
         assert_eq!(inv.books[0].pages.len(),10000);
         tx.commit().await.unwrap();
         let body=json!({"book":"atlas","targetKind":"book","expectedVersion":1});
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         m.0.lock().unwrap()[10].1.version+=1;
         assert!(matches!(tx.library_edit(&inv,&m,Edit{op:"delete",body:&body,actor:"owner",at:100}).await, Err(CoreError::Conflict)));
         drop(tx);
@@ -452,7 +451,7 @@ async fn whole_book_delete_checks_members_before_removing_ten_thousand_projectio
         m.0.lock().unwrap()[10].1.version-=1;
         let start=std::time::Instant::now();
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let deleted=tx.library_edit(&inv,&m,Edit{op:"delete",body:&body,actor:"owner",at:100}).await.unwrap();
         assert_eq!(deleted.http["count"],10000);
         tx.commit().await.unwrap();
@@ -492,7 +491,7 @@ async fn invalid_external_group_or_rejected_final_merge_ends_once() {
             db.seed(&store,&ctx,&fence,"UPDATE app.matter_sorting SET done_at=NULL").await;
             for i in 0..2 {
                 let mut tx=store.write(&ctx,&fence).await.unwrap();
-                tx.library_lock().await.unwrap();
+                tx.ensure_library_settings().await.unwrap();
                 let mut inv=tx.library_projects(&memory).await.unwrap();
                 inv.source.compose_bot=Some("b".into());
                 let more=regroup::regroup(&mut tx,&svc,&workers,&mut inv,300+i+10*i64::from(invalid)).await.unwrap();
@@ -701,7 +700,7 @@ async fn mixed_scope_hidden_project_is_stable_until_it_becomes_visible() {
         assert!(inv.source.hidden_books.contains("a"));
         drop(read);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         assert!(tx.library_changed_projects(&inv,&headers).await.unwrap().is_empty());
         headers.documents.pop();
         assert!(tx.library_changed_projects(&inv,&headers).await.unwrap().contains("a"));

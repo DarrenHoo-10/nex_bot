@@ -1198,10 +1198,11 @@ describe("Codex session mapping", () => {
     } else expect(reply).toMatchObject({ ok: false, error: { code: "unknown" } });
   });
 
-  it.each(["steer", "unknown footer", "missing turn", "draft", "approval", "lost receipt", "lost queue ack", "rebound", "answered elsewhere", "queue unavailable", "idle queue", "aborted", "next turn", "draft retry", "idle draft"] as const)("routes a managed async question once: %s", async scenario => {
+  it.each(["steer", "unknown footer", "missing turn", "draft", "approval", "lost receipt", "lost queue ack", "rebound", "answered elsewhere", "queue unavailable", "idle queue", "error queue", "error queue unavailable", "open elsewhere", "aborted", "next turn", "draft retry", "idle draft"] as const)("routes a managed async question once: %s", async scenario => {
     const id = XID(1), ref = `codex:${id}` as const;
     const file = codexRollout(id, "initial", 0, workDir, "0.177.3");
-    const idle = ["lost queue ack", "rebound", "answered elsewhere", "queue unavailable", "idle queue", "idle draft"].includes(scenario);
+    const errorEnded = scenario === "error queue" || scenario === "error queue unavailable";
+    const idle = ["lost queue ack", "rebound", "answered elsewhere", "queue unavailable", "idle queue", "idle draft", "error queue", "error queue unavailable"].includes(scenario);
     const guarded = hc.sendGuarded.bind(hc);
     hc.sendGuarded = async (params, options) => {
       const sent = await guarded(params, options);
@@ -1212,7 +1213,7 @@ describe("Codex session mapping", () => {
     const t = setup({ screenPromptMs: 20, screenPromptGraceMs: 0, codexInputReadyMs: 600, codexReceiptMs: 120,
       cliVersion: async () => "codex-cli 0.177.3",
       managedCodexQueue: async (target, check) => {
-        if (scenario === "queue unavailable") return false;
+        if (scenario === "queue unavailable" || scenario === "error queue unavailable") return false;
         if (scenario === "rebound") terminal.labels["nexbot.native"] = XID(2);
         if (scenario === "answered elsewhere") append("response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "Mac" }] });
         await check();
@@ -1231,15 +1232,19 @@ describe("Codex session mapping", () => {
     append("event_msg", { type: "task_started", turn_id: scenario === "missing turn" ? undefined : "current" });
     append("response_item", { type: "function_call", name: "request_user_input_async", call_id: "call_1",
       arguments: JSON.stringify({ questions: [{ title: "哪一端？", options: ["Android", "Mac"] }] }) });
-    terminal.status = { state: "working", app: "codex" };
+    terminal.status = { state: scenario === "open elsewhere" ? "idle" : "working", app: "codex" };
     if (idle) {
-      append("event_msg", { type: "task_complete", turn_id: "current" });
-      terminal.status = { state: "idle", app: "codex" };
+      append("event_msg", errorEnded
+        ? { type: "task_complete", turn_id: "current", last_agent_message: null, error: { message: "failed to load workspace requirements: invalid data" } }
+        : { type: "task_complete", turn_id: "current" });
+      terminal.status = { state: errorEnded ? "error" : "idle", app: "codex" };
     }
     const draft = ["draft", "idle draft", "draft retry"].includes(scenario);
-    terminal.screen = ["• Queued follow-up inputs", "  ? 1 question", "    shift+← to answer",
-      draft ? "› local draft" : "› Ask Codex to do anything",
-      scenario === "unknown footer" ? "  unmapped footer" : "  GPT-6.3-Astra xhigh · fixture"].join("\n");
+    terminal.screen = scenario === "open elsewhere"
+      ? ["🔒  This conversation is open in another app", "    Close it there and press R to continue here.", "  r retry   f fork   ←/esc command center"].join("\n")
+      : ["• Queued follow-up inputs", "  ? 1 question", "    shift+← to answer",
+        draft ? "› local draft" : "› Ask Codex to do anything",
+        scenario === "unknown footer" ? "  unmapped footer" : "  GPT-6.3-Astra xhigh · fixture"].join("\n");
     const card = (kind: string) => t.messages.find((m): m is Extract<DeviceCliMessage, { type: "cli.request" }> => m.type === "cli.request" && m.ref === ref && m.kind === kind);
     await until(() => !!card("question") && t.sessions().some(row => row.terminal === address && row.state === (idle ? "idle" : "running")));
     if (scenario === "approval") {
@@ -1251,23 +1256,28 @@ describe("Codex session mapping", () => {
     if (scenario === "next turn") append("event_msg", { type: "task_started", turn_id: "different" });
     const answer = await t.call("answer", args, "answer-once");
     expect(await t.call("answer", args, "answer-once")).toEqual(answer);
-    if (scenario === "steer" || scenario === "queue unavailable") expect(answer).toMatchObject({ ok: true, result: { outcome: "ok" } });
-    else if (scenario === "idle queue") expect(answer).toMatchObject({ ok: true, result: { outcome: "queued" } });
+    if (scenario === "steer" || scenario === "queue unavailable" || scenario === "error queue unavailable") expect(answer).toMatchObject({ ok: true, result: { outcome: "ok" } });
+    else if (scenario === "idle queue" || scenario === "error queue") expect(answer).toMatchObject({ ok: true, result: { outcome: "queued" } });
+    else if (scenario === "open elsewhere") expect(answer).toMatchObject({ ok: false, error: { code: "open_elsewhere" } });
     else if (["answered elsewhere", "aborted", "next turn"].includes(scenario)) expect(answer).toMatchObject({ ok: false, error: { code: "not_found" } });
     else expect(answer).toMatchObject({ ok: false, error: { code: scenario === "rebound" ? "stopped" : scenario.startsWith("lost") ? "unknown" : "read_only" } });
-    if (scenario === "draft retry") {
+    if (scenario === "error queue unavailable") {
+      expect(terminal.sent[0]?.if).toBeUndefined();
+    }
+    if (scenario === "draft retry" || scenario === "open elsewhere") {
       expect(terminal.sent).toHaveLength(0);
+      if (scenario === "open elsewhere") terminal.status = { state: "working", app: "codex" };
       terminal.screen = "› Ask Codex to do anything\n  GPT-6.3-Astra xhigh · fixture";
       expect(await t.call("answer", args, "retry")).toMatchObject({ ok: true, result: { outcome: "ok" } });
     }
-    if (scenario.startsWith("lost") || scenario === "steer" || scenario === "idle queue") {
+    if (scenario.startsWith("lost") || scenario === "steer" || scenario === "idle queue" || scenario === "error queue") {
       t.bridge.unlink();
       t.bridge.link(t.link);
       expect(await t.call("answer", args, "duplicate")).toMatchObject({ ok: false, error: { code: "not_found" } });
     }
-    expect(queued).toHaveLength(scenario === "idle queue" || scenario === "lost queue ack" ? 1 : 0);
+    expect(queued).toHaveLength(["idle queue", "error queue", "lost queue ack"].includes(scenario) ? 1 : 0);
     if (queued.length) expect(queued[0]).toContain('"answer":"Android"');
-    expect(terminal.sent).toHaveLength(["steer", "queue unavailable", "draft retry", "lost receipt"].includes(scenario) ? 1 : 0);
+    expect(terminal.sent).toHaveLength(["steer", "queue unavailable", "error queue unavailable", "draft retry", "open elsewhere", "lost receipt"].includes(scenario) ? 1 : 0);
     expect(terminal.pressed).toEqual([]);
     if (scenario === "approval") {
       expect(await t.call("answer", { id: args.id, decision: "deny" })).toMatchObject({ ok: true });

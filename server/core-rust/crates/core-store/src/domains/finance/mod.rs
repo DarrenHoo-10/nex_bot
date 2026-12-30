@@ -373,7 +373,6 @@ impl PgWrite {
         input: Accepted<'_>,
         key: &WorkspaceCipher,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let grant = input.grant;
         let instance = field(&grant["instanceId"], 250)?;
         let old=one!(self,"SELECT to_jsonb(b)-'wid' FROM app.stock_finance_bindings b WHERE wid=$1 AND instance_id=$2 FOR UPDATE",instance).unwrap_or_default();
@@ -453,12 +452,10 @@ impl PgWrite {
         Ok(())
     }
     pub async fn finance_current(&mut self, b: &Value) -> Result<()> {
-        self.lock_workflow().await?;
         one!(self,&format!("{BINDING} AND b.grant_id=$3 AND b.lease=$4 AND b.issuer=$5 AND b.subject=$6 AND c.version=$7 FOR UPDATE OF b FOR SHARE OF c"),s(&b["instance_id"]),s(&b["grant_id"]),s(&b["lease"]),s(&b["issuer"]),s(&b["subject"]),number(&b["version"])).ok_or(error(409,"金融授权已变化，请刷新"))?;
         Ok(())
     }
     pub async fn finance_reserve(&mut self, key: &str) -> Result<Uuid> {
-        self.lock_workflow().await?;
         let attempt = Uuid::new_v4();
         let epoch = self.fence().epoch() as i64;
         if run!(
@@ -489,7 +486,6 @@ impl PgWrite {
         Ok(attempt)
     }
     pub async fn finance_complete(&mut self, attempt: Uuid, state: &str) -> Result<()> {
-        self.lock_workflow().await?;
         let epoch = self.fence().epoch() as i64;
         if run!(
             self,
@@ -513,7 +509,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn finance_renew(&mut self, b: &Value, lease: &str, expires: i64) -> Result<()> {
-        self.lock_workflow().await?;
         self.finance_current(b).await?;
         if run!(
             self,
@@ -537,7 +532,6 @@ impl PgWrite {
         data: &Value,
         port: &dyn Reports<PgWrite>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.finance_current(b).await?;
         let instance = s(&b["instance_id"]);
         let (next, reports) = feed.page(data, instance, after)?;
@@ -593,7 +587,6 @@ impl PgWrite {
 
 impl PgWrite {
     pub async fn finance_catalog(&mut self, b: &Value, tools: &Value) -> Result<()> {
-        self.lock_workflow().await?;
         one!(self,&format!("{BINDING} AND b.grant_id=$3 AND b.lease=$4 AND b.issuer=$5 AND b.subject=$6 AND c.version=$7 FOR UPDATE OF b,c"),
              s(&b["instance_id"]),s(&b["grant_id"]),s(&b["lease"]),s(&b["issuer"]),s(&b["subject"]),number(&b["version"]))
              .ok_or(error(409,"金融连接器已变化"))?;

@@ -79,6 +79,25 @@ impl TeamHooks for Adapter {
     fn team_user_input<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, ()> {
         Box::pin(tx.team_user_input(key))
     }
+    fn team_runs_snapshot<'a>(&'a self, tx: &'a mut PgRead) -> Pending<'a, Option<Vec<Value>>> {
+        Box::pin(async move {
+            let Some(hub) = self.hub.get().and_then(Weak::upgrade).map(Hub) else {
+                return Ok(None);
+            };
+            let mut live = hub.team_snapshot(tx.context())?;
+            let devices: Vec<Value> = serde_json::from_value(live["devices"].take())
+                .map_err(|_| CoreError::Internal)?;
+            let sessions = serde_json::from_value(live["sessions"].take())
+                .map_err(|_| CoreError::Internal)?;
+            let facts = Snapshot {
+                synced: devices.iter().all(|v| v["syncing"] == false),
+                devices,
+                sessions,
+                ..Default::default()
+            };
+            Ok(Some(tx.team_runs_list(&self.cipher, &facts).await?))
+        })
+    }
     fn team_request_created<'a>(
         &'a self,
         tx: &'a mut PgWrite,

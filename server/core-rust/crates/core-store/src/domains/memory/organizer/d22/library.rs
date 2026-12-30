@@ -90,7 +90,7 @@ impl LibraryOrganizer {
 
     // library_attempt binds D22's (domain, bot, source, version, digest)
     // to a live D26 flight and rechecks its privacy epoch and dependency
-    // versions. Every writer checks again under the workflow lock.
+    // versions. Every writer checks again in the write transaction.
     async fn admit<M: Send>(
         &self,
         tx: &mut PgTx<M>,
@@ -206,7 +206,6 @@ impl LibraryOrganizer {
         if !metadata_only && self.prepared.is_none() {
             return Ok(None);
         }
-        tx.lock_workflow().await?;
         let mut grant = self.scope(tx, bot);
         grant.metadata_only = metadata_only;
         Ok(self

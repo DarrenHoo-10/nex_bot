@@ -113,7 +113,6 @@ impl Payloads for Authoritative {
             }
             call.check()?;
             let mut tx = self.store.write(job, fence).await?;
-            tx.lock_workflow().await?;
             for (device, state) in &updates {
                 tx.schedule_activity(device, state, at).await?;
             }

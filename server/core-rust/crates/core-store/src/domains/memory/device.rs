@@ -46,7 +46,6 @@ impl PgWrite {
         command: &str,
         result: &Value,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let Principal::Device(id) = self.context().principal().clone() else {
             return Err(CoreError::Forbidden);
         };
