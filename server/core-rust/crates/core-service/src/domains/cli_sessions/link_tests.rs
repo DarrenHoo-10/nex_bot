@@ -1348,5 +1348,96 @@ async fn fresh_queue_notice_resets_retries_and_success_cancels_the_pending_notic
     .await;
 }
 
+#[tokio::test]
+async fn failed_codex_async_answer_emits_terminal_resolution_and_closes_card() {
+    isolated(|db| async move {
+        let (h, socket) = linked(&db).await;
+        let job = &h.0.job;
+        let f = job.claim(&h.0.store, &call()).await.unwrap();
+        let key = "d:codex:01a2c581-09d0-7511-be18-f5f632c1bf58";
+        let card_id = "codex-ask:01a2c581-09d0-7511-be18-f5f632c1bf58:call_1";
+        let mut tx = h.0.store.write(job, &f).await.unwrap();
+        tx.cli_directory(
+            "d",
+            &json!({"full":false,"seq":2,"removes":[],"upserts":[
+                {"engine":"codex","nativeId":"01a2c581-09d0-7511-be18-f5f632c1bf58","cwd":"/demo","configDir":"","state":"idle","title":"codex","lastActivityAt":1000}
+            ]}),
+        )
+        .await
+        .unwrap();
+        tx.cli_event(
+            key,
+            &json!({
+                "type":"cli.request",
+                "kind":"question",
+                "tool":"request_user_input_async",
+                "id":card_id,
+                "summary":"choose",
+                "questions":[{"question":"choose","options":[{"label":"A"}]}],
+                "expiresAt":now_ms()+60_000
+            }),
+            &h.0.cipher,
+            "ws",
+            "user",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let (frames, mut rx) = mpsc::channel(2);
+        h.0.test_frames.set(frames).unwrap();
+        let mut events = h.0.events.subscribe();
+        let body = json!({"id":card_id,"decision":"allow","answers":{"choose":"A"}});
+        let request = async { h.change(job, "answer", body, &call()).await };
+        let respond = async {
+            let (_, g, frame) = rx.recv().await.unwrap();
+            assert_eq!(g, socket);
+            assert_eq!(frame["op"], "answer");
+            let mut reply = json!({
+                "type":"cli.reply",
+                "opId":frame["opId"],
+                "ok":false,
+                "error":{"code":"turn_changed"}
+            });
+            h.receive_frame(
+                "d",
+                g,
+                &mut IncomingFrames::new(Round::default()),
+                &mut reply,
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, respond)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(CoreError::Cli {
+                code: core_wire::public::CliErrorCode::TurnChanged,
+                ..
+            })
+        ));
+        let resolved = events.recv().await.unwrap();
+        assert_eq!(
+            *resolved,
+            json!({"type":"request.resolved","key":key,"id":card_id,"by":"terminal"})
+        );
+        assert!(
+            h.0.store
+                .read(job)
+                .await
+                .unwrap()
+                .cli_requests(Some(key), &h.0.cipher)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    })
+    .await;
+}
+
 #[path = "team_hub_tests.rs"]
 mod team_hub;

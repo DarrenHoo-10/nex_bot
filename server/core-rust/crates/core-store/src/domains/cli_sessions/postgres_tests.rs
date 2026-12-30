@@ -1306,6 +1306,238 @@ async fn card_limits_denial_retry_and_uncertain_answer() {
 }
 
 #[tokio::test]
+async fn failed_answer_closes_stale_codex_and_terminal_cards_and_keeps_retryable_ones() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[19; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let codex_key = "d:codex:01a2c581-09d0-7511-be18-f5f632c1bf58";
+        let pi_key = "d:pi:sample";
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_directory(
+            "d",
+            &json!({"full":true,"seq":1,"removes":[],"upserts":[
+                {"engine":"codex","nativeId":"01a2c581-09d0-7511-be18-f5f632c1bf58","cwd":"/demo","configDir":"","state":"idle","title":"codex","lastActivityAt":1000},
+                {"engine":"pi","nativeId":"sample","cwd":"/demo","configDir":"","state":"idle","title":"pi","lastActivityAt":1000}
+            ]}),
+        )
+        .await
+        .unwrap();
+        let far = 9_007_199_254_740_991i64;
+        tx.cli_event(codex_key, &json!({"type":"cli.request","kind":"question","tool":"request_user_input_async","id":"codex-ask:s1:c1","summary":"pick","expiresAt":far}), &c, "ws", "user").await.unwrap();
+        tx.cli_event(codex_key, &json!({"type":"cli.request","kind":"question","tool":"request_user_input_async","id":"codex-ask:s1:c2","summary":"pick 2","expiresAt":far}), &c, "ws", "user").await.unwrap();
+        tx.cli_event(pi_key, &json!({"type":"cli.request","kind":"permission","tool":"TerminalPrompt","id":"term-1","summary":"trust","expiresAt":far}), &c, "ws", "user").await.unwrap();
+        tx.cli_event(pi_key, &json!({"type":"cli.request","kind":"permission","tool":"Write","id":"pi-write","summary":"write","expiresAt":far}), &c, "ws", "user").await.unwrap();
+
+        // 1. Codex async question failing with turn_changed closes as resolved/terminal.
+        let allow_c1 = json!({"id":"codex-ask:s1:c1","decision":"allow","answers":{"pick":"A"}});
+        let Reservation::New(op1) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:codex-ask:s1:c1",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_c1,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op1,"ok":false,"error":{"code":"turn_changed"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.cli_card_resolved_by(codex_key, "codex-ask:s1:c1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("terminal")
+        );
+        assert!(matches!(
+            tx.cli_reserve(
+                &Operation {
+                    source: "answer:codex-ask:s1:c1",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &json!({"id":"codex-ask:s1:c1","decision":"deny"}),
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await,
+            Err(CoreError::NotFound)
+        ));
+
+        // 2. Retryable read_only failure keeps the Codex async card pending; not_found closes it.
+        let allow_c2 = json!({"id":"codex-ask:s1:c2","decision":"allow","answers":{"pick 2":"B"}});
+        let Reservation::New(op2a) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:codex-ask:s1:c2",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_c2,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op2a,"ok":false,"error":{"code":"read_only"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tx.cli_card_resolved_by(codex_key, "codex-ask:s1:c2")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let Reservation::New(op2b) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:codex-ask:s1:c2",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_c2,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op2b,"ok":false,"error":{"code":"not_found"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.cli_card_resolved_by(codex_key, "codex-ask:s1:c2")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("terminal")
+        );
+        assert!(
+            tx.cli_requests(Some(codex_key), &c)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. TerminalPrompt not_found closes; non-codex regular tool not_found stays pending.
+        let allow_term = json!({"id":"term-1","decision":"allow"});
+        let Reservation::New(op3) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:term-1",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_term,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op3,"ok":false,"error":{"code":"not_found"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.cli_card_resolved_by(pi_key, "term-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("terminal")
+        );
+
+        let allow_write = json!({"id":"pi-write","decision":"allow"});
+        let Reservation::New(op4) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:pi-write",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_write,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op4,"ok":false,"error":{"code":"not_found"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tx.cli_card_resolved_by(pi_key, "pi-write")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let remaining = tx.cli_requests(Some(pi_key), &c).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["id"], "pi-write");
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
 async fn overview_tracks_only_public_fields_and_withdrawn_ids_are_reusable() {
     async fn run(db: Database) {
         let store = db.store().await;

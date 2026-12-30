@@ -583,6 +583,7 @@ impl Hub {
                     changed,
                     queue: key,
                     card,
+                    card_resolved_by,
                     session_settings,
                 } = self
                     .0
@@ -612,16 +613,14 @@ impl Hub {
                 if let Some((key, id)) = card
                     && changed
                 {
-                    if status == "failed" {
-                        if let Ok(mut read) = self.0.store.read(job).await
-                            && let Ok(rows) = read.cli_requests(Some(&key), &self.0.cipher).await
-                        {
-                            self.emit(json!({"type":"requests","key":key,"requests":rows}));
-                        }
-                    } else {
-                        self.emit(
-                            json!({"type":"request.resolved","key":key,"id":id,"by":"nexbot"}),
-                        );
+                    if let Some(by) =
+                        card_resolved_by.or_else(|| (status != "failed").then(|| "nexbot".into()))
+                    {
+                        self.emit(json!({"type":"request.resolved","key":key,"id":id,"by":by}));
+                    } else if let Ok(mut read) = self.0.store.read(job).await
+                        && let Ok(rows) = read.cli_requests(Some(&key), &self.0.cipher).await
+                    {
+                        self.emit(json!({"type":"requests","key":key,"requests":rows}));
                     }
                     let _ = self.publish_summary().await;
                 }

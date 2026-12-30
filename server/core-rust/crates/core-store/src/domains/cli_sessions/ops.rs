@@ -410,7 +410,8 @@ impl PgWrite {
             sqlx::query("UPDATE app.cli_agent_requests SET status='answered',decided_by='nexbot' WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND status='pending' AND tool NOT LIKE 'nexbot:%'").bind(card).bind(device).execute(self.connection()).await.map_err(db_error)?;
         }
         if op == "answer" && state == "failed" {
-            self.cli_release_answer(id, &args).await?;
+            self.cli_fail_answer(id, device, target.as_deref(), &args, code)
+                .await?;
         }
         if !uncertain && !ok && code != Some("unknown") {
             self.cli_release_triage(id).await?;
@@ -433,6 +434,67 @@ impl PgWrite {
         }
         self.cli_unstop_empty(target.as_deref()).await?;
         Ok(valid)
+    }
+
+    async fn cli_fail_answer(
+        &mut self,
+        op: &str,
+        device: &str,
+        key: Option<&str>,
+        args: &Value,
+        code: Option<&str>,
+    ) -> Result<()> {
+        let card = field(args, "id")?;
+        let codex = key
+            .and_then(session_key)
+            .is_some_and(|(_, r)| r.starts_with("codex:"));
+        let closed = if code == Some("turn_changed")
+            && codex
+            && args["decision"].as_str() == Some("allow")
+        {
+            sqlx::query(
+                "UPDATE app.cli_agent_requests SET status='resolved',decided_by='terminal',decision_json=NULL
+                 WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2
+                   AND (status='pending' OR (status='answered' AND decided_by='nexbot'))
+                   AND kind='question' AND tool='request_user_input_async'",
+            )
+            .bind(card)
+            .bind(device)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected()
+        } else if code == Some("not_found") {
+            sqlx::query(
+                "UPDATE app.cli_agent_requests SET status='resolved',decided_by='terminal',decision_json=NULL
+                 WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2
+                   AND (status='pending' OR (status='answered' AND decided_by='nexbot'))
+                   AND tool NOT LIKE 'nexbot:%' AND (tool='TerminalPrompt' OR $3)",
+            )
+            .bind(card)
+            .bind(device)
+            .bind(codex)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected()
+        } else {
+            0
+        };
+        if closed > 0 {
+            self.notify_push_activity();
+            self.notify_on_commit(crate::postgres::topics::CLI_REQUESTS);
+            sqlx::query(
+                "UPDATE app.cli_op_receipts SET source_key='rejected-answer:'||op_id
+                 WHERE wid=app.current_wid() AND op_id=$1 AND source_key LIKE 'answer:%'",
+            )
+            .bind(op)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            return Ok(());
+        }
+        self.cli_release_answer(op, args).await
     }
 
     async fn cli_release_answer(&mut self, op: &str, args: &Value) -> Result<()> {

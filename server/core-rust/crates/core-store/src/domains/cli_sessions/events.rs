@@ -448,6 +448,18 @@ impl<M> PgTx<M> {
             AND a.status='pending' AND a.tool='nexbot:triage'")
             .bind(op).bind(device).fetch_optional(self.connection()).await.map_err(db_error)
     }
+    pub async fn cli_card_resolved_by(&mut self, key: &str, id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar(
+            "SELECT coalesce(decided_by,'nexbot') FROM app.cli_agent_requests
+             WHERE wid=app.current_wid() AND session_key=$1 AND id=$2
+               AND status IN ('answered','resolved')",
+        )
+        .bind(key)
+        .bind(id)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)
+    }
 }
 
 impl PgWrite {
