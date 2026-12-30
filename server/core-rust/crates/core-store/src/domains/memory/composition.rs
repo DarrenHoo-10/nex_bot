@@ -357,7 +357,10 @@ impl PgWrite {
             "INSERT INTO app.memory_model_results(wid,request,attempt,author,config,privacy,status)
             SELECT s.wid,$1,$2,$3,s.version,h.privacy_epoch,'queued'
             FROM app.workspace_memory_settings s JOIN app.sync_head h USING(wid)
-            WHERE s.wid=app.current_wid() AND s.enabled=1 AND s.id=1 ON CONFLICT DO NOTHING",
+            WHERE s.wid=app.current_wid() AND s.enabled=1 AND s.id=1
+              AND NOT EXISTS(SELECT FROM app.library_recoveries r
+                WHERE r.wid=s.wid AND r.request_key=$1 AND r.started_at=$2)
+            ON CONFLICT DO NOTHING",
             input.key,
             input.version,
             input.bot
@@ -365,7 +368,7 @@ impl PgWrite {
         if !val!(
             self,
             "SELECT EXISTS(SELECT FROM app.memory_model_results WHERE wid=app.current_wid()
-            AND request=$1 AND attempt=$2 AND author=$3)",
+            AND request=$1 AND attempt=$2 AND author=$3 AND status<>'dropped')",
             input.key,
             input.version,
             input.bot
@@ -391,6 +394,15 @@ impl PgWrite {
             WHERE q.wid=app.current_wid() AND q.request=$1 AND q.attempt=$2")
             .bind(&f.key).bind(f.started).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some((bot, status, body, live)) = row else {
+            if val!(
+                self,
+                "SELECT EXISTS(SELECT FROM app.library_recoveries WHERE wid=app.current_wid()
+                AND request_key=$1 AND started_at=$2)",
+                &f.key,
+                f.started
+            ) {
+                return Ok(Answer::Dropped);
+            }
             return Ok(Answer::Pending);
         };
         if !live
@@ -453,7 +465,7 @@ impl PgWrite {
             ciphertext
         ) > 0;
         if updated && !matches!(status, "sending" | "unknown") {
-            self.library_reconciled(key).await?;
+            self.library_reconciled_attempt(key, version).await?;
         }
         Ok(updated)
     }

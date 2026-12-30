@@ -114,7 +114,10 @@ impl<M: Send> PgTx<M> {
                 .collect::<Vec<_>>()
         );
         let query=format!("WITH visible AS ({}) SELECT jsonb_build_object('ref','personal:'||id,'title',title,'kind','memory','version',version,'updatedAt',updated_at)
-            FROM visible WHERE extra->>'botId'=$3 AND extra->>'kind'='topic' ORDER BY updated_at DESC,id LIMIT 100",super::read::permitted_memories());
+            FROM visible WHERE extra->>'botId'=$3 AND extra->>'kind'='topic' ORDER BY updated_at DESC,id LIMIT 100",
+            super::read::permitted_memories_for(
+                "SELECT wid,id FROM app.assistant_memories WHERE wid=app.current_wid() AND status='active' AND bot_id=$3 AND kind='topic'"
+            ));
         let topics: Vec<Value> = vals!(self, &query, owner, false, bot);
         v["topics"] = json!(topics);
         if v["settings"]["cursor_offset"].as_i64().unwrap_or(0) > 0 {

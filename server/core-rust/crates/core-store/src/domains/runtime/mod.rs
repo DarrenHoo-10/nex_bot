@@ -187,6 +187,7 @@ impl PgWrite {
         if permit.credential.is_empty() || permit.expires_at <= now() {
             return Err(CoreError::Unauthorized);
         }
+        let memory_tokens = core_domain::domains::memory::tokens(&permit.prompt.memory) as i64;
         let (system_prompt, volatile_prompt) = permit.prompt.parts()?;
         let invoke_id = id();
         let actor = self.audit_actor();
@@ -202,8 +203,8 @@ impl PgWrite {
             return Err(CoreError::Unauthorized);
         }
         let issued: Option<(bool,)> = get!(self, "WITH issued AS (
-          INSERT INTO app.model_invocations(wid,id,run_id,request_key,purpose,status,reserved_tokens,created_at)
-          SELECT l.wid,$1,l.run_id,$3,$4,'in_flight',$5,$6 FROM app.run_lease l
+          INSERT INTO app.model_invocations(wid,id,run_id,request_key,purpose,status,reserved_tokens,created_at,memory_tokens)
+          SELECT l.wid,$1,l.run_id,$3,$4,'in_flight',$5,$6,$12 FROM app.run_lease l
           WHERE l.wid=app.current_wid() AND l.run_id=$2 AND l.generation=$7 AND l.deadline_ms>$6 AND l.owner_epoch=$8
             AND (l.task_id IS NULL OR EXISTS(SELECT FROM app.tasks t WHERE t.id=l.task_id
               AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL
@@ -214,7 +215,7 @@ impl PgWrite {
           SELECT wid,$9,'personal',$10,'model.permit','invocation',id,$11,$6 FROM issued
           RETURNING NOT EXISTS(SELECT FROM app.model_invocations m WHERE m.wid=app.current_wid() AND m.run_id=$2)",
           &invoke_id,&run.id,key,if purpose==Purpose::Answer{"answer"}else{"compact"},
-          i64::from(tokens),at,run.generation,epoch,id(),actor,details);
+          i64::from(tokens),at,run.generation,epoch,id(),actor,details,memory_tokens);
         let (first,) = issued.ok_or(CoreError::Conflict)?;
         Ok((
             Message::ModelPermit {

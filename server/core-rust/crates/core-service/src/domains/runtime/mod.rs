@@ -216,6 +216,7 @@ impl MediaCache {
 #[derive(Clone)]
 struct Driver {
     engine: Arc<Engine>,
+    memory: Option<Arc<crate::domains::memory::Config>>,
     sync: Option<Arc<crate::domains::sync_push::Sync>>,
     vault: Option<Arc<core_domain::domains::vault::VaultKey>>,
     store: PgStore,
@@ -245,6 +246,7 @@ impl Driver {
     async fn new(job: jobs::Run) -> Result<Self> {
         let driver = Self {
             engine: job.state.service::<Engine>()?,
+            memory: job.state.service::<crate::domains::memory::Config>().ok(),
             sync: job.state.service::<crate::domains::sync_push::Sync>().ok(),
             // A production runner must never stream without a masker.
             vault: Some(

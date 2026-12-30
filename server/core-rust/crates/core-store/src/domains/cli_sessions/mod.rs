@@ -6,6 +6,11 @@ use core_domain::{
 };
 use serde_json::{Value, json};
 mod approval;
+mod auto_context;
+pub use auto_context::{
+    AutoContextSession, ClaimAutoContext, FirstSendPrefix, QueueAutoContextCandidate,
+    QueueAutoContextPeek,
+};
 mod history;
 pub use history::PreparedHistory;
 use uuid::Uuid;

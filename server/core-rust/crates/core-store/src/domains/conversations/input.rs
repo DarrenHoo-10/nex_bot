@@ -148,7 +148,8 @@ impl PgWrite {
         let report = m.source.starts_with("job-report:") || m.source.starts_with("routine-report:");
         let push_reply = (m.source.starts_with("answer:") && m.role == "assistant")
             || (report && (m.role == "assistant" || (m.role == "system" && m.kind == "error")))
-            || (m.source.starts_with("knowledge-reminder:")
+            || ((m.source.starts_with("knowledge-reminder:")
+                || m.source.starts_with("memory-health:"))
                 && m.role == "system"
                 && m.task.is_none()
                 && m.conversation.is_none());

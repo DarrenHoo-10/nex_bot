@@ -1,7 +1,9 @@
 // Persistent user-defined names for Git worktrees, scoped to the account's workspace DB
 // so bindings sync across Web, Windows, Android, macOS, and iOS.
 import {
+  CLI_BRANCH_LIMIT,
   CLI_NAMED_WORKTREES_LIMIT,
+  CLI_WORKTREE_LIMIT,
   CLI_WORKTREE_NAME_MAX,
   normalizeWorktreePathKey,
   type CliGitWorktree,
@@ -9,7 +11,7 @@ import {
 } from "../../../shared/cli-agents.ts";
 import { id as nextId, now, type CoreStore, type Row } from "../store.ts";
 
-function toView(row: Row, live?: Map<string, CliGitWorktree>): CliNamedWorktree {
+function toView(row: Row, live?: Map<string, CliGitWorktree>, incomplete = false): CliNamedWorktree {
   const pathKey = String(row.path_key);
   const liveTree = live?.get(pathKey);
   const lastUsedAt = typeof row.last_used_at === "number" ? row.last_used_at : undefined;
@@ -20,7 +22,7 @@ function toView(row: Row, live?: Map<string, CliGitWorktree>): CliNamedWorktree 
     path: String(row.path),
     name: String(row.name),
     ...(liveTree?.branch ? { branch: liveTree.branch } : {}),
-    ...(live && !liveTree ? { stale: true } : {}),
+    ...(live && !liveTree && !incomplete ? { stale: true } : {}),
     ...(lastUsedAt !== undefined ? { lastUsedAt } : {}),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
@@ -32,7 +34,12 @@ export class CliWorktreeAliasStore {
 
   /** Named worktrees bound to `(deviceId, repoRoot)`, merged with live `git worktree list` when provided.
    * Active (non-stale) worktrees come first, ordered by most recently used / updated. */
-  listForRepo(deviceId: string, repoRoot: string, liveWorktrees?: readonly CliGitWorktree[]): CliNamedWorktree[] {
+  listForRepo(
+    deviceId: string,
+    repoRoot: string,
+    liveWorktrees?: readonly CliGitWorktree[],
+    truncated?: boolean,
+  ): CliNamedWorktree[] {
     const repoRootKey = normalizeWorktreePathKey(repoRoot);
     const rows = this.store.all(
       `SELECT id, device_id, repo_root, path, path_key, name, last_used_at, created_at, updated_at
@@ -47,7 +54,10 @@ export class CliWorktreeAliasStore {
     const live = liveWorktrees
       ? new Map(liveWorktrees.map((entry) => [normalizeWorktreePathKey(entry.path), entry]))
       : undefined;
-    const views = rows.map((row) => toView(row, live));
+    const incomplete = truncated === true
+      || liveWorktrees?.length === CLI_BRANCH_LIMIT
+      || (liveWorktrees?.length ?? 0) >= CLI_WORKTREE_LIMIT;
+    const views = rows.map((row) => toView(row, live, incomplete));
     if (!live) return views;
     return [
       ...views.filter((entry) => !entry.stale),

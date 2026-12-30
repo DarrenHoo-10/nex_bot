@@ -2,6 +2,7 @@ use super::*;
 
 mod automatic;
 mod core_refs;
+mod recall;
 pub(super) use automatic::{Access, CandidateQuery, Page, authorized, keys, owner_verified_refs};
 pub(super) use core_refs::permitted_residents;
 
@@ -126,8 +127,13 @@ pub(super) fn exact_keys(seed: &str) -> String {
     automatic::exact_keys(seed)
 }
 
+#[cfg(all(test, feature = "test-support"))]
 pub(super) fn permitted_memories() -> String {
     select(Pool::Memory, true).replace("$12", "true")
+}
+
+pub(super) fn permitted_memories_for(seed: &str) -> String {
+    authorized(seed, Access::Bot, "true")
 }
 fn select(pool: Pool, exact: bool) -> String {
     match pool {
@@ -622,7 +628,11 @@ impl PgRead {
             return Ok(());
         }
         self.memory_bot(reader.owner, reader.bot).await?;
-        let visible = permitted_memories();
+        let visible = permitted_memories_for(
+            "SELECT m.wid,m.id FROM app.assistant_memories m
+             LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
+             WHERE m.wid=app.current_wid() AND m.status='active' AND (m.id=$4 OR t.parent_id=$4)",
+        );
         let sql=format!("WITH visible AS ({visible})
          SELECT jsonb_build_object('id',c.id,'title',c.title,'summary',c.extra->>'summary','total',count(*) OVER())
          FROM visible c JOIN visible p ON p.id=c.extra->>'parent' WHERE p.id=$4 AND p.extra->>'role'='container'
@@ -674,12 +684,22 @@ impl PgRead {
         {
             return Ok(vec![]);
         }
+        if targets.is_empty() {
+            return Ok(vec![]);
+        }
         self.memory_bot(r.owner, r.bot).await?;
+        let topics = permitted_memories_for(
+            "SELECT DISTINCT a.wid,a.topic_id AS id
+             FROM app.assistant_topic_members a
+             JOIN app.assistant_topics t ON t.wid=a.wid AND t.topic_id=a.topic_id
+             WHERE a.wid=app.current_wid() AND a.bot_id=$3 AND a.ref_id=ANY($4)
+               AND t.parent_id IS NOT NULL",
+        );
         let sql=format!("WITH topics AS ({}),docs AS ({}),ep AS ({})
            SELECT t.extra->>'parent',a.kind,a.ref_id FROM app.assistant_topic_members a JOIN topics t ON t.id=a.topic_id AND t.extra->>'parent' IS NOT NULL
            WHERE a.bot_id=$3 AND a.ref_id=ANY($4) AND ((a.kind='document' AND EXISTS(SELECT FROM docs d WHERE d.id=a.ref_id AND (d.extra->>'bookId' IS NULL OR EXISTS(SELECT FROM app.kb_books k WHERE k.id=d.extra->>'bookId' AND k.owner_user_id=$1 AND k.status='active'))))
            OR (a.kind='episode' AND EXISTS(SELECT FROM ep e WHERE e.id=a.ref_id)))
-           ORDER BY a.ref_id,a.kind,a.topic_id LIMIT 2048",permitted_memories(),select(Pool::Document,false),select(Pool::Episode,false));
+           ORDER BY a.ref_id,a.kind,a.topic_id LIMIT 2048",topics,select(Pool::Document,false),select(Pool::Episode,false));
         sqlx::query_as(&sql)
             .bind(r.owner)
             .bind(r.public)
