@@ -54,6 +54,86 @@ const flush = async () => {
   });
 };
 
+function stubViewport(width: number, reducedMotion = false) {
+  vi.stubGlobal("innerWidth", width);
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(max-width: 720px)" ? width <= 720 : query === "(prefers-reduced-motion: reduce)" ? reducedMotion : false,
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+    onchange: null,
+  } as unknown as MediaQueryList));
+}
+
+function installTabLayout() {
+  const elementProto = Element.prototype;
+  const htmlProto = HTMLElement.prototype;
+  const originalGetRect = elementProto.getBoundingClientRect;
+  const originalScrollTo = Object.getOwnPropertyDescriptor(elementProto, "scrollTo");
+  const originalClientWidth = Object.getOwnPropertyDescriptor(htmlProto, "clientWidth")!;
+  const originalOffsetLeft = Object.getOwnPropertyDescriptor(htmlProto, "offsetLeft")!;
+  const originalOffsetWidth = Object.getOwnPropertyDescriptor(htmlProto, "offsetWidth")!;
+  const rect = (left: number, width: number): DOMRect => ({
+    x: left, y: 0, top: 0, right: left + width, bottom: 34, left, width, height: 34,
+    toJSON: () => ({}),
+  } as DOMRect);
+  const scrollTo = vi.fn(function(this: Element, options: ScrollToOptions) {
+    this.scrollLeft = options.left ?? 0;
+  });
+
+  Object.defineProperty(elementProto, "getBoundingClientRect", {
+    configurable: true,
+    value: function(this: Element) {
+      const role = this.getAttribute("role");
+      if (role === "tablist") return rect(14, 100);
+      if (role === "tab") {
+        const list = this.parentElement;
+        const index = list ? [...list.children].indexOf(this) : 0;
+        return rect(14 + index * 50 - (list?.scrollLeft ?? 0), 50);
+      }
+      return originalGetRect.call(this);
+    },
+  });
+  Object.defineProperty(elementProto, "scrollTo", { configurable: true, writable: true, value: scrollTo });
+  Object.defineProperty(htmlProto, "clientWidth", {
+    configurable: true,
+    get: function(this: HTMLElement) {
+      return this.getAttribute("role") === "tablist" ? 100 : originalClientWidth.get?.call(this) ?? 0;
+    },
+  });
+  Object.defineProperty(htmlProto, "offsetLeft", {
+    configurable: true,
+    get: function(this: HTMLElement) {
+      if (this.getAttribute("role") === "tab") {
+        const index = this.parentElement ? [...this.parentElement.children].indexOf(this) : 0;
+        return 14 + index * 50;
+      }
+      return originalOffsetLeft.get?.call(this) ?? 0;
+    },
+  });
+  Object.defineProperty(htmlProto, "offsetWidth", {
+    configurable: true,
+    get: function(this: HTMLElement) {
+      return this.getAttribute("role") === "tab" ? 50 : originalOffsetWidth.get?.call(this) ?? 0;
+    },
+  });
+
+  return {
+    scrollTo,
+    restore() {
+      Object.defineProperty(elementProto, "getBoundingClientRect", { configurable: true, value: originalGetRect });
+      if (originalScrollTo) Object.defineProperty(elementProto, "scrollTo", originalScrollTo);
+      else delete (elementProto as Partial<Element>).scrollTo;
+      Object.defineProperty(htmlProto, "clientWidth", originalClientWidth);
+      Object.defineProperty(htmlProto, "offsetLeft", originalOffsetLeft);
+      Object.defineProperty(htmlProto, "offsetWidth", originalOffsetWidth);
+    },
+  };
+}
+
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   fetchWorkerHandoff.mockReset();
@@ -291,13 +371,15 @@ describe("WorkerHandoffDialog interactions", () => {
 });
 
 describe("legacy Core fallback vs new A2A UI", () => {
-  it("scrolls the selected member tab inside the tab strip without scrolling the panel body", async () => {
+  it("scrolls the selected member tab inside the tab strip, including left, reduced-motion, and initial selection", async () => {
+    stubViewport(1280);
+    const layout = installTabLayout();
     const item = baseCollab({
       members: [
         baseMember({ name: "lead", lead: true, engine: "claude", role: "把关", sessionKey: LEAD_KEY }),
-        baseMember({ name: "agy-1" }),
-        baseMember({ name: "codex-1", engine: "codex", role: "审查", sessionKey: CODEX_KEY }),
-        baseMember({ name: "codex-2", engine: "codex", role: "复核", sessionKey: CLAUDE_KEY }),
+        baseMember({ name: "agy-1", sessionKey: LEAD_KEY }),
+        baseMember({ name: "codex-1", engine: "codex", role: "审查", sessionKey: LEAD_KEY }),
+        baseMember({ name: "codex-2", engine: "codex", role: "复核", sessionKey: LEAD_KEY }),
       ],
     });
     const tabItem = (member: string) => createElement(
@@ -312,22 +394,52 @@ describe("legacy Core fallback vs new A2A UI", () => {
       }),
     );
 
-    await act(async () => root.render(tabItem("agy-1")));
-    const tabList = container.querySelector<HTMLDivElement>('[role="tablist"]')!;
-    const tabs = [...tabList.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
-    const scrollTo = vi.fn();
-    Object.defineProperty(tabList, "clientWidth", { configurable: true, value: 100 });
-    Object.defineProperty(tabList, "scrollLeft", { configurable: true, writable: true, value: 0 });
-    Object.defineProperty(tabList, "scrollTo", { configurable: true, value: scrollTo });
-    tabs.forEach((tab, index) => {
-      Object.defineProperty(tab, "offsetLeft", { configurable: true, value: index * 50 });
-      Object.defineProperty(tab, "offsetWidth", { configurable: true, value: 50 });
+    try {
+      await act(async () => root.render(tabItem("codex-2")));
+      expect(layout.scrollTo).toHaveBeenLastCalledWith({ left: 100, behavior: "smooth" });
+
+      layout.scrollTo.mockClear();
+      await act(async () => root.render(tabItem("agy-1")));
+      expect(layout.scrollTo).toHaveBeenLastCalledWith({ left: 50, behavior: "smooth" });
+
+      stubViewport(1280, true);
+      layout.scrollTo.mockClear();
+      await act(async () => root.render(tabItem("lead")));
+      expect(layout.scrollTo).toHaveBeenLastCalledWith({ left: 0, behavior: "auto" });
+    } finally {
+      layout.restore();
+    }
+  });
+
+  it("scrolls an initially selected offscreen tab in the mobile sheet", async () => {
+    stubViewport(390);
+    const layout = installTabLayout();
+    const item = baseCollab({
+      members: [
+        baseMember({ name: "lead", lead: true, engine: "claude", role: "把关", sessionKey: LEAD_KEY }),
+        baseMember({ name: "agy-1", sessionKey: LEAD_KEY }),
+        baseMember({ name: "codex-1", engine: "codex", role: "审查", sessionKey: LEAD_KEY }),
+        baseMember({ name: "codex-2", engine: "codex", role: "复核", sessionKey: LEAD_KEY }),
+      ],
     });
-
-    await act(async () => root.render(tabItem("codex-2")));
-
-    expect(scrollTo).toHaveBeenCalledWith({ left: 100, behavior: "smooth" });
-    expect(container.querySelector(".collab-panel-body")?.scrollTop).toBe(0);
+    try {
+      await act(async () => root.render(createElement(
+        CollaborationContext.Provider,
+        { value: makeStore() },
+        createElement(BotCollaborationPanel, {
+          item,
+          member: "codex-2",
+          select: vi.fn(),
+          openSession: vi.fn(),
+          close: vi.fn(),
+        }),
+      )));
+      await flush();
+      expect(document.body.querySelector(".collab-sheet")).not.toBeNull();
+      expect(layout.scrollTo).toHaveBeenLastCalledWith({ left: 100, behavior: "smooth" });
+    } finally {
+      layout.restore();
+    }
   });
 
   it("keeps BotCollaborationCard and BotCollaborationPanel unchanged on legacy Core without handoff fields", async () => {

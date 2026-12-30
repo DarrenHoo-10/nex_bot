@@ -207,8 +207,10 @@ export function BotCollaborationPanel({
     if (!list || !tab) return;
     const visibleLeft = list.scrollLeft;
     const visibleRight = visibleLeft + list.clientWidth;
-    const tabLeft = tab.offsetLeft;
-    const tabRight = tabLeft + tab.offsetWidth;
+    const listRect = list.getBoundingClientRect();
+    const tabRect = tab.getBoundingClientRect();
+    const tabLeft = list.scrollLeft + tabRect.left - listRect.left;
+    const tabRight = tabLeft + tabRect.width;
     const nextLeft = tabLeft < visibleLeft
       ? tabLeft
       : tabRight > visibleRight
@@ -222,7 +224,7 @@ export function BotCollaborationPanel({
     } else {
       list.scrollLeft = nextLeft;
     }
-  }, [alone, item.id, member.name]);
+  }, [alone, item.id, member?.name, phone]);
 
   const items = loaded?.key === key ? loaded?.items : undefined;
   const entries = useMemo(() => (items ? panelEntries(items) : undefined), [items]);
