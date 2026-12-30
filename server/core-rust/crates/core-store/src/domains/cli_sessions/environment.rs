@@ -148,6 +148,15 @@ impl PgWrite {
         key: &str,
         c: &WorkspaceCipher,
     ) -> Result<Option<(String, Terminal)>> {
+        self.cli_terminal_view_for_launch(key, c, None).await
+    }
+
+    pub async fn cli_terminal_view_for_launch(
+        &mut self,
+        key: &str,
+        c: &WorkspaceCipher,
+        explicit_permission: Option<&str>,
+    ) -> Result<Option<(String, Terminal)>> {
         let Some(board) = self.cli_resolve_board(key).await? else {
             return Ok(None);
         };
@@ -157,9 +166,21 @@ impl PgWrite {
             return Err(device_busy());
         }
         let current = field(&b, "session_key")?.to_owned();
-        let permissions = self.cli_session_settings(&current).await?.permissions;
+        let history = self.cli_session_permission(&current).await?;
+        let permissions = match &history {
+            CliSessionPermission::Recorded(mode) | CliSessionPermission::Recovered(mode) => {
+                Some(mode.clone())
+            }
+            _ => None,
+        };
         let pending = if b["pending_handoff_json"].is_string() {
-            let p = handoff::pending(&b, c)?;
+            let mut p = handoff::pending(&b, c)?;
+            // Resolve before terminal_plan can default to full or stop the
+            // old writer. Explicit options are validated by D24 and applied
+            // by terminal_plan, never reported as the current mode.
+            if explicit_permission.is_none() {
+                handoff::recover_permission(&mut p, &history, &current)?;
+            }
             let state = if let Some(op) = p["resumeOpId"].as_str().or_else(|| {
                 p["startOpId"]
                     .as_str()
@@ -180,7 +201,13 @@ impl PgWrite {
                         key: k.into(),
                         stopped: state == "stopped",
                         managed: loc.as_deref() == Some("nexbot"),
-                        permissions: permissions.clone(),
+                        // A recovered restriction is a launch constraint, not
+                        // evidence of the permissions of the running writer.
+                        permissions: if matches!(history, CliSessionPermission::Recorded(_)) {
+                            permissions.clone()
+                        } else {
+                            None
+                        },
                     }
                 } else {
                     StartState::Missing {
@@ -276,6 +303,8 @@ impl PgWrite {
         if plan.edited {
             p["launchVersion"] = json!(p["launchVersion"].as_i64().unwrap_or_default() + 1);
         }
+        // This versioned plan already resolved permissions before stopping.
+        p["permissionSelected"] = json!(true);
         self.cli_save_pending(id, &p, c).await?;
         let board = self.cli_lock_board(id).await?;
         self.cli_launch_handoff(&board, plan.socket, c, None).await

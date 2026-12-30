@@ -1166,3 +1166,65 @@ async fn inline_reply_cannot_claim_another_request() {
 
 #[path = "concurrency_tests.rs"]
 mod concurrency_tests;
+
+#[tokio::test]
+async fn terminal_lead_has_one_outstanding_pointer_per_unread_batch() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, session_tests::SEED).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut live = facts();
+        live.sessions.insert(
+            live.key.clone(),
+            json!({"sendVia":"terminal","online":true,"engine":"pi"}),
+        );
+        let report = |body: &str| json!({"sender":"worker:w","recipient":"lead","type":"report","subject":"task","body":body});
+        let sent = json!({"ok":true,"status":"sent"});
+        let first = tx
+            .team_mail(&cipher, "r", report("first"), 1)
+            .await
+            .unwrap();
+        let job = tx
+            .team_claim_background(&cipher, false, false, &live)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.operation["mailId"], first);
+        tx.team_settle(&cipher, &job, &sent).await.unwrap();
+        let second = tx
+            .team_mail(&cipher, "r", report("second"), 2)
+            .await
+            .unwrap();
+        assert!(
+            tx.team_claim_background(&cipher, false, false, &live)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut inbox = start("read-all");
+        inbox.command = "inbox".into();
+        inbox.args = json!({});
+        let read = tx.team_call(&inbox, &live, &cipher).await.unwrap();
+        assert_eq!(read["data"]["messages"][0]["id"], first);
+        assert_eq!(read["data"]["messages"][1]["id"], second);
+
+        // A still-unread direct card must not suppress a terminal wakeup,
+        // and a wakeup must not suppress a later direct card.
+        for (seq, via) in [(3, "rpc"), (4, "terminal"), (5, "rpc")] {
+            live.sessions.get_mut(&live.key).unwrap()["sendVia"] = via.into();
+            let id = tx.team_mail(&cipher, "r", report(via), seq).await.unwrap();
+            let next = tx
+                .team_claim_background(&cipher, false, false, &live)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.operation["mailId"], id);
+            tx.team_settle(&cipher, &next, &sent).await.unwrap();
+        }
+    }
+    isolated(scenario).await;
+}

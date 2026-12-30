@@ -3147,24 +3147,157 @@ public final class CliAgentsModel {
         try await submitAnswer(key: key, id: id, decision: decision, answers: nil, always: false)
     }
 
+    /// Per-session inline error banners for background approval submissions that definitively failed.
+    public private(set) var answerErrors: [CliSessionKey: String] = [:]
+
+    public func answerError(for key: CliSessionKey) -> String? {
+        answerErrors[key]
+    }
+
+    public func clearAnswerError(_ key: CliSessionKey) {
+        answerErrors.removeValue(forKey: key)
+    }
+
+    private nonisolated static func isTransientAnswerError(_ error: Error) -> Bool {
+        let wrapped = CoreError.wrap(error)
+        if let code = wrapped.code, ["not_found", "invalid", "conflict", "unknown", "device_offline"].contains(code) {
+            return false
+        }
+        if wrapped.code == "busy" || wrapped.code == "timeout" || wrapped.kind == .network { return true }
+        guard let status = wrapped.status else { return true }
+        if (400..<500).contains(status) && status != 408 && status != 429 { return false }
+        return status == 0 || status == 408 || status == 429 || status >= 500
+    }
+
+    private nonisolated static func answerFailureBannerText(_ error: Error) -> String {
+        let detail = Self.answerErrorText(error)
+        return detail.hasPrefix("审批") ? detail : "审批失败：\(detail)"
+    }
+
+    private nonisolated static func uncertainAnswerText(_ decision: CliDecision) -> String {
+        (decision == .discuss || decision == .skip)
+            ? "请求已关闭，但不确定你的说明有没有送到"
+            : "审批结果未确认，请检查会话状态"
+    }
+
+    private func isRequestStillPendingOnCore(key: CliSessionKey, id: String, createdAt: Int?) async -> Bool? {
+        guard let snapshot = try? await clientProvider().cliSnapshot() else { return nil }
+        return snapshot.requests.contains { req in
+            req.key == key && req.id == id && (createdAt == nil || req.createdAt == createdAt)
+        }
+    }
+
     @discardableResult private func submitAnswer(key: CliSessionKey, id: String, decision: CliDecision, answers: [String: String]?, always: Bool) async throws -> String? {
         let issued = requests.records[key]?.first { $0.id == id }?.view.createdAt
-        let outcome: String?
-        do {
-            outcome = try await clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
-        } catch {
-            // A late HTTP error must not close a newer reissue received on the socket.
-            if decision == .allow, id.hasPrefix("codex-ask:"), CoreError.wrap(error).code == "unknown",
-               requests.records[key]?.first(where: { $0.id == id })?.view.createdAt == issued {
-                requests.markAnswered(key, id, decision, outcome: "unknown")
-                scheduleExpiry()
-            }
-            throw error
-        }
+        clearAnswerError(key)
         touch()
-        requests.markAnswered(key, id, decision, always: always, outcome: outcome)
+        // Optimistically settle immediately so approval cards never block on the Core -> Device round trip.
+        requests.markAnswered(key, id, decision, always: always, outcome: nil, optimistic: true)
         scheduleExpiry()
-        return outcome
+
+        let background = Task { @MainActor () -> String? in
+            let retryDelaysMs: [UInt64] = [600, 1500]
+            var lastError: Error?
+            var hadTransient = false
+
+            let isAlreadySettled: () -> Bool = {
+                guard let rec = self.requests.records[key]?.first(where: { $0.id == id }) else { return false }
+                if rec.view.createdAt != issued { return true }
+                return rec.serverConfirmed
+            }
+
+            let isSameIssuance: () -> Bool = {
+                self.requests.records[key]?.first(where: { $0.id == id })?.view.createdAt == issued
+            }
+
+            for attempt in 0...retryDelaysMs.count {
+                if isAlreadySettled() { return "answered" }
+                do {
+                    let outcome = try await self.clientProvider().cliAnswer(id: id, decision: decision, answers: answers, always: always)
+                    if outcome == "unknown" {
+                        if isSameIssuance() {
+                            if decision == .allow, id.hasPrefix("codex-ask:") {
+                                self.requests.markAnswered(key, id, decision, always: always, outcome: "unknown", optimistic: false)
+                            } else {
+                                self.requests.resolve(key, id, by: .gone)
+                            }
+                            self.scheduleExpiry()
+                        }
+                        self.answerErrors[key] = Self.uncertainAnswerText(decision)
+                        return "unknown"
+                    }
+                    if isSameIssuance() {
+                        self.requests.markAnswered(key, id, decision, always: always, outcome: outcome, optimistic: false)
+                        self.scheduleExpiry()
+                    }
+                    return outcome
+                } catch {
+                    lastError = error
+                    if isAlreadySettled() { return "answered" }
+                    let wrapped = CoreError.wrap(error)
+                    if wrapped.code == "not_found" {
+                        if attempt > 0 || hadTransient {
+                            let stillPending = await self.isRequestStillPendingOnCore(key: key, id: id, createdAt: issued)
+                            if stillPending == false {
+                                if isSameIssuance() {
+                                    self.requests.markAnswered(key, id, decision, always: always, outcome: "answered", optimistic: false)
+                                    self.scheduleExpiry()
+                                }
+                                return "answered"
+                            }
+                        }
+                        if isSameIssuance() {
+                            self.requests.inferGone(key, id, createdAt: issued)
+                            self.scheduleExpiry()
+                        }
+                        return nil
+                    }
+                    if wrapped.code == "unknown" {
+                        if isSameIssuance() {
+                            if decision == .allow, id.hasPrefix("codex-ask:") {
+                                self.requests.markAnswered(key, id, decision, always: always, outcome: "unknown", optimistic: false)
+                            } else {
+                                self.requests.resolve(key, id, by: .gone)
+                            }
+                            self.scheduleExpiry()
+                        }
+                        self.answerErrors[key] = Self.uncertainAnswerText(decision)
+                        return "unknown"
+                    }
+                    if !Self.isTransientAnswerError(error) {
+                        break
+                    }
+                    hadTransient = true
+                    if attempt < retryDelaysMs.count {
+                        try? await Task.sleep(for: .milliseconds(retryDelaysMs[attempt]))
+                        if isAlreadySettled() { return "answered" }
+                    }
+                }
+            }
+
+            if isAlreadySettled() { return "answered" }
+            if hadTransient {
+                let stillPending = await self.isRequestStillPendingOnCore(key: key, id: id, createdAt: issued)
+                if stillPending == false {
+                    if isSameIssuance() {
+                        self.requests.markAnswered(key, id, decision, always: always, outcome: "answered", optimistic: false)
+                        self.scheduleExpiry()
+                    }
+                    return "answered"
+                }
+            }
+            if isSameIssuance() {
+                self.requests.reopen(key, id, createdAt: issued)
+                self.scheduleExpiry()
+            }
+            if let lastError {
+                self.answerErrors[key] = Self.answerFailureBannerText(lastError)
+            } else {
+                self.answerErrors[key] = "审批失败：请重试"
+            }
+            return nil
+        }
+        return await background.value
     }
 
     public nonisolated static func answerErrorText(_ error: Error) -> String {
@@ -3873,10 +4006,13 @@ public final class CliAgentsModel {
         guard let cached = await contentCache.load(StoredDirectory.self, scope: scope, key: Self.directoryCacheKey) else { return }
         guard authorized, authorizedScope == scope, !hasServerList, generation == 0, sessions.isEmpty else { return }
         guard !cached.devices.isEmpty || !cached.sessions.isEmpty else { return }
-        if let cachedWorkbench = cached.workbench, workbenchGeneration == 0 {
+        // Skip legacy caches written before workbench/teams were persisted so worker
+        // sessions and custom titles never flash ungrouped on the first post-upgrade open.
+        guard let cachedWorkbench = cached.workbench, let cachedTeams = cached.teams else { return }
+        if workbenchGeneration == 0 {
             setWorkbench(cachedWorkbench)
         }
-        if let cachedTeams = cached.teams, teamGeneration == 0 {
+        if teamGeneration == 0 {
             teams = cachedTeams
             teamIndex = CliTeamIndex.build(cachedTeams)
         }

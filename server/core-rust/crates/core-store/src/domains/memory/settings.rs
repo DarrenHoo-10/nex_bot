@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(all(test, feature = "test-support"))]
+mod core_tests;
 // Sent as a JSON number. Also recognize the old out-of-range pause on read.
 const PAUSED: i64 = 9_007_199_254_740_991;
 use core_domain::{domains::models::Book, legacy_crypto::WorkspaceCipher};
@@ -86,7 +88,7 @@ impl<M: Send> PgTx<M> {
      'historyRange',(SELECT jsonb_build_object('first',min(created_at),'last',max(created_at)) FROM app.chat_visible m JOIN app.assistant_memory_settings a USING(bot_id) WHERE bot_id=$1 AND NOT EXISTS(SELECT FROM app.memory_pending_targets p WHERE p.wid=app.current_wid() AND p.kind='tasks' AND p.target_id=m.task_id) AND m.id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='messages') AND m.seq<=a.cursor_seq),
      'imports',coalesce((SELECT jsonb_agg(to_jsonb(i)-'wid'-'legacy_seq') FROM app.assistant_memory_imports i WHERE bot_id=$1),'[]'),
      'steps',coalesce((SELECT jsonb_agg(to_jsonb(i)-'wid') FROM app.assistant_memory_steps i WHERE bot_id=$1),'[]'),
-     'migration',(SELECT to_jsonb(i)-'wid' FROM app.assistant_memory_migrations i WHERE bot_id=$1 ORDER BY (state='running') DESC, (name='topics-v1') DESC,name LIMIT 1))",bot);
+     'migration',(SELECT to_jsonb(i)-'wid'-'scan_progress' FROM app.assistant_memory_migrations i WHERE bot_id=$1 ORDER BY (state='running') DESC, (name='topics-v1') DESC,name LIMIT 1))",bot);
         let reader = Reader {
             owner,
             bot,
@@ -153,16 +155,17 @@ impl<M: Send> PgTx<M> {
     }
 
     async fn core_for_audience(&mut self, owner: &str, bot: &str, public: bool) -> Result<Value> {
-        self.memory_bot(owner, bot).await?;
-        let mut entries = vec![];
+        let reader = Reader {
+            owner,
+            bot,
+            public,
+            search_allowed: true,
+        };
+        let (mut entries, allowed, has_residents) = self.core_entries(&reader).await?;
         let mut about = Vec::new();
         let mut topics = Vec::new();
-        for (scope, k, prefix) in [("bot", bot, ""), ("workspace", "", "[共享] ")] {
-            let raw:Option<Value>=opt!(self,"SELECT jsonb_build_object('version',version,'updatedAt',updated_at,'content',content::jsonb) FROM app.assistant_core_memory
-       WHERE scope=$1 AND bot_id=$2 AND bot_id NOT IN (SELECT id FROM app.memory_blocked WHERE kind='bots')",scope,k);
-            let mut v = raw.unwrap_or_else(
-                || json!({"version":0,"updatedAt":0,"content":{"about":[],"topics":[]}}),
-            );
+        // Authorization is shared, rendering order and duplicates are per scope.
+        for (v, prefix) in entries.iter_mut().zip(["", "[共享] "]) {
             if public {
                 v["content"]["about"] = json!([]);
             }
@@ -174,56 +177,8 @@ impl<M: Send> PgTx<M> {
             {
                 about.push(format!("- {prefix}{line}"));
             }
-            // Resolve only the cited keys. Keep the original topic order and
-            // audience rules, including the private document fallback. Never
-            // send an empty ID filter: that would request an unfiltered page.
-            let mut memory = Vec::new();
-            let mut episodes = Vec::new();
-            let entries_for_scope = v["content"]["topics"].as_array().into_iter().flatten();
-            for topic in entries_for_scope.clone() {
-                match string(topic, "ref").split_once(':') {
-                    Some(("memory", id)) if !id.is_empty() => memory.push(id.to_owned()),
-                    Some(("episode", id)) if !public && !id.is_empty() => {
-                        episodes.push(id.to_owned())
-                    }
-                    _ => {}
-                }
-            }
-            let reader = Reader {
-                owner,
-                bot,
-                public,
-                search_allowed: true,
-            };
-            let mut allowed = std::collections::HashSet::new();
-            for (pool, ids, prefix) in [
-                (Pool::Document, &memory, "memory"),
-                (Pool::Memory, &memory, "memory"),
-                (Pool::Episode, &episodes, "episode"),
-            ] {
-                if public && pool != Pool::Memory {
-                    continue;
-                }
-                let pending: Vec<_> = ids
-                    .iter()
-                    .filter(|id| !allowed.contains(&format!("{prefix}:{id}")))
-                    .cloned()
-                    .collect();
-                for chunk in pending.chunks(100) {
-                    let filter = Filter {
-                        ids: chunk,
-                        exact: true,
-                        metadata_only: true,
-                        ..Default::default()
-                    };
-                    let rows = self
-                        .memory_rows(&reader, pool, &filter, chunk.len() as i64)
-                        .await?;
-                    allowed.extend(rows.into_iter().map(|row| format!("{prefix}:{}", row.id)));
-                }
-            }
             let mut visible = Vec::new();
-            for t in entries_for_scope {
+            for t in v["content"]["topics"].as_array().into_iter().flatten() {
                 let reference = string(t, "ref");
                 if (public || !reference.is_empty()) && !allowed.contains(reference) {
                     continue;
@@ -241,7 +196,6 @@ impl<M: Send> PgTx<M> {
                 visible.push(t.clone());
             }
             v["content"]["topics"] = json!(visible);
-            entries.push(v);
         }
         let mut lines = vec![
             format!("核心记忆（版本 {}）", entries[0]["version"]),
@@ -253,7 +207,7 @@ impl<M: Send> PgTx<M> {
             .into(),
         ];
         lines.extend(about);
-        let residents = if public {
+        let residents = if public || !has_residents {
             Vec::new()
         } else {
             self.residents(owner, bot).await?

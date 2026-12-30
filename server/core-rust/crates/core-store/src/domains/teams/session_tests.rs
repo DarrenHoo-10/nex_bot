@@ -259,6 +259,41 @@ async fn authorization_pins_decrypted_mail_target_account_and_live_generation() 
             &mid
         );
         assert!(tx.team_authorize(&op, &a, &live).await.is_err());
+        // A release is scoped to the exact retired worker, not every future
+        // process or user operation that might reuse this native key.
+        exec!(
+            tx,
+            "UPDATE app.cli_team_workers SET status='stopped' WHERE id='w'"
+        );
+        let stop = json!({"op":"stop","id":"stop-retry:1:w","workerId":"w","runId":"r","sessionKey":KEY,
+           "stopRetry":1,"retireSession":[1,"account"],"retireAt":10,"withdrawTeamOutbox":true});
+        let request = action::request(&stop);
+        tx.team_authorize(&stop, &request, &live).await?;
+        for (field, bad) in [
+            ("id", json!("stop-retry:2:w")),
+            ("retireSession", json!([2, "account"])),
+            ("retireSession", json!([1, "other"])),
+        ] {
+            let mut wrong = stop.clone();
+            wrong[field] = bad;
+            assert_eq!(
+                tx.team_authorize(&wrong, &action::request(&wrong), &live)
+                    .await,
+                Err(CoreError::Forbidden)
+            );
+        }
+        let mut external = live.clone();
+        external["sessions"][KEY]["managed"] = false.into();
+        assert_eq!(
+            tx.team_authorize(&stop, &request, &external).await,
+            Err(CoreError::Forbidden)
+        );
+        exec!(tx,"INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+           VALUES(app.current_wid(),'user-continue','dev',$1,'continue','{}','succeeded','user',12)",KEY);
+        assert_eq!(
+            tx.team_authorize(&stop, &request, &live).await,
+            Err(CoreError::Forbidden)
+        );
         tx.commit().await.unwrap();
         Ok(())
     }

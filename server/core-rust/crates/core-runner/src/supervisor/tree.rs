@@ -16,6 +16,9 @@ use tokio::{
 };
 
 const FINAL_WAIT: Duration = Duration::from_secs(5);
+// Normal foreground cleanup gets up to 2s grace + 5s final wait.
+// Leave room for a quarantine pass within the workspace's 15s drain.
+const DRAIN: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 
 #[path = "children.rs"]
@@ -24,7 +27,10 @@ struct Process {
     registration: Option<children::Registration>,
     child: Box<dyn ChildWrapper>,
     home: TempDir,
-    _slot: OwnedSemaphorePermit,
+    slot: OwnedSemaphorePermit,
+    speculative: Option<OwnedSemaphorePermit>,
+    // Dropped last, after the directory and both permits, even on quarantine.
+    _live: tokio::sync::watch::Receiver<()>,
     #[cfg(unix)]
     group: nix::unistd::Pid,
     signalled: bool,
@@ -84,6 +90,8 @@ struct Health {
     roster: Arc<Mutex<children::Roster>>,
     count: AtomicUsize,
     stopping: AtomicBool,
+    stopped: tokio_util::sync::CancellationToken,
+    live: tokio::sync::watch::Sender<()>,
     // A shutdown with surviving processes must not advertise reusable slots.
     retired: Mutex<Vec<OwnedSemaphorePermit>>,
 }
@@ -93,10 +101,9 @@ impl Health {
             r.lost();
         }
         let _ = p.home.keep();
-        self.retired
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(p._slot);
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        retired.push(p.slot);
+        retired.extend(p.speculative);
     }
 }
 
@@ -167,16 +174,37 @@ impl Reaper {
         self.health.stopping.load(Ordering::Acquire)
     }
 
-    /// Call after cancelling and joining the live runs. An unconfirmed tree's
-    /// directory is kept for operational inspection at service shutdown.
+    // Subscribe before checking stopping(). The receiver is also a join
+    // guard that follows each process into the background reaper.
+    pub(super) fn live_guard(&self) -> tokio::sync::watch::Receiver<()> {
+        self.health.live.subscribe()
+    }
+
+    /// Only the owning lifecycle may stop admission. Drain idle, active and
+    /// quarantined trees concurrently with the host's job/HTTP shutdown.
     pub async fn shutdown(&self) {
         if self.health.stopping.swap(true, Ordering::AcqRel) {
+            let _ = timeout(
+                DRAIN + Duration::from_secs(1),
+                self.health.stopped.cancelled(),
+            )
+            .await;
             return;
         }
-        let (tx, rx) = oneshot::channel();
-        if self.tx.send(Work::Shutdown(tx)).is_ok() {
-            let _ = rx.await;
+        self.health.live.send_replace(());
+        if timeout(DRAIN, self.health.live.closed()).await.is_err() {
+            eprintln!(
+                "WARN: runner drain timed out remaining={}",
+                self.health.live.receiver_count()
+            );
         }
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Work::Shutdown(tx)).is_ok()
+            && !matches!(timeout(Duration::from_secs(1), rx).await, Ok(Ok(())))
+        {
+            eprintln!("WARN: runner reaper did not acknowledge shutdown");
+        }
+        self.health.stopped.cancel();
     }
 }
 
@@ -224,6 +252,7 @@ impl Tree {
         home: TempDir,
         slot: OwnedSemaphorePermit,
         reaper: Reaper,
+        live: tokio::sync::watch::Receiver<()>,
     ) -> core_domain::Result<Self> {
         #[cfg(unix)]
         let group = nix::unistd::Pid::from_raw(
@@ -245,7 +274,9 @@ impl Tree {
                 registration: None,
                 child,
                 home,
-                _slot: slot,
+                slot,
+                speculative: None,
+                _live: live,
                 signalled: false,
                 leader: None,
                 #[cfg(unix)]
@@ -265,9 +296,30 @@ impl Tree {
             .ok_or(core_domain::CoreError::Internal)
     }
 
+    pub(super) fn speculative(&mut self, permit: OwnedSemaphorePermit) {
+        self.process.as_mut().expect("new tree").speculative = Some(permit);
+    }
+
+    // Keep the chat permit in the process, releasing only the host's
+    // speculative allowance. Failed or abandoned transfers keep both.
+    pub(super) fn activate(
+        &mut self,
+        slots: &Arc<tokio::sync::Semaphore>,
+    ) -> core_domain::Result<()> {
+        let p = self
+            .process
+            .as_mut()
+            .ok_or(core_domain::CoreError::Internal)?;
+        if !Arc::ptr_eq(p.slot.semaphore(), slots) || p.speculative.is_none() {
+            return Err(core_domain::CoreError::Invalid);
+        }
+        p.speculative = None;
+        Ok(())
+    }
+
     // Poll without reaping: Linux has waitid(WNOWAIT), Darwin provides
     // EVFILT_PROC/NOTE_EXIT. Register kqueue at spawn, before the first RPC.
-    fn peek(&mut self) -> bool {
+    pub(super) fn peek(&mut self) -> bool {
         if self.exited {
             if let Some(r) = self.process.as_ref().and_then(|p| p.registration.as_ref()) {
                 r.retiring();
@@ -453,6 +505,23 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
         assert!(!path.exists());
         reaper.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_joins_slow_quarantine_before_returning() {
+        let reaper = Reaper::with_period(Duration::from_millis(40)).unwrap();
+        let (tree, slots, path) = slow_tree(reaper.clone()).await;
+        drop(tree);
+        assert_eq!(slots.available_permits(), 0);
+        timeout(Duration::from_secs(8), async {
+            tokio::join!(reaper.shutdown(), reaper.shutdown());
+        })
+        .await
+        .unwrap();
+        assert!(reaper.stopping());
+        assert_eq!(reaper.quarantined(), 0);
+        assert_eq!(slots.available_permits(), 1);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

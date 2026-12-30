@@ -103,20 +103,30 @@ impl PgWrite {
         if devices.is_empty() {
             return Ok(0);
         }
-        let n=exec!(self,"WITH due AS (
+        // The normal online sweep also runs on recovery, including after the
+        // owning team is finished. Only parked, never-submitted stops wake.
+        let n=sqlx::query_scalar::<_,i64>("WITH parked AS (
+            SELECT e.wid,e.effect_key FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+            WHERE e.wid=app.current_wid() AND e.operation='stop' AND e.retry_device=ANY($1::text[])
+            AND o.state='ready' AND NOT e.lookup_only ORDER BY e.due_ms,e.effect_key LIMIT 50), resumed AS (
+            UPDATE app.cli_team_effects e SET due_ms=0,retry_device=NULL FROM parked
+            WHERE (e.wid,e.effect_key)=(parked.wid,parked.effect_key) AND e.retry_device=ANY($1::text[])
+            RETURNING e.effect_key), due AS (
             SELECT e.wid,e.effect_key FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
             JOIN app.cli_team_runs r ON (r.wid,r.id)=(e.wid,e.run_id)
             LEFT JOIN app.cli_team_workers w ON (w.wid,w.id)=(e.wid,e.worker_id)
             WHERE e.wid=app.current_wid() AND e.operation='send' AND NOT e.lookup_only
             AND o.state='ready' AND o.attempts>0 AND e.due_ms>0
             AND (e.retry_device=ANY($1::text[]) OR ($2 AND coalesce(w.device_id,r.device_id)=ANY($1)))
-            ORDER BY e.due_ms,e.effect_key LIMIT 50 FOR UPDATE OF e SKIP LOCKED)
+            ORDER BY e.due_ms,e.effect_key LIMIT 50 FOR UPDATE OF e SKIP LOCKED), mail AS (
             UPDATE app.cli_team_effects e SET due_ms=0,retry_device=NULL FROM due
-            WHERE (e.wid,e.effect_key)=(due.wid,due.effect_key)",devices,synced);
+            WHERE (e.wid,e.effect_key)=(due.wid,due.effect_key) RETURNING e.effect_key)
+            SELECT greatest((SELECT count(*) FROM resumed),(SELECT count(*) FROM mail))")
+            .bind(devices).bind(synced).fetch_one(self.connection()).await.map_err(db_error)?;
         if n > 0 {
             self.notify_on_commit(TOPIC)
         }
-        Ok(n)
+        Ok(n as u64)
     }
 
     // Legacy hold_reason normally carries the actual error code. A bare

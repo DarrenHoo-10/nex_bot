@@ -304,4 +304,57 @@ async fn verdicts_are_versioned_and_aborted_replies_are_not_automatic() {
     isolated(run).await
 }
 
+#[tokio::test]
+async fn child_sessions_never_report_unread_attention() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        let old = now_ms() - 60_000;
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &format!(
+                "INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
+                 INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,state,derived,last_activity_at,first_seen_at,updated_at) VALUES
+                   (app.current_wid(),'d:pi:root','d','pi','root','','/demo','idle',false,1,1,1),
+                   (app.current_wid(),'d:pi:fork','d','pi','fork','','/demo','idle',false,1,1,1),
+                   (app.current_wid(),'d:pi:worker','d','pi','worker','','/demo','idle',false,1,1,1),
+                   (app.current_wid(),'d:pi:derived','d','pi','derived','','/demo','idle',true,1,1,1);
+                 INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,parent_id,kind,title,created_at,updated_at) VALUES
+                   (app.current_wid(),'wb-root','d:pi:root','d','pi',NULL,'main','root',1,1),
+                   (app.current_wid(),'wb-fork','d:pi:fork','d','pi','wb-root','fork','fork',1,1);
+                 INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
+                   VALUES(app.current_wid(),'run-1','d:pi:root','d','team','/demo','{{}}','active',1,1);
+                 INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,session_key,cwd,permissions,status,created_at,updated_at)
+                   VALUES(app.current_wid(),'w-1','run-1','w1','pi','d','d:pi:worker','/demo','full','active',1,1);
+                 INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,seen_at) VALUES
+                   (app.current_wid(),'d:pi:root','ws','owner','done',{old},{old},{old},'end',0),
+                   (app.current_wid(),'d:pi:fork','ws','owner','done',{old},{old},{old},'end',0),
+                   (app.current_wid(),'d:pi:worker','ws','owner','done',{old},{old},{old},'end',0),
+                   (app.current_wid(),'d:pi:derived','ws','owner','done',{old},{old},{old},'end',0);"
+            ),
+        )
+        .await;
+        let mut tx = store.read(&ctx).await.unwrap();
+        let snap = tx.cli_attention().await.unwrap();
+        assert_eq!(snap["unread"], 1);
+        let sessions = snap["sessions"].as_array().unwrap();
+        let phase_of = |key: &str| {
+            sessions
+                .iter()
+                .find(|s| s["key"] == key)
+                .and_then(|s| s["phase"].as_str())
+                .unwrap()
+        };
+        assert_eq!(phase_of("d:pi:root"), "done");
+        assert_eq!(phase_of("d:pi:fork"), "idle");
+        assert_eq!(phase_of("d:pi:worker"), "idle");
+        assert_eq!(phase_of("d:pi:derived"), "idle");
+        assert!(sessions.iter().all(|s| s.get("isChild").is_none()));
+    }
+    isolated(run).await
+}
+
 mod guard;

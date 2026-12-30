@@ -79,7 +79,7 @@ export type StdioProxyResponse =
 
 export type StdioProxyEvent =
   | { event: "line"; procId: string; seq: number; line: string }
-  | { event: "exit"; procId: string; code: number | null; signal: string | null; lastSeq: number };
+  | { event: "exit"; procId: string; code: number | null; signal: string | null; lastSeq: number; stderr?: string };
 
 export function resolveStdioProxyPaths(
   dir: string,

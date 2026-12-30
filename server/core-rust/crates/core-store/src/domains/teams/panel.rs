@@ -139,6 +139,7 @@ impl PgWrite {
         ) {
             self.team_retire(cipher, &w, now).await?
         }
+        self.team_finish_workers(cipher, run, now).await?;
         exec!(
             self,
             "UPDATE app.cli_team_mail SET hold_reason='cancelled',status='read',read_at=$2 WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('queued','pending','held')",

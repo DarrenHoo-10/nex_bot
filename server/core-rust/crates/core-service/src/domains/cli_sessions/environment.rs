@@ -268,7 +268,13 @@ impl Environment {
         let h = &self.hub;
         let (d, _) = split(request.key)?;
         let mut tx = h.write(ctx, call).await?;
-        let view = tx.cli_terminal_view(request.key, &h.0.cipher).await?;
+        let view = tx
+            .cli_terminal_view_for_launch(
+                request.key,
+                &h.0.cipher,
+                request.options["permissions"].as_str(),
+            )
+            .await?;
         let current = contract::Executor::link(h, ctx.wid(), d);
         let (id, terminal) = view.unzip();
         let permissions = terminal.as_ref().and_then(|v| v.permissions.clone());

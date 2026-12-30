@@ -19,7 +19,7 @@ import type { CliLocalStore } from "./local-store.ts";
 import { PiCatalog, piCommands, piOutput } from "./pi-catalog.ts";
 import { installPiGuard, PI_GUARD_READY, PI_PERMISSION_PREFIX, PI_READ_ONLY_TOOLS } from "./pi-guard-extension.ts";
 import {
-  checkPiPath, forkPiHistory, PiError, piToolResult, piWriter, piWriterPids, piWriters, readPiHistory, samePiSessionFile, scanPiHistory, type PiHistory,
+  checkPiPath, createPiSessionFile, forkPiHistory, PiError, piToolResult, piWriter, piWriterPids, piWriters, readPiHistory, samePiSessionFile, scanPiHistory, type PiHistory,
 } from "./pi-native.ts";
 import { object, PiRpcClient, string, type PiObject } from "./pi-rpc.ts";
 import type { ReplacementControl } from "./regeneration.ts";
@@ -137,6 +137,8 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
   private disposed = false;
   private version: string | null = null;
   private approve?: boolean;
+  private sessionIdFlag?: boolean;
+  private helpText?: string;
   private scanNumber = 0;
   private linked = true;
   private readonly connecting = new Set<string>();
@@ -148,8 +150,26 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
   }
 
   setVersion(version: string | null) {
-    if (this.version !== version) this.approve = undefined;
+    if (this.version !== version) {
+      this.approve = undefined;
+      this.sessionIdFlag = undefined;
+      this.helpText = undefined;
+    }
     this.version = version;
+  }
+
+  private async supportsFlag(flag: "--approve" | "--session-id", executable: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+    const version = /(\d+)\.(\d+)\.\d+/.exec(this.version ?? "");
+    if (version && (+version[1] > 0 || +version[2] >= 83)) return true;
+    const cached = flag === "--approve" ? this.approve : this.sessionIdFlag;
+    if (cached !== undefined) return cached;
+    const help = this.helpText ?? await piOutput(executable, ["--help"], env, 3000).catch(() => null);
+    if (help === null) return false;
+    this.helpText = help;
+    const supported = new RegExp(`(?:^|\\s)${flag}\\b`).test(help);
+    if (flag === "--approve") this.approve = supported;
+    else this.sessionIdFlag = supported;
+    return supported;
   }
 
   private async command() {
@@ -341,97 +361,122 @@ export class PiRuntime implements HarnessSessionSource, PageableChat {
   private async connect(s: Session, fresh: boolean) {
     const { executable, env } = await this.command();
     const mode = s.settings.permissions ?? "full";
+    if (mode !== "ask" && mode !== "edits" && mode !== "readonly" && mode !== "full") {
+      throw new PiError("invalid", "Pi 不支持此权限模式");
+    }
+    if (this.disposed) throw new PiError("paused", "本机控制已暂停");
     const args = ["--mode", "rpc"];
     const bin = path.resolve(this.opt.dataDir, "cli-agents-bin");
     const resume = !!s.file && !!await lstat(s.file).catch(() => null);
+    let createdSessionFile = "";
+    let expectsFile = resume;
     if (resume) {
       s.persisted = true;
       await checkPiPath(this.opt.dir, s.file);
       args.push("--session", s.file);
     } else if (s.persisted) throw new PiError("not_found", "未找到 Pi 会话");
-    else args.push("--session-id", s.id);
-    if (fresh && !s.worker && !resume) {
-      const { dispatchMode } = this.opt.teamConfig();
-      const instruction = sessionInstruction(dispatchMode);
-      if (instruction) {
-        await mkdir(bin, { recursive: true, mode: 0o700 });
-        const file = path.join(bin, `pi-system-prompt-${dispatchMode}.txt`);
-        writeFileAtomicIfChanged(file, instruction, { mode: 0o600 });
-        args.push("--append-system-prompt", file);
+    else {
+      const hasSessionId = await this.supportsFlag("--session-id", executable, env);
+      if (hasSessionId) {
+        args.push("--session-id", s.id);
+      } else {
+        // Upstream @mariozechner/pi-coding-agent (<0.83) lacks --session-id; pre-create a v3
+        // session header so --session preserves s.id and stays aligned with teamEnv(s.id).
+        createdSessionFile = await createPiSessionFile(this.opt.dir, s.cwd, s.id);
+        s.file = createdSessionFile;
+        expectsFile = true;
+        await checkPiPath(this.opt.dir, s.file);
+        args.push("--session", s.file);
       }
     }
-    Object.assign(env, await this.opt.teamEnv(s.id));
-    const token = randomUUID();
-    let ready = false;
-    const guarded = mode === "ask" || mode === "edits";
-    s.guarded = guarded;
-    s.guardToken = guarded ? token : undefined;
-    if (guarded) {
-      args.push("-e", await installPiGuard(bin));
-      env.NEXBOT_PI_PERMISSION_MODE = mode;
-      env.NEXBOT_PI_GUARD_TOKEN = token;
-    } else if (mode === "readonly") args.push("--tools", PI_READ_ONLY_TOOLS.join(","));
-    else if (mode === "full") {
-      const version = /(\d+)\.(\d+)\.\d+/.exec(this.version ?? "");
-      this.approve ??= (!!version && (+version[1] > 0 || +version[2] >= 83)) ||
-        /--approve\b/.test(await piOutput(executable, ["--help"], env, 3000).catch(() => ""));
-      if (this.approve) args.push("--approve");
-    } else throw new PiError("invalid", "Pi 不支持此权限模式");
-    if (this.disposed) throw new PiError("paused", "本机控制已暂停");
-    let spawnedPid: number | undefined;
-    let notifiedExit = false;
-    const markExited = () => {
-      if (notifiedExit || spawnedPid === undefined) return;
-      notifiedExit = true;
-      this.opt.onProcessExited?.(spawnedPid);
-    };
-    let rpc!: PiRpcClient;
-    const onEvent = (e: PiObject) => {
-      if (s.rpc !== rpc) return;
-      if (e.type === "extension_ui_request") {
-        if (guarded && e.method === "notify" && e.message === PI_GUARD_READY + token) ready = true;
-        else this.extension(s, rpc, e, guarded ? token : undefined);
-      } else this.event(s, e);
-    };
-    const onLost = (error: Error) => {
-      this.processes.delete(rpc);
-      markExited();
-      if (s.rpc !== rpc) return;
-      void rpc.close();
-      s.rpc = undefined;
-      this.cancelRequests(s);
-      if (s.active) this.finish(s, s.active, error.message);
-    };
-    const proxyClient = this.getStdioProxy();
-    rpc = proxyClient
-      ? await PiRpcClient.spawnProxied(
-          proxyClient,
-          { executable, args, cwd: s.cwd, env, metadata: this.proxyMetadataFor(s) },
-          onEvent,
-          onLost,
-        )
-      : new PiRpcClient(executable, args, s.cwd, env, onEvent, onLost);
-    this.processes.add(rpc);
-    spawnedPid = rpc.pid;
-    if (spawnedPid !== undefined) this.opt.onProcessSpawned?.(spawnedPid);
-    s.rpc = rpc;
     try {
+      if (fresh && !s.worker && !resume) {
+        const { dispatchMode } = this.opt.teamConfig();
+        const instruction = sessionInstruction(dispatchMode);
+        if (instruction) {
+          await mkdir(bin, { recursive: true, mode: 0o700 });
+          const file = path.join(bin, `pi-system-prompt-${dispatchMode}.txt`);
+          writeFileAtomicIfChanged(file, instruction, { mode: 0o600 });
+          args.push("--append-system-prompt", file);
+        }
+      }
+      Object.assign(env, await this.opt.teamEnv(s.id));
+      const token = randomUUID();
+      let ready = false;
+      const guarded = mode === "ask" || mode === "edits";
+      s.guarded = guarded;
+      s.guardToken = guarded ? token : undefined;
+      if (guarded) {
+        args.push("-e", await installPiGuard(bin));
+        env.NEXBOT_PI_PERMISSION_MODE = mode;
+        env.NEXBOT_PI_GUARD_TOKEN = token;
+      } else if (mode === "readonly") args.push("--tools", PI_READ_ONLY_TOOLS.join(","));
+      else if (mode === "full") {
+        if (await this.supportsFlag("--approve", executable, env)) args.push("--approve");
+      }
+      if (this.disposed) throw new PiError("paused", "本机控制已暂停");
+      let spawnedPid: number | undefined;
+      let notifiedExit = false;
+      const markExited = () => {
+        if (notifiedExit || spawnedPid === undefined) return;
+        notifiedExit = true;
+        this.opt.onProcessExited?.(spawnedPid);
+      };
+      let rpc!: PiRpcClient;
+      const onEvent = (e: PiObject) => {
+        if (s.rpc !== rpc) return;
+        if (e.type === "extension_ui_request") {
+          if (guarded && e.method === "notify" && e.message === PI_GUARD_READY + token) ready = true;
+          else this.extension(s, rpc, e, guarded ? token : undefined);
+        } else this.event(s, e);
+      };
+      const onLost = (error: Error) => {
+        this.processes.delete(rpc);
+        markExited();
+        if (s.rpc !== rpc) return;
+        void rpc.close();
+        s.rpc = undefined;
+        this.cancelRequests(s);
+        if (s.active) this.finish(s, s.active, error.message);
+      };
+      const proxyClient = this.getStdioProxy();
+      rpc = proxyClient
+        ? await PiRpcClient.spawnProxied(
+            proxyClient,
+            { executable, args, cwd: s.cwd, env, metadata: this.proxyMetadataFor(s) },
+            onEvent,
+            onLost,
+          )
+        : new PiRpcClient(executable, args, s.cwd, env, onEvent, onLost);
+      this.processes.add(rpc);
+      spawnedPid = rpc.pid;
+      if (spawnedPid !== undefined) this.opt.onProcessSpawned?.(spawnedPid);
+      s.rpc = rpc;
       const state = await rpc.request("get_state");
       if (guarded && !ready) throw new PiError("read_only", "Pi 权限扩展未加载");
       const reported = string(state.sessionFile);
       if (state.sessionId !== s.id || !path.isAbsolute(reported) ||
-          (resume && !await samePiSessionFile(s.file, reported, this.opt.platform))) {
+          (expectsFile && !await samePiSessionFile(s.file, reported, this.opt.platform))) {
         throw new PiError("conflict", "Pi 会话标识不匹配");
       }
       // Keep the discovered spelling under the configured agent directory.
       if (!resume) s.file = reported;
+      if (createdSessionFile) s.persisted = true;
       if (string(state.leafId)) this.leaves.set(s.file, string(state.leafId));
       await this.configure(s, rpc, s.settings, state);
       const commands = await rpc.request("get_commands", {}, 3000).catch(() => undefined);
       if (commands) s.commands = piCommands(commands);
       if (this.disposed || s.rpc !== rpc) throw new PiError("stopped", "Pi 已退出");
       void this.syncProxyMetadata(s);
-    } catch (e) { await this.retire(s); throw e; }
+    } catch (e) {
+      await this.retire(s);
+      if (createdSessionFile) {
+        await unlink(createdSessionFile).catch(() => {});
+        if (s.file === createdSessionFile) s.file = "";
+        s.persisted = false;
+      }
+      throw e;
+    }
   }
 
   private async configure(s: Session, rpc: PiRpcClient, settings: CliLaunchOptions, state?: PiObject) {

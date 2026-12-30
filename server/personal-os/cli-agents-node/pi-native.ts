@@ -2,7 +2,7 @@ import { lstat, mkdir, readFile, readdir, readlink, realpath, writeFile } from "
 import path from "node:path";
 import {
   CLI_COMPACT_TEXT, CLI_LIMITS, HISTORY_DAYS, cliRef, isAbsoluteCwd, isCliEffort, isCliModel, isCliNativeId,
-  type CliErrorCode, type CliItem,
+  type CliItem,
 } from "../../../shared/cli-agents.ts";
 import { parseToolEdits } from "../../../shared/cli-tool-edits.ts";
 import { normalizeFsKey } from "./codex-shadow-home.ts";
@@ -13,11 +13,9 @@ import {
 import type { CliLocalStore } from "./local-store.ts";
 import { defaultRunner, type CommandRunner } from "./liveness.ts";
 import { OVERLAY_SEQ_OFFSET, OVERLAY_SEQ_STRIDE } from "./session-ledger.ts";
-import { list, object, string, type PiObject } from "./pi-rpc.ts";
+import { list, object, PiError, string, type PiObject } from "./pi-rpc.ts";
 
-export class PiError extends Error {
-  constructor(readonly code: CliErrorCode, message: string) { super(message); }
-}
+export { PiError };
 
 export function piSessionDir(dir: string, cwd: string) {
   const encoded = path.resolve(cwd).replace(/^[/\\]/, "").replace(/[/\\:]/g, "-");
@@ -172,6 +170,17 @@ export async function readPiHistory(dir: string, file: string, leaf?: string, wi
   await checkPiPath(dir, file);
   const info = await lstat(file);
   return parsePiHistory(await readFile(file, "utf8"), file, dir, info.mtimeMs, leaf, windows, images);
+}
+
+export async function createPiSessionFile(dir: string, cwd: string, id: string) {
+  const folder = piSessionDir(dir, cwd);
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  if (!(await lstat(folder)).isDirectory()) throw new PiError("invalid", "无效的 Pi 会话路径");
+  const timestamp = new Date().toISOString();
+  const file = path.join(folder, `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+  const header = { type: "session", version: 3, id, timestamp, cwd };
+  await writeFile(file, JSON.stringify(header) + "\n", { mode: 0o600, flag: "wx" });
+  return file;
 }
 
 export async function forkPiHistory(source: PiHistory, cwd: string, id: string, itemId?: string) {

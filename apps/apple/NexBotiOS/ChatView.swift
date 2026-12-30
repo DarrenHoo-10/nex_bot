@@ -504,6 +504,25 @@ struct ChatView: View {
     private var topInsetBar: some View {
         VStack(spacing: 0) {
             if let notice = workspace.notice { NoticeBanner(text: notice) }
+            if let approvalError = workspace.approvalError(for: botID), !approvalError.isEmpty {
+                HStack(spacing: 8) {
+                    Text(approvalError)
+                        .font(Theme.font(12.5))
+                        .foregroundStyle(Theme.danger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        workspace.clearApprovalError(for: botID)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Theme.secondary)
+            }
             if let banner = modelBanner { noModelBanner(banner) }
             if let wakeNotice = bot?.externalWakeNotice { externalWakeBanner(wakeNotice) }
             if let notice = memoryNotice { memoryPill(notice) }
@@ -1232,17 +1251,15 @@ struct ChatView: View {
     }
 
     private func decide(_ approval: Approval, decision: ToolApprovalDecision, inSheet: Bool) async {
-        do {
-            try await workspace.decide(approval, decision: decision)
-            if decision == .discuss {
-                dismissedPromptIDs.formUnion(pendingPromptIDs)
-                if promptPresented { focusAfterPrompt = true }
-                else { nav.composerFocusBotID = botID }
-            }
-            if inSheet { sheetError = nil }
-        } catch {
-            let text = message(of: error)
-            if inSheet { sheetError = text } else { errorText = text }
+        if decision == .discuss {
+            dismissedPromptIDs.formUnion(pendingPromptIDs)
+            if promptPresented { focusAfterPrompt = true }
+            else { nav.composerFocusBotID = botID }
+        }
+        if inSheet { sheetError = nil }
+        let store = workspace
+        Task {
+            try? await store.decide(approval, decision: decision)
         }
     }
 
