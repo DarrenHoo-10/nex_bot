@@ -3873,10 +3873,13 @@ public final class CliAgentsModel {
         guard let cached = await contentCache.load(StoredDirectory.self, scope: scope, key: Self.directoryCacheKey) else { return }
         guard authorized, authorizedScope == scope, !hasServerList, generation == 0, sessions.isEmpty else { return }
         guard !cached.devices.isEmpty || !cached.sessions.isEmpty else { return }
-        if let cachedWorkbench = cached.workbench, workbenchGeneration == 0 {
+        // Skip legacy caches written before workbench/teams were persisted so worker
+        // sessions and custom titles never flash ungrouped on the first post-upgrade open.
+        guard let cachedWorkbench = cached.workbench, let cachedTeams = cached.teams else { return }
+        if workbenchGeneration == 0 {
             setWorkbench(cachedWorkbench)
         }
-        if let cachedTeams = cached.teams, teamGeneration == 0 {
+        if teamGeneration == 0 {
             teams = cachedTeams
             teamIndex = CliTeamIndex.build(cachedTeams)
         }
