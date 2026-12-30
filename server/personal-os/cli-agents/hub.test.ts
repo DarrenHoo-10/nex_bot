@@ -940,7 +940,14 @@ describe("operations", () => {
     expect(JSON.parse(String(opRows[0]?.args_json ?? "{}"))).toMatchObject({
       agyPool: { gatewayUrl: "https://pool.example.test", accessCode: "redacted" },
     });
+    device.send({ type: "cli.accounts", accounts: [view] });
+    await until(() => f.app.cliHub.accounts(device.id).some((account) => account.agyPool), "pool account metadata");
+    expect(f.app.store.all("SELECT name FROM pragma_table_info('cli_agent_accounts')").map((row) => row.name)).not.toContain("pool_json");
     expect((await f.call(`cli-agents/accounts?deviceId=${device.id}`)).data).toMatchObject({ api: true, shell: false, pool: true });
+    f.app.cliHub.deviceOffline(device.id);
+    expect(f.app.cliHub.accounts(device.id)).toMatchObject([{ id: "acc_pool_1", engine: "agy", name: "pool.example.test" }]);
+    expect(f.app.cliHub.accounts(device.id)[0]?.agyPool).toBeUndefined();
+    expect((await f.call(`cli-agents/accounts?deviceId=${device.id}`)).data).toMatchObject({ api: false, shell: false, pool: false });
   });
 
   it("refuses an endpoint and key for a computer whose NexBot would drop them", async () => {

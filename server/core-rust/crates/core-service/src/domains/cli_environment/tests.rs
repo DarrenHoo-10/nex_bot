@@ -582,7 +582,7 @@ async fn workspace_routes_and_nex_receipts() {
         )
         .with_service(services)
         .with_service(dcp::Router::new(fake.clone(), providers));
-        assert_eq!(ROUTES.len(), 31);
+        assert_eq!(ROUTES.len(), 32);
         let app = http::router(&[ROUTES], state.clone());
         let input = |device| dcp::Incoming {
             state: &state,

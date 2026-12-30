@@ -48,7 +48,6 @@ import {
   isGitObjectId,
   parseCliOpArgs,
   parseCliAccountApi,
-  parseCliAgyPool,
   parseCliAccountWeeklyWindow,
   CLI_BASIC_PERMISSION_MODES,
   CLI_PERMISSION_MODES,
@@ -514,6 +513,8 @@ export class CliAgentHub {
   private readonly workbenchListeners = new Set<(message: ServerMessage) => void>();
   private readonly teamListeners = new Set<(message: ServerMessage) => void>();
   private readonly accountListeners = new Set<(message: ServerMessage) => void>();
+  /** AGY pool endpoint metadata is device-owned and only valid while the device has reported it. */
+  private readonly accountPools = new Map<string, Map<string, CliAgyPool>>();
   private readonly authListeners = new Set<(message: ServerMessage) => void>();
   private readonly activeAuthFlows = new Map<string, CliAuthFlowView>();
   private readonly heldStarts = new Map<string, { deviceId: string; engine: CliEngine; cwd: string; existingKeys: Set<string>; buffered: Map<string, CliSessionView> }>();
@@ -593,6 +594,7 @@ export class CliAgentHub {
     this.opSettledListeners.clear();
     this.startRequests.clear();
     this.liveNexbotSessions.clear();
+    this.accountPools.clear();
     this.sessionSyncedGen.clear();
     this.sessionsSyncedListeners.clear();
     this.recentlyResolvedRequests.clear();
@@ -841,6 +843,7 @@ export class CliAgentHub {
     this.syncStates.delete(deviceId);
     this.reconciledUnknownOps.delete(deviceId);
     this.clearDeferredSyncAbsentRequestsForDevice(deviceId);
+    this.accountPools.delete(deviceId);
     if (!cap) { this.deviceOffline(deviceId); return; }
     for (const key of [...this.liveNexbotSessions.keys()]) if (key.startsWith(deviceId + ":")) {
       this.liveNexbotSessions.delete(key);
@@ -909,6 +912,7 @@ export class CliAgentHub {
     this.syncStates.delete(deviceId);
     this.reconciledUnknownOps.delete(deviceId);
     this.clearDeferredSyncAbsentRequestsForDevice(deviceId);
+    this.accountPools.delete(deviceId);
     this.store.run(`UPDATE cli_agent_spans SET ended_at=max(started_at,?) WHERE ended_at IS NULL AND
       session_key IN (SELECT key FROM cli_agent_sessions WHERE device_id=?)`, now(), deviceId);
     const wasOnline = this.caps.delete(deviceId);
@@ -4252,12 +4256,7 @@ export class CliAgentHub {
           api = parseCliAccountApi(JSON.parse(row.api_json)) ?? undefined;
         } catch { /* ignore malformed cached api metadata */ }
       }
-      let agyPool: CliAgyPool | undefined;
-      if (typeof row.pool_json === "string" && row.pool_json) {
-        try {
-          agyPool = parseCliAgyPool(JSON.parse(row.pool_json)) ?? undefined;
-        } catch { /* ignore malformed cached pool metadata */ }
-      }
+      const agyPool = this.accountPools.get(deviceId)?.get(String(row.account_id));
       return {
         id: String(row.account_id),
         deviceId,
@@ -4281,6 +4280,9 @@ export class CliAgentHub {
   private onAccountsMessage(deviceId: string, accounts: readonly CliAccountView[]) {
     const ts = now();
     const stamped = accounts.map((acc) => ({ ...acc, deviceId }));
+    const pools = new Map<string, CliAgyPool>();
+    for (const acc of stamped) if (acc.agyPool) pools.set(acc.id, acc.agyPool);
+    this.accountPools.set(deviceId, pools);
     this.store.transaction(() => {
       this.store.run("DELETE FROM cli_agent_accounts WHERE device_id=?", deviceId);
       for (const acc of stamped) {
@@ -4298,7 +4300,6 @@ export class CliAgentHub {
           status_detail: acc.statusDetail ?? null,
           quota_json: acc.weekly?.length ? JSON.stringify(acc.weekly) : null,
           api_json: acc.api ? JSON.stringify(acc.api) : null,
-          pool_json: acc.agyPool ? JSON.stringify(acc.agyPool) : null,
           team: acc.team ? 1 : 0,
           updated_at: ts,
         });
