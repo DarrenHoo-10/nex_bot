@@ -486,21 +486,30 @@ async fn workbench_follows_native_titles_and_recovers_only_untouched_codex_place
                 "state":"idle","title":title,"lastActivityAt":1000
             }]})
         };
-        tx.cli_directory("d", &directory(placeholder, 1)).await.unwrap();
+        tx.cli_directory("d", &directory(placeholder, 1))
+            .await
+            .unwrap();
         let id = tx.cli_board_id(key).await.unwrap();
         assert_eq!(tx.cli_view(&id).await.unwrap()["title"], "");
-        tx.cli_directory("d", &directory("First prompt", 2)).await.unwrap();
-        assert_eq!(tx.cli_list(Some(key)).await.unwrap()[0]["title"], "First prompt");
+        tx.cli_directory("d", &directory("First prompt", 2))
+            .await
+            .unwrap();
+        assert_eq!(
+            tx.cli_list(Some(key)).await.unwrap()[0]["title"],
+            "First prompt"
+        );
         assert_eq!(tx.cli_view(&id).await.unwrap()["title"], "");
 
         // Simulate an old root, first with an unrelated suffix, then the exact generated name.
         for title in ["NexAgent 新会话 · 00000000", placeholder] {
-            sqlx::query("UPDATE app.cli_agent_workbench SET title=$2 WHERE wid=app.current_wid() AND id=$1")
-                .bind(&id)
-                .bind(title)
-                .execute(tx.connection())
-                .await
-                .unwrap();
+            sqlx::query(
+                "UPDATE app.cli_agent_workbench SET title=$2 WHERE wid=app.current_wid() AND id=$1",
+            )
+            .bind(&id)
+            .bind(title)
+            .execute(tx.connection())
+            .await
+            .unwrap();
             tx.cli_recover(true, &cipher).await.unwrap();
             let expected = if title == placeholder { "" } else { title };
             assert_eq!(tx.cli_view(&id).await.unwrap()["title"], expected);
@@ -2159,6 +2168,142 @@ async fn change_retry_after_definitive_busy_keeps_old_receipt_and_never_retries_
             ));
             tx.cli_end_producer(Some(second), 0).await.unwrap();
         }
+        tx.commit().await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cli_directory_bulk_upserts_filters_deleted_workbenches_and_deduplicates() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SYNC_HEAD).await;
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let socket = Uuid::new_v4();
+        connect(&mut tx, socket).await;
+
+        // Seed deleted workbenches: one matching direct session_key, one via segments.
+        sqlx::query(
+            "INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,deleted_at,created_at,updated_at)
+             VALUES (app.current_wid(),'wb-del-direct','d:agy:del-direct','d',100,1,1),
+                    (app.current_wid(),'wb-del-seg',NULL,'d',100,1,1)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_agent_workbench_segments(wid,workbench_id,seq,session_key,created_at)
+             VALUES (app.current_wid(),'wb-del-seg',1,'d:agy:del-seg',1)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        // Seed a stale session that should be pruned by full=true.
+        tx.cli_directory(
+            "d",
+            &json!({"full":true,"seq":1,"removes":[],"upserts":[{
+                "engine":"agy","nativeId":"stale","cwd":"/demo","configDir":"",
+                "state":"stopped","title":"stale","lastActivityAt":100
+            }]}),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // Build 850 sessions including two deleted keys and one duplicate key.
+        let mut upserts = Vec::with_capacity(853);
+        for i in 0..850 {
+            upserts.push(json!({
+                "engine": "agy",
+                "nativeId": format!("s-{i}"),
+                "cwd": "/demo",
+                "configDir": "",
+                "state": if i == 0 { "running" } else { "stopped" },
+                "title": format!("title-{i}"),
+                "lastActivityAt": 1000 + i as i64,
+                "repoRoot": if i == 0 { "/demo" } else { "" },
+                "createdAt": if i == 0 { json!(500) } else { Value::Null },
+                "accountId": if i == 0 { json!("acc-1") } else { Value::Null },
+                "forkOf": if i == 0 { json!("parent-0") } else { Value::Null },
+            }));
+        }
+        // Duplicate key for s-0 with same cwd and omitted repoRoot/createdAt/accountId/forkOf.
+        upserts.push(json!({
+            "engine": "agy",
+            "nativeId": "s-0",
+            "cwd": "/demo",
+            "configDir": "",
+            "state": "waiting",
+            "title": "title-0-updated",
+            "lastActivityAt": 2000,
+        }));
+        // Two sessions belonging to deleted workbenches (must be ignored).
+        upserts.push(json!({
+            "engine": "agy",
+            "nativeId": "del-direct",
+            "cwd": "/demo",
+            "configDir": "",
+            "state": "stopped",
+            "title": "deleted-direct",
+            "lastActivityAt": 2000,
+        }));
+        upserts.push(json!({
+            "engine": "agy",
+            "nativeId": "del-seg",
+            "cwd": "/demo",
+            "configDir": "",
+            "state": "stopped",
+            "title": "deleted-seg",
+            "lastActivityAt": 2000,
+        }));
+
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let removed = tx
+            .cli_directory(
+                "d",
+                &json!({"full":true,"seq":2,"removes":[],"upserts":upserts}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed, vec!["d:agy:stale"]);
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND device_id='d'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(count, 850);
+
+        let merged: (String, String, Option<String>, Option<i64>, Option<String>, bool) =
+            sqlx::query_as(
+                "SELECT state, title, repo_root, created_at, account_id, derived
+                 FROM app.cli_agent_sessions
+                 WHERE wid=app.current_wid() AND key='d:agy:s-0'",
+            )
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(
+            merged,
+            (
+                "waiting".into(),
+                "title-0-updated".into(),
+                Some("/demo".into()),
+                Some(500),
+                Some("acc-1".into()),
+                true,
+            )
+        );
+        let idx_exists: bool = sqlx::query_scalar(
+            "SELECT to_regclass('app.cli_workbench_deleted') IS NOT NULL",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert!(idx_exists, "migration 1008 partial index must be installed");
         tx.commit().await.unwrap();
     })
     .await;

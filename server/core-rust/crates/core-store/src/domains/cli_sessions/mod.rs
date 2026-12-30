@@ -30,6 +30,34 @@ fn counter(v: &Value) -> Result<i64> {
         .filter(|n| (0..=9007199254740991).contains(n))
         .ok_or(CoreError::Invalid)
 }
+fn json_text(v: &Value, k: &str) -> Option<String> {
+    match v.get(k) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(other) => Some(other.to_string()),
+    }
+}
+
+struct DirectoryUpsert {
+    key: String,
+    engine: String,
+    native_id: String,
+    config_dir: String,
+    cwd: String,
+    title: String,
+    git_branch: Option<String>,
+    state: String,
+    waiting_for: Option<String>,
+    live_in: Option<String>,
+    terminal: Option<String>,
+    model: Option<String>,
+    cli_version: Option<String>,
+    last_activity_at: i64,
+    account_id: Option<String>,
+    created_at: Option<i64>,
+    repo_root: Option<String>,
+    derived: bool,
+}
 
 const UNKNOWN_PAGE: &str = "SELECT created_at,id FROM app.cli_agent_ops WHERE wid=app.current_wid() AND device_id=$1 AND status='unknown' AND (created_at,id)>($2,$3) ORDER BY created_at,id LIMIT 51";
 
@@ -311,7 +339,6 @@ impl PgWrite {
         self.lock_workflow().await?;
         let now = now_ms();
         let full = v["full"].as_bool().ok_or(CoreError::Invalid)?;
-        let mut keys = vec![];
         let mut removes = vec![];
         for r in list(v, "removes", 1000)? {
             let r = r
@@ -320,20 +347,22 @@ impl PgWrite {
                 .ok_or(CoreError::Invalid)?;
             removes.push(format!("{device}:{r}"))
         }
-        for s in list(v, "upserts", 1000)? {
+        let upserts = list(v, "upserts", 1000)?;
+        let mut rows: Vec<DirectoryUpsert> = Vec::with_capacity(upserts.len());
+        let mut by_key: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::with_capacity(upserts.len());
+        for s in upserts {
             let engine = field(s, "engine")?;
             let id = field(s, "nativeId")?;
             let key = format!("{device}:{engine}:{id}");
+            let state = field(s, "state")?;
             if session_key(&key).is_none()
                 || (!s["liveIn"].is_null()
                     && !matches!(
                         s["liveIn"].as_str(),
                         Some("nexbot" | "terminal" | "desktop" | "background")
                     ))
-                || !matches!(
-                    field(s, "state")?,
-                    "running" | "waiting" | "idle" | "stopped"
-                )
+                || !matches!(state, "running" | "waiting" | "idle" | "stopped")
             {
                 return Err(CoreError::Invalid);
             }
@@ -348,16 +377,138 @@ impl PgWrite {
                 .filter(|v| !v.is_null())
                 .map(counter)
                 .transpose()?;
-            let row=sqlx::query("INSERT INTO app.cli_agent_sessions AS old
- (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at,repo_root,derived)
- SELECT app.current_wid(),$1,$2,$3,$4,($5::jsonb)->>'configDir',($5::jsonb)->>'cwd',($5::jsonb)->>'title',($5::jsonb)->>'gitBranch',($5::jsonb)->>'state',($5::jsonb)->>'waitingFor',($5::jsonb)->>'liveIn',($5::jsonb)->>'terminal',($5::jsonb)->>'model',($5::jsonb)->>'cliVersion',$6,$7,$7,($5::jsonb)->>'accountId',$8::bigint,nullif(($5::jsonb)->>'repoRoot',''),coalesce(($5::jsonb)->>'forkOf',($5::jsonb)->>'sideOf') IS NOT NULL
- WHERE NOT EXISTS(SELECT 1 FROM app.cli_agent_workbench WHERE wid=app.current_wid() AND deleted_at IS NOT NULL AND (session_key=$1 OR id IN (SELECT workbench_id FROM app.cli_agent_workbench_segments WHERE wid=app.current_wid() AND session_key=$1)))
- ON CONFLICT(wid,key) DO UPDATE SET derived=old.derived OR excluded.derived,config_dir=excluded.config_dir,cwd=excluded.cwd,repo_root=coalesce(excluded.repo_root,CASE WHEN old.cwd=excluded.cwd THEN old.repo_root END),title=excluded.title,git_branch=excluded.git_branch,state=excluded.state,waiting_for=excluded.waiting_for,live_in=excluded.live_in,terminal=excluded.terminal,model=excluded.model,cli_version=excluded.cli_version,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at,created_at=coalesce(excluded.created_at,old.created_at),account_id=coalesce(excluded.account_id,old.account_id)")
- .bind(&key).bind(device).bind(engine).bind(id).bind(s).bind(ts).bind(now).bind(created).execute(self.connection()).await.map_err(db_error)?;
-            if row.rows_affected() > 0 {
-                keys.push(key)
+            let row = DirectoryUpsert {
+                key,
+                engine: engine.to_owned(),
+                native_id: id.to_owned(),
+                config_dir: field(s, "configDir")?.to_owned(),
+                cwd: field(s, "cwd")?.to_owned(),
+                title: field(s, "title")?.to_owned(),
+                git_branch: json_text(s, "gitBranch"),
+                state: state.to_owned(),
+                waiting_for: json_text(s, "waitingFor"),
+                live_in: json_text(s, "liveIn"),
+                terminal: json_text(s, "terminal"),
+                model: json_text(s, "model"),
+                cli_version: json_text(s, "cliVersion"),
+                last_activity_at: ts,
+                account_id: json_text(s, "accountId"),
+                created_at: created,
+                repo_root: json_text(s, "repoRoot").filter(|r| !r.is_empty()),
+                derived: s.get("forkOf").is_some_and(|v| !v.is_null())
+                    || s.get("sideOf").is_some_and(|v| !v.is_null()),
+            };
+            if let Some(&idx) = by_key.get(&row.key) {
+                let existing = &mut rows[idx];
+                existing.derived |= row.derived;
+                existing.config_dir = row.config_dir;
+                let same_cwd = existing.cwd == row.cwd;
+                existing.cwd = row.cwd;
+                existing.repo_root = row
+                    .repo_root
+                    .or_else(|| same_cwd.then(|| existing.repo_root.take()).flatten());
+                existing.title = row.title;
+                existing.git_branch = row.git_branch;
+                existing.state = row.state;
+                existing.waiting_for = row.waiting_for;
+                existing.live_in = row.live_in;
+                existing.terminal = row.terminal;
+                existing.model = row.model;
+                existing.cli_version = row.cli_version;
+                existing.last_activity_at = row.last_activity_at;
+                existing.created_at = row.created_at.or(existing.created_at);
+                existing.account_id = row.account_id.or_else(|| existing.account_id.take());
+            } else {
+                by_key.insert(row.key.clone(), rows.len());
+                rows.push(row);
             }
         }
+        let keys: Vec<String> = if rows.is_empty() {
+            vec![]
+        } else {
+            let n = rows.len();
+            let mut u_key = Vec::with_capacity(n);
+            let mut u_engine = Vec::with_capacity(n);
+            let mut u_native_id = Vec::with_capacity(n);
+            let mut u_config_dir = Vec::with_capacity(n);
+            let mut u_cwd = Vec::with_capacity(n);
+            let mut u_title = Vec::with_capacity(n);
+            let mut u_git_branch = Vec::with_capacity(n);
+            let mut u_state = Vec::with_capacity(n);
+            let mut u_waiting_for = Vec::with_capacity(n);
+            let mut u_live_in = Vec::with_capacity(n);
+            let mut u_terminal = Vec::with_capacity(n);
+            let mut u_model = Vec::with_capacity(n);
+            let mut u_cli_version = Vec::with_capacity(n);
+            let mut u_last_activity_at = Vec::with_capacity(n);
+            let mut u_account_id = Vec::with_capacity(n);
+            let mut u_created_at = Vec::with_capacity(n);
+            let mut u_repo_root = Vec::with_capacity(n);
+            let mut u_derived = Vec::with_capacity(n);
+            for r in rows {
+                u_key.push(r.key);
+                u_engine.push(r.engine);
+                u_native_id.push(r.native_id);
+                u_config_dir.push(r.config_dir);
+                u_cwd.push(r.cwd);
+                u_title.push(r.title);
+                u_git_branch.push(r.git_branch);
+                u_state.push(r.state);
+                u_waiting_for.push(r.waiting_for);
+                u_live_in.push(r.live_in);
+                u_terminal.push(r.terminal);
+                u_model.push(r.model);
+                u_cli_version.push(r.cli_version);
+                u_last_activity_at.push(r.last_activity_at);
+                u_account_id.push(r.account_id);
+                u_created_at.push(r.created_at);
+                u_repo_root.push(r.repo_root);
+                u_derived.push(r.derived);
+            }
+            sqlx::query_scalar(
+                "WITH deleted_keys AS (
+  SELECT w.session_key AS key
+  FROM app.cli_agent_workbench w
+  WHERE w.wid=app.current_wid() AND w.deleted_at IS NOT NULL AND w.session_key IS NOT NULL
+  UNION
+  SELECT seg.session_key AS key
+  FROM app.cli_agent_workbench w
+  JOIN app.cli_agent_workbench_segments seg ON seg.wid=w.wid AND seg.workbench_id=w.id
+  WHERE w.wid=app.current_wid() AND w.deleted_at IS NOT NULL
+)
+INSERT INTO app.cli_agent_sessions AS old
+ (wid,key,device_id,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,first_seen_at,updated_at,account_id,created_at,repo_root,derived)
+ SELECT app.current_wid(),u.key,$1,u.engine,u.native_id,u.config_dir,u.cwd,u.title,u.git_branch,u.state,u.waiting_for,u.live_in,u.terminal,u.model,u.cli_version,u.last_activity_at,$2,$2,u.account_id,u.created_at,u.repo_root,u.derived
+ FROM UNNEST($3::text[],$4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::text[],$10::text[],$11::text[],$12::text[],$13::text[],$14::text[],$15::text[],$16::bigint[],$17::text[],$18::bigint[],$19::text[],$20::boolean[])
+   AS u(key,engine,native_id,config_dir,cwd,title,git_branch,state,waiting_for,live_in,terminal,model,cli_version,last_activity_at,account_id,created_at,repo_root,derived)
+ WHERE NOT EXISTS(SELECT 1 FROM deleted_keys dk WHERE dk.key=u.key)
+ ON CONFLICT(wid,key) DO UPDATE SET derived=old.derived OR excluded.derived,config_dir=excluded.config_dir,cwd=excluded.cwd,repo_root=coalesce(excluded.repo_root,CASE WHEN old.cwd=excluded.cwd THEN old.repo_root END),title=excluded.title,git_branch=excluded.git_branch,state=excluded.state,waiting_for=excluded.waiting_for,live_in=excluded.live_in,terminal=excluded.terminal,model=excluded.model,cli_version=excluded.cli_version,last_activity_at=excluded.last_activity_at,updated_at=excluded.updated_at,created_at=coalesce(excluded.created_at,old.created_at),account_id=coalesce(excluded.account_id,old.account_id)
+ RETURNING key",
+            )
+            .bind(device)
+            .bind(now)
+            .bind(u_key)
+            .bind(u_engine)
+            .bind(u_native_id)
+            .bind(u_config_dir)
+            .bind(u_cwd)
+            .bind(u_title)
+            .bind(u_git_branch)
+            .bind(u_state)
+            .bind(u_waiting_for)
+            .bind(u_live_in)
+            .bind(u_terminal)
+            .bind(u_model)
+            .bind(u_cli_version)
+            .bind(u_last_activity_at)
+            .bind(u_account_id)
+            .bind(u_created_at)
+            .bind(u_repo_root)
+            .bind(u_derived)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?
+        };
         // An idle heartbeat immediately after started=true can precede the
         // running delta. Only an observed active -> idle edge ends that wait.
         sqlx::query(
