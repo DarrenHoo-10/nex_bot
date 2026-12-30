@@ -45,7 +45,6 @@ impl PgWrite {
         actor: &str,
         audit: &dyn Audit,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         let (op, state, code): (String, String, Option<String>) = sqlx::query_as(
             "SELECT op,state,error_code FROM app.cli_environment_ops
@@ -216,6 +215,28 @@ impl PgWrite {
             .bind(wid).bind(source).bind(next).bind(error).bind(finished).bind(due).bind(checks)
             .bind(registration.map(|(digest,_)|digest)).bind(registration.map(|(_,r)|r.id))
             .bind(registration.is_some_and(|(_,r)|r.projected)).bind(registration.and_then(|(_,r)|r.flow_until)).execute(self.connection()).await.map_err(db_error)?;
+        if name == "account_remove" && decision == Resolution::Completed(None) {
+            // The reply contains only {ok:true}. Retire this socket's cached
+            // target atomically with the receipt, never a replacement link's
+            // snapshot or another account with a similar id.
+            sqlx::query(
+                "DELETE FROM app.cli_agent_accounts a USING app.cli_environment_ops o,app.devices d
+                WHERE o.wid=$1 AND o.op_id=$2 AND o.device_id=$3
+                  AND (a.wid,a.device_id,a.account_id)=(o.wid,o.device_id,o.account_id)
+                  AND (d.wid,d.id,d.connection)=(o.wid,o.device_id,o.socket)",
+            )
+            .bind(wid)
+            .bind(source)
+            .bind(dev)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            sqlx::query("UPDATE app.cli_environment_flows f SET closed=true FROM app.cli_environment_ops o
+                WHERE o.wid=$1 AND o.op_id=$2 AND o.device_id=$3
+                  AND (f.wid,f.device_id,f.account_id,f.socket)=(o.wid,o.device_id,o.account_id,o.socket)
+                  AND NOT f.closed AND NOT f.terminal")
+                .bind(wid).bind(source).bind(dev).execute(self.connection()).await.map_err(db_error)?;
+        }
         if decision == Resolution::NotExecuted
             && let Some(flow) = flow
         {

@@ -86,7 +86,7 @@ impl Plan {
         self.projects.as_mut().ok_or(CoreError::Internal)
     }
 
-    // Run once after acquiring the workflow lock, before providing any
+    // Run once in the writer, before providing any
     // material or saving any reply. Check the actual source rows separately
     // for every attempt, including changes made by earlier siblings.
     async fn check(&mut self, tx: &mut PgWrite, svc: &Services) -> Result<()> {
@@ -243,7 +243,6 @@ impl LibrarySources {
         s: &Source,
         digest: Option<&str>,
     ) -> Result<bool> {
-        tx.lock_workflow().await?;
         if plan.wid != tx.context().wid() || plan.bot != bot {
             return Err(CoreError::Forbidden);
         }
@@ -637,7 +636,6 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                 let mut plan = plan.lock().await;
                 return self.validate(tx, &mut plan, bot, s, Some(digest)).await;
             }
-            tx.lock_workflow().await?;
             let Some((kind, f)) = self.attempt(tx, bot, s, Some(digest)).await? else {
                 return Ok(false);
             };
@@ -698,7 +696,7 @@ impl organizer::Sources<PgWrite> for LibrarySources {
         answer: &'a Value,
     ) -> Reply<'a, Check> {
         Box::pin(async move {
-            tx.library_lock().await?;
+            tx.ensure_library_settings().await?;
             let mut view = self
                 .plan
                 .as_ref()
@@ -726,6 +724,14 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                     failures,
                     review,
                 } => {
+                    let Some((_, settings_version, _)) = view.chapters.as_ref() else {
+                        return Ok(Check::Dropped);
+                    };
+                    let settings_version = *settings_version;
+                    let guard = Some((settings_version, view.revision.1));
+                    let Some(binding) = f.binding.as_ref() else {
+                        return Ok(Check::Dropped);
+                    };
                     if review.is_empty() {
                         if edition(&chapter, answer, &*svc.memory).is_none() {
                             return Ok(Check::Invalid(
@@ -733,24 +739,75 @@ impl organizer::Sources<PgWrite> for LibrarySources {
                             ));
                         }
                         let draft = validated_chapter(answer);
-                        tx.library_review_candidate(
-                            &chapter.id,
-                            ticket,
-                            &svc.cipher.encrypt_json(&draft)?,
-                        )
-                        .await?;
+                        match tx
+                            .library_review_candidate_guarded(
+                                &chapter.id,
+                                ticket,
+                                &svc.cipher.encrypt_json(&draft)?,
+                                guard,
+                            )
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(CoreError::Conflict) => return Ok(Check::Dropped),
+                            Err(err) => return Err(err),
+                        }
                     } else {
                         match answer["supported"].as_bool() {
                             Some(true) => {}
                             Some(false) => {
                                 tx.library_rejected(&f, "review", at).await?;
-                                tx.library_reject_draft(&chapter.id, ticket).await?;
+                                match tx
+                                    .library_reject_draft_guarded(&chapter.id, ticket, guard)
+                                    .await
+                                {
+                                    Ok(true) => {}
+                                    Ok(false) | Err(CoreError::Conflict) => {
+                                        return Ok(Check::Dropped);
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                                if !tx.library_check_draft_settings().await?
+                                    || tx.library_job_revision().await? != view.revision
+                                    || !tx.library_compose_current(settings_version).await?
+                                    || core_store::domains::library::dependency_stamp(
+                                        &binding.keys,
+                                        &tx.library_dependency_versions(&binding.keys).await?,
+                                    ) != binding.versions
+                                    || !tx.library_sources_not_forgotten(&binding.keys).await?
+                                {
+                                    return Ok(Check::Dropped);
+                                }
                                 return Ok(Check::Applied);
                             }
                             None => return Ok(Check::Invalid("请将 supported 填写为布尔值")),
                         }
-                        tx.library_edition(&chapter, failures, ticket, Some(review), at)
-                            .await?;
+                        match tx
+                            .library_apply_edition(
+                                &chapter,
+                                failures,
+                                ticket,
+                                Some(review),
+                                at,
+                                guard,
+                            )
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) | Err(CoreError::Conflict) => return Ok(Check::Dropped),
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    if !tx.library_check_draft_settings().await?
+                        || tx.library_job_revision().await? != view.revision
+                        || !tx.library_compose_current(settings_version).await?
+                        || core_store::domains::library::dependency_stamp(
+                            &binding.keys,
+                            &tx.library_dependency_versions(&binding.keys).await?,
+                        ) != binding.versions
+                        || !tx.library_sources_not_forgotten(&binding.keys).await?
+                    {
+                        return Ok(Check::Dropped);
                     }
                 }
                 Work::Group { allowed, mut group } => {

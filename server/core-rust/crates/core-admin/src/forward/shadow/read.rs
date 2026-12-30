@@ -107,6 +107,7 @@ SELECT session_user = current_user
                  'guard_write',
                  'mark_first',
                  'session_metadata',
+                 'memory_source_hash',
                  'library_retire_matters',
                  'library_automatic_content'
                ))

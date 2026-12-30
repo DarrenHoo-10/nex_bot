@@ -9,7 +9,6 @@ impl PgWrite {
         group: &str,
         deleted: bool,
     ) -> Result<Vec<String>> {
-        self.lock_workflow().await?;
         let scope:Vec<(String,Vec<String>)>=rows!(self,"WITH RECURSIVE roots(id) AS (
             SELECT conversation_id FROM app.group_conversations WHERE wid=app.current_wid() AND group_id=$1
             UNION SELECT t.conversation_id FROM app.group_task_origins o JOIN app.tasks t
@@ -80,7 +79,6 @@ impl PgWrite {
     }
 
     pub(super) async fn finish_group_projection(&mut self, runtime: &str) -> Result<bool> {
-        self.lock_workflow().await?;
         let row: Option<(String, bool, bool)> = get!(
             self,
             "SELECT r.conversation_id,c.status='deleted',

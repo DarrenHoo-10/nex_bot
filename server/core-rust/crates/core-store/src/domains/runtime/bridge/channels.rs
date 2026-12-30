@@ -43,7 +43,6 @@ impl Hooks<PgWrite, PgRead> for Workspace {
     }
     fn connector<'a>(&'a self, tx: &'a mut PgWrite, change: Connector<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let rows = match change {
                 Connector::ValidateBot(bot)=>return self.check_receiver(tx,bot).await,
                 Connector::Create{id,brand,bot}=>{
@@ -162,7 +161,6 @@ impl Hooks<PgWrite, PgRead> for Workspace {
         action: &'a Value,
     ) -> Pending<'a, Value> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             match tx.feishu_authorize_tool(task, false, false, None).await {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(CoreError::Forbidden) => {
@@ -271,7 +269,6 @@ impl Hooks<PgWrite, PgRead> for Workspace {
             {
                 return Err(CoreError::Forbidden);
             }
-            tx.lock_workflow().await?;
             self.check_receiver(tx, bot).await?;
             let key = format!(
                 "stock-report:{}",

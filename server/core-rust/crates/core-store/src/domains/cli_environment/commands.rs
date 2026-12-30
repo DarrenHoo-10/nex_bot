@@ -56,7 +56,6 @@ impl PgWrite {
             return Err(CoreError::Forbidden);
         }
         if let Some(check) = req.write_check() {
-            self.lock_workflow().await?;
             check()?;
             self.check_before_commit(check.clone());
         }

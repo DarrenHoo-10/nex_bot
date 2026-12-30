@@ -316,7 +316,14 @@ async fn run_receipts_recovery_and_job_exception() {
         }
         assert_eq!(hooks.starts.load(Ordering::Relaxed), 4);
         let mut tx = store.write(&ctx, &f).await.expect("write");
-        assert_eq!(tx.todo_lifecycle_revision("b").await.expect("revision"), 11);
+        let counters: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.todo_lifecycle_revisions WHERE wid=$1 AND bot_id='b'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(counters, 0);
         let mut tool = Tool {
             id: "save",
             name: "todo.save",
@@ -353,6 +360,385 @@ async fn run_receipts_recovery_and_job_exception() {
             )
         }
         tx.commit().await.expect("saved");
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn concurrent_start_retries_with_same_client_id_are_idempotent_and_validate_payload() {
+    use core_domain::domains::todos::{conflict, invalid};
+    use core_store::postgres::PgStore;
+    use std::sync::Mutex;
+
+    struct SimpleHooks {
+        task_ids: Vec<String>,
+        next: AtomicUsize,
+    }
+
+    impl Hooks<PgWrite> for SimpleHooks {
+        fn start<'a>(&'a self, tx: &'a mut PgWrite, r: Run<'a>) -> Pending<'a, String> {
+            Box::pin(async move {
+                let idx = self.next.fetch_add(1, Ordering::SeqCst);
+                let task = self.task_ids[idx % self.task_ids.len()].clone();
+                tx.audit_run(
+                    "todo.start_probe",
+                    "todo",
+                    &task,
+                    json!({"client": r.client_key}),
+                )
+                .await?;
+                Ok(task)
+            })
+        }
+        fn stop<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'static str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn authorize<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn sources<'a>(&'a self, _: &'a mut PgWrite, _: &'a Tool<'a>) -> Pending<'a, Sources> {
+            Box::pin(async { Ok(Sources::default()) })
+        }
+        fn channel<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+        ) -> Pending<'a, Option<(Value, String)>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn propagate<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: Option<&'a Tool<'a>>,
+            _: &'a [String],
+        ) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn audit<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct MidStartRace {
+        store: PgStore,
+        ctx: WorkspaceContext,
+        fence: WriteFence,
+        loser_task: String,
+        winner_task: String,
+        winner_payload: Value,
+        winner_result: Mutex<Option<Value>>,
+    }
+
+    impl Hooks<PgWrite> for MidStartRace {
+        fn start<'a>(&'a self, tx: &'a mut PgWrite, r: Run<'a>) -> Pending<'a, String> {
+            Box::pin(async move {
+                tx.audit_run(
+                    "todo.start_probe",
+                    "todo",
+                    &self.loser_task,
+                    json!({"client": r.client_key}),
+                )
+                .await?;
+                let winner_hooks = SimpleHooks {
+                    task_ids: vec![self.winner_task.clone()],
+                    next: AtomicUsize::new(0),
+                };
+                let mut tx2 = self.store.write(&self.ctx, &self.fence).await?;
+                let view = tx2
+                    .act_todo(&winner_hooks, &self.winner_payload, TODAY)
+                    .await?;
+                tx2.commit().await?;
+                *self.winner_result.lock().unwrap() = Some(view);
+                Ok(self.loser_task.clone())
+            })
+        }
+        fn stop<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'static str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn authorize<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: Option<&'a str>,
+        ) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn sources<'a>(&'a self, _: &'a mut PgWrite, _: &'a Tool<'a>) -> Pending<'a, Sources> {
+            Box::pin(async { Ok(Sources::default()) })
+        }
+        fn channel<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+        ) -> Pending<'a, Option<(Value, String)>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn propagate<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: Option<&'a Tool<'a>>,
+            _: &'a [String],
+        ) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn audit<'a>(&'a self, _: &'a mut PgWrite, _: &'a str, _: &'a str) -> Pending<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn scenario(db: core_store::postgres::fixture::Database) {
+        let store = db.store().await;
+        let auth = Arc::new(Auth(db.wid));
+        let request = |route: &str, body: &Value| {
+            Request::post(format!("/api/todos/{route}"))
+                .header("authorization", "owner")
+                .body(Body::from(body.to_string()))
+                .expect("request")
+        };
+        let ctx = auth
+            .authorize(
+                RouteId("/api/todos/action"),
+                &request("action", &json!({})).into_parts().0,
+                &call(),
+            )
+            .await
+            .expect("owner");
+        let f = ctx.claim(&store, &call()).await.expect("claim");
+        db.seed(&store, &ctx, &f, SEED).await;
+        db.seed(&store, &ctx, &f, TASKS).await;
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at)
+             VALUES
+               (app.current_wid(),'task_http_1','b','local-owner','c','queued',1,20),
+               (app.current_wid(),'task_http_2','b','local-owner','c','queued',1,20),
+               (app.current_wid(),'task_http_3','b','local-owner','c','queued',1,20),
+               (app.current_wid(),'task_http_4','b','local-owner','c','queued',1,20),
+               (app.current_wid(),'task_mid_win','b','local-owner','c','queued',1,20),
+               (app.current_wid(),'task_mid_lose','b','local-owner','c','queued',1,20),
+               (app.current_wid(),'task_fb_win','b','local-owner','c','queued',1,20),
+               (app.current_wid(),'task_fb_lose','b','local-owner','c','queued',1,20),
+               (app.current_wid(),'task_other_win','b','local-owner','c','queued',1,20),
+               (app.current_wid(),'task_other_lose','b','local-owner','c','queued',1,20);",
+        )
+        .await;
+
+        let http_hooks = SimpleHooks {
+            task_ids: vec![
+                "task_http_1".into(),
+                "task_http_2".into(),
+                "task_http_3".into(),
+                "task_http_4".into(),
+            ],
+            next: AtomicUsize::new(0),
+        };
+        let state = AppState::new(
+            CancellationToken::new(),
+            Config {
+                core_id: "test".into(),
+                now: SystemTime::now,
+            },
+            store.clone(),
+            auth,
+        )
+        .with_service(Services(Box::new(http_hooks)));
+        let app = router(state);
+        let send = async |route: &str, data: &Value| {
+            let response = app
+                .clone()
+                .oneshot(request(route, data))
+                .await
+                .expect("response");
+            let code = response.status().as_u16();
+            let body: Value = serde_json::from_slice(
+                &to_bytes(response.into_body(), 8192).await.expect("bounded"),
+            )
+            .expect("json");
+            (code, body)
+        };
+
+        // 1. Concurrent HTTP POST /api/todos/action (action="start") with same clientId + payload.
+        let save_http = json!({"id":"t_http","version":0,"title":"并发启动","owner":"b","date":null,"priority":"高","steps":[]});
+        assert_eq!(send("save", &save_http).await.0, 200);
+        let start_http =
+            json!({"id":"t_http","version":1,"action":"start","clientId":"cli-http-same"});
+        let (first, second) =
+            tokio::join!(send("action", &start_http), send("action", &start_http));
+        assert_eq!(first.0, 200, "{}", first.1);
+        assert_eq!(second.0, 200, "{}", second.1);
+        assert_eq!(first.1, second.1);
+        assert_eq!(first.1["status"], "running");
+        assert_eq!(first.1["version"], 2);
+        let probes: Vec<String> = sqlx::query_scalar(
+            "SELECT entity_id FROM app.audit_records WHERE wid=$1 AND action='todo.start_probe' AND entity_id IN ('task_http_1','task_http_2','task_http_3','task_http_4')",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("single committed probe");
+        assert_eq!(probes.len(), 1);
+        assert_eq!(first.1["taskId"], probes[0]);
+
+        let save_hooks = SimpleHooks {
+            task_ids: vec![],
+            next: AtomicUsize::new(0),
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("seed todos");
+        for id in ["t_mid_ok", "t_mid_fb", "t_other_a", "t_other_b"] {
+            tx.save_todo(
+                &save_hooks,
+                &json!({"id":id,"version":0,"title":id,"owner":"b","date":null,"priority":"普通","steps":[]}),
+                TODAY,
+            )
+            .await
+            .expect("save");
+        }
+        tx.commit().await.expect("commit todos");
+
+        // 2. Deterministic mid-start race with identical payload: loser rolls back tentative
+        //    writes and returns the exact same result as winner.
+        let same_payload =
+            json!({"id":"t_mid_ok","version":1,"action":"start","clientId":"cli-mid-ok"});
+        let race_ok = MidStartRace {
+            store: store.clone(),
+            ctx: ctx.clone(),
+            fence: f.clone(),
+            loser_task: "task_mid_lose".into(),
+            winner_task: "task_mid_win".into(),
+            winner_payload: same_payload.clone(),
+            winner_result: Mutex::new(None),
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("loser ok tx");
+        let replayed = tx
+            .act_todo(&race_ok, &same_payload, TODAY)
+            .await
+            .expect("idempotent replay");
+        tx.commit().await.expect("commit replay");
+        let winner_view = race_ok
+            .winner_result
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("winner");
+        assert_eq!(replayed, winner_view);
+        assert_eq!(replayed["taskId"], "task_mid_win");
+        let mid_probes: Vec<String> = sqlx::query_scalar(
+            "SELECT entity_id FROM app.audit_records WHERE wid=$1 AND action='todo.start_probe' AND entity_id IN ('task_mid_win','task_mid_lose')",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("mid probes");
+        assert_eq!(mid_probes, vec!["task_mid_win".to_owned()]);
+
+        // 3. Deterministic mid-start race with same clientId + mismatched feedback payload:
+        //    loser rolls back tentative writes and returns "执行请求已变化".
+        let race_fb = MidStartRace {
+            store: store.clone(),
+            ctx: ctx.clone(),
+            fence: f.clone(),
+            loser_task: "task_fb_lose".into(),
+            winner_task: "task_fb_win".into(),
+            winner_payload: json!({"id":"t_mid_fb","version":1,"action":"start","clientId":"cli-mid-fb","feedback":"first"}),
+            winner_result: Mutex::new(None),
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("loser fb tx");
+        let fb_err = tx
+            .act_todo(
+                &race_fb,
+                &json!({"id":"t_mid_fb","version":1,"action":"start","clientId":"cli-mid-fb","feedback":"second"}),
+                TODAY,
+            )
+            .await;
+        assert_eq!(fb_err, Err(conflict("执行请求已变化")));
+        drop(tx);
+        let fb_probes: Vec<String> = sqlx::query_scalar(
+            "SELECT entity_id FROM app.audit_records WHERE wid=$1 AND action='todo.start_probe' AND entity_id IN ('task_fb_win','task_fb_lose')",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("fb probes");
+        assert_eq!(fb_probes, vec!["task_fb_win".to_owned()]);
+
+        // 4. Deterministic mid-start race with same clientId + different todoId:
+        //    PK collision on todo_runs rolls back the second todo update + tentative writes
+        //    and returns "执行请求已变化".
+        let race_other = MidStartRace {
+            store: store.clone(),
+            ctx: ctx.clone(),
+            fence: f.clone(),
+            loser_task: "task_other_lose".into(),
+            winner_task: "task_other_win".into(),
+            winner_payload: json!({"id":"t_other_a","version":1,"action":"start","clientId":"cli-mid-other"}),
+            winner_result: Mutex::new(None),
+        };
+        let mut tx = store.write(&ctx, &f).await.expect("loser other tx");
+        let other_err = tx
+            .act_todo(
+                &race_other,
+                &json!({"id":"t_other_b","version":1,"action":"start","clientId":"cli-mid-other"}),
+                TODAY,
+            )
+            .await;
+        assert_eq!(other_err, Err(conflict("执行请求已变化")));
+        drop(tx);
+        let todo_b: (String, i64, Option<String>) = sqlx::query_as(
+            "SELECT status, version, task_id FROM app.todos WHERE wid=$1 AND id='t_other_b'",
+        )
+        .bind(db.wid)
+        .fetch_one(&db.admin)
+        .await
+        .expect("todo_b rolled back");
+        assert_eq!(todo_b, ("todo".into(), 1, None));
+        let other_probes: Vec<String> = sqlx::query_scalar(
+            "SELECT entity_id FROM app.audit_records WHERE wid=$1 AND action='todo.start_probe' AND entity_id IN ('task_other_win','task_other_lose')",
+        )
+        .bind(db.wid)
+        .fetch_all(&db.admin)
+        .await
+        .expect("other probes");
+        assert_eq!(other_probes, vec!["task_other_win".to_owned()]);
+
+        // 5. Concurrent todo_tool with same call_id replays on matching hash and rejects mismatch.
+        let run_tool = async |hash: &'static str| {
+            let tool = Tool {
+                id: "save",
+                name: "todo.save",
+                hash,
+                bot: Some("b"),
+                task: Some("t"),
+                conversation: Some("c"),
+            };
+            let hooks = SimpleHooks {
+                task_ids: vec![],
+                next: AtomicUsize::new(0),
+            };
+            let mut tx = store.write(&ctx, &f).await?;
+            let out = tx
+                .todo_tool(&hooks, &tool, &json!({"title":"并发工具待办"}), TODAY)
+                .await?;
+            tx.commit().await?;
+            Ok::<Value, CoreError>(out)
+        };
+        let (a, b) = tokio::join!(run_tool("same-hash"), run_tool("same-hash"));
+        let a = a.expect("tool a");
+        let b = b.expect("tool b");
+        assert_eq!(a, b);
+        assert_eq!(a["item"]["id"], "tool:save");
+        assert_eq!(
+            run_tool("other-hash").await,
+            Err(invalid("待办调用身份冲突"))
+        );
     }
     isolated(scenario).await;
 }

@@ -59,7 +59,7 @@ impl PgWrite {
 }
 
 impl<M: Send> PgTx<M> {
-    /// On the write side lock_workflow must already be held. The read phase
+    /// Recheck the selected work on the write side. The read phase
     /// is advisory and may never be used on its own to release source text.
     pub async fn library_attempt(
         &mut self,
@@ -126,6 +126,7 @@ impl<M: Send> PgTx<M> {
                 &bind.keys,
                 &self.library_dependency_versions(&bind.keys).await?,
             ) != bind.versions
+            || !self.library_sources_not_forgotten(&bind.keys).await?
         {
             return Ok(None);
         }
@@ -169,8 +170,32 @@ impl PgWrite {
         ticket: Uuid,
         ciphertext: &str,
     ) -> Result<()> {
-        let n=sqlx::query("UPDATE app.library_drafts SET review_cipher=$4,inflight='{}',next_at=0 WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL AND review_cipher=''")
-          .bind(self.context().wid()).bind(chapter).bind(ticket).bind(ciphertext).execute(self.connection()).await.map_err(db_error)?;
+        self.library_review_candidate_guarded(chapter, ticket, ciphertext, None)
+            .await
+    }
+    pub async fn library_review_candidate_guarded(
+        &mut self,
+        chapter: &str,
+        ticket: Uuid,
+        ciphertext: &str,
+        guard: Option<(i64, i64)>,
+    ) -> Result<()> {
+        let n = sqlx::query(
+            "UPDATE app.library_drafts
+             SET review_cipher=$4,inflight='{}',next_at=0,
+                 settings_version=coalesce($5,settings_version),
+                 check_privacy_epoch=coalesce($6,check_privacy_epoch)
+             WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL AND review_cipher=''",
+        )
+        .bind(self.context().wid())
+        .bind(chapter)
+        .bind(ticket)
+        .bind(ciphertext)
+        .bind(guard.map(|g| g.0))
+        .bind(guard.map(|g| g.1))
+        .execute(self.connection())
+        .await
+        .map_err(draft_guard_error)?;
         if n.rows_affected() != 1 {
             return Err(CoreError::Conflict);
         }

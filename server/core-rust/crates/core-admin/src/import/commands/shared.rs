@@ -297,6 +297,7 @@ pub(crate) async fn verify_shared_controller_role(
               AND has_schema_privilege(r.oid, 'app', 'USAGE')
               AND has_schema_privilege(r.oid, 'control', 'USAGE')
               AND has_function_privilege(r.oid, 'pg_catalog.pg_control_system()', 'EXECUTE')
+              AND NOT has_function_privilege(r.oid, 'app.memory_source_hash(text)', 'EXECUTE')
               AND NOT EXISTS (
                 SELECT 1 FROM objects o
                 WHERE o.relkind IN ('r','p','v','f','m') AND (
@@ -335,7 +336,7 @@ pub(crate) async fn verify_shared_controller_role(
     if !ok {
         return Err(Error::Database);
     }
-    Ok(())
+    super::database::verify_memory_schema(conn).await
 }
 
 /// Verifies that `app_wid` has ZERO rows across every `app.*` table plus
@@ -771,6 +772,11 @@ pub(crate) async fn verify_shared_import_role_from_controller(
             SELECT 1 FROM actor a
             WHERE (NOT $4 OR has_database_privilege(a.oid, current_database(), 'TEMP'))
               AND has_table_privilege(a.oid, 'control.bot_table_policy', 'SELECT')
+              AND has_function_privilege(a.oid, 'app.memory_source_hash(text)', 'EXECUTE')
+              AND NOT EXISTS (
+                SELECT FROM pg_catalog.pg_partition_tree('app.assistant_memory_refs')
+                WHERE has_any_column_privilege(a.oid, relid, 'INSERT')
+              )
               AND (
                 pg_catalog.to_regprocedure('app.session_metadata(text,jsonb)') IS NULL
                 OR has_function_privilege(a.oid, 'app.session_metadata(text,jsonb)', 'EXECUTE')
@@ -1321,6 +1327,13 @@ pub(crate) async fn activate_shared_primary(
                 JOIN pg_catalog.pg_roles r ON r.oid = sp.role_oid AND r.rolname = sp.login
                 JOIN control.workspace w ON w.wid = sp.wid
                 WHERE sp.login::text = $1
+                  AND has_function_privilege(r.oid, 'app.memory_source_hash(text)', 'EXECUTE')
+                  AND has_table_privilege(r.oid, 'app.assistant_memory_refs', 'SELECT')
+                  AND NOT EXISTS (
+                    SELECT FROM pg_catalog.pg_partition_tree('app.assistant_memory_refs')
+                    WHERE has_any_column_privilege(r.oid, relid, 'INSERT,UPDATE')
+                       OR has_table_privilege(r.oid, relid, 'DELETE,TRUNCATE,TRIGGER')
+                  )
                   AND sp.wid = $2
                   AND sp.purpose = 'runtime'
                   AND w.status = 'active'

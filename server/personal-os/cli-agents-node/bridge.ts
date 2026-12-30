@@ -414,6 +414,18 @@ function terminalStatus(terminal: HcTerminal): unknown {
   return status && typeof status === "object" && "state" in status ? status.state : status;
 }
 
+/** Terminal states where a turn ended (successfully or on error) and the CLI is back at its idle prompt. */
+function isTerminalEnded(state: unknown): boolean {
+  return state === "done" || state === "error";
+}
+
+function isTerminalIdle(state: unknown): boolean {
+  return state === "idle" || isTerminalEnded(state);
+}
+
+/** Codex 0.180 keeps a resumed TUI live on a lock screen when another app holds the thread. */
+const CODEX_OPEN_ELSEWHERE_SCREEN = /this conversation is open in another app/i;
+
 function refusedBeforeTyping(error: unknown): error is HcError {
   return error instanceof HcError && (error.kind === "status_mismatch" ||
     (error.kind === "unavailable" && /nothing was typed/i.test(`${error.message} ${error.hint}`)));
@@ -2173,14 +2185,18 @@ export class CliAgentBridge {
     if (!this.isReadyToEmitRequests()) return;
     if (this.requestsRelinkedForLinkGen === this.linkGeneration) return;
     this.requestsRelinkedForLinkGen = this.linkGeneration;
-    // Core dropped its copies of open approvals with the old link
+    // Core deduplicates device requests by stable ID.
     for (const driver of this.drivers.values()) driver.relink?.();
     if (this.hooks && this.hooksRelinkedForLinkGen !== this.linkGeneration) {
       this.hooksRelinkedForLinkGen = this.linkGeneration;
       this.hooks.relink();
     }
     this.screens.relink();
-    this.codexQuestions.relink();
+    const generation = this.linkGeneration;
+    this.codexQuestions.relink(async ref => {
+      const file = this.discovery.transcriptFor(ref);
+      return !!file && await this.refreshCodexQuestions(ref, file) && this.linkGeneration === generation;
+    });
     this.recheckCodexTails();
   }
 
@@ -4074,9 +4090,22 @@ export class CliAgentBridge {
     this.observeCodexQuestions(diff);
   }
 
+  // An activity timestamp can stay unchanged while the last JSONL line is
+  // being flushed. Retry reads only, never the input that caused the change.
+  private async refreshCodexQuestions(ref: CliSessionRef, file: string): Promise<boolean> {
+    const epoch = this.scopeEpoch;
+    for (const delay of [0, 100, 500]) {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+      if (this.detached || epoch !== this.scopeEpoch || this.discovery.transcriptFor(ref) !== file) return false;
+      if (await this.codexQuestions.check(ref, file)) return true;
+    }
+    if (epoch === this.scopeEpoch) this.codexQuestionReads.delete(ref);
+    return false;
+  }
+
   /** Reads the end of a Codex session file again when the session changed, for questions waiting on the person. */
   private observeCodexQuestions(diff: SessionsDiff): void {
-    for (const ref of diff.removes) {
+    if (diff.ok) for (const ref of diff.removes) {
       this.codexQuestionReads.delete(ref);
       this.codexQuestions.drop(ref as CliSessionRef);
     }
@@ -4084,11 +4113,11 @@ export class CliAgentBridge {
     for (const row of diff.upserts) {
       if (row.engine !== "codex" || now - row.lastActivityAt > CODEX_QUESTION_MAX_AGE_MS) continue;
       const ref = cliRef(row.engine, row.nativeId);
-      if (this.codexQuestionReads.get(ref) === row.lastActivityAt) continue;
+      if (!diff.full && this.codexQuestionReads.get(ref) === row.lastActivityAt && !this.codexQuestions.hasPendingFor(ref)) continue;
       const file = this.discovery.transcriptFor(ref);
       if (!file) continue;
       this.codexQuestionReads.set(ref, row.lastActivityAt);
-      this.track(this.codexQuestions.check(ref, file));
+      this.track(this.refreshCodexQuestions(ref, file));
     }
   }
 
@@ -4147,6 +4176,10 @@ export class CliAgentBridge {
   }
 
   private reportCodexTurn(ref: CliSessionRef, reason: CliTurnReason, endedAt: number, error?: string, turnId?: string): void {
+    // Completion itself does not settle non-blocking questions. Re-read
+    // for an actual answer, cancellation or new turn even on a quiet session.
+    const file = this.discovery.transcriptFor(ref);
+    if (file) this.track(this.refreshCodexQuestions(ref, file));
     const key = JSON.stringify([ref, turnId ?? endedAt]);
     const pending = this.pendingCodexDaemonTurns.get(key);
     if (pending) {
@@ -4314,6 +4347,9 @@ export class CliAgentBridge {
         onReset: checkTail,
         onItems: (items) => {
           if (this.detached || this.scopeEpoch !== tailScopeEpoch || this.codexTails.get(ref) !== tailEntry) return;
+          if (items.some(item => item.kind === "user" || (item.kind === "turn" && item.phase === "started"))) {
+            this.track(this.refreshCodexQuestions(ref as CliSessionRef, file));
+          }
           for (const item of items) {
             // The notice precedes its native end marker. TurnTracker deduplicates
             // by native turnId (or endedAt when absent), even if split across batches.
@@ -8724,7 +8760,7 @@ export class CliAgentBridge {
       if (!idle) return { failed, frame: "", term, state: undefined, screen };
       const state = terminalStatus(term);
       if (state === "blocked" || parsePromptScreen(screen.text)) throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.blocked);
-      if (state !== "idle" && state !== "done") throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.changed);
+      if (!isTerminalIdle(state)) throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.changed);
       if (engine === "codex") {
         if (!screen.complete) throw new CodexInputBlocked("unstable");
         const composer = inspectCodexComposer(screen.text, term.cols, "idle", { cwd: term.cwd, nativeId });
@@ -8780,17 +8816,17 @@ export class CliAgentBridge {
     for (let attempt = 0; !native; attempt++) {
       let attempted = false;
       let checkedDone = false;
-      // hc has no "if done" predicate. Only relax "if idle" after a proven
+      // hc has no "if done"/"if error" predicate. Only relax "if idle" after a proven
       // rejection on the same completed turn. Keep draft and dialog protections.
       const acceptDone = rejectedDone && attempt === settleMs.length - 1 && engine === "codex" &&
-        first.state === "done" && first.term.pid != null && Number.isSafeInteger(first.term.turn) &&
+        isTerminalEnded(first.state) && first.term.pid != null && Number.isSafeInteger(first.term.turn) &&
         !this.streams.hasWriter(address) && await codexTurnClosed(file).catch(() => false);
       try {
         const params: HcSendParams = { terminal: address, text, if: "idle" };
         await hc.sendGuarded(params, { signal, giveUpMs, beforeSend: async () => {
           await delay(settleMs[attempt], undefined, { signal });
           const latest = await verify();
-          checkedDone = latest.state === "done";
+          checkedDone = isTerminalEnded(latest.state);
           if (acceptDone && checkedDone && !this.streams.hasWriter(address)) delete params.if;
           if (Date.now() + giveUpMs >= deadline) throw new OpFailure("busy", CLI_COMPACT_BUSY_HINTS.settling);
           attempted = true;
@@ -8831,7 +8867,7 @@ export class CliAgentBridge {
             const allow = (term: HcTerminal, screen: string) => {
               check(true);
               const state = terminalStatus(term);
-              return (state === "idle" || state === "done") && term.state === "live" && term.address === address &&
+              return isTerminalIdle(state) && term.state === "live" && term.address === address &&
                 terminalInstance(term) === instance && term.turn === first.term.turn && term.cols === first.term.cols &&
                 term.labels.nexbot === "1" && term.labels["nexbot.engine"] === engine &&
                 term.labels["nexbot.native"] === first.term.labels["nexbot.native"] &&
@@ -8920,7 +8956,7 @@ export class CliAgentBridge {
       const priorFile = prior && this.discovery.transcriptFor(args.ref);
       const refused = prior ?? refusedIn;
       const refusedFile = priorFile || (refused && this.discovery.transcriptFor(args.ref));
-      const acceptDone = afterMismatch && refused && terminalStatus(refused) === "done" && refused.pid != null &&
+      const acceptDone = afterMismatch && refused && isTerminalEnded(terminalStatus(refused)) && refused.pid != null &&
         Number.isSafeInteger(refused.turn) && refusedFile && await codexTurnClosed(refusedFile).catch(() => false);
       const check = () => {
         if (expired || Date.now() >= readyBy) throw notReady();
@@ -8939,13 +8975,16 @@ export class CliAgentBridge {
           const [terminal, screen] = await Promise.all([hc.get(address), hc.read(address, { lines: 0 })]);
           check();
           const { state, blocked } = inspectTerminal(terminal);
+          if (CODEX_OPEN_ELSEWHERE_SCREEN.test(screen.text)) {
+            throw new OpFailure("open_elsewhere", "该会话已在另一个 Codex 应用中打开，请先关闭后再操作");
+          }
           if (prior && (prior.turn !== terminal.turn || blocked || this.streams.hasWriter(address) ||
               !receipt?.unchangedSinceSubmit() || parsePromptScreen(screen.text))) throw notReady("unstable");
-          if (steer && (state === "idle" || state === "done" || (turn !== undefined && turn !== terminal.turn))) throw new OpFailure("turn_changed");
+          if (steer && (isTerminalIdle(state) || (turn !== undefined && turn !== terminal.turn))) throw new OpFailure("turn_changed");
           turn = terminal.turn;
           const target = nativeId ? { cwd: terminal.cwd, nativeId } : undefined;
           const composer = inspectCodexComposer(screen.text, terminal.cols, steer ? "working" : "idle", target);
-          const ready = steer ? state === "working" : state === "idle" || state === "done";
+          const ready = steer ? state === "working" : isTerminalIdle(state);
           // Ownership alone says nothing about drafts. Require two complete, stable
           // empty frames, including for an answer to a live asynchronous question.
           const dialog = blocked || !!parsePromptScreen(screen.text);
@@ -8963,7 +9002,10 @@ export class CliAgentBridge {
             if (steer && await activeCodexTurn(file).catch(() => { throw notReady("receipt"); }) !== expectedTurn) throw new OpFailure("turn_changed");
             if (checkQuestion && !(await this.codexQuestions.check(args.ref, file))) throw notReady("receipt");
             if ((steer || checkQuestion) && !receipt.unchangedSinceSubmit()) throw notReady("unstable");
-            if (acceptDone && state === "done" && terminal.turn === refused.turn) delete params.if;
+            if (isTerminalEnded(state) && (
+              (acceptDone && terminal.turn === refused.turn) ||
+              (checkQuestion && !steer && await codexTurnClosed(file).catch(() => false))
+            )) delete params.if;
             pastedIn = terminal;
             break;
           }
@@ -9000,7 +9042,7 @@ export class CliAgentBridge {
               terminal.labels["nexbot.codex-home"] !== original.labels["nexbot.codex-home"]) return pressed = false;
           const { state, blocked } = inspectTerminal(terminal);
           checkQuestion?.();
-          const ready = steer ? state === "working" : (state === "idle" || state === "done") &&
+          const ready = steer ? state === "working" : isTerminalIdle(state) &&
             !this.streams.hasWriter(address) && !parsePromptScreen(screen) && handle.unchangedSinceSubmit();
           pressed = ready && !blocked && terminal.turn === original.turn &&
             codexComposerContainsDraft(screen, terminal.cols, args.text, steer ? "working" : "idle", nativeId ? { cwd: terminal.cwd, nativeId } : undefined) && handle.unchangedAtEof();
@@ -9149,13 +9191,16 @@ export class CliAgentBridge {
         // respect the same dialog, selection and input protections as a steer.
         const screen = await hc.read(address, { lines: 0 });
         if (!screen.complete) throw new CodexInputBlocked("unstable");
+        if (CODEX_OPEN_ELSEWHERE_SCREEN.test(screen.text)) {
+          throw new OpFailure("open_elsewhere", "该会话已在另一个 Codex 应用中打开，请先关闭后再操作");
+        }
         if (parsePromptScreen(screen.text)) throw new CodexInputBlocked("dialog");
         const composer = inspectCodexComposer(screen.text, current.cols, "idle", { cwd: current.cwd, nativeId: row.nativeId });
         if (composer.frame === null) throw new CodexInputBlocked(composer.reason);
         if (current.turn !== terminal.turn) throw new OpFailure("turn_changed");
         const state = terminalStatus(current);
         if (state === "blocked") throw new CodexInputBlocked("dialog");
-        if (state !== "idle" && state !== "done") throw new OpFailure("turn_changed");
+        if (!isTerminalIdle(state)) throw new OpFailure("turn_changed");
         // A terminal answer or cancellation may have landed during the screen read.
         const rollout = this.discovery.transcriptFor(args.ref);
         if (!rollout || !(await this.codexQuestions.check(args.ref, rollout))) throw new CodexInputBlocked("receipt");
@@ -9613,7 +9658,7 @@ export class CliAgentBridge {
     const file = this.discovery.transcriptFor(ref);
     const terminal = file ? await hc.get(address).catch(() => null) : null;
     const state = terminal && terminalStatus(terminal);
-    return (state === "idle" || state === "done") && await codexTurnClosed(file!).catch(() => false);
+    return isTerminalIdle(state) && await codexTurnClosed(file!).catch(() => false);
   }
 
   /** Codex can take several seconds to pick a message up from its own queue. Until then there is no turn to stop, and
@@ -9658,7 +9703,7 @@ export class CliAgentBridge {
       for (;;) {
         const current = await hc.get(address).catch(() => null);
         const state = current ? terminalStatus(current) : undefined;
-        if (!current || state === "idle" || state === "done" || Date.now() >= settleDeadline) break;
+        if (!current || isTerminalIdle(state) || Date.now() >= settleDeadline) break;
         await sleep(Math.min(50, Math.max(1, settleDeadline - Date.now())));
       }
       // Until the list says idle, a message sent right after Stop is parked in the queue instead of going out.
@@ -9763,6 +9808,12 @@ export class CliAgentBridge {
   /** Sends the answer to a Codex question the way the Codex app does: as the person's next message, into the running
    * turn when there is one. Dismissing the card sends nothing. */
   private async answerCodexQuestion(args: CliOpArgs["answer"], deadline: number): Promise<{ outcome: string }> {
+    // Core retains cards across restarts. An initial scan may still be
+    // reading (or waiting for a complete line). not_found retires the card
+    // permanently, so use it only for a known closure.
+    if (!this.codexQuestions.owns(args.id) && !this.codexQuestions.wasHandled(args.id)) {
+      throw new CodexInputBlocked("receipt");
+    }
     let reply: { ref: CliSessionRef; text: string } | null;
     try {
       reply = this.codexQuestions.reply(args.id, args.decision, args.answers);

@@ -37,7 +37,6 @@ impl PgWrite {
         chat: Option<&Services>,
         erasers: Option<&Erasers>,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(owner)?;
         let (raw,status):(Option<String>,String)=sqlx::query_as(
             "SELECT CASE WHEN f.status<>'cleaning' OR p.phase IN ('verify','chat') THEN f.plan_json END,f.status
@@ -86,7 +85,9 @@ impl PgWrite {
         let created = exec!(
             self,
             "INSERT INTO app.memory_erasure_progress(wid,rule_id,phase,updated_at)
-            VALUES(app.current_wid(),$1,'conversations',$2) ON CONFLICT DO NOTHING",
+            SELECT wid,id,'conversations',$2 FROM app.memory_forget_rules
+            WHERE wid=app.current_wid() AND id=$1 AND status<>'completed'
+            ON CONFLICT DO NOTHING",
             key,
             now()
         );
@@ -108,11 +109,17 @@ impl PgWrite {
                  FROM app.memory_forget_rules WHERE id=$1",key){
                 self.bind_forget_chat(key,chat,Some(hooks)).await?;
             }
-            exec!(
+            // A concurrent finish can remove its progress row before our
+            // INSERT sees the conflict. Never reopen a completed generation.
+            if exec!(
                 self,
-                "UPDATE app.memory_forget_rules SET status='cleaning' WHERE id=$1",
+                "UPDATE app.memory_forget_rules SET status='cleaning'
+                 WHERE id=$1 AND status IN ('pending','cleaning')",
                 key
-            );
+            ) != 1
+            {
+                return Err(CoreError::Busy);
+            }
         }
         let (phase, cursor, pages, rescans, reduction): (String, String, i64, i32, i32) =
             sqlx::query_as(
@@ -121,9 +128,10 @@ impl PgWrite {
              FROM app.memory_erasure_progress WHERE rule_id=$1",
             )
             .bind(key)
-            .fetch_one(self.connection())
+            .fetch_optional(self.connection())
             .await
-            .map_err(db_error)?;
+            .map_err(db_error)?
+            .ok_or(CoreError::Busy)?;
         let mut p = Progress {
             phase,
             cursor,
@@ -297,20 +305,24 @@ impl PgWrite {
         if !moved {
             return Err(CoreError::Busy);
         }
+        let previous_pages = p.pages;
         p.pages += 1;
-        exec!(
+        let advanced = exec!(
             self,
             "UPDATE app.memory_erasure_progress SET phase=$2,cursor_key=$3,pages=$4,
             processed=processed+$5,updated_at=$6,rescan_count=$7,
             reduction=CASE WHEN successes>=3 AND reduction=$8 THEN greatest(0,$8-1) ELSE $8 END,
-            successes=CASE WHEN reduction<>$8 OR successes>=3 THEN 0 ELSE successes+1 END WHERE rule_id=$1",
+            successes=CASE WHEN reduction<>$8 OR successes>=3 THEN 0 ELSE successes+1 END WHERE rule_id=$1 AND pages=$9",
             key,
             &p.phase,
             &p.cursor,
             p.pages,
             p.rows,
-            now(),p.rescans,reduction.min(6)
+            now(),p.rescans,reduction.min(6),previous_pages
         );
+        if advanced != 1 {
+            return Err(CoreError::Busy);
+        }
         exec!(
             self,
             "DELETE FROM app.memory_forget_retry WHERE rule_id=$1",
@@ -416,7 +428,7 @@ impl PgWrite {
             return p.rewind("routine");
         }
         // Mirror histories are sealed during all later phases. Every other
-        // source must still satisfy the exact page predicate under the lock.
+        // source must still satisfy its page predicate before the final CAS.
         if !plan.bots.is_empty()
             && val!(
                 self,
@@ -446,17 +458,24 @@ impl PgWrite {
             "DELETE FROM app.memory_forget_retry WHERE rule_id=$1",
             key
         );
-        exec!(
+        // Finishing and advancing a page compete on the same token. A
+        // losing transaction must roll back its changes and inspect anew.
+        if exec!(
             self,
-            "DELETE FROM app.memory_erasure_progress WHERE rule_id=$1",
-            key
-        );
-        exec!(
-            self,
-            "UPDATE app.memory_forget_rules SET status='completed',completed_at=$2 WHERE id=$1",
+            "DELETE FROM app.memory_erasure_progress WHERE rule_id=$1 AND pages=$2",
             key,
-            now()
-        );
+            p.pages
+        ) != 1
+            || exec!(
+                self,
+                "UPDATE app.memory_forget_rules SET status='completed',completed_at=$2
+             WHERE id=$1 AND status='cleaning'",
+                key,
+                now()
+            ) != 1
+        {
+            return Err(CoreError::Busy);
+        }
         Ok(true)
     }
 }

@@ -71,7 +71,7 @@ impl sealed::Sealed for EmbeddingResult<'_> {}
 impl Registration for EmbeddingResult<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.library_lock().await?;
+        tx.ensure_library_settings().await?;
         let t = self.ticket;
         let key = t.batch_key();
         let receipt = format!("library.index:{key}");

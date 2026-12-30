@@ -69,7 +69,6 @@ async fn job_questions_keep_the_todo_running_on_initial_and_followup_rounds() {
         for task in ["first","later","normal"] {
             for _ in 0..2 {
                 let mut tx = store.write(&ctx,&fence).await.unwrap();
-                tx.lock_workflow().await.unwrap();
                 ports.ended(&mut tx,task,"succeeded").await.unwrap();
                 tx.commit().await.unwrap();
             }
@@ -167,7 +166,6 @@ async fn stock_bot_routes_require_the_current_delegation_without_a_native_projec
         assert_eq!(access.finance_bot.as_deref(), Some("finance"));
         access.check(Action::Skills, "GET", None).unwrap();
         let mut tx = store.write(&post, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let access = ports
             .authorize(&mut tx, Action::Model, Some("finance"))
             .await

@@ -184,7 +184,6 @@ impl PgWrite {
         suffix: &str,
         retry: Option<Uuid>,
     ) -> Result<Uuid> {
-        self.lock_workflow().await?;
         match (self.finance_pending(object).await?, retry) {
             (None, None) => (),
             (Some(p), Some(id)) if p.attempt == id && p.unknown && p.resume.is_none() => {
@@ -216,7 +215,6 @@ impl PgWrite {
         reason: &str,
         superseded: Option<(i64, ChannelOutcome)>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         if !matches!(reason, "cancelled" | "restarted" | "unsent" | "not_applied") {
             return Err(CoreError::Invalid);
         }
@@ -263,7 +261,6 @@ impl PgWrite {
     /// Reconcile a previous owner epoch only from a fresh observation of
     /// the exact app/version/target, never from a stale worker's response.
     pub async fn finance_observed_channel(&mut self, operation: &str, attempt: Uuid) -> Result<()> {
-        self.lock_workflow().await?;
         if !operation.starts_with("channel:")
             || run!(
                 self,

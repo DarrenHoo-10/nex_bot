@@ -105,7 +105,6 @@ pub(super) async fn prepare_image(
                     .await?;
                 call.check()?;
                 let mut tx = svc.store.write(&svc.job, &fence).await?;
-                tx.lock_workflow().await?;
                 let op = tx.operation(call_id).await?;
                 if op.version != version || op.hash != hash {
                     return Err(CoreError::Forbidden);
@@ -572,9 +571,6 @@ mod tests {
         fn retained<'a>(&'a self, tx: &'a mut PgWrite, r: &'a Record) -> Pending<'a, bool> {
             Box::pin(super::super::super::attachments::retained(tx, r))
         }
-        fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
-            Box::pin(tx.cli_bytes())
-        }
         fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, k: &'a str) -> Pending<'a, bool> {
             Box::pin(tx.cli_object(k))
         }
@@ -780,10 +776,10 @@ mod tests {
             )
             .await
             .unwrap();
-            tx.save_attachment(up, "sess-1", 0, None).await.unwrap();
-            tx.save_attachment(pdf_up, "sess-1", 0, None).await.unwrap();
-            tx.save_attachment(bad_pdf_up, "sess-1", 0, None).await.unwrap();
-            tx.save_attachment(unbound, "sess-1", 0, None).await.unwrap();
+            tx.save_attachment(up, "sess-1", None).await.unwrap();
+            tx.save_attachment(pdf_up, "sess-1", None).await.unwrap();
+            tx.save_attachment(bad_pdf_up, "sess-1", None).await.unwrap();
+            tx.save_attachment(unbound, "sess-1", None).await.unwrap();
             let mid = tx
                 .publish_chat(core_store::domains::conversations::Publication {
                     bot: "b1",
@@ -982,7 +978,7 @@ mod tests {
             let mem_id = mem_up.file.id.clone();
 
             let mut tx = store.write(&job, &fence).await.unwrap();
-            tx.save_attachment(mem_up, "memory:doc-priv", 0, None)
+            tx.save_attachment(mem_up, "memory:doc-priv", None)
                 .await
                 .unwrap();
             tx.commit().await.unwrap();

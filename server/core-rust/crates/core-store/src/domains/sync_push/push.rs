@@ -1,3 +1,4 @@
+use super::results::{PriorBindings, REVOKED, session_key};
 use crate::{
     ReadTx, WriteTx,
     events::{Effect, EffectKey},
@@ -103,7 +104,30 @@ impl PgWrite {
         Ok(true)
     }
     pub async fn unregister_push(&mut self, session: &str) -> Result<()> {
+        self.invalidate_push(session, false).await
+    }
+
+    pub async fn revoke_push(&mut self, session: &str) -> Result<()> {
+        self.invalidate_push(session, true).await
+    }
+
+    async fn invalidate_push(&mut self, session: &str, revoked: bool) -> Result<()> {
         let w = self.context().wid();
+        // Advance even for an empty session. If registration committed while
+        // this write waited, the following READ COMMITTED delete sees it.
+        sqlx::query(
+            "INSERT INTO app.capacity_revisions AS r(wid,budget,revision)
+                     VALUES($1,$2,$3) ON CONFLICT (wid,budget) DO UPDATE
+                     SET revision=CASE WHEN excluded.revision=$4 THEN $4 ELSE r.revision+1 END
+                     WHERE r.revision<>$4",
+        )
+        .bind(w)
+        .bind(session_key(session))
+        .bind(if revoked { REVOKED } else { 1_i64 })
+        .bind(REVOKED)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
         sqlx::query("DELETE FROM app.apns_devices WHERE wid=$1 AND session_id=$2")
             .bind(w)
             .bind(session)
@@ -112,6 +136,7 @@ impl PgWrite {
             .map_err(db_error)?;
         Ok(())
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn register_push(
         &mut self,
         session: &str,
@@ -119,6 +144,20 @@ impl PgWrite {
         r: &Registration,
         cipher: &WorkspaceCipher,
         version: Uuid,
+    ) -> Result<()> {
+        let prior = PriorBindings::read(self, session, c, r).await?;
+        self.apply_push(session, c, r, cipher, version, &prior)
+            .await
+    }
+
+    pub(super) async fn apply_push(
+        &mut self,
+        session: &str,
+        c: &Client,
+        r: &Registration,
+        cipher: &WorkspaceCipher,
+        version: Uuid,
+        prior: &PriorBindings,
     ) -> Result<()> {
         let w = self.context().wid();
         let digest = hash(&r.token);
@@ -128,23 +167,95 @@ impl PgWrite {
             .as_deref()
             .filter(|_| c.owner)
             .ok_or(CoreError::Forbidden)?;
-        sqlx::query("DELETE FROM app.apns_devices WHERE wid=$1 AND device_id=$2 AND bundle_id=$3 AND environment=$4 AND token_hash<>$5")
- .bind(w).bind(device).bind(&r.topic).bind(&r.environment).bind(&digest).execute(self.connection()).await.map_err(db_error)?;
-        if let Some(a) = &activity {
-            sqlx::query("UPDATE app.apns_devices SET activity_hash=NULL,activity_token=NULL WHERE wid=$1 AND activity_hash=$2 AND token_hash<>$3")
- .bind(w).bind(a).bind(&digest).execute(self.connection()).await.map_err(db_error)?;
+        prior.advance(self).await?;
+        if !prior.replaced.is_empty() {
+            let count = sqlx::query(
+                "DELETE FROM app.apns_devices WHERE wid=$1 AND device_id=$2
+                AND bundle_id=$3 AND environment=$4 AND token_hash<>$5 AND binding=ANY($6)",
+            )
+            .bind(w)
+            .bind(device)
+            .bind(&r.topic)
+            .bind(&r.environment)
+            .bind(&digest)
+            .bind(&prior.replaced)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+            if count != prior.replaced.len() as u64 {
+                return Err(CoreError::Conflict);
+            }
         }
-        sqlx::query("INSERT INTO app.apns_devices AS d(wid,token_hash,token_ciphertext,workspace_id,owner_user_id,session_id,device_id,platform,environment,bundle_id,cli_enabled,reply_bot_ids,created_at,updated_at,activity_token,activity_hash,activity_bot_enabled,activity_cli_enabled,alerts_enabled,reply_all_bots,muted_bot_ids,appearance,binding)
- VALUES($1,$2,$3,$4,$5,$6,$7,'ios',$8,$9,$10,$11,$12,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
- ON CONFLICT(wid,token_hash) DO UPDATE SET token_ciphertext=$3,session_id=$6,device_id=$7,environment=$8,bundle_id=$9,
- cli_enabled=$10,reply_bot_ids=$11,updated_at=greatest(d.updated_at+1,$12),activity_token=$13,activity_hash=$14,
- activity_bot_enabled=$15,activity_cli_enabled=$16,alerts_enabled=$17,reply_all_bots=$18,muted_bot_ids=$19,appearance=$20,binding=$21,activity_seq=0,activity_fingerprint='',
- last_error=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.last_error END,
- retry_after=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.retry_after ELSE 0 END")
- .bind(w).bind(digest).bind(cipher.encrypt(&r.token)?).bind(&c.workspace_id).bind(&c.user_id).bind(session).bind(device)
- .bind(&r.environment).bind(&r.topic).bind(r.cli).bind(&r.reply).bind(now_ms()).bind(r.activity.as_deref().map(|a|cipher.encrypt(a)).transpose()?)
- .bind(activity).bind(r.live_bot).bind(r.live_cli).bind(r.alerts).bind(r.all).bind(&r.muted).bind(&r.appearance).bind(version)
- .execute(self.connection()).await.map_err(db_error)?;
+        if !prior.detached.is_empty() {
+            let count = sqlx::query(
+                "UPDATE app.apns_devices SET activity_hash=NULL,activity_token=NULL
+                WHERE wid=$1 AND activity_hash=$2 AND token_hash<>$3 AND binding=ANY($4)",
+            )
+            .bind(w)
+            .bind(&activity)
+            .bind(&digest)
+            .bind(&prior.detached)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+            if count != prior.detached.len() as u64 {
+                return Err(CoreError::Conflict);
+            }
+        }
+        // Never fall back to INSERT for a missing prior token. The primary
+        // and device keys turn racing first registrations into conflicts.
+        let sql = if prior.token.is_some() {
+            "UPDATE app.apns_devices AS d SET token_ciphertext=$3,session_id=$6,device_id=$7,environment=$8,bundle_id=$9,
+             cli_enabled=$10,reply_bot_ids=$11,updated_at=greatest(d.updated_at+1,$12),activity_token=$13,activity_hash=$14,
+             activity_bot_enabled=$15,activity_cli_enabled=$16,alerts_enabled=$17,reply_all_bots=$18,muted_bot_ids=$19,appearance=$20,binding=$21,activity_seq=0,activity_fingerprint='',
+             last_error=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.last_error END,
+             retry_after=CASE WHEN d.session_id=$6 AND d.environment=$8 THEN d.retry_after ELSE 0 END
+             WHERE wid=$1 AND token_hash=$2 AND workspace_id=$4 AND owner_user_id=$5 AND binding=$22"
+        } else {
+            "INSERT INTO app.apns_devices(wid,token_hash,token_ciphertext,workspace_id,owner_user_id,session_id,device_id,platform,environment,bundle_id,cli_enabled,reply_bot_ids,created_at,updated_at,activity_token,activity_hash,activity_bot_enabled,activity_cli_enabled,alerts_enabled,reply_all_bots,muted_bot_ids,appearance,binding)
+             VALUES($1,$2,$3,$4,$5,$6,$7,'ios',$8,$9,$10,$11,$12,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)"
+        };
+        let mut query = sqlx::query(sql)
+            .bind(w)
+            .bind(digest)
+            .bind(cipher.encrypt(&r.token)?)
+            .bind(&c.workspace_id)
+            .bind(&c.user_id)
+            .bind(session)
+            .bind(device)
+            .bind(&r.environment)
+            .bind(&r.topic)
+            .bind(r.cli)
+            .bind(&r.reply)
+            .bind(now_ms())
+            .bind(
+                r.activity
+                    .as_deref()
+                    .map(|a| cipher.encrypt(a))
+                    .transpose()?,
+            )
+            .bind(activity)
+            .bind(r.live_bot)
+            .bind(r.live_cli)
+            .bind(r.alerts)
+            .bind(r.all)
+            .bind(&r.muted)
+            .bind(&r.appearance)
+            .bind(version);
+        if let Some(expected) = prior.token {
+            query = query.bind(expected);
+        }
+        if query
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?
+            .rows_affected()
+            != 1
+        {
+            return Err(CoreError::Conflict);
+        }
         Ok(())
     }
     pub async fn push_result(&mut self, p: &PushRef, status: u16) -> Result<()> {

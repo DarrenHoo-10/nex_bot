@@ -317,7 +317,6 @@ async fn five_minute_callback_tolerates_slow_g_without_blocking_workspace_writes
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(1), async {
                 let mut tx = db.other.write(&ctx, &fence).await.unwrap();
-                tx.lock_workflow().await.unwrap();
                 tx.queue_callback(core_domain::domains::connectors::RouteChange::Monitor(
                     "parallel", true,
                 ))

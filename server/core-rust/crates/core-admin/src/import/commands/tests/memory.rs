@@ -281,8 +281,26 @@ async fn installed_memory_cutover_verifies_interrupts_resumes_and_replays_only_t
         let (edge,system)=scopes(&db).await;
         let dir=Folder::new();
         let log=encrypted(&record());
-        let [pre,public,primary]=snapshot(&dir.0,db.cut,db.wid,edge,system,Some(&log),"completed");
+        let [pre,public,primary]=snapshot_with(&dir.0,db.cut,db.wid,edge,system,(Some(&log),"completed"),|legacy|{
+            legacy.execute_batch(r#"
+              INSERT INTO conversation_episodes VALUES
+                ('ep','bot','c','a','b',3,4,'摘要','','待办','[ ]',1,4,'unused','{ "key": 1 }');
+              INSERT INTO assistant_memories(id,bot_id,kind,title,content,refs_json,version,created_at,updated_at)
+                VALUES('kept-memory','bot','fact','title','text',
+                  '[{"id":"episode:ep","hash":"h","botId":"bot"},null,{"id":"episode:ep"}]',2,1,2);
+              INSERT INTO assistant_memory_versions VALUES
+                ('kept-memory',1,'history','[false,{"id":"episode:ep","hash":"old"}]',1),
+                ('derived',1,'discarded','[{"id":"withdrawn"}]',1);
+            "#).unwrap();
+        });
         let registry=Registry::production().unwrap();
+        let targets=registry.primary.all_targets().unwrap();
+        assert!(!targets.iter().any(|name|name.contains("assistant_memory_refs")));
+        // A trigger-owned projection needs neither direct reads nor writes
+        // from the import login, including after a partial batch.
+        let login:String=sqlx::query_scalar("SELECT quote_ident(session_user)").fetch_one(&db.import).await.unwrap();
+        db.admin.execute(format!("REVOKE SELECT ON app.assistant_memory_refs,
+            app.assistant_memory_refs_short,app.assistant_memory_refs_long FROM {login}").as_str()).await.unwrap();
         let connect=Installed{admin:db.admin.clone(),control,oid:system.1};
         db.admin.execute("UPDATE control.authority SET phase='HOLD',cut_epoch=0").await.unwrap();
         assert_eq!(execute(Action::Preflight,&pre,&registry,&connect,|_|true).await.unwrap(),json!(true));
@@ -320,6 +338,23 @@ async fn installed_memory_cutover_verifies_interrupts_resumes_and_replays_only_t
             AND NOT EXISTS(SELECT FROM app.message WHERE wid=$1 AND id='withdrawn' AND deleted_ms IS NULL)")
             .bind(db.wid).fetch_one(&db.admin).await.unwrap();
         assert!(clean);
+        let hashes:(String,String)=sqlx::query_as("SELECT
+            (SELECT content_hash FROM app.message WHERE wid=$1 AND id='withdrawn'),
+            (SELECT content_hash FROM app.conversation_episodes WHERE wid=$1 AND id='ep')")
+            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(hashes,(digest("[已遗忘]".as_bytes()),
+            digest("摘要\n\n待办\n[ ]\n{ \"key\": 1 }".as_bytes())));
+        let refs:Json=sqlx::query_scalar("SELECT jsonb_agg(jsonb_build_array(memory_id,history_version,
+            ord,ref_id,ref_hash,ref_bot_id) ORDER BY history_version NULLS FIRST,ord)
+            FROM app.assistant_memory_refs WHERE wid=$1")
+            .bind(db.wid).fetch_one(&db.admin).await.unwrap();
+        assert_eq!(refs,json!([
+            ["kept-memory",null,1,"episode:ep","h","bot"],
+            ["kept-memory",null,2,null,null,null],
+            ["kept-memory",null,3,"episode:ep",null,null],
+            ["kept-memory",1,1,null,null,null],
+            ["kept-memory",1,2,"episode:ep","old",null]
+        ]));
         let original=primary.paths(Action::Primary);
         assert_eq!(Some(contract::source_digest(&original).unwrap().0),primary.source_hash);
         // Exercise the final proof gate separately from manifest pinning.
@@ -340,6 +375,15 @@ async fn installed_memory_cutover_verifies_interrupts_resumes_and_replays_only_t
         assert!(execute(Action::Primary,&primary,&registry,&connect,|_|panic!()).await.unwrap()==proof);
         put(&primary.batch_root.join("primary").join(JOURNAL),b"changed");
         assert_eq!(execute(Action::Primary,&primary,&registry,&connect,|_|panic!()).await,Err(Error::Integrity));
+        // Simulate a faulty rebuild that preserved the number of rows.
+        let mut tx=db.admin.begin().await.unwrap();
+        tx.execute("SET LOCAL session_replication_role='replica'").await.unwrap();
+        let changed=sqlx::query("UPDATE app.assistant_memory_refs SET ref_hash='wrong'
+            WHERE wid=$1 AND memory_id='kept-memory' AND history_version=1 AND ord=2")
+            .bind(db.wid).execute(&mut *tx).await.unwrap();
+        assert_eq!(changed.rows_affected(),1);
+        tx.commit().await.unwrap();
+        assert_eq!(database::verify_memory_refs(&connect.control,db.wid).await,Err(Error::Integrity));
     }).await;
 }
 

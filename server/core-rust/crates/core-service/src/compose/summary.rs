@@ -159,7 +159,6 @@ impl Summary {
         let invoice = Uuid::new_v4().to_string();
 
         let mut tx = self.store.write(&self.job, &fence).await?;
-        tx.lock_workflow().await?;
         let (locked_bot, _) = tx.stock_owner(conversation).await?;
         if locked_bot != bot_id {
             return Err(CoreError::Conflict);
@@ -183,7 +182,6 @@ impl Summary {
         if let Err(err) = self.store.validate(&self.job, &fence).await {
             if err != CoreError::StaleFence
                 && let Ok(mut undo) = self.store.write(&self.job, &fence).await
-                && undo.lock_workflow().await.is_ok()
                 && undo.cancel_unsent_usage(&invoice).await.is_ok()
             {
                 let _ = undo.commit().await;
@@ -211,7 +209,6 @@ impl Summary {
         match outcome {
             SendOutcome::NotSent(err) => {
                 if let Ok(mut tx) = self.store.write(&self.job, &fence).await
-                    && tx.lock_workflow().await.is_ok()
                     && tx.cancel_unsent_usage(&invoice).await.is_ok()
                 {
                     let _ = tx.commit().await;
@@ -220,7 +217,6 @@ impl Summary {
             }
             SendOutcome::Failed(err) => {
                 let mut tx = self.store.write(&self.job, &fence).await?;
-                tx.lock_workflow().await?;
                 tx.finish_usage(
                     &invoice,
                     Receipt {
@@ -238,7 +234,6 @@ impl Summary {
             }
             SendOutcome::Unknown => {
                 if let Ok(mut tx) = self.store.write(&self.job, &fence).await
-                    && tx.lock_workflow().await.is_ok()
                     && tx
                         .finish_usage(
                             &invoice,
@@ -260,7 +255,6 @@ impl Summary {
             }
             SendOutcome::Invalid(usage) => {
                 let mut tx = self.store.write(&self.job, &fence).await?;
-                tx.lock_workflow().await?;
                 tx.finish_usage(
                     &invoice,
                     Receipt {
@@ -278,7 +272,6 @@ impl Summary {
             }
             SendOutcome::Succeeded(text, usage) => {
                 let mut tx = self.store.write(&self.job, &fence).await?;
-                tx.lock_workflow().await?;
                 tx.finish_usage(
                     &invoice,
                     Receipt {

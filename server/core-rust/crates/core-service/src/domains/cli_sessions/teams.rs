@@ -82,7 +82,6 @@ impl Hub {
             return Err(CoreError::Forbidden);
         }
         let hooks = self.0.teams.get().ok_or(CoreError::MissingService)?;
-        tx.lock_workflow().await?;
         tx.cli_connected(device, socket).await?;
         if !self
             .links()?
@@ -456,7 +455,6 @@ impl Hub {
         let hooks = self.0.teams.get().ok_or(CoreError::MissingService)?;
         let c = &self.0.cipher;
         let mut tx = self.0.store.write(ctx, fence).await?;
-        tx.lock_workflow().await?;
         let intent = tx.cli_team_intent(a, c).await?;
         let caller = if let Some(socket) = socket {
             let caller = string(&intent["receipt"], "caller")?;
@@ -521,6 +519,8 @@ impl Hub {
                 recheck()?;
                 tx.commit().await?;
                 self.emit(json!({"type":"requests","key":k,"requests":rows}));
+                self.overview_mark_requests_dirty();
+                self.sync_overview_best_effort(&self.0.job).await;
             }
             "wake" => {
                 let device = string(a, "deviceId")?;

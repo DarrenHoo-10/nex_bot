@@ -385,6 +385,8 @@ async fn shared_guards_allow_coexisting_account_and_reject_residue_shadow_edge_a
         let targets = shared::primary_targets(&registry).unwrap();
         {
             let mut conn = control_pool.acquire().await.unwrap();
+            admin.execute(format!("REVOKE SELECT ON app.assistant_memory_refs, app.assistant_memory_refs_short,
+                app.assistant_memory_refs_long FROM {import_b_role}").as_str()).await.unwrap();
             let info = verify_shared_import_role_from_controller(
                 &mut conn,
                 account_b_wid,
@@ -397,7 +399,14 @@ async fn shared_guards_allow_coexisting_account_and_reject_residue_shadow_edge_a
             assert_eq!(info.role, import_b_role);
             assert!(!info.retired);
 
+            admin.execute(format!("REVOKE EXECUTE ON FUNCTION app.memory_source_hash(text) FROM {import_b_role}").as_str()).await.unwrap();
+            assert_eq!(verify_shared_import_role_from_controller(
+                &mut conn, account_b_wid, &controller_role, &targets, true,
+            ).await, Err(Error::Database));
+            admin.execute(format!("GRANT EXECUTE ON FUNCTION app.memory_source_hash(text) TO {import_b_role}").as_str()).await.unwrap();
             for bad_grant in [
+                format!("GRANT INSERT ON app.assistant_memory_refs TO {import_b_role}"),
+                format!("GRANT INSERT(ref_id) ON app.assistant_memory_refs_long TO {import_b_role}"),
                 format!("GRANT UPDATE ON app.users TO {import_b_role}"),
                 format!("GRANT DELETE ON app.users TO {import_b_role}"),
                 format!("GRANT INSERT ON control.account_route TO {import_b_role}"),

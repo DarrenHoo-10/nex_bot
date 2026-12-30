@@ -87,7 +87,10 @@ pub(super) async fn run_requests_job(h: &Hub) -> Result<()> {
         Arc::new(Adapter::default()),
     )
     .with_service(h.clone());
-    let job = QUEUE_JOBS.iter().find(|j| j.name == "cli.requests").unwrap();
+    let job = QUEUE_JOBS
+        .iter()
+        .find(|j| j.name == "cli.requests")
+        .unwrap();
     let context = h.0.job.clone();
     let fence = context.claim(&h.0.store, &call()).await?;
     (job.run)(jobs::Run {
@@ -265,7 +268,7 @@ async fn prepare(db: &Database) -> (Hub, Arc<Adapter>, WorkspaceContext, Uuid) {
     h.links().unwrap().insert("d".into(), link(socket));
     db.seed(&h.0.store,&h.0.job,&f,&format!("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
         VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,'{socket}')")).await;
-    let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
+    let mut tx = h.write(&h.0.job, &call()).await.unwrap();
     tx.cli_link("d", socket).await.unwrap();
     tx.cli_directory(
         "d",
@@ -275,7 +278,7 @@ async fn prepare(db: &Database) -> (Hub, Arc<Adapter>, WorkspaceContext, Uuid) {
     .unwrap();
     tx.commit().await.unwrap();
     assert!(h.lookup(&device, KEY, socket).await.unwrap().is_none());
-    let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
+    let mut tx = h.write(&h.0.job, &call()).await.unwrap();
     let req = Operation {
         source: "start:pi",
         device: "d",
@@ -456,7 +459,7 @@ async fn nex_confirmation_is_bound_to_one_session_and_denial_is_durable() {
             assert!(visible.get("binding").is_none());
             let id = visible["id"].as_str().unwrap();
             let waiter = h.get_card(id).unwrap().unwrap();
-            let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
+            let mut tx = h.write(&h.0.job, &call()).await.unwrap();
             assert!(tx.cli_resolve(id, "d", "device").await.unwrap().is_none());
             assert!(
                 tx.cli_answer(&json!({"id":id,"decision":"allow"}), &h.0.cipher)
@@ -466,7 +469,7 @@ async fn nex_confirmation_is_bound_to_one_session_and_denial_is_durable() {
             tx.commit().await.unwrap();
             match stage {
                 0 | 1 => {
-                    let tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
+                    let tx = h.write(&h.0.job, &call()).await.unwrap();
                     h.commit_choice(tx, &waiter, stage == 1).await.unwrap();
                     let again = h.write(&h.0.job, &call()).await.unwrap();
                     assert_eq!(
@@ -551,7 +554,7 @@ async fn trusted_team_entry_requires_matching_device_and_both_generations() {
 }
 
 #[tokio::test]
-async fn cancelled_confirmation_releases_decision_before_waiting_for_workflow() {
+async fn cancelled_confirmation_releases_decision_before_waiting_for_card() {
     async fn run(db: Database) {
         let (h, _, device, socket) = prepare(&db).await;
         let mut events = h.0.events.subscribe();
@@ -579,14 +582,21 @@ async fn cancelled_confirmation_releases_decision_before_waiting_for_workflow() 
             tokio::select! {r=events.recv()=>r.unwrap(),result=&mut prompt=>panic!("{result:?}")};
         let id = event["requests"][0]["id"].as_str().unwrap();
         let waiter = h.get_card(id).unwrap().unwrap();
-        let tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
+        let tx = h.write(&h.0.job, &call()).await.unwrap();
+        let mut pin = db.admin.begin().await.unwrap();
+        sqlx::query("SELECT FROM app.cli_agent_requests WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *pin)
+            .await
+            .unwrap();
         c.cancel.cancel();
         let answer = async {
             tokio::time::timeout(Duration::from_secs(1),async {
-                while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))").fetch_one(&db.admin).await.unwrap(){
+                while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock')").fetch_one(&db.admin).await.unwrap(){
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             }).await.unwrap();
+            pin.commit().await.unwrap();
             tokio::time::timeout(
                 Duration::from_millis(400),
                 h.commit_choice(tx, &waiter, true),

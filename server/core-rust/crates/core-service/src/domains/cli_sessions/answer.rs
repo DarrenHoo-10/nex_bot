@@ -117,16 +117,7 @@ impl Hub {
         overview
     }
     pub(super) async fn publish_summary(&self) -> Result<()> {
-        let (online, archived) = self.overview_devices()?;
-        let value = self
-            .0
-            .store
-            .read(&self.0.job)
-            .await?
-            .cli_overview(&online, &archived)
-            .await?;
-        self.emit(Self::summary_frame(value));
-        Ok(())
+        self.publish_overview_summary().await
     }
 }
 

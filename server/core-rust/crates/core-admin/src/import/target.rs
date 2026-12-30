@@ -506,9 +506,21 @@ impl Table {
         // Use a LATERAL LIMIT 1 probe per staged PK so PostgreSQL always
         // executes indexed point lookups against the primary key instead of
         // choosing a Hash Join + full-table scan before ANALYZE runs.
+        // 1036 hashes are PG-only. Verify them on every page (also on
+        // resume) without changing legacy column lists or chunk digests.
+        let hash_check = match m.target {
+            "app.message" => {
+                "AND t.content_hash=encode(sha256(convert_to(t.content,'UTF8')),'hex')"
+            }
+            "app.conversation_episodes" => {
+                r"AND t.content_hash=encode(sha256(convert_to(
+                concat_ws(E'\n',t.title,t.summary,t.open_items,t.refs_json,t.detail_json),'UTF8')),'hex')"
+            }
+            _ => "",
+        };
         let rows = sqlx::query(&format!(
             "SELECT {outer} FROM {from} p
-             JOIN LATERAL (SELECT {inner} FROM {} t WHERE t.wid=$1 {and_keys} LIMIT 1) r ON true
+             JOIN LATERAL (SELECT {inner} FROM {} t WHERE t.wid=$1 {and_keys} {hash_check} LIMIT 1) r ON true
              ORDER BY p.__pos",
             m.table()?
         ))

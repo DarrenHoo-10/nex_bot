@@ -42,17 +42,33 @@ impl PgWrite {
     }
 
     pub async fn library_reject_draft(&mut self, chapter: &str, ticket: Uuid) -> Result<()> {
-        sqlx::query(
-            "UPDATE app.library_drafts SET failures=3,inflight='{}',review_cipher='',next_at=0
+        self.library_reject_draft_guarded(chapter, ticket, None)
+            .await
+            .map(|_| ())
+    }
+    pub async fn library_reject_draft_guarded(
+        &mut self,
+        chapter: &str,
+        ticket: Uuid,
+        guard: Option<(i64, i64)>,
+    ) -> Result<bool> {
+        let changed = sqlx::query(
+            "UPDATE app.library_drafts
+             SET failures=3,inflight='{}',review_cipher='',next_at=0,
+                 settings_version=coalesce($4,settings_version),
+                 check_privacy_epoch=coalesce($5,check_privacy_epoch)
              WHERE wid=$1 AND chapter_id=$2 AND ticket=$3 AND ciphertext IS NULL",
         )
         .bind(self.context().wid())
         .bind(chapter)
         .bind(ticket)
+        .bind(guard.map(|g| g.0))
+        .bind(guard.map(|g| g.1))
         .execute(self.connection())
         .await
-        .map_err(db_error)?;
-        Ok(())
+        .map_err(draft_guard_error)?
+        .rows_affected();
+        Ok(changed == 1)
     }
 
     pub async fn library_drop_draft(&mut self, chapter: &str, ticket: Uuid, at: i64) -> Result<()> {
@@ -80,7 +96,7 @@ impl PgWrite {
         Ok(())
     }
 
-    /// The workflow and cursor rows are already locked. Save the request
+    /// The cursor row is already locked. Save the request
     /// together with outbox acceptance or the last successfully applied slice.
     pub async fn library_save_flight(&mut self, folder: Option<&str>, f: &Flight) -> Result<()> {
         let wid = self.context().wid();
@@ -204,7 +220,6 @@ impl PgWrite {
     /// The owner disabled the library. Removing the last reference also
     /// destroys the encrypted continuation via library_drop_actions.
     pub async fn library_discard_prepared(&mut self) -> Result<()> {
-        self.lock_workflow().await?;
         for sql in [
             "UPDATE app.matter_state SET inflight='{}',next_at=0,last_error=NULL WHERE wid=$1 AND inflight->>'prepared'='true'",
             "UPDATE app.matter_sorting SET inflight='{}',next_at=0 WHERE wid=$1 AND inflight->>'prepared'='true'",
@@ -246,7 +261,7 @@ impl PgWrite {
         }
         Ok(resumed || draft)
     }
-    /// The caller holds the workflow lock. Do not advance another cursor,
+    /// Do not advance another cursor,
     /// undo committed slices, or let a late receipt revive a closed request.
     pub async fn library_close_unknown(
         &mut self,

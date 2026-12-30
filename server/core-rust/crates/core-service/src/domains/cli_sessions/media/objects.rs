@@ -47,7 +47,7 @@ impl Resources for Memory {
     ) -> Pending<'a, (Vec<u8>, String)> {
         Box::pin(async move {
             assert_eq!(size, self.0.len());
-            assert_eq!(object, "test/1.enc");
+            assert!(object == "test/1.enc" || object == self.archived_image_object("1").unwrap());
             assert!(etag.is_none() || etag == Some("\"v1\""));
             Ok((self.0.clone(), "\"v1\"".into()))
         })
@@ -99,6 +99,11 @@ async fn direct_and_archived_legacy_envelopes() {
     row.digest = Some(hash(&encoded));
     let f = Files::new(Arc::new(Memory(encoded.into_bytes())), &[1; 32]).unwrap();
     assert!(download(&f, &c, &row).unwrap().is_none());
+    assert_eq!(
+        offloaded(&f, &c, &row, data.len(), &call()).await.unwrap(),
+        data
+    );
+    row.object = Some(f.resources.archived_image_object(&row.id).unwrap());
     assert_eq!(
         offloaded(&f, &c, &row, data.len(), &call()).await.unwrap(),
         data

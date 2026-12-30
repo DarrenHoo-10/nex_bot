@@ -1216,7 +1216,6 @@ mod tests {
                     .unwrap();
             assert_eq!(status2, "unknown");
             let mut tx = h.store.write(&h.ctx, &h.fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             tx.recover_effects().await.unwrap();
             assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
             tx.commit().await.unwrap();

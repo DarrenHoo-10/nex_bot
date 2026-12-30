@@ -23,7 +23,6 @@ async fn acl_is_checked_before_cli_paging_and_memory_updates() {
         )
         .await;
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("writer holds lock");
         let mut read = store.read(&ctx).await.expect("snapshot");
         let page = read
             .external_query(&EXTENDED, Some(&auth), &req(Op::Sessions, json!({})))
@@ -327,7 +326,6 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
         // A CLI wake may join a live D22 lease only after D04 has
         // committed its own send intent for exactly that device.
         let mut tx = store.write(&job, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let effect = tx
             .device_intent("device.wake", "cli-start", "device")
             .await
@@ -356,7 +354,6 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
         assert!(tx.bound_hold_result(&joined).await.unwrap().is_none());
         tx.commit().await.unwrap();
         let mut tx = store.write(&job, &f).await.expect("dispatch");
-        tx.lock_workflow().await.expect("lock");
         let a = tx.claim_due(WAKE, 1).await.expect("claim").remove(0);
         let d = tx
             .external_dispatch(&svc, &a)
@@ -393,7 +390,6 @@ async fn hold_expiry_manual_retry_sleep_and_device_errors() {
             .expect("cancel");
         tx.commit().await.expect("save");
         let mut tx = store.write(&job, &f).await.expect("dispatch");
-        tx.lock_workflow().await.expect("lock");
         let a = tx.claim_due(WAKE, 1).await.expect("claim").remove(0);
         assert!(
             tx.external_dispatch(&svc, &a)
@@ -504,7 +500,7 @@ async fn device_sequence_cannot_authorize_an_unissued_or_foreign_hold() {
             INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,created_at,updated_at)
                 VALUES(app.current_wid(),'other','grok',repeat('e',64),1,1);").await;
         let mut tx = store.write(&device, &f).await.expect("write");
-        let now = tx.ext_lock().await.expect("lock");
+        let now = tx.external_now().await.expect("lock");
         let forged = id();
         for (bot, origin) in [("b", "busy-device"), ("other", "device"), ("b", "device")] {
             let lease = id();
@@ -561,7 +557,6 @@ async fn late_hold_receipts_settle_issued_leases_after_pending_expires() {
             };
             tx.commit().await.expect("queued");
             let mut tx = store.write(&worker, &f).await.expect("dispatch");
-            tx.lock_workflow().await.expect("lock");
             let a = tx.claim_due(WAKE, 1).await.expect("claim").remove(0);
             let job = tx
                 .external_dispatch(&svc, &a)
@@ -571,7 +566,6 @@ async fn late_hold_receipts_settle_issued_leases_after_pending_expires() {
             assert!(tx.sending_external(&svc, &a, &job).await.expect("send"));
             tx.commit().await.expect("sent");
             let mut tx = store.write(&worker, &f).await.expect("age");
-            tx.lock_workflow().await.expect("lock");
             sqlx::query("UPDATE app.external_holds SET state=jsonb_set(jsonb_set(state,'{pending,startedAt}',to_jsonb((state#>>'{pending,startedAt}')::bigint-$2::bigint)),
                  '{issued,startedAt}',to_jsonb((state#>>'{issued,startedAt}')::bigint-$2::bigint)) WHERE wid=$1 AND device_id='device'")
                 .bind(db.wid).bind(elapsed).execute(tx.connection()).await.expect("elapsed");
@@ -648,7 +642,6 @@ async fn sleep_before_device_report_settles_unknown_wake_without_promoting_lease
             };
             tx.commit().await.expect("queued");
             let mut tx = store.write(&worker, &f).await.expect("dispatch");
-            tx.lock_workflow().await.expect("lock");
             let a = tx.claim_due(WAKE, 1).await.expect("claim").remove(0);
             let wake = tx
                 .external_dispatch(&svc, &a)

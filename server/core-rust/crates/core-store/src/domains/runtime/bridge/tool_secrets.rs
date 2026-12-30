@@ -20,7 +20,6 @@ impl Workspace {
         tx: &mut PgWrite,
         op: &Operation,
     ) -> Result<Option<Value>> {
-        tx.lock_workflow().await?;
         self.verify_tool(tx, op).await?;
         let args = json!(op.args);
         let fields = refs(&args)?;
@@ -74,7 +73,6 @@ impl Workspace {
         tx: &mut PgWrite,
         op: &Operation,
     ) -> Result<(Value, core_domain::domains::vault::Masks, bool)> {
-        tx.lock_workflow().await?;
         self.verify_tool(tx, op).await?;
         let mut args = json!(op.args);
         let (bot,pins):(String,Value)=get!(tx,"SELECT bot_id,authorization_snapshot_json::jsonb->'vaultVersions' FROM app.tool_calls

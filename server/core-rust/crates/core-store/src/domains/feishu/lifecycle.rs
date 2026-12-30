@@ -15,7 +15,6 @@ impl Cleaner<PgWrite> for FeishuCleanup {
             if page.phase != Phase::Finish {
                 return Err(CoreError::Invalid);
             }
-            tx.lock_workflow().await?;
             let w = tx.context().wid();
             let bot = page.bot;
             if val!(
@@ -39,7 +38,7 @@ impl Cleaner<PgWrite> for FeishuCleanup {
                     SELECT r.call_id FROM app.feishu_tool_results r
                     JOIN app.tool_calls t ON (t.wid,t.id)=(r.wid,r.call_id)
                     WHERE r.wid=$1 AND t.bot_id=$2
-                    ORDER BY r.call_id LIMIT 64 FOR UPDATE OF r
+                    ORDER BY r.call_id LIMIT 64
                 )
                 DELETE FROM app.feishu_tool_results r USING chosen c
                 WHERE r.wid=$1 AND r.call_id=c.call_id

@@ -1,4 +1,5 @@
 //! Only repositories inside this crate can see the SQLx transaction.
+pub(crate) mod capacity;
 mod events;
 mod outbox;
 pub mod probe_todos;
@@ -13,7 +14,7 @@ pub use retention::{
 };
 
 /// Well-known commit notice topics.
-/// `STATE` is preserved exclusively for SSE state refreshes (`sync_push/events.rs`).
+/// `STATE` announces a published workspace cursor, never just a write.
 /// Fine-grained queue topics let background jobs wake without `"state"` storms.
 pub mod topics {
     pub const STATE: &str = "state";
@@ -43,7 +44,7 @@ use std::{
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::sync::{OnceCell, broadcast};
+use tokio::sync::{OnceCell, broadcast, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -84,7 +85,7 @@ pub struct Permit {
 pub struct Notice {
     pub wid: Uuid,
     pub topic: &'static str,
-    pub cursor: Cursor,
+    pub cursor: Option<Cursor>,
 }
 
 #[derive(Clone)]
@@ -99,6 +100,8 @@ pub struct PgStore {
     generation: Arc<OnceCell<i64>>,
     notices: broadcast::Sender<Notice>,
     topic_notices: broadcast::Sender<Notice>,
+    sync_pending: watch::Sender<()>,
+    published: watch::Sender<Option<Cursor>>,
     apns_topic: Arc<OnceLock<String>>,
 }
 
@@ -129,8 +132,9 @@ pub struct Writer {
     topics: BTreeSet<&'static str>,
     notices: broadcast::Sender<Notice>,
     topic_notices: broadcast::Sender<Notice>,
+    sync_pending: watch::Sender<()>,
+    published: watch::Sender<Option<Cursor>>,
     apns_topic: Option<String>,
-    workflow: bool,
     forward_files: Option<Box<crate::domains::conversations::ForwardFiles>>,
     commit_checks: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     started: Instant,
@@ -167,15 +171,61 @@ fn number(n: u64) -> Result<i64> {
     n.try_into().map_err(|_| CoreError::Invalid)
 }
 
+/// Classification for a single `PgStore::try_activate` attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivationError {
+    /// Another live boot currently holds `control.lease` (`P7001 occupied`).
+    /// This boot has never acquired a lease and its permit is NOT revoked, so
+    /// startup callers may retry with bounded backoff until the old lease ends.
+    Occupied,
+    /// Transient database contention or timeout while claiming (`Busy`);
+    /// permit is NOT revoked and startup callers may retry.
+    Transient(CoreError),
+    /// Non-retryable activation error (`P7001 inactive`/`expired`/`stale`,
+    /// `Forbidden`, `Invalid`, or already-revoked permit).
+    Fatal(CoreError),
+}
+
+impl ActivationError {
+    pub fn core_error(self) -> CoreError {
+        match self {
+            Self::Occupied => CoreError::StaleFence,
+            Self::Transient(err) | Self::Fatal(err) => err,
+        }
+    }
+
+    pub fn retryable(&self) -> bool {
+        matches!(self, Self::Occupied | Self::Transient(_))
+    }
+}
+
 // control.claim uses the same SQLSTATE for distinct lease failures. Only
 // log known literals before db_error collapses them into StaleFence.
-fn claim_error(error: sqlx::Error) -> CoreError {
-    if let Some(db) = error.as_database_error()
-        && let Some(reason) = claim_reason(db.code().as_deref(), db.message())
+fn classify_claim_error(error: sqlx::Error, log_retryable: bool) -> ActivationError {
+    let reason = error
+        .as_database_error()
+        .and_then(|db| claim_reason(db.code().as_deref(), db.message()));
+    let classified = if reason == Some("P7001 occupied") {
+        ActivationError::Occupied
+    } else {
+        match db_error(error) {
+            CoreError::Busy => ActivationError::Transient(CoreError::Busy),
+            other => ActivationError::Fatal(other),
+        }
+    };
+    if let Some(reason) = reason
+        && (!classified.retryable() || log_retryable)
     {
         eprintln!("WARN: control.claim failed ({reason})");
     }
-    db_error(error)
+    classified
+}
+
+fn classify_core_activation_error(error: CoreError) -> ActivationError {
+    match error {
+        CoreError::Busy => ActivationError::Transient(CoreError::Busy),
+        other => ActivationError::Fatal(other),
+    }
 }
 
 fn claim_reason(code: Option<&str>, message: &str) -> Option<&'static str> {
@@ -247,6 +297,8 @@ impl PgStore {
             generation: Arc::default(),
             notices: broadcast::channel(256).0,
             topic_notices: broadcast::channel(512).0,
+            sync_pending: watch::channel(()).0,
+            published: watch::channel(None).0,
             apns_topic: Arc::new(OnceLock::new()),
         })
     }
@@ -277,6 +329,8 @@ impl PgStore {
             generation: Arc::default(),
             notices: broadcast::channel(256).0,
             topic_notices: broadcast::channel(512).0,
+            sync_pending: watch::channel(()).0,
+            published: watch::channel(None).0,
             apns_topic: Arc::new(OnceLock::new()),
         })
     }
@@ -323,6 +377,17 @@ impl PgStore {
         }
         Ok(())
     }
+    /// Coalesced per-store hints. Subscribe before listing the durable queue.
+    pub fn watch_sync_outbox(&self) -> watch::Receiver<()> {
+        self.sync_pending.subscribe()
+    }
+
+    /// Subscribe before reading the workspace snapshot. This value is only
+    /// a wakeup hint. The durable head is authoritative even after a restart.
+    pub fn watch_sync(&self) -> watch::Receiver<Option<Cursor>> {
+        self.published.subscribe()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Notice> {
         self.notices.subscribe()
     }
@@ -422,47 +487,107 @@ impl PgStore {
         tx.commit().await.map_err(db_error)
     }
 
+    /// Revoke local writer authority and voluntarily delete this boot's
+    /// PostgreSQL fencing lease after graceful drain completes. Returns
+    /// `Ok(true)` if this boot's lease row was deleted, or `Ok(false)` if this
+    /// store never activated a lease or was already superseded/expired.
+    pub async fn release(&self) -> Result<bool> {
+        self.revoke();
+        let Some(&epoch) = self.generation.get() else {
+            return Ok(false);
+        };
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let wid = self.permit.wid.to_string();
+        let bound: String = sqlx::query_scalar(
+            "SELECT set_config('app.wid',$1,true),set_config('lock_timeout','500ms',true),set_config('statement_timeout','1500ms',true),set_config('idle_in_transaction_session_timeout','1500ms',true),set_config('transaction_timeout','1500ms',true),set_config('jit','off',true)",
+        )
+        .bind(&wid)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if bound != wid {
+            return Err(CoreError::Forbidden);
+        }
+        let released: bool = sqlx::query_scalar("SELECT control.release($1,$2,$3,$4)")
+            .bind(self.permit.cut_id)
+            .bind(number(self.permit.cut_epoch)?)
+            .bind(self.boot)
+            .bind(epoch)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(released)
+    }
+
     /// Single-flight ownership and crash recovery, once per process boot.
     pub async fn activate(&self) -> Result<()> {
+        match self.try_activate_inner(true).await {
+            Ok(()) => Ok(()),
+            Err(error) => self.checked(Err(error.core_error())),
+        }
+    }
+
+    /// Single activation attempt that preserves the distinction between a
+    /// retryable `P7001 occupied` / transient `Busy` failure (leaving the
+    /// permit unrevoked for bounded startup backoff) and a fatal failure.
+    pub async fn try_activate(&self) -> std::result::Result<(), ActivationError> {
+        self.try_activate_inner(false).await
+    }
+
+    async fn try_activate_inner(
+        &self,
+        log_retryable: bool,
+    ) -> std::result::Result<(), ActivationError> {
         if self.permit.revoked.is_cancelled() {
-            return Err(CoreError::StaleFence);
+            return Err(ActivationError::Fatal(CoreError::StaleFence));
         }
         let result = self
             .generation
             .get_or_try_init(|| async {
-                let mut tx = self.scoped(false).await?;
+                let mut tx = self
+                    .scoped(false)
+                    .await
+                    .map_err(classify_core_activation_error)?;
                 let epoch: i64 = sqlx::query_scalar("SELECT control.claim($1,$2,$3)")
                     .bind(self.permit.cut_id)
-                    .bind(number(self.permit.cut_epoch)?)
+                    .bind(number(self.permit.cut_epoch).map_err(ActivationError::Fatal)?)
                     .bind(self.boot)
                     .fetch_one(&mut *tx)
                     .await
-                    .map_err(claim_error)?;
+                    .map_err(|error| classify_claim_error(error, log_retryable))?;
                 if !self.edge {
                     sqlx::query("SELECT control.bind_writer($1,$2,$3,$4)")
                         .bind(self.permit.cut_id)
-                        .bind(number(self.permit.cut_epoch)?)
+                        .bind(number(self.permit.cut_epoch).map_err(ActivationError::Fatal)?)
                         .bind(self.boot)
                         .bind(epoch)
                         .execute(&mut *tx)
                         .await
-                        .map_err(db_error)?;
-                    outbox::recover(&mut tx, self.permit.wid, epoch).await?;
+                        .map_err(|error| classify_core_activation_error(db_error(error)))?;
+                    outbox::recover(&mut tx, self.permit.wid, epoch)
+                        .await
+                        .map_err(classify_core_activation_error)?;
                     sqlx::query("UPDATE app.sync_head SET boot_id=$2 WHERE wid=$1 AND boot_id<>$2")
                         .bind(self.permit.wid)
                         .bind(self.boot)
                         .execute(&mut *tx)
                         .await
-                        .map_err(db_error)?;
+                        .map_err(|error| classify_core_activation_error(db_error(error)))?;
                 }
                 if self.permit.revoked.is_cancelled() {
-                    return Err(CoreError::StaleFence);
+                    return Err(ActivationError::Fatal(CoreError::StaleFence));
                 }
-                tx.commit().await.map_err(db_error)?;
+                tx.commit()
+                    .await
+                    .map_err(|error| classify_core_activation_error(db_error(error)))?;
                 Ok(epoch)
             })
             .await;
-        self.checked(result).map(|_| ())
+        if matches!(result, Err(ActivationError::Fatal(CoreError::StaleFence))) {
+            self.revoke();
+        }
+        result.map(|_| ())
     }
 
     fn matches(&self, ctx: &WorkspaceContext, f: &WriteFence) -> Result<()> {
@@ -543,8 +668,9 @@ impl Store for PgStore {
             topics: BTreeSet::new(),
             notices: self.notices.clone(),
             topic_notices: self.topic_notices.clone(),
+            sync_pending: self.sync_pending.clone(),
+            published: self.published.clone(),
             apns_topic: self.apns_topic.get().cloned(),
-            workflow: false,
             forward_files: None,
             commit_checks: Vec::new(),
             started,
@@ -582,49 +708,6 @@ impl PgWrite {
     /// Lossy hints only. Durable work must also be discoverable in the DB.
     pub fn notify_on_commit(&mut self, topic: &'static str) {
         self.mode.topics.insert(topic);
-    }
-    /// Serializes one workspace's state transitions that span tasks and the
-    /// domains driving them: start, settle, stop, recover, archive, hand over.
-    /// Call it before any other statement on `app` tables. Taking it after a
-    /// row lock is what lets settlement and cancellation deadlock each other.
-    /// Streams, plain reads and single-domain edits do not need it. Never
-    /// wait for the network while holding it.
-    pub async fn lock_workflow(&mut self) -> Result<()> {
-        if self.mode.workflow {
-            return Ok(());
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            let locked: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT 'app.' || c.relname FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
-                   WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.granted
-                   AND l.mode IN ('RowShareLock','RowExclusiveLock')
-                   AND c.relkind IN ('r','p') AND c.relnamespace='app'::regnamespace ORDER BY 1",
-            )
-            .fetch_all(&mut *self.sql)
-            .await
-            .map_err(db_error)?;
-            assert!(
-                locked.is_empty(),
-                "lock_workflow() must precede row locks on {}",
-                locked.join(", ")
-            );
-        }
-        // Queueing here is normal, so wait longer than for a stray row lock. The
-        // transaction timeout still bounds the whole write.
-        for sql in [
-            "SELECT set_config('lock_timeout','1500ms',true),$1::uuid",
-            "SELECT pg_advisory_xact_lock(hashtextextended('workflow:'||$1::uuid::text,0))",
-            "SELECT set_config('lock_timeout','200ms',true),$1::uuid",
-        ] {
-            sqlx::query(sql)
-                .bind(self.context.wid())
-                .execute(&mut *self.sql)
-                .await
-                .map_err(db_error)?;
-        }
-        self.mode.workflow = true;
-        Ok(())
     }
 }
 

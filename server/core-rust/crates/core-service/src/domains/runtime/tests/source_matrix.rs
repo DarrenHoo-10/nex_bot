@@ -305,7 +305,6 @@ async fn topic_jobs_reject_history_and_cross_topic_targets() {
             topic("public",json!({})))).await;
         let call = |action: &str| json!({"id":action,"bot_id":"b","task_id":"t","tool_name":action,"argument_hash":"test"});
         let mut tx = d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let bridge = ports.bridge();
         let list = call("job.list");
         assert!(tx.job_list_tool(&bridge,&list,&json!({"scope":"history"})).await.is_err());
@@ -326,7 +325,6 @@ async fn native_group_rejects_cross_group_history_and_private_cli_files() {
         let _ = d.claim(false).await;
         db.seed(&d.store, &d.ctx, &d.fence, GROUP).await;
         let mut tx = d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let bridge = ports.bridge();
         for (action, args) in [
             ("group.history", json!({"groupId":"other"})),

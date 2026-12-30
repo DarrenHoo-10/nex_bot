@@ -115,23 +115,17 @@ async fn team_device_waits_for_a_complete_queue_recovery() {
             assert_eq!(sessions.perform(job, &f, &op).await, Err(CoreError::Busy));
         };
         closed().await;
-        // Fail the last overview write, after the recovery pages have committed.
-        sqlx::query(
-            "ALTER TABLE app.cli_overview ADD CONSTRAINT fail_overview CHECK (false) NOT VALID",
-        )
-        .execute(&db.admin)
-        .await
-        .unwrap();
+        // Fail the last overview rebuild, after the recovery pages have committed.
+        h.0.fail_overview_rebuild
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
             nex_tests::recover_queue(&h, Default::default())
                 .await
                 .is_err()
         );
         closed().await;
-        sqlx::query("ALTER TABLE app.cli_overview DROP CONSTRAINT fail_overview")
-            .execute(&db.admin)
-            .await
-            .unwrap();
+        h.0.fail_overview_rebuild
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let stop = tokio_util::sync::CancellationToken::new();
         stop.cancel();
         nex_tests::recover_queue(&h, stop).await.unwrap();
@@ -161,7 +155,7 @@ async fn connected(db: &Database, seed: &str) -> (Hub, Uuid) {
     db.seed(&h.0.store,job,&f,&format!("INSERT INTO app.sync_head(wid) VALUES(app.current_wid());
         INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
         VALUES(app.current_wid(),'d','personal','local-owner','test','linux','1','bound','[]',1,1,'{socket}');{seed}")).await;
-    let mut tx = h.write_workflow(job, &call()).await.unwrap();
+    let mut tx = h.write(job, &call()).await.unwrap();
     tx.cli_link("d", socket).await.unwrap();
     tx.commit().await.unwrap();
     let cap=CliAgentsCapability::parse(&json!({"version":1,"engines":["pi"],"terminal":{"name":"herdr-core","version":"1","ready":true}})).unwrap();
@@ -296,7 +290,7 @@ async fn sent(db: &Database, name: &str, by_device: bool) {
 async fn approval(db: &Database, h: &Hub, state: &str) {
     let job = &h.0.job;
     let f = job.claim(&h.0.store, &call()).await.unwrap();
-    let mut tx = h.write_workflow(job, &call()).await.unwrap();
+    let mut tx = h.write(job, &call()).await.unwrap();
     tx.cli_event(KEY,&json!({"type":"cli.request","id":"request","kind":"permission","tool":"Write","summary":"test"}),&h.0.cipher,"personal","local-owner").await.unwrap();
     tx.cli_hold_request(KEY, "request", true).await.unwrap();
     tx.commit().await.unwrap();
@@ -344,7 +338,7 @@ async fn offline_withdraw_accepts_a_late_queue_id_only_for_its_original_request(
             let (h,_)=setup(&db,RUN).await;
             let job=&h.0.job;
             let f=job.claim(&h.0.store,&call()).await.unwrap();
-            let mut tx=h.write_workflow(job,&call()).await.unwrap();
+            let mut tx=h.write(job,&call()).await.unwrap();
             let row=tx.cli_submit(KEY,&json!({"delivery":"queue","actor":"team:r:worker","text":"work","requestId":"team-mail:m","clientMessageId":"team-mail:m"}),&h.0.cipher).await.unwrap();
             tx.commit().await.unwrap();
             let id=string(&row,"messageId").unwrap();
@@ -392,7 +386,7 @@ async fn settle_steer_verifies_the_receipt_version_and_runs_once_without_a_devic
 }
 
 async fn end(h: &Hub, socket: Uuid, turn: i64) {
-    let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
+    let mut tx = h.write(&h.0.job, &call()).await.unwrap();
     tx.cli_connected("d", socket).await.unwrap();
     let event = json!({"type":"cli.turn","turn":turn,"endedAt":turn*100,"reason":"end"});
     h.commit_event(tx, ("d", socket), KEY, &event, ("personal", "local-owner"))
@@ -436,12 +430,12 @@ async fn bot_turn_restarts_fetches_only_matched_reply_and_screenshots_then_publi
         let f=job.claim(&h.0.store,&call()).await.unwrap();
         db.seed(&h.0.store,job,&f,&format!("UPDATE app.bot_cli_dispatches SET shots_dir='nex-shots-test',shots_off=0,prompt_hash='{}'",shots::prompt_hash("work"))).await;
         end(&h,socket,1).await;
-        let mut tx=h.write_workflow(job,&call()).await.unwrap();
+        let mut tx=h.write(job,&call()).await.unwrap();
         let plan=tx.team_due_result().await.unwrap().unwrap();
         tx.commit().await.unwrap();
         // A crash after claiming cannot lose the durable pending result.
         db.seed(&h.0.store,job,&f,"UPDATE app.bot_cli_dispatches SET pending_result_due=1").await;
-        let mut tx=h.write_workflow(job,&call()).await.unwrap();
+        let mut tx=h.write(job,&call()).await.unwrap();
         assert_eq!(tx.team_due_result().await.unwrap().unwrap(),plan);
         tx.commit().await.unwrap();
         let (frames,mut rx)=mpsc::channel(4);
@@ -469,7 +463,7 @@ async fn bot_turn_restarts_fetches_only_matched_reply_and_screenshots_then_publi
         }
         assert!(collect.await.unwrap());
         end(&h,socket,1).await;
-        let mut tx=h.write_workflow(job,&call()).await.unwrap();
+        let mut tx=h.write(job,&call()).await.unwrap();
         assert!(tx.team_due_result().await.unwrap().is_none());
         assert!(!tx.team_finish_result(&Inputs,&plan,"verified",None).await.unwrap());
         let state:(String,String,String,i64)=sqlx::query_as("SELECT status,result_text,shots_json,delivery_attempts FROM app.bot_cli_dispatches").fetch_one(&db.admin).await.unwrap();
@@ -485,7 +479,7 @@ async fn replacement_during_collection_cannot_deliver_a_new_turn_or_transfer_to_
         let job=&h.0.job;
         let f=job.claim(&h.0.store,&call()).await.unwrap();
         end(&h,socket,1).await;
-        let mut tx=h.write_workflow(job,&call()).await.unwrap();
+        let mut tx=h.write(job,&call()).await.unwrap();
         let plan=tx.team_due_result().await.unwrap().unwrap();
         tx.commit().await.unwrap();
         let (frames,mut rx)=mpsc::channel(3);
@@ -501,13 +495,13 @@ async fn replacement_during_collection_cannot_deliver_a_new_turn_or_transfer_to_
         h.receive_frame("d",socket,&mut incoming,&mut json!({"type":"cli.reply","opId":read["opId"],"ok":true,
             "result":{"view":"conversation","more":false,"items":[{"kind":"user","text":"work"},{"kind":"assistant","text":"verified"}]}})).await.unwrap();
         assert_eq!(work.await,Err(CoreError::Busy));
-        let mut tx=h.write_workflow(job,&call()).await.unwrap();
+        let mut tx=h.write(job,&call()).await.unwrap();
         assert!(!tx.team_finish_result(&Inputs,&plan,"verified",None).await.unwrap());
         let next=tx.team_due_result().await.unwrap().unwrap();
         assert_eq!(next["turn"],2);
         tx.commit().await.unwrap();
         db.seed(&h.0.store,job,&f,"UPDATE app.cli_agent_sessions SET account_id='other' WHERE key='d:pi:w'").await;
-        let mut tx=h.write_workflow(job,&call()).await.unwrap();
+        let mut tx=h.write(job,&call()).await.unwrap();
         assert!(!tx.team_finish_result(&Inputs,&next,"verified",None).await.unwrap());
     }).await;
 }

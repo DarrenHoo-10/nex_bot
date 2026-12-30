@@ -39,7 +39,7 @@ impl env::Audit for Adapter {
 }
 
 // Use a disposable alias as the business target of an approved command.
-// The router, approval, workflow lock and command receipt all use real adapters.
+// The router, approval and command receipt all use real adapters.
 struct DeleteAlias(PgStore);
 impl Commands for DeleteAlias {
     fn preview<'a>(
@@ -74,7 +74,6 @@ impl Commands for DeleteAlias {
             assert!(req.write_check().is_some());
             let fence = ctx.claim(&self.0, call).await?;
             let mut tx = self.0.write(ctx, &fence).await?;
-            tx.lock_workflow().await?;
             if tx.cli_accept_command(req, receipt).await?.is_none() {
                 tx.cli_change_alias(id, Some("d"), None).await?;
             }
@@ -129,11 +128,11 @@ fn state(h: &Hub, adapter: Arc<Adapter>) -> web::AppState {
 }
 
 #[tokio::test]
-async fn approved_nex_write_waiting_for_workflow_rolls_back_on_hub_generation_change() {
+async fn approved_nex_write_waiting_for_receipt_rolls_back_on_hub_generation_change() {
     async fn run(db: Database) {
         let (h, adapter, device, socket) = prepare(&db).await;
         let app = state(&h, adapter);
-        let mut tx = h.write_workflow(&h.0.job, &call()).await.unwrap();
+        let mut tx = h.write(&h.0.job, &call()).await.unwrap();
         let alias = tx
             .cli_save_alias("d", "/code/project", "/code/project/sub", "sample")
             .await
@@ -172,19 +171,23 @@ async fn approved_nex_write_waiting_for_workflow_rolls_back_on_hub_generation_ch
                 .await
                 .unwrap();
 
-            // Keep receive suspended until the blocker owns the workflow lock.
+            // Keep receive suspended until receipt insertion is blocked.
             // Then wait for an actual PostgreSQL waiter before changing only
             // the session generation on this same device connection.
-            let blocker = h.write_workflow(&h.0.job, &call).await.unwrap();
+            let mut blocker = db.admin.begin().await.unwrap();
+            sqlx::query("LOCK TABLE app.inbound_receipt IN SHARE MODE")
+                .execute(&mut *blocker)
+                .await
+                .unwrap();
             let during = async {
                 timeout(Duration::from_secs(1),async {
                     while !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM pg_locks
-                        WHERE locktype='advisory' AND NOT granted
+                        WHERE locktype='relation' AND relation='app.inbound_receipt'::regclass AND NOT granted
                         AND database=(SELECT oid FROM pg_database WHERE datname=current_database()))")
                         .fetch_one(&db.admin).await.unwrap() {
                         sleep(Duration::from_millis(5)).await;
                     }
-                }).await.expect("approved command must wait on the workflow lock");
+                }).await.expect("approved command must wait on its receipt");
                 if replace {
                     let mut links = h.links().unwrap();
                     let l = links.get_mut("d").unwrap();

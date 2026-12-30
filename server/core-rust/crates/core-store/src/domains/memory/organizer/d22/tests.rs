@@ -155,7 +155,6 @@ impl Fixture {
         let job = context(db.wid, Principal::Job("external.organizer".into())).await;
         let key = VaultKey::from_root(&[8; 32], None).unwrap();
         let mut tx = writer(&store, &owner).await;
-        tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.external_bots(wid,bot_id,platform,token_hash,checkin_every_minutes,last_seen_at,created_at,updated_at)
             VALUES(app.current_wid(),'b','muse',$1,2,$2,0,0) ON CONFLICT(wid,bot_id) DO UPDATE SET token_hash=$1,checkin_every_minutes=2,last_seen_at=$2").bind(hash("fixture")).bind(now()).execute(tx.connection()).await.unwrap();
         tx.commit().await.unwrap();
@@ -191,7 +190,6 @@ impl Fixture {
     }
     async fn open(&self) -> String {
         let mut tx = writer(&self.store, &self.job).await;
-        tx.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.organizer_state SET gather_at=0")
             .execute(tx.connection())
             .await
@@ -315,7 +313,6 @@ async fn changing_or_disabling_the_organizer_cancels_work_and_rest() {
         for enabled in [true, false] {
             let item = t.schedule().await;
             let mut tx = writer(&t.store, &t.owner).await;
-            tx.lock_workflow().await.unwrap();
             sqlx::query("UPDATE app.organizer_state SET failures=1,rest_until=9007199254740991")
                 .execute(tx.connection())
                 .await
@@ -421,7 +418,6 @@ async fn current_matches_material_digest_and_rejects_stale_sources() {
         );
         tx.commit().await.unwrap();
         let mut tx = writer(&t.store, &t.owner).await;
-        tx.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.assistant_memory_settings SET cursor_seq=1 WHERE bot_id='a'")
             .execute(tx.connection())
             .await
@@ -439,7 +435,6 @@ async fn dedupe_binding_accepts_cross_bot_user_leaves_only() {
     isolated(|db|async move{
         let (store,owner)=setup(&db).await;
         let mut tx=writer(&store,&owner).await;
-        tx.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.assistant_memories SET bot_id='b' WHERE id='t'").execute(tx.connection()).await.unwrap();
         sqlx::query("UPDATE app.assistant_topics SET bot_id='b',maintainer='a' WHERE topic_id='t'").execute(tx.connection()).await.unwrap();
         sqlx::query("INSERT INTO app.memory_work(wid,id,bot_id,kind,source_ids,source_hash,config_version,last_seq,created_at,organizer)

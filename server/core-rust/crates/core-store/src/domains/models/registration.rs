@@ -50,7 +50,6 @@ impl Registration for DirectoryResult<'_> {
     // authorization error. A transient database error retries both writes.
     type Output = Result<()>;
     async fn record(&self, tx: &mut PgWrite) -> Result<Self::Output> {
-        tx.lock_workflow().await?;
         if let Some(receipt) = previous(tx, self.attempt, "models.list:").await? {
             return match receipt.as_str() {
                 "listed" => Ok(Ok(())),
@@ -120,7 +119,6 @@ impl ImageResult<'_> {
     // Commit the audit and terminal receipt together, including on the
     // final reconciliation after a busy save or a lost COMMIT response.
     async fn settled(&self, tx: &mut PgWrite, revoked: bool) -> Result<Option<String>> {
-        tx.lock_workflow().await?;
         if let Some(receipt) = previous(tx, self.attempt, "models.image:").await? {
             return Ok(Some(receipt));
         }
@@ -185,9 +183,7 @@ impl Registration for ImageResult<'_> {
         // A provider display-name change cannot invalidate a paid result.
         // Recheck the session, task, conversation and memory epoch on every save.
         let op = &self.attempt.payload_ref;
-        self.links
-            .authorize_image(tx, op, &self.target.bot)
-            .await?;
+        self.links.authorize_image(tx, op, &self.target.bot).await?;
         let task = self.links.image_task(tx, op).await?;
         if tx.image_target(task).await? != *self.target {
             return Err(CoreError::Forbidden);

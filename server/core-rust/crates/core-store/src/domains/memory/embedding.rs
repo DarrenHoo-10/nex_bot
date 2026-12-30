@@ -63,7 +63,6 @@ impl Registration for EmbeddingResult<'_> {
     type Output = usize;
 
     async fn record(&self, tx: &mut PgWrite) -> Result<usize> {
-        tx.lock_workflow().await?;
         tx.check_owner(self.reader.owner)?;
         let prefix = format!("memory.embedding:{}:", self.attempt);
         // The original count survives later revocation or deletion. Replaying
@@ -86,15 +85,10 @@ impl Registration for EmbeddingResult<'_> {
                 .filter(|&n| n <= self.rows.len())
                 .ok_or(CoreError::Internal);
         }
-        let mut count = 0;
-        for (row, vector) in self.rows {
-            count += usize::from(
-                tx.store_embedding(self.reader, row, vector, self.version)
-                    .await?,
-            );
-        }
-        // All writers serialize on the workflow lock. Reject an unexpected
-        // collision so writes cannot commit under another result's receipt.
+        let count = tx
+            .store_embeddings(self.reader, self.rows, self.version)
+            .await?;
+        // Roll back the vector writes if a concurrent registration won.
         if tx
             .accept_delivery(
                 "memory.embedding",

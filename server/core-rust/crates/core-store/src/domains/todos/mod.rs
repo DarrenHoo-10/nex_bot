@@ -165,7 +165,6 @@ impl PgWrite {
         generation: Uuid,
         expires: i64,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         sqlx::query("INSERT INTO app.todo_linux_receipts(wid,receipt,session_key,generation,expires_at) VALUES($1,$2,$3,$4,$5)")
             .bind(self.context().wid()).bind(receipt).bind(session).bind(generation).bind(expires)
             .execute(self.connection()).await.map_err(db_error)?;

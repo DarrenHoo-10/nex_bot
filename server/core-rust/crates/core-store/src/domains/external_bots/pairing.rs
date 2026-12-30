@@ -18,7 +18,7 @@ impl PgWrite {
                 _ => return Err(CoreError::Forbidden),
             },
         )?;
-        let now = self.ext_lock().await?;
+        let now = self.external_now().await?;
         let wid = self.context().wid();
         Ok(Response::Json(match op {
             PairStart => {
@@ -106,7 +106,7 @@ impl PgWrite {
             return Err(CoreError::Forbidden);
         }
         let code = code_hash(&data["code"]).ok_or_else(|| invalid("缺少有效的配对码"))?;
-        let now = self.ext_lock().await?;
+        let now = self.external_now().await?;
         let wid = self.context().wid();
         let row:Value=sqlx::query_scalar("SELECT to_jsonb(c) FROM app.external_bot_pairing_codes c WHERE wid=$1 AND code_hash=$2 AND status='pending' AND expires_at>$3 FOR UPDATE")
  .bind(wid).bind(&code).bind(now).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or_else(||error(404,"配对码无效或已过期，请在 NexBot 中重新生成"))?;

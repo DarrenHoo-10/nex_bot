@@ -10,7 +10,8 @@ async fn locked_uploads_do_not_move_the_unvisited_sweep_cursor() {
         db.seed(&store, &ctx, &f, SEED).await;
         db.seed(&store, &ctx, &f, MESSAGES).await;
         db.seed(&store,&ctx,&f,"INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at,message_id)
-            SELECT app.current_wid(),'aa'||i,'b','fixture','text','text/plain',1,i,'m' FROM generate_series(1,14) i").await;
+            SELECT app.current_wid(),'aa'||i,'b','fixture','text','text/plain',1,i,'m' FROM generate_series(1,14) i;
+            INSERT INTO app.attachment_bytes SELECT wid,id,'fixture' FROM app.chat_attachments").await;
         let proof = Arc::new(Proof(ctx.clone(), AtomicBool::new(true)));
         let files = Files {
             key: WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap(),
@@ -29,11 +30,15 @@ async fn locked_uploads_do_not_move_the_unvisited_sweep_cursor() {
         let at = now_ms();
         let mut count = 0;
         for page in 0..15 {
-            let mut tx = store.write(&ctx, &f).await.unwrap();
-            tx.lock_workflow().await.unwrap();
-            let more = objects::sweep_page(&mut tx, &files, at, Some(oss))
+            let plan = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .plan_attachment_sweep(at, true, files.references.as_ref())
                 .await
                 .unwrap();
+            let mut tx = store.write(&ctx, &f).await.unwrap();
+            let more = objects::sweep_page(&mut tx, plan, Some(oss)).await.unwrap();
             let done = tx.commit().await.unwrap();
             let advanced: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM app.chat_attachments WHERE sweep_at=$1")
@@ -57,11 +62,15 @@ async fn locked_uploads_do_not_move_the_unvisited_sweep_cursor() {
             .fetch_one(&db.admin).await.unwrap();
         assert_eq!(pending, 2);
         held.rollback().await.unwrap();
-        let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
-        objects::sweep_page(&mut tx, &files, at + 61000, Some(oss))
+        let plan = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .plan_attachment_sweep(at + 61000, true, files.references.as_ref())
             .await
             .unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        objects::sweep_page(&mut tx, plan, Some(oss)).await.unwrap();
         assert_eq!(tx.commit().await.unwrap().effects.len(), 12);
         let total: i64 = sqlx::query_scalar("SELECT count(*) FROM app.pending_attachment_uploads")
             .fetch_one(&db.admin)
@@ -103,7 +112,6 @@ async fn deletion_queue_defers_only_attempted_errors_and_keeps_later_keys_due() 
             .execute(&db.admin).await.unwrap();
         let at = 1000;
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert!(tx.queue_deletions(at).await.unwrap());
         assert!(tx.batch_full());
         assert_eq!(tx.commit().await.unwrap().effects.len(), 1);
@@ -116,7 +124,6 @@ async fn deletion_queue_defers_only_attempted_errors_and_keeps_later_keys_due() 
         assert_eq!(deferred, 4);
         for _ in 0..5 {
             let mut tx = store.write(&ctx, &f).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             let more = tx.queue_deletions(at).await.unwrap();
             tx.commit().await.unwrap();
             if !more {
@@ -124,7 +131,6 @@ async fn deletion_queue_defers_only_attempted_errors_and_keeps_later_keys_due() 
             }
         }
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(
             tx.effect_state(&object_effect(DELETE, "15").unwrap())
                 .await
@@ -156,9 +162,6 @@ impl References<PgRead, PgWrite> for AlwaysRetained {
     }
     fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a Record) -> Pending<'a, bool> {
         Box::pin(async { Ok(true) })
-    }
-    fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
-        self.0.cli_bytes(tx)
     }
     fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
         self.0.cli_object(tx, key)
@@ -204,17 +207,22 @@ async fn sweep_skips_re_staging_retained_orphan_already_in_oss() {
                  VALUES
                    (app.current_wid(),'aa1','b','fixture','a.png','image/png',1,{expired},NULL),
                    (app.current_wid(),'aa2','b','fixture','b.png','image/png',1,{expired},NULL);
+                 INSERT INTO app.attachment_bytes VALUES(app.current_wid(),'aa2','fixture');
                  INSERT INTO app.attachment_objects(wid,attachment_id,object_key,ciphertext_hash)
                  VALUES(app.current_wid(),'aa1','{remote_key}','deadbeef');"
             ),
         )
         .await;
 
-        let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
-        let more = objects::sweep_page(&mut tx, &files, at, Some(oss))
+        let plan = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .plan_attachment_sweep(at, true, files.references.as_ref())
             .await
             .unwrap();
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        let more = objects::sweep_page(&mut tx, plan, Some(oss)).await.unwrap();
         let done = tx.commit().await.unwrap();
         assert!(!more);
         // Only the local orphan without an attachment_objects row should be staged.

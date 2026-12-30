@@ -489,13 +489,12 @@ async fn generation_changed_during_approved_write_queue() {
         assert_eq!(device.send(&state,&ctx,&book()).await["ok"],true);
         let del=frame("delete","blocked-approved",json!({"book":"demo"}));
         device.decide(Decision::Allow);
-        let fence=ctx.claim(&device.store,&call()).await.unwrap();
-        let mut blocker=device.store.write(&ctx,&fence).await.unwrap();
-        blocker.lock_workflow().await.unwrap();
+        let mut blocker=db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.inbound_receipt IN SHARE MODE").execute(&mut *blocker).await.unwrap();
         let change=async {
             let mut seen=false;
             for _ in 0..120{
-                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND locktype='advisory' AND NOT granted)").fetch_one(&db.admin).await.unwrap();
+                let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT FROM pg_locks WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND locktype='relation' AND relation='app.inbound_receipt'::regclass AND NOT granted)").fetch_one(&db.admin).await.unwrap();
                 if waiting && device.cards.load(Ordering::SeqCst)==1 {seen=true;break}
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }

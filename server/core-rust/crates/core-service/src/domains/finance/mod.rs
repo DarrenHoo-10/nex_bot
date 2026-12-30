@@ -598,7 +598,6 @@ async fn change(
         return Ok(reply(200, w.compact(&h, &row, session, legacy).await?));
     }
     let mut tx = w.write().await?;
-    tx.lock_workflow().await?;
     tx.finance_current(&row).await?;
     let (status, body) = if uri.path().ends_with("/delete") {
         tx.finance_delete_alias(&h, legacy).await?;

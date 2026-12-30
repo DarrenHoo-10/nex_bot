@@ -10,6 +10,13 @@ pub enum Applied {
     Uploaded(String, String),
     Deleted,
     Referenced,
+    InvalidKey,
+    Corrupt {
+        owner: ObjectOwner,
+        id: String,
+        revision: i64,
+        reason: &'static str,
+    },
     Retry,
     Failed,
     Unknown,
@@ -42,9 +49,10 @@ impl Registration for ObjectResult<'_> {
 impl ObjectResult<'_> {
     /// Only local rejections and preparation failures reach this path.
     pub async fn finish_unsent(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.lock_workflow().await?;
         match (&self.1, self.0.kind.as_str()) {
             (Applied::Referenced, DELETE)
+            | (Applied::InvalidKey, PUT | DELETE)
+            | (Applied::Corrupt { .. }, PUT)
             | (Applied::Failed, PUT)
             | (Applied::Retry, PUT | DELETE) => self.apply(tx).await,
             _ => Err(CoreError::Invalid),
@@ -58,27 +66,41 @@ impl ObjectResult<'_> {
         if a.kind == DELETE && !matches!(result, Applied::Unknown) {
             tx.release_attachment_delete(a).await?;
         }
-        let outcome = match result {
+        match result {
             Applied::Uploaded(id, digest) => {
-                tx.confirm_object(id, key, digest).await?;
-                Outcome::Sent("verified")
+                tx.publish_upload(id, key, digest).await?;
+                tx.finish(a, Outcome::Sent("verified")).await
             }
             Applied::Deleted => {
                 tx.deleted_object(key).await?;
-                Outcome::Sent("deleted")
+                tx.finish(a, Outcome::Sent("deleted")).await
             }
-            Applied::Failed => Outcome::Failed,
+            Applied::Failed => tx.finish(a, Outcome::Failed).await,
+            Applied::InvalidKey => {
+                tx.finish(a, Outcome::Failed).await?;
+                if a.kind == DELETE {
+                    tx.deleted_object(key).await
+                } else {
+                    tx.clear_upload_intent(key).await
+                }
+            }
+            Applied::Corrupt {
+                owner,
+                id,
+                revision,
+                reason,
+            } => {
+                tx.finish(a, Outcome::Failed).await?;
+                tx.quarantine_upload(*owner, id, key, *revision, reason)
+                    .await
+            }
             Applied::Referenced => {
-                tx.deleted_object(key).await?;
-                Outcome::Failed
+                tx.cancel_referenced_delete(key).await?;
+                tx.finish(a, Outcome::Failed).await
             }
-            Applied::Retry => {
-                tx.retry_object(a).await?;
-                return Ok(());
-            }
-            Applied::Unknown => Outcome::Unknown,
-        };
-        tx.finish(a, outcome).await
+            Applied::Retry => tx.retry_object(a).await,
+            Applied::Unknown => tx.finish(a, Outcome::Unknown).await,
+        }
     }
 }
 
@@ -114,7 +136,7 @@ impl Registration for ObjectProbe<'_> {
                     if verified != Some(id.as_str()) {
                         return Err(CoreError::Conflict);
                     }
-                    tx.confirm_object(&id, key, digest).await?;
+                    tx.publish_upload(&id, key, digest).await?;
                 }
                 Decision::ConfirmedSent("oss-verified")
             }
@@ -130,7 +152,7 @@ impl Registration for ObjectProbe<'_> {
                     || tx.avatar_references_attachment(key).await?
                     || self.references.cli_object(tx, key).await?;
                 if used {
-                    tx.deleted_object(key).await?
+                    tx.cancel_referenced_delete(key).await?
                 }
                 Decision::ConfirmedNotExecuted { retry: !used }
             }

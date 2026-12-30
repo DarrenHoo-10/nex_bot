@@ -90,7 +90,6 @@ impl LibraryBridge {
         id: &str,
         whole_book: bool,
     ) -> Result<Vec<(String, i64)>> {
-        tx.lock_workflow().await?;
         let owner = self.authorize(tx).await?;
         tx.check_owner(&owner)?;
         let device = matches!(

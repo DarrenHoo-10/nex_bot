@@ -283,7 +283,6 @@ impl Feishu {
         }
         drop(read);
         let mut tx = c.store.write(c.context, c.fence).await?;
-        tx.lock_workflow().await?;
         if tx.feishu_group_app(c.connector).await?["app_id"] != app["app_id"]
             || tx.feishu_origin(c.task).await? != origin
         {
@@ -311,7 +310,6 @@ impl Feishu {
 }
 
 use crate::domains::attachments::Files;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use core_domain::legacy_digest::{canonical, hash};
 impl Feishu {
     /// D08 rechecks the live worker and policy version after attachment I/O.
@@ -322,7 +320,6 @@ impl Feishu {
         files: &Files,
         reauthorize: impl FnOnce() -> F,
     ) -> Result<Value> {
-        use core_store::domains::attachments::Blob;
         if c.other_group || c.operation != "sticker.save" {
             return Err(CoreError::Forbidden);
         }
@@ -331,36 +328,13 @@ impl Feishu {
         let source = read.feishu_sticker_source(c.task, file).await?;
         let blob = read.attachment_blob(file).await?;
         drop(read);
-        let parts = match blob {
-            Blob::Local(parts) => parts,
-            Blob::Remote { key, digest } => {
-                let oss = files.objects.as_ref().ok_or(CoreError::MissingService)?;
-                if key != oss.key(file)? {
-                    return Err(CoreError::Forbidden);
-                }
-                let encrypted = oss.get(&key).await?.ok_or(CoreError::NotFound)?;
-                if hash(&encrypted) != digest {
-                    return Err(CoreError::InputMismatch);
-                }
-                vec![encrypted]
-            }
-        };
-        let mut data = vec![];
-        for part in parts {
-            STANDARD
-                .decode_vec(files.key.decrypt(&part)?.as_bytes(), &mut data)
-                .map_err(|_| CoreError::Invalid)?;
-            if data.len() > 10 * 1024 * 1024 {
-                return Err(CoreError::TooLarge);
-            }
-        }
-        if data.len() as i64 != source.file.size {
-            return Err(CoreError::InputMismatch);
-        }
+        let encoded = files
+            .read_blob_base64(file, blob, 10 * 1024 * 1024, Some(source.file.size))
+            .await?;
         reauthorize().await?;
         let mut tx = c.store.write(c.context, c.fence).await?;
         let result = tx
-            .feishu_chat_sticker(c.task, call, c.parameters, &STANDARD.encode(data))
+            .feishu_chat_sticker(c.task, call, c.parameters, &encoded)
             .await?;
         tx.commit().await?;
         Ok(result)
@@ -465,7 +439,6 @@ impl Feishu {
             .await?;
         drop(read);
         let mut tx = c.store.write(c.context, c.fence).await?;
-        tx.lock_workflow().await?;
         if tx
             .feishu_authorize_tool(c.task, false, c.other_group, None)
             .await?
@@ -474,7 +447,6 @@ impl Feishu {
         {
             return Err(CoreError::Conflict);
         }
-        let cli = files.references.cli_bytes(&mut tx).await?;
         let result = tx
             .feishu_tool_image(
                 c.task,
@@ -486,7 +458,6 @@ impl Feishu {
                     upload,
                     object,
                 },
-                cli,
             )
             .await?;
         tx.commit().await?;

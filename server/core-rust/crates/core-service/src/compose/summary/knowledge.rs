@@ -1,5 +1,5 @@
 //! D15 transport only. The caller rechecks live inputs and reserves usage
-//! under the workflow lock after preparing the request and before sending.
+//! in the write transaction after preparing the request and before sending.
 use super::*;
 use core_domain::domains::memory::validate_outbound;
 

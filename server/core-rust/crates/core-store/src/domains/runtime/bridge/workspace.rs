@@ -115,7 +115,6 @@ impl Hooks<PgRead, PgWrite> for Workspace {
     }
     fn change<'a>(&'a self, tx: &'a mut PgWrite, change: Change<'a>) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let tasks=match change{
                 Change::BindFiles{bot,client,ids}=>{
                     let session=sync_push::session(tx.context())?.to_owned();
@@ -260,7 +259,7 @@ impl Hooks<PgRead, PgWrite> for Workspace {
 impl PgWrite {
     /// Same workflow transaction as the pending result or owner's response.
     pub async fn check_team_destination(&mut self, bot: &str, conv: &str) -> Result<()> {
-        self.lock_inbox(bot).await?;
+        self.authorize_inbox(bot).await?;
         let allowed:bool=val!(self,"SELECT EXISTS(SELECT FROM app.conversations c JOIN app.bots b ON (b.wid,b.id)=(c.wid,c.bot_id)
             WHERE c.wid=app.current_wid() AND c.id=$1 AND c.bot_id=$2 AND c.status='open' AND b.status='active' AND b.owner_user_id='local-owner'
               AND NOT EXISTS(SELECT FROM app.external_bots e WHERE (e.wid,e.bot_id)=(b.wid,b.id))

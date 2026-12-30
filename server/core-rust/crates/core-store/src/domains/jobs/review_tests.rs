@@ -72,7 +72,7 @@ async fn forgotten_first_or_later_round_is_omitted_and_failed_draft_cannot_merge
     isolated(scenario).await;
 }
 #[tokio::test]
-async fn task_end_and_user_stop_do_not_invert_row_and_workflow_locks() {
+async fn task_end_and_user_stop_do_not_invert_task_and_job_locks() {
     async fn scenario(db: Database) {
         let (store, ctx, f) = setup(&db).await;
         let p = Adapter::default();
@@ -83,7 +83,6 @@ async fn task_end_and_user_stop_do_not_invert_row_and_workflow_locks() {
         let part = &split["parts"][0];
         let task = get(part, "taskId").expect("child");
         let mut finish = store.write(&ctx, &f).await.expect("finish");
-        finish.lock_workflow().await.expect("D08");
         sqlx::query("UPDATE app.tasks SET status='succeeded',ended_at=7 WHERE wid=$1 AND id=$2")
             .bind(db.wid)
             .bind(task)
@@ -124,7 +123,6 @@ async fn external_caller_cannot_manage_owner_job_but_can_stop_external_round() {
         let p = Adapter::default();
         let key = VaultKey::from_root(&[9; 32], None).expect("key");
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("lock");
         sqlx::query(
             "INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status)
             VALUES($1,'request','b','local-owner','open')",
@@ -269,7 +267,6 @@ async fn ten_thousand_history_rows_use_bounded_work_and_database_pages() {
                 .expect("stats");
         }
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("lock");
         let page = tx
             .job_page(
                 &p,
@@ -291,7 +288,6 @@ async fn ten_thousand_history_rows_use_bounded_work_and_database_pages() {
         assert_eq!(p.facts_calls.load(Ordering::Relaxed), 0);
         tx.commit().await.expect("commit");
         let mut tx = store.write(&ctx, &f).await.expect("plan");
-        tx.lock_workflow().await.expect("lock");
         for (label, until, offset) in [("page", 9007199254740991i64, 120i64), ("early", 130, 0)] {
             plan(
                 label,
@@ -378,7 +374,6 @@ async fn failed_merge_and_resource_wake_are_isolated() {
         let (store, ctx, f) = setup(&db).await;
         let p = Adapter::default();
         let mut tx = store.write(&ctx, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("lock");
         for title in ["broken split", "healthy split"] {
             tx.split_jobs(&p,"b","origin",title,&json!({"title":title,"parts":[{"title":"a","note":"one"},{"title":"b","note":"two"}]})).await.expect("split");
         }

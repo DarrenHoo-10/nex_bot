@@ -988,7 +988,6 @@ async fn execute(
 ) -> Result<Value> {
     let name = op.action.as_str();
     let args = normalize(name, &json!(op.args))?;
-    tx.lock_workflow().await?;
     let search = tx.memory_tool_search_allowed(bot).await?;
     let mut reader = tx.task_memory_reader(OWNER, bot, &op.task, search).await?;
     reader.public |= public || matches!(source, Source::PublicTopic | Source::ChannelOther);
@@ -1150,7 +1149,6 @@ impl Reflector {
         facts: &[Value],
     ) -> Result<()> {
         let mut tx = self.store.write(ctx, &scope.fence).await?;
-        tx.lock_workflow().await?;
         let op = tx.operation(&scope.call_id).await?;
         if op.task != task || op.version != scope.version || op.action != "memory.reflect" {
             return Err(CoreError::Forbidden);

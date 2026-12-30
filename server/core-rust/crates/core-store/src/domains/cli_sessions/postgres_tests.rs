@@ -8,7 +8,6 @@ use crate::{
 const SYNC_HEAD: &str = "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())";
 
 pub(super) async fn connect(tx: &mut PgWrite, socket: Uuid) {
-    tx.lock_workflow().await.unwrap();
     sqlx::query("INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection)
         VALUES(app.current_wid(),'d','ws','owner','test','linux','1','bound','[]',1,1,$1)
         ON CONFLICT(wid,id) DO UPDATE SET connection=excluded.connection")
@@ -29,7 +28,6 @@ async fn migrations_and_restart_preserve_claims_and_only_reconcile_inflight_effe
         let old_socket = Uuid::new_v4();
         let key = "d:pi:sample";
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, old_socket).await;
         tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"pi","nativeId":"sample","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
         for id in ["first", "second"] {
@@ -73,7 +71,6 @@ async fn migrations_and_restart_preserve_claims_and_only_reconcile_inflight_effe
         assert!(store.write(&ctx, &fence).await.is_err());
         let socket = Uuid::new_v4();
         let mut tx = fresh.write(&ctx, &next).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query(
             "UPDATE app.cli_tasks SET updated_at=0 WHERE wid=app.current_wid() AND source_key=$1",
         )
@@ -256,6 +253,7 @@ async fn plans_bound_history_resync_and_live_queue_on_ten_thousand_rows() {
         indexed(plan, "cli_agent_outbox", "cli_live_entries");
         let plan = sqlx::query_scalar(&explain(queue::READY_HEADS))
             .bind(["d".to_owned()].as_slice())
+            .bind(now_ms())
             .fetch_all(read.connection())
             .await
             .unwrap();
@@ -331,11 +329,6 @@ async fn media_grants_are_single_use_and_sweep_skips_published_files() {
             .await
             .unwrap();
         }
-        assert_eq!(tx.cli_bytes().await.unwrap(), 6);
-        assert_eq!(
-            tx.cli_media_quota(200 * 1024 * 1024).await,
-            Err(CoreError::TooLarge)
-        );
         assert_eq!(
             tx.cli_publish_image("published", "other").await,
             Err(CoreError::Invalid)
@@ -348,7 +341,6 @@ async fn media_grants_are_single_use_and_sweep_skips_published_files() {
         assert!(!tx.cli_clean_images().await.unwrap());
         tx.commit().await.unwrap();
         let mut read = store.read(&ctx).await.unwrap();
-        assert_eq!(read.cli_bytes().await.unwrap(), 3);
         assert_eq!(read.cli_image("published").await.unwrap().size, 3);
         assert!(matches!(
             read.cli_image("orphan").await,
@@ -367,7 +359,6 @@ async fn old_note_revision_and_summary_receipts_cannot_replace_newer_state() {
  db.seed(&store,&ctx,&f,SYNC_HEAD).await;
  let c=WorkspaceCipher::from_root(&[42;32],None).unwrap();
  let mut tx=store.write(&ctx,&f).await.unwrap();
- tx.lock_workflow().await.unwrap();
  let key="d:pi:sample";
  tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"pi","nativeId":"sample","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1}]})).await.unwrap();
  let create=json!({"id":"n","message":"m","body":"note","quote":"quote","key":key});
@@ -409,7 +400,6 @@ async fn codex_steer_matches_legacy_sqlite_on_late_settlement() {
         let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         let cases: Value =
             serde_json::from_str(include_str!("../../../../../fixtures/D25/recovery.json"))
@@ -539,7 +529,6 @@ async fn boot_does_not_replay_or_retire_a_spoofed_steer_and_deduplicates_turn_fa
         let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         let key = "d:codex:one";
         tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"codex","nativeId":"one","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
@@ -582,7 +571,6 @@ async fn waiting_matches_old_dispatch_frames_and_interrupt_does_not_bypass_cards
         let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         let key = "d:claude:x";
         let data: Value =
@@ -660,7 +648,6 @@ async fn queue_steer_cas_fallback_withdraw_and_wait_for_end() {
         let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         let key = "d:claude:x";
         let directory = |state: &str| json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"claude","nativeId":"x","cwd":"/demo","configDir":"","state":state,"title":"sample","lastActivityAt":1000,"liveIn":"nexbot","terminal":"term"}]});
@@ -730,7 +717,6 @@ async fn handoff_keeps_context_until_exact_first_send_and_handles_unknown_abando
         let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         let dir = |n: &str| json!({"full":false,"seq":1,"removes":[],"upserts":[{"engine":"claude","nativeId":n,"cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]});
         let old = "d:claude:old";
@@ -833,7 +819,6 @@ async fn logical_lifecycle_cascades_only_to_workers_reparents_side_and_prevents_
         let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         let root = "d:pi:lead";
         let mut boards: Vec<String> = vec![];
@@ -903,7 +888,6 @@ async fn handoff_failure_only_fails_bound_entry_and_resume_checks_the_generation
         let c = WorkspaceCipher::from_root(&[17; 32], None).unwrap();
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         let key = "d:claude:old";
         tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[{"engine":"claude","nativeId":"old","cwd":"/demo","configDir":"","state":"idle","title":"sample","lastActivityAt":1000}]})).await.unwrap();
@@ -1306,6 +1290,362 @@ async fn card_limits_denial_retry_and_uncertain_answer() {
 }
 
 #[tokio::test]
+async fn codex_reconnect_repairs_only_proven_answers_and_releases_one_send() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[19; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let key = "d:codex:01900000-0000-7000-8000-000000000042";
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_directory("d",&json!({"full":true,"seq":1,"removes":[],"upserts":[
+            {"engine":"codex","nativeId":"01900000-0000-7000-8000-000000000042","cwd":"/demo","configDir":"","state":"idle","title":"codex","lastActivityAt":1000}
+        ]})).await.unwrap();
+        let question = |id: &str| json!({"type":"cli.request","kind":"question","id":id,"tool":"request_user_input_async","summary":"pick"});
+        for id in ["old", "live", "late"] {
+            tx.cli_event(key, &question(id), &c, "ws", "user")
+                .await
+                .unwrap();
+        }
+        tx.cli_event(key,&json!({"type":"cli.request","kind":"permission","id":"approve","tool":"Write","summary":"write"}),&c,"ws","user").await.unwrap();
+        let input =
+            json!({"requestId":"next","clientMessageId":"next","delivery":"send","text":"next"});
+        tx.cli_submit(key, &input, &c).await.unwrap();
+        for (id, code) in [
+            ("old", "turn_changed"),
+            ("live", "read_only"),
+            ("late", "unknown"),
+        ] {
+            let Reservation::New(op) = tx
+                .cli_reserve(
+                    &Operation {
+                        source: &format!("answer:{id}"),
+                        device: "d",
+                        actor: "user",
+                        op: "answer",
+                        args: &json!({"id":id,"decision":"allow","answers":{"pick":"A"}}),
+                        socket,
+                        via: None,
+                        timeout: 10000,
+                    },
+                    &c,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            tx.cli_reply(
+                "d",
+                &json!({"opId":op,"ok":false,"error":{"code":code}}),
+                &c,
+            )
+            .await
+            .unwrap();
+            if id == "late" {
+                assert_eq!(
+                    tx.cli_resolve(id, "d", "terminal")
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some(key)
+                );
+                tx.cli_reply(
+                    "d",
+                    &json!({"opId":op,"ok":false,"error":{"code":"read_only"}}),
+                    &c,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    tx.cli_card_resolved_by(key, id).await.unwrap().as_deref(),
+                    Some("terminal")
+                );
+            }
+        }
+        // Simulate the legacy pending row left by a rejected answer.
+        sqlx::query("UPDATE app.cli_agent_requests SET status='pending',decided_by=NULL WHERE wid=app.current_wid() AND id='old'")
+            .execute(tx.connection()).await.unwrap();
+        assert!(
+            tx.cli_reconcile_codex_answers("other")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            tx.cli_reconcile_codex_answers("d").await.unwrap(),
+            vec![(key.to_owned(), "old".to_owned(), "terminal".to_owned())]
+        );
+        assert!(
+            tx.cli_reconcile_codex_answers("d")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            tx.cli_event(key, &question("old"), &c, "ws", "user")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(tx.cli_requests(Some(key), &c).await.unwrap().len(), 2);
+        for id in ["live", "approve"] {
+            assert!(tx.cli_heads(&["d".into()]).await.unwrap().is_empty());
+            assert!(tx.cli_claim(key, socket, None, &c).await.unwrap().is_none());
+            assert_eq!(
+                tx.cli_resolve(id, "d", "terminal")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(key)
+            );
+        }
+        assert_eq!(tx.cli_heads(&["d".into()]).await.unwrap(), vec![key]);
+        let send = tx.cli_claim(key, socket, None, &c).await.unwrap().unwrap();
+        assert_eq!(send.op, "send");
+        assert_eq!(send.args["clientMessageId"], "next");
+        assert!(tx.cli_claim(key, socket, None, &c).await.unwrap().is_none());
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn failed_answer_closes_stale_codex_and_terminal_cards_and_keeps_retryable_ones() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let c = WorkspaceCipher::from_root(&[19; 32], None).unwrap();
+        let socket = Uuid::new_v4();
+        let codex_key = "d:codex:01900000-0000-7000-8000-000000000042";
+        let pi_key = "d:pi:sample";
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        connect(&mut tx, socket).await;
+        tx.cli_directory(
+            "d",
+            &json!({"full":true,"seq":1,"removes":[],"upserts":[
+                {"engine":"codex","nativeId":"01900000-0000-7000-8000-000000000042","cwd":"/demo","configDir":"","state":"idle","title":"codex","lastActivityAt":1000},
+                {"engine":"pi","nativeId":"sample","cwd":"/demo","configDir":"","state":"idle","title":"pi","lastActivityAt":1000}
+            ]}),
+        )
+        .await
+        .unwrap();
+        let far = 9_007_199_254_740_991i64;
+        tx.cli_event(codex_key, &json!({"type":"cli.request","kind":"question","tool":"request_user_input_async","id":"codex-ask:s1:c1","summary":"pick","expiresAt":far}), &c, "ws", "user").await.unwrap();
+        tx.cli_event(codex_key, &json!({"type":"cli.request","kind":"question","tool":"request_user_input_async","id":"codex-ask:s1:c2","summary":"pick 2","expiresAt":far}), &c, "ws", "user").await.unwrap();
+        tx.cli_event(pi_key, &json!({"type":"cli.request","kind":"permission","tool":"TerminalPrompt","id":"term-1","summary":"trust","expiresAt":far}), &c, "ws", "user").await.unwrap();
+        tx.cli_event(pi_key, &json!({"type":"cli.request","kind":"permission","tool":"Write","id":"pi-write","summary":"write","expiresAt":far}), &c, "ws", "user").await.unwrap();
+
+        // 1. Codex async question failing with turn_changed closes as resolved/terminal.
+        let allow_c1 = json!({"id":"codex-ask:s1:c1","decision":"allow","answers":{"pick":"A"}});
+        let Reservation::New(op1) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:codex-ask:s1:c1",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_c1,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op1,"ok":false,"error":{"code":"turn_changed"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.cli_card_resolved_by(codex_key, "codex-ask:s1:c1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("terminal")
+        );
+        assert!(matches!(
+            tx.cli_reserve(
+                &Operation {
+                    source: "answer:codex-ask:s1:c1",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &json!({"id":"codex-ask:s1:c1","decision":"deny"}),
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await,
+            Err(CoreError::NotFound)
+        ));
+
+        // 2. Retryable read_only failure keeps the Codex async card pending; not_found closes it.
+        let allow_c2 = json!({"id":"codex-ask:s1:c2","decision":"allow","answers":{"pick 2":"B"}});
+        let Reservation::New(op2a) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:codex-ask:s1:c2",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_c2,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op2a,"ok":false,"error":{"code":"read_only"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tx.cli_card_resolved_by(codex_key, "codex-ask:s1:c2")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let Reservation::New(op2b) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:codex-ask:s1:c2",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_c2,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op2b,"ok":false,"error":{"code":"not_found"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.cli_card_resolved_by(codex_key, "codex-ask:s1:c2")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("terminal")
+        );
+        assert!(
+            tx.cli_requests(Some(codex_key), &c)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // 3. TerminalPrompt not_found closes; non-codex regular tool not_found stays pending.
+        let allow_term = json!({"id":"term-1","decision":"allow"});
+        let Reservation::New(op3) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:term-1",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_term,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op3,"ok":false,"error":{"code":"not_found"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tx.cli_card_resolved_by(pi_key, "term-1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("terminal")
+        );
+
+        let allow_write = json!({"id":"pi-write","decision":"allow"});
+        let Reservation::New(op4) = tx
+            .cli_reserve(
+                &Operation {
+                    source: "answer:pi-write",
+                    device: "d",
+                    actor: "user",
+                    op: "answer",
+                    args: &allow_write,
+                    socket,
+                    via: None,
+                    timeout: 10_000,
+                },
+                &c,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        tx.cli_reply(
+            "d",
+            &json!({"opId":op4,"ok":false,"error":{"code":"not_found"}}),
+            &c,
+        )
+        .await
+        .unwrap();
+        assert!(
+            tx.cli_card_resolved_by(pi_key, "pi-write")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let remaining = tx.cli_requests(Some(pi_key), &c).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["id"], "pi-write");
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
 async fn overview_tracks_only_public_fields_and_withdrawn_ids_are_reusable() {
     async fn run(db: Database) {
         let store = db.store().await;
@@ -1319,7 +1659,7 @@ async fn overview_tracks_only_public_fields_and_withdrawn_ids_are_reusable() {
         let socket = Uuid::new_v4();
         connect(&mut tx, socket).await;
         tx.cli_directory("d", &directory("running")).await.unwrap();
-        let v = tx.cli_update_overview(&online, &[]).await.unwrap().unwrap();
+        let v = tx.cli_overview(&online, &[]).await.unwrap();
         assert_eq!(
             v,
             json!({"running":1,"waiting":0,"paused":false,"needsYou":0})
@@ -1362,27 +1702,171 @@ async fn overview_tracks_only_public_fields_and_withdrawn_ids_are_reusable() {
         )
         .await
         .unwrap();
-        assert!(
-            tx.cli_update_overview(&online, &[])
-                .await
-                .unwrap()
-                .is_none()
-        );
+        // History is independent of the four live counters.
+        assert_eq!(tx.cli_overview(&online, &[]).await.unwrap(), v);
         tx.cli_event(key,&json!({"type":"cli.request","kind":"permission","id":"card","tool":"Write","summary":"s","expiresAt":now_ms()+5000}),&c,"w","o").await.unwrap();
-        assert_eq!(
-            tx.cli_update_overview(&online, &[]).await.unwrap().unwrap()["waiting"],
-            1
-        );
+        assert_eq!(tx.cli_overview(&online, &[]).await.unwrap()["waiting"], 1);
         tx.cli_mark("hide", &json!({"key":key,"hidden":true}))
             .await
             .unwrap();
-        assert_eq!(
-            tx.cli_update_overview(&online, &[]).await.unwrap().unwrap()["waiting"],
-            0
-        );
+        assert_eq!(tx.cli_overview(&online, &[]).await.unwrap()["waiting"], 0);
         let raw:i64=sqlx::query_scalar("SELECT count(*) FROM pg_trigger WHERE tgname='cli_state' AND tgrelid='app.cli_agent_items'::regclass")
             .fetch_one(tx.connection()).await.unwrap();
         assert_eq!(raw, 0);
+        let persisted_overview: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.cli_overview WHERE wid=app.current_wid()")
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+        assert_eq!(persisted_overview, 0);
+        tx.commit().await.unwrap();
+    }
+    isolated(run).await;
+}
+
+#[tokio::test]
+async fn overview_snapshot_loads_workbench_exclusions_team_holds_vault_and_timed_attention() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let c = WorkspaceCipher::from_root(&[6; 32], None).unwrap();
+        let now = now_ms();
+        let s1 = Uuid::new_v4();
+        let s2 = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO app.devices(wid,id,workspace_id,owner_user_id,name,platform,protocol_version,status,capabilities_json,created_at,version,connection) VALUES
+             (app.current_wid(),'d1','personal','owner','d1','mac','1','bound','[]',1,1,$1),
+             (app.current_wid(),'d2','personal','owner','d2','linux','1','bound','[]',1,1,$2)",
+        )
+        .bind(s1)
+        .bind(s2)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        tx.cli_link("d1", s1).await.unwrap();
+        tx.cli_link("d2", s2).await.unwrap();
+        tx.cli_directory(
+            "d1",
+            &json!({"full":true,"seq":1,"upserts":[
+                {"engine":"pi","nativeId":"run","cwd":"/a","configDir":"","state":"running","title":"run","lastActivityAt":1},
+                {"engine":"pi","nativeId":"held","cwd":"/a","configDir":"","state":"idle","title":"held","lastActivityAt":1},
+                {"engine":"pi","nativeId":"wb-arch","cwd":"/a","configDir":"","state":"running","title":"arch","lastActivityAt":1},
+                {"engine":"pi","nativeId":"old-seg","cwd":"/a","configDir":"","state":"running","title":"old","lastActivityAt":1},
+                {"engine":"pi","nativeId":"new-seg","cwd":"/a","configDir":"","state":"idle","title":"new","lastActivityAt":1}
+            ],"removes":[]}),
+        )
+        .await
+        .unwrap();
+        tx.cli_directory(
+            "d2",
+            &json!({"full":true,"seq":1,"upserts":[
+                {"engine":"codex","nativeId":"vault-idle","cwd":"/b","configDir":"","state":"idle","title":"v","lastActivityAt":1}
+            ],"removes":[]}),
+        )
+        .await
+        .unwrap();
+
+        // Team-held request must NOT count as waiting.
+        tx.cli_event(
+            "d1:pi:held",
+            &json!({"type":"cli.request","id":"held-1","kind":"permission","tool":"Write","summary":"s"}),
+            &c,
+            "personal",
+            "owner",
+        )
+        .await
+        .unwrap();
+        tx.cli_hold_request("d1:pi:held", "held-1", true)
+            .await
+            .unwrap();
+
+        // Workbench archived row and superseded segment must both be excluded.
+        sqlx::query(
+            "INSERT INTO app.cli_agent_workbench(wid,id,session_key,device_id,engine,cwd,archived,created_at,updated_at) VALUES
+             (app.current_wid(),'wb1','d1:pi:wb-arch','d1','pi','/a',1,1,1),
+             (app.current_wid(),'wb2','d1:pi:new-seg','d1','pi','/a',0,1,1)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_agent_workbench_segments(wid,workbench_id,seq,session_key,transition,created_at) VALUES
+             (app.current_wid(),'wb2',1,'d1:pi:old-seg','initial',1),
+             (app.current_wid(),'wb2',2,'d1:pi:new-seg','handoff',2)",
+        )
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        // Pending CLI vault request promotes d2:codex:vault-idle to waiting until expiry.
+        sqlx::query(
+            "INSERT INTO app.vault_requests(wid,id,kind,requester,cli_request_id,status,created_at,expires_at)
+             VALUES(app.current_wid(),'vr1','fill','cli:d2:codex:vault-idle','sec-req-1','pending',$1,$2)",
+        )
+        .bind(now)
+        .bind(now + 15_000)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        // Attention: one immediate `needs_you`, one immature error (matures in +10s), one interrupted error.
+        let recent_err = now - 10_000;
+        sqlx::query(
+            "INSERT INTO app.cli_session_attention
+             (wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,seen_at) VALUES
+             (app.current_wid(),'d1:pi:run','personal','owner','needs_you',1,NULL,NULL,NULL,0),
+             (app.current_wid(),'d1:pi:held','personal','owner','error',$1,$1,$1,'error',0),
+             (app.current_wid(),'d2:codex:vault-idle','personal','owner','error',1,1,1,'interrupted',0)",
+        )
+        .bind(recent_err)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        tx.cli_set("pause", &json!({"paused": true})).await.unwrap();
+        let online = vec!["d1".to_owned(), "d2".to_owned()];
+        let snap = tx.cli_overview_snapshot(&online, now).await.unwrap();
+        let empty = std::collections::HashSet::new();
+        assert_eq!(
+            snap.counts(&online, &empty, now),
+            CliOverviewCounts {
+                running: 1,
+                waiting: 1,
+                paused: true,
+                needs_you: 1,
+            }
+        );
+        // Earliest transition is the immature error maturing at `recent_err + 20_000` (= now + 10_000),
+        // ahead of the vault request expiry at `now + 15_000`.
+        assert_eq!(
+            snap.next_transition_at(&online, &empty, now),
+            Some(recent_err + ERROR_NEEDS_YOU_DELAY_MS)
+        );
+        assert_eq!(
+            snap.counts(&online, &empty, recent_err + ERROR_NEEDS_YOU_DELAY_MS),
+            CliOverviewCounts {
+                running: 1,
+                waiting: 1,
+                paused: true,
+                needs_you: 2,
+            }
+        );
+        assert_eq!(
+            snap.counts(&online, &empty, now + 15_000),
+            CliOverviewCounts {
+                running: 1,
+                waiting: 0,
+                paused: true,
+                needs_you: 2,
+            }
+        );
+        assert_eq!(
+            tx.cli_overview(&online, &[]).await.unwrap(),
+            json!({"running":1,"waiting":1,"paused":true,"needsYou":1})
+        );
         tx.commit().await.unwrap();
     }
     isolated(run).await;
@@ -1464,7 +1948,6 @@ async fn team_receipts_prove_one_origin_and_never_turn_missing_into_failure() {
         let key = "d:pi:sample";
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         tx.cli_directory("d", &directory("idle")).await.unwrap();
         let a = json!({"op":"send","id":"bot-msg","dispatchId":"x","toolCallId":"call","key":key,"actor":"bot:b","sentAt":13});
@@ -1524,16 +2007,14 @@ async fn team_receipts_prove_one_origin_and_never_turn_missing_into_failure() {
 }
 
 #[tokio::test]
-async fn media_usage_and_references_distinguish_empty_absent_and_query_failure() {
+async fn media_references_distinguish_absence_from_query_failure() {
     async fn run(db: Database) {
         let store = db.store().await;
         let (ctx, _) = workspace(db.wid, 1);
         let fence = ctx.claim(&store, &call()).await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
 
         // D14 can ask before the first workspace event exists.
-        assert_eq!(tx.cli_bytes().await, Ok(0));
         assert_eq!(tx.cli_object("missing").await, Ok(false));
         sqlx::query(SYNC_HEAD)
             .execute(tx.connection())
@@ -1552,35 +2033,28 @@ async fn media_usage_and_references_distinguish_empty_absent_and_query_failure()
         })
         .await
         .unwrap();
-        // Both probes must see uncommitted changes on the caller's PgWrite.
-        assert_eq!(tx.cli_bytes().await, Ok(3));
+        // The reference check sees uncommitted changes on the caller's PgWrite.
         assert_eq!(tx.cli_object("missing").await, Ok(false));
         assert_eq!(tx.cli_object("stored").await, Ok(true));
         tx.commit().await.unwrap();
 
         // Block only the image table in this disposable database. PostgreSQL
-        // aborts the transaction on lock timeout, so use one caller per probe.
+        // aborts the transaction on lock timeout.
         let mut blocker = db.admin.begin().await.unwrap();
         sqlx::query("LOCK TABLE app.cli_agent_images IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *blocker)
             .await
             .unwrap();
-        for usage in [true, false] {
+        {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             sqlx::query("SET LOCAL lock_timeout = '50ms'")
                 .execute(tx.connection())
                 .await
                 .unwrap();
-            if usage {
-                assert_eq!(tx.cli_bytes().await, Err(CoreError::Busy));
-            } else {
-                assert_eq!(tx.cli_object("stored").await, Err(CoreError::Busy));
-            }
+            assert_eq!(tx.cli_object("stored").await, Err(CoreError::Busy));
         }
         blocker.rollback().await.unwrap();
         let mut read = store.read(&ctx).await.unwrap();
-        assert_eq!(read.cli_bytes().await, Ok(3));
         assert_eq!(read.cli_object("stored").await, Ok(true));
     }
     isolated(run).await;
@@ -1595,7 +2069,6 @@ async fn producer_loss_releases_only_unadmitted_changes_and_late_failure_unlocks
         db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
         let c = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let socket = Uuid::new_v4();
         connect(&mut tx, socket).await;
         tx.cli_directory("d", &directory("idle")).await.unwrap();
@@ -1669,7 +2142,6 @@ async fn unknown_jobs_back_off_stop_and_only_resume_for_the_exact_receipt() {
         db.seed(&store, &ctx, &fence, SYNC_HEAD).await;
         let c = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, Uuid::new_v4()).await;
         tx.cli_directory("d", &directory("idle")).await.unwrap();
         let kind = "translation";
@@ -1716,7 +2188,6 @@ async fn registration_retries_only_results_and_keeps_uncertain_attempts_for_reco
         let cipher = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
         let socket = Uuid::new_v4();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, socket).await;
         let req = Operation {
             source: "reg:start",
@@ -1806,7 +2277,6 @@ async fn assistant_registration_rejects_stale_attempt_and_conflicting_receipt() 
         db.seed(&store, &ctx, &f, SYNC_HEAD).await;
         let cipher = WorkspaceCipher::from_root(&[22; 32], None).unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         connect(&mut tx, Uuid::new_v4()).await;
         tx.cli_directory("d", &directory("idle")).await.unwrap();
         tx.cli_schedule(
@@ -1888,7 +2358,6 @@ async fn restart_after_stop_success_releases_the_abandoned_owner_not_a_live_one(
         db.seed(&store, &ctx, &f, SYNC_HEAD).await;
         let c = WorkspaceCipher::from_root(&[7; 32], None).unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let socket = Uuid::new_v4();
         connect(&mut tx, socket).await;
         tx.cli_directory("d", &directory("idle")).await.unwrap();
@@ -1921,7 +2390,6 @@ async fn restart_after_stop_success_releases_the_abandoned_owner_not_a_live_one(
         assert!(tx.cli_changing(&board).await.unwrap());
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.cli_end_producer(None, now_ms() + 1).await.unwrap();
         tx.cli_recover(true, &c).await.unwrap();
         assert!(!tx.cli_changing(&board).await.unwrap());
@@ -2063,7 +2531,6 @@ async fn expired_stop_deadline_waits_for_all_matching_receipts_before_unlocking(
         tx.cli_end_producer(Some(owner), 0).await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &f).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.cli_recover(false, &c).await.unwrap();
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM app.cli_agent_ops WHERE wid=app.current_wid() AND status='unknown' AND op='stop_session'")
             .fetch_one(tx.connection()).await.unwrap();

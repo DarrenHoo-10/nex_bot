@@ -164,13 +164,17 @@ impl PgWrite {
                     .join(", ")
             )));
         }
-        exec!(
+        if exec!(
             self,
-            "UPDATE app.cli_team_runs SET status='finished',summary=$2,updated_at=$3,finished_at=$3 WHERE wid=app.current_wid() AND id=$1",
+            "UPDATE app.cli_team_runs SET status='finished',summary=$2,updated_at=$3,finished_at=$3
+             WHERE wid=app.current_wid() AND id=$1 AND xmin::text=$4 AND status IN ('active','paused')",
             run,
             c.cipher.encrypt(&summary)?,
-            c.now
-        );
+            c.now,
+            s(&c.run,"_version")
+        ) != 1 {
+            return Err(CoreError::Conflict);
+        }
         self.team_release_run(c.cipher, run, None, c.now).await?;
         Ok(success(
             "协作已结束并保存交付摘要。你现在可以直接向用户汇报最终结果。",

@@ -216,7 +216,6 @@ async fn exhausted_budget_without_work_never_reschedules_immediately() {
     isolated(|db| async move {
         let d = driver(&db).await;
         let mut tx = d.tx().await;
-        tx.lock_workflow().await.unwrap();
         // Consume the real budget before the first business item.
         tokio::time::sleep(Duration::from_millis(825)).await;
         assert!(tx.batch_full());

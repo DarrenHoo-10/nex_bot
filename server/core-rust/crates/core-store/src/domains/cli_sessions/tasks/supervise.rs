@@ -239,7 +239,6 @@ impl PgWrite {
     /// Wake exactly one receipt check after a definitive provider callback.
     /// The task remains 'unknown', so the worker cannot resend its payload.
     pub async fn cli_recheck_receipt(&mut self, kind: &str, source: &str) -> Result<bool> {
-        self.lock_workflow().await?;
         let n=sqlx::query("UPDATE app.cli_tasks SET due_at=0 WHERE wid=app.current_wid() AND kind=$1 AND source_key=$2 AND state='unknown'")
             .bind(kind).bind(source).execute(self.connection()).await.map_err(db_error)?;
         Ok(n.rows_affected() == 1)

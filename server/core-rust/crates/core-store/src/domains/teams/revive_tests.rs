@@ -69,7 +69,6 @@ macro_rules! case {
                 let fence=ctx.claim(&store,&call()).await?;
                 db.seed(&store,&ctx,&fence,&format!("{}{FAILED}",session_tests::SEED)).await;
                 let mut tx=store.write(&ctx,&fence).await?;
-                tx.lock_workflow().await?;
                 let $tx=&mut tx;
                 let $c=&WorkspaceCipher::from_workspace_key(&[3;32]).unwrap();
                 $body
@@ -462,4 +461,45 @@ case!(asking_marks_the_open_turn_and_cancels_its_nudge, |tx, c| {
         );
         assert_eq!(state, json!([turn, null]));
     }
+});
+
+case!(revival_cannot_take_a_seat_already_reused, |tx, c| {
+    exec!(
+        tx,
+        r#"UPDATE app.cli_team_runs SET limits_json='{"maxWorkers":1}' WHERE id='r'"#
+    );
+    assert_eq!(send(tx, c, &facts(LEAD, "idle"), false).await?["ok"], false);
+    assert_eq!(status(tx).await?["worker"], "failed");
+});
+
+case!(late_steer_ack_never_reopens_a_finished_run, |tx, c| {
+    exec!(
+        tx,
+        "UPDATE app.cli_team_workers SET status='active' WHERE id='w'"
+    );
+    exec!(
+        tx,
+        "UPDATE app.cli_team_dispatches SET status='reported' WHERE id='a'"
+    );
+    exec!(
+        tx,
+        "UPDATE app.cli_team_tasks SET status='succeeded' WHERE id='t'"
+    );
+    let result = send(tx, c, &facts(LEAD, "idle"), true).await?;
+    assert_eq!(result["uncertain"], true, "{result}");
+    let job = tx.team_claim(c, false, false).await?.unwrap();
+    assert_eq!(job.operation["follow"], true);
+    let done = tx
+        .team_call(
+            &command(LEAD, "done", json!({"body":"done"})),
+            &facts(LEAD, "idle"),
+            c,
+        )
+        .await?;
+    assert_eq!(done["ok"], true, "{done}");
+    tx.team_settle(c, &job, &json!({"ok":true,"status":"sent"}))
+        .await?;
+    let st = status(tx).await?;
+    assert_eq!(st["task"], "succeeded");
+    assert_eq!(st["dispatch"], json!(["reported"]));
 });

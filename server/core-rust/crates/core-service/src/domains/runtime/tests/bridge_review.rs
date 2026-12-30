@@ -111,7 +111,6 @@ async fn imported_mail_without_a_conversation_is_a_duplicate_but_not_a_matching_
             VALUES(app.current_wid(),'old','personal','b','fixture',1,'system','message','imported','legacy',100)").await;
         let port=bridge();
         let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let old=port.published(&mut tx,"b","legacy").await.unwrap().unwrap();
         assert!(old.duplicate && old.conversation_id.is_empty());
         let replay=port.publish(&mut tx,"b",Publish{role:DmRole::System,source:"legacy",content:"imported",sender:None,files:&[],session:None}).await.unwrap();
@@ -149,7 +148,6 @@ async fn read_only_inbox_and_content_share_privacy_and_topic_filters() {
         assert_eq!(port.unread(&mut read,"b",1).await.unwrap().count,0);
         drop(read);
         let mut tx=d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let messages=port.read(&mut tx,"b",0,20).await.unwrap();
         assert_eq!(messages.len(),1);
         assert_eq!(messages[0].content,"body-visible");

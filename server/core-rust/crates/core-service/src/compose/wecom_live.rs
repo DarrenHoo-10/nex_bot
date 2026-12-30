@@ -344,12 +344,6 @@ mod tests {
         ) -> core_domain::domains::sync_push::Pending<'a, bool> {
             Box::pin(async { Ok(false) })
         }
-        fn cli_bytes<'a>(
-            &'a self,
-            _: &'a mut core_store::postgres::PgWrite,
-        ) -> core_domain::domains::sync_push::Pending<'a, i64> {
-            Box::pin(async { Ok(0) })
-        }
         fn cli_object<'a>(
             &'a self,
             _: &'a mut core_store::postgres::PgWrite,

@@ -296,7 +296,6 @@ impl PgWrite {
         hooks: &Services,
         vault: &VaultKey,
     ) -> Result<usize> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         let mut queued = 0;
         for a in hooks.pending(self, 16).await? {
@@ -386,7 +385,6 @@ impl PgWrite {
         raw: &str,
         vault: &VaultKey,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         if raw.trim().is_empty() {
             return Ok(false);

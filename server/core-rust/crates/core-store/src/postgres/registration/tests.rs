@@ -144,6 +144,110 @@ mod postgres {
         }).await;
     }
 
+    struct Refresh<const IMMEDIATE: bool> {
+        key: &'static str,
+        privacy: bool,
+    }
+    impl<const IMMEDIATE: bool> sealed::Sealed for Refresh<IMMEDIATE> {}
+    impl<const IMMEDIATE: bool> Registration for Refresh<IMMEDIATE> {
+        type Output = ();
+        const IMMEDIATE_SYNC: bool = IMMEDIATE;
+        async fn record(&self, tx: &mut PgWrite) -> Result<()> {
+            if tx
+                .accept_delivery(
+                    "refresh",
+                    self.key,
+                    RequestHash::of(self.key.as_bytes()),
+                    self.key,
+                )
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
+            sqlx::query("INSERT INTO app.user_preferences VALUES(app.current_wid(),$1,'{}',1,0)")
+                .bind(self.key)
+                .execute(tx.connection())
+                .await
+                .map_err(db_error)?;
+            if self.privacy {
+                sqlx::query("SELECT control.mark_sync_privacy()")
+                    .execute(tx.connection())
+                    .await
+                    .map_err(db_error)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_batches_only_plain_refreshes_and_preserves_immediate_cursors() {
+        use crate::events::Cursor;
+        isolated(|db| async move {
+            let store = db.single_store().await;
+            let ctx = workspace(db.wid, 1).0;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            db.seed(&store, &ctx, &fence, HEAD).await;
+            let published = store.watch_sync();
+            let mut pending = store.watch_sync_outbox();
+            for key in ["one", "two"] {
+                let record = Refresh::<false> {
+                    key,
+                    privacy: false,
+                };
+                lose_ack(&store, &ctx, &fence, &record).await.unwrap();
+                assert!(pending.has_changed().unwrap());
+                pending.borrow_and_update();
+            }
+            assert!(!published.has_changed().unwrap());
+            let counts: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM app.inbound_receipt),
+                        (SELECT count(*) FROM app.user_preferences),
+                        (SELECT count(*) FROM control.sync_outbox)",
+            )
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(counts, (2, 2, 2));
+
+            let immediate = Refresh::<true> {
+                key: "immediate",
+                privacy: false,
+            };
+            lose_ack(&store, &ctx, &fence, &immediate).await.unwrap();
+            assert_eq!(*published.borrow(), Some(Cursor(1)));
+            let private = Refresh::<false> {
+                key: "private",
+                privacy: true,
+            };
+            lose_ack(&store, &ctx, &fence, &private).await.unwrap();
+            assert_eq!(*published.borrow(), Some(Cursor(2)));
+            let ordered = DeliveryChange {
+                source: "peer",
+                event_key: "event",
+                hash: RequestHash::of(b"state"),
+                receipt_id: "ack",
+                change: Change {
+                    kind: "state".into(),
+                    created_ms: 1,
+                },
+            };
+            lose_ack(&store, &ctx, &fence, &ordered).await.unwrap();
+            assert_eq!(*published.borrow(), Some(Cursor(3)));
+            assert!(store.has_pending_sync(&ctx).await.unwrap());
+            assert!(!store.publish_sync(&ctx, &fence).await.unwrap());
+            assert_eq!(*published.borrow(), Some(Cursor(4)));
+            assert!(!pending.has_changed().unwrap());
+            assert!(!store.has_pending_sync(&ctx).await.unwrap());
+            let epoch: i64 = sqlx::query_scalar("SELECT privacy_epoch FROM app.sync_head")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+            assert_eq!(epoch, 1);
+        })
+        .await;
+    }
+
     struct BusyWrite(Mutex<Vec<String>>);
     impl sealed::Sealed for BusyWrite {}
     impl Registration for BusyWrite {

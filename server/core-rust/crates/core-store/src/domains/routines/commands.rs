@@ -18,7 +18,7 @@ impl PgWrite {
         data: &Value,
         default_zone: &str,
     ) -> Result<Value> {
-        let now = self.routines_lock().await?;
+        let now = self.routines_now().await?;
         let bot = text(&data["botId"], 100)?;
         let name = text(&data["name"], 100)?;
         let prompt = text(&data["prompt"], 16000)?;
@@ -152,7 +152,7 @@ impl PgWrite {
             return Err(invalid("启用状态无效"));
         }
         let id = text(&data["id"], 100)?;
-        let now = self.routines_lock().await?;
+        let now = self.routines_now().await?;
         let row = self.plan(id).await?.ok_or_else(|| {
             invalid(if action == "run" {
                 "例行任务不存在"
@@ -222,7 +222,7 @@ impl PgWrite {
         if call["tool_name"] == "routine.list" {
             return self.routine_list_tool(call).await;
         }
-        let now = self.routines_lock().await?;
+        let now = self.routines_now().await?;
         let wid = self.context().wid();
         let key = s(call, "id")?;
         let hash = s(call, "argument_hash")?;
@@ -336,7 +336,6 @@ impl PgWrite {
         if task_ids.is_empty() {
             return Ok(());
         }
-        self.lock_workflow().await?;
         sqlx::query(Self::REDACT_ROUTINES)
             .bind(self.context().wid())
             .bind(task_ids)

@@ -91,7 +91,6 @@ impl PgWrite {
         action: Action,
         v: &Value,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let book = self.selection_book(None).await?;
         let mut change = Change {
             audit: None,
@@ -410,7 +409,6 @@ impl PgWrite {
         e: &str,
         items: &DirectoryNames<'_>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.model_connections WHERE wid=app.current_wid() AND provider_id=$1 AND endpoint=$2 AND status<>'revoked')").bind(p).bind(e).fetch_one(self.connection()).await.map_err(db_error)?{return Ok(())}
         // A truncated listing changes only the models actually returned.
         // Hash join the old keys rather than subtracting each key in turn.

@@ -86,11 +86,13 @@ async fn fill_once_reopen_revoke_and_expire() {
             channel: "app",
         };
         let (_, _, version) = tx.vault_describe_ref(id, "pwd").await.expect("metadata");
+        let created = tx.vault_mask_epoch().await.unwrap();
         let material = tx
             .vault_resolve(&key, id, version, &["pwd".into()], &audit)
             .await
             .expect("sink");
         assert!(material.field("pwd") == Some("fixture-canary"));
+        assert_eq!(tx.vault_mask_epoch().await.unwrap(), created);
         assert_eq!(
             tx.vault_redact(&key, "fixture-canary")
                 .await
@@ -120,6 +122,8 @@ async fn fill_once_reopen_revoke_and_expire() {
         )
         .await
         .expect("replace");
+        let edited = tx.vault_mask_epoch().await.unwrap();
+        assert!(edited > created);
         assert!(
             tx.vault_resolve(&key, id, version, &["pwd".into()], &audit)
                 .await
@@ -146,6 +150,8 @@ async fn fill_once_reopen_revoke_and_expire() {
         )
         .await
         .expect("delete");
+        let deleted = tx.vault_mask_epoch().await.unwrap();
+        assert!(deleted > edited);
         assert!(
             !tx.vault_masks(&key)
                 .await
@@ -162,6 +168,7 @@ async fn fill_once_reopen_revoke_and_expire() {
         )
         .await
         .expect("restore");
+        assert!(tx.vault_mask_epoch().await.unwrap() > deleted);
         assert!(
             tx.vault_masks(&key)
                 .await
@@ -215,8 +222,10 @@ async fn fill_once_reopen_revoke_and_expire() {
         assert!(tx.vault_item(id, false).await.is_ok());
         tx.commit().await.expect("page");
         let mut tx = restarted.write(&ctx, &f).await.expect("last");
+        let before_purge = tx.vault_mask_epoch().await.unwrap();
         assert!(!tx.vault_purge().await.expect("last page"));
         assert!(tx.vault_item(id, false).await.is_err());
+        assert!(tx.vault_mask_epoch().await.unwrap() > before_purge);
         tx.commit().await.expect("done");
     }
     isolated(scenario).await;
@@ -350,11 +359,20 @@ async fn cli_secret_cards_project_into_cli_requests_overview_and_emit_vault_cli_
         assert_eq!(projected["expiresAt"], fill_card["expiresAt"]);
         assert_eq!(projected["secret"]["requestId"], fill_rid);
         assert_eq!(projected["secret"]["kind"], "fill");
-        assert_eq!(projected["secret"]["scene"], "SiliconFlow Embedding & Rerank");
+        assert_eq!(
+            projected["secret"]["scene"],
+            "SiliconFlow Embedding & Rerank"
+        );
         assert_eq!(projected["secret"]["status"], "pending");
         assert_eq!(projected["secret"]["update"], false);
         assert!(projected["secret"].get("itemId").is_none());
-        assert_eq!(projected["secret"]["form"]["fields"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            projected["secret"]["form"]["fields"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
 
         // Filtered by key: session_key sees both, other_key sees none.
         assert_eq!(
@@ -373,7 +391,6 @@ async fn cli_secret_cards_project_into_cli_requests_overview_and_emit_vault_cli_
         // Overview counts session_key as waiting even after regular card is removed.
         drop(read);
         let mut tx = store.write(&ctx, &f).await.expect("drop perm");
-        tx.lock_workflow().await.expect("lock");
         sqlx::query("DELETE FROM app.cli_agent_requests WHERE wid=$1 AND id='perm-1'")
             .bind(db.wid)
             .execute(tx.connection())
@@ -418,7 +435,10 @@ async fn cli_secret_cards_project_into_cli_requests_overview_and_emit_vault_cli_
         else {
             panic!("expected reveal card");
         };
-        let reveal_rid = reveal_card["requestId"].as_str().expect("reveal rid").to_owned();
+        let reveal_rid = reveal_card["requestId"]
+            .as_str()
+            .expect("reveal rid")
+            .to_owned();
         tx.commit().await.expect("reveal commit");
         assert_eq!(
             topics.try_recv().expect("reveal create notice").topic,
@@ -444,7 +464,14 @@ async fn cli_secret_cards_project_into_cli_requests_overview_and_emit_vault_cli_
         // Deciding reveal must emit VAULT_CLI notice and remove card from cli_requests.
         let mut tx = store.write(&ctx, &f).await.expect("decide reveal");
         let revealed = tx
-            .vault_decide(&vault_key, &reveal_rid, Decision::Reveal, &Value::Null, "user-sess", None)
+            .vault_decide(
+                &vault_key,
+                &reveal_rid,
+                Decision::Reveal,
+                &Value::Null,
+                "user-sess",
+                None,
+            )
             .await
             .expect("revealed");
         assert_eq!(revealed["values"]["api_key"], "sk-fixture-secret-value");
@@ -507,4 +534,276 @@ async fn cli_secret_cards_project_into_cli_requests_overview_and_emit_vault_cli_
         );
     }
     isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn committed_masks_are_cached_but_a_rolled_back_epoch_is_reusable() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())",
+        )
+        .await;
+        let key = VaultKey::from_root(&[21; 32], None).unwrap();
+        let audit = Audit::app("test", None);
+        let body = |value: &str| {
+            json!({
+                "scene":"fixture",
+                "form":{"fields":[{"type":"password","key":"pwd","label":"PIN"}]},
+                "values":{"pwd":value},
+            })
+        };
+        let mut notices = store.subscribe_topics();
+        let mut watch = crate::domains::runtime::RuntimeWatch::new(db.wid);
+        let stamp = watch.snapshot().await;
+        let mut baseline = store.read(&ctx).await.unwrap();
+        let (initial, empty) = baseline.vault_mask_snapshot(&key).await.unwrap();
+        assert_eq!(initial, 0);
+        assert!(empty.is_empty());
+        let mut aborted = store.write(&ctx, &f).await.unwrap();
+        aborted
+            .vault_create(&key, &body("discarded-value"), "test", &audit)
+            .await
+            .unwrap();
+        let (candidate, pending) = aborted.vault_mask_snapshot(&key).await.unwrap();
+        assert!(pending.contains("discarded-value"));
+        drop(aborted);
+        assert!(notices.try_recv().is_err());
+
+        let mut write = store.write(&ctx, &f).await.unwrap();
+        let item = write
+            .vault_create(&key, &body("committed-value"), "test", &audit)
+            .await
+            .unwrap();
+        assert_eq!(write.vault_mask_epoch().await.unwrap(), candidate);
+        assert!(notices.try_recv().is_err());
+        assert!(watch.if_current(stamp, || ()).is_some());
+        // No baseline row exists yet. A new receipt cannot install epoch
+        // zero over the first secret, even while its insert is in flight.
+        let mut first = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(first.vault_mask_epoch().await.unwrap(), initial);
+        let (validation, committed) = tokio::join!(
+            biased;
+            first.check_vault_mask_epoch(initial),
+            write.commit()
+        );
+        committed.unwrap();
+        assert_eq!(validation, Err(CoreError::Conflict));
+        drop(first);
+        assert_eq!(notices.try_recv().unwrap().topic, VAULT_MASK_TOPIC);
+        assert!(watch.if_current(stamp, || ()).is_none());
+
+        let mut read = store.read(&ctx).await.unwrap();
+        let (epoch, current) = read.vault_mask_snapshot(&key).await.unwrap();
+        assert_eq!(epoch, candidate);
+        assert!(current.contains("committed-value"));
+        assert!(!current.contains("discarded-value"));
+        assert!(key.cached_masks(Uuid::new_v4(), db.cut).is_none());
+        assert!(key.cached_masks(db.wid, Uuid::new_v4()).is_none());
+        // A slower reader can finish later without downgrading the cache.
+        assert!(
+            baseline
+                .vault_mask_snapshot(&key)
+                .await
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        assert!(Arc::ptr_eq(
+            &current,
+            &read.vault_mask_snapshot(&key).await.unwrap().1
+        ));
+        drop(baseline);
+        drop(read);
+
+        // A ciphertext-only rotation changes no vault_items.version.
+        let id = item["id"].as_str().unwrap();
+        let values = vault::merge(&item["form"], &json!({"pwd":"rotated-value"}), None).unwrap();
+        let mut write = store.write(&ctx, &f).await.unwrap();
+        sqlx::query("UPDATE app.secrets SET ciphertext=$2 WHERE id='vault:'||$1")
+            .bind(id)
+            .bind(key.seal(id, &values).unwrap())
+            .execute(write.connection())
+            .await
+            .unwrap();
+        write.commit().await.unwrap();
+        let (rotated, active) = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .vault_mask_snapshot(&key)
+            .await
+            .unwrap();
+        assert!(rotated > epoch);
+        assert!(active.contains("rotated-value"));
+        assert!(!active.contains("committed-value"));
+        assert!(current.contains("committed-value"));
+        let mut stale = store.write(&ctx, &f).await.unwrap();
+        assert_eq!(
+            stale.check_vault_mask_epoch(epoch).await,
+            Err(CoreError::Conflict)
+        );
+        drop(stale);
+
+        // Two settlements can both validate before either commits. Neither
+        // advances the epoch, and checks never survive a transaction.
+        let mut a = store.write(&ctx, &f).await.unwrap();
+        let mut b = store.write(&ctx, &f).await.unwrap();
+        a.check_vault_mask_epoch(rotated).await.unwrap();
+        a.check_vault_mask_epoch(rotated).await.unwrap();
+        b.check_vault_mask_epoch(rotated).await.unwrap();
+        a.commit().await.unwrap();
+        b.commit().await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        assert_eq!(read.vault_mask_epoch().await.unwrap(), rotated);
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM app.vault_mask_checks)")
+                .fetch_one(read.connection())
+                .await
+                .unwrap()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn competing_bot_and_cli_fills_respect_each_scope_and_supersede_once() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        for (first, second, conv) in [("bot:a", "bot:b", Some("shared")), ("cli:q", "cli:q", None)]
+        {
+            let issue = async |actor: &str, scene: &str| {
+                let mut tx = store.write(&ctx, &fence).await?;
+                let card = tx
+                    .vault_issue(
+                        actor,
+                        false,
+                        &json!({
+                            "scene":scene,"conversationId":conv,
+                            "form":{"fields":[{"key":"pwd","label":"PIN","type":"password"}]}
+                        }),
+                    )
+                    .await?;
+                tx.commit().await?;
+                Ok::<_, CoreError>(card["requestId"].as_str().unwrap().to_owned())
+            };
+            let (a, b) = tokio::join!(issue(first, "one"), issue(second, "two"));
+            let original = a.unwrap();
+            b.unwrap();
+            let (a, b) = tokio::join!(issue(first, "three"), issue(second, "four"));
+            assert!(matches!(
+                (a, b),
+                (Ok(_), Err(CoreError::Vault { status: 429, .. }))
+                    | (Err(CoreError::Vault { status: 429, .. }), Ok(_))
+            ));
+            let (a, b) = tokio::join!(issue(first, "one"), issue(first, "one"));
+            a.unwrap();
+            b.unwrap();
+            let mut tx = store.read(&ctx).await.unwrap();
+            assert_eq!(
+                tx.vault_request_status(&original).await.unwrap().as_deref(),
+                Some("superseded")
+            );
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.vault_requests WHERE status='pending'
+                 AND conversation_id IS NOT DISTINCT FROM $1",
+            )
+            .bind(conv)
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(pending, 3);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn parallel_creates_succeed_and_only_one_card_uses_the_final_hourly_reveal() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid) VALUES(app.current_wid())",
+        )
+        .await;
+        let key = VaultKey::from_root(&[1; 32], None).unwrap();
+        let create = async |scene: &str| {
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            let item = tx
+                .vault_create(
+                    &key,
+                    &json!({
+                        "scene":scene, "values":{"pwd":"fixture"},
+                        "form":{"fields":[{"key":"pwd","label":"PIN","type":"password"}]}
+                    }),
+                    "cli:q",
+                    &Audit::app("cli:q", None),
+                )
+                .await
+                .unwrap();
+            let card = tx
+                .vault_issue("user", true, &json!({"itemId":item["id"]}))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            card["requestId"].as_str().unwrap().to_owned()
+        };
+        let (a, b) = tokio::join!(create("one"), create("two"));
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.vault_events(wid,id,item_id,actor,action,channel,created_at)
+             SELECT app.current_wid(), n::text, 'prior', 'user:s', 'reveal', 'app',
+                    floor(extract(epoch FROM clock_timestamp())*1000)::bigint
+             FROM generate_series(1,19) AS prior(n)",
+        )
+        .await;
+        let reveal = async |id: &str| {
+            let mut tx = store.write(&ctx, &fence).await?;
+            tx.vault_decide(&key, id, Decision::Reveal, &Value::Null, "s", None)
+                .await?;
+            tx.commit().await?;
+            Ok::<_, CoreError>(())
+        };
+        let results = tokio::join!(reveal(&a), reveal(&b));
+        let pending = match results {
+            (Ok(()), Err(CoreError::Vault { status: 429, .. })) => b,
+            (Err(CoreError::Vault { status: 429, .. }), Ok(())) => a,
+            other => panic!("expected exactly one reveal, got {other:?}"),
+        };
+        let mut tx = store.read(&ctx).await.unwrap();
+        assert_eq!(
+            tx.vault_request_status(&pending).await.unwrap().as_deref(),
+            Some("pending")
+        );
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE action='create'), count(*) FILTER (WHERE action='reveal')
+             FROM app.vault_events",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(counts, (2, 20));
+    })
+    .await;
 }
