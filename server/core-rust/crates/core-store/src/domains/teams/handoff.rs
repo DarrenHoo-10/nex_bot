@@ -1073,6 +1073,28 @@ impl PgWrite {
         Ok(())
     }
 
+    async fn resolve_current_worker_name(&mut self, run: &str, name: &str) -> Result<String> {
+        let mut current = self.team_worker(run, name).await?;
+        if current.is_null() {
+            return Ok(name.to_owned());
+        }
+        let mut seen = HashSet::from([s(&current, "id").to_owned()]);
+        while let Some(next_id) = current["review_replaced_by"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+        {
+            if !seen.insert(next_id.to_owned()) {
+                break;
+            }
+            let next = self.team_member(next_id).await?;
+            if next.is_null() {
+                break;
+            }
+            current = next;
+        }
+        Ok(s(&current, "name").to_owned())
+    }
+
     /// Drives persistent handoffs across `stopping -> launching` and 5-minute timeout rollback.
     /// Runs during `team_sweep`, including after Core restart.
     pub(super) async fn team_handoff_tick(
@@ -1086,7 +1108,9 @@ impl PgWrite {
         let pending = rows!(
             self,
             "SELECT to_jsonb(h) FROM app.cli_team_handoffs h
-             WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('requested','stopping','launching')
+             WHERE wid=app.current_wid() AND run_id=$1
+               AND (status IN ('requested','stopping')
+                    OR status='launching' AND NOT EXISTS(SELECT FROM app.cli_team_tasks t WHERE t.wid=h.wid AND t.worker_id=h.new_worker_id))
              ORDER BY created_at ASC, request_id ASC LIMIT 20",
             run
         );
@@ -1183,18 +1207,60 @@ impl PgWrite {
             if h["status"] == "launching" && automate {
                 // Single-launch guard: once the task is created for new_worker,
                 // never create a duplicate task or launch a second time.
+                if new["status"] != "starting" {
+                    continue;
+                }
                 let existing_task = self.team_task(&new_id).await?;
                 if !existing_task.is_null() {
                     continue;
                 }
-                let device_ready = facts.synced
-                    && facts.devices.iter().any(|d| {
-                        d["id"] == new["device_id"]
-                            && d["online"] == true
-                            && d["syncing"] != true
-                    });
-                if !device_ready {
-                    continue;
+                let mut old_task = self.team_task(&old_id).await?;
+                if old_task.is_null() {
+                    let mut cursor = old_id.clone();
+                    let mut seen = HashSet::from([cursor.clone()]);
+                    while seen.len() < 32 {
+                        let prev_id = one!(
+                            self,
+                            "SELECT to_jsonb(w.id) FROM app.cli_team_workers w
+                             WHERE w.wid=app.current_wid() AND w.run_id=$1 AND w.review_replaced_by=$2 LIMIT 1",
+                            run,
+                            &cursor
+                        );
+                        let Some(pid) = prev_id.as_str().filter(|v| !v.is_empty()) else {
+                            break;
+                        };
+                        if !seen.insert(pid.to_owned()) {
+                            break;
+                        }
+                        let candidate = self.team_task(pid).await?;
+                        if !candidate.is_null() {
+                            old_task = candidate;
+                            break;
+                        }
+                        cursor = pid.to_owned();
+                    }
+                }
+                let rounds = old_task["rounds"].as_i64().unwrap_or(1).max(1);
+                let raw_deps = strings(&parse(&old_task, "after_json"), 20);
+                let mut deps = Vec::with_capacity(raw_deps.len());
+                for dep in &raw_deps {
+                    deps.push(self.resolve_current_worker_name(run, dep).await?);
+                }
+                let after_json = json!(&deps).to_string();
+                let deps_ready = matches!(
+                    self.team_dependencies(run, &deps).await?,
+                    DepState::Ready
+                );
+                if deps_ready {
+                    let device_ready = facts.synced
+                        && facts.devices.iter().any(|d| {
+                            d["id"] == new["device_id"]
+                                && d["online"] == true
+                                && d["syncing"] != true
+                        });
+                    if !device_ready {
+                        continue;
+                    }
                 }
                 let note = match h["note"].as_str() {
                     Some(enc) => cipher.decrypt(enc)?.to_string(),
@@ -1203,17 +1269,24 @@ impl PgWrite {
                 let (brief, _) = self
                     .team_build_handoff_brief(cipher, facts, run, &old, &note)
                     .await?;
-                let old_task = self.team_task(&old_id).await?;
-                let rounds = old_task["rounds"].as_i64().unwrap_or(1).max(1);
-                let after_json = old_task["after_json"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or("[]");
+                let old_launch = parse(&old_task, "launch_json");
+                let raw_in_target = s(&old_launch, "inTarget");
+                let in_target = if old["session_key"].is_null()
+                    && !matches!(raw_in_target, "" | "here")
+                {
+                    if raw_in_target == "worktree" {
+                        "worktree".to_owned()
+                    } else {
+                        self.resolve_current_worker_name(run, raw_in_target).await?
+                    }
+                } else {
+                    "here".to_owned()
+                };
                 let launch_spec = compact(json!({
                     "engine": h["engine"],
                     "deviceId": new["device_id"],
                     "cwd": new["cwd"],
-                    "inTarget": "here",
+                    "inTarget": in_target,
                     "permissions": new["permissions"],
                     "model": h["model"],
                     "effort": h["effort"],
@@ -1221,11 +1294,12 @@ impl PgWrite {
                     "accountId": h["account_id"],
                     "callRequestId": &req,
                 }));
+                let task_status = if deps_ready { "ready" } else { "waiting" };
                 let task_id = id();
                 exec!(
                     self,
                     "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,role,title,spec,launch_json,after_json,status,rounds,created_at,updated_at)
-                     VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,'ready',$9,$10,$10)",
+                     VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)",
                     &task_id,
                     run,
                     &new_id,
@@ -1233,11 +1307,29 @@ impl PgWrite {
                     s(&new, "title"),
                     cipher.encrypt(&brief)?,
                     launch_spec.to_string(),
-                    after_json,
+                    &after_json,
+                    task_status,
                     rounds,
                     now
                 );
-                if let Some(role) = h["gate_role"].as_str() {
+                if !deps_ready {
+                    // Keep review gate waiting until dependencies pass and recover.rs releases the task.
+                    if h["gate_role"].as_str() == Some("implementer") {
+                        let action = h["prev_gate_action"]
+                            .as_str()
+                            .filter(|v| !v.is_empty())
+                            .unwrap_or("baseline");
+                        exec!(
+                            self,
+                            "UPDATE app.cli_team_reviews SET phase='waiting',action=$2,stalled_at=NULL,updated_at=$3
+                             WHERE wid=app.current_wid() AND run_id=$1 AND implementer=$4",
+                            run,
+                            action,
+                            now,
+                            &new_id
+                        );
+                    }
+                } else if let Some(role) = h["gate_role"].as_str() {
                     if role == "reviewer" {
                         exec!(
                             self,

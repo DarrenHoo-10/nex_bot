@@ -113,6 +113,12 @@ impl Command<'_> {
         json!({"caller":self.key,"command":self.call.command,"request":self.request})
     }
 }
+pub(super) enum DepState {
+    Ready,
+    Waiting(Vec<String>),
+    Failed { dep: String, phase: String },
+    Missing(String),
+}
 impl<M> PgTx<M> {
     async fn team_time(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
@@ -178,6 +184,35 @@ impl<M> PgTx<M> {
             s(&self.team_task(w).await?, "status"),
             self.team_gate(w).await?["phase"].as_str(),
         ))
+    }
+    pub(super) async fn team_dependencies(
+        &mut self,
+        run: &str,
+        after: &[String],
+    ) -> Result<DepState> {
+        let mut pending = Vec::new();
+        for dep in after {
+            let w = self.team_worker(run, dep).await?;
+            if w.is_null() {
+                return Ok(DepState::Missing(dep.clone()));
+            }
+            let phase = self.team_dependency(&w).await?;
+            match phase.as_str() {
+                "accepted" => {}
+                "failed" | "cancelled" => {
+                    return Ok(DepState::Failed {
+                        dep: dep.clone(),
+                        phase,
+                    });
+                }
+                _ => pending.push(dep.clone()),
+            }
+        }
+        if pending.is_empty() {
+            Ok(DepState::Ready)
+        } else {
+            Ok(DepState::Waiting(pending))
+        }
     }
 }
 impl PgRead {

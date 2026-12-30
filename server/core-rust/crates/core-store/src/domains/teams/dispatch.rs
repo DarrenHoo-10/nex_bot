@@ -389,23 +389,18 @@ impl PgWrite {
             )));
         }
         let after = strings(&a["after"], 20);
-        let mut pending = vec![];
-        for dep in &after {
-            let w = self.team_worker(c.run_id(), dep).await?;
-            if w.is_null() {
+        let pending = match self.team_dependencies(c.run_id(), &after).await? {
+            DepState::Ready => Vec::new(),
+            DepState::Waiting(pending) => pending,
+            DepState::Missing(dep) => {
                 return Ok(fail(format!("`--after` 指定的工人 {dep} 不存在")));
             }
-            let phase = self.team_dependency(&w).await?;
-            match phase.as_str() {
-                "accepted" => {}
-                "failed" | "cancelled" => {
-                    return Ok(fail(format!(
-                        "依赖的工人 {dep} 未能成功完成（状态：{phase}），无法作为 --after 依赖"
-                    )));
-                }
-                _ => pending.push(dep.clone()),
+            DepState::Failed { dep, phase } => {
+                return Ok(fail(format!(
+                    "依赖的工人 {dep} 未能成功完成（状态：{phase}），无法作为 --after 依赖"
+                )));
             }
-        }
+        };
         if by_worker && pending.is_empty() && other["session_key"].is_null() {
             return Ok(fail(format!(
                 "工人 {mode} 尚未启动完成，无法立即共用其目录；请加上 `--after {mode}` 或等待其启动完成"

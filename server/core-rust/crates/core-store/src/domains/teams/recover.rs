@@ -224,47 +224,43 @@ impl PgWrite {
             }
             let tasks = rows!(
                 self,
-                "SELECT to_jsonb(t) FROM app.cli_team_tasks t JOIN app.cli_team_workers w ON (w.wid,w.id)=(t.wid,t.worker_id) WHERE t.wid=app.current_wid() AND t.run_id=$1 AND t.status IN ('waiting','ready') AND w.status='starting' AND NOT EXISTS(SELECT FROM app.cli_team_dispatches d WHERE d.wid=t.wid AND d.task_id=t.id AND d.status IN ('starting','running','unknown')) AND NOT EXISTS(SELECT FROM app.cli_team_handoffs h WHERE h.wid=w.wid AND h.new_worker_id=w.id AND h.status IN ('requested','stopping','launching')) ORDER BY t.created_at,t.legacy_seq LIMIT 20",
+                "SELECT to_jsonb(t) FROM app.cli_team_tasks t JOIN app.cli_team_workers w ON (w.wid,w.id)=(t.wid,t.worker_id) WHERE t.wid=app.current_wid() AND t.run_id=$1 AND t.status IN ('waiting','ready') AND w.status='starting' AND NOT EXISTS(SELECT FROM app.cli_team_dispatches d WHERE d.wid=t.wid AND d.task_id=t.id AND d.status IN ('starting','running','unknown')) AND NOT EXISTS(SELECT FROM app.cli_team_handoffs h WHERE h.wid=w.wid AND h.new_worker_id=w.id AND (h.status IN ('requested','stopping') OR h.status='launching' AND t.status<>'waiting')) ORDER BY t.created_at,t.legacy_seq LIMIT 20",
                 run
             );
             for t in tasks {
                 let worker = s(&t, "worker_id");
-                let mut ready = true;
-                for dep in strings(&parse(&t, "after_json"), 20) {
-                    let w = self.team_worker(run, &dep).await?;
-                    match self.team_dependency(&w).await?.as_str() {
-                        "accepted" => {}
-                        "failed" | "cancelled" => {
-                            exec!(
-                                self,
-                                "UPDATE app.cli_team_tasks SET status='blocked',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
-                                s(&t, "id"),
-                                now
-                            );
-                            exec!(
-                                self,
-                                "UPDATE app.cli_team_workers SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
-                                worker,
-                                now
-                            );
-                            let gate = self.team_gate(worker).await?;
-                            if gate["implementer"] == worker {
-                                self.team_end_review(cipher, &gate, true, now).await?;
-                            }
-                            self.team_notice(
-                                cipher,
-                                run,
-                                &format!("依赖的工人 {dep} 未能成功完成"),
-                                now,
-                            )
-                            .await?;
-                            changed = true;
-                            ready = false;
-                            break;
+                let deps = strings(&parse(&t, "after_json"), 20);
+                let ready = match self.team_dependencies(run, &deps).await? {
+                    DepState::Ready => true,
+                    DepState::Failed { dep, .. } => {
+                        exec!(
+                            self,
+                            "UPDATE app.cli_team_tasks SET status='blocked',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                            s(&t, "id"),
+                            now
+                        );
+                        exec!(
+                            self,
+                            "UPDATE app.cli_team_workers SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
+                            worker,
+                            now
+                        );
+                        let gate = self.team_gate(worker).await?;
+                        if gate["implementer"] == worker {
+                            self.team_end_review(cipher, &gate, true, now).await?;
                         }
-                        _ => ready = false,
+                        self.team_notice(
+                            cipher,
+                            run,
+                            &format!("依赖的工人 {dep} 未能成功完成"),
+                            now,
+                        )
+                        .await?;
+                        changed = true;
+                        false
                     }
-                }
+                    DepState::Waiting(_) | DepState::Missing(_) => false,
+                };
                 if ready {
                     let w = self.team_member(worker).await?;
                     if !facts.devices.iter().any(|d| {

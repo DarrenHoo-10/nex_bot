@@ -1742,3 +1742,421 @@ async fn case_10_collaboration_card_handed_to_and_taken_from_directions() {
     }
     isolated(scenario).await;
 }
+
+// ============================================================================
+// Case 11: Handoff while waiting on `--after` dependency (including `--in <dep>`):
+// - Waiting worker has no session so no stop confirmation needed; brief still built
+// - Does NOT start while dependency is unfinished, and does NOT falsely time out (>5 min)
+// - After dependency succeeds, launches ONCE in dependency's actual worktree dir and report is accepted
+// - When dependency fails, never launches and fails/blocks like a normal waiting task
+// ============================================================================
+#[tokio::test]
+async fn case_11_waiting_dependency_handoff_in_target_and_timeout_guard() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[21; 32]).unwrap();
+        let mut facts = base_facts();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        // 1) Start upstream worker agy-1 in a worktree (its cwd will move to /repo-wt/agy-1 on start).
+        let r1 = tx
+            .team_call(
+                &lead_call(
+                    "c11-dep-start",
+                    "start",
+                    json!({
+                        "agent": "agy",
+                        "title": "前置实现",
+                        "body": "完成基础模块",
+                        "in": "worktree"
+                    }),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&r1["data"], "runId").to_owned();
+
+        // 2) Queue downstream worker claude-1 waiting on agy-1 AND targeting agy-1's directory (--in agy-1).
+        let r2 = tx
+            .team_call(
+                &lead_call(
+                    "c11-wait-start",
+                    "start",
+                    json!({
+                        "agent": "claude",
+                        "title": "下游集成",
+                        "body": "在前置目录里接着做集成测试",
+                        "after": ["agy-1"],
+                        "in": "agy-1"
+                    }),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["data"]["status"], "waiting");
+
+        // Settle agy-1 start so its actual cwd becomes /repo-wt/agy-1 (while still running!).
+        let dep_key = "dev:agy:c11dep";
+        let start_ops = claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": dep_key, "cwd": "/repo-wt/agy-1"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        assert_eq!(start_ops.iter().filter(|o| o["op"] == "start").count(), 1);
+        facts.sessions.insert(
+            dep_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "cwd": "/repo-wt/agy-1"}),
+        );
+
+        // 3) Handoff waiting worker claude-1 -> codex-1 while agy-1 is still running.
+        let handed = tx
+            .team_call(
+                &lead_call(
+                    "c11-ho",
+                    "handoff",
+                    json!({"worker": "claude-1", "to": "codex", "note": "等前置完成后在它目录接着做"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+        assert_eq!(handed["data"]["worker"], "codex-1");
+
+        // Waiting worker had no session, so NO stop effect is staged.
+        let stop_effects: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_team_effects WHERE wid=app.current_wid() AND run_id=$1 AND operation='stop'",
+        )
+        .bind(&run)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(stop_effects, 0, "waiting worker has no session to stop");
+
+        // 4) Sweep while dependency agy-1 is unfinished -> task must stay `waiting`, NEVER start!
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let new_w = tx.team_worker(&run, "codex-1").await.unwrap();
+        assert_eq!(new_w["status"], "starting");
+        let new_task = tx.team_task(s(&new_w, "id")).await.unwrap();
+        assert_eq!(new_task["status"], "waiting");
+        assert_eq!(parse(&new_task, "after_json"), json!(["agy-1"]));
+        assert_eq!(parse(&new_task, "launch_json")["inTarget"], "agy-1");
+        let brief = cipher.decrypt(s(&new_task, "spec")).unwrap().to_string();
+        assert!(brief.contains("在前置目录里接着做集成测试"));
+        assert!(brief.contains("等前置完成后在它目录接着做"));
+        assert!(brief.contains("同一目录接着做，先运行 nex task。"));
+
+        let launches_before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND worker_id=$1",
+        )
+        .bind(s(&new_w, "id"))
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(launches_before, 0, "must not launch before dependency finishes");
+
+        // 5) Backdate handoff created_at by > 5 minutes and sweep -> MUST NOT time out / fail!
+        let old_created = tx.team_time().await.unwrap() - 600_000;
+        sqlx::query(
+            "UPDATE app.cli_team_handoffs SET created_at=$1 WHERE wid=app.current_wid() AND request_id='c11-ho'",
+        )
+        .bind(old_created)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let ho_status: String = sqlx::query_scalar(
+            "SELECT status FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='c11-ho'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(ho_status, "launching", "waiting handoff must not hit 5-min stop timeout");
+        assert_eq!(tx.team_worker(&run, "codex-1").await.unwrap()["status"], "starting");
+        assert_eq!(tx.team_task(s(&new_w, "id")).await.unwrap()["status"], "waiting");
+
+        // 6) Upstream agy-1 succeeds -> sweep twice -> codex-1 launches EXACTLY ONCE in /repo-wt/agy-1!
+        let dep_w = tx.team_worker(&run, "agy-1").await.unwrap();
+        let dep_task = tx.team_task(s(&dep_w, "id")).await.unwrap();
+        let dep_rep = tx
+            .team_call(
+                &worker_call(
+                    "agy:c11dep",
+                    "c11-dep-rep",
+                    "report",
+                    json!({
+                        "outcome": "succeeded",
+                        "assignmentId": dep_task["assignment_id"],
+                        "brief": "基础模块完成",
+                        "body": "基础模块已完成"
+                    }),
+                ),
+                &worker_facts(&facts, "agy:c11dep"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dep_rep["ok"], true);
+
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let launches_after: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND worker_id=$1",
+        )
+        .bind(s(&new_w, "id"))
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(launches_after, 1, "must launch replacement exactly once after dependency succeeds");
+
+        let new_key = "dev:codex:c11new";
+        let mut started_cwd = String::new();
+        let ops = claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                started_cwd = s(&op["args"], "cwd").to_owned();
+                json!({"ok": true, "sessionKey": new_key, "cwd": &started_cwd})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        assert_eq!(ops.iter().filter(|o| o["op"] == "start").count(), 1);
+        assert_eq!(
+            started_cwd, "/repo-wt/agy-1",
+            "inTarget pointing to dependency worker must launch in dependency's actual cwd"
+        );
+        let ho_done: String = sqlx::query_scalar(
+            "SELECT status FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='c11-ho'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(ho_done, "done");
+        assert_eq!(tx.team_worker(&run, "codex-1").await.unwrap()["cwd"], "/repo-wt/agy-1");
+
+        // 7) Replacement worker runs `nex task` and `nex report` -> accepted!
+        facts.sessions.insert(
+            new_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "cwd": "/repo-wt/agy-1"}),
+        );
+        let task_res = tx
+            .team_call(
+                &worker_call("codex:c11new", "c11-task", "task", json!({})),
+                &worker_facts(&facts, "codex:c11new"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(task_res["ok"], true);
+        assert_eq!(task_res["data"]["cwd"], "/repo-wt/agy-1");
+        assert!(s(&task_res, "text").contains("等前置完成后在它目录接着做"));
+
+        let rep = tx
+            .team_call(
+                &worker_call(
+                    "codex:c11new",
+                    "c11-rep",
+                    "report",
+                    json!({
+                        "outcome": "succeeded",
+                        "brief": "集成测试通过",
+                        "body": "在 /repo-wt/agy-1 完成集成测试"
+                    }),
+                ),
+                &worker_facts(&facts, "codex:c11new"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep["ok"], true, "replacement report must be accepted: {rep}");
+        assert_eq!(tx.team_task(s(&new_w, "id")).await.unwrap()["status"], "succeeded");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn case_11_waiting_dependency_handoff_dependency_failed_matches_normal_waiting() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[22; 32]).unwrap();
+        let mut facts = base_facts();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let r1 = tx
+            .team_call(
+                &lead_call(
+                    "c11f-dep",
+                    "start",
+                    json!({"agent": "agy", "title": "前置任务", "body": "做前置工作"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&r1["data"], "runId").to_owned();
+
+        // Queue both an ungated waiting worker and a review-gated waiting worker depending on agy-1.
+        tx.team_call(
+            &lead_call(
+                "c11f-wait-1",
+                "start",
+                json!({
+                    "agent": "claude",
+                    "title": "普通下游",
+                    "body": "依赖 agy-1 的普通任务",
+                    "after": ["agy-1"],
+                    "in": "agy-1"
+                }),
+            ),
+            &facts,
+            &cipher,
+        )
+        .await
+        .unwrap();
+        tx.team_call(
+            &lead_call(
+                "c11f-wait-2",
+                "start",
+                json!({
+                    "agent": "claude",
+                    "title": "带审查下游",
+                    "body": "依赖 agy-1 的审查任务",
+                    "after": ["agy-1"],
+                    "review": "pi"
+                }),
+            ),
+            &facts,
+            &cipher,
+        )
+        .await
+        .unwrap();
+
+        let dep_key = "dev:agy:c11fdep";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": dep_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        facts.sessions.insert(
+            dep_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "cwd": "/repo"}),
+        );
+
+        // Handoff both waiting workers while agy-1 is still running.
+        let ho1 = tx
+            .team_call(
+                &lead_call("c11f-ho-1", "handoff", json!({"worker": "claude-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho1["data"]["worker"], "codex-1");
+        let ho2 = tx
+            .team_call(
+                &lead_call("c11f-ho-2", "handoff", json!({"worker": "claude-2", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho2["data"]["worker"], "codex-2");
+
+        // Sweep while agy-1 is running -> both stay waiting, gate stays waiting, neither starts.
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        let w1 = tx.team_worker(&run, "codex-1").await.unwrap();
+        let w2 = tx.team_worker(&run, "codex-2").await.unwrap();
+        assert_eq!(tx.team_task(s(&w1, "id")).await.unwrap()["status"], "waiting");
+        assert_eq!(tx.team_task(s(&w2, "id")).await.unwrap()["status"], "waiting");
+        assert_eq!(tx.team_gate(s(&w2, "id")).await.unwrap()["phase"], "waiting");
+
+        // Upstream agy-1 fails!
+        let dep_w = tx.team_worker(&run, "agy-1").await.unwrap();
+        let dep_task = tx.team_task(s(&dep_w, "id")).await.unwrap();
+        let dep_fail = tx
+            .team_call(
+                &worker_call(
+                    "agy:c11fdep",
+                    "c11f-dep-fail",
+                    "report",
+                    json!({
+                        "outcome": "failed",
+                        "assignmentId": dep_task["assignment_id"],
+                        "brief": "前置任务失败",
+                        "body": "无法完成前置任务"
+                    }),
+                ),
+                &worker_facts(&facts, "agy:c11fdep"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(dep_fail["ok"], true);
+
+        // Sweep -> both waiting replacements become blocked/failed without ever launching,
+        // gated review ends as failed, and lead receives dependency-failure notice.
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        for name in ["codex-1", "codex-2"] {
+            let w = tx.team_worker(&run, name).await.unwrap();
+            assert_eq!(w["status"], "failed", "{name} must become failed");
+            let t = tx.team_task(s(&w, "id")).await.unwrap();
+            assert_eq!(t["status"], "blocked", "{name} task must become blocked");
+            let dispatches: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND worker_id=$1",
+            )
+            .bind(s(&w, "id"))
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+            assert_eq!(dispatches, 0, "{name} must never have launched");
+        }
+        assert_eq!(tx.team_gate(s(&w2, "id")).await.unwrap()["phase"], "failed");
+        assert_eq!(tx.team_worker(&run, "pi-1").await.unwrap()["status"], "failed");
+
+        let notices: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND type='notice'",
+        )
+        .bind(&run)
+        .fetch_all(tx.connection())
+        .await
+        .unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|enc| cipher.decrypt(enc).unwrap().contains("依赖的工人 agy-1 未能成功完成")),
+            "lead must receive standard dependency-failure notice"
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
