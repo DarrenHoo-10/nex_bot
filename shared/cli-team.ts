@@ -1,7 +1,7 @@
 // Shared contract for NexAgent multi-agent collaboration ("协作", code name `team`).
 // Pure TypeScript with no Node or DOM APIs so Core, device executor, and Web UI share
 // the same types, strict wire parsers, and pure-`nex` command validator.
-import type { CliContextUsage, CliGitCounts, CliEngine, CliPermissionMode, CliRequestView, CliSessionKey, CliSessionRef } from "./cli-agents.ts";
+import { modelFailureReason, type CliContextUsage, type CliGitCounts, type CliEngine, type CliPermissionMode, type CliRequestView, type CliSessionKey, type CliSessionRef } from "./cli-agents.ts";
 import { formatCompactTokens } from "./token-count.ts";
 import { parseNexFindingsArg } from "./cli-findings-arg.mjs";
 import { parseNexSecretArgs } from "./cli-secret-args.mjs";
@@ -12,6 +12,52 @@ import { parseNexKbArgs } from "./cli-kb-args.mjs";
 export type CliTeamRunStatus = "active" | "paused" | "finished" | "cancelled";
 export type CliTeamWorkerStatus = "starting" | "running" | "waiting" | "reported" | "stopped" | "failed";
 export type CliTeamDispatchMode = "prompt" | "auto" | "off";
+export type CliTeamStopKind = "quota" | "auth" | "network" | "crashed" | "no_report";
+
+export interface CliTeamStopReason {
+  kind: CliTeamStopKind;
+  /** Redacted, user-facing Chinese text. */
+  text: string;
+  resetsAt?: number;
+}
+
+const TEAM_STOP_TEXT: Record<CliTeamStopKind, string> = {
+  quota: "额度用完", auth: "登录失效", network: "网络连接中断", crashed: "会话异常退出", no_report: "停下后没有汇报",
+};
+
+function teamResetTime(raw: string, now: number): number | undefined {
+  const relative = /(?:resets?|reset|恢复|重置)(?:\s+in|\s*：?\s*)\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i.exec(raw);
+  if (relative && (relative[1] || relative[2] || relative[3])) {
+    const ms = (Number(relative[1] ?? 0) * 3600 + Number(relative[2] ?? 0) * 60 + Number(relative[3] ?? 0)) * 1000;
+    if (ms > 0 && ms <= 7 * 24 * 3600 * 1000) return now + ms;
+  }
+  const absolute = /(?:resets?|恢复|重置)[^\d]*(\d{1,2}):(\d{2})(?::(\d{2}))?/i.exec(raw);
+  if (!absolute) return undefined;
+  const date = new Date(now);
+  date.setHours(Number(absolute[1]), Number(absolute[2]), Number(absolute[3] ?? 0), 0);
+  if (date.getTime() <= now) date.setDate(date.getDate() + 1);
+  return date.getTime();
+}
+
+/** Redacts provider text and returns the shared team stop classification. */
+export function cliTeamStopReason(raw: unknown, now = Date.now(), crashed = false): CliTeamStopReason | undefined {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  const reason = modelFailureReason(text);
+  if (reason?.includes("额度") || /quota|credit|usage limit|billing|balance|individual quota|额度/i.test(text)) {
+    const resetsAt = teamResetTime(text, now);
+    return { kind: "quota", text: TEAM_STOP_TEXT.quota, ...(resetsAt ? { resetsAt } : {}) };
+  }
+  if (reason?.includes("密钥") || reason?.includes("权限") || /authentication|api key|unauthori[sz]ed|forbidden|登录失效|密钥|权限/i.test(text)) return { kind: "auth", text: TEAM_STOP_TEXT.auth };
+  if (reason?.includes("连接") || reason?.includes("超时") || reason?.includes("限流") || /connection|network|timed out|timeout|rate.?limit|ECONN/i.test(text)) return { kind: "network", text: TEAM_STOP_TEXT.network };
+  if (crashed || (text && reason !== null)) return { kind: "crashed", text: TEAM_STOP_TEXT.crashed };
+  return undefined;
+}
+
+export function formatCliTeamStopReason(reason: CliTeamStopReason): string {
+  return reason.kind === "quota" && reason.resetsAt
+    ? `${reason.text} · 约 ${new Date(reason.resetsAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 恢复`
+    : reason.text;
+}
 
 export const CLI_TEAM_RUN_STATUSES: readonly CliTeamRunStatus[] = ["active", "paused", "finished", "cancelled"];
 export const CLI_TEAM_WORKER_STATUSES: readonly CliTeamWorkerStatus[] = ["starting", "running", "waiting", "reported", "stopped", "failed"];
@@ -38,6 +84,7 @@ export const CLI_TEAM_COMMANDS = [
   "report",
   "escalate",
   "note",
+  "handoff",
 ] as const;
 export type CliTeamCommand = (typeof CLI_TEAM_COMMANDS)[number];
 
@@ -154,6 +201,10 @@ export interface CliTeamWorkerView extends CliTeamTaskLink, CliTeamReviewView {
   unreadCount?: number;
   context?: CliContextUsage;
   stats?: CliTeamWorkerStats;
+  stop?: CliTeamStopReason;
+  handedTo?: string;
+  takenFrom?: string;
+  canHandoff?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -908,6 +959,9 @@ const TEAM_PURE_VALUE_FLAGS = new Set([
   "options",
   "reason",
   "limit",
+  "to",
+  "account",
+  "note",
 ]);
 
 /** Parses a strictly standalone `nex <subcommand> [args...]` invocation with

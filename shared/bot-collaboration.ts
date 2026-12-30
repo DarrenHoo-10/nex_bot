@@ -1,7 +1,7 @@
 // One piece of work a Bot handed to NexAgent, with everyone working on it. Core joins the dispatch, the session that
 // leads it, that session's `nex` workers and whatever waits for the user, so clients draw one card and never join these.
 import type { CliEngine, CliRequestView, CliSessionKey } from "./cli-agents.ts";
-import type { CliTeamReviewView, CliTeamWorkerStatus } from "./cli-team.ts";
+import type { CliTeamReviewView, CliTeamStopReason, CliTeamWorkerStatus } from "./cli-team.ts";
 import type { AskOption } from "./task-asks.ts";
 
 export type BotCollaborationStatus = "running" | "reviewing" | "needs_user" | "accepted" | "cancelled";
@@ -29,6 +29,11 @@ export interface BotCollaborationMember extends CliTeamReviewView {
   findings?: number;
   /** When Core last saw this member do or report something. Never the time of the query. */
   seenAt?: number;
+  stop?: CliTeamStopReason;
+  handedTo?: string;
+  takenFrom?: string;
+  canHandoff?: boolean;
+  runId?: string;
 }
 
 /** One turn of the relay: somebody wrote, reviewed, fixed or decided. Built by Core from the recorded
