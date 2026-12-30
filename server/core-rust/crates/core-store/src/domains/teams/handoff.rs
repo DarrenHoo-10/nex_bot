@@ -73,22 +73,30 @@ fn session_confirmed_stopped(facts: &Snapshot, old: &V, stop_confirmed_at: Optio
     if key.is_empty() {
         return true;
     }
-    if stop_confirmed_at.is_none() || !facts.synced {
+    let Some(confirmed_at) = stop_confirmed_at else {
+        return false;
+    };
+    if !facts.synced {
         return false;
     }
-    let device_ready = facts.devices.iter().any(|d| {
+    let Some(device) = facts.devices.iter().find(|d| {
         d["id"] == old["device_id"]
             && d["online"] == true
             && d["syncing"] != true
             && d["sessionsSynced"] != false
-    });
-    if !device_ready {
+    }) else {
         return false;
-    }
+    };
     let Some(session) = facts.sessions.get(key) else {
         return false;
     };
     if session["online"] != true || session["synced"] != true {
+        return false;
+    }
+    let snapshot_at = session["snapshotAt"]
+        .as_i64()
+        .or_else(|| device["snapshotAt"].as_i64());
+    if !snapshot_at.is_some_and(|at| at >= confirmed_at) {
         return false;
     }
     if session["state"] == "stopped" {
@@ -164,6 +172,29 @@ impl<M> PgTx<M> {
             run,
             worker_a,
             worker_b
+        ) == true)
+    }
+
+    async fn team_old_session_clear(&mut self, session_key: &str) -> Result<bool> {
+        if session_key.is_empty() {
+            return Ok(true);
+        }
+        Ok(one!(
+            self,
+            "SELECT to_jsonb(
+                NOT EXISTS(
+                    SELECT FROM app.cli_agent_ops
+                    WHERE wid=app.current_wid() AND session_key=$1
+                      AND op IN ('send','steer','continue')
+                      AND status IN ('sent','unknown')
+                )
+                AND NOT EXISTS(
+                    SELECT FROM app.cli_agent_outbox
+                    WHERE wid=app.current_wid() AND session_key=$1
+                      AND status IN ('pending','claimed','uncertain')
+                )
+            )",
+            session_key
         ) == true)
     }
 
@@ -808,6 +839,8 @@ impl PgWrite {
         }
 
         // Retire old worker in DB so it exits seat occupancy and old session can be stopped cleanly.
+        self.cli_cancel_supervision(s(&old, "session_key"), "handoff", now)
+            .await?;
         self.team_close_scope(closure::Scope::Worker(run, old_id), now)
             .await?;
         self.team_release_run(cipher, run, Some(old_id), now)
@@ -1016,6 +1049,22 @@ impl PgWrite {
         );
         exec!(
             self,
+            "WITH stale AS (
+                UPDATE app.outbox o SET state='cancelled',claim_until=NULL
+                FROM app.cli_team_effects e
+                WHERE o.wid=app.current_wid() AND (e.wid,e.effect_key)=(o.wid,o.effect_key)
+                  AND e.run_id=$1 AND e.worker_id=$2 AND e.operation='stop'
+                  AND o.state='ready' AND starts_with(o.payload_ref,'handoff-stop:'||$3||':')
+                RETURNING o.effect_key
+             )
+             DELETE FROM app.cli_team_effects e USING stale s
+             WHERE e.wid=app.current_wid() AND e.effect_key=s.effect_key",
+            run,
+            old_id,
+            req
+        );
+        exec!(
+            self,
             "UPDATE app.cli_team_workers SET status='stopped',updated_at=$2 WHERE wid=app.current_wid() AND id=$1",
             new_id,
             now
@@ -1135,7 +1184,9 @@ impl PgWrite {
                 continue;
             }
             if matches!(s(&h, "status"), "requested" | "stopping") {
-                if session_confirmed_stopped(facts, &old, h["stop_confirmed_at"].as_i64()) {
+                if session_confirmed_stopped(facts, &old, h["stop_confirmed_at"].as_i64())
+                    && self.team_old_session_clear(s(&old, "session_key")).await?
+                {
                     exec!(
                         self,
                         "UPDATE app.cli_team_handoffs SET status='launching',stop_confirmed_at=coalesce(stop_confirmed_at,$2),failure=NULL,updated_at=$2 WHERE wid=app.current_wid() AND request_id=$1",

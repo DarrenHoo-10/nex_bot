@@ -546,6 +546,8 @@ async fn case_03_stop_before_launch_offline_timeout_retry_and_core_restart() {
         assert!(tx.team_task(s(&new_w, "id")).await.unwrap().is_null());
 
         facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        facts.sessions.get_mut(old_key).unwrap()["snapshotAt"] =
+            (tx.team_time().await.unwrap() + 10).into();
         facts.synced = false;
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
@@ -886,6 +888,8 @@ async fn case_05_implementer_handoff_report_review_pass_releases_after() {
         // Settle stop effect, confirm stopped, sweep -> team_advance launches codex-1 ONCE.
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        facts.sessions.get_mut(old_key).unwrap()["snapshotAt"] =
+            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
 
@@ -1126,6 +1130,8 @@ async fn case_06_reviewer_handoff_rereviews_current_version_and_passes() {
         // Confirm old reviewer stopped -> sweep puts gate into phase=reviewing, action=review (round still 1).
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(old_rev_key).unwrap()["state"] = "stopped".into();
+        facts.sessions.get_mut(old_rev_key).unwrap()["snapshotAt"] =
+            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
 
@@ -1276,6 +1282,8 @@ async fn case_07_handoff_succeeds_at_max_workers_and_when_paused() {
         // Stop settles even while paused.
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        facts.sessions.get_mut(old_key).unwrap()["snapshotAt"] =
+            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
         // Resume run -> replacement launches cleanly once.
@@ -1577,6 +1585,8 @@ async fn case_09_cli_args_get_matches_sent_suggestions_and_no_second_handoff_nes
         // Confirm stop & launch -> verify sent brief == GET preview brief byte-for-byte!
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(key1).unwrap()["state"] = "stopped".into();
+        facts.sessions.get_mut(key1).unwrap()["snapshotAt"] =
+            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
 
@@ -1616,6 +1626,8 @@ async fn case_09_cli_args_get_matches_sent_suggestions_and_no_second_handoff_nes
         assert_eq!(ho2["data"]["worker"], "agy-2");
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(key2).unwrap()["state"] = "stopped".into();
+        facts.sessions.get_mut(key2).unwrap()["snapshotAt"] =
+            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
 
@@ -1723,6 +1735,8 @@ async fn case_10_collaboration_card_handed_to_and_taken_from_directions() {
         let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(key1).unwrap()["state"] = "stopped".into();
+        facts.sessions.get_mut(key1).unwrap()["snapshotAt"] =
+            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
         tx.commit().await.unwrap();
@@ -2193,6 +2207,555 @@ async fn case_11_waiting_dependency_handoff_dependency_failed_matches_normal_wai
                 .any(|enc| cipher.decrypt(enc).unwrap().contains("依赖的工人 agy-1 未能成功完成")),
             "lead must receive standard dependency-failure notice"
         );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T11-1: Upgrade 1047 -> 1049 backfills existing role grants & passes verify.sql.
+// ============================================================================
+#[tokio::test]
+async fn migration_1047_to_1049_grants_existing_roles_and_passes_verify() {
+    use crate::postgres::fixture::before_team_handoff;
+    use sqlx::Executor;
+    use std::path::Path;
+
+    before_team_handoff(|db| async move {
+        let shared_name = format!("shared_ho_{}", Uuid::new_v4().simple());
+        let shared_pool = db.shared_role_pool(&[db.wid], &shared_name, 2).await;
+
+        // Provision site-level nex_controller / nex_return_reader as grants.sql does at 1047.
+        for (role, extra) in [
+            ("nex_controller", "BYPASSRLS"),
+            ("nex_return_reader", "BYPASSRLS"),
+        ] {
+            let existed: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_catalog.pg_roles WHERE rolname=$1)",
+            )
+            .bind(role)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            if !existed {
+                db.admin
+                    .execute(format!("CREATE ROLE {role} NOLOGIN NOSUPERUSER {extra}").as_str())
+                    .await
+                    .unwrap();
+            }
+        }
+        db.admin
+            .execute(
+                "GRANT USAGE ON SCHEMA app, control TO nex_controller, nex_return_reader;
+                 GRANT SELECT ON ALL TABLES IN SCHEMA app, control TO nex_controller, nex_return_reader;
+                 DO $$ DECLARE t regclass; BEGIN
+                   FOR t IN SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                     WHERE c.relkind IN ('r','p') AND n.nspname IN ('app','control')
+                   LOOP
+                     EXECUTE format('GRANT MAINTAIN ON TABLE %s TO nex_controller', t);
+                   END LOOP;
+                 END $$;",
+            )
+            .await
+            .unwrap();
+
+        // Apply 1049_cli_team_handoff.sql on the already-provisioned 1047 DB.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
+        crate::postgres::migrate(&db.admin, crate::postgres::Migration::Apply(&path))
+            .await
+            .unwrap();
+
+        // 1) runtime (single + shared): SELECT, INSERT, UPDATE, DELETE; no TRUNCATE/TRIGGER.
+        for pool in [&db.runtime, &shared_pool] {
+            let (s, i, u, d, bad): (bool, bool, bool, bool, bool) = sqlx::query_as(
+                "SELECT has_table_privilege(session_user,'app.cli_team_handoffs','SELECT'),
+                        has_table_privilege(session_user,'app.cli_team_handoffs','INSERT'),
+                        has_table_privilege(session_user,'app.cli_team_handoffs','UPDATE'),
+                        has_table_privilege(session_user,'app.cli_team_handoffs','DELETE'),
+                        has_table_privilege(session_user,'app.cli_team_handoffs','TRUNCATE,TRIGGER')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!((s, i, u, d, bad), (true, true, true, true, false));
+        }
+
+        // 2) shadow & import: SELECT only, no INSERT/UPDATE/DELETE.
+        for pool in [&db.shadow, &db.import] {
+            let (sel, write): (bool, bool) = sqlx::query_as(
+                "SELECT has_table_privilege(session_user,'app.cli_team_handoffs','SELECT'),
+                        has_table_privilege(session_user,'app.cli_team_handoffs','INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!((sel, write), (true, false));
+        }
+
+        // 3) nex_controller (SELECT + MAINTAIN only) & nex_return_reader (SELECT only),
+        //    matching site/setup/verify.sql lines 70-84 across all app & control tables.
+        let verify_ok: bool = sqlx::query_scalar(
+            "SELECT has_table_privilege('nex_controller','app.cli_team_handoffs','SELECT')
+                AND has_table_privilege('nex_controller','app.cli_team_handoffs','MAINTAIN')
+                AND has_table_privilege('nex_return_reader','app.cli_team_handoffs','SELECT')
+                AND NOT EXISTS(SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                  WHERE c.relkind IN ('r','p') AND n.nspname IN ('app','control') AND (
+                    NOT has_table_privilege('nex_controller',c.oid,'SELECT')
+                    OR NOT has_table_privilege('nex_controller',c.oid,'MAINTAIN')
+                    OR NOT has_table_privilege('nex_return_reader',c.oid,'SELECT')
+                    OR has_table_privilege('nex_return_reader',c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+                    OR has_any_column_privilege('nex_return_reader',c.oid,'INSERT,UPDATE')
+                    OR (c.oid NOT IN ('control.authority'::regclass,'control.lease'::regclass) AND (
+                        has_table_privilege('nex_controller',c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+                        OR has_any_column_privilege('nex_controller',c.oid,'INSERT,UPDATE')))))",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(verify_ok, "verify.sql table privilege checks must pass after 1047->1049 upgrade");
+
+        // 4) Runtime store can actually query app.cli_team_handoffs without 42501.
+        let store = db.store().await;
+        let ctx = context(db.wid).await;
+        let _fence = ctx.claim(&store, &call()).await.unwrap();
+        let mut read = store.read(&ctx).await.unwrap();
+        let cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM app.cli_team_handoffs")
+            .fetch_one(read.connection())
+            .await
+            .unwrap();
+        assert_eq!(cnt, 0);
+        drop(read);
+    })
+    .await;
+}
+
+// ============================================================================
+// T11-4: Handoff waits for no in-flight send/steer/continue, no pending outbox,
+//        and a session snapshot timestamp >= stop_confirmed_at.
+// ============================================================================
+#[tokio::test]
+async fn handoff_waits_for_inflight_send_pending_outbox_and_fresh_snapshot() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[14; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = base_facts();
+
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "t11-4-start",
+                    "start",
+                    json!({"agent": "agy", "title": "实现接口", "body": "原任务"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let old_key = "dev:agy:t11-4";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, old_key, "agy", "t11-4", "running").await;
+        sqlx::query(
+            "INSERT INTO app.cli_agent_workbench(wid,id,session_key,created_at,updated_at)
+             VALUES(app.current_wid(),'wb-t11-4',$1,1,1) ON CONFLICT DO NOTHING",
+        )
+        .bind(old_key)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        let before_stop = tx.team_time().await.unwrap() - 5_000;
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1, "snapshotAt": before_stop}),
+        );
+
+        let handed = tx
+            .team_call(
+                &lead_call(
+                    "t11-4-ho",
+                    "handoff",
+                    json!({"worker": "agy-1", "to": "codex"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+        let new_w = tx.team_worker(&run, "codex-1").await.unwrap();
+
+        // Settle stop receipt with ok=true; stop_confirmed_at is now (> before_stop).
+        let stop_job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.team_settle(&cipher, stop_job, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
+        let confirmed_at: i64 = sqlx::query_scalar(
+            "SELECT stop_confirmed_at FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='t11-4-ho'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert!(before_stop < confirmed_at);
+
+        // 1) Stale snapshot (snapshotAt < stop_confirmed_at) must NOT launch replacement!
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "stale snapshot older than stop_confirmed_at must not launch new worker"
+        );
+
+        // Update snapshot to be fresh (>= stop_confirmed_at), but insert an in-flight send op.
+        facts.sessions.get_mut(old_key).unwrap()["snapshotAt"] = (confirmed_at + 100).into();
+        facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        sqlx::query(
+            "INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+             VALUES(app.current_wid(),'op-t11-4','dev',$1,'send','{}','sent','core',$2)",
+        )
+        .bind(old_key)
+        .bind(confirmed_at)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        // 2) In-flight send op must block launching replacement!
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "in-flight send op must block launching new worker"
+        );
+
+        // Finish send op, but insert a pending outbox row for the old session.
+        sqlx::query("UPDATE app.cli_agent_ops SET status='succeeded',finished_at=$1 WHERE id='op-t11-4'")
+            .bind(confirmed_at + 50)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_agent_outbox(wid,id,workbench_id,session_key,seq,client_message_id,request_id,body,delivery,status,version,created_at,updated_at)
+             VALUES(app.current_wid(),'ob-t11-4','wb-t11-4',$1,1,'cm-1','rq-1','{}','send','pending',1,$2,$2)",
+        )
+        .bind(old_key)
+        .bind(confirmed_at)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        // 3) Pending outbox entry must block launching replacement!
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "pending outbox entry must block launching new worker"
+        );
+
+        // Withdraw outbox -> now all conditions satisfied -> launches replacement once!
+        sqlx::query("UPDATE app.cli_agent_outbox SET status='withdrawn' WHERE id='ob-t11-4'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            !tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "fresh snapshot + clear ops + clear outbox must launch new worker"
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T11-5: Handoff failure rollback blocks revive while old session is running,
+//        preserves canHandoff=true, and allows a second handoff to succeed.
+// ============================================================================
+#[tokio::test]
+async fn handoff_failure_rollback_blocks_revive_and_allows_retry() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[15; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let link_gen = Uuid::new_v4();
+        let mut facts = base_facts();
+        facts.generation = Some(link_gen);
+        facts.devices[0]["generation"] = json!(link_gen);
+
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "t11-5-start",
+                    "start",
+                    json!({"agent": "agy", "title": "修复问题", "body": "原任务"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let old_key = "dev:agy:t11-5";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, old_key, "agy", "t11-5", "running").await;
+
+        // Initiate handoff while device goes offline -> timeout after 5 minutes rolls back.
+        let mut offline = facts.clone();
+        offline.devices[0]["online"] = false.into();
+        let ho1 = tx
+            .team_call(
+                &lead_call(
+                    "t11-5-ho1",
+                    "handoff",
+                    json!({"worker": "agy-1", "to": "codex"}),
+                ),
+                &offline,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho1["ok"], true);
+        let past = tx.team_time().await.unwrap() - 305_000;
+        sqlx::query(
+            "UPDATE app.cli_team_handoffs SET created_at=$1 WHERE wid=app.current_wid() AND request_id='t11-5-ho1'",
+        )
+        .bind(past)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &offline).await.unwrap();
+
+        // Backdate old worker's updated_at > 5s so team_revive_page considers it immediately.
+        let old_w = tx.team_worker(&run, "agy-1").await.unwrap();
+        assert_eq!(old_w["status"], "failed");
+        sqlx::query(
+            "UPDATE app.cli_team_workers SET updated_at=$1 WHERE wid=app.current_wid() AND id=$2",
+        )
+        .bind(tx.team_time().await.unwrap() - 10_000)
+        .bind(s(&old_w, "id"))
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        // Device comes back online with old session STILL running!
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "turn": 1, "generation": link_gen}),
+        );
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        // Also simulate self-revive call from the old session.
+        let self_facts = Snapshot {
+            key: old_key.into(),
+            ..facts.clone()
+        };
+        let self_call = worker_call("agy:t11-5", "t11-5-note", "note", json!({"text": "still alive"}));
+        tx.team_revive_self(&self_call, &self_facts).await.unwrap();
+
+        // Old worker must stay failed (NOT revived to active zombie), with canHandoff=true!
+        let old_after = tx.team_worker(&run, "agy-1").await.unwrap();
+        assert_eq!(old_after["status"], "failed", "rollback worker must not be revived");
+        let run_row = sqlx::query_scalar::<_, V>(
+            "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(&run)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        let view = tx.team_view(&run_row, &cipher, &facts, false).await.unwrap();
+        let old_view = view["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "agy-1")
+            .unwrap();
+        assert_eq!(old_view["status"], "failed");
+        assert_eq!(old_view["canHandoff"], true);
+
+        // Retry handoff a second time -> succeeds end to end!
+        let ho2 = tx
+            .team_call(
+                &lead_call(
+                    "t11-5-ho2",
+                    "handoff",
+                    json!({"worker": "agy-1", "to": "claude"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho2["ok"], true);
+        let new_name = s(&ho2["data"], "worker").to_owned();
+        let stop_ops = claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "stop" {
+                json!({"ok": true, "stopped": true})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        assert!(
+            stop_ops
+                .iter()
+                .any(|op| op["op"] == "stop" && op["handoffId"] == "t11-5-ho2"),
+            "second handoff must stage and settle its own stop effect"
+        );
+        let now = tx.team_time().await.unwrap();
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "stopped", "turn": 1, "generation": link_gen, "snapshotAt": now + 10}),
+        );
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": "dev:claude:t11-5-new", "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        assert_eq!(tx.team_worker(&run, &new_name).await.unwrap()["status"], "active");
+        let st: String = sqlx::query_scalar(
+            "SELECT status FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='t11-5-ho2'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(st, "done");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T11-6: Review gate in needs_decision waits > 10 minutes without stalling,
+//        nudging, or terminating the gate.
+// ============================================================================
+#[tokio::test]
+async fn handoff_needs_decision_gate_survives_over_ten_minutes() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[16; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = base_facts();
+
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "t11-6-start",
+                    "start",
+                    json!({"agent": "agy", "title": "带审查功能", "body": "原任务", "review": "claude"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let imp_key = "dev:agy:t11-6";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": imp_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, imp_key, "agy", "t11-6", "idle").await;
+        // Clear baseline action and have worker consume `nex task` (just like a real worker).
+        let imp = tx.team_worker(&run, "agy-1").await.unwrap();
+        let imp_id = s(&imp, "id").to_owned();
+        sqlx::query("UPDATE app.cli_team_reviews SET action=NULL WHERE wid=app.current_wid() AND implementer=$1")
+            .bind(&imp_id)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let task_res = tx
+            .team_call(
+                &worker_call("agy:t11-6", "t11-6-task", "task", json!({})),
+                &worker_facts(&facts, "agy:t11-6"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(task_res["ok"], true, "{task_res}");
+
+        // Implementer hits quota error -> gate enters needs_decision (pending_phase='implementing').
+        let turn_now = tx.team_time().await.unwrap();
+        let turn_ev = json!({
+            "reason": "error",
+            "turn": 1,
+            "endedAt": turn_now,
+            "error": "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 2h."
+        });
+        assert!(tx.cli_accept_end(imp_key, &turn_ev).await.unwrap());
+        tx.team_turn(&cipher, imp_key, &turn_ev).await.unwrap();
+        let gate_before = tx.team_gate(&imp_id).await.unwrap();
+        assert_eq!(gate_before["phase"], "needs_decision");
+        assert_eq!(gate_before["pending_phase"], "implementing");
+
+        facts.sessions.insert(
+            imp_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        let t0 = tx.team_time().await.unwrap();
+        tx.team_advance(&cipher, &facts, &gate_before, t0)
+            .await
+            .unwrap();
+        let gate_mid = tx.team_gate(&imp_id).await.unwrap();
+        assert!(
+            gate_mid["stalled_at"].is_null(),
+            "needs_decision must not accumulate stalled_at"
+        );
+
+        // Advance again 11 minutes later -> gate must STILL be needs_decision, no nudge, no end!
+        tx.team_advance(&cipher, &facts, &gate_mid, t0 + 660_000)
+            .await
+            .unwrap();
+        let gate_after = tx.team_gate(&imp_id).await.unwrap();
+        assert_eq!(
+            gate_after["phase"], "needs_decision",
+            "needs_decision gate must still be open after >10 minutes"
+        );
+        assert!(gate_after["stalled_at"].is_null());
+        let nudges: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient=$2 AND type='notice'",
+        )
+        .bind(&run)
+        .bind(format!("worker:{imp_id}"))
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(nudges, 0, "needs_decision must not nudge worker");
         tx.commit().await.unwrap();
     }
     isolated(scenario).await;

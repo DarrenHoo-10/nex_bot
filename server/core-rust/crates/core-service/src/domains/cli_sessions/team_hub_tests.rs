@@ -168,6 +168,8 @@ async fn connected(db: &Database, seed: &str) -> (Hub, Uuid) {
         meta: DeviceMeta::default(),
         tx: mpsc::channel(1).0,
         sessions: HashMap::new(),
+        snapshot_at: HashMap::new(),
+        synced_at: 0,
         generations: HashMap::new(),
         review_generations: HashMap::new(),
         turns: HashMap::new(),

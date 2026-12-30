@@ -40,7 +40,7 @@ impl GrantVerifier for Owner {
 async fn context(wid: Uuid) -> WorkspaceContext {
     test_context(wid, Principal::Device("dev".into())).await
 }
-async fn test_context(wid: Uuid, principal: Principal) -> WorkspaceContext {
+pub(crate) async fn test_context(wid: Uuid, principal: Principal) -> WorkspaceContext {
     let raw = serde_json::to_vec(&RouteEnvelope {
         version: ROUTE_VERSION,
         wid,

@@ -314,6 +314,11 @@ impl PgWrite {
         {
             sqlx::query("UPDATE app.cli_agent_queue_state SET paused=1,pause_reason='stopped',updated_at=$2 WHERE wid=app.current_wid() AND session_key=$1 AND paused=0
             AND EXISTS(SELECT FROM app.cli_agent_outbox o WHERE o.wid=app.current_wid() AND o.session_key=$1 AND o.status IN ('pending','claimed'))").bind(&key).bind(now).execute(self.connection()).await.map_err(db_error)?;
+            if req.op == "stop_session"
+                && let Some(k) = key.as_deref()
+            {
+                self.cli_cancel_supervision(k, "stopped", now).await?;
+            }
         }
         Ok(Reservation::New(id))
     }

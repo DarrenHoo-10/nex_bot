@@ -148,6 +148,8 @@ async fn bad_frames_do_not_kill_lane_and_unsent_dispatch_is_released() {
                 meta: DeviceMeta::default(),
                 tx,
                 sessions: HashMap::new(),
+                snapshot_at: HashMap::new(),
+                synced_at: 0,
             },
         );
         let mut frames = IncomingFrames::new(Round::default());
@@ -256,6 +258,8 @@ async fn linked(db: &Database) -> (Hub, Uuid) {
         meta: DeviceMeta::default(),
         tx: mpsc::channel(2).0,
         sessions: HashMap::new(),
+        snapshot_at: HashMap::new(),
+        synced_at: 0,
         generations: HashMap::new(),
         review_generations: HashMap::new(),
         turns: HashMap::new(),

@@ -220,6 +220,8 @@ struct Link {
     meta: DeviceMeta,
     tx: mpsc::Sender<Value>,
     sessions: HashMap<String, Value>,
+    snapshot_at: HashMap<String, i64>,
+    synced_at: i64,
     generations: HashMap<String, Uuid>,
     review_generations: HashMap<String, Uuid>,
     // Committed CLI end events only. Directory frames cannot assign a turn.
@@ -381,6 +383,8 @@ impl Hub {
                 meta: DeviceMeta::default(),
                 tx,
                 sessions,
+                snapshot_at: HashMap::new(),
+                synced_at: 0,
                 review_generations: generations.clone(),
                 generations,
                 turns,

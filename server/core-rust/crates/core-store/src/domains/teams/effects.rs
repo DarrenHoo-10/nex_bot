@@ -268,6 +268,7 @@ impl PgWrite {
             .await?;
         if let Some(work) = &job
             && !work.lookup()
+            && work.operation["force"] != true
             && (retirement::worker_stop(&work.operation)
                 || retirement::late_start(&work.operation).is_some())
             && let Some(attempt) = &work.attempt
@@ -1001,6 +1002,10 @@ impl PgWrite {
                 _ => V::Null,
             };
             if first != true {
+                if op["op"] == "stop" {
+                    self.team_worker_stop_settled(op, reply, ok, uncertain, false, now)
+                        .await?;
+                }
                 return Ok(());
             }
         } else {
@@ -1017,15 +1022,17 @@ impl PgWrite {
             )
             .await?;
         }
-        if !ok
+        let stop_retried = if !ok
             && !uncertain
             && op["op"] == "stop"
             && reply["code"] == "busy"
             && reply["status"] == "failed"
             && receipt_matches(op, reply)
         {
-            self.team_retry_worker_stop(cipher, op, now).await?;
-        }
+            self.team_retry_worker_stop(cipher, op, now).await?
+        } else {
+            false
+        };
         let run = s(op, "runId");
         if op["op"] == "approve" && !uncertain {
             if !ok {
@@ -1193,6 +1200,8 @@ impl PgWrite {
             }
             "stop" => {
                 self.team_handoff_stop_settled(op, reply, ok, uncertain, now)
+                    .await?;
+                self.team_worker_stop_settled(op, reply, ok, uncertain, stop_retried, now)
                     .await?;
                 reply.clone()
             }

@@ -1320,6 +1320,8 @@ mod tests {
                 meta: DeviceMeta::default(),
                 tx: mpsc::channel(4).0,
                 sessions,
+                snapshot_at: HashMap::new(),
+                synced_at: 0,
                 generations: HashMap::new(),
                 review_generations: HashMap::new(),
                 turns: HashMap::new(),

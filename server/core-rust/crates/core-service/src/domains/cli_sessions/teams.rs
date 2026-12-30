@@ -158,6 +158,9 @@ impl Hub {
             if needs_upgrade {
                 entry["needsUpgrade"] = json!(true);
             }
+            if link.synced_at > 0 {
+                entry["snapshotAt"] = json!(link.synced_at);
+            }
             devices.push(entry);
             for (key, s) in &link.sessions {
                 let mut v = s.clone();
@@ -167,6 +170,10 @@ impl Hub {
                 v["online"] = json!(true);
                 v["synced"] = json!(link.ready);
                 v["managed"] = json!(nex::managed(s));
+                let observed_at = link.snapshot_at.get(key).copied().unwrap_or(link.synced_at);
+                if observed_at > 0 {
+                    v["snapshotAt"] = json!(observed_at);
+                }
                 sessions[key] = v;
             }
         }

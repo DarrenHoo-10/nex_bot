@@ -16,6 +16,18 @@ impl PgWrite {
         now: i64,
         failed: bool,
     ) -> Result<()> {
+        self.team_retire_as_with_force(cipher, w, now, failed, false)
+            .await
+    }
+
+    pub(super) async fn team_retire_as_with_force(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        w: &V,
+        now: i64,
+        failed: bool,
+        force: bool,
+    ) -> Result<()> {
         let worker = s(w, "id");
         let run = s(w, "run_id");
         self.team_close_scope(closure::Scope::Worker(run, worker), now)
@@ -31,7 +43,9 @@ impl PgWrite {
         ) == 0
         {
             // A seat can already be released while its device is still busy.
-            return self.team_stop_process(cipher, w, now).await;
+            return self
+                .team_stop_process_with_force(cipher, w, now, force)
+                .await;
         }
         exec!(
             self,
@@ -60,7 +74,8 @@ impl PgWrite {
             run,
             now
         );
-        self.team_stop_process(cipher, w, now).await
+        self.team_stop_process_with_force(cipher, w, now, force)
+            .await
     }
     pub(super) async fn team_end_review(
         &mut self,
@@ -69,13 +84,25 @@ impl PgWrite {
         failed: bool,
         now: i64,
     ) -> Result<()> {
+        self.team_end_review_with_force(cipher, gate, failed, false, now)
+            .await
+    }
+    pub(super) async fn team_end_review_with_force(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        gate: &V,
+        failed: bool,
+        force: bool,
+        now: i64,
+    ) -> Result<()> {
         self.team_close_decision(gate, now, false).await?;
         exec!(self,"UPDATE app.cli_team_reviews SET phase=$2,action=NULL,pending_phase=NULL,stalled_at=NULL,updated_at=$3
             WHERE wid=app.current_wid() AND implementer=$1 AND phase NOT IN ('accepted','cancelled','failed')",
             s(gate,"implementer"),if failed {"failed"} else {"cancelled"},now);
         for member in ["implementer", "reviewer"] {
             let worker = self.team_member(s(gate, member)).await?;
-            self.team_retire_as(cipher, &worker, now, failed).await?;
+            self.team_retire_as_with_force(cipher, &worker, now, failed, force)
+                .await?;
         }
         Ok(())
     }
@@ -107,10 +134,13 @@ impl PgWrite {
         let open =
             !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "failed" | "cancelled");
         let released = !open && w["status"] == "active" && task["status"] == "succeeded";
+        let force = !released;
         if open && (by_user || gate["implementer"] == worker) {
-            self.team_end_review(cipher, &gate, false, now).await?;
+            self.team_end_review_with_force(cipher, &gate, false, true, now)
+                .await?;
         } else {
-            self.team_retire(cipher, &w, now).await?;
+            self.team_retire_as_with_force(cipher, &w, now, false, force)
+                .await?;
             if open {
                 self.team_review_error(cipher, &gate, reason, now).await?
             }

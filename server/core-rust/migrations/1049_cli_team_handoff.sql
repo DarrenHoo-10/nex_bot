@@ -35,3 +35,28 @@ CREATE INDEX cli_team_handoffs_run
 CREATE INDEX cli_team_handoffs_new
     ON app.cli_team_handoffs(wid, new_worker_id);
 SELECT control.protect('app.cli_team_handoffs'), control.guard('app.cli_team_handoffs');
+
+DO $$
+DECLARE p record;
+BEGIN
+    FOR p IN
+        SELECT DISTINCT r.rolname, a.purpose FROM (
+            SELECT login, role_oid, purpose FROM control.principal
+            UNION ALL
+            SELECT login, role_oid, purpose FROM control.shared_principal
+        ) a JOIN pg_catalog.pg_roles r ON r.oid=a.role_oid AND r.rolname=a.login
+        WHERE a.purpose IN ('runtime','shadow','import')
+          AND has_table_privilege(r.oid,'app.cli_team_workers','SELECT')
+    LOOP
+        EXECUTE format('GRANT SELECT ON app.cli_team_handoffs TO %I',p.rolname);
+        IF p.purpose='runtime' THEN
+            EXECUTE format('GRANT INSERT, UPDATE, DELETE ON app.cli_team_handoffs TO %I',p.rolname);
+        END IF;
+    END LOOP;
+    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname='nex_controller') THEN
+        GRANT SELECT, MAINTAIN ON app.cli_team_handoffs TO nex_controller;
+    END IF;
+    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname='nex_return_reader') THEN
+        GRANT SELECT ON app.cli_team_handoffs TO nex_return_reader;
+    END IF;
+END $$;

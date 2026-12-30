@@ -196,6 +196,8 @@ impl Cli for Hub {
             meta: DeviceMeta::default(),
             tx,
             sessions: HashMap::new(),
+            snapshot_at: HashMap::new(),
+            synced_at: 0,
             generations: HashMap::new(),
             review_generations: HashMap::new(),
             turns: HashMap::new(),
@@ -488,6 +490,7 @@ impl Hub {
                 if !self.current(d, socket) {
                     return Ok(());
                 }
+                let snapshot_at = tx.pg_clock_ms().await?;
                 tx.commit().await?;
                 if self.current(d, socket) {
                     for (key, id) in &orphans {
@@ -512,6 +515,7 @@ impl Hub {
                 let mut overview_upserts = vec![];
                 if let Some(l) = self.links()?.get_mut(d).filter(|l| l.socket == socket) {
                     let mut previous = if v["full"] == true {
+                        l.synced_at = snapshot_at;
                         std::mem::take(&mut l.sessions)
                     } else {
                         HashMap::new()
@@ -557,6 +561,7 @@ impl Hub {
                         l.turns
                             .insert(k.clone(), extra["turn"].as_i64().unwrap_or_default());
                         l.observe(&k, &s);
+                        l.snapshot_at.insert(k.clone(), snapshot_at);
                         let old = l
                             .sessions
                             .insert(k.clone(), s.clone())
@@ -565,10 +570,12 @@ impl Hub {
                     }
                     for k in &removes {
                         l.sessions.remove(k);
+                        l.snapshot_at.remove(k);
                         l.generations.remove(k);
                         l.review_generations.remove(k);
                         lanes.remove(k);
                     }
+                    l.snapshot_at.retain(|k, _| l.sessions.contains_key(k));
                     l.generations.retain(|k, _| l.sessions.contains_key(k));
                     l.review_generations
                         .retain(|k, _| l.sessions.contains_key(k));
@@ -1283,7 +1290,7 @@ impl Hub {
         let mut link=Link{socket,round:None,installed:true,ready:true,
           cap:CliAgentsCapability::parse(&json!({"version":1,"terminal":{"name":"herdr-core","version":"1","ready":true},"engines":["codex"]})).unwrap(),
           meta:DeviceMeta::default(),
-          tx:mpsc::channel(1).0,sessions:HashMap::new(),generations:HashMap::new(),review_generations:HashMap::new(),turns:HashMap::new()};
+          tx:mpsc::channel(1).0,sessions:HashMap::new(),snapshot_at:HashMap::new(),synced_at:0,generations:HashMap::new(),review_generations:HashMap::new(),turns:HashMap::new()};
         let key = "d:codex:desk";
         link.observe(key, &session);
         link.sessions.insert(key.into(), session);

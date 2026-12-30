@@ -13,6 +13,10 @@ fn stop_id(worker: &str, retry: u64) -> String {
     }
 }
 
+fn force_stop_id(worker: &str, seq: u64) -> String {
+    format!("force-stop:{seq}:{worker}")
+}
+
 // Late starts have an assignment receipt but no bound worker session yet.
 pub(super) fn late_start(op: &V) -> Option<&str> {
     let id = s(op, "id");
@@ -40,6 +44,17 @@ pub(super) fn worker_stop(op: &V) -> bool {
         && !s(op, "runId").is_empty()
         && retry <= MAX_RETRIES
         && op["id"] == stop_id(worker, retry)
+}
+
+pub(super) fn force_worker_stop(op: &V) -> bool {
+    let worker = s(op, "workerId");
+    let seq = op["forceStopSeq"].as_u64().unwrap_or(0);
+    op["op"] == "stop"
+        && op["force"] == true
+        && !worker.is_empty()
+        && !s(op, "runId").is_empty()
+        && seq >= 1
+        && op["id"] == force_stop_id(worker, seq)
 }
 
 impl PgWrite {
@@ -77,10 +92,101 @@ impl PgWrite {
         w: &V,
         now: i64,
     ) -> Result<()> {
+        self.team_stop_process_with_force(cipher, w, now, false)
+            .await
+    }
+
+    pub(super) async fn team_stop_process_with_force(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        w: &V,
+        now: i64,
+        force: bool,
+    ) -> Result<()> {
         let Some(key) = w["session_key"].as_str().filter(|k| !k.is_empty()) else {
             return Ok(());
         };
         let worker = s(w, "id");
+        // Never allow pending supervision to wake a worker that is being stopped.
+        self.cli_cancel_supervision(key, "stopped", now).await?;
+        if force {
+            let state = one!(
+                self,
+                "SELECT jsonb_build_object(
+                    'inflight', EXISTS(
+                        SELECT FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
+                        WHERE e.wid=app.current_wid() AND e.worker_id=$1 AND e.operation='stop'
+                          AND (o.state IN ('claimed','sending','unknown')
+                               OR (o.state='ready' AND o.payload_ref='force-stop:'||split_part(o.payload_ref,':',2)||':'||$1))
+                    ),
+                    'confirmed', EXISTS(
+                        SELECT FROM app.outbox o
+                        WHERE o.wid=app.current_wid() AND o.kind='cli.team' AND o.state='sent'
+                          AND (o.payload_ref='stop:'||$1
+                               OR o.payload_ref='stop-retry:'||split_part(o.payload_ref,':',2)||':'||$1
+                               OR o.payload_ref='force-stop:'||split_part(o.payload_ref,':',2)||':'||$1)
+                    ),
+                    'next_seq', (
+                        SELECT count(*)::bigint + 1 FROM app.outbox o
+                        WHERE o.wid=app.current_wid() AND o.kind='cli.team'
+                          AND o.payload_ref='force-stop:'||split_part(o.payload_ref,':',2)||':'||$1
+                    ),
+                    'session', (
+                        SELECT jsonb_build_array(first_seen_at,account_id) FROM app.cli_agent_sessions
+                        WHERE wid=app.current_wid() AND key=$2
+                    )
+                )",
+                worker,
+                key
+            );
+            if state["inflight"] == true {
+                if exec!(
+                    self,
+                    "UPDATE app.cli_team_effects e SET due_ms=0,retry_device=NULL
+                     FROM app.outbox o WHERE e.wid=app.current_wid() AND e.worker_id=$1
+                     AND e.operation='stop' AND (o.wid,o.effect_key)=(e.wid,e.effect_key)
+                     AND o.state='ready' AND e.due_ms>$2",
+                    worker,
+                    now
+                ) > 0
+                {
+                    self.notify_on_commit(TOPIC);
+                }
+                return Ok(());
+            }
+            if state["confirmed"] == true {
+                return Ok(());
+            }
+            // Cancel any unsubmitted gentle stop before issuing an immediate force stop.
+            exec!(
+                self,
+                "WITH stale AS (
+                    UPDATE app.outbox o SET state='cancelled',claim_until=NULL
+                    FROM app.cli_team_effects e
+                    WHERE o.wid=app.current_wid() AND (e.wid,e.effect_key)=(o.wid,o.effect_key)
+                      AND e.worker_id=$1 AND e.operation='stop' AND o.state='ready'
+                    RETURNING o.effect_key
+                 )
+                 DELETE FROM app.cli_team_effects e USING stale s
+                 WHERE e.wid=app.current_wid() AND e.effect_key=s.effect_key",
+                worker
+            );
+            let seq = state["next_seq"].as_u64().unwrap_or(1).max(1);
+            let id = force_stop_id(worker, seq);
+            let op = json!({
+                "op": "stop",
+                "id": id,
+                "workerId": worker,
+                "runId": w["run_id"],
+                "sessionKey": key,
+                "force": true,
+                "forceStopSeq": seq,
+                "withdrawTeamOutbox": true,
+                "retireAt": now,
+                "retireSession": state["session"],
+            });
+            return self.team_stage(cipher, op, now).await;
+        }
         let id = stop_id(worker, 0);
         let effect = EffectKey::new(TOPIC, &id, "stop", 0)?;
         // The terminal outbox row outlives the encrypted envelope. Recreating
@@ -128,7 +234,7 @@ impl PgWrite {
                 );
                 if at.is_i64() {
                     op["retireAt"] = at;
-                    self.team_retry_worker_stop(cipher, &op, now).await?;
+                    let _ = self.team_retry_worker_stop(cipher, &op, now).await?;
                 }
             }
             return Ok(());
@@ -143,17 +249,17 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         op: &V,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let retry = op["stopRetry"].as_u64().unwrap_or(0);
         if retry >= MAX_RETRIES {
-            return Ok(());
+            return Ok(false);
         }
         let id = if worker_stop(op) {
             stop_id(s(op, "workerId"), retry + 1)
         } else if let Some(dispatch) = late_start(op) {
             format!("late-retry:{}:{dispatch}", retry + 1)
         } else {
-            return Ok(());
+            return Ok(false);
         };
         let mut next = op.clone();
         next["id"] = id.into();
@@ -167,6 +273,66 @@ impl PgWrite {
             "UPDATE app.cli_team_effects SET due_ms=$2 WHERE wid=app.current_wid() AND effect_key=$1",
             key.as_str(),
             now + (1000_i64 << retry)
+        );
+        Ok(true)
+    }
+
+    /// Surface unconfirmed / failed worker stops in `stop_json` so the UI and
+    /// `nex status` never show a clean "已停止" when the device did not confirm exit.
+    pub(super) async fn team_worker_stop_settled(
+        &mut self,
+        op: &V,
+        reply: &V,
+        ok: bool,
+        uncertain: bool,
+        retried: bool,
+        now: i64,
+    ) -> Result<()> {
+        if !(worker_stop(op) || force_worker_stop(op)) {
+            return Ok(());
+        }
+        let worker = s(op, "workerId");
+        if worker.is_empty() {
+            return Ok(());
+        }
+        if ok && !uncertain {
+            exec!(
+                self,
+                "UPDATE app.cli_team_workers SET stop_json=NULL,updated_at=$2
+                 WHERE wid=app.current_wid() AND id=$1
+                   AND stop_json IS NOT NULL AND stop_json->>'text' LIKE '停止未确认%'",
+                worker,
+                now
+            );
+            return Ok(());
+        }
+        if retried {
+            return Ok(());
+        }
+        let msg = if uncertain {
+            "停止未确认：等待设备确认退出".to_owned()
+        } else {
+            match s(reply, "code") {
+                "device_offline" => "停止未确认：设备离线，进程可能仍在运行".to_owned(),
+                "busy" => "停止未确认：会话正忙，请重试停止".to_owned(),
+                _ => match reply["error"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                    Some(err) => format!("停止未确认：{}", summary::clip(err, 90)),
+                    None => "停止未确认：设备未确认退出，进程可能仍在运行".to_owned(),
+                },
+            }
+        };
+        let stop_json = json!({
+            "kind": "crashed",
+            "text": summary::clip(&msg, 120),
+        });
+        exec!(
+            self,
+            "UPDATE app.cli_team_workers SET stop_json=$2,updated_at=$3
+             WHERE wid=app.current_wid() AND id=$1
+               AND status IN ('stopped','failed') AND review_replaced_by IS NULL",
+            worker,
+            &stop_json,
+            now
         );
         Ok(())
     }

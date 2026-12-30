@@ -75,6 +75,37 @@ impl PgWrite {
             RETURNING a.session_key,a.id")
             .bind(op).fetch_optional(self.connection()).await.map_err(db_error)
     }
+    pub async fn cli_cancel_supervision(
+        &mut self,
+        key: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
+        if key.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE app.cli_agent_supervision_actions SET status='cancelled',reason=$2,finished_at=$3
+             WHERE wid=app.current_wid() AND session_key=$1 AND status='pending'",
+        )
+        .bind(key)
+        .bind(reason)
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "UPDATE app.cli_tasks SET state='done',updated_at=$2
+             WHERE wid=app.current_wid() AND kind='supervision' AND session_key=$1 AND state='pending'",
+        )
+        .bind(key)
+        .bind(now)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?;
+        Ok(())
+    }
+
     pub(super) async fn plan_supervision(
         &mut self,
         key: &str,
@@ -100,6 +131,26 @@ impl PgWrite {
                 .bind(key).bind(now).execute(self.connection()).await.map_err(db_error)?;
         }
         if self.cli_paused().await? {
+            return Ok(());
+        }
+        let team_excluded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT FROM app.cli_team_workers w
+                WHERE w.wid=app.current_wid() AND w.session_key=$1
+                  AND (w.status='stopped'
+                    OR w.review_replaced_by IS NOT NULL
+                    OR EXISTS(
+                        SELECT FROM app.cli_team_handoffs h
+                        WHERE h.wid=w.wid AND h.old_worker_id=w.id
+                          AND h.status IN ('requested','stopping')
+                    ))
+            )",
+        )
+        .bind(key)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)?;
+        if team_excluded {
             return Ok(());
         }
         let p = self.cli_policy(key).await?;

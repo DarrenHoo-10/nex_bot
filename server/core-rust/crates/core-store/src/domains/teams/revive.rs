@@ -102,6 +102,22 @@ impl PgWrite {
         if row.is_null() || !mine(&self.team_gate(worker).await?, worker) {
             return Ok(None);
         }
+        let terminal = one!(
+            self,
+            "SELECT to_jsonb(
+                (SELECT status='cancelled' FROM app.cli_team_tasks
+                 WHERE wid=app.current_wid() AND worker_id=$1
+                 ORDER BY legacy_seq DESC LIMIT 1) IS TRUE
+                OR
+                (SELECT status='stopped' FROM app.cli_team_dispatches
+                 WHERE wid=app.current_wid() AND worker_id=$1
+                 ORDER BY created_at DESC, legacy_seq DESC LIMIT 1) IS TRUE
+            )",
+            worker
+        );
+        if terminal == true {
+            return Ok(None);
+        }
         let max = parse(&row, "limits_json")["maxWorkers"]
             .as_i64()
             .unwrap_or(5);

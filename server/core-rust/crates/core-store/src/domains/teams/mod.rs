@@ -147,6 +147,9 @@ pub(super) enum DepState {
     Missing(String),
 }
 impl<M> PgTx<M> {
+    pub async fn pg_clock_ms(&mut self) -> Result<i64> {
+        self.team_time().await
+    }
     async fn team_time(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
@@ -731,7 +734,7 @@ mod review;
 mod revive;
 mod settings;
 #[cfg(all(test, feature = "test-support"))]
-mod tests;
+pub(crate) mod tests;
 mod turn;
 mod turn_results;
 mod views;
