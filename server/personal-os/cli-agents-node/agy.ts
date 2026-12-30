@@ -460,6 +460,7 @@ export class AgyRuntime {
     const session = this.sessions.get(id);
     if (!session) return false;
     if (!force && session.active) throw new AgyError("busy", "session_busy");
+    session.cancelled = true;
     this.clearIdleTimer(session);
     await this.withSessionOp(session, async () => {
       await this.retire(session);
@@ -678,9 +679,13 @@ export class AgyRuntime {
     const bySession = new Map<string, StdioProxyProcSummary>();
     for (const summary of list) {
       const metadata = agyRecord(summary.metadata);
+      if (metadata.usesPool === true) {
+        if (!summary.exited) await proxy.killProc(summary.id, 500).catch(() => {});
+        continue;
+      }
       const id = agyString(metadata.sessionId);
       if (!isAgyId(id)) {
-        if (!summary.exited && (metadata.usesPool === true || (!id && !this.connectingDirs.size))) {
+        if (!summary.exited && !id && !this.connectingDirs.size) {
           await proxy.killProc(summary.id, 500).catch(() => {});
         }
         continue;
@@ -740,10 +745,6 @@ export class AgyRuntime {
 
   private async attachSession(proxy: StdioProxyClient, sessionId: string, summary: StdioProxyProcSummary, current: () => boolean): Promise<void> {
     const meta = agyRecord(summary.metadata);
-    if (meta.usesPool === true) {
-      if (!summary.exited) await proxy.killProc(summary.id, 500).catch(() => {});
-      return;
-    }
     const activeMeta = meta.activeTurn && typeof meta.activeTurn === "object" ? agyRecord(meta.activeTurn) : null;
     const existing = this.sessions.get(sessionId);
     if (existing) {
@@ -781,11 +782,10 @@ export class AgyRuntime {
     const dir = agyString(meta.dir) || this.options.dir;
     const builtIn = typeof meta.builtIn === "boolean" ? meta.builtIn : undefined;
     const accountId = agyString(meta.accountId) || undefined;
-    const usesPool = meta.usesPool === true ? true : undefined;
     const settings = agyRecord(meta.settings) as CliLaunchOptions;
     const isWorker = meta.isWorker === true || Boolean(this.options.isWorker?.(sessionId));
     const now = this.now();
-    const session = this.session(sessionId, cwd, settings, dir, isWorker, builtIn, accountId, usesPool);
+    const session = this.session(sessionId, cwd, settings, dir, isWorker, builtIn, accountId);
     const savedAt = typeof meta.lastActivityAt === "number" && Number.isFinite(meta.lastActivityAt) && meta.lastActivityAt > 0
       ? Math.min(now, meta.lastActivityAt)
       : undefined;
@@ -1351,7 +1351,7 @@ export class AgyRuntime {
       poolProxy = await this.options.poolProxy?.(accountId, agyPoolSessionId(accountId));
       if (!poolProxy) throw new AgyError("invalid", "账号池未接入，请重新接入");
       args.push("--cloud_code_endpoint", poolProxy.endpoint);
-      acp = await AgyAcp.spawnDirect(executable, scratch, env, () => {}, () => {}, args, poolProxy);
+      acp = AgyAcp.spawnDirect(executable, scratch, env, () => {}, () => {}, args, poolProxy);
       await acp.initialize();
       const response = await acp.request(
         "session/new",
@@ -1406,6 +1406,9 @@ export class AgyRuntime {
     const scopeEpoch = this.options.scopeEpoch?.() ?? 0;
     const known = this.sessions.get(row.nativeId);
     if (known) {
+      if (known.cancelled || this.sessions.get(row.nativeId) !== known) {
+        throw new AgyError("stopped", "请先继续此 Antigravity CLI 会话");
+      }
       if (!known.isWorker && this.options.isWorker?.(row.nativeId)) known.isWorker = true;
       if (!Object.keys(settings).length) {
         if (!known.active && known.acp && known.inFlightOps === 0 && known.connecting === 0) {
@@ -1487,6 +1490,7 @@ export class AgyRuntime {
     if (archived) {
       if (session?.active) throw new AgyError("busy", "会话正在运行，请先停止后再归档");
       if (session) {
+        session.cancelled = true;
         this.clearIdleTimer(session);
         await this.withSessionOp(session, async () => {
           await this.retire(session);
@@ -1510,6 +1514,7 @@ export class AgyRuntime {
     const targetDir = dir || this.sessionDir(id);
     await this.requireAvailableWriter(id, targetDir);
     if (session) {
+      session.cancelled = true;
       this.clearIdleTimer(session);
       await this.withSessionOp(session, async () => {
         await this.retire(session);
@@ -1745,8 +1750,12 @@ export class AgyRuntime {
               : {};
             const acpEnv = this.isolatedBaseEnv(launchDir, { ...proxy, ...this.profileEnv(launchDir, isolated), ...poolAuthEnv, ...teamEnv }, isolated);
             const args = this.profileArgs(launchDir, isolated);
-            if (session.accountId && this.options.poolProxy) {
+            if (session.usesPool && session.accountId && this.options.poolProxy) {
               poolProxy = await this.options.poolProxy(session.accountId, session.id || pendingId);
+              if (!scopeValid()) {
+                await poolProxy?.close().catch(() => {});
+                throw new AgyError("paused", "会话作用域已变更");
+              }
               if (poolProxy) args.push("--cloud_code_endpoint", poolProxy.endpoint);
             }
             if (session.usesPool && !poolProxy) {
@@ -1769,24 +1778,24 @@ export class AgyRuntime {
                   onInbound,
                   onDisc,
                 )
-              : await AgyAcp.spawnDirect(executable, session.cwd, acpEnv, onInbound, onDisc, args, poolProxy);
+              : AgyAcp.spawnDirect(executable, session.cwd, acpEnv, onInbound, onDisc, args, poolProxy);
           } catch (error) {
             throw operationError(error);
           }
           this.processes.add(acp);
           session.acp = acp;
-          const abortIfCancelled = () => {
+          const abortIfCancelled = async (): Promise<void> => {
             if (scopeValid()) return;
             this.processes.delete(acp);
-            if (session.acp === acp) session.acp = undefined;
-            void acp.close().finally(() => {
+            await acp.close().finally(() => {
               if (acp.pid) this.options.onProcessExited?.(acp.pid);
             }).catch(() => {});
             throw new AgyError("paused", "本机控制已暂停");
           };
           try {
+            await abortIfCancelled();
             await acp.initialize();
-            abortIfCancelled();
+            await abortIfCancelled();
             const base: Record<string, unknown> = { cwd: session.cwd, mcpServers: [] };
             const native = agyRecord(acp.capabilities.sessionCapabilities);
             const method = resume && native.resume && typeof native.resume === "object" ? "session/resume" : "session/load";
@@ -1800,7 +1809,7 @@ export class AgyRuntime {
             const response = resume
               ? await acp.request(method, { ...base, sessionId: session.id }, AGY_SESSION_OPEN_MS)
               : await acp.request("session/new", base, AGY_SESSION_OPEN_MS);
-            abortIfCancelled();
+            await abortIfCancelled();
             if (!resume) {
               if (!isAgyId(response.sessionId)) throw new AgyError("invalid", "Antigravity CLI 返回了无效会话");
               session.id = response.sessionId;
@@ -1810,13 +1819,15 @@ export class AgyRuntime {
             }
             acp.poolProxy?.setSessionId?.(session.id);
             await this.configure(session, acp, session.settings, response, !resume);
-            abortIfCancelled();
+            await abortIfCancelled();
             void this.syncProxyMetadata(session);
             return acp;
           } catch (error) {
             const poolErr = acp.poolProxy?.lastError?.();
             await this.retire(session);
-            if (poolErr) throw new AgyError("invalid", poolErr.message);
+            if (poolErr && !(error instanceof AgyError && error.code === "paused")) {
+              throw new AgyError("invalid", poolErr.message);
+            }
             throw operationError(error);
           }
         });

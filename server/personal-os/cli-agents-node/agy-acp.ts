@@ -173,7 +173,7 @@ export class AgyAcp {
     }
   }
 
-  static async spawnDirect(
+  static spawnDirect(
     executable: string,
     cwd: string,
     env: NodeJS.ProcessEnv,
@@ -181,11 +181,11 @@ export class AgyAcp {
     disconnected: () => void,
     profileArgs: string[] = [],
     poolProxy?: AgyPoolSessionProxy,
-  ): Promise<AgyAcp> {
+  ): AgyAcp {
     try {
       return new AgyAcp(executable, cwd, env, inbound, disconnected, profileArgs, poolProxy);
     } catch (error) {
-      await poolProxy?.close().catch(() => {});
+      if (poolProxy) void poolProxy.close().catch(() => {});
       throw error;
     }
   }
@@ -375,27 +375,38 @@ export class AgyAcp {
   }
 
   close(): Promise<void> {
-    this.stopped ??= this.stop();
+    if (!this.stopped) {
+      const attempt = this.stop();
+      let result!: Promise<void>;
+      result = attempt.catch((error) => {
+        if (this.stopped === result) this.stopped = undefined;
+        throw error;
+      });
+      this.stopped = result;
+    }
     return this.stopped;
   }
 
   private async stop(): Promise<void> {
     this.fail("Antigravity CLI 已断开");
-    if (this.proc) {
-      const exited = this.proc.isExited || await this.proc.kill(750);
-      this.resolveExited?.();
-      if (!exited) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
-    } else if (this.child) {
-      this.child.stdin.end();
-      let timer: NodeJS.Timeout | undefined;
-      await Promise.race([this.exited, new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, 750);
-        timer.unref();
-      })]);
-      clearTimeout(timer);
-      if (!await killCliTree(this.child, 1000)) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
+    try {
+      if (this.proc) {
+        const exited = this.proc.isExited || await this.proc.kill(750);
+        this.resolveExited?.();
+        if (!exited) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
+      } else if (this.child) {
+        this.child.stdin.end();
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([this.exited, new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 750);
+          timer.unref();
+        })]);
+        clearTimeout(timer);
+        if (!await killCliTree(this.child, 1000)) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
+      }
+    } finally {
+      await this.ownedPoolProxy?.close().catch(() => {});
     }
-    await this.ownedPoolProxy?.close().catch(() => {});
   }
 
   private write(message: AgyRecord): Promise<void> {
