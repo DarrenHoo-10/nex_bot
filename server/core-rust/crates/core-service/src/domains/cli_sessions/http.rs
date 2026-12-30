@@ -398,6 +398,8 @@ impl Hub {
                             result["turnId"] = q["turnId"].clone();
                         }
                         self.resolve_page_images(ctx, key, &mut result).await?;
+                        self.resolve_page_pastes(ctx, key, &mut result, false, call)
+                            .await?;
                         return Ok(result);
                     }
                     Err(
@@ -431,6 +433,8 @@ impl Hub {
             }));
         }
         self.resolve_page_images(ctx, key, &mut page).await?;
+        self.resolve_page_pastes(ctx, key, &mut page, true, call)
+            .await?;
         Ok(page)
     }
     pub(super) async fn change(
@@ -535,6 +539,9 @@ impl Hub {
                 if path == "continue" {
                     return self.resume_board(ctx, &source, &key, args, call).await;
                 }
+                let mut worktree_name = None;
+                let mut start_cwd: Option<String> = None;
+                let mut with_worktree = false;
                 let d = if path == "start" {
                     let d = string(&b, "deviceId")?;
                     let engine = string(&b, "engine")?;
@@ -542,6 +549,7 @@ impl Hub {
                     if !ENGINES.contains(&engine) || !valid_cwd(cwd) {
                         return Err(CoreError::Invalid);
                     }
+                    start_cwd = Some(cwd.to_owned());
                     for k in [
                         "engine",
                         "cwd",
@@ -600,6 +608,18 @@ impl Hub {
                                 .ok_or(CoreError::Invalid)?
                         );
                     }
+                    if let Some(raw_name) = b.get("worktreeName") {
+                        let trimmed = raw_name.as_str().ok_or(CoreError::Invalid)?.trim();
+                        if trimmed.encode_utf16().count() > 60 {
+                            return Err(CoreError::Cli {
+                                code: CliErrorCode::Invalid,
+                                message: "工作树名称不能超过 60 个字".into(),
+                            });
+                        }
+                        if !trimmed.is_empty() {
+                            worktree_name = Some(trimmed.to_owned());
+                        }
+                    }
                     if b.get("worktreeBranch").is_none()
                         && (b.get("worktreeBaseBranch").is_some()
                             || b.get("worktreeName").is_some())
@@ -607,6 +627,7 @@ impl Hub {
                         return Err(CoreError::Invalid);
                     }
                     if let Some(branch) = b.get("worktreeBranch") {
+                        with_worktree = true;
                         args["worktree"] =
                             json!({"branch":branch,"requestId":string(&b,"requestId")?});
                         if let Some(base) = b.get("worktreeBaseBranch") {
@@ -620,6 +641,26 @@ impl Hub {
                     d
                 };
                 let v = self.op(ctx, &source, d, path, args, call).await?;
+                if path == "start" {
+                    if with_worktree {
+                        if let Some(started_cwd) = v["cwd"].as_str().filter(|s| !s.is_empty()) {
+                            let started_key = v["key"].as_str().unwrap_or("");
+                            let _ = self
+                                .record_started_worktree_alias(
+                                    ctx,
+                                    d,
+                                    started_key,
+                                    start_cwd.as_deref().unwrap_or(started_cwd),
+                                    started_cwd,
+                                    worktree_name.as_deref(),
+                                    call,
+                                )
+                                .await;
+                        }
+                    } else if let Some(cwd) = start_cwd.as_deref() {
+                        let _ = self.touch_worktree_alias(ctx, d, cwd, call).await;
+                    }
+                }
                 Ok(select(&v, &["key", "cwd"]))
             }
             "queue/steer" => {
@@ -660,9 +701,11 @@ impl Hub {
                         self.ensure_agy_desktop_takeover(ctx, &source, &key, None, call)
                             .await?;
                     }
-                    return self
+                    let result = self
                         .op(ctx, &source, d, "send", json!({"ref":r,"text":text}), call)
-                        .await;
+                        .await?;
+                    let _ = self.touch_worktree_for_session(ctx, &key, call).await;
+                    return Ok(result);
                 }
                 if path == "regenerate"
                     && (b["delivery"] != "send" || !b["revisesMessageId"].is_string())
@@ -688,6 +731,7 @@ impl Hub {
                     safe["regenerate"] = json!(true)
                 }
                 let mut result = self.submit(ctx, &key, &safe, call).await?;
+                let _ = self.touch_worktree_for_session(ctx, &key, call).await;
                 result["turn"] = json!(0);
                 result["started"] = json!(result["queued"] == false);
                 Ok(result)
@@ -800,6 +844,149 @@ impl Hub {
             }
         }
     }
+    async fn resolve_page_pastes(
+        &self,
+        ctx: &WorkspaceContext,
+        key: &str,
+        frame: &mut Value,
+        preserve_existing: bool,
+        call: &Call,
+    ) -> Result<()> {
+        let has_users = frame["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["kind"] == "user" && (!preserve_existing || item.get("pasteRanges").is_none())
+            })
+        });
+        if !has_users {
+            return Ok(());
+        }
+        let needs_bind = self
+            .0
+            .store
+            .read(ctx)
+            .await?
+            .cli_attach_pastes_read(key, frame, &self.0.cipher, preserve_existing)
+            .await?;
+        if needs_bind {
+            let mut tx = self.write(ctx, call).await?;
+            tx.cli_bind_pastes_mode(key, frame, &self.0.cipher, preserve_existing)
+                .await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
+    async fn record_started_worktree_alias(
+        &self,
+        ctx: &WorkspaceContext,
+        device: &str,
+        started_key: &str,
+        request_cwd: &str,
+        started_cwd: &str,
+        worktree_name: Option<&str>,
+        call: &Call,
+    ) -> Result<()> {
+        let live_repo_root = self.links().ok().and_then(|links| {
+            links
+                .get(device)
+                .and_then(|l| l.sessions.get(started_key))
+                .and_then(|s| s["repoRoot"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let mut tx = self.write(ctx, call).await?;
+        let existing = tx.cli_alias(device, started_cwd).await?;
+        if existing.is_some() && worktree_name.is_none() {
+            tx.cli_touch_alias(device, started_cwd).await?;
+        } else {
+            let repo_root = match live_repo_root {
+                Some(root) => root,
+                None => tx
+                    .cli_alias(device, request_cwd)
+                    .await?
+                    .and_then(|a| {
+                        a["repoRoot"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| request_cwd.to_owned()),
+            };
+            let name = worktree_name
+                .map(str::to_owned)
+                .unwrap_or_else(random_worktree_name);
+            tx.cli_save_alias(device, &repo_root, started_cwd, &name)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn touch_worktree_alias(
+        &self,
+        ctx: &WorkspaceContext,
+        device: &str,
+        cwd: &str,
+        call: &Call,
+    ) -> Result<()> {
+        if self
+            .0
+            .store
+            .read(ctx)
+            .await?
+            .cli_alias(device, cwd)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+        let mut tx = self.write(ctx, call).await?;
+        tx.cli_touch_alias(device, cwd).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub(super) async fn touch_worktree_for_session(
+        &self,
+        ctx: &WorkspaceContext,
+        key: &str,
+        call: &Call,
+    ) -> Result<()> {
+        let (device, _) = split(key)?;
+        let cwd = self.links().ok().and_then(|links| {
+            links
+                .get(device)
+                .and_then(|l| l.sessions.get(key))
+                .and_then(|s| s["cwd"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        let cwd = match cwd {
+            Some(cwd) => cwd,
+            None => match self
+                .0
+                .store
+                .read(ctx)
+                .await?
+                .cli_list(Some(key))
+                .await?
+                .first()
+                .and_then(|s| s["cwd"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            {
+                Some(cwd) => cwd,
+                None => return Ok(()),
+            },
+        };
+        self.touch_worktree_alias(ctx, device, &cwd, call).await
+    }
+}
+fn random_worktree_name() -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let uuid = Uuid::new_v4();
+    let suffix: String = uuid.as_bytes()[..6]
+        .iter()
+        .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
+        .collect();
+    format!("工作树-{suffix}")
 }
 pub(super) fn valid_cwd(v: &str) -> bool {
     if v.is_empty() || v.encode_utf16().count() > 4096 || v.contains('\0') {
