@@ -2,6 +2,7 @@
 
 - [人物头像首次发布 · 已有账号一次性回填（待执行）](user-avatar-backfill.md)
 
+- [Rust Core PG17 热点查询、JIT 卡顿与附件巡检死循环优化验收（2026-12-30）](core-rust-pg-hotspots-20261230.md)
 - [Rust Core `cli_directory` 批量写入与 GCP 台湾上线热修验收（2026-12-30）](core-rust-cli-directory-batch-20261230.md)
 - [Rust Core 四项异常修复与 GCP 台湾云端独立上线验收（2026-12-30）](core-rust-gcp-tw-20261230.md)
 - [0.9.120 全量四端与双 Core 发布验收 · 侧栏未读与预览优化、nex todo 写命令与 Rust 队列/权限修复（2026-12-29）](release-09120-20261229.md)
@@ -265,6 +266,64 @@ owned temporary data, synthetic identity/model providers and isolated shells.
 The [Seoul HTTPS relay verification](seoul-relay.md) records the production
 entry-point cutover, certificate renewal, isolated message-loading measurements
 and the local DNS cache limitation.
+
+## Post-deploy live observability gate（发布后线上核心指标观测清单，硬门禁）
+
+Any agent responsible for deploying or cutting over Core, Nginx/relay ingress,
+or PostgreSQL/SQLite storage **must** execute this live observation gate on real
+production traffic **before** marking a release complete, reporting success, or
+merging `release/*` into `main`. Checking `/health = 200` and `/api/state = 401`
+alone is explicitly insufficient.
+
+- **Observation window**: stay attached and sample real traffic for **at least
+  3–5 minutes** after cutover (at least **5 minutes** for cross-host, database
+  migration, or architecture changes). Sample at least twice (right after
+  cutover and 3–5 minutes later) to catch growing queues, leak/load accumulation,
+  and reconnect loops.
+- **Required core metrics (every item must be checked and recorded in `docs/verification/<topic>.md`)**:
+  1. **Ingress & business request health (all hops — Seoul Nginx + backend ingress)**:
+     - Status code distribution over recent live requests (`access.log`): zero
+       sustained `5xx` (`500/502/503/504`) and no abnormal `499` surge.
+     - Real business API latency (`request_time` / `upstream_response_time` on
+       `/api/state`, `/api/cli-agents`, `/api/bots/*`, `/api/events`, etc.), not
+       only `/health`: verify P50/P95 latency has not regressed into multi-second
+       stalls.
+     - Large request body (`POST` > 16 KB, e.g. image upload / webhooks) and
+       auth routes (`/api/session`, `/api/auth/*`): confirm non-root Nginx has
+       writable `client_body_temp_path` / `proxy_temp_path` and sufficient
+       `worker_rlimit_nofile` / `LimitNOFILE`.
+     - Zero new `Permission denied`, `worker_connections`, `no live upstreams`,
+       or recurring `upstream prematurely closed connection` entries in
+       `error.log` / `ingress-error.log`.
+  2. **Long-lived connections & device continuity**:
+     - WebSocket / DCP (`/dcp/v1/connect`, `/api/cli-agents/stream`) and SSE
+       (`/api/events`) stay connected rather than cycling every few seconds.
+     - Paired devices remain online and complete session/workbench sync without
+       timeout loops.
+  3. **Application & daemon logs**:
+     - Inspect `service.log`, `edge.log`, `serve.err`, and `journalctl` /
+       launchd logs across the full observation window.
+     - Zero crash loops, zero unresolved `failed (internal)` / `Handshake`
+       errors, and no sustained `failed (busy)` retry storms. Never treat "fewer
+       errors than before" as passing when active errors remain.
+  4. **Database health, statistics, and lock/timeout pressure**:
+     - After any `pg_restore` or bulk import, **run `ANALYZE`** on every
+       restored database before or immediately at cutover so the planner has
+       valid table statistics.
+     - Check `pg_stat_activity` (total connections vs `max_connections`, active
+       queries, longest running query duration, `Lock` / `advisory` wait count)
+       and PostgreSQL server logs for `statement_timeout`,
+       `transaction_timeout`, or permission errors.
+  5. **Host resource headroom**:
+     - Check `uptime` (`load average` relative to actual vCPU count — sustained
+       load above vCPU count is a red flag requiring immediate investigation),
+       CPU utilization, available memory/swap delta, and free disk space.
+  6. **Mandatory stop-bleeding & ownership**:
+     - If any metric above is abnormal during observation, **do not close the
+       release or hand off a degraded service**. Immediately diagnose and apply
+       a fix or roll back to the previous verified release, confirm production
+       metrics recover cleanly, and report both the incident and the recovery
+       honestly.
 
 OpenMausBot has one development control surface: `pnpm control:omb`. It is a
 thin command-line adapter over `scripts/mcp-server.ts`, so verification uses

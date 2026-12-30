@@ -370,7 +370,7 @@ impl PgStore {
         } else {
             format!("{}ms", savepoint::WRITE_LIMIT.as_millis())
         };
-        let bound:String=sqlx::query_scalar("SELECT set_config('app.wid',$1,true),set_config('lock_timeout','200ms',true),set_config('statement_timeout','2s',true),set_config('idle_in_transaction_session_timeout','2s',true),set_config('transaction_timeout',$2,true)")
+        let bound:String=sqlx::query_scalar("SELECT set_config('app.wid',$1,true),set_config('lock_timeout','200ms',true),set_config('statement_timeout','2s',true),set_config('idle_in_transaction_session_timeout','2s',true),set_config('transaction_timeout',$2,true),set_config('jit','off',true)")
             .bind(&wid).bind(limit).fetch_one(&mut *tx).await.map_err(db_error)?;
         if bound != wid {
             return Err(CoreError::Forbidden);
