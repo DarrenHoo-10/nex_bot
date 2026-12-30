@@ -687,7 +687,10 @@ export class NexBotDesktopDaemon {
 
   private cliAgentsNodeOptions(agentEnv: NodeJS.ProcessEnv | undefined): boolean | Record<string, unknown> {
     if (this.options.fixtureMode) return true;
-    return agentEnv ? { env: agentEnv, nativeNex: true } : { nativeNex: true };
+    const log = (level: "debug" | "info" | "warn" | "error", message: string) => {
+      if (level !== "debug") this.log(level, `[cli-agents] ${message}`);
+    };
+    return agentEnv ? { env: agentEnv, nativeNex: true, log } : { nativeNex: true, log };
   }
 
   private assertOriginAllowed(origin: string): void {

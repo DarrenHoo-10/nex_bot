@@ -88,7 +88,7 @@ export function stageStdioProxyHost(
 export interface ProxiedProcessHandlers {
   onBound?: (proc: ProxiedProcess) => void;
   onLine: (line: string, seq: number) => void;
-  onExit: (code: number | null, signal: string | null) => void;
+  onExit: (code: number | null, signal: string | null, stderr?: string) => void;
   onTransportClosed: () => void;
 }
 
@@ -408,7 +408,7 @@ export class StdioProxyClient {
       } else if (frame.event === "exit") {
         entry.proc._noteExited(frame.lastSeq);
         this.handlers.delete(frame.procId);
-        entry.callbacks.onExit(frame.code, frame.signal);
+        entry.callbacks.onExit(frame.code, frame.signal, frame.stderr);
       }
     }
   }

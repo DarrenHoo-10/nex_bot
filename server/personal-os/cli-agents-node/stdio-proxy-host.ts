@@ -36,6 +36,7 @@ interface ManagedProc {
   exited: boolean;
   exitCode: number | null;
   signal: string | null;
+  stderrTail: string;
   exitAcked: boolean;
   exitedAt: number | null;
   metadata: Record<string, unknown>;
@@ -308,6 +309,7 @@ export class StdioProxyHost {
             exited: false,
             exitCode: null,
             signal: null,
+            stderrTail: "",
             exitAcked: false,
             exitedAt: null,
             metadata: metadata ? { ...metadata } : {},
@@ -320,7 +322,11 @@ export class StdioProxyHost {
               .catch(() => {});
           }
 
-          child.stderr.resume();
+          const stderrDecoder = new StringDecoder("utf8");
+          child.stderr.on("data", (chunk: Buffer) => {
+            proc.stderrTail = (proc.stderrTail + stderrDecoder.write(chunk)).slice(-2048);
+          });
+          child.stderr.on("error", () => {});
           const childFeed = parseLineReader((line) => {
             const entry = proc.buffer.push(line);
             if (proc.attached && this.controller) {
@@ -335,6 +341,7 @@ export class StdioProxyHost {
             proc.exited = true;
             proc.exitCode = code;
             proc.signal = signal;
+            proc.stderrTail = (proc.stderrTail + stderrDecoder.end()).trim().slice(-1024);
             proc.exitedAt = Date.now();
             if (proc.attached && this.controller) {
               this.send(this.controller, {
@@ -343,6 +350,7 @@ export class StdioProxyHost {
                 code: proc.exitCode,
                 signal: proc.signal,
                 lastSeq: proc.buffer.lastSeq,
+                ...(proc.stderrTail ? { stderr: proc.stderrTail } : {}),
               });
             }
             this.scheduleIdleCheck();
@@ -381,6 +389,7 @@ export class StdioProxyHost {
               code: proc.exitCode,
               signal: proc.signal,
               lastSeq: proc.buffer.lastSeq,
+              ...(proc.stderrTail ? { stderr: proc.stderrTail } : {}),
             });
           }
           return;
