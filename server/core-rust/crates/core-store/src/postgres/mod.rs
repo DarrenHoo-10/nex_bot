@@ -21,6 +21,7 @@ pub mod topics {
     pub const CLI_TEAM: &str = "cli.team";
     pub const CLI_QUEUE: &str = "cli.queue";
     pub const CLI_REQUESTS: &str = "cli.requests";
+    pub const VAULT_CLI: &str = "vault.cli";
     pub const PUSH: &str = "push";
     pub const FEISHU: &str = "feishu";
     pub const WECOM: &str = "wecom";

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { FileEntry } from "@earendil-works/pi-coding-agent";
-import type { WorkerEvent } from "../../personal-os/contracts.ts";
+import type { WorkerEvent } from "./contracts.ts";
 import { Refusal } from "./protocol.ts";
 import { Pipe, type Call, type Entry, type Input, type Media, type Part, type RecordBody, type Result, type Snapshot, type Start } from "./protocol.ts";
 

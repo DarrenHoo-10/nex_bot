@@ -279,22 +279,124 @@ impl<M> PgTx<M> {
         .map_err(db_error)
     }
 
+    async fn cli_vault_request_rows(&mut self, key: Option<&str>, now: i64) -> Result<Vec<Value>> {
+        let rows: Vec<(String, String, String, String, i64, i64, Value)> = sqlx::query_as(
+            "SELECT r.id, r.cli_request_id, r.requester, r.kind, r.created_at, r.expires_at,
+                jsonb_strip_nulls(jsonb_build_object(
+                    'requestId', r.id,
+                    'kind', r.kind,
+                    'itemId', nullif(r.item_id, ''),
+                    'scene', coalesce(nullif(r.scene, ''), v.scene, ''),
+                    'form', CASE
+                        WHEN r.form_json IS NOT NULL
+                          AND jsonb_typeof(r.form_json->'fields') = 'array'
+                          AND jsonb_array_length(r.form_json->'fields') > 0
+                            THEN r.form_json
+                        WHEN v.form_json IS NOT NULL
+                            THEN v.form_json
+                        ELSE '{\"fields\":[]}'::jsonb
+                    END,
+                    'status', 'pending',
+                    'update', r.kind = 'fill' AND nullif(r.item_id, '') IS NOT NULL,
+                    'expiresAt', r.expires_at
+                ))
+             FROM app.vault_requests r
+             LEFT JOIN app.vault_items v ON r.wid = v.wid AND r.item_id = v.id
+             WHERE r.wid = app.current_wid()
+               AND r.status = 'pending'
+               AND r.expires_at > $1
+               AND r.cli_request_id IS NOT NULL
+               AND r.cli_request_id <> ''
+               AND (($2::text IS NULL AND r.requester LIKE 'cli:%') OR r.requester = 'cli:' || $2)
+             ORDER BY r.created_at, r.id
+             LIMIT 500",
+        )
+        .bind(now)
+        .bind(key)
+        .fetch_all(self.connection())
+        .await
+        .map_err(db_error)?;
+        let mut views = Vec::with_capacity(rows.len());
+        for (_rid, cli_id, requester, kind, created_at, expires_at, card) in rows {
+            let Some(sess_key) = requester.strip_prefix("cli:") else {
+                continue;
+            };
+            if session_key(sess_key).is_none()
+                || cli_id.is_empty()
+                || cli_id.encode_utf16().count() > 128
+                || !card["form"]["fields"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty() && a.len() <= 8)
+            {
+                continue;
+            }
+            let reveal = kind == "reveal";
+            let summary = card["scene"].as_str().unwrap_or("");
+            views.push(json!({
+                "id": cli_id,
+                "key": sess_key,
+                "kind": if reveal { "secret-reveal" } else { "secret-fill" },
+                "tool": if reveal { "nexbot:secret:reveal" } else { "nexbot:secret:fill" },
+                "summary": summary,
+                "secret": card,
+                "createdAt": created_at,
+                "expiresAt": expires_at,
+            }));
+        }
+        Ok(views)
+    }
+
+    pub async fn cli_vault_pending(&mut self) -> Result<Vec<(String, String, String)>> {
+        let views = self.cli_vault_request_rows(None, now_ms()).await?;
+        let mut out = Vec::with_capacity(views.len());
+        for view in views {
+            if let (Some(cli_id), Some(key), Some(rid)) = (
+                view["id"].as_str(),
+                view["key"].as_str(),
+                view["secret"]["requestId"].as_str(),
+            ) {
+                out.push((cli_id.to_owned(), key.to_owned(), rid.to_owned()));
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn cli_requests(
         &mut self,
         key: Option<&str>,
         cipher: &WorkspaceCipher,
     ) -> Result<Vec<Value>> {
+        let now = now_ms();
         let rows:Vec<Value>=sqlx::query_scalar("SELECT to_jsonb(r) FROM app.cli_agent_requests r WHERE wid=app.current_wid() AND status='pending' AND NOT team_held AND expires_at>$1 AND ($2::text IS NULL OR session_key=$2)
-          AND NOT EXISTS(SELECT FROM app.approval_reviews a WHERE (a.wid,a.source,a.request_id)=(r.wid,split_part(r.session_key,':',2),r.id) AND a.deadline>$1) ORDER BY created_at,id LIMIT 500").bind(now_ms()).bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
-        rows.iter().map(|r|{
- let s:Value=cipher.decrypt_json(field(r,"summary_json")?)?;
- let mut view=json!({"id":r["id"],"key":r["session_key"],"kind":r["kind"],"tool":r["tool"],"summary":s["summary"],"createdAt":r["created_at"],"expiresAt":r["expires_at"]});
- if let Some(x)=r["options_json"].as_str(){
- let extra:Value=cipher.decrypt_json(x)?;
- for k in ["detail","options","questions","always"]{if let Some(v)=extra.get(k){view[k]=v.clone()}}
- }
- Ok(view)
- }).collect()
+          AND NOT EXISTS(SELECT FROM app.approval_reviews a WHERE (a.wid,a.source,a.request_id)=(r.wid,split_part(r.session_key,':',2),r.id) AND a.deadline>$1) ORDER BY created_at,id LIMIT 500").bind(now).bind(key).fetch_all(self.connection()).await.map_err(db_error)?;
+        let mut views: Vec<Value> = rows
+            .iter()
+            .map(|r| {
+                let s: Value = cipher.decrypt_json(field(r, "summary_json")?)?;
+                let mut view = json!({"id":r["id"],"key":r["session_key"],"kind":r["kind"],"tool":r["tool"],"summary":s["summary"],"createdAt":r["created_at"],"expiresAt":r["expires_at"]});
+                if let Some(x) = r["options_json"].as_str() {
+                    let extra: Value = cipher.decrypt_json(x)?;
+                    for k in ["detail", "options", "questions", "always"] {
+                        if let Some(v) = extra.get(k) {
+                            view[k] = v.clone()
+                        }
+                    }
+                }
+                Ok(view)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let secret_views = self.cli_vault_request_rows(key, now).await?;
+        if !secret_views.is_empty() {
+            views.extend(secret_views);
+            views.sort_by(|a, b| {
+                let a_ts = a["createdAt"].as_i64().unwrap_or(0);
+                let b_ts = b["createdAt"].as_i64().unwrap_or(0);
+                let a_id = a["id"].as_str().unwrap_or("");
+                let b_id = b["id"].as_str().unwrap_or("");
+                a_ts.cmp(&b_ts).then_with(|| a_id.cmp(b_id))
+            });
+        }
+        Ok(views)
     }
     pub async fn cli_view(&mut self, id: &str) -> Result<Value> {
         sqlx::query_scalar("SELECT jsonb_build_object('id',id,'sessionKey',session_key,'deviceId',device_id,'engine',engine,'cwd',cwd,'parentId',parent_id,'kind',kind,'title',title,'archived',archived=1,'deleted',deleted_at IS NOT NULL,'version',version,'createdAt',created_at,'updatedAt',updated_at)||jsonb_strip_nulls(jsonb_build_object('activeAccountId',active_account_id,'hasPendingHandoff',CASE WHEN pending_handoff_json IS NOT NULL THEN true END)) || jsonb_strip_nulls(jsonb_build_object('segmentCount', CASE WHEN counts.n>1 THEN counts.n END)) FROM app.cli_agent_workbench w

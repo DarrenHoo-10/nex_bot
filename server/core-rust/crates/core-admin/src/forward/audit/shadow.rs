@@ -6,7 +6,7 @@
 //! PG shadow block via `project::verify_block`.
 
 use super::super::{
-    progress,
+    diag, progress,
     wire::{self, Failure},
 };
 
@@ -130,12 +130,56 @@ pub(super) fn verify_shadow_parts(
     // On incremental batches, batch.payload_digest covers replaced projections only,
     // whereas full recomputation (`dirty = None`) must equal the full PG shadow image.
     if batch.base.is_none() && expected_full_digest != batch.payload_digest {
+        diag::emit(diag::Diagnostic {
+            stage: "audit.shadow",
+            failure: Failure::Integrity,
+            anomaly: None,
+            kind: Some(batch.kind()),
+            op: Some("VERIFY"),
+            table: None,
+            sqlstate: None,
+            detail: Some("baseline_payload_digest_mismatch"),
+        });
         return Err(Failure::Integrity);
     }
-    if shadow_full_digest != expected_full_digest {
-        return Err(Failure::Integrity);
-    }
-    if actual_blocks.len() != expected.blocks.len() {
+    if shadow_full_digest != expected_full_digest || actual_blocks.len() != expected.blocks.len() {
+        let mismatched = actual_blocks
+            .iter()
+            .zip(expected.blocks.iter())
+            .find(|(a, e)| {
+                a.projection != e.projection
+                    || a.part != e.part
+                    || a.rows != e.rows
+                    || a.digest != e.digest
+            })
+            .map(|(a, e)| {
+                if a.projection != e.projection {
+                    e.projection.as_str()
+                } else {
+                    a.projection.as_str()
+                }
+            })
+            .or_else(|| {
+                expected
+                    .blocks
+                    .get(actual_blocks.len())
+                    .or_else(|| actual_blocks.get(expected.blocks.len()))
+                    .map(|b| b.projection.as_str())
+            });
+        diag::emit(diag::Diagnostic {
+            stage: "audit.shadow",
+            failure: Failure::Integrity,
+            anomaly: None,
+            kind: Some(batch.kind()),
+            op: Some("VERIFY"),
+            table: mismatched,
+            sqlstate: None,
+            detail: Some(if actual_blocks.len() != expected.blocks.len() {
+                "shadow_block_count_mismatch"
+            } else {
+                "shadow_projection_digest_mismatch"
+            }),
+        });
         return Err(Failure::Integrity);
     }
 

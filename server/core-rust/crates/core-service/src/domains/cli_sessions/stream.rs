@@ -543,6 +543,32 @@ pub(super) async fn subscribe_once(hub: &Hub, key: &str, compact: bool) -> Resul
 }
 
 #[cfg(test)]
+pub(super) async fn stream_input(
+    hub: &Hub,
+    ctx: &WorkspaceContext,
+    frame: Value,
+) -> Result<Vec<Value>> {
+    let mut viewer = Viewer {
+        id: Uuid::new_v4(),
+        hub: hub.clone(),
+        _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        sub: Default::default(),
+        sync_v2: Default::default(),
+    };
+    let mut listing = false;
+    let messages = viewer
+        .input(ctx, &mpsc::channel(1).0, &mut listing, frame)
+        .await?;
+    let mut out = Vec::new();
+    for msg in messages {
+        if let Message::Text(text) = msg {
+            out.push(serde_json::from_str(&text).map_err(|_| CoreError::Invalid)?);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

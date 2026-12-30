@@ -472,7 +472,9 @@ impl ExternalWake for Workspace {
                     if core_domain::domains::cli_environment::parse_key(target).is_err() {
                         return Ok(Delivery::Dead);
                     }
+                    let rid = row["request_id"].as_str().unwrap_or("");
                     let body = json!({
+                        "actor": format!("secret:{rid}"),
                         "text": content,
                         "delivery": "queue",
                         "clientMessageId": source,

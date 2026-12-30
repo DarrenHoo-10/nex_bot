@@ -3,7 +3,7 @@ use super::{
     snapshot::{SnapshotError, sha256_bytes},
 };
 use core_domain::site::config::ISSUER;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::{
     fs::File,
     io::Read,
@@ -26,6 +26,13 @@ fn read_private(path: &Path) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+fn map_sqlite_err(err: rusqlite::Error) -> SnapshotError {
+    match err.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => SnapshotError::Busy,
+        _ => SnapshotError::Database,
+    }
+}
+
 fn live(dir: &Path) -> Result<Connection> {
     let path = dir.join("core.db");
     files::live_database(&path).map_err(|_| SnapshotError::Permission)?;
@@ -35,11 +42,10 @@ fn live(dir: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|_| SnapshotError::Database)?;
+    .map_err(map_sqlite_err)?;
     db.busy_timeout(std::time::Duration::from_millis(200))
-        .map_err(|_| SnapshotError::Database)?;
-    db.execute_batch("BEGIN")
-        .map_err(|_| SnapshotError::Database)?;
+        .map_err(map_sqlite_err)?;
+    db.execute_batch("BEGIN").map_err(map_sqlite_err)?;
     Ok(db)
 }
 
@@ -50,7 +56,7 @@ fn reject_deleted(db: &Connection, subject: &str) -> Result<()> {
             [ISSUER, subject],
             |r| r.get(0),
         )
-        .map_err(|_| SnapshotError::Database)?;
+        .map_err(map_sqlite_err)?;
     if deleted {
         return Err(SnapshotError::UnfinishedPrivacy);
     }
@@ -118,13 +124,13 @@ impl Selection {
                 [],
                 |r| r.get(0),
             )
-            .map_err(|_| SnapshotError::Database)?;
+            .map_err(map_sqlite_err)?;
         let host = live(&dir)?;
         let isolated: bool = host.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.workspaces WHERE id='personal' AND core_id=?1)
              AND EXISTS(SELECT 1 FROM main.identity_provider WHERE id=1 AND connected=0 AND base_url=?2 AND external_identity_id IS NULL)
              AND NOT EXISTS(SELECT 1 FROM main.external_identities)",
-            [&legacy_id[..], ISSUER], |r| r.get(0)).map_err(|_| SnapshotError::Database)?;
+            [&legacy_id[..], ISSUER], |r| r.get(0)).map_err(map_sqlite_err)?;
         if !isolated || legacy_id != *public_id {
             return Err(SnapshotError::Permission);
         }

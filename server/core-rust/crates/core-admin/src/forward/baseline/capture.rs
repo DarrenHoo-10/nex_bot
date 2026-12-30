@@ -12,6 +12,7 @@ use super::{
     super::{
         Checkpoint, Source, Watermark,
         catalog::{Catalog, CdcTablesPolicy},
+        diag,
         progress::{BatchKind, ObservedSource, SourceObservation, SourceState},
         reader::{self, ChangeBatch, ConsumeOptions},
         snapshot::{self, SnapshotError, SnapshotManifest},
@@ -174,6 +175,9 @@ pub(crate) fn capture(
                 if let Err(err) = verify_workspace_identity(core, &req.binding.workspace_key) {
                     return Err(fail(&mut st, err));
                 }
+                if let Err(err) = check_no_fresh_running_usage(core) {
+                    return Err(fail(&mut st, err));
+                }
 
                 let core_obs = match read_observed_source(core, &cp.core) {
                     Ok(obs) => obs,
@@ -258,6 +262,9 @@ pub(crate) fn capture(
                     return Err(fail(&mut st, map_catalog_error(&err)));
                 }
                 if let Err(err) = verify_workspace_identity(core, &req.binding.workspace_key) {
+                    return Err(fail(&mut st, err));
+                }
+                if let Err(err) = check_no_fresh_running_usage(core) {
                     return Err(fail(&mut st, err));
                 }
                 if let Err(err) = check(core, runtime, cp) {
@@ -385,6 +392,50 @@ fn map_sqlite_failure(err: rusqlite::Error) -> Failure {
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Failure::Busy,
         _ => Failure::Source,
     }
+}
+
+/// Live Node workspaces may temporarily hold an in-flight `status = 'running'`
+/// reservation (< 24h old) in usage tables while a model request is executing.
+/// Defer capture with retryable `Failure::Busy` instead of staging a snapshot
+/// whose full audit projection would fail as fatal `Failure::Integrity`.
+fn check_no_fresh_running_usage(core: &Connection) -> wire::Result<()> {
+    let now_ms = current_epoch_ms()?;
+    let stale_cutoff = now_ms.saturating_sub(86_400_000);
+    for table in [
+        "assistant_usage",
+        "auto_approval_usage",
+        "cli_next_step_usage",
+    ] {
+        let active: bool = core
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM main.\"{table}\"
+                        WHERE status = 'running'
+                          AND typeof(created_at) = 'integer'
+                          AND created_at > 0
+                          AND created_at > ?1
+                     )"
+                ),
+                [stale_cutoff],
+                |r| r.get(0),
+            )
+            .map_err(map_sqlite_failure)?;
+        if active {
+            diag::emit(diag::Diagnostic {
+                stage: "capture.live_usage",
+                failure: Failure::Busy,
+                anomaly: None,
+                kind: None,
+                op: Some("SELECT"),
+                table: Some(table),
+                sqlstate: None,
+                detail: Some("running_usage_in_flight"),
+            });
+            return Err(Failure::Busy);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn read_observed_source(

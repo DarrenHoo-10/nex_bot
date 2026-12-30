@@ -24,6 +24,7 @@ use tokio::time::{Instant, sleep_until};
 pub struct NexSecrets {
     pub store: PgStore,
     pub key: Arc<VaultKey>,
+    pub hub: Option<crate::domains::cli_sessions::Hub>,
 }
 
 fn iso(time: &Value) -> Result<String> {
@@ -270,6 +271,11 @@ impl Commands for NexSecrets {
             }
             call.check()?;
             tx.commit().await?;
+            if matches!(op, Secret::Request | Secret::Reveal)
+                && let Some(hub) = &self.hub
+            {
+                let _ = hub.sync_vault_cli_requests().await;
+            }
             self.finish(ctx, req, op, outcome, call).await
         })
     }
@@ -381,6 +387,7 @@ mod tests {
             let cli = NexSecrets {
                 store,
                 key: Arc::new(VaultKey::from_root(&[5; 32], None).expect("key")),
+                hub: None,
             };
             let socket = Uuid::new_v4();
             let generation = Uuid::new_v4();
@@ -450,6 +457,7 @@ mod tests {
             let cli = NexSecrets {
                 store,
                 key: Arc::new(VaultKey::from_root(&[5; 32], None).expect("key")),
+                hub: None,
             };
             let confirm = Confirm::current(&live);
             let frame = |op: &str, r: &str, args: Value| json!({"type":"cli.secret.call","ref":"pi:s","command":op,"callId":r,"args":args});

@@ -13,7 +13,7 @@ use std::{
 };
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(250);
-const MAX_WINDOW_ATTEMPTS: usize = 8;
+const MAX_WINDOW_ATTEMPTS: usize = 12;
 const MAX_WINDOW_WAIT: Duration = Duration::from_secs(15);
 const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(15);
 const MAX_RETRY_DELAY: Duration = Duration::from_millis(120);
@@ -330,8 +330,11 @@ fn try_acquire_once(
     }
     // `reader::watermark` executes reads inside the open transaction on the
     // already-fixed WAL/database read snapshot.
-    let core_wm = reader::watermark(&core, Source::Core, workspace_key)
-        .map_err(|_| SnapshotError::Watermark)?;
+    let core_wm = match reader::watermark(&core, Source::Core, workspace_key) {
+        Ok(wm) => wm,
+        Err(reader::ReaderError::Busy) => return Ok(AttemptOutcome::Retry(SnapshotError::Busy)),
+        Err(_) => return Err(SnapshotError::Watermark),
+    };
     let core_probe = match read_db_probe(&core) {
         Ok(p) => p,
         Err(SnapshotError::Busy) => return Ok(AttemptOutcome::Retry(SnapshotError::Busy)),
@@ -359,8 +362,11 @@ fn try_acquire_once(
             Err(SnapshotError::Database)
         };
     }
-    let runtime_wm = reader::watermark(&runtime, Source::Runtime, workspace_key)
-        .map_err(|_| SnapshotError::Watermark)?;
+    let runtime_wm = match reader::watermark(&runtime, Source::Runtime, workspace_key) {
+        Ok(wm) => wm,
+        Err(reader::ReaderError::Busy) => return Ok(AttemptOutcome::Retry(SnapshotError::Busy)),
+        Err(_) => return Err(SnapshotError::Watermark),
+    };
     let _runtime_probe = match read_db_probe(&runtime) {
         Ok(p) => p,
         Err(SnapshotError::Busy) => return Ok(AttemptOutcome::Retry(SnapshotError::Busy)),
@@ -412,8 +418,11 @@ fn try_acquire_once(
             Err(SnapshotError::Database)
         };
     }
-    let core_wm_after = reader::watermark(&core_verify, Source::Core, workspace_key)
-        .map_err(|_| SnapshotError::Watermark)?;
+    let core_wm_after = match reader::watermark(&core_verify, Source::Core, workspace_key) {
+        Ok(wm) => wm,
+        Err(reader::ReaderError::Busy) => return Ok(AttemptOutcome::Retry(SnapshotError::Busy)),
+        Err(_) => return Err(SnapshotError::Watermark),
+    };
     let core_probe_after = match read_db_probe(&core_verify) {
         Ok(p) => p,
         Err(SnapshotError::Busy) => return Ok(AttemptOutcome::Retry(SnapshotError::Busy)),

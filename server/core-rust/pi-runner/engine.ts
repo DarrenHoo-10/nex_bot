@@ -5,18 +5,25 @@ import { reason, ModelFailure } from "./failure.ts";
 import path from "node:path";
 import type { Bridge, ProjectedInput } from "./bridge.ts";
 import { convertToLlm, createAgentSession, DefaultResourceLoader, defineTool, ModelRuntime, SessionManager, SettingsManager, type AgentSession, type FileEntry } from "@earendil-works/pi-coding-agent";
-import type { HandoverContextReply, ModelPermit, PreparedHandoverBrief, WorkerEvent } from "../../personal-os/contracts.ts";
-import { compactionFailureReason, modelConnectionError } from "../../personal-os/model-errors.ts";
-import { modelInputBudget } from "../../personal-os/model-limits.ts";
 import type { TSchema } from "typebox";
-import { isImagePart, tokens } from '../../personal-os/token-estimate.ts';
-import { CALIBRATION } from '../../personal-os/calibration.ts';
+import type { HandoverContextReply, ModelPermit, PreparedHandoverBrief, WorkerEvent } from "./contracts.ts";
 import {
+  CALIBRATION,
   COLLAPSE_TOKENS,
   CONTEXT_OVERHEAD,
+  HANDOVER_BACKGROUND_TIMEOUT_MS,
+  HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
+  HANDOVER_FOREGROUND_TIMEOUT_MS,
+  HANDOVER_IDLE_TIMEOUT_MS,
+  HANDOVER_PREPARE_NEW_TOKENS,
+  HANDOVER_SWAP_LONG_GAP_MS,
+  HANDOVER_SWAP_MIN_SAVING_TOKENS,
+  HANDOVER_SWAP_SHORT_GAP_MS,
+  applyRequestPrompt,
   calibrationTrusted,
   collapseCandidates,
   collapseToolResult,
+  compactionFailureReason,
   contextPressure,
   dropStaleSystemEntries,
   editedTargets,
@@ -26,36 +33,31 @@ import {
   episodeStart as legacyEpisodeStart,
   foldBlocked,
   foldable,
+  formatHandoverRequest,
   handoverKeepCut,
+  handoverMinOutputReserve,
+  handoverReasoning,
   historySource,
   hygieneScope,
   imageCandidates,
   imageMarkers,
+  isContextOverflow,
+  isImagePart,
   isTurnStart,
+  localContext,
+  modelConnectionError,
+  modelInputBudget,
+  openAiBase,
+  protectedResults,
   rangeTarget,
   reductionLimits,
   systemPromptText,
   tailCut,
   targetStart,
-} from '../../personal-os/context-tools.ts';
-import {
-  HANDOVER_BACKGROUND_TIMEOUT_MS,
-  HANDOVER_FOREGROUND_EXTENDED_TIMEOUT_MS,
-  HANDOVER_FOREGROUND_TIMEOUT_MS,
-  HANDOVER_IDLE_TIMEOUT_MS,
-  HANDOVER_PREPARE_NEW_TOKENS,
-  HANDOVER_SWAP_LONG_GAP_MS,
-  HANDOVER_SWAP_MIN_SAVING_TOKENS,
-  HANDOVER_SWAP_SHORT_GAP_MS,
-  formatHandoverRequest,
-  handoverMinOutputReserve,
-  handoverReasoning,
+  tokens,
   unwrapCodeFence,
-} from '../../personal-os/handover-format.ts';
-import { applyRequestPrompt } from '../../personal-os/request-prompt.ts';
-import { isContextOverflow, localContext, protectedResults } from '../../personal-os/context-relief.ts';
-import { openAiBase } from '../../../shared/model-catalog.mjs';
-import { assertPublicUrlSync, publicFetch, PublicNetGuardError } from '../../personal-os/net-guard.ts';
+} from "./context.ts";
+import { assertPublicUrlSync, publicFetch, PublicNetGuardError } from "./net-guard.ts";
 
 function envProxyAppliesToHost(hostname: string, protocol: string): boolean {
   if (process.env.NODE_USE_ENV_PROXY !== "1") return false;

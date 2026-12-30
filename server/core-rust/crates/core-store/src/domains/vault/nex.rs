@@ -82,7 +82,7 @@ impl PgWrite {
                     .await?;
                 let request = string(&out, "requestId")?.to_owned();
                 target_id = Some(request.clone());
-                self.notify_on_commit("vault.cli");
+                self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
                 if op == Secret::Request && req.args["wait"] == true {
                     let delay = req.args["timeoutMs"]
                         .as_f64()

@@ -21,6 +21,7 @@ use core_wire::{
     public::RouteId,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+mod secret_cards;
 mod write;
 
 impl Hub {
@@ -69,6 +70,32 @@ pub(super) async fn recover_queue(
         fence,
         stop,
         phase: jobs::Phase::Recover,
+    })
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn run_requests_job(h: &Hub) -> Result<()> {
+    use crate::http::{AppState, Config};
+    let state = AppState::new(
+        Default::default(),
+        Config {
+            core_id: "requests-test".into(),
+            now: std::time::SystemTime::now,
+        },
+        h.0.store.clone(),
+        Arc::new(Adapter::default()),
+    )
+    .with_service(h.clone());
+    let job = QUEUE_JOBS.iter().find(|j| j.name == "cli.requests").unwrap();
+    let context = h.0.job.clone();
+    let fence = context.claim(&h.0.store, &call()).await?;
+    (job.run)(jobs::Run {
+        state,
+        context,
+        fence,
+        stop: Default::default(),
+        phase: jobs::Phase::Tick,
     })
     .await?;
     Ok(())
