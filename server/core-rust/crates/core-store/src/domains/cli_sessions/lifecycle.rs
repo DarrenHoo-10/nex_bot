@@ -283,44 +283,16 @@ impl<M> PgTx<M> {
         device: &str,
         frame: &Value,
     ) -> Result<std::collections::HashMap<String, Value>> {
-        let keys = list(frame, "upserts", 1000)?
-            .iter()
-            .map(|item| {
-                Ok(format!(
-                    "{device}:{}:{}",
-                    field(item, "engine")?,
-                    field(item, "nativeId")?
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let accepted:Vec<(String,Value)>=sqlx::query_as("WITH perms AS (
-            SELECT DISTINCT ON (session_key) session_key,
-                CASE args_json::jsonb->>'permissions' WHEN 'auto' THEN 'ask' ELSE args_json::jsonb->>'permissions' END AS permissions
-            FROM app.cli_agent_ops
-            WHERE wid=app.current_wid() AND status='succeeded' AND session_key=ANY($2)
-              AND op IN ('start','continue')
-              AND args_json::jsonb->>'permissions' IN ('auto','ask','full','readonly','edits','plan')
-            ORDER BY session_key, coalesce(finished_at, created_at) DESC, legacy_seq DESC
-        ),
-        efforts AS (
-            SELECT DISTINCT ON (session_key) session_key,
-                CASE op WHEN 'send' THEN args_json::jsonb->'claudeSettings'->>'effort' ELSE args_json::jsonb->>'effort' END AS effort
-            FROM app.cli_agent_ops
-            WHERE wid=app.current_wid() AND status='succeeded' AND session_key=ANY($2)
-              AND (
-                (op IN ('start','continue') AND NULLIF(args_json::jsonb->>'effort', '') IS NOT NULL)
-                OR (op='send' AND NULLIF(args_json::jsonb->'claudeSettings'->>'effort', '') IS NOT NULL)
-              )
-            ORDER BY session_key, coalesce(finished_at, created_at) DESC, legacy_seq DESC
-        )
-        SELECT s.key,jsonb_strip_nulls(jsonb_build_object('hidden',s.hidden=1,'sortOrder',s.sort_order,'createdAt',coalesce(s.created_at,s.first_seen_at),'accountId',s.account_id,
-            'permissions',p.permissions,'effort',e.effort,
-            'turn',coalesce((SELECT turn FROM app.cli_turn_end t WHERE (t.wid,t.session_key)=(s.wid,s.key)),0)))
-            FROM app.cli_agent_sessions s
-            LEFT JOIN perms p ON p.session_key=s.key
-            LEFT JOIN efforts e ON e.session_key=s.key
-            WHERE s.wid=app.current_wid() AND s.device_id=$1 AND s.key=ANY($2)")
-        .bind(device).bind(keys).fetch_all(self.connection()).await.map_err(db_error)?;
+        let keys = settings_lookup::visible_upsert_keys(device, frame)?;
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let accepted: Vec<(String, Value)> = sqlx::query_as(settings_lookup::VISIBLE_UPSERTS_QUERY)
+            .bind(device)
+            .bind(keys)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
         Ok(accepted.into_iter().collect())
     }
 }

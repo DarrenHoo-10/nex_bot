@@ -254,6 +254,33 @@ impl PgWrite {
         Ok(changed)
     }
 
+    /// Only the background drain handles worker retirement. Reuse its
+    /// in-memory directory before committing any intent to the device.
+    pub async fn team_claim_background(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        lookup: bool,
+        paused: bool,
+        facts: &Snapshot,
+    ) -> Result<Option<Work>> {
+        let job = self
+            .team_claim_with_snapshot(cipher, lookup, paused, Some(facts))
+            .await?;
+        if let Some(work) = &job
+            && !work.lookup()
+            && (retirement::worker_stop(&work.operation)
+                || retirement::late_start(&work.operation).is_some())
+            && let Some(attempt) = &work.attempt
+            && self
+                .team_wait_for_idle(attempt, &work.operation, facts)
+                .await?
+        {
+            self.notify_on_commit(TOPIC);
+            return Ok(None);
+        }
+        Ok(job)
+    }
+
     /// Claim only one item per transaction. A corrupt item cannot roll back
     /// previous results. Delay it independently before opening its envelope.
     pub async fn team_claim(
@@ -261,6 +288,17 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         lookup: bool,
         paused: bool,
+    ) -> Result<Option<Work>> {
+        self.team_claim_with_snapshot(cipher, lookup, paused, None)
+            .await
+    }
+
+    async fn team_claim_with_snapshot(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        lookup: bool,
+        paused: bool,
+        facts: Option<&Snapshot>,
     ) -> Result<Option<Work>> {
         let now = self.team_time().await?;
         let (key, attempt, proof) = if lookup {
@@ -298,7 +336,7 @@ impl PgWrite {
             };
             (a.key.clone(), Some(a), None)
         };
-        self.team_open_claim(cipher, paused, now, key, attempt, proof)
+        self.team_open_claim(cipher, paused, now, (key, attempt, proof), facts)
             .await
     }
 
@@ -347,7 +385,7 @@ impl PgWrite {
             payload_ref,
         };
         let work = self
-            .team_open_claim(cipher, paused, now, key, Some(attempt), None)
+            .team_open_claim(cipher, paused, now, (key, Some(attempt), None), None)
             .await?;
         if let Some(w) = &work {
             let receipt = &w.operation["receipt"];
@@ -413,7 +451,7 @@ impl PgWrite {
             payload_ref,
         };
         let work = self
-            .team_open_claim(cipher, paused, now, key, Some(attempt), None)
+            .team_open_claim(cipher, paused, now, (key, Some(attempt), None), None)
             .await?;
         if let Some(w) = &work
             && w.operation["toolCallId"] != request
@@ -428,9 +466,8 @@ impl PgWrite {
         cipher: &WorkspaceCipher,
         paused: bool,
         now: i64,
-        key: EffectKey,
-        attempt: Option<Attempt>,
-        proof: Option<Uuid>,
+        (key, attempt, proof): (EffectKey, Option<Attempt>, Option<Uuid>),
+        facts: Option<&Snapshot>,
     ) -> Result<Option<Work>> {
         let ciphertext:Option<String>=sqlx::query_scalar("SELECT payload FROM app.cli_team_effects WHERE wid=app.current_wid() AND effect_key=$1").bind(key.as_str()).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some(op) = ciphertext
@@ -564,12 +601,26 @@ impl PgWrite {
                         "SELECT to_jsonb(true) FROM app.cli_team_reviews WHERE wid=app.current_wid() AND implementer=$1 AND action='baseline'",
                         s(&op, "workerId")
                     ) == true;
+                // A terminal pointer wakes the lead for the entire inbox. Until
+                // that wake is consumed, keep subsequent mail separately readable
+                // but do not enqueue another identical line into the terminal.
+                // Never merge direct cards, steers, worker tasks or pull receipts.
+                let lead_send =
+                    op["op"] == "send" && op["workerId"].is_null() && op["mode"] != "steer";
+                let pointer = lead_send
+                    && facts
+                        .and_then(|f| f.sessions.get(s(&op, "sessionKey")))
+                        .is_some_and(|session| action::terminal_inbox_pointer(&op, session));
                 let earlier = op["op"] == "send"
                     && op["mode"] != "steer"
                     && one!(
                         self,
-                        "SELECT to_jsonb(true) FROM app.cli_team_mail m JOIN app.cli_team_mail p ON (m.wid,m.run_id,m.recipient)=(p.wid,p.run_id,p.recipient) AND p.seq<m.seq WHERE m.wid=app.current_wid() AND m.id=$1 AND p.status='pending' AND p.read_at IS NULL AND p.hold_reason IS NULL AND coalesce(p.delivery_request_id,'') NOT LIKE 'team-steer:%' LIMIT 1",
-                        s(&op, "mailId")
+                        "SELECT to_jsonb(true) FROM app.cli_team_mail m JOIN app.cli_team_mail p ON (m.wid,m.run_id,m.recipient)=(p.wid,p.run_id,p.recipient) AND p.seq<m.seq
+                         WHERE m.wid=app.current_wid() AND m.id=$1 AND p.read_at IS NULL AND p.hold_reason IS NULL
+                         AND coalesce(p.delivery_request_id,'') NOT LIKE 'team-steer:%'
+                         AND (p.status='pending' OR ($2 AND m.recipient='lead' AND p.terminal_pointer
+                              AND p.status IN ('queued','delivered'))) LIMIT 1",
+                        s(&op, "mailId"), pointer
                     ) == true;
                 if paused || baseline || earlier || state != "active" || stopped || closed == true {
                     let next = if (state == "paused"
@@ -596,6 +647,18 @@ impl PgWrite {
                         );
                     }
                     return Ok(None);
+                }
+                if lead_send {
+                    // A retry may have switched from the terminal to direct
+                    // delivery. Only the current attempt can cover later mail.
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_mail SET terminal_pointer=$2
+                         WHERE wid=app.current_wid() AND id=$1 AND status='pending'
+                           AND read_at IS NULL AND terminal_pointer<>$2",
+                        s(&op, "mailId"),
+                        pointer
+                    );
                 }
             }
             self.sending(a).await?;
@@ -954,6 +1017,15 @@ impl PgWrite {
             )
             .await?;
         }
+        if !ok
+            && !uncertain
+            && op["op"] == "stop"
+            && reply["code"] == "busy"
+            && reply["status"] == "failed"
+            && receipt_matches(op, reply)
+        {
+            self.team_retry_worker_stop(cipher, op, now).await?;
+        }
         let run = s(op, "runId");
         if op["op"] == "approve" && !uncertain {
             if !ok {
@@ -1206,7 +1278,7 @@ impl PgWrite {
                 {
                     return Err(CoreError::Conflict);
                 }
-                self.team_stage(cipher,json!({"op":"stop","id":format!("late:{dispatch}"),"sessionKey":key,"runId":run,"retire":true}),now).await?;
+                self.team_stage(cipher,json!({"op":"stop","id":format!("late:{dispatch}"),"sessionKey":key,"runId":run,"retire":true,"retireAt":now}),now).await?;
                 return Ok(fail(format!("工人 {name} 在启动期间已被停止")));
             }
             let bound = one!(
@@ -1412,7 +1484,6 @@ impl PgWrite {
         {
             let worker = s(op, "workerId");
             let w = self.team_member(worker).await?;
-            let run = s(op, "runId");
             // A definite task-delivery rejection releases the seat. Leave
             // uncertain attempts blocked until evidence or a user decision.
             exec!(
@@ -1440,9 +1511,7 @@ impl PgWrite {
                 self.team_review_error(cipher, &gate, "审查任务投递失败", now)
                     .await?;
             }
-            if w["session_key"].is_string() {
-                self.team_stage(cipher,json!({"op":"stop","id":format!("stop:{worker}"),"workerId":worker,"runId":run,"sessionKey":w["session_key"],"withdrawTeamOutbox":true}),now).await?;
-            }
+            self.team_stop_process(cipher, &w, now).await?;
         } else if changed > 0 && op["payload"]["cardKind"] == "task" && !op["workerId"].is_null() {
             if state == "held" {
                 exec!(

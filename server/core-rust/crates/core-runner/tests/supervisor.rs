@@ -37,6 +37,7 @@ fn runner(mode: &str) -> Supervisor {
         chat_slots: Arc::new(Semaphore::new(1)),
         maintenance_slots: Arc::new(Semaphore::new(1)),
         timeouts: Default::default(),
+        prewarm: None,
         reaper: core_runner::supervisor::Reaper::new().unwrap(),
         grace: Duration::from_millis(250),
     }
@@ -69,7 +70,9 @@ fn spec() -> RunSpec {
 
 #[tokio::test]
 async fn checkpoint_and_finish_require_two_durable_acks() {
-    let supervisor = runner("substitute");
+    let mut supervisor = runner("substitute");
+    supervisor.enable_pi_prewarm(CancellationToken::new());
+    assert!(supervisor.prewarm.is_none());
     let mut handle = supervisor.start(spec(), &call()).await.unwrap();
     let RunEvent::Checkpoint {
         seq,
@@ -1472,3 +1475,83 @@ async fn rejects_each_zero_timeout_before_starting_a_process() {
 
 #[path = "supervisor/watermark.rs"]
 mod watermark;
+
+#[tokio::test]
+async fn reserved_failure_precedes_slow_reap_but_capacity_does_not() {
+    use core_wire::runner::v1::Mode;
+    let mut supervisor = runner("hold");
+    let script = r#"
+      import(require('node:url').pathToFileURL(process.argv[1])).then(({Pipe}) => {
+        const pipe = new Pipe();
+        pipe.onStart = () => {
+          pipe.send('Initialized');
+          pipe.send('Failure', {code:'rate_limited'});
+          process.stdout.write('', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8000));
+        };
+        return pipe.listen('fixture');
+      });
+    "#;
+    supervisor.arguments = vec![
+        "-e".into(),
+        script.into(),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../pi-runner/protocol.ts")
+            .into_os_string(),
+    ];
+    supervisor.grace = Duration::from_secs(4);
+    let ticket = supervisor.reserve(Mode::Answer).await.unwrap();
+    let mut handle = supervisor
+        .start_reserved(spec(), &call(), ticket, || Ok(()))
+        .unwrap();
+    assert!(
+        timeout(Duration::from_secs(10), handle.events.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        handle.outcome.try_recv().unwrap(),
+        RunOutcome::Recoverable(FailureCode::RateLimited)
+    );
+    assert_eq!(supervisor.chat_slots.available_permits(), 0);
+    assert!(
+        timeout(Duration::from_millis(50), supervisor.reserve(Mode::Answer))
+            .await
+            .is_err()
+    );
+    supervisor.reaper.shutdown().await;
+    assert_eq!(supervisor.chat_slots.available_permits(), 1);
+    assert_eq!(supervisor.reaper.quarantined(), 0);
+}
+
+#[tokio::test]
+async fn queued_and_last_boundary_cancellation_never_launches_a_child() {
+    use core_domain::CoreError;
+    use core_wire::runner::v1::Mode;
+    let supervisor = runner("hold");
+    let ticket = supervisor.reserve(Mode::Answer).await.unwrap();
+    let queued = call();
+    let start = supervisor.start(spec(), &queued);
+    tokio::pin!(start);
+    assert!(
+        timeout(Duration::from_millis(10), &mut start)
+            .await
+            .is_err()
+    );
+    queued.cancel.cancel();
+    assert!(matches!(start.await, Err(CoreError::Busy)));
+    assert!(matches!(
+        supervisor.start_reserved(spec(), &call(), ticket, || Err(CoreError::StaleFence)),
+        Err(CoreError::StaleFence)
+    ));
+    assert_eq!(supervisor.chat_slots.available_permits(), 1);
+    assert_eq!(
+        supervisor
+            .reaper
+            .workspace_children(core_domain::site::DRILL)
+            .unwrap()
+            .0,
+        0
+    );
+    supervisor.reaper.shutdown().await;
+}

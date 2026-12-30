@@ -105,49 +105,116 @@ impl Driver {
         Ok(false)
     }
 
+    // A committed Finish releases this exact lease in the same transaction.
+    // Retrying only this frame cannot issue another model permit or tool.
+    async fn commit_finish(
+        &self,
+        run: &Run,
+        frame: Frame,
+        call: &Call,
+        cache: &mut MediaCache,
+        stream: &mut RunStream,
+    ) -> Result<Option<RunCommand>> {
+        debug_assert!(matches!(frame.message, Message::Finish { .. }));
+        for delay in [50, 100] {
+            match self
+                .process_with_state(run, RunEvent::Message(frame.clone()), call, cache, stream)
+                .await
+            {
+                Err(CoreError::Busy | CoreError::Timeout) => (),
+                other => return other,
+            }
+            tokio::select! {
+                biased;
+                () = stream.revoked.cancelled() => return Err(CoreError::StaleFence),
+                () = stream.masks.cancelled.cancelled() => return Err(CoreError::StaleFence),
+                () = call.cancel.cancelled() => return Err(CoreError::StaleFence),
+                () = tokio::time::sleep_until(call.deadline) => return Err(CoreError::Timeout),
+                () = tokio::time::sleep(Duration::from_millis(delay)) => (),
+            }
+        }
+        self.process_with_state(run, RunEvent::Message(frame), call, cache, stream)
+            .await
+    }
+
     /// None means the claimed snapshot was stale before starting the supervisor.
-    pub(super) async fn run_one(
+    pub(super) async fn run_reserved(
         &self,
         run: &Run,
         mut start: StartRun,
+        ticket: Reservation,
     ) -> Result<Option<RunOutcome>> {
         let guard = self.engine.run_masks.register(self.ctx.wid(), run);
         let cancelled = guard.masks().cancelled.clone();
-        if cancelled.is_cancelled() {
-            return Err(CoreError::StaleFence);
-        }
         let mut stream = self.new_stream(guard.masks().clone());
+        let revoked = stream.revoked.clone();
         let notices = self.store.subscribe_topics();
-        let stamp = stream.watch.snapshot().await;
-        let mut read = self.store.read(&self.ctx).await?;
-        if let Some(vault) = &self.vault {
-            stream.masks.refresh(&mut read, vault).await?;
-        }
-        if start.tools.is_empty() {
-            start.tools = declarations()?;
-        }
-        let spec = match read.load_run(run, start).await {
-            Err(CoreError::StaleFence) => return Ok(None),
-            result => result?,
+        let call = Call {
+            cancel: self.stop.child_token(),
+            deadline: Instant::now()
+                + Duration::from_millis(run.deadline.saturating_sub(now()).max(0) as u64),
         };
-        if let Some(task) = &run.task {
-            stream.topic = read.stream_topic(task).await?;
-        }
-        stream.stamp = Some(stamp);
-        drop(read);
+        let _cancel_on_drop = call.cancel.clone().drop_guard();
+        let spec = tokio::select! {
+            biased;
+            () = revoked.cancelled() => return Err(CoreError::StaleFence),
+            () = cancelled.cancelled() => return Err(CoreError::StaleFence),
+            () = self.stop.cancelled() => return Err(CoreError::ServiceStopping),
+            () = tokio::time::sleep_until(call.deadline) => return Err(CoreError::Timeout),
+            result = async {
+                if start.tools.is_empty() {
+                    start.tools = declarations()?;
+                }
+                loop {
+                    let stamp = stream.watch.snapshot().await;
+                    let mut read = self.store.read(&self.ctx).await?;
+                    if let Some(vault) = &self.vault {
+                        stream.masks.refresh(&mut read, vault).await?;
+                    }
+                    let spec = match read.load_run(run, start).await {
+                        Err(CoreError::StaleFence) => return Ok(None),
+                        result => result?,
+                    };
+                    if let Some(task) = &run.task {
+                        stream.topic = read.stream_topic(task).await?;
+                    }
+                    if stream.watch.if_current(stamp, || ()).is_some() {
+                        stream.stamp = Some(stamp);
+                        return Ok::<_, CoreError>(Some(spec));
+                    }
+                    // A stop, withdrawal or vault rotation raced the read.
+                    // Never send that snapshot to a child. load_run rebuilds
+                    // the inputs and checks the exact lease and watermark.
+                    start = spec.start;
+                }
+            } => match result? {
+                Some(spec) => spec,
+                None => return Ok(None),
+            }
+        };
         let mut active = Active {
             notices,
             sent: spec.start.inputs.iter().map(|i| i.seq).max().unwrap_or(0),
             pending: HashMap::new(),
             awaiting: false,
         };
-        let call = Call {
-            cancel: self.stop.child_token(),
-            deadline: Instant::now()
-                + Duration::from_millis(run.deadline.saturating_sub(now()).max(0) as u64),
-        };
-        let mut handle = self.engine.supervisor.start(spec, &call).await?;
-        let revoked = stream.revoked.clone();
+        let mut handle = self
+            .engine
+            .supervisor
+            .start_reserved(spec, &call, ticket, || {
+                if revoked.is_cancelled() || cancelled.is_cancelled() {
+                    return Err(CoreError::StaleFence);
+                }
+                Ok(())
+            })
+            .map_err(|error| {
+                // Admission/launcher failure, not contention on a database write.
+                if error == CoreError::Busy {
+                    CoreError::Internal
+                } else {
+                    error
+                }
+            })?;
         let mut cache = MediaCache::new();
         let mut next_check = Instant::now() + RECHECK;
         let mut finished = false;
@@ -181,7 +248,12 @@ impl Driver {
                     next = handle.events.recv() => {
                         let Some(event) = next else { break };
                         let terminal = matches!(&event,RunEvent::Message(Frame{message:Message::Finish{..},..}));
-                        if let Some(mut command) = self.process_with_state(run,event,&call,&mut cache,&mut stream).await? {
+                        let reply = match event {
+                            RunEvent::Message(frame) if terminal =>
+                                self.commit_finish(run,frame,&call,&mut cache,&mut stream).await?,
+                            event => self.process_with_state(run,event,&call,&mut cache,&mut stream).await?,
+                        };
+                        if let Some(mut command) = reply {
                             if !terminal && stream.stamp.and_then(|s| stream.watch.if_current(s, || ())).is_none() {
                                 self.refresh_stream(run, &mut stream).await?;
                             }
@@ -212,7 +284,10 @@ impl Driver {
         }.await;
         if !finished {
             handle.cancel.cancel();
-            if matches!(result, Err(CoreError::StaleFence)) {
+            if matches!(
+                result,
+                Err(CoreError::StaleFence | CoreError::ServiceStopping)
+            ) {
                 stream.discard();
             } else {
                 // Never release a partial secret on EOF or failed registration.
@@ -220,14 +295,30 @@ impl Driver {
                 let _ = self.save_batch(run, &mut stream).await;
             }
         }
-        let outcome = handle.outcome.await;
+        // start_reserved reports before EOF and before reaping. Keep the
+        // bound for a lost report or a stuck Finish ack, independent of cleanup.
+        let outcome = timeout(
+            self.engine.supervisor.grace + Duration::from_secs(1),
+            handle.outcome,
+        )
+        .await;
         result?;
         if finished {
             Ok(Some(RunOutcome::Completed))
         } else if park {
             Ok(Some(RunOutcome::AwaitingApproval))
         } else {
-            outcome.map(Some).map_err(|_| CoreError::Internal)
+            match outcome {
+                Ok(Ok(RunOutcome::Completed)) => Err(CoreError::Internal), // no committed Finish
+                Ok(Ok(RunOutcome::Cancelled)) if Instant::now() >= call.deadline => {
+                    Err(CoreError::Timeout)
+                }
+                Ok(Ok(RunOutcome::Cancelled)) if self.stop.is_cancelled() => {
+                    Err(CoreError::ServiceStopping)
+                }
+                Ok(Ok(outcome)) => Ok(Some(outcome)),
+                _ => Err(CoreError::Internal),
+            }
         }
     }
 }

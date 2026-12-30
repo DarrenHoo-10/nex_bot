@@ -88,7 +88,9 @@ async fn recorded_op_settings(
     Ok(Some((
         session_key,
         CliSessionSettings {
-            permissions,
+            permissions: permissions
+                .map(CliSessionPermission::Recorded)
+                .unwrap_or_default(),
             effort,
         },
     )))

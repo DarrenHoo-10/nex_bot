@@ -62,6 +62,44 @@ export class AgyAcp {
   private stopped: Promise<void> | undefined;
   private closed = false;
   private detachedForHandoff = false;
+  private transportLost = false;
+  private handledSeq = 0;
+  private boundHost?: string;
+
+  /** Only an authoritative listing from the original host proves removal. */
+  confirmMissing(proxy: StdioProxyClient): void {
+    if (!this.needsReattach || this.proxyClient !== proxy || !this.proc ||
+        !this.boundHost || this.boundHost !== proxy.hostIdentity) return;
+    this.proc._noteExited(this.handledSeq);
+    this.fail("原 Antigravity CLI 已退出");
+    this.resolveExited?.();
+  }
+
+  get needsReattach(): boolean { return this.transportLost && !this.closed; }
+
+  belongsTo(proxy: StdioProxyClient | undefined): boolean {
+    return !this.isProxied || this.proxyClient === proxy;
+  }
+
+  /** A reconnect preserves the original pending RPCs. Never resend a prompt. */
+  async reattach(proxy: StdioProxyClient, summary: StdioProxyProcSummary): Promise<void> {
+    const old = this.proc;
+    if (!old || !this.needsReattach || proxy !== this.proxyClient || summary.id !== old.procId ||
+        summary.engine !== "agy" || old.pid !== summary.pid ||
+        (this.boundHost && this.boundHost !== proxy.hostIdentity) ||
+        (old.processCreateTime && old.processCreateTime !== summary.processCreateTime)) {
+      throw new AgyAcpError(undefined, "无法确认原 Antigravity 进程");
+    }
+    try {
+      const proc = await proxy.attach(summary, this.proxiedCallbacks(), this.handledSeq);
+      if (this.proc !== proc || !proxy.isConnected() || this.transportLost) {
+        throw new AgyAcpError(undefined, "接管期间连接已变更");
+      }
+    } catch (error) {
+      this.transportLost = true;
+      throw error;
+    }
+  }
   capabilities: AgyRecord = {};
 
   constructor(
@@ -76,6 +114,7 @@ export class AgyAcp {
       this.proxyClient = executable.proxy;
       this.proc = executable.proc;
       this.attachSummary = executable.summary;
+      this.handledSeq = executable.summary?.lastAckSeq ?? 0;
       this.id = executable.initialId;
       this.capabilities = { ...executable.capabilities };
       this.exited = new Promise((resolve) => { this.resolveExited = resolve; });
@@ -162,27 +201,39 @@ export class AgyAcp {
   }
 
   private proxiedCallbacks() {
-    let lastSeq = this.attachSummary?.lastAckSeq ?? 0;
+    let bound: ProxiedProcess | undefined;
     return {
       onBound: (proc: ProxiedProcess) => {
-        this.proc = proc;
+        if (this.closed) throw new AgyAcpError(undefined, "会话已关闭");
+        bound = this.proc = proc;
+        this.boundHost = this.proxyClient?.hostIdentity;
+        this.transportLost = false;
       },
       onLine: (line: string, seq: number) => {
-        if (seq > lastSeq) lastSeq = seq;
-        if (this.closed) return;
+        if (this.closed || !bound || this.proc !== bound) return;
+        if (seq <= this.handledSeq) { bound.ack(seq); return; }
+        this.handledSeq = seq;
         const trimmed = line.trim();
         if (trimmed.startsWith("{")) this.message(trimmed);
         this.proc?.ack(seq);
       },
       onExit: () => {
-        this.proc?.ack(lastSeq, true);
-        this.fail("Antigravity CLI 已断开");
-        this.resolveExited?.();
+        if (!bound || this.proc !== bound) return;
+        bound.ack(this.handledSeq, true);
+        // A final response and exit can share a frame batch. Let the
+        // already-resolved prompt settle before failing unanswered RPCs.
+        void Promise.resolve().then(() => {
+          if (this.proc !== bound) return;
+          this.fail("Antigravity CLI 已断开");
+          this.resolveExited?.();
+        });
       },
       onTransportClosed: () => {
-        if (this.detachedForHandoff) return;
-        this.fail("Antigravity CLI 已断开");
-        this.resolveExited?.();
+        if (this.closed || this.detachedForHandoff || !bound || this.proc !== bound) return;
+        // Socket loss is not process exit. Keep the promise map and sequence
+        // watermark so even a buffered final response settles exactly once.
+        this.transportLost = true;
+        this.disconnected();
       },
     };
   }
@@ -205,8 +256,12 @@ export class AgyAcp {
     return this.id;
   }
 
+  get hasPendingRequests(): boolean {
+    return this.pending.size > 0;
+  }
+
   async updateMetadata(metadata: Record<string, unknown>): Promise<void> {
-    if (this.closed || !this.proc) return;
+    if (this.closed || this.transportLost || !this.proc) return;
     await this.proc.updateMetadata(metadata).catch(() => {});
   }
 
@@ -244,7 +299,7 @@ export class AgyAcp {
       this.pending.set(id, { resolve, reject, timer, isPrompt: method === "session/prompt" });
     });
     const written = this.write({ jsonrpc: "2.0", id, method, params }).catch((error: AgyAcpError) => {
-      this.complete(id)?.reject(error);
+      if (!(this.needsReattach && method === "session/prompt")) this.complete(id)?.reject(error);
       throw error;
     });
     // Both promises may reject before the caller can await the other one.
@@ -297,7 +352,7 @@ export class AgyAcp {
   private async stop(): Promise<void> {
     this.fail("Antigravity CLI 已断开");
     if (this.proc) {
-      const exited = await this.proc.kill(750);
+      const exited = this.proc.isExited || await this.proc.kill(750);
       this.resolveExited?.();
       if (!exited) throw new AgyAcpError(undefined, "Antigravity CLI 仍在退出");
       return;
@@ -314,7 +369,7 @@ export class AgyAcp {
   }
 
   private write(message: AgyRecord): Promise<void> {
-    if (this.closed) return Promise.reject(new AgyAcpError(undefined, "Antigravity CLI 已断开"));
+    if (this.closed || this.needsReattach) return Promise.reject(new AgyAcpError(undefined, "Antigravity CLI 已断开"));
     if (this.proc) {
       return this.proc.writeLine(JSON.stringify(message)).catch(() => {
         throw new AgyAcpError(undefined, "写入 Antigravity CLI 的结果未知");

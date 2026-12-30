@@ -24,6 +24,8 @@ pub enum CoreError {
     MalformedBody,
     RateLimited,
     StaleFence,
+    /// The owning service explicitly stopped its work before commit.
+    ServiceStopping,
     Busy,
     UnknownEffect,
     Internal,
@@ -86,7 +88,9 @@ impl CoreError {
             Self::Conflict => failure(409, "", None),
             Self::Invalid | Self::MalformedBody => failure(400, "Invalid request", None),
             Self::RateLimited => failure(429, "", None),
-            Self::StaleFence => failure(503, "服务正在重启，请稍后重试", None),
+            Self::StaleFence | Self::ServiceStopping => {
+                failure(503, "服务正在重启，请稍后重试", None)
+            }
             Self::Busy => failure(503, "", None),
             Self::UnknownEffect | Self::Internal => failure(400, "请求失败", None),
             // A port that is not connected here. Clients may try again later.

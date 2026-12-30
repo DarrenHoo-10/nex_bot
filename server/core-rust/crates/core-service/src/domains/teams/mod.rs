@@ -189,7 +189,10 @@ async fn drain(
     let paused = facts.automation_paused || !facts.synced;
     let next = match inline {
         Some((call, _)) => tx.team_claim_call(&cipher, call, paused).await?,
-        None => tx.team_claim(&cipher, lookup, paused).await?,
+        None => {
+            tx.team_claim_background(&cipher, lookup, paused, &facts)
+                .await?
+        }
     };
     if state.shutdown.is_cancelled() {
         // Drop the uncommitted claim before any device operation can start.

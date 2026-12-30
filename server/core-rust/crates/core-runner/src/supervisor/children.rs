@@ -17,6 +17,8 @@ pub(super) struct Roster {
     generation: u64,
     entries: BTreeMap<u64, Option<Child>>,
     failed: bool,
+    #[cfg(test)]
+    peak: usize,
 }
 impl Roster {
     fn advance(&mut self) -> Result<u64> {
@@ -97,6 +99,12 @@ impl Drop for Registration {
     }
 }
 impl Reaper {
+    #[cfg(test)]
+    pub(in crate::supervisor) fn roster_counts(&self) -> (usize, usize) {
+        let state = self.health.roster.lock().unwrap();
+        (state.entries.len(), state.peak)
+    }
+
     pub fn workspace_children(&self, base: &str) -> Result<(u64, Option<Children>)> {
         if self.stopping() || self.quarantined() != 0 {
             return Err(CoreError::Busy);
@@ -120,6 +128,7 @@ impl Tree {
         // Never retain arbitrary command arguments, credentials or environment.
         let shared = reaper.health.roster.clone();
         let mut state = shared.lock().map_err(|_| CoreError::Internal)?;
+        let live = reaper.live_guard();
         if reaper.stopping() {
             return Err(CoreError::Busy);
         }
@@ -135,7 +144,8 @@ impl Tree {
             state.failed = true;
             return Err(CoreError::Internal);
         };
-        let mut tree = Self::new(child, home, slot, reaper).inspect_err(|_| state.failed = true)?;
+        let mut tree =
+            Self::new(child, home, slot, reaper, live).inspect_err(|_| state.failed = true)?;
         #[cfg(target_os = "macos")]
         let argv = argv.filter(|_| !tree.exited && tree.watch.is_some());
         let row = argv.map(|argv| Child { pid, kind, argv }).filter(|c| {
@@ -149,6 +159,10 @@ impl Tree {
             state.failed = true;
         }
         state.entries.insert(token, row);
+        #[cfg(test)]
+        {
+            state.peak = state.peak.max(state.entries.len());
+        }
         tree.process.as_mut().expect("new tree").registration = Some(Registration {
             roster: shared.clone(),
             token,

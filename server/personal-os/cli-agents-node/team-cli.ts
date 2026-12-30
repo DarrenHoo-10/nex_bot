@@ -154,7 +154,10 @@ export function leadInstruction(mode: CliTeamDispatchMode): string {
   if (mode === "off") return "";
   const guard =
     "首次派活时用 `--run-title`（MCP 的 `runTitle`）给整场协作起一个简短、具体的名字。每个工人的任务另用 `--title` 指定。" +
-    "凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）发起，严禁在终端直接调用 `claude`/`codex`/`agy` CLI 绕过协作；跨目录或已有工作树可传 `--cwd <绝对路径>`，跨设备先用 `nex devices` 查看在线/休眠电脑（休眠云电脑可用 `nex wake <设备>` 唤醒或直接 `nex start --device` 按需唤醒），再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`（跨设备工人看不到主会话本机文件，任务说明要写全），自动审查用 `--review <agent>`，手动多轮评审优先用 `nex send <工人名>` 复用已有工人。";
+    "协作统一通过 NexAgent 派发，严禁在终端直接调用 `claude`/`codex`/`agy`/`pi` CLI 绕过协作。" +
+    "同一协作内，先按任务目标、模块和最近汇报判断能否复用，不清楚时查一次 `nex status`。相关后续工作优先用 `nex send <工人>`（`nex_send`）交给角色、设备、目录和模型合适的已汇报工人。" +
+    "没有合适人选、工作独立、需要并行或隔离时，用 `nex start`（`nex_start`）新建。独立审查交给实现者以外的工人。自动审查用 `--review <agent>`，后续由调度器安排。" +
+    "跨目录或已有工作树可传 `--cwd <绝对路径>`。跨设备先用 `nex devices` 查看在线/休眠电脑（休眠云电脑可用 `nex wake <设备>` 唤醒或直接 `nex start --device` 按需唤醒），再传 `--device <设备ID或唯一名称> --cwd \"目标目录\"`。跨设备工人看不到主会话本机文件，任务说明要写全。";
   if (mode === "auto") {
     return `支持 NexAgent 协作模式（\`nex\` / \`nex_*\`）：用户要求协作或适合并行/独立审查时，先执行 \`nex guide\`；主会话以规划、派发、决策和审查闭环为主，通常将实现和修复交给工人，也可以按需直接修改文件。${guard}`;
   }
@@ -756,6 +759,7 @@ function usage() {
     "跨设备派发: 先用 nex devices 查看在线/休眠电脑与设备 ID（休眠云电脑可先 nex wake <设备> 唤醒，或直接加 --device <设备名或ID> --cwd <目标目录> 按需唤醒并派发；路径须为目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "首次派活:   nex start <agent> --run-title <协作名> --title <工人任务> --file <任务>",
+    "复用工人:   nex send <工人> --file .nex-team/follow-up.md（同一协作内的相关后续工作）",
     "自动审查:   nex start <agent> --review <agent> [--review-model <模型>] [--review-effort <强度>] [--review-rounds <1–5，默认3>] --title <标题> --file <任务>",
     "审查裁决:   nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>",
     "更换审查者: nex decide <实现者> extend --assignment <编号> --review <agent> [--review-model <模型>] [--review-effort <强度>]，每个关卡最多 extend 两次",
@@ -2204,7 +2208,7 @@ const TOOLS = [
     },
   },
   {
-    name: "nex_start", command: "start", description: "首次派活时用 runTitle 为整场协作命名。派出一个协作工人（仅主会话可用；协作、评审、讨论、并行实现一律用此工具，严禁在终端直接调用 claude/codex/agy/pi）。跨仓库或已有工作树可传 cwd；跨设备先用 nex_devices 确认设备再传 device 与目标设备 cwd（跨设备工人看不到主会话本机文件，任务说明需写全）；用 review 自动送审、修复和复审，手动多轮评审用 nex_send 复用已有工人；指定 model 前请先查 nex_agents / nex_models。",
+    name: "nex_start", command: "start", description: "新建工人会话，仅主会话可用。先根据当前协作的任务和汇报判断能否用 nex_send 复用。工作独立、需要并行或隔离、没有合适人选时再新建。首次派活用 runTitle 为协作命名。严禁直接调用 claude/codex/agy/pi。指定 model 前查 nex_agents 或 nex_models。跨仓库或已有工作树可传 cwd。跨设备先用 nex_devices 确认，再传 device 和目标设备 cwd，写全任务背景。自动审查用 review，调度器会复用双方。",
     inputSchema: {
       type: "object",
       properties: {
@@ -2243,10 +2247,10 @@ const TOOLS = [
       additionalProperties: false,
     },
   },
-  { name: "nex_status", command: "status", description: "查看当前协作及所有工人状态。", inputSchema: { type: "object", properties: {} } },
+  { name: "nex_status", command: "status", description: "查看协作状态、工人任务和最近汇报。派工前信息不足时查一次，按任务相似性选择可复用的工人，不要轮询。", inputSchema: { type: "object", properties: {} } },
   { name: "nex_inbox", command: "inbox", description: "读取未读协作消息并标记已读。", inputSchema: { type: "object", properties: {} } },
   {
-    name: "nex_send", command: "send", description: "向已有工人发送跟进或补充说明（仅主会话可用）。由主控选择 mode：queue（默认，进入有界排队等工人本轮空闲后投递）或 steer（直接引导运行中的工人；不支持或无法实时引导时直接报错，不自动改排队）。",
+    name: "nex_send", command: "send", description: "复用当前协作中的工人会话和上下文，仅主会话可用。相近的跟进任务、修复或补测优先交给合适的已汇报工人，也可给运行中的工人补充说明。自动审查的后续轮次由调度器安排。mode 默认 queue，按顺序等工人空闲后投递。steer 直接引导当前轮次，无法实时引导时返回错误，不自动排队。",
     inputSchema: {
       type: "object",
       properties: {

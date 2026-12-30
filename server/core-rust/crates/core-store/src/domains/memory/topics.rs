@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(all(test, feature = "test-support"))]
 use read::{SOURCES, VERIFIED};
 
 fn topic_items(answer: &Value) -> Option<&Vec<Value>> {
@@ -39,6 +40,7 @@ impl PgWrite {
         }
         Ok(())
     }
+    #[cfg(all(test, feature = "test-support"))]
     pub(super) async fn topic_batch(
         &mut self,
         owner: &str,

@@ -302,6 +302,7 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
     let bots = store.read(ctx).await?.memory_candidates(OWNER).await?;
     let mut allowed = Vec::new();
     let mut moved = 0;
+    let mut scanned = false;
     let mut busy = 0;
     let mut spent = Duration::ZERO;
     let mut last = None;
@@ -322,7 +323,10 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                     break;
                 }
             }
-            let plan = match read.prepare_memory(OWNER, bot).await {
+            let started = Instant::now();
+            let prepared = read.prepare_memory(OWNER, bot).await;
+            spent += started.elapsed();
+            let plan = match prepared {
                 Ok(plan) => plan,
                 Err(CoreError::StaleFence) => return Err(CoreError::StaleFence),
                 Err(_) => {
@@ -350,6 +354,9 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
                 Err(CoreError::Busy | CoreError::Timeout) | Ok(MemoryProgress::Busy) => busy += 1,
                 Err(error) => return Err(error),
                 Ok(MemoryProgress::Moved) => moved += 1,
+                // Never feed a 32-page continuation into the immediate
+                // six-transition retry loop. Rotate the bot window first.
+                Ok(MemoryProgress::Scanned) => scanned = true,
                 Ok(MemoryProgress::Continue) => {
                     moved += 1;
                     if !full && spent < Duration::from_millis(800) {
@@ -377,7 +384,14 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
         tx.commit().await?;
     }
     if full {
-        return Ok(Some(Instant::now()));
+        return Ok(Some(
+            Instant::now()
+                + if moved > 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(1)
+                },
+        ));
     }
     let deadline = Instant::now() + Duration::from_secs(15);
     let embeddings = async {
@@ -426,6 +440,8 @@ async fn pump(run: jobs::Run) -> Result<Option<Instant>> {
         Instant::now()
             + if moved > 0 {
                 Duration::ZERO
+            } else if scanned {
+                Duration::from_secs(1)
             } else {
                 Duration::from_secs(5)
             },

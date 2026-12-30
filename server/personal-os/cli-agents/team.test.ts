@@ -668,6 +668,13 @@ describe("pure nex command validator & worktree trust fixes", () => {
     expect(leadInstruction("prompt")).toContain("--run-title");
     expect(leadInstruction("prompt")).toContain("仅在用户要求");
     expect(leadInstruction("auto")).toContain("并行/独立审查");
+    for (const prompt of [leadInstruction("auto"), leadInstruction("prompt")]) {
+      expect(prompt).toContain("最近汇报");
+      expect(prompt).toContain("查一次 `nex status`");
+      expect(prompt).toContain("nex_send");
+      expect(prompt).toContain("nex_start");
+      expect(prompt).not.toContain("必须通过 `nex start`");
+    }
 
     const args = codexMcpArgs({
       node: "C:\\node\\node.exe",
@@ -813,6 +820,8 @@ describe("session pipe, nex.mjs, nex-mcp.mjs, and Claude PreToolUse nex_pre", ()
     expect(tools.find((t: { name: string }) => t.name === "nex_decide").inputSchema.properties).toMatchObject({
       review: { enum: ["claude", "codex", "agy", "pi"] }, reviewModel: { type: "string" }, reviewEffort: { type: "string" },
     });
+    expect(tools.find((t: { name: string }) => t.name === "nex_start").description).toContain("nex_send");
+    expect(tools.find((t: { name: string }) => t.name === "nex_send").description).toContain("复用当前协作");
     expect(tools.find((t: { name: string }) => t.name === "nex_start").inputSchema.properties.reviewRounds).toMatchObject({ minimum: 1, maximum: 5 });
     expect(tools.find((t: { name: string }) => t.name === "nex_start").inputSchema.properties.runTitle).toMatchObject({ type: "string" });
     expect(seen).toContainEqual(expect.objectContaining({ command: "start", args: expect.objectContaining({ runTitle: "登录修复", title: "检查代理" }) }));
@@ -2474,6 +2483,8 @@ describe("Core TeamScheduler end-to-end (Phase 1 acceptance)", () => {
     expect(guide.ok).toBe(true);
     expect(guide.text).toContain("--cwd");
     expect(guide.text).toContain("严禁绕过协作模式");
+    expect(guide.text).toContain("派工前先判断能否复用");
+    expect(guide.text).toContain("独立审查不能交给原实现者");
     expect(guide.text).toContain("nex send");
 
     // Reject relative --cwd

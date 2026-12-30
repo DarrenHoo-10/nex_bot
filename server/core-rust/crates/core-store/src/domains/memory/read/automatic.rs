@@ -84,36 +84,80 @@ const CONTAINERS: &str = r#"
    FROM children GROUP BY parent_id) children_ok) @> jsonb_build_object(c.id,true)
 "#;
 
-pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: &str) -> String {
-    let (rights, policy, containers, verified, extra) = match access {
+// An exact check needs grants for the candidates *and* every user topic
+// that cites one of them, even outside the selected page. Limit only the
+// roots, never the ancestor walk (sensitivity propagates beyond grant depth).
+// Reuse TOPIC_CTES so the order of grants and the cycle guard stay identical.
+fn scoped_rights() -> String {
+    TOPIC_CTES
+        .replace("active_topics AS (", "active_topics AS NOT MATERIALIZED (")
+        .replace(
+            "FROM active_topics",
+            "FROM active_topics WHERE topic_id=ANY(ARRAY(
+                SELECT id FROM needed
+                UNION SELECT e.topic_id FROM needed n JOIN LATERAL (
+                  SELECT topic_id FROM app.assistant_topic_evidence
+                  WHERE wid=n.wid AND memory_id=n.id OFFSET 0
+                ) e ON true))",
+        )
+        .replace(
+            "JOIN active_topics p ON p.wid=a.wid AND p.topic_id=a.parent_id",
+            "JOIN LATERAL (SELECT * FROM active_topics p
+               WHERE p.wid=a.wid AND p.topic_id=a.parent_id LIMIT 1) p ON true",
+        )
+        .replace(
+            "WHERE e.wid=app.current_wid()",
+            "WHERE e.wid=app.current_wid() AND e.memory_id=ANY(ARRAY(SELECT id FROM needed))",
+        )
+}
+
+// Append to the caller's WITH RECURSIVE after SOURCES. Only keys and
+// authorization inputs cross the materialization boundary. Callers needing
+// headers or resident text can fetch those by winner key after authorization.
+pub(super) fn exact_keys(seed: &str) -> String {
+    graph(seed, Access::Bot, "true", true)
+}
+
+fn graph(seed: &str, access: Access, exact: &str, keys_only: bool) -> String {
+    let (rights, policy, containers, verified) = match access {
         Access::Bot => (
-            TOPIC_CTES,
+            if keys_only {
+                scoped_rights()
+            } else {
+                TOPIC_CTES.to_owned()
+            },
             BOT_FILTER.to_string(),
             CONTAINERS,
             VERIFIED_REFS.to_string(),
-            "'assertedBy',m.asserted_by,'sensitivity',m.sensitivity,'role',m.role,'anchor',m.anchor,'parent',m.parent_id,'summary',m.summary,'special',m.special",
         ),
         Access::Agent { external } => {
             let mut policy = AGENT_FILTER.to_string();
             if external {
                 policy.push_str(" AND NOT EXISTS(SELECT FROM app.external_bots x WHERE x.wid=m.wid AND x.bot_id=m.bot_id)");
             }
-            (
-                AGENT_RIGHTS,
-                policy,
-                "",
-                owner_verified_refs(),
-                "'source','assistant','botName',m.bot_name",
-            )
+            (AGENT_RIGHTS.to_owned(), policy, "", owner_verified_refs())
         }
     };
     let suppression = match access {
         Access::Bot => "permitted",
         Access::Agent { .. } => "visible",
     };
+    let (memory, topic, fields) = if keys_only {
+        (
+            "wid,id,bot_id,status,kind",
+            "owner,role,overview_stale",
+            "m.wid,m.id,m.bot_id,t.owner AS topic_owner,t.role,t.overview_stale",
+        )
+    } else {
+        (
+            "*",
+            "*",
+            "m.*,t.owner AS topic_owner,t.role,t.overview_stale,t.parent_id,t.summary,t.aliases_json,t.anchor,t.special,
+               coalesce(to_jsonb(b)->>'name',b.id) AS bot_name",
+        )
+    };
     format!(
-        r#"WITH RECURSIVE {SOURCES}, {rights},
-      requested AS MATERIALIZED ({seed}),
+        r#"requested AS MATERIALIZED ({seed}),
       targets AS MATERIALIZED (
         SELECT wid,id FROM requested
         UNION SELECT e.wid,e.topic_id FROM requested r JOIN LATERAL (
@@ -131,13 +175,12 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
         ) e ON true
       ), needed AS MATERIALIZED (
         SELECT wid,id FROM targets UNION SELECT wid,topic_id FROM children UNION SELECT wid,memory_id FROM evidence
-      ), eligible AS MATERIALIZED (
-        SELECT m.*,t.owner AS topic_owner,t.role,t.overview_stale,t.parent_id,t.summary,t.aliases_json,t.anchor,t.special,
-               coalesce(to_jsonb(b)->>'name',b.id) AS bot_name
+      ), {rights}, eligible AS MATERIALIZED (
+        SELECT {fields}
         FROM needed n
-        JOIN LATERAL (SELECT * FROM app.assistant_memories a WHERE a.wid=n.wid AND a.id=n.id LIMIT 1) m ON true
+        JOIN LATERAL (SELECT {memory} FROM app.assistant_memories a WHERE a.wid=n.wid AND a.id=n.id LIMIT 1) m ON true
         JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
-        LEFT JOIN LATERAL (SELECT * FROM app.assistant_topics a WHERE a.wid=m.wid AND a.topic_id=m.id LIMIT 1) t ON true
+        LEFT JOIN LATERAL (SELECT {topic} FROM app.assistant_topics a WHERE a.wid=m.wid AND a.topic_id=m.id LIMIT 1) t ON true
         {policy}
         AND b.owner_user_id=$1 AND m.status='active' AND m.kind IN ('topic','fact','experience')
         AND EXISTS(SELECT FROM app.workspace_memory_settings WHERE wid=app.current_wid() AND id=1 AND enabled=1)
@@ -160,7 +203,20 @@ pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: 
         SELECT wid,id FROM requested INTERSECT SELECT wid,id FROM visible
         EXCEPT SELECT e.wid,e.memory_id FROM evidence e
           WHERE NOT {exact} AND (SELECT jsonb_object_agg(id,true) FROM {suppression}) ? e.topic_id
-      )
+      )"#
+    )
+}
+
+pub(in crate::domains::memory) fn authorized(seed: &str, access: Access, exact: &str) -> String {
+    let extra = match access {
+        Access::Bot => {
+            "'assertedBy',m.asserted_by,'sensitivity',m.sensitivity,'role',m.role,'anchor',m.anchor,'parent',m.parent_id,'summary',m.summary,'special',m.special"
+        }
+        Access::Agent { .. } => "'source','assistant','botName',m.bot_name",
+    };
+    let graph = graph(seed, access, exact, false);
+    format!(
+        r#"WITH RECURSIVE {SOURCES}, {graph}
       SELECT m.wid,m.id,m.title,m.content,m.version,m.updated_at,
          jsonb_build_object('botId',m.bot_id,'kind',m.kind,'refs',CASE WHEN m.role='container' THEN (
            SELECT jsonb_agg(DISTINCT obj.ref ORDER BY obj.ref)
