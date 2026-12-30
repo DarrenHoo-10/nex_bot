@@ -738,9 +738,12 @@ export class CliAttention {
     const routingKeys = [...desktopUnseenKeys, ...mobileOnlyKeys];
     const routing = this.turnRouting(routingKeys);
     const autoSending = this.hub.workbench?.autoSendingKeys(routingKeys);
-    const mobileOnlyRoots = mobileOnlyKeys.length && typeof this.hub.mobileRoots === "function"
-      ? this.hub.mobileRoots(mobileOnlyKeys)
-      : new Set(mobileOnlyKeys);
+    const routingRoots = routingKeys.length && typeof this.hub.mobileRoots === "function"
+      ? this.hub.mobileRoots(routingKeys)
+      : new Set(routingKeys);
+    const mobileOnlyRoots = mobileOnlyKeys.length
+      ? new Set(mobileOnlyKeys.filter((key) => routingRoots.has(key)))
+      : new Set<string>();
     const runningLeads = new Set<string>(visible
       .filter(s => s.online && s.state === "running" && !pendingRequests.has(s.key))
       .map(s => s.key));
@@ -766,15 +769,19 @@ export class CliAttention {
       const turnError = typeof row?.turn_error === "string" && row.turn_error.length > 0 ? row.turn_error : undefined;
       const route = desktopUnseenKeys.has(session.key) ? routing.get(session.key) : undefined;
       const mobileRoute = route === undefined ? routing.get(session.key) : undefined;
-      // Workers can still fail or ask for help even when launched automatically.
-      const child = typeof route?.worker_lead === "string"
+      // Child sessions (workers, forks, side chats) are hidden behind their parent
+      // conversation and never raise unread indicators of their own.
+      const isChildSession = Boolean(session.forkOf || session.sideOf)
+        || (route !== undefined && !routingRoots.has(session.key))
+        || typeof route?.worker_lead === "string";
+      const child = isChildSession
         || dispatch !== undefined || typeof route?.dispatch_status === "string";
       const hasResult = route !== undefined && (!row?.turn_by_bot || child);
       const handling = route?.dispatch_status === "accepted"
         || (!paused && (route?.supervised === 1
           || (typeof route?.worker_lead === "string" && runningLeads.has(route.worker_lead))));
       const draining = session.online && session.state !== "stopped" && autoSending?.has(session.key);
-      const asked = hasResult && row && turnReason !== "error" && !draining && session.state !== "running"
+      const asked = !isChildSession && hasResult && row && turnReason !== "error" && !draining && session.state !== "running"
         && this.turnAsked(session.key, row);
       const failedQueueAt = failedQueue.get(session.key);
       const queueFailed = failedQueueAt !== undefined && session.state !== "running";
