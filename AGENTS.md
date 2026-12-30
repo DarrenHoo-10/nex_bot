@@ -106,6 +106,49 @@ limits.
    template. Verify over the public URL: the HTML and every referenced asset
    match the local build byte for byte, `/health` is 200 and unauthenticated
    API calls are 401.
+   - **Mandatory post-deploy live observability gate (发布后线上核心指标观测，硬门禁).**
+     `/health = 200` and `/api/state = 401` are only the minimum liveness floor
+     and **never** prove a healthy release. After every Core, gateway, Nginx, or
+     database deploy/cutover, the releasing agent **must** observe real
+     production traffic for **at least 3–5 minutes** (at least 5 minutes for
+     cross-host, database migration, or architecture cutovers) and confirm all
+     core metrics are healthy **before** declaring success, closing the task, or
+     merging `release/*` into `main` (see the checklist in
+     [`docs/verification/README.md`](docs/verification/README.md)):
+     1. **Real request status & latency across every hop** (Seoul Nginx +
+        backend ingress): check `access.log` and `error.log` for real traffic —
+        zero sustained `5xx` (`500/502/503/504`), no abnormal `499` spikes, no
+        `Permission denied` / `worker_connections` / `nofile` / upstream reset
+        errors; verify real business API latency (e.g. `/api/state`,
+        `/api/cli-agents`, `/api/events`, large-body `POST` uploads/webhooks),
+        not just `/health`.
+     2. **Long-lived connections & device stability**: verify WebSocket / DCP
+        (`/dcp/v1/connect`, `/api/cli-agents/stream`) and SSE (`/api/events`)
+        are not stuck in rapid disconnect/reconnect loops, and paired devices
+        stay online and finish session sync cleanly.
+     3. **Service & ingress error logs**: inspect `service.log`, `edge.log`,
+        `ingress-error.log`, `serve.err`, and `journalctl` / launchd logs over
+        the observation window; never dismiss recurring `failed (internal)`,
+        `failed (busy)` storms, `timeout`, or `Permission denied` errors as
+        "better than before".
+     4. **Database health, locks, and timeouts**: check `pg_stat_activity`
+        (connection count, active query count, long transactions, advisory/row
+        lock pileups) and PG logs for `statement_timeout` /
+        `transaction_timeout` errors. After any `pg_restore` or bulk import,
+        **always run `ANALYZE`** on every restored database so query statistics
+        are populated before traffic lands.
+     5. **Host resource headroom & runtime limits**: check CPU utilization,
+        `load average` vs actual vCPU count, available memory/swap trend, disk
+        usage, `LimitNOFILE` / `worker_rlimit_nofile`, and writable
+        `*_temp_path` directories for non-root Nginx workers.
+     6. **Stop-bleeding obligation**: if any core metric degrades or errors
+        appear during observation, the releasing agent **must immediately
+        diagnose and fix or roll back to restore production**, then re-verify
+        recovery — never hand off a broken production service or walk away.
+     Record the observed numbers for every category above in
+     `docs/verification/<topic>.md`.
+
+   **发布后线上核心指标观测铁律**：`/health=200` 绝不等于上线成功。每次 Core / 网关 / 数据库发布或切流后，负责发布的 Agent 必须盯住真实线上流量持续观测 **3–5 分钟**（跨机/迁库/架构变更不少于 5 分钟），逐项核验入口与业务请求状态码及真实耗时（不能只测 `/health`）、WS/DCP/SSE 长连接与设备在线稳定性、`service.log`/`edge.log`/`ingress-error.log` 及系统日志错误净度、PG 连接/锁等待/`statement_timeout`/`transaction_timeout`（`pg_restore` 后必须执行 `ANALYZE`）、主机 CPU/`load average`/内存/磁盘/`nofile`/非 root Nginx 临时目录权限；**未全部确认平稳前严禁宣称成功、严禁合入 `main`、严禁结束任务**。一旦发现 5xx、持续超时、高负载雪崩、设备掉线循环或日志持续报错，必须立即止血（热修或回滚并复验恢复），绝不允许发布完有线上问题就不管。
 3. **Every client the change touches.** Web UI code (`src/personal/`) is shared
    by Web (loaded live from Core), Windows (bundled into `resources/client-ui` and
    served locally by `installLocalUi`, overriding Core's static assets), and

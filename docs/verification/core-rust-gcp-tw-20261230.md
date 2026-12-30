@@ -60,3 +60,15 @@
 1. **老账号按计划分两步迁移**：本次仅将 `darrenAdmin`、`darrenhoomessi`、新注册账号及官网 UI 迁至 `gcp-tw`；剩余 14 个老账号继续由 `mac-air` Node Core 提供服务（经 3 条并行隧道透传），待观察约 1 天确认无异常后再合入共享 PG 库并下线 `mac-air` Core。
 2. **SiliconFlow 云端 Embedding/Rerank 暂缓**：用户提供的两枚新版 `pk-` 密钥当前均被硅基流动上游返回 `401 code=30014 (Token is invalid)`，故本次上线继续通过 `mac-air` 加密隧道临时复用本地 `8081`/`8082` 服务，待上游密钥可用后无缝切换。
 3. **4 项 P2 边界 TODO**：保留在 `agy-4` 审查记录中，留待后续迭代收口。
+
+---
+
+## 事后复盘补充（2026-12-30）
+
+本次切换完成后的初始验收仅重点核对了 `/health` 延迟与静态资源哈希，未对上线后真实业务流量做持续 3–5 分钟的核心指标观测，遗漏了三项上线即暴露的线上故障（随后已由热修 [PR #252](https://github.com/DarrenHoo-10/nex_bot/pull/252) / [PR #254](https://github.com/DarrenHoo-10/nex_bot/pull/254) 修复，详见 [core-rust-cli-directory-batch-20261230.md](core-rust-cli-directory-batch-20261230.md)）：
+
+1. 非 root `ingress-nginx.conf` 未配置可写 `*_temp_path` 与 `worker_rlimit_nofile 65536`，导致大请求体 POST 报 `Permission denied` 500 且 `ingress-error.log` 暴涨；
+2. `pg_restore` 迁库后未执行全库 `ANALYZE`；
+3. 在 GCP 台湾 2 vCPU 上 `PgWrite::cli_directory` 逐条写入 802 条会话撞穿 2s `transaction_timeout`，引发 DCP 反复掉线重连、`/api/state` 飙升至 1.8–3.2s 与主机高负载。
+
+针对本次事故，已将**发布后线上核心指标持续观测与异常止血硬门禁**正式写入仓库根目录 `AGENTS.md` 与 `docs/verification/README.md`，要求后续所有发布 Agent 必须逐项观测达标后方可收尾与合入 `main`。
