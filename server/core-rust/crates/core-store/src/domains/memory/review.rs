@@ -5,17 +5,26 @@ use read::SOURCES;
 // and for the full set retained by a keep decision. Never fall back from
 // an episode identifier to a message with the same textual identifier.
 const LIVE_REFS: &str = r#"
- FROM jsonb_array_elements(m.refs_json::jsonb) WITH ORDINALITY r(ref,ord)
+ FROM (
+   SELECT ref, ord,
+          ref->>'id' AS ref_id,
+          ref->>'hash' AS ref_hash,
+          ref->>'botId' AS ref_bot_id,
+          starts_with(ref->>'id','episode:') AS is_ep,
+          substr(ref->>'id',9) AS ep_id
+   FROM jsonb_array_elements(m.refs_json::jsonb) WITH ORDINALITY r(ref,ord)
+   OFFSET 0
+ ) r
  CROSS JOIN LATERAL (
    SELECT x.id,x.bot_id,x.content FROM originals x
-     WHERE NOT starts_with(r.ref->>'id','episode:') AND x.id=r.ref->>'id'
+     WHERE NOT r.is_ep AND x.id=r.ref_id
    UNION ALL SELECT 'episode:'||e.id,e.bot_id,e.body FROM episodes e
-     WHERE starts_with(r.ref->>'id','episode:') AND e.id=substr(r.ref->>'id',9)
+     WHERE r.is_ep AND e.id=r.ep_id
  ) o
  WHERE (o.bot_id=m.bot_id OR t.owner='user')
    AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='bots' AND h.ids ? o.bot_id)
-   AND (r.ref->>'botId' IS NULL OR r.ref->>'botId'=o.bot_id)
-   AND encode(sha256(convert_to(o.content,'UTF8')),'hex')=r.ref->>'hash'
+   AND (r.ref_bot_id IS NULL OR r.ref_bot_id=o.bot_id)
+   AND encode(sha256(convert_to(o.content,'UTF8')),'hex')=r.ref_hash
 "#;
 
 // Keep the raw existence test separate from authorization. Missing consent,
@@ -209,6 +218,16 @@ impl PgWrite {
         bot: &str,
         advance: bool,
     ) -> Result<Vec<Value>> {
+        let at = now();
+        if !val!(
+            self,
+            "SELECT EXISTS(SELECT 1 FROM app.memory_deletion_reviews
+             WHERE wid=app.current_wid() AND bot_id=$1 AND routed AND next_attempt<=$2)",
+            bot,
+            at
+        ) {
+            return Ok(vec![]);
+        }
         let sql = format!(
             r#"WITH RECURSIVE {TOPIC_CTES},{SOURCES}, job AS (
            SELECT r.* FROM app.memory_deletion_reviews r
@@ -240,7 +259,7 @@ impl PgWrite {
          (SELECT to_jsonb(d)||jsonb_build_object('type','document') FROM document d),
          (SELECT jsonb_build_object('job',id,'type','done') FROM job))"#
         );
-        let data: Option<Value> = val!(self, &sql, owner, false, bot, now());
+        let data: Option<Value> = val!(self, &sql, owner, false, bot, at);
         let Some(mut v) = data else { return Ok(vec![]) };
         if v["type"] == "done" {
             if !advance {

@@ -142,3 +142,104 @@ async fn deletion_queue_defers_only_attempted_errors_and_keeps_later_keys_due() 
     }
     isolated(run).await
 }
+
+struct AlwaysRetained(Arc<Proof>);
+
+impl References<PgRead, PgWrite> for AlwaysRetained {
+    fn visible<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        r: &'a Record,
+        b: Option<&'a str>,
+    ) -> Pending<'a, bool> {
+        self.0.visible(tx, r, b)
+    }
+    fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a Record) -> Pending<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+    fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
+        self.0.cli_bytes(tx)
+    }
+    fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
+        self.0.cli_object(tx, key)
+    }
+    fn snapshot<'a>(
+        &'a self,
+        tx: &'a mut PgRead,
+        bot: Option<&'a str>,
+        name: &'a str,
+    ) -> Pending<'a, Option<Snapshot>> {
+        self.0.snapshot(tx, bot, name)
+    }
+    fn tool<'a>(&'a self, tx: &'a mut PgRead, id: &'a str) -> Pending<'a, Option<Tool>> {
+        self.0.tool(tx, id)
+    }
+}
+
+#[tokio::test]
+async fn sweep_skips_re_staging_retained_orphan_already_in_oss() {
+    async fn run(db: Database) {
+        let store = db.store().await;
+        let (ctx, _) = workspace(db.wid, 1);
+        let f = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &f, SEED).await;
+        let proof = Arc::new(Proof(ctx.clone(), AtomicBool::new(true)));
+        let files = Files {
+            key: WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap(),
+            objects: Some(storage("workspace")),
+            root: None,
+            auth: proof.clone(),
+            references: Arc::new(AlwaysRetained(proof)),
+        };
+        let oss = files.objects.as_ref().unwrap();
+        let remote_key = oss.key("aa1").unwrap();
+        let at = now_ms();
+        let expired = at - 86_400_000 - 10_000;
+        db.seed(
+            &store,
+            &ctx,
+            &f,
+            &format!(
+                "INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at,message_id)
+                 VALUES
+                   (app.current_wid(),'aa1','b','fixture','a.png','image/png',1,{expired},NULL),
+                   (app.current_wid(),'aa2','b','fixture','b.png','image/png',1,{expired},NULL);
+                 INSERT INTO app.attachment_objects(wid,attachment_id,object_key,ciphertext_hash)
+                 VALUES(app.current_wid(),'aa1','{remote_key}','deadbeef');"
+            ),
+        )
+        .await;
+
+        let mut tx = store.write(&ctx, &f).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        let more = objects::sweep_page(&mut tx, &files, at, Some(oss))
+            .await
+            .unwrap();
+        let done = tx.commit().await.unwrap();
+        assert!(!more);
+        // Only the local orphan without an attachment_objects row should be staged.
+        assert_eq!(done.effects.len(), 1);
+        let staged: Vec<String> = sqlx::query_scalar(
+            "SELECT attachment_id FROM app.pending_attachment_uploads ORDER BY attachment_id",
+        )
+        .fetch_all(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(staged, vec!["aa2".to_owned()]);
+        let outbox_puts: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM app.outbox WHERE kind='attachment.put'")
+                .fetch_one(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(outbox_puts, 1);
+        let surviving: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.chat_attachments WHERE id IN ('aa1','aa2') AND sweep_at=$1",
+        )
+        .bind(at)
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(surviving, 2);
+    }
+    isolated(run).await
+}

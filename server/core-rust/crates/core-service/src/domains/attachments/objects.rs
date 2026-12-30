@@ -49,7 +49,9 @@ pub(super) async fn sweep_page(
                 && !files.references.retained(tx, &row).await?
             {
                 tx.withdraw_attachment(&row.file.id).await?;
-            } else if let Some(oss) = oss {
+            } else if let Some(oss) = oss
+                && !tx.attachment_has_object(&row.file.id).await?
+            {
                 tx.stage_object(&row.file.id, &oss.key(&row.file.id)?, at)
                     .await?;
             }

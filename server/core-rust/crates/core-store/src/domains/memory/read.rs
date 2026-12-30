@@ -20,10 +20,10 @@ pub(super) const SOURCES: &str = r#"
     WHERE ref.id IS NOT NULL
  ), episodes AS NOT MATERIALIZED (
    SELECT e.*,concat_ws(E'\n',e.title,e.summary,e.open_items,e.refs_json,e.detail_json) AS body
-   FROM app.conversation_episodes e JOIN app.bots b ON b.id=e.bot_id
+   FROM app.conversation_episodes e JOIN app.bots b ON b.wid=e.wid AND b.id=e.bot_id
    WHERE b.owner_user_id=$1 AND b.status<>'deleted'
     AND NOT EXISTS(SELECT FROM hidden h WHERE (h.kind='episodes' AND h.ids ? e.id) OR (h.kind='bots' AND h.ids ? e.bot_id))
-    AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.id=e.conversation_id AND c.status='deleted')
+    AND NOT EXISTS(SELECT FROM app.conversations c WHERE c.wid=e.wid AND c.id=e.conversation_id AND c.status='deleted')
     AND (NOT $2 OR e.conversation_id IN (SELECT conversation_id FROM public_chat))
     -- A withdrawn event can belong to a task or transcript whose original
     -- message lies outside the episode's wall clock interval.
@@ -37,16 +37,16 @@ pub(super) const SOURCES: &str = r#"
      WHERE m.wid=e.wid AND m.conversation_id=e.conversation_id
        AND m.created_ms BETWEEN e.started_at AND e.ended_at
        AND (((m.archive_redaction IS NOT NULL OR m.deleted_ms IS NOT NULL OR m.content IN ('[已遗忘]','[已替换]')
-           OR EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id))
+           OR (m.task_id IS NOT NULL AND EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id)))
            AND (m.archive_redaction IS NULL OR (e.archive_omissions->>m.id) IS DISTINCT FROM m.archive_redaction))
-         OR (m.archive_redaction LIKE 'image:%' AND EXISTS(
+         OR (m.archive_redaction LIKE 'image:%' AND m.task_id IS NOT NULL AND EXISTS(
              SELECT FROM app.memory_forgotten_tasks f WHERE f.wid=m.wid AND f.task_id=m.task_id))
          OR m.id IN (SELECT id FROM app.chat_hidden_messages)
          OR (SELECT ids FROM pending_references) ? m.id
          OR EXISTS(SELECT FROM app.memory_pending_targets p WHERE p.wid=m.wid
              AND ((p.kind='messages' AND p.target_id=m.id) OR (p.kind='tasks' AND p.target_id=m.task_id)))))
  ), originals AS NOT MATERIALIZED (
-   SELECT m.id,m.content,m.bot_id,m.created_at,m.role FROM app.chat_visible m JOIN app.bots b ON b.id=m.bot_id
+   SELECT m.id,m.content,m.bot_id,m.created_at,m.role FROM app.chat_visible m JOIN app.bots b ON b.wid=app.current_wid() AND b.id=m.bot_id
     WHERE m.owner_user_id=$1 AND b.owner_user_id=$1 AND b.status<>'deleted' AND m.content NOT IN ('[已遗忘]','[已替换]')
     AND NOT EXISTS(SELECT FROM app.memory_pending_targets h WHERE h.wid=app.current_wid() AND h.kind='messages' AND h.target_id=m.id)
     AND NOT EXISTS(SELECT FROM app.memory_pending_targets h WHERE h.wid=app.current_wid() AND h.kind='tasks' AND h.target_id=m.task_id)
@@ -54,19 +54,25 @@ pub(super) const SOURCES: &str = r#"
     AND ((SELECT ids FROM pending_references) ? m.id) IS NOT TRUE
  )
 "#;
-// Keep the primary-key probe inside the scalar subquery. PostgreSQL can
-// otherwise pull a NOT EXISTS up into a hash anti-join that scans all chat
-// messages for every individual memory under the runtime RLS policies.
+// Keep the primary-key probe inside the scalar subquery, and extract non-leakproof
+// jsonb/substr fields behind OFFSET 0 so PostgreSQL pushes s.id=r.ref_id and
+// e.id=r.ep_id past the runtime RLS security barrier onto primary-key indexes.
 pub(super) const VERIFIED: &str = r#"
   (jsonb_array_length(m.refs_json::jsonb)>0 AND NOT EXISTS(
-   SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
-   WHERE (SELECT 1 FROM originals s WHERE s.id=ref->>'id'
+   SELECT FROM (
+     SELECT ref->>'id' AS ref_id, ref->>'hash' AS ref_hash,
+            starts_with(ref->>'id','episode:') AS is_ep,
+            substr(ref->>'id',9) AS ep_id
+     FROM jsonb_array_elements(m.refs_json::jsonb) ref
+     OFFSET 0
+   ) r
+   WHERE (SELECT 1 FROM originals s WHERE s.id=r.ref_id
      AND (s.bot_id=$3 OR m.bot_id<>$3 OR t.owner='user')
-     AND encode(sha256(convert_to(s.content,'UTF8')),'hex')=ref->>'hash' LIMIT 1) IS NULL
-   AND CASE WHEN starts_with(ref->>'id','episode:') THEN
-     (SELECT 1 FROM episodes e WHERE e.id=substr(ref->>'id',9)
+     AND encode(sha256(convert_to(s.content,'UTF8')),'hex')=r.ref_hash LIMIT 1) IS NULL
+   AND CASE WHEN r.is_ep THEN
+     (SELECT 1 FROM episodes e WHERE e.id=r.ep_id
      AND (e.bot_id=$3 OR m.bot_id<>$3 OR t.owner='user')
-     AND encode(sha256(convert_to(e.body,'UTF8')),'hex')=ref->>'hash' LIMIT 1) IS NULL
+     AND encode(sha256(convert_to(e.body,'UTF8')),'hex')=r.ref_hash LIMIT 1) IS NULL
    ELSE true END))
 "#;
 pub(super) const NOTE: &str = r#"
@@ -522,7 +528,7 @@ impl<M: Send> PgTx<M> {
         bound: Option<&[String]>,
     ) -> Result<(bool, Vec<Value>)> {
         let enabled = self.memory_settings(owner).await?["enabled"] == 1;
-        let sql=format!("WITH {SOURCES}, valid AS (
+        let sql=format!("WITH {SOURCES}, candidates AS MATERIALIZED (
       SELECT m.*,t.owner AS topic_owner,t.sensitivity AS topic_sensitivity,
        coalesce(to_jsonb(b)->>'name',b.id) AS name
       FROM app.assistant_memories m JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
@@ -533,7 +539,28 @@ impl<M: Send> PgTx<M> {
           AND NOT EXISTS(SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
               WHERE (('message:'||(ref->>'id'))=ANY($5)) IS NOT TRUE)))
         AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='memories' AND h.ids ? m.id)
-        AND {}
+        AND jsonb_array_length(m.refs_json::jsonb)>0
+     ), source_ids AS MATERIALIZED (
+       SELECT DISTINCT ref->>'id' AS id
+       FROM candidates m CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) ref
+     ), source_hashes AS MATERIALIZED (
+       SELECT
+         (SELECT jsonb_object_agg(s.id,jsonb_build_array(s.bot_id,encode(sha256(convert_to(s.content,'UTF8')),'hex')))
+          FROM originals s WHERE s.id=ANY(ARRAY(SELECT id FROM source_ids))) AS msgs,
+         (SELECT jsonb_object_agg('episode:'||e.id,jsonb_build_array(e.bot_id,encode(sha256(convert_to(e.body,'UTF8')),'hex')))
+          FROM episodes e WHERE e.id=ANY(ARRAY(SELECT substr(id,9) FROM source_ids WHERE starts_with(id,'episode:')))) AS briefs
+     ), valid AS MATERIALIZED (
+       SELECT m.* FROM candidates m
+       WHERE NOT EXISTS(
+         SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
+         WHERE (
+           ((SELECT msgs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
+            AND ((SELECT msgs FROM source_hashes)->(ref->>'id')->>0=m.bot_id OR m.topic_owner='user'))
+           OR
+           ((SELECT briefs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
+            AND ((SELECT briefs FROM source_hashes)->(ref->>'id')->>0=m.bot_id OR m.topic_owner='user'))
+         ) IS NOT TRUE
+       )
      ), current_material AS (
        SELECT v.* FROM valid v WHERE NOT EXISTS(
         SELECT FROM app.assistant_topic_evidence e LEFT JOIN valid f ON f.wid=e.wid AND e.memory_id=f.id
@@ -552,7 +579,7 @@ impl<M: Send> PgTx<M> {
         FROM app.assistant_topic_evidence e JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id WHERE e.wid=v.wid AND e.topic_id=v.id),'[]'))
         FROM current_material v WHERE NOT EXISTS(SELECT FROM app.assistant_topic_evidence e JOIN current_material t ON t.wid=e.wid AND t.id=e.topic_id WHERE e.wid=v.wid AND e.memory_id=v.id)
         AND ($3::bigint IS NULL OR v.updated_at<$3 OR (v.updated_at=$3 AND v.id>$4))
-        ORDER BY v.updated_at DESC,v.id LIMIT 256",VERIFIED.replace("$3","m.bot_id"));
+        ORDER BY v.updated_at DESC,v.id LIMIT 256");
         let mut results = vec![];
         let mut after: Option<(i64, String)> = None;
         loop {

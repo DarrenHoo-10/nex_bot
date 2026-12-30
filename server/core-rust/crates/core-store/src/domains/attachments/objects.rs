@@ -60,6 +60,17 @@ impl<M: Send> PgTx<M> {
             UNION ALL SELECT FROM app.archive_upload WHERE wid=$1 AND object_key IS NULL AND id=$3)")
             .bind(w).bind(key).bind(legacy_id).fetch_one(self.connection()).await.map_err(db_error)
     }
+    pub async fn attachment_has_object(&mut self, id: &str) -> Result<bool> {
+        let w = self.context().wid();
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM app.attachment_objects WHERE wid=$1 AND attachment_id=$2)",
+        )
+        .bind(w)
+        .bind(id)
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
     pub async fn object_pending(&mut self, key: &str) -> Result<Option<String>> {
         let w = self.context().wid();
         sqlx::query_scalar("SELECT attachment_id FROM app.pending_attachment_uploads WHERE wid=$1 AND object_key=$2")
