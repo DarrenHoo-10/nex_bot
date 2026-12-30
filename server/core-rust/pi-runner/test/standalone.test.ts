@@ -206,6 +206,50 @@ test("self-contained net-guard and failure classification preserve SSRF policy w
     ),
     TypeError,
   );
+
+  // Even when Node 24's built-in env proxy is enabled, builtinPublicFetch must bypass
+  // globalAgent so HTTP_PROXY/HTTPS_PROXY cannot route around the connect-time lookup guard.
+  const guardModuleUrl = new URL("../net-guard.ts", import.meta.url).href;
+  const proxyProbe = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { publicFetch, PublicNetGuardError } from ${JSON.stringify(guardModuleUrl)};
+       for (const url of ["https://rebind.example.com/v1", "http://rebind.example.com/v1"]) {
+         try {
+           await publicFetch(url, { redirect: "error" }, {
+             allowHttp: true,
+             preferBuiltin: true,
+             lookup: async () => [{ address: "127.0.0.1", family: 4 }],
+           });
+           process.exit(2);
+         } catch (err) {
+           if (!(err instanceof PublicNetGuardError)) {
+             console.error(err);
+             process.exit(3);
+           }
+         }
+       }`,
+    ],
+    {
+      env: {
+        ...process.env,
+        NODE_USE_ENV_PROXY: "1",
+        HTTP_PROXY: "http://127.0.0.1:1",
+        HTTPS_PROXY: "http://127.0.0.1:1",
+        NO_PROXY: "",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const proxyExit = await new Promise<{ code: number | null; stderr: string }>((resolveExit, rejectExit) => {
+    let stderr = "";
+    proxyProbe.stderr.on("data", (chunk) => { stderr += chunk.toString("utf8"); });
+    proxyProbe.once("error", rejectExit);
+    proxyProbe.once("exit", (code) => resolveExit({ code, stderr }));
+  });
+  assert.equal(proxyExit.code, 0, `expected PublicNetGuardError under NODE_USE_ENV_PROXY=1, stderr=${proxyExit.stderr}`);
 });
 
 test("copied into an isolated temp directory without server/personal-os, index.ts boots and completes Hello/Ready handshake", async (t) => {

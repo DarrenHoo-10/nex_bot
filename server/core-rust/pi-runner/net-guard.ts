@@ -441,8 +441,12 @@ async function builtinPublicFetch(
       reject(unwrapGuardError(error) ?? error);
     };
 
+    // Disable `globalAgent` so Node 24's `NODE_USE_ENV_PROXY=1` cannot route around
+    // our connect-time `lookup` SSRF guard and keep-alive sockets are never shared
+    // across distinct `allowPrivateHosts` policies.
     const req = isHttps
       ? httpsRequest(parsed, {
+          agent: false,
           method: requestMethod,
           headers: headerObj,
           lookup,
@@ -450,6 +454,7 @@ async function builtinPublicFetch(
           ...(signal ? { signal } : {}),
         })
       : httpRequest(parsed, {
+          agent: false,
           method: requestMethod,
           headers: headerObj,
           lookup,
