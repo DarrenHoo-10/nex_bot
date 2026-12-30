@@ -937,6 +937,12 @@ impl PgWrite {
         {
             evidence["ok"] = false.into();
         }
+        if op["op"] == "stop"
+            && (evidence.get("stopped").is_some_and(|v| v != true)
+                || evidence["result"].get("stopped").is_some_and(|v| v != true))
+        {
+            evidence["ok"] = false.into();
+        }
         if lookup && evidence["retryable"] == true {
             evidence["retryable"] = false.into();
         }

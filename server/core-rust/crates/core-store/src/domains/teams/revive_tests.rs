@@ -892,3 +892,157 @@ case!(
         );
     }
 );
+
+case!(
+    t13_1_unknown_stop_after_lookup_allows_force_restop_and_ignores_stale_receipt,
+    |tx, c| {
+        let running = facts(LEAD, "running");
+        let stop1 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop1, &running, c).await?["ok"], true);
+        let job1 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("first force stop");
+        assert_eq!(job1.operation["id"], "force-stop:1:w");
+        assert_eq!(action::request(&job1.operation)["force"], true);
+
+        // Device disconnects during stop -> settles as unknown (lookup_attempts=0).
+        tx.team_settle(c, &job1, &json!({"ok": false, "uncertain": true}))
+            .await?;
+
+        // While lookup_attempts=0, clicking stop again must treat it as inflight (no duplicate).
+        let dup = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&dup, &running, c).await?["ok"], true);
+        assert!(
+            tx.team_claim_background(c, false, false, &running)
+                .await?
+                .is_none(),
+            "unknown stop with lookup_attempts=0 must still be inflight"
+        );
+
+        // Lookup checks once (lookup_attempts=1) and still gets unknown.
+        let lookup1 = tx
+            .team_claim(c, true, false)
+            .await?
+            .expect("lookup for unknown stop");
+        tx.team_settle(c, &lookup1, &json!({"ok": false, "uncertain": true}))
+            .await?;
+
+        // Hold an in-flight lookup for job1 that will arrive late after job2 succeeds.
+        exec!(
+            tx,
+            "UPDATE app.cli_team_effects SET due_ms=0 WHERE wid=app.current_wid() AND operation='stop'"
+        );
+        let late_lookup = tx
+            .team_claim(c, true, false)
+            .await?
+            .expect("second lookup claim before new force stop");
+        assert_eq!(late_lookup.operation["id"], "force-stop:1:w");
+
+        // Now clicking stop again MUST issue a new force stop (force-stop:2:w)!
+        let stop2 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop2, &running, c).await?["ok"], true);
+        let job2 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("unknown stop after lookup must allow a new force stop");
+        assert_eq!(job2.operation["id"], "force-stop:2:w");
+        assert_eq!(action::request(&job2.operation)["force"], true);
+
+        // Old unknown entry must no longer be in active cli_team_effects lookup queue.
+        exec!(
+            tx,
+            "UPDATE app.cli_team_effects SET due_ms=0 WHERE wid=app.current_wid() AND operation='stop'"
+        );
+        assert!(
+            tx.team_claim(c, true, false).await?.is_none(),
+            "superseded unknown stop must not remain in lookup queue"
+        );
+
+        // New force stop succeeds -> clears "停止未确认".
+        tx.team_settle(c, &job2, &json!({"ok": true, "stopped": true}))
+            .await?;
+        let r = tx.team_run(LEAD).await?;
+        let view_ok = tx.team_view(&r, c, &running, false).await?;
+        let w_ok = view_ok["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(w_ok["stop"].is_null(), "new force stop must clear stop_json: {w_ok}");
+
+        // Late failed receipt for old force-stop:1:w arrives -> must NOT overwrite new success!
+        tx.team_settle(
+            c,
+            &late_lookup,
+            &json!({"ok": false, "status": "failed", "sourceKey": "force-stop:1:w", "key": KEY, "error": "设备离线"}),
+        )
+        .await?;
+        let view_after = tx.team_view(&r, c, &running, false).await?;
+        let w_after = view_after["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(
+            w_after["stop"].is_null(),
+            "late failure from superseded stop must not overwrite new success: {w_after}"
+        );
+    }
+);
+
+case!(
+    t13_2_stop_reply_ok_true_stopped_false_treated_as_failed_for_worker_stop,
+    |tx, c| {
+        let running = facts(LEAD, "running");
+        let stop1 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop1, &running, c).await?["ok"], true);
+        let job1 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("first force stop");
+        tx.team_settle(
+            c,
+            &job1,
+            &json!({"ok": false, "status": "failed", "code": "device_offline", "error": "设备离线"}),
+        )
+        .await?;
+
+        // Retry stop; device replies ok:true but stopped:false -> MUST be treated as failure!
+        let stop2 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop2, &running, c).await?["ok"], true);
+        let job2 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("second force stop");
+        let effect_key = EffectKey::new(TOPIC, s(&job2.operation, "id"), "stop", 0)?;
+        tx.team_settle(c, &job2, &json!({"ok": true, "stopped": false}))
+            .await?;
+
+        // Outbox must be failed (not sent), and "停止未确认" must NOT be cleared.
+        assert_eq!(
+            one!(
+                tx,
+                "SELECT to_jsonb(state) FROM app.outbox WHERE wid=app.current_wid() AND effect_key=$1",
+                effect_key.as_str()
+            ),
+            "failed"
+        );
+        let r = tx.team_run(LEAD).await?;
+        let view = tx.team_view(&r, c, &running, false).await?;
+        let w_view = view["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(
+            w_view["stop"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("停止未确认")),
+            "ok:true with stopped:false must not clear '停止未确认': {w_view}"
+        );
+    }
+);

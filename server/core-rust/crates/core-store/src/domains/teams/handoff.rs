@@ -6,6 +6,8 @@ use super::*;
 use std::collections::{HashMap, HashSet};
 
 pub(super) const HANDOFF_STOP_TIMEOUT_MS: i64 = 300_000;
+pub(super) const HANDOFF_STOP_MAX_RETRIES: i32 = 5;
+pub(super) const HANDOFF_STOP_RETRY_INTERVAL_MS: i64 = 2_000;
 
 fn perm_rank(mode: &str) -> u8 {
     match mode {
@@ -962,10 +964,11 @@ impl PgWrite {
             .then(|| cipher.encrypt(note))
             .transpose()?;
 
+        let last_stop_at = needs_stop.then_some(now);
         exec!(
             self,
-            "INSERT INTO app.cli_team_handoffs(wid,request_id,run_id,old_worker_id,new_worker_id,status,engine,account_id,model,effort,note,stop_attempts,stop_confirmed_at,gate_role,prev_gate_phase,prev_gate_action,prev_gate_pending_phase,prev_gate_decision_id,prev_gate_decision_kind,prev_gate_decision_reason,created_at,updated_at)
-             VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,$11,$12,$13,$14,$15,$16,$17,$18,$19,$19)",
+            "INSERT INTO app.cli_team_handoffs(wid,request_id,run_id,old_worker_id,new_worker_id,status,engine,account_id,model,effort,note,stop_attempts,last_stop_at,stop_confirmed_at,gate_role,prev_gate_phase,prev_gate_action,prev_gate_pending_phase,prev_gate_decision_id,prev_gate_decision_kind,prev_gate_decision_reason,created_at,updated_at)
+             VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$20)",
             &req,
             run,
             old_id,
@@ -976,6 +979,7 @@ impl PgWrite {
             resolved_model.as_deref(),
             (!effort_arg.is_empty()).then_some(effort_arg.as_str()),
             encrypted_note.as_deref(),
+            last_stop_at,
             confirmed_at,
             gate_role,
             prev_phase.as_deref(),
@@ -1011,9 +1015,22 @@ impl PgWrite {
         if uncertain {
             return Ok(());
         }
+        let attempt = s(op, "id")
+            .rsplit(':')
+            .next()
+            .and_then(|v| v.parse::<i32>().ok());
         if ok {
+            let updated = exec!(
+                self,
+                "UPDATE app.cli_team_handoffs SET stop_confirmed_at=coalesce(stop_confirmed_at,$2),failure=NULL,updated_at=$2
+                 WHERE wid=app.current_wid() AND request_id=$1 AND status IN ('requested','stopping')
+                   AND ($3::integer IS NULL OR stop_attempts=$3)",
+                req,
+                now,
+                attempt
+            );
             let run = s(op, "runId");
-            if !run.is_empty() {
+            if updated > 0 && !run.is_empty() {
                 exec!(
                     self,
                     "UPDATE app.cli_team_runs SET next_check=0,updated_at=greatest(updated_at,$2) WHERE wid=app.current_wid() AND id=$1",
@@ -1021,22 +1038,17 @@ impl PgWrite {
                     now
                 );
             }
-            exec!(
-                self,
-                "UPDATE app.cli_team_handoffs SET stop_confirmed_at=coalesce(stop_confirmed_at,$2),failure=NULL,updated_at=$2
-                 WHERE wid=app.current_wid() AND request_id=$1 AND status IN ('requested','stopping')",
-                req,
-                now
-            );
         } else {
             let err_text = reply["error"].as_str().filter(|v| !v.is_empty());
             exec!(
                 self,
                 "UPDATE app.cli_team_handoffs SET failure=coalesce($2,failure),updated_at=$3
-                 WHERE wid=app.current_wid() AND request_id=$1 AND status IN ('requested','stopping')",
+                 WHERE wid=app.current_wid() AND request_id=$1 AND status IN ('requested','stopping')
+                   AND ($4::integer IS NULL OR stop_attempts=$4)",
                 req,
                 err_text,
-                now
+                now,
+                attempt
             );
         }
         Ok(())
@@ -1096,6 +1108,16 @@ impl PgWrite {
              )
              DELETE FROM app.cli_team_effects e USING stale s
              WHERE e.wid=app.current_wid() AND e.effect_key=s.effect_key",
+            run,
+            old_id,
+            req
+        );
+        exec!(
+            self,
+            "DELETE FROM app.cli_team_effects e USING app.outbox o
+             WHERE e.wid=app.current_wid() AND (o.wid,o.effect_key)=(e.wid,e.effect_key)
+               AND e.run_id=$1 AND e.worker_id=$2 AND e.operation='stop'
+               AND o.state='unknown' AND starts_with(o.payload_ref,'handoff-stop:'||$3||':')",
             run,
             old_id,
             req
@@ -1289,30 +1311,61 @@ impl PgWrite {
                             self,
                             "SELECT to_jsonb(true) FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
                              WHERE e.wid=app.current_wid() AND e.run_id=$1 AND e.worker_id=$2 AND e.operation='stop'
-                               AND o.state IN ('ready','claimed','sending','unknown') LIMIT 1",
+                               AND (o.state IN ('ready','claimed','sending')
+                                    OR (o.state='unknown' AND e.lookup_attempts=0))
+                             LIMIT 1",
                             run,
                             &old_id
                         ) == true;
                         if !inflight {
-                            let next_attempt = h["stop_attempts"].as_i64().unwrap_or(0) as i32 + 1;
-                            exec!(
-                                self,
-                                "UPDATE app.cli_team_handoffs SET stop_attempts=$2,updated_at=$3 WHERE wid=app.current_wid() AND request_id=$1",
-                                &req,
-                                next_attempt,
-                                now
-                            );
-                            self.stage_handoff_stop(
-                                cipher,
-                                &req,
-                                next_attempt,
-                                run,
-                                &old_id,
-                                old_key,
-                                now,
-                            )
-                            .await?;
-                            changed = true;
+                            let attempts = h["stop_attempts"].as_i64().unwrap_or(0) as i32;
+                            if attempts >= HANDOFF_STOP_MAX_RETRIES {
+                                let reason = if let Some(msg) =
+                                    h["failure"].as_str().filter(|v| !v.is_empty())
+                                {
+                                    format!("多次重试仍无法停止旧会话：{msg}")
+                                } else {
+                                    "多次重试仍无法确认旧会话停止，交接已取消".into()
+                                };
+                                self.team_handoff_fail(cipher, &h, &old, &new, &reason, now)
+                                    .await?;
+                                changed = true;
+                            } else {
+                                let last_stop_at = h["last_stop_at"]
+                                    .as_i64()
+                                    .or_else(|| h["created_at"].as_i64())
+                                    .unwrap_or(now);
+                                if now - last_stop_at >= HANDOFF_STOP_RETRY_INTERVAL_MS {
+                                    let next_attempt = attempts + 1;
+                                    exec!(
+                                        self,
+                                        "DELETE FROM app.cli_team_effects e USING app.outbox o
+                                         WHERE e.wid=app.current_wid() AND (o.wid,o.effect_key)=(e.wid,e.effect_key)
+                                           AND e.run_id=$1 AND e.worker_id=$2 AND e.operation='stop'
+                                           AND o.state='unknown' AND e.lookup_attempts>0",
+                                        run,
+                                        &old_id
+                                    );
+                                    exec!(
+                                        self,
+                                        "UPDATE app.cli_team_handoffs SET stop_attempts=$2,last_stop_at=$3,updated_at=$3 WHERE wid=app.current_wid() AND request_id=$1",
+                                        &req,
+                                        next_attempt,
+                                        now
+                                    );
+                                    self.stage_handoff_stop(
+                                        cipher,
+                                        &req,
+                                        next_attempt,
+                                        run,
+                                        &old_id,
+                                        old_key,
+                                        now,
+                                    )
+                                    .await?;
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                     continue;

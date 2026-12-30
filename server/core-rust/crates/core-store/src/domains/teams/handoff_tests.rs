@@ -540,7 +540,15 @@ async fn case_03_stop_before_launch_offline_timeout_retry_and_core_restart() {
             .unwrap();
 
         // If snapshot says still running (or unsynced / session missing), STILL must NOT launch,
-        // and returning to running re-stages a new handoff-stop that must be settled before launch.
+        // and returning to running re-stages a new handoff-stop (after >= 2s interval) that must be settled before launch.
+        let past_stop = tx.team_time().await.unwrap() - 2_500;
+        sqlx::query(
+            "UPDATE app.cli_team_handoffs SET last_stop_at=$1 WHERE wid=app.current_wid() AND request_id='c3-ho-1'",
+        )
+        .bind(past_stop)
+        .execute(tx.connection())
+        .await
+        .unwrap();
         facts.sessions.get_mut(old_key).unwrap()["state"] = "running".into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
@@ -2205,10 +2213,11 @@ async fn case_11_waiting_dependency_handoff_dependency_failed_matches_normal_wai
 }
 
 // ============================================================================
-// T11-1: Upgrade 1049 -> 1051 backfills existing role grants & passes verify.sql.
+// T11-1 / T13-4 / T13-5: Upgrade 1050 -> 1061 backfills existing role grants,
+//                        passes verify.sql, and creates (wid, old_worker_id) index.
 // ============================================================================
 #[tokio::test]
-async fn migration_1049_to_1051_grants_existing_roles_and_passes_verify() {
+async fn migration_1050_to_1061_grants_existing_roles_and_passes_verify() {
     use crate::postgres::fixture::before_team_handoff;
     use sqlx::Executor;
     use std::path::Path;
@@ -2217,7 +2226,7 @@ async fn migration_1049_to_1051_grants_existing_roles_and_passes_verify() {
         let shared_name = format!("shared_ho_{}", Uuid::new_v4().simple());
         let shared_pool = db.shared_role_pool(&[db.wid], &shared_name, 2).await;
 
-        // Provision site-level nex_controller / nex_return_reader as grants.sql does at 1049.
+        // Provision site-level nex_controller / nex_return_reader as grants.sql does at 1050.
         for (role, extra) in [
             ("nex_controller", "BYPASSRLS"),
             ("nex_return_reader", "BYPASSRLS"),
@@ -2251,7 +2260,7 @@ async fn migration_1049_to_1051_grants_existing_roles_and_passes_verify() {
             .await
             .unwrap();
 
-        // Apply 1051_cli_team_handoff.sql on the already-provisioned 1049 DB.
+        // Apply 1061_cli_team_handoff.sql on the already-provisioned 1050 DB.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations");
         crate::postgres::migrate(&db.admin, crate::postgres::Migration::Apply(&path))
             .await
@@ -2304,9 +2313,26 @@ async fn migration_1049_to_1051_grants_existing_roles_and_passes_verify() {
         .fetch_one(&db.admin)
         .await
         .unwrap();
-        assert!(verify_ok, "verify.sql table privilege checks must pass after 1049->1051 upgrade");
+        assert!(verify_ok, "verify.sql table privilege checks must pass after 1050->1061 upgrade");
 
-        // 4) Runtime store can actually query app.cli_team_handoffs without 42501.
+        // 4) Index on app.cli_team_handoffs(wid, old_worker_id) exists for supervision exclusion.
+        let has_old_idx: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT FROM pg_indexes
+                WHERE schemaname='app' AND tablename='cli_team_handoffs'
+                  AND indexname='cli_team_handoffs_old'
+                  AND indexdef LIKE '%(wid, old_worker_id)%'
+            )",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(
+            has_old_idx,
+            "migration 1061 must create cli_team_handoffs_old index on (wid, old_worker_id)"
+        );
+
+        // 5) Runtime store can actually query app.cli_team_handoffs without 42501.
         let store = db.store().await;
         let ctx = context(db.wid).await;
         let _fence = ctx.claim(&store, &call()).await.unwrap();
@@ -2860,7 +2886,15 @@ async fn handoff_proceeds_on_idle_without_new_frame_and_restops_if_running_retur
             .await
             .unwrap();
 
-        // Snapshot now reports running after stop receipt -> must NOT launch and must stage a new handoff-stop!
+        // Snapshot now reports running after stop receipt -> must NOT launch and must stage a new handoff-stop (after >= 2s interval)!
+        let past_stop_b = tx.team_time().await.unwrap() - 2_500;
+        sqlx::query(
+            "UPDATE app.cli_team_handoffs SET last_stop_at=$1 WHERE wid=app.current_wid() AND request_id='t12-1-ho-b'",
+        )
+        .bind(past_stop_b)
+        .execute(tx.connection())
+        .await
+        .unwrap();
         facts.sessions.get_mut(key_b).unwrap()["state"] = "running".into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
@@ -3034,6 +3068,420 @@ async fn handoff_ignores_unknown_op_and_paused_queue_but_waits_for_post_stop_sen
         .await
         .unwrap();
         assert_eq!((ob_status.as_str(), q_paused), ("pending", 1));
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T13-1: Handoff unknown stop blocks while lookup_attempts=0, reissues force
+//        stop after lookup_attempts>=1, and ignores late failure receipts.
+// ============================================================================
+#[tokio::test]
+async fn t13_1_handoff_unknown_stop_after_lookup_reissues_force_and_ignores_late_failure() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[21; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = base_facts();
+
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "t13-1-start",
+                    "start",
+                    json!({"agent": "agy", "title": "任务", "body": "原任务"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let old_key = "dev:agy:t13-1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, old_key, "agy", "t13-1", "running").await;
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "turn": 1}),
+        );
+
+        let handed = tx
+            .team_call(
+                &lead_call("t13-1-ho", "handoff", json!({"worker": "agy-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+        let new_w = tx.team_worker(&run, "codex-1").await.unwrap();
+
+        // Attempt 0 becomes unknown (e.g. device disconnected mid-stop), lookup_attempts=0.
+        let stop0 = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(stop0.operation["id"], "handoff-stop:t13-1-ho:0");
+        tx.team_settle(&cipher, stop0, &json!({"ok": false, "uncertain": true}))
+            .await
+            .unwrap();
+
+        // Even after >= 2s, while lookup_attempts=0 it is still inflight -> must NOT stage attempt 1.
+        let past = tx.team_time().await.unwrap() - 5_000;
+        sqlx::query(
+            "UPDATE app.cli_team_handoffs SET last_stop_at=$1,created_at=$1 WHERE wid=app.current_wid() AND request_id='t13-1-ho'",
+        )
+        .bind(past)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            tx.team_claim(&cipher, false, false).await.unwrap().is_none(),
+            "unknown stop with lookup_attempts=0 must still be treated as inflight"
+        );
+
+        // Lookup runs once (lookup_attempts=1) and still returns uncertain.
+        let lookup1 = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+        tx.team_settle(&cipher, lookup1, &json!({"ok": false, "uncertain": true}))
+            .await
+            .unwrap();
+
+        // Also claim an in-flight lookup for attempt 0 that will arrive late after attempt 1 succeeds.
+        sqlx::query("UPDATE app.cli_team_effects SET due_ms=0 WHERE wid=app.current_wid() AND operation='stop'")
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let late_lookup = tx.team_claim(&cipher, true, false).await.unwrap().unwrap();
+        assert_eq!(late_lookup.operation["id"], "handoff-stop:t13-1-ho:0");
+
+        // Now sweep (with >=2s elapsed and lookup_attempts>=1) MUST stage a new force stop (attempt 1)!
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        let stop1 = tx
+            .team_claim(&cipher, false, false)
+            .await
+            .unwrap()
+            .expect("unknown stop after lookup must allow handoff to issue a new force stop");
+        assert_eq!(stop1.operation["id"], "handoff-stop:t13-1-ho:1");
+        assert_eq!(stop1.operation["force"], true);
+
+        // Attempt 1 succeeds -> stop_confirmed_at set, failure NULL.
+        tx.team_settle(&cipher, stop1, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
+
+        // Late failed receipt from attempt 0 arrives -> must NOT overwrite failure or stop_confirmed_at!
+        tx.team_settle(
+            &cipher,
+            late_lookup,
+            &json!({"ok": false, "status": "failed", "sourceKey": "handoff-stop:t13-1-ho:0", "key": old_key, "error": "旧回执失败"}),
+        )
+        .await
+        .unwrap();
+        let (confirmed_at, failure): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT stop_confirmed_at, failure FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='t13-1-ho'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert!(confirmed_at.is_some(), "late receipt must not clear stop_confirmed_at");
+        assert!(failure.is_none(), "late receipt must not write failure: {failure:?}");
+
+        // Snapshot shows stopped -> handoff proceeds and launches codex-1!
+        facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            !tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "handoff must advance and launch replacement worker"
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T13-2: Stop reply with ok:true and stopped:false is treated as failure and
+//        never sets stop_confirmed_at.
+// ============================================================================
+#[tokio::test]
+async fn t13_2_handoff_stop_ok_true_stopped_false_treated_as_failed() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[22; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = base_facts();
+
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "t13-2-start",
+                    "start",
+                    json!({"agent": "agy", "title": "任务", "body": "原任务"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let old_key = "dev:agy:t13-2";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, old_key, "agy", "t13-2", "running").await;
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "stopped", "turn": 1}),
+        );
+
+        let handed = tx
+            .team_call(
+                &lead_call("t13-2-ho", "handoff", json!({"worker": "agy-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+        let new_w = tx.team_worker(&run, "codex-1").await.unwrap();
+
+        let stop_job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        let effect_key = EffectKey::new(TOPIC, s(&stop_job.operation, "id"), "stop", 0).unwrap();
+        tx.team_settle(&cipher, stop_job, &json!({"ok": true, "stopped": false}))
+            .await
+            .unwrap();
+
+        let confirmed_at: Option<i64> = sqlx::query_scalar(
+            "SELECT stop_confirmed_at FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='t13-2-ho'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert!(
+            confirmed_at.is_none(),
+            "ok:true with stopped:false must not write stop_confirmed_at"
+        );
+        let outbox_state: String = sqlx::query_scalar(
+            "SELECT state FROM app.outbox WHERE wid=app.current_wid() AND effect_key=$1",
+        )
+        .bind(effect_key.as_str())
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(
+            outbox_state, "failed",
+            "ok:true with stopped:false must settle outbox as failed"
+        );
+
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "handoff must not launch when stop returned stopped:false"
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T13-3: Handoff re-stop has max 5 retries and >= 2s interval; exhausting the
+//        cap rolls back as unconfirmed-stop failure so user can handoff again.
+// ============================================================================
+#[tokio::test]
+async fn t13_3_handoff_restop_respects_two_second_interval_and_five_retry_cap() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[23; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = base_facts();
+
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "t13-3-start",
+                    "start",
+                    json!({"agent": "agy", "title": "任务", "body": "原任务"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let old_key = "dev:agy:t13-3";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, old_key, "agy", "t13-3", "running").await;
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "turn": 1}),
+        );
+
+        let handed = tx
+            .team_call(
+                &lead_call("t13-3-ho", "handoff", json!({"worker": "agy-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+
+        // Initial stop attempt 0 fails immediately.
+        let stop0 = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(stop0.operation["id"], "handoff-stop:t13-3-ho:0");
+        tx.team_settle(&cipher, stop0, &json!({"ok": false, "status": "failed", "error": "still running"}))
+            .await
+            .unwrap();
+
+        // Consecutive sweeps within < 2 seconds must NOT stage attempt 1.
+        for _ in 0..4 {
+            make_run_due(&mut tx, &run).await;
+            tx.team_sweep(&cipher, &facts).await.unwrap();
+        }
+        assert!(
+            tx.team_claim(&cipher, false, false).await.unwrap().is_none(),
+            "consecutive sweeps within 2s interval must not stage a re-stop"
+        );
+        let attempts_early: i32 = sqlx::query_scalar(
+            "SELECT stop_attempts FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='t13-3-ho'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(attempts_early, 0);
+
+        // Advance >= 2s for each retry 1..=5; each fails -> consecutive sweeps never exceed cap.
+        for expected in 1..=5_i32 {
+            let past = tx.team_time().await.unwrap() - 2_500;
+            sqlx::query(
+                "UPDATE app.cli_team_handoffs SET last_stop_at=$1 WHERE wid=app.current_wid() AND request_id='t13-3-ho'",
+            )
+            .bind(past)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+            // Even multiple rapid sweeps stage only one attempt.
+            for _ in 0..3 {
+                make_run_due(&mut tx, &run).await;
+                tx.team_sweep(&cipher, &facts).await.unwrap();
+            }
+            let job = tx
+                .team_claim(&cipher, false, false)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("retry {expected} must be staged after 2s interval"));
+            assert_eq!(job.operation["id"], format!("handoff-stop:t13-3-ho:{expected}"));
+            assert!(
+                tx.team_claim(&cipher, false, false).await.unwrap().is_none(),
+                "must not stage duplicate stop for attempt {expected}"
+            );
+            tx.team_settle(&cipher, job, &json!({"ok": false, "status": "failed", "error": "still running"}))
+                .await
+                .unwrap();
+        }
+
+        // After retry 5 fails, consecutive sweeps must NOT stage attempt 6; handoff rolls back as failed.
+        let past = tx.team_time().await.unwrap() - 2_500;
+        sqlx::query(
+            "UPDATE app.cli_team_handoffs SET last_stop_at=$1 WHERE wid=app.current_wid() AND request_id='t13-3-ho'",
+        )
+        .bind(past)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        for _ in 0..4 {
+            make_run_due(&mut tx, &run).await;
+            tx.team_sweep(&cipher, &facts).await.unwrap();
+        }
+        let stop_effects_left: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_team_effects WHERE wid=app.current_wid() AND run_id=$1 AND operation='stop'",
+        )
+        .bind(&run)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(
+            stop_effects_left, 0,
+            "must never stage a 6th re-stop after exhausting 5 retries"
+        );
+        let total_handoff_stops: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.outbox WHERE wid=app.current_wid() AND kind='cli.team' AND starts_with(payload_ref,'handoff-stop:t13-3-ho:')",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(
+            total_handoff_stops, 6,
+            "must have initial stop (0) plus at most 5 retries (1..=5)"
+        );
+        let (ho_status, final_attempts): (String, i32) = sqlx::query_as(
+            "SELECT status, stop_attempts FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='t13-3-ho'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(ho_status, "failed", "exhausting 5 retries must fail and roll back handoff");
+        assert_eq!(final_attempts, 5);
+
+        // Old worker is rolled back to failed with canHandoff=true, so user can handoff again.
+        let old_w = tx.team_worker(&run, "agy-1").await.unwrap();
+        assert_eq!(old_w["status"], "failed");
+        assert!(old_w["review_replaced_by"].is_null());
+        let run_row = sqlx::query_scalar::<_, V>(
+            "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1",
+        )
+        .bind(&run)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        let view = tx.team_view(&run_row, &cipher, &facts, false).await.unwrap();
+        let old_view = view["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "agy-1")
+            .unwrap();
+        assert_eq!(old_view["canHandoff"], true);
+
+        let ho2 = tx
+            .team_call(
+                &lead_call("t13-3-ho2", "handoff", json!({"worker": "agy-1", "to": "claude"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho2["ok"], true, "user must be able to handoff again after retry cap rollback");
         tx.commit().await.unwrap();
     }
     isolated(scenario).await;

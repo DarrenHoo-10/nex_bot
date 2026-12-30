@@ -117,7 +117,8 @@ impl PgWrite {
                     'inflight', EXISTS(
                         SELECT FROM app.cli_team_effects e JOIN app.outbox o USING(wid,effect_key)
                         WHERE e.wid=app.current_wid() AND e.worker_id=$1 AND e.operation='stop'
-                          AND (o.state IN ('claimed','sending','unknown')
+                          AND (o.state IN ('claimed','sending')
+                               OR (o.state='unknown' AND e.lookup_attempts=0)
                                OR (o.state='ready' AND o.payload_ref='force-stop:'||split_part(o.payload_ref,':',2)||':'||$1))
                     ),
                     'confirmed', EXISTS(
@@ -190,7 +191,8 @@ impl PgWrite {
                     return Ok(());
                 }
             }
-            // Cancel any unsubmitted gentle stop before issuing an immediate force stop.
+            // Cancel any unsubmitted gentle stop and drop superseded unknown stops
+            // (already looked up at least once) before issuing a new force stop.
             exec!(
                 self,
                 "WITH stale AS (
@@ -202,6 +204,14 @@ impl PgWrite {
                  )
                  DELETE FROM app.cli_team_effects e USING stale s
                  WHERE e.wid=app.current_wid() AND e.effect_key=s.effect_key",
+                worker
+            );
+            exec!(
+                self,
+                "DELETE FROM app.cli_team_effects e USING app.outbox o
+                 WHERE e.wid=app.current_wid() AND (o.wid,o.effect_key)=(e.wid,e.effect_key)
+                   AND e.worker_id=$1 AND e.operation='stop'
+                   AND o.state='unknown' AND e.lookup_attempts>0",
                 worker
             );
             let seq = state["next_seq"].as_u64().unwrap_or(1).max(1);
@@ -288,7 +298,20 @@ impl PgWrite {
             return Ok(false);
         }
         let id = if worker_stop(op) {
-            stop_id(s(op, "workerId"), retry + 1)
+            let worker = s(op, "workerId");
+            if one!(
+                self,
+                "SELECT to_jsonb(EXISTS(
+                    SELECT FROM app.outbox o
+                    WHERE o.wid=app.current_wid() AND o.kind='cli.team'
+                      AND o.payload_ref='force-stop:'||split_part(o.payload_ref,':',2)||':'||$1
+                ))",
+                worker
+            ) == true
+            {
+                return Ok(false);
+            }
+            stop_id(worker, retry + 1)
         } else if let Some(dispatch) = late_start(op) {
             format!("late-retry:{}:{dispatch}", retry + 1)
         } else {
@@ -326,6 +349,22 @@ impl PgWrite {
         }
         let worker = s(op, "workerId");
         if worker.is_empty() {
+            return Ok(());
+        }
+        let seq = op["forceStopSeq"].as_i64().unwrap_or(0);
+        if one!(
+            self,
+            "SELECT to_jsonb(EXISTS(
+                SELECT FROM app.outbox o
+                WHERE o.wid=app.current_wid() AND o.kind='cli.team'
+                  AND o.payload_ref='force-stop:'||split_part(o.payload_ref,':',2)||':'||$1
+                  AND split_part(o.payload_ref,':',2) ~ '^[0-9]+$'
+                  AND split_part(o.payload_ref,':',2)::bigint > $2
+            ))",
+            worker,
+            seq
+        ) == true
+        {
             return Ok(());
         }
         if ok && !uncertain {

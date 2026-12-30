@@ -15,6 +15,7 @@ CREATE TABLE app.cli_team_handoffs (
     note text,
     failure text,
     stop_attempts integer NOT NULL DEFAULT 0,
+    last_stop_at bigint,
     stop_confirmed_at bigint,
     gate_role text CHECK (gate_role IS NULL OR gate_role IN ('implementer','reviewer')),
     prev_gate_phase text,
@@ -34,6 +35,8 @@ CREATE INDEX cli_team_handoffs_run
     ON app.cli_team_handoffs(wid, run_id, status, created_at);
 CREATE INDEX cli_team_handoffs_new
     ON app.cli_team_handoffs(wid, new_worker_id);
+CREATE INDEX cli_team_handoffs_old
+    ON app.cli_team_handoffs(wid, old_worker_id);
 SELECT control.protect('app.cli_team_handoffs'), control.guard('app.cli_team_handoffs');
 
 DO $$
