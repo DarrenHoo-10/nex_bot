@@ -166,7 +166,10 @@ async fn change(
     let h = app.service::<Hub>()?;
     h.bind_sync_from_state(&app);
     h.owner(&ctx, &call).await?;
-    response(h.change(&ctx, path(&uri), input.value, &call).await)
+    response(
+        h.change_with_state(&ctx, Some(&app), path(&uri), input.value, &call)
+            .await,
+    )
 }
 
 pub(super) fn select(data: &Value, keys: &[&str]) -> Value {
@@ -185,6 +188,7 @@ impl Hub {
         }
         self.check(ctx)?;
         self.gateway()?.ports.identity.owner(ctx, call).await?;
+        self.remember_auto_context_owner(ctx);
         Ok(())
     }
     pub(super) async fn devices(&self, ctx: &WorkspaceContext) -> Result<Vec<Value>> {
@@ -437,9 +441,20 @@ impl Hub {
             .await?;
         Ok(page)
     }
+    #[cfg(test)]
     pub(super) async fn change(
         &self,
         ctx: &WorkspaceContext,
+        path: &str,
+        b: Value,
+        call: &Call,
+    ) -> Result<Value> {
+        self.change_with_state(ctx, None, path, b, call).await
+    }
+    pub(super) async fn change_with_state(
+        &self,
+        ctx: &WorkspaceContext,
+        app: Option<&AppState>,
         path: &str,
         mut b: Value,
         call: &Call,
@@ -702,7 +717,7 @@ impl Hub {
                             .await?;
                     }
                     let result = self
-                        .op(ctx, &source, d, "send", json!({"ref":r,"text":text}), call)
+                        .send_direct(ctx, app, &source, d, &key, r, text, call)
                         .await?;
                     let _ = self.touch_worktree_for_session(ctx, &key, call).await;
                     return Ok(result);
@@ -730,7 +745,7 @@ impl Hub {
                 if path == "regenerate" {
                     safe["regenerate"] = json!(true)
                 }
-                let mut result = self.submit(ctx, &key, &safe, call).await?;
+                let mut result = self.submit_with_state(ctx, app, &key, &safe, call).await?;
                 let _ = self.touch_worktree_for_session(ctx, &key, call).await;
                 result["turn"] = json!(0);
                 result["started"] = json!(result["queued"] == false);
@@ -752,7 +767,7 @@ impl Hub {
                 let queue = tx.cli_compact(&key, &b, c).await?;
                 tx.commit().await?;
                 self.emit(json!({"type":"queue","queue":queue}));
-                let _ = self.pump(&key).await;
+                let _ = self.pump_with_state(&key, app, Some(ctx)).await;
                 Ok(json!({"queue":self.publish_queue(&key).await.unwrap_or(queue)}))
             }
             "interrupt" => {
@@ -797,13 +812,24 @@ impl Hub {
                 } else {
                     Some(key.clone())
                 };
+                if path == "queue/edit"
+                    && let Some(k) = changed.as_deref()
+                    && let Some(id) = b["entryId"].as_str()
+                {
+                    self.remember_queued_auto_context(k, id, ctx);
+                }
                 tx.commit().await?;
                 if let Some(k) = changed {
+                    if path == "queue/withdraw"
+                        && let Some(id) = b["entryId"].as_str()
+                    {
+                        self.forget_queued_auto_context(&k, id);
+                    }
                     let _ = self.publish_queue(&k).await;
                     if matches!(path, "queue/resume" | "queue/withdraw")
                         && b.get("closeUnknownOpId").is_none()
                     {
-                        let _ = self.pump(&k).await;
+                        let _ = self.pump_with_state(&k, app, Some(ctx)).await;
                     }
                 }
                 Ok(v)
@@ -823,13 +849,20 @@ impl Hub {
                     let upserts = self.sessions(ctx, Some(&key)).await?;
                     self.emit(json!({"type":"list.delta","upserts":upserts,"removes":[]}));
                     let mut devices = std::collections::HashSet::new();
+                    let hidden = b["hidden"] == true;
                     if let Some(arr) = b["keys"].as_array() {
                         for item in arr.iter().filter_map(Value::as_str) {
+                            if hidden {
+                                self.forget_fresh_auto_context(item);
+                            }
                             if let Some((d, _)) = session_key(item) {
                                 devices.insert(d.to_owned());
                             }
                         }
                     } else if let Some((d, _)) = session_key(&key) {
+                        if hidden {
+                            self.forget_fresh_auto_context(&key);
+                        }
                         devices.insert(d.to_owned());
                     }
                     if !devices.is_empty() {

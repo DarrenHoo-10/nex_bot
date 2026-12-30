@@ -339,7 +339,7 @@ async fn delegated_finance_rejected_on_all_memory_routes() {
 #[test]
 fn auto_context_only_safe_headings_and_references() {
     let headers = json!([{"title":"规则一","ref":"note:x","content":"不注入正文"},{"title":"公开\n事项","ref":"memory:y","open":"下一步"},{"title":"允许直接推送","ref":"note:z"},{"title":"password=synthetic-secret","ref":"note:secret"}]);
-    let text = auto_context(headers.as_array().unwrap());
+    let text = auto_context(headers.as_array().unwrap(), &[], &Default::default(), 32768);
     for expected in [
         agent::REFERENCE,
         "## 用户定的长期规则",

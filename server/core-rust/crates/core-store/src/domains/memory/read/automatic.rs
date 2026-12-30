@@ -118,7 +118,7 @@ pub(super) fn exact_keys(seed: &str) -> String {
     graph(seed, Access::Bot, "true", true)
 }
 
-fn graph(seed: &str, access: Access, exact: &str, keys_only: bool) -> String {
+pub(super) fn graph(seed: &str, access: Access, exact: &str, keys_only: bool) -> String {
     let (rights, policy, containers, verified) = match access {
         Access::Bot => (
             if keys_only {

@@ -36,8 +36,43 @@ enum Completion {
     Store(CoreError),
 }
 
+// A queue already excludes its in-flight conversations. Bound the number
+// preparing or waiting for admission separately from real runner resources.
+struct RecallPool {
+    preparing: Arc<tokio::sync::Semaphore>,
+    recent: std::sync::Mutex<HashMap<String, (Instant, Vec<String>)>>,
+}
+impl Default for RecallPool {
+    fn default() -> Self {
+        Self {
+            preparing: Arc::new(tokio::sync::Semaphore::new(4)),
+            recent: Default::default(),
+        }
+    }
+}
+impl RecallPool {
+    fn cached(&self, key: &str) -> Option<Vec<String>> {
+        let mut entries = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, (expiry, _)| *expiry > Instant::now());
+        entries.get(key).map(|(_, ids)| ids.clone())
+    }
+    fn remember(&self, key: String, ids: &[String]) {
+        let mut entries = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= 64
+            && let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, v)| v.0)
+                .map(|(k, _)| k.clone())
+        {
+            entries.remove(&oldest);
+        }
+        entries.insert(key, (Instant::now() + MAX_DELAY, ids.to_vec()));
+    }
+}
+
 #[derive(Default)]
 struct Queue {
+    recall: Arc<RecallPool>,
     active: JoinSet<Completion>,
     running: HashMap<Id, String>,
     retries: HashMap<String, Retry>,
@@ -152,26 +187,41 @@ impl Queue {
         } else {
             Mode::Answer
         };
-        let waiting = driver.engine.supervisor.reserve(mode);
-        tokio::pin!(waiting);
-        // Reuse the snapshot only on immediate admission. Otherwise keep
-        // just the opaque candidate, never a connection or a lease. The
-        // claim transaction rechecks its full identity and eligibility.
-        let (ticket, read) = if let Some(result) = waiting.as_mut().now_or_never() {
-            (result?, Some(read))
-        } else {
-            drop(read);
-            let Some(ticket) = self
-                .wait_for_slot(waiting, &mut watch, &driver.stop, &revoked)
-                .await?
-            else {
+        let pool = self.recall.clone();
+        let speculative = !maintenance && driver.memory.is_some() && driver.vault.is_some();
+        let (ticket, read, permit) = if speculative {
+            let Ok(permit) = pool.preparing.clone().try_acquire_owned() else {
+                drop(read);
+                // Never keep a read snapshot waiting behind other lookups.
+                tokio::select! {
+                    biased;
+                    () = revoked.cancelled()=>return Err(CoreError::StaleFence),
+                    () = driver.stop.cancelled()=>(),
+                    Some(joined) = self.active.join_next_with_id()=> self.finished(joined)?,
+                    _ = pool.preparing.acquire()=>(),
+                }
                 return Ok(Step::Rescan);
             };
-            (ticket, None)
+            (None, Some(read), Some(permit))
+        } else {
+            let waiting = driver.engine.supervisor.reserve(mode);
+            tokio::pin!(waiting);
+            if let Some(result) = waiting.as_mut().now_or_never() {
+                (Some(result?), Some(read), None)
+            } else {
+                drop(read);
+                let Some(ticket) = self
+                    .wait_for_slot(waiting, &mut watch, &driver.stop, &revoked)
+                    .await?
+                else {
+                    return Ok(Step::Rescan);
+                };
+                (Some(ticket), None, None)
+            }
         };
         let topic = candidate.conversation().to_owned();
         let lane = driver.clone();
-        let handle = self.active.spawn(PromptCache::scope(async move {
+        let work = async move {
             if lane.stop.is_cancelled() || revoked.is_cancelled() {
                 return Completion::Done;
             }
@@ -184,12 +234,69 @@ impl Queue {
                         Err(e) => return Completion::Store(e),
                     },
                 };
-                if candidate.prepare_prompt(&mut read, vault).await.is_err() {
+                let read = if candidate.prepare_prompt(&mut read, vault).await.is_err() {
                     PromptCache::disable();
+                    // A failed SQL statement can abort the entire snapshot.
+                    drop(read);
+                    eprintln!("memory.recall: prompt_projection_failed");
+                    match lane.store.read(&lane.ctx).await {
+                        Ok(snapshot) => Some(snapshot),
+                        Err(_) => {
+                            eprintln!("memory.recall: skipped reason=snapshot_unavailable");
+                            None
+                        }
+                    }
+                } else {
+                    Some(read)
+                };
+                if let (Some(config), Some(mut snapshot)) = (&lane.memory, read) {
+                    let input = candidate.recall_query(&mut snapshot, vault).await;
+                    drop(snapshot);
+                    match input {
+                        Ok(Some((bot, query, key))) => {
+                            if let Some(ids) = pool.cached(&key) {
+                                PromptCache::ranked_references(ids);
+                            } else {
+                                tokio::select! {
+                                    biased;
+                                    ()=lane.stop.cancelled()=>return Completion::Done,
+                                    ()=revoked.cancelled()=>return Completion::Done,
+                                    ()=watch.changed()=>return Completion::Done,
+                                    ranked=crate::domains::memory::task_references(&lane.store,&lane.ctx,config,vault,&bot,&query)=>{
+                                        if let Some(refs)=ranked {
+                                            pool.remember(key,&refs);
+                                            PromptCache::ranked_references(refs);
+                                        } else {
+                                            eprintln!("memory.recall: skipped reason=lookup_unavailable");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(_) => {
+                            eprintln!("memory.recall: skipped reason=eligibility_unavailable")
+                        }
+                    }
                 }
             } else {
                 drop(read);
             }
+            // No network lookup or read transaction after runner admission.
+            let ticket = match ticket {
+                Some(ticket) => ticket,
+                None => tokio::select! {
+                    biased;
+                    ()=lane.stop.cancelled()=>return Completion::Done,
+                    ()=revoked.cancelled()=>return Completion::Done,
+                    ()=watch.changed()=>return Completion::Done,
+                    result=lane.engine.supervisor.reserve(mode)=> match result {
+                        Ok(ticket)=>ticket,
+                        Err(e)=>return Completion::Store(e),
+                    }
+                },
+            };
+            drop(permit);
             if lane.stop.is_cancelled() || revoked.is_cancelled() {
                 return Completion::Done;
             }
@@ -231,7 +338,8 @@ impl Queue {
                 Err(CoreError::StaleFence) => Completion::Store(CoreError::StaleFence),
                 Err(e) => Completion::Topic(e),
             }
-        }));
+        };
+        let handle = self.active.spawn(PromptCache::scope(work));
         self.running.insert(handle.id(), topic);
         Ok(Step::Launched)
     }
@@ -276,8 +384,8 @@ pub(super) async fn dispatch(job: jobs::Run, maintenance: bool) -> Result<Option
             }
             continue;
         }
-        // A full pool waits on the actual process permit inside launch.
-        // Only an empty scan needs a database notification or timer.
+        // Preparation and admission have independent limits. Only an empty
+        // scan needs a database notification or timer.
         let mut notices = driver.store.subscribe_topics();
         match queue.launch(&driver, maintenance).await {
             Err(CoreError::Busy) if driver.stop.is_cancelled() => break,

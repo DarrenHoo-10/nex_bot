@@ -1,16 +1,6 @@
 use super::*;
-use std::{collections::BTreeMap, sync::OnceLock};
-use tokio::{
-    sync::Semaphore,
-    time::{Instant, timeout_at},
-};
-
-const MAX_INFLIGHT_RECALL_USAGE: usize = 16;
-
-fn recall_usage_limiter() -> &'static Arc<Semaphore> {
-    static LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    LIMITER.get_or_init(|| Arc::new(Semaphore::new(MAX_INFLIGHT_RECALL_USAGE)))
-}
+use std::collections::BTreeMap;
+use tokio::time::Instant;
 
 pub struct Hit {
     pub row: Row,
@@ -173,7 +163,7 @@ fn topic_vote(all: &[Row], query: &str, vector: Option<&Vector>) -> Vec<String> 
 fn fuse(pools: Vec<Vec<Row>>, query: &str, vector: Option<&Vector>) -> Vec<Hit> {
     fuse_routes(pools, query, vector, &[], true)
 }
-fn fuse_routes(
+pub(crate) fn fuse_routes(
     pools: Vec<Vec<Row>>,
     query: &str,
     vector: Option<&Vector>,
@@ -184,6 +174,9 @@ fn fuse_routes(
     let mut vectors = Vec::new();
     let mut all = Vec::new();
     for rows in pools {
+        if rows.is_empty() {
+            continue;
+        }
         let offset = all.len();
         let joined: Vec<_> = rows.iter().map(Row::text).collect();
         let fields: Vec<_> = rows
@@ -292,7 +285,7 @@ fn fuse_routes(
     hits.truncate(20);
     hits
 }
-fn complete(hits: &mut Vec<Hit>, scores: Option<Vec<f64>>) {
+pub(crate) fn complete(hits: &mut Vec<Hit>, scores: Option<Vec<f64>>) {
     if let Some(scores) = scores {
         for (i, h) in hits.iter_mut().enumerate() {
             h.score = scores.get(i).copied().unwrap_or(f64::NEG_INFINITY);
@@ -347,6 +340,18 @@ impl Search<'_> {
         pools: &[Pool],
         filter: &Filter<'_>,
         limit: usize,
+    ) -> Result<Results> {
+        self.retrieve_with_vault(query, pools, filter, limit, None)
+            .await
+    }
+
+    pub(super) async fn retrieve_with_vault(
+        &self,
+        query: &str,
+        pools: &[Pool],
+        filter: &Filter<'_>,
+        limit: usize,
+        vault: Option<&core_domain::domains::vault::VaultKey>,
     ) -> Result<Results> {
         let q = query.trim();
         let mut out = Results {
@@ -404,9 +409,14 @@ impl Search<'_> {
         let utf: Vec<u16> = q.encode_utf16().collect();
         let clipped = String::from_utf16_lossy(&utf[utf.len().saturating_sub(2000)..]);
         let mut vector = None;
-        let safe = validate_content("", q).is_ok();
-        if safe && let Some((model, _)) = self.providers.model() {
-            let status = match timeout_at(
+        let safe = if self.providers.model().is_some() || self.providers.ranked() {
+            let masks = retrieval_input::snapshot(self.store, self.ctx, vault).await?;
+            retrieval_input::query_allowed(&masks, q)
+        } else {
+            false
+        };
+        if safe && self.providers.model().is_some() {
+            match Providers::timeout_at(
                 start + Duration::from_secs(2),
                 self.providers.embed(std::slice::from_ref(&clipped)),
             )
@@ -415,14 +425,14 @@ impl Search<'_> {
                 Ok(Ok(Some(mut vectors))) => {
                     vector = vectors.pop();
                     out.vector = vector.is_some();
-                    if out.vector { "succeeded" } else { "failed" }
+                    if !out.vector {
+                        out.degraded.push("embedding");
+                    }
                 }
                 _ => {
                     out.degraded.push("embedding");
-                    "failed"
                 }
-            };
-            self.record_recall_usage("embed", model, status);
+            }
         }
         let mut groups = vec![];
         let mut members = Vec::new();
@@ -502,74 +512,31 @@ impl Search<'_> {
         .await
         .map_err(|_| CoreError::Internal)?;
         let mut scores = None;
-        if safe
-            && let Some(model) = self.providers.rerank_model()
-            && !out.hits.is_empty()
-            && Instant::now() < deadline
-        {
+        if safe && self.providers.ranked() && !out.hits.is_empty() && Instant::now() < deadline {
             self.refresh(&mut out.hits, filter).await?;
+            let masks = retrieval_input::snapshot(self.store, self.ctx, vault).await?;
             let docs: Vec<_> = out
                 .hits
                 .iter()
-                .map(|h| {
-                    if validate_content(&h.row.title, &h.row.text()).is_ok() {
-                        limit_tokens(&h.row.text(), 512)
-                    } else {
-                        String::new()
-                    }
-                })
+                .map(|h| retrieval_input::document(&masks, &h.row))
                 .collect();
-            if docs.iter().any(|s| !s.is_empty()) {
-                let status =
-                    match timeout_at(deadline, self.providers.rerank(&clipped, &docs)).await {
-                        Ok(Ok(Some(v))) => {
-                            scores = Some(v);
-                            out.reranked = true;
-                            "succeeded"
-                        }
-                        _ => {
-                            out.degraded.push("rerank");
-                            "failed"
-                        }
-                    };
-                self.record_recall_usage("rerank", model, status);
+            if retrieval_input::query_allowed(&masks, q) && docs.iter().any(|s| !s.is_empty()) {
+                match Providers::timeout_at(deadline, self.providers.rerank(&clipped, &docs)).await
+                {
+                    Ok(Ok(Some(v))) => {
+                        scores = Some(v);
+                        out.reranked = true;
+                    }
+                    _ => {
+                        out.degraded.push("rerank");
+                    }
+                }
             }
         }
         complete(&mut out.hits, scores);
         self.refresh(&mut out.hits, filter).await?;
         out.hits.truncate(limit);
         Ok(out)
-    }
-
-    fn record_recall_usage(&self, purpose: &'static str, model: &str, status: &'static str) {
-        let Ok(permit) = recall_usage_limiter().clone().try_acquire_owned() else {
-            return;
-        };
-        let store = self.store.clone();
-        let ctx = self.ctx.clone();
-        let bot = self.reader.bot.to_owned();
-        let model = model.to_owned();
-        let at = now();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let call = core_domain::ports::Call {
-                deadline: Instant::now() + Duration::from_secs(2),
-                cancel: store.revoked(),
-            };
-            let Ok(fence) = ctx.claim(&store, &call).await else {
-                return;
-            };
-            let Ok(mut tx) = store.write(&ctx, &fence).await else {
-                return;
-            };
-            if tx
-                .record_recall_usage(OWNER, &bot, purpose, &model, status, at)
-                .await
-                .is_ok()
-            {
-                let _ = tx.commit().await;
-            }
-        });
     }
     pub async fn embed(&self, fence: &WriteFence, pool: Pool, limit: usize) -> Result<Value> {
         let prepared = self.prepare_embeddings(pool, limit).await?;

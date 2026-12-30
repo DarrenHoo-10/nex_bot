@@ -201,3 +201,117 @@ async fn referenced_memory_is_never_reused_and_generation_is_fenced() {
     }
     isolated(scenario).await;
 }
+
+#[tokio::test]
+async fn private_task_recall_is_reused_without_storing_or_reviving_text() {
+    async fn scenario(db: Database) {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, SEED).await;
+        db.seed(&store,&ctx,&fence,r#"
+            INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq) VALUES(app.current_wid(),'a','local-owner',2)
+              ON CONFLICT DO NOTHING;
+            INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,content,source_key,task_id,created_ms,conversation_id)
+              VALUES(app.current_wid(),'in','a','local-owner',1,'user','message','Which cache?','agent-input:a:query','task',100,'chat-a');
+            INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,kind,title,content,content_hash,created_at,updated_at)
+              VALUES(app.current_wid(),'hint','personal','local-owner','workspace','fact','Cache rules','not-for-prompt','fixture-hash',100,100);
+        "#).await;
+        let job = job(db.wid).await;
+        let vault = VaultKey::from_root(&[7; 32], None).unwrap();
+        for attempt in 0..2 {
+            PromptCache::scope(async {
+                let mut read = store.read(&job).await.unwrap();
+                read.prepare_task_prompt("chat-a", "a", "task", 1, &vault)
+                    .await
+                    .unwrap();
+                // A failed or oversized prompt projection still permits
+                // independent private retrieval.
+                if attempt == 0 {
+                    PromptCache::disable();
+                }
+                let q = read
+                    .prepare_task_recall("chat-a", "a", "task", 1, &vault)
+                    .await
+                    .unwrap();
+                drop(read);
+                if attempt == 0 {
+                    let (bot, text, key) = q.unwrap();
+                    assert_eq!((bot.as_str(), text.as_str()), ("a", "Which cache?"));
+                    assert_eq!(key.len(), 64);
+                    PromptCache::ranked_references(vec!["note:hint".into()]);
+                } else {
+                    assert!(q.is_none())
+                }
+                let mut tx = store.write(&job, &fence).await.unwrap();
+                let scope = context::Audience::resolve(&mut tx, "chat-a", "a", Some("task"))
+                    .await
+                    .unwrap();
+                let (epoch, masks) = tx.vault_mask_snapshot(&vault).await.unwrap();
+                let mut prompt = String::new();
+                recall::append(
+                    &mut tx,
+                    &scope,
+                    "a",
+                    epoch,
+                    &masks,
+                    Some(b"fixture"),
+                    &mut prompt,
+                )
+                .await
+                .unwrap();
+                assert!(prompt.contains("Cache rules [memory:hint]"));
+                let cache = recall::cached_block_for_test().unwrap();
+                let mut reused = String::new();
+                recall::append(
+                    &mut tx,
+                    &scope,
+                    "a",
+                    epoch,
+                    &masks,
+                    Some(b"fixture"),
+                    &mut reused,
+                )
+                .await
+                .unwrap();
+                assert_eq!(reused, prompt);
+                assert_eq!(cache, recall::cached_block_for_test().unwrap());
+                assert!(!prompt.contains("not-for-prompt"));
+                let row: (String, String, i64) = sqlx::query_as(
+                    "SELECT status,block,tokens FROM app.task_recall WHERE task_id='task'",
+                )
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+                assert_eq!((&*row.0, &*row.1), ("recalled", ""));
+                assert!(row.2 > 0);
+                tx.commit().await.unwrap();
+                if attempt == 1 {
+                    db.seed(
+                        &store,
+                        &ctx,
+                        &fence,
+                        "UPDATE app.workspace_memories SET status='deleted' WHERE id='hint'",
+                    )
+                    .await;
+                    let mut tx = store.write(&job, &fence).await.unwrap();
+                    let mut stale = String::new();
+                    recall::append(
+                        &mut tx,
+                        &scope,
+                        "a",
+                        epoch,
+                        &masks,
+                        Some(b"fixture"),
+                        &mut stale,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(stale.is_empty());
+                }
+            })
+            .await;
+        }
+    }
+    isolated(scenario).await;
+}
