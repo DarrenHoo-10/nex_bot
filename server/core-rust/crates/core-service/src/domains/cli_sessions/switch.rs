@@ -347,6 +347,7 @@ impl Hub {
             self.sync_overview_best_effort(ctx).await;
             self.publish_board().await?;
         }
+        let _ = self.touch_worktree_for_session(ctx, new, call).await;
         Ok(json!({"key":new}))
     }
 }

@@ -432,7 +432,8 @@ impl Request<'_> {
                 .cli_worktrees(Some(dev), Some(&root))
                 .await?;
             data["repoRoot"] = json!(root);
-            data["namedWorktrees"] = replies::aliases(rows, &data["worktrees"])
+            data["namedWorktrees"] =
+                replies::aliases(rows, &data["worktrees"], data["worktreesTruncated"] == true)
         }
         if name == "git" {
             let mut tx = store.read(self.ctx).await?;
