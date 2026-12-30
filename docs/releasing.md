@@ -1,5 +1,7 @@
 # Releasing
 
+> **Post-deploy live observability gate（发布后线上观测硬门禁）**：任何负责生产发布或切流的 Agent 在完成部署后，绝不能仅凭 `/health = 200` 就结束任务或合入 `main`，必须严格执行 [`AGENTS.md`](../AGENTS.md) 与 [`docs/verification/README.md`](verification/README.md) 中的 **Post-deploy live observability gate（3–5 分钟真实流量核心指标持续观测与异常止血闭环）**。
+
 For a normal release, run **Actions → Prepare next release → Run workflow** and
 choose a patch, minor, or custom version. It opens a tiny version-bump PR;
 merging that PR automatically starts **Release** and assembles a draft from the
