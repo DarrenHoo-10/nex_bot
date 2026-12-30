@@ -142,7 +142,13 @@ impl PgWrite {
            'refs',m.extra->'refs',
            'placedBy',t.placed_by,'resident',t.resident=1,'sensitivity',t.sensitivity,
            'rights',coalesce((SELECT jsonb_object_agg(principal,role) FROM app.user_topic_access WHERE topic_id=t.topic_id),'{{}}'::jsonb))
-           FROM live m JOIN app.assistant_topics t ON t.topic_id=m.id WHERE (t.bot_id=$3 OR t.owner='user') ORDER BY t.legacy_seq",read::permitted_memories());
+           FROM live m JOIN app.assistant_topics t ON t.topic_id=m.id WHERE (t.bot_id=$3 OR t.owner='user') ORDER BY t.legacy_seq",
+           read::permitted_memories_for(
+               "SELECT t.wid,t.topic_id AS id
+                FROM app.assistant_topics t
+                JOIN app.assistant_memories m ON m.wid=t.wid AND m.id=t.topic_id
+                WHERE t.wid=app.current_wid() AND m.status='active' AND (t.bot_id=$3 OR t.owner='user')"
+           ));
         Ok(vals!(self, &sql, r.owner, false, r.bot))
     }
 

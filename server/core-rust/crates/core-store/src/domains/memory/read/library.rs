@@ -54,22 +54,31 @@ fn visibility(selection: Selection) -> String {
             AND m.kind IN ('topic','fact','experience') AND t.role IS DISTINCT FROM 'container'
             {filter}
             AND NOT EXISTS(SELECT FROM hidden h WHERE h.kind='memories' AND h.ids ? m.id)
-        ), {verified}, valid AS MATERIALIZED (
-          SELECT c.* FROM candidates c JOIN leaves l USING(wid,id)
+        ), {verified}, leaf_keys AS MATERIALIZED (
+          SELECT coalesce(jsonb_object_agg(id,true),'{{}}'::jsonb) AS ids FROM leaves
+        ), valid AS MATERIALIZED (
+          SELECT c.* FROM candidates c WHERE (SELECT ids FROM leaf_keys) ? c.id
+        ), valid_map AS MATERIALIZED (
+          SELECT coalesce(jsonb_object_agg(id,jsonb_build_object(
+            'bot_id',bot_id,'kind',kind,'sensitivity',sensitivity,
+            'topic_owner',topic_owner,'topic_sensitivity',topic_sensitivity
+          )),'{{}}'::jsonb) AS items FROM valid
         ), edges AS MATERIALIZED (
           SELECT e.wid,e.topic_id,e.memory_id,e.added_at,e.legacy_seq,
-            f.sensitivity='restricted' AS restricted,
-            (f.id IS NULL OR f.kind='topic' OR (t.topic_owner='bot' AND t.bot_id<>f.bot_id)
-             OR (f.kind='experience' AND (t.bot_id<>f.bot_id OR t.topic_owner='user'))) AS invalid
+            vf.f->>'sensitivity'='restricted' AS restricted,
+            (vf.f IS NULL OR vf.f->>'kind'='topic' OR (t.topic_owner='bot' AND t.bot_id<>vf.f->>'bot_id')
+             OR (vf.f->>'kind'='experience' AND (t.bot_id<>vf.f->>'bot_id' OR t.topic_owner='user'))) AS invalid
           FROM valid t JOIN app.assistant_topic_evidence e ON e.wid=t.wid AND e.topic_id=t.id
-          LEFT JOIN valid f ON f.wid=e.wid AND f.id=e.memory_id
+          CROSS JOIN LATERAL (SELECT (SELECT items FROM valid_map) -> e.memory_id AS f) vf
         ), complete AS MATERIALIZED (
           SELECT wid,id FROM valid
           EXCEPT SELECT wid,topic_id FROM edges WHERE invalid
+        ), complete_keys AS MATERIALIZED (
+          SELECT coalesce(jsonb_object_agg(id,true),'{{}}'::jsonb) AS ids FROM complete
         ), winners AS MATERIALIZED (
           SELECT wid,id FROM complete {output}
           EXCEPT
-          SELECT e.wid,e.memory_id FROM edges e JOIN complete t ON t.wid=e.wid AND t.id=e.topic_id
+          SELECT e.wid,e.memory_id FROM edges e WHERE (SELECT ids FROM complete_keys) ? e.topic_id
         )"#
     )
 }
@@ -77,23 +86,34 @@ fn visibility(selection: Selection) -> String {
 // Sort narrow keys only. Shared facts cross the wire once even when
 // several topics cite them. Both evidence orders are part of the API.
 const BODIES: &str = r#"
- , links AS MATERIALIZED (
+ , winner_keys AS MATERIALIZED (
+    SELECT coalesce(jsonb_object_agg(id,true),'{}'::jsonb) AS ids FROM winners
+ ), links AS MATERIALIZED (
     SELECT e.wid,e.topic_id,
       array_agg(e.memory_id ORDER BY e.added_at DESC,e.legacy_seq DESC) AS display_ids,
       array_agg(e.memory_id ORDER BY e.legacy_seq DESC) AS raw_ids,
       bool_or(e.restricted) AS restricted
-    FROM winners w JOIN edges e ON e.wid=w.wid AND e.topic_id=w.id
+    FROM edges e
+    WHERE (SELECT ids FROM winner_keys) ? e.topic_id
     GROUP BY e.wid,e.topic_id
+ ), link_map AS MATERIALIZED (
+    SELECT coalesce(jsonb_object_agg(topic_id,jsonb_build_object(
+      'display_ids',to_jsonb(display_ids),
+      'raw_ids',to_jsonb(raw_ids),
+      'restricted',restricted
+    )),'{}'::jsonb) AS items FROM links
  ), needed AS MATERIALIZED (
     SELECT wid,id,true AS root FROM winners
     UNION SELECT wid,unnest(raw_ids),false FROM links
  )
- SELECT m.id,l.display_ids,l.raw_ids,
+ SELECT m.id,
+   CASE WHEN lk.l IS NOT NULL THEN ARRAY(SELECT jsonb_array_elements_text(lk.l->'display_ids')) END AS display_ids,
+   CASE WHEN lk.l IS NOT NULL THEN ARRAY(SELECT jsonb_array_elements_text(lk.l->'raw_ids')) END AS raw_ids,
    CASE WHEN n.root THEN
      jsonb_build_object('item',jsonb_build_object('id','memory:'||m.id,'kind',m.kind,'title',m.title,
        'content',m.content,'updatedAt',m.updated_at,
-       'scope',CASE WHEN m.sensitivity='restricted' OR v.topic_sensitivity='restricted' OR l.restricted
-                  THEN 'restricted' WHEN v.topic_owner='user' THEN 'workspace' ELSE 'bot' END,
+       'scope',CASE WHEN m.sensitivity='restricted' OR v.item->>'topic_sensitivity'='restricted' OR (lk.l->>'restricted')::boolean
+                  THEN 'restricted' WHEN v.item->>'topic_owner'='user' THEN 'workspace' ELSE 'bot' END,
        'assistants',jsonb_build_array(b.name),
        'origin',CASE WHEN m.kind='topic' THEN 'summary' WHEN m.asserted_by='user' THEN 'user' ELSE 'assistant' END,
        'evidence','[]'::jsonb),
@@ -108,10 +128,12 @@ const BODIES: &str = r#"
      jsonb_build_object('content',NULL,'updatedAt',m.updated_at,'assistant',b.name,
        'origin',CASE WHEN m.asserted_by='user' THEN 'user' ELSE 'assistant' END)
    END
- FROM needed n JOIN valid v USING(wid,id)
+ FROM needed n
+ CROSS JOIN LATERAL (SELECT (SELECT items FROM valid_map) -> n.id AS item) v
+ CROSS JOIN LATERAL (SELECT (SELECT items FROM link_map) -> n.id AS l) lk
  JOIN app.assistant_memories m ON m.wid=n.wid AND m.id=n.id
  JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
- LEFT JOIN links l ON l.wid=n.wid AND l.topic_id=n.id
+ WHERE v.item IS NOT NULL
  ORDER BY m.updated_at DESC,m.id
 "#;
 
