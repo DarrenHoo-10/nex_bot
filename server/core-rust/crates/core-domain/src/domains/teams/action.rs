@@ -136,7 +136,7 @@ pub fn request(op: &Value) -> Value {
         }
         "stop" => {
             action["key"] = op["sessionKey"].clone();
-            action["force"] = false.into();
+            action["force"] = (op["force"] == true).into();
             action["withdrawTeamOutbox"] = op["withdrawTeamOutbox"].clone()
         }
         _ => {

@@ -18,13 +18,20 @@ fn hint(name: &str, g: &V, reason: &str) -> String {
     } else {
         "实现尚未完成，".into()
     };
+    let lead = if !failed && reason.contains(" 停下：") {
+        format!("{reason}\n{name} {progress}审查没能进行，需裁决。")
+    } else {
+        format!(
+            "{name} {progress}{}，需裁决。原因：{reason}",
+            if failed {
+                "审查没通过"
+            } else {
+                "审查没能进行"
+            }
+        )
+    };
     format!(
-        "{name} {progress}{}，需裁决。原因：{reason}\n运行 nex decide {name} {} --assignment {}。\n{}{}",
-        if failed {
-            "审查没通过"
-        } else {
-            "审查没能进行"
-        },
+        "{lead}\n运行 nex decide {name} {} --assignment {}。\n{}{}",
         if limited {
             "accept|cancel"
         } else {
@@ -123,6 +130,11 @@ impl PgWrite {
             session
         );
         if let Some(w) = member.as_str() {
+            exec!(
+                self,
+                "UPDATE app.cli_team_workers SET stop_json=NULL WHERE wid=app.current_wid() AND id=$1 AND stop_json IS NOT NULL",
+                w
+            );
             exec!(
                 self,
                 "UPDATE app.cli_team_dispatches SET nudged_turn=NULL,nudge_due=NULL WHERE wid=app.current_wid() AND worker_id=$1 AND status='running'",
@@ -345,6 +357,16 @@ impl PgWrite {
         let owner = s(g, "implementer");
         let run = s(g, "run_id");
         let reviewer = s(g, "reviewer");
+        if self.team_has_stopping_handoff(run, owner, reviewer).await? {
+            if !g["stalled_at"].is_null() {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET stalled_at=NULL WHERE wid=app.current_wid() AND implementer=$1",
+                    owner
+                );
+            }
+            return Ok(());
+        }
         let author = self.team_member(owner).await?;
         let critic = self.team_member(reviewer).await?;
         let session = facts
@@ -453,6 +475,30 @@ impl PgWrite {
             }
             return Ok(());
         }
+        if !reviewing
+            && g["action"] == "fix"
+            && author["status"] == "starting"
+            && author["session_key"].is_null()
+        {
+            let device_ready = facts.devices.iter().any(|d| {
+                d["id"] == author["device_id"] && d["online"] == true && d["syncing"] != true
+            });
+            if !device_ready {
+                return Ok(());
+            }
+            let current = self.team_task(owner).await?;
+            if current["status"] == "ready" && current["assignment_id"].is_null() {
+                exec!(
+                    self,
+                    "UPDATE app.cli_team_reviews SET action=NULL,stalled_at=NULL,updated_at=$2 WHERE wid=app.current_wid() AND implementer=$1",
+                    owner,
+                    now
+                );
+                self.team_launch(cipher, owner, s(&current, "id"), json!({}), now)
+                    .await?;
+            }
+            return Ok(());
+        }
         if !idle(session) || reviewing && !critic["session_key"].is_null() && !idle(other) {
             return Ok(());
         }
@@ -536,30 +582,35 @@ impl PgWrite {
             now
         );
         if reviewing && critic["session_key"].is_null() {
-            let task = id();
-            let spec = compact(
-                json!({"engine":critic["engine"],"deviceId":author["device_id"],"inTarget":"here","cwd":author["cwd"],"permissions":"full","model":critic["model"],"effort":critic["effort"]}),
-            );
             exec!(
                 self,
-                "UPDATE app.cli_team_workers SET cwd=$2,base_ref=$3 WHERE wid=app.current_wid() AND id=$1",
+                "UPDATE app.cli_team_workers SET cwd=$2,base_ref=coalesce(base_ref,$3) WHERE wid=app.current_wid() AND id=$1",
                 reviewer,
                 s(&author, "cwd"),
                 author["base_ref"].as_str()
             );
-            exec!(
-                self,
-                "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,role,title,spec,launch_json,status,rounds,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'审查',$4,$5,$6,'ready',1,$7,$7)",
-                &task,
-                run,
-                reviewer,
-                s(&critic, "title"),
-                cipher.encrypt(&text)?,
-                spec.to_string(),
-                now
-            );
-            self.team_launch(cipher, reviewer, &task, json!({}), now)
-                .await?;
+            if prior["status"] == "ready" && prior["assignment_id"].is_null() {
+                self.team_launch(cipher, reviewer, s(&prior, "id"), json!({}), now)
+                    .await?;
+            } else {
+                let task = id();
+                let spec = compact(
+                    json!({"engine":critic["engine"],"deviceId":author["device_id"],"inTarget":"here","cwd":author["cwd"],"permissions":"full","model":critic["model"],"effort":critic["effort"]}),
+                );
+                exec!(
+                    self,
+                    "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,role,title,spec,launch_json,status,rounds,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'审查',$4,$5,$6,'ready',1,$7,$7)",
+                    &task,
+                    run,
+                    reviewer,
+                    s(&critic, "title"),
+                    cipher.encrypt(&text)?,
+                    spec.to_string(),
+                    now
+                );
+                self.team_launch(cipher, reviewer, &task, json!({}), now)
+                    .await?;
+            }
         } else {
             let t = if reviewing { &prior } else { &current };
             self.team_follow_up(cipher, t, target, &text, now).await?;

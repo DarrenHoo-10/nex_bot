@@ -21,6 +21,27 @@ impl PgRead {
  OR (r.lead_key=$1 AND w.name=$2 AND g.phase='needs_decision' AND g.decision_id=$3 AND g.pending_phase IS NULL))
  ORDER BY r.next_check,r.legacy_seq,g.updated_at LIMIT 40",lead,worker,decision))
     }
+
+    /// Pending handoffs whose old session has confirmed stopped (or is entering launch)
+    /// and can be probed on device for uncommitted file statuses before building the brief.
+    pub async fn team_handoff_probes(&mut self) -> Result<Vec<V>> {
+        if !matches!(self.context().principal(), Principal::Job(_)) {
+            return Err(CoreError::Forbidden);
+        }
+        Ok(rows!(
+            self,
+            "SELECT jsonb_build_object('key',w.session_key,'workerId',w.id,'runId',r.id,'cwd',w.cwd)
+             FROM app.cli_team_handoffs h
+             JOIN app.cli_team_workers w ON (w.wid,w.id,w.run_id)=(h.wid,h.old_worker_id,h.run_id)
+             JOIN app.cli_team_runs r ON (r.wid,r.id)=(h.wid,h.run_id)
+             WHERE h.wid=app.current_wid()
+               AND r.status='active'
+               AND w.session_key IS NOT NULL
+               AND ((h.status='stopping' AND h.stop_confirmed_at IS NOT NULL) OR h.status='launching')
+               AND NOT EXISTS(SELECT FROM app.cli_team_tasks t WHERE t.wid=h.wid AND t.worker_id=h.new_worker_id)
+             ORDER BY h.created_at,h.request_id LIMIT 20"
+        ))
+    }
 }
 pub(super) fn current<'a>(facts: &'a Snapshot, gate: &V, worker: &V) -> Option<&'a V> {
     let p = facts.probes.get(s(worker, "id"))?;

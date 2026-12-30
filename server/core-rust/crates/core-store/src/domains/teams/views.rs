@@ -282,7 +282,9 @@ impl<M> PgTx<M> {
                     item["replaced"] = true.into()
                 }
                 if matches!(s(w, "status"), "failed" | "stopped") && w["stop_json"].is_object() {
-                    item["stop"] = w["stop_json"].clone();
+                    let mut stop_view = w["stop_json"].clone();
+                    stop_view["text"] = stop::display(&stop_view).into();
+                    item["stop"] = stop_view;
                 }
                 if let Some(next) = raw.iter().find(|other| other["id"] == w["review_replaced_by"]) {
                     item["handedTo"] = next["name"].clone();
@@ -292,6 +294,7 @@ impl<M> PgTx<M> {
                 }
                 if matches!(s(r, "status"), "active" | "paused")
                     && w["review_replaced_by"].is_null()
+                    && !matches!(s(w, "phase"), "accepted" | "cancelled")
                     && matches!(s(&item, "status"), "running" | "waiting" | "failed" | "reported")
                 {
                     item["canHandoff"] = true.into();
@@ -415,12 +418,31 @@ impl<M> PgTx<M> {
             v["limit"]
         )];
         for w in v["workers"].as_array().into_iter().flatten() {
+            let mut tags = Vec::new();
+            if w["stop"].is_object() {
+                let reason = stop::display(&w["stop"]);
+                if !reason.is_empty() {
+                    tags.push(format!("原因={reason}"));
+                }
+            }
+            if let Some(to) = w["handedTo"].as_str().filter(|x| !x.is_empty()) {
+                tags.push(format!("已交给 {to}"));
+            }
+            if let Some(from) = w["takenFrom"].as_str().filter(|x| !x.is_empty()) {
+                tags.push(format!("接手自 {from}"));
+            }
+            let extra = if tags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", tags.join(" · "))
+            };
             lines.push(format!(
-                "- {} ({}) {} 状态={} {}",
+                "- {} ({}) {} 状态={}{} {}",
                 s(w, "name"),
                 s(w, "engine"),
                 s(w, "title"),
                 s(w, "status"),
+                extra,
                 s(w, "summary")
             ));
             if w["phase"] == "needs_decision" {

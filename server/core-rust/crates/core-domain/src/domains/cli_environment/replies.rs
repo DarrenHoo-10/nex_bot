@@ -239,6 +239,15 @@ pub fn result(dev: &str, name: &str, expected: Option<&str>, v: &Value) -> Resul
                 }
                 r["files"] = files.clone()
             }
+            if let Some(statuses) = v.get("fileStatuses") {
+                let mut list = vec![];
+                for entry in array(statuses, 500)? {
+                    let status = text(&entry["status"], 4)?;
+                    let path = text(&entry["path"], 1024)?;
+                    list.push(json!({"status": status, "path": path}));
+                }
+                r["fileStatuses"] = Value::Array(list);
+            }
             if let Some(c) = v.get("committed") {
                 for k in ["files", "added", "removed"] {
                     check(

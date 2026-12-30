@@ -25,36 +25,161 @@ const TEAM_STOP_TEXT: Record<CliTeamStopKind, string> = {
   quota: "额度用完", auth: "登录失效", network: "网络连接中断", crashed: "会话异常退出", no_report: "停下后没有汇报",
 };
 
+const REPORTING_TIME_ZONE = "Asia/Shanghai";
+const MAX_RESET_WINDOW_MS = 7 * 24 * 3600 * 1000;
+
+function zoneOffsetMs(ts: number, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
+  }).formatToParts(new Date(ts));
+  const get = (type: string) => Number(parts.find((part) => part.type === type)?.value);
+  return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second")) - Math.floor(ts / 1000) * 1000;
+}
+
+function zonedEpochMs(year: number, month: number, day: number, hour: number, minute: number, timeZone: string): number | undefined {
+  try {
+    const guess = Date.UTC(year, month - 1, day, hour, minute);
+    const first = guess - zoneOffsetMs(guess, timeZone);
+    const resolved = guess - zoneOffsetMs(first, timeZone);
+    return Number.isFinite(resolved) ? resolved : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function reportingClock(at: number): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: REPORTING_TIME_ZONE, hourCycle: "h23", hour: "2-digit", minute: "2-digit",
+  }).formatToParts(new Date(at));
+  const hour = parts.find((p) => p.type === "hour")?.value ?? "00";
+  const minute = parts.find((p) => p.type === "minute")?.value ?? "00";
+  return `${hour}:${minute}`;
+}
+
 function teamResetTime(raw: string, now: number): number | undefined {
-  const relative = /(?:resets?|reset|恢复|重置)(?:\s+in|\s*：?\s*)\s*(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?/i.exec(raw);
-  if (relative && (relative[1] || relative[2] || relative[3])) {
-    const ms = (Number(relative[1] ?? 0) * 3600 + Number(relative[2] ?? 0) * 60 + Number(relative[3] ?? 0)) * 1000;
-    if (ms > 0 && ms <= 7 * 24 * 3600 * 1000) return now + ms;
+  let candidate: number | undefined;
+  const stamp = /\|\s*(\d{13}|\d{10})(?!\d)/.exec(raw);
+  if (stamp) {
+    const value = Number(stamp[1]);
+    candidate = stamp[1]!.length === 10 ? value * 1000 : value;
   }
-  const iso = /(?:resets?|reset|恢复|重置)[^\d]*(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i.exec(raw);
-  if (iso) {
-    const parsed = Date.parse(iso[1]!);
-    if (Number.isFinite(parsed)) return parsed;
+  if (candidate === undefined) {
+    const iso = /(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?/.exec(raw);
+    if (iso) {
+      if (iso[8]) {
+        const parsed = Date.parse(iso[0].replace(" ", "T"));
+        if (Number.isFinite(parsed)) candidate = parsed;
+      } else {
+        const base = zonedEpochMs(Number(iso[1]), Number(iso[2]), Number(iso[3]), Number(iso[4]), Number(iso[5]), REPORTING_TIME_ZONE);
+        if (base !== undefined) {
+          const sec = Number(iso[6] ?? 0) * 1000;
+          const ms = iso[7] ? Number(iso[7].slice(0, 3).padEnd(3, "0")) : 0;
+          candidate = base + sec + ms;
+        }
+      }
+    }
   }
-  const absolute = /(?:resets?|恢复|重置)[^\d]*(\d{1,2}):(\d{2})(?::(\d{2}))?/i.exec(raw);
-  if (!absolute) return undefined;
-  const date = new Date(now);
-  date.setHours(Number(absolute[1]), Number(absolute[2]), Number(absolute[3] ?? 0), 0);
-  if (date.getTime() <= now) date.setDate(date.getDate() + 1);
-  return date.getTime();
+  if (candidate === undefined) {
+    const compactRel = /\b(?:[rR][eE][sS][eE][tT][sS]?|[rR][eE][sS][eE][tT][tT][iI][nN][gG])\s+(?:[iI][nN]|[aA][fF][tT][eE][rR])\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?(?:[^a-zA-Z]|$)/.exec(raw);
+    if (compactRel && (compactRel[1] || compactRel[2] || compactRel[3])) {
+      const secs = Number(compactRel[1] ?? 0) * 3600 + Number(compactRel[2] ?? 0) * 60 + Number(compactRel[3] ?? 0);
+      if (secs > 0) candidate = now + secs * 1000;
+    }
+  }
+  if (candidate === undefined) {
+    const rel = /\b(?:[iI][nN]|[aA][fF][tT][eE][rR])\b\s*(?:(\d+)\s*(?:[hH](?:[oO][uU][rR]|[rR])[sS]?|h)\b)?\s*(?:[aA][nN][dD]\s*)?(?:(\d+)\s*(?:[mM][iI][nN](?:[uU][tT][eE])?[sS]?|m)\b)?/.exec(raw)
+      ?? /(?:(\d+)\s*小时)?\s*(?:(\d+)\s*分钟?)?\s*后/.exec(raw);
+    if (rel && (rel[1] || rel[2])) {
+      const mins = Number(rel[1] ?? 0) * 60 + Number(rel[2] ?? 0);
+      if (mins > 0) candidate = now + mins * 60_000;
+    }
+  }
+  if (candidate === undefined) {
+    const clock = /(?:reset|resets|resetting|重置|恢复)[^\d]{0,20}?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([A-Za-z_+-]+(?:\/[A-Za-z_+-]+)*)\))?/i.exec(raw);
+    if (clock && (clock[2] !== undefined || clock[3] !== undefined)) {
+      let hour = Number(clock[1]);
+      const minute = Number(clock[2] ?? 0);
+      const meridiem = clock[3]?.toLowerCase();
+      if (meridiem) {
+        if (hour < 1 || hour > 12) return undefined;
+        hour = (hour % 12) + (meridiem === "pm" ? 12 : 0);
+      }
+      if (hour <= 23 && minute <= 59) {
+        const zone = clock[4] || REPORTING_TIME_ZONE;
+        try {
+          const parts = new Intl.DateTimeFormat("en-US", {
+            timeZone: zone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric",
+          }).formatToParts(new Date(now));
+          const get = (type: string) => Number(parts.find((part) => part.type === type)?.value);
+          const year = get("year");
+          const month = get("month");
+          const day = get("day");
+          const first = zonedEpochMs(year, month, day, hour, minute, zone);
+          if (first !== undefined) {
+            if (first > now) {
+              candidate = first;
+            } else {
+              const tomorrow = new Date(Date.UTC(year, month - 1, day + 1));
+              candidate = zonedEpochMs(tomorrow.getUTCFullYear(), tomorrow.getUTCMonth() + 1, tomorrow.getUTCDate(), hour, minute, zone);
+            }
+          }
+        } catch {
+          candidate = undefined;
+        }
+      }
+    }
+  }
+  if (candidate === undefined || !Number.isFinite(candidate)) return undefined;
+  const delta = candidate - now;
+  return delta > 0 && delta <= MAX_RESET_WINDOW_MS ? candidate : undefined;
+}
+
+function stopHttpStatus(raw: string): number {
+  const m = /\((\d{3})\)|HTTP\s+(\d{3})|\bstatus[:\s]+(\d{3})\b/i.exec(raw);
+  return Number(m?.slice(1).find(Boolean) ?? 0);
 }
 
 /** Redacts provider text and returns the shared team stop classification. */
-export function cliTeamStopReason(raw: unknown, now = Date.now(), crashed = false): CliTeamStopReason | undefined {
+export function cliTeamStopReason(raw: unknown, now = Date.now(), crashed = false, noReport = false): CliTeamStopReason | undefined {
+  if (noReport) return { kind: "no_report", text: TEAM_STOP_TEXT.no_report };
   const text = typeof raw === "string" ? raw.trim() : "";
+  if (!text) return crashed ? { kind: "crashed", text: TEAM_STOP_TEXT.crashed } : undefined;
   const reason = modelFailureReason(text);
-  if (reason?.includes("额度") || /quota|credit|usage limit|billing|balance|individual quota|额度/i.test(text)) {
+  if (
+    reason?.includes("额度")
+    || /usage limit|limit reached|(?:reached|hit) your .{0,30}limit|quota|(?:5|five)[\s-]hour limit|weekly limit|\b(?:resource_exhausted|credit|credits|billing|balance|insufficient[\s_-]?(?:quota|balance|credit|funds))\b|额度|用量|余额|使用上限|次数上限/i.test(text)
+  ) {
     const resetsAt = teamResetTime(text, now);
-    return { kind: "quota", text: TEAM_STOP_TEXT.quota, ...(resetsAt ? { resetsAt } : {}) };
+    const display = resetsAt ? `${TEAM_STOP_TEXT.quota}，约 ${reportingClock(resetsAt)} 恢复` : TEAM_STOP_TEXT.quota;
+    return { kind: "quota", text: display, ...(resetsAt ? { resetsAt } : {}) };
   }
-  if (reason?.includes("密钥") || reason?.includes("权限") || /authentication|api key|unauthori[sz]ed|forbidden|登录失效|密钥|权限/i.test(text)) return { kind: "auth", text: TEAM_STOP_TEXT.auth };
-  if (reason?.includes("连接") || reason?.includes("超时") || /connection|network|timed out|timeout|ECONN/i.test(text)) return { kind: "network", text: TEAM_STOP_TEXT.network };
-  if (crashed || (text && reason !== null)) return { kind: "crashed", text: TEAM_STOP_TEXT.crashed };
+  const status = stopHttpStatus(text);
+  const proxy403 = status === 403 && /request not allowed/i.test(text);
+  if (
+    !proxy403
+    && (
+      reason?.includes("密钥")
+      || reason?.includes("权限")
+      || status === 401
+      || status === 403
+      || /\b(?:authentication(?:_error)?|unauthenticated|unauthori[sz]ed|invalid_grant|invalid[\s_-]?api[\s_-]?key|api[\s_-]?key|forbidden|access[\s_-]?denied|token[\s_-]?expired|oauth|sign[\s-]?in|not logged in)\b|登录失效|未登录|重新登录|登录\s*Google|密钥无效|密钥错误|没有权限|权限不足|认证失败/i.test(text)
+    )
+  ) {
+    return { kind: "auth", text: TEAM_STOP_TEXT.auth };
+  }
+  if (
+    proxy403
+    || reason?.includes("连接")
+    || reason?.includes("超时")
+    || reason?.includes("限流")
+    || reason?.includes("网络")
+    || reason?.includes("暂时不可用")
+    || [408, 429, 500, 502, 503, 504, 529].includes(status)
+    || /\b(?:rate[\s_-]?limit(?:ed|_error| exceeded)?|too many requests|overloaded(?:_error)?|service unavailable|temporarily unavailable|bad gateway|gateway timeout|internal server error|request timed out|timed out|timeout|connection (?:error|reset|closed|lost|refused|timed out)|fetch failed|premature close|stream disconnected|socket hang up|network(?: error)?|econnreset|econnrefused|econnaborted|etimedout|enotfound|eai_again|epipe)\b|连接不上|网络错误|网络连接|响应超时|请求超时|请求太频繁|限流|暂时不可用/i.test(text)
+  ) {
+    return { kind: "network", text: TEAM_STOP_TEXT.network };
+  }
+  if (crashed || reason !== null) return { kind: "crashed", text: TEAM_STOP_TEXT.crashed };
   return undefined;
 }
 
@@ -70,9 +195,10 @@ function parseStopReason(value: unknown): CliTeamStopReason | undefined {
 }
 
 export function formatCliTeamStopReason(reason: CliTeamStopReason): string {
-  return reason.kind === "quota" && reason.resetsAt
-    ? `${reason.text} · 约 ${new Date(reason.resetsAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 恢复`
-    : reason.text;
+  if (reason.kind === "quota" && reason.resetsAt && !reason.text.includes("恢复")) {
+    return `${reason.text} · 约 ${new Date(reason.resetsAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 恢复`;
+  }
+  return reason.text;
 }
 
 export const CLI_TEAM_RUN_STATUSES: readonly CliTeamRunStatus[] = ["active", "paused", "finished", "cancelled"];

@@ -43,6 +43,7 @@ pub(super) fn guide(cfg: &V, limit: i64, native: bool, worker: bool) -> V {
 - `nex approve <请求ID> [--deny|--escalate] [--always] [--reason <原因>]` — 审批工人的权限请求（默认允许；判定为高危操作时加 `--escalate` 转交用户）
 - `nex read <工人> [--limit n]` — 读取工人最近对话记录
 - `nex stop <工人> [--reason <原因>]` — 停止已完成的工人可释放名额，保留交付结果、汇报和对话记录。停止未完成的工人会中断任务，自动审查请等验收后再释放。
+- `nex handoff <工人> --to <agent> [--account <账号>] [--model <模型ID>] [--effort <强度>] [--note <补充>]` — 确认旧会话已停后，在同一目录换另一个 Agent 接手同一任务，保留原任务、主控补充、未解决审查意见、进展与审查轮次（MCP：`nex_handoff`）。
 - `nex done --file <交付摘要文件>` — 所有工人结算且闭环完成后声明协作完成
 
 ## 常见组合示例（并非固定流程，按用户要求灵活安排）

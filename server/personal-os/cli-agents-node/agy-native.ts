@@ -599,6 +599,42 @@ export async function agyLastStep(dir: string, id: string): Promise<number | und
   }
 }
 
+/** Returns the latest ERROR_MESSAGE text recorded after `afterStep` in the session's transcript.
+ * Used when ACP settles a turn normally even though a mid-turn quota/API error interrupted it. */
+export async function agyTurnErrorSince(dir: string, id: string, afterStep: number): Promise<string | undefined> {
+  const file = await agyTranscript(dir, id);
+  if (!file) return undefined;
+  const handle = await open(file, "r").catch(() => null);
+  if (!handle) return undefined;
+  try {
+    const { size } = await handle.stat();
+    if (!size) return undefined;
+    const length = Math.min(65536, size);
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, size - length);
+    const raw = buffer.toString("utf8", 0, bytesRead);
+    const lines = (length < size ? raw.slice(raw.indexOf("\n") + 1) : raw).split("\n");
+    let found: string | undefined;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("{")) continue;
+      let row: AgyRecord;
+      try { row = agyRecord(JSON.parse(trimmed)); } catch { continue; }
+      const step = row.step_index;
+      if (typeof step === "number" && Number.isSafeInteger(step) && step <= afterStep) continue;
+      if (row.type === "ERROR_MESSAGE") {
+        const message = (agyString(row.error) || agyString(row.content)).trim();
+        if (message) found = message;
+      }
+    }
+    return found;
+  } catch {
+    return undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Stride per persisted step_index: persisted items occupy `[base, base+499]`; live overlays occupy `[base+500, base+999]`. */
 export const AGY_SEQ_STRIDE = 1000;
 

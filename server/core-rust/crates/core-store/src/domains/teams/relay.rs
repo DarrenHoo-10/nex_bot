@@ -407,7 +407,17 @@ impl History {
                     next = Some(summary::clip(&format!("{} {task}", s(&w, "name")), 40))
                 }
             }
-            if attempts.is_empty()
+            let handed_to = workers
+                .iter()
+                .find(|other| other["id"] == w["review_replaced_by"])
+                .map(|other| other["name"].clone());
+            let taken_from = workers
+                .iter()
+                .find(|other| other["review_replaced_by"] == id)
+                .map(|other| other["name"].clone());
+            let handoff_pending = taken_from.is_some() && w["status"] == "starting";
+            if !handoff_pending
+                && attempts.is_empty()
                 && (replaced || reserved || planned && w["session_key"].is_null())
             {
                 continue;
@@ -436,23 +446,37 @@ impl History {
             } else {
                 s(&result, "summary").to_owned()
             };
-            let task = match s(&w, "phase") {
-                "fixing" if active => "按意见修改",
-                "reviewing" if active && n(&w, "round") > 1 => "复查修改",
-                _ => w["title"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or("协作任务"),
+            let task = if handoff_pending {
+                "接手中"
+            } else {
+                match s(&w, "phase") {
+                    "fixing" if active => "按意见修改",
+                    "reviewing" if active && n(&w, "round") > 1 => "复查修改",
+                    _ => w["title"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or("协作任务"),
+                }
             };
             let seen = n(&w, "progress_at")
                 .max(n(last, "settled_at"))
                 .max(self.seen.get(id).copied().unwrap_or(0))
                 .max(n(current, "lastActivityAt"));
-            let handed_to = workers.iter().find(|other| other["review_replaced_by"] == id).map(|other| other["name"].clone());
-            let taken_from = workers.iter().find(|other| other["id"] == w["review_replaced_by"]).map(|other| other["name"].clone());
-            let can_handoff = w["live"] == true && w["review_replaced_by"].is_null() && matches!(state, "running" | "waiting" | "failed" | "reported");
+            let can_handoff = w["live"] == true
+                && w["review_replaced_by"].is_null()
+                && !matches!(s(&w, "phase"), "accepted" | "cancelled")
+                && matches!(state, "running" | "waiting" | "failed" | "reported");
+            let stop_view = (w["stop_json"].is_object()
+                && (w["status"] == "failed"
+                    || w["status"] == "stopped"
+                    || w["phase"] == "needs_decision"))
+                .then(|| {
+                    let mut v = w["stop_json"].clone();
+                    v["text"] = stop::display(&v).into();
+                    v
+                });
             let mut member = compact(
-                json!({"name":w["name"],"lead":false,"engine":w["engine"],"role":w["role"].as_str().filter(|v|!v.is_empty()).unwrap_or("工人"),"status":state,"round":round,"phase":w["phase"],"reviewRound":w["round"],"reviewRounds":w["max"],"replaced":replaced.then_some(true),"findings":result["findings"].as_array().map(Vec::len).filter(|_|reviewer),"activity":activity(&note,current,task),"seenAt":(seen>=n(&w,"created_at")&&seen>0).then_some(seen),"runId":w["linked"],"stop":(w["stop_json"].is_object() && (w["status"]=="failed" || w["status"]=="stopped" || w["phase"]=="needs_decision")).then_some(w["stop_json"].clone()),"handedTo":handed_to,"takenFrom":taken_from,"canHandoff":can_handoff}),
+                json!({"name":w["name"],"lead":false,"engine":w["engine"],"role":w["role"].as_str().filter(|v|!v.is_empty()).unwrap_or("工人"),"status":state,"round":round,"phase":w["phase"],"reviewRound":w["round"],"reviewRounds":w["max"],"replaced":replaced.then_some(true),"findings":result["findings"].as_array().map(Vec::len).filter(|_|reviewer),"activity":activity(&note,current,task),"seenAt":(seen>=n(&w,"created_at")&&seen>0).then_some(seen),"runId":w["linked"],"stop":stop_view,"handedTo":handed_to,"takenFrom":taken_from,"canHandoff":can_handoff.then_some(true)}),
             );
             member["sessionKey"] = w["session_key"].clone();
             if w["phase"].is_string() {

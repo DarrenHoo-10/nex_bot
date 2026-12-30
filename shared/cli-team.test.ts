@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
-import { DEFAULT_TEAM_SETTINGS, cliTeamStopReason, isCliTeamCommand, parsePureNexCommand, parseTeamSettings, parseTeamWorker } from "./cli-team.ts";
+import { DEFAULT_TEAM_SETTINGS, cliTeamStopReason, formatCliTeamStopReason, isCliTeamCommand, parsePureNexCommand, parseTeamSettings, parseTeamWorker } from "./cli-team.ts";
 import { isCliAccountEngine } from "./cli-accounts.ts";
+import stopCases from "./cli-team-stop-cases.json" with { type: "json" };
 
 it("enables Pi dispatch without enabling multi-account management", () => {
   expect(DEFAULT_TEAM_SETTINGS.enabledEngines).toContain("pi");
@@ -18,11 +19,16 @@ it("recognizes standalone nex wake commands with positional or --device target",
   expect(parsePureNexCommand("nex wake dev-grok && whoami")).toBeNull();
 });
 
-it("redacts team stop reasons and parses provider reset windows", () => {
-  const now = Date.UTC(2026, 11, 29, 10, 0, 0);
-  expect(cliTeamStopReason("Individual quota reached. Resets in 3h55m19s.", now)).toMatchObject({ kind: "quota", resetsAt: now + ((3 * 3600 + 55 * 60 + 19) * 1000) });
-  expect(cliTeamStopReason("HTTP 401 authentication_error", now)).toMatchObject({ kind: "auth", text: "登录失效" });
-  expect(cliTeamStopReason("connection reset by peer", now)).toMatchObject({ kind: "network" });
+it("matches the shared stop-reason fixture table identically to Rust Core", () => {
+  for (const sample of stopCases.cases) {
+    const actual = cliTeamStopReason(sample.raw, stopCases.now, sample.crashed, sample.noReport);
+    expect(actual ?? null, sample.name).toEqual(sample.expected);
+    if (actual) {
+      expect(formatCliTeamStopReason(actual), `format idempotent ${sample.name}`).toBe(actual.text);
+    }
+  }
+  const dt = new Date(2026, 11, 29, 3, 12, 0).getTime();
+  expect(formatCliTeamStopReason({ kind: "quota", text: "额度用完", resetsAt: dt })).toBe("额度用完 · 约 03:12 恢复");
 });
 
 it("accepts the handoff command in the pure nex contract", () => {

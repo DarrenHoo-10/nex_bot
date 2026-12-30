@@ -1,0 +1,219 @@
+{
+  "now": 1767243600000,
+  "cases": [
+    {
+      "name": "agy_resets_in_hms",
+      "raw": "RESOURCE_EXHAUSTED: Individual quota reached for claude-opus-4-6. Resets in 3h55m19s.",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "quota",
+        "text": "额度用完，约 16:55 恢复",
+        "resetsAt": 1767257719000
+      }
+    },
+    {
+      "name": "claude_resets_5pm_shanghai",
+      "raw": "You've hit your limit · resets 5pm (Asia/Shanghai)",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "quota",
+        "text": "额度用完，约 17:00 恢复",
+        "resetsAt": 1767258000000
+      }
+    },
+    {
+      "name": "claude_resets_3_12_pm_default_zone",
+      "raw": "Usage limit reached. Resets at 3:12 PM.",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "quota",
+        "text": "额度用完，约 15:12 恢复",
+        "resetsAt": 1767251520000
+      }
+    },
+    {
+      "name": "quota_utc_zone_displayed_in_reporting_zone",
+      "raw": "Usage limit reached, resets 3pm (UTC)",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "quota",
+        "text": "额度用完，约 23:00 恢复",
+        "resetsAt": 1767279600000
+      }
+    },
+    {
+      "name": "quota_iso_timestamp",
+      "raw": "usage limit resets 2026-01-01T14:20:00+08:00",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "quota",
+        "text": "额度用完，约 14:20 恢复",
+        "resetsAt": 1767248400000
+      }
+    },
+    {
+      "name": "quota_relative_hours_minutes",
+      "raw": "quota resets in 1 hour and 15 minutes",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "quota",
+        "text": "额度用完，约 14:15 恢复",
+        "resetsAt": 1767248100000
+      }
+    },
+    {
+      "name": "quota_chinese_relative",
+      "raw": "额度 30 分钟后恢复",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "quota",
+        "text": "额度用完，约 13:30 恢复",
+        "resetsAt": 1767245400000
+      }
+    },
+    {
+      "name": "quota_does_not_misparse_5_hour_or_100m",
+      "raw": "You hit your 5-hour limit after 100M tokens",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "quota",
+        "text": "额度用完"
+      }
+    },
+    {
+      "name": "quota_drops_over_7d_reset",
+      "raw": "quota exceeded, resets in 8d",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "quota",
+        "text": "额度用完"
+      }
+    },
+    {
+      "name": "auth_http_401",
+      "raw": "HTTP 401 authentication_error: invalid token",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "auth",
+        "text": "登录失效"
+      }
+    },
+    {
+      "name": "auth_api_key",
+      "raw": "API Error (403): invalid api key",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "auth",
+        "text": "登录失效"
+      }
+    },
+    {
+      "name": "auth_agy_login_prompt",
+      "raw": "请先在该电脑运行 agy 登录 Google",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "auth",
+        "text": "登录失效"
+      }
+    },
+    {
+      "name": "http_403_request_not_allowed_is_network_not_auth",
+      "raw": "API Error (403): request not allowed",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "network",
+        "text": "网络连接中断"
+      }
+    },
+    {
+      "name": "author_word_is_not_auth_when_not_crashed",
+      "raw": "author updated docs/README.md",
+      "crashed": false,
+      "noReport": false,
+      "expected": null
+    },
+    {
+      "name": "author_word_is_crashed_not_auth_when_crashed",
+      "raw": "missing git author name in commit",
+      "crashed": true,
+      "noReport": false,
+      "expected": {
+        "kind": "crashed",
+        "text": "会话异常退出"
+      }
+    },
+    {
+      "name": "network_connection_reset",
+      "raw": "connection reset by peer",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "network",
+        "text": "网络连接中断"
+      }
+    },
+    {
+      "name": "network_503_unavailable",
+      "raw": "HTTP 503 service unavailable",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "network",
+        "text": "网络连接中断"
+      }
+    },
+    {
+      "name": "network_rate_limit_429",
+      "raw": "API Error (429): rate limit exceeded",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "network",
+        "text": "网络连接中断"
+      }
+    },
+    {
+      "name": "crashed_model_not_found",
+      "raw": "API Error (404): model not found",
+      "crashed": false,
+      "noReport": false,
+      "expected": {
+        "kind": "crashed",
+        "text": "会话异常退出"
+      }
+    },
+    {
+      "name": "crashed_generic_process_exit",
+      "raw": "subprocess exited with code 139",
+      "crashed": true,
+      "noReport": false,
+      "expected": {
+        "kind": "crashed",
+        "text": "会话异常退出"
+      }
+    },
+    {
+      "name": "no_report_explicit",
+      "raw": "",
+      "crashed": false,
+      "noReport": true,
+      "expected": {
+        "kind": "no_report",
+        "text": "停下后没有汇报"
+      }
+    }
+  ]
+}

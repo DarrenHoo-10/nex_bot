@@ -1409,6 +1409,8 @@ export interface CliGitInfo {
   head?: string;
   /** changed files, porcelain names relative to the worktree */
   files?: string[];
+  /** changed files with git status codes (e.g. "M", "A", "D", "??") */
+  fileStatuses?: Array<{ status: string; path: string }>;
   added?: number;
   removed?: number;
   /** set when source is "failed": the short reason, no absolute paths */

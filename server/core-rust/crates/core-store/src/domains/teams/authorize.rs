@@ -23,7 +23,7 @@ fn device<'a>(live: &'a V, id: &str) -> Result<(&'a V, Uuid)> {
 }
 
 impl PgWrite {
-    async fn team_live(&mut self, live: &V, key: &str) -> Result<()> {
+    async fn team_live(&mut self, live: &V, key: &str, allow_stopped: bool) -> Result<()> {
         let (dev, r) = session_key(key).ok_or(CoreError::Forbidden)?;
         let (engine, native) = session_ref(r).ok_or(CoreError::Forbidden)?;
         let (d, socket) = device(live, dev)?;
@@ -38,21 +38,22 @@ impl PgWrite {
                 && l["online"] == true
                 && l["hidden"] != true
                 && l["archived"] != true
-                && matches!(s(l, "state"), "idle" | "running" | "waiting")
+                && (matches!(s(l, "state"), "idle" | "running" | "waiting")
+                    || allow_stopped && s(l, "state") == "stopped")
                 && (l["managed"] != true || Uuid::parse_str(s(l, "sessionGeneration")).is_ok()),
         )?;
         self.cli_connected(dev, socket).await?;
         let row=one!(self,"SELECT jsonb_build_object('account',x.account_id,'turn',e.turn)
           FROM app.cli_agent_sessions x LEFT JOIN app.cli_turn_end e ON (e.wid,e.session_key)=(x.wid,x.key)
           WHERE x.wid=app.current_wid() AND x.key=$1 AND x.device_id=$2 AND x.engine=$3 AND x.native_id=$4
-            AND x.hidden=0 AND x.state<>'stopped' AND NOT EXISTS(
+            AND x.hidden=0 AND ($5 OR x.state<>'stopped') AND NOT EXISTS(
              SELECT FROM app.cli_agent_workbench b WHERE b.wid=x.wid
               AND (b.session_key=x.key OR EXISTS(SELECT FROM app.cli_agent_workbench_segments g
                   WHERE (g.wid,g.workbench_id,g.session_key)=(b.wid,b.id,x.key)))
               AND (b.deleted_at IS NOT NULL OR b.archived<>0 OR b.session_key IS DISTINCT FROM x.key
                 OR b.active_account_id IS NOT NULL AND b.active_account_id IS DISTINCT FROM x.account_id
                 OR EXISTS(SELECT FROM app.cli_board_changes c WHERE (c.wid,c.workbench_id)=(b.wid,b.id))))
-          FOR SHARE OF x",key,dev,engine,native);
+          FOR SHARE OF x",key,dev,engine,native,allow_stopped);
         require(
             !row.is_null()
                 && row["account"] == l["accountId"]
@@ -79,7 +80,7 @@ impl PgWrite {
                 session_key(caller).is_some_and(|(d, _)| d == dev)
                     && live["sessions"][caller]["managed"] == true,
             )?;
-            self.team_live(live, caller).await?;
+            self.team_live(live, caller, false).await?;
             let receipt = &op["receipt"];
             let cached = self
                 .team_cache(caller, s(receipt, "command"), s(receipt, "request"))
@@ -163,7 +164,8 @@ impl PgWrite {
                      id,s(op,"outboxId"),req,key,kind,op["expectedVersion"].as_i64())==true);
         }
         if kind != "publish-requests" {
-            self.team_live(live, key).await?;
+            let allow_stopped = kind == "stop" && op["handoffId"].is_string();
+            self.team_live(live, key, allow_stopped).await?;
         }
         let session = &live["sessions"][key];
         if kind == "bot-send" || kind == "approve" && op["botId"].is_string() {
@@ -216,6 +218,8 @@ impl PgWrite {
                NOT EXISTS(SELECT FROM app.cli_team_workers WHERE wid=app.current_wid() AND session_key=$1 AND status='active')
                AND NOT EXISTS(SELECT FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND session_key=$1 AND status IN ('running','reviewing','needs_user'))
                AND (EXISTS(SELECT FROM app.cli_team_workers WHERE wid=app.current_wid() AND session_key=$1 AND id=$2 AND run_id=$3 AND 'stop:'||id=$4 AND status IN ('stopped','failed'))
+               OR EXISTS(SELECT FROM app.cli_team_handoffs h JOIN app.cli_team_workers w ON (w.wid,w.id,w.run_id)=(h.wid,h.old_worker_id,h.run_id)
+                  WHERE h.wid=app.current_wid() AND w.session_key=$1 AND h.old_worker_id=$2 AND h.run_id=$3 AND h.status IN ('requested','stopping') AND 'handoff-stop:'||h.request_id||':'||h.stop_attempts=$4)
                OR EXISTS(SELECT FROM app.bot_cli_dispatches WHERE wid=app.current_wid() AND session_key=$1 AND 'bot-stop:'||id=$4 AND status='cancelled')
                OR EXISTS(SELECT FROM app.cli_team_dispatches d JOIN app.cli_team_workers w ON (w.wid,w.id)=(d.wid,d.worker_id)
                   JOIN app.cli_agent_ops o ON o.wid=w.wid AND o.session_key=$1 AND o.status='succeeded' AND o.op='start'

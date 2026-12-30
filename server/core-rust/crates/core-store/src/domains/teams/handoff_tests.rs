@@ -1,0 +1,1744 @@
+//! PostgreSQL integration tests covering all 10 required A2A Phase 1 test groups
+//! from t4b-core-design.md.
+use super::*;
+use core_wire::public::CliErrorCode;
+
+const HEAD: &str =
+    "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());";
+
+fn base_facts() -> Snapshot {
+    Snapshot {
+        device: "dev".into(),
+        key: "dev:pi:lead".into(),
+        cwd: "/repo".into(),
+        current_link: true,
+        active: true,
+        synced: true,
+        managed: true,
+        devices: vec![json!({
+            "id": "dev",
+            "name": "Mac",
+            "platform": "darwin",
+            "online": true,
+            "syncing": false,
+            "sessionsSynced": true,
+            "engines": ["agy", "codex", "claude", "pi"]
+        })],
+        ..Default::default()
+    }
+}
+
+fn lead_call(id: &str, command: &str, args: V) -> TeamCall {
+    TeamCall {
+        kind: "cli.team.call".into(),
+        call_id: id.into(),
+        request_id: Some(id.into()),
+        r#ref: Some("pi:lead".into()),
+        native: false,
+        command: command.into(),
+        args,
+    }
+}
+
+fn worker_call(worker_ref: &str, id: &str, command: &str, args: V) -> TeamCall {
+    TeamCall {
+        kind: "cli.team.call".into(),
+        call_id: id.into(),
+        request_id: Some(id.into()),
+        r#ref: Some(worker_ref.into()),
+        native: false,
+        command: command.into(),
+        args,
+    }
+}
+
+fn worker_facts(base: &Snapshot, worker_ref: &str) -> Snapshot {
+    Snapshot {
+        key: format!("dev:{worker_ref}"),
+        ..base.clone()
+    }
+}
+
+async fn seed_session_row(tx: &mut PgWrite, key: &str, engine: &str, native: &str, state: &str) {
+    sqlx::query(
+        "INSERT INTO app.cli_agent_sessions(wid,key,device_id,engine,native_id,config_dir,cwd,title,state,last_activity_at,hidden,first_seen_at,updated_at)
+         VALUES(app.current_wid(),$1,'dev',$2,$3,'/cfg','/repo','worker',$4,1,0,1,1)
+         ON CONFLICT(wid,key) DO UPDATE SET state=$4",
+    )
+    .bind(key)
+    .bind(engine)
+    .bind(native)
+    .bind(state)
+    .execute(tx.connection())
+    .await
+    .unwrap();
+}
+
+async fn claim_and_settle_all(
+    tx: &mut PgWrite,
+    cipher: &WorkspaceCipher,
+    mut handler: impl FnMut(&V) -> V,
+) -> Vec<V> {
+    let mut ops = Vec::new();
+    for _ in 0..32 {
+        match tx.team_claim(cipher, false, false).await.unwrap() {
+            Some(job) => {
+                let op = job.operation.clone();
+                let reply = handler(&op);
+                tx.team_settle(cipher, job, &reply).await.unwrap();
+                ops.push(op);
+            }
+            None => {
+                let ready: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM app.outbox o JOIN app.cli_team_effects e USING(wid,effect_key)
+                     WHERE o.wid=app.current_wid() AND o.kind='cli.team' AND o.state='ready' AND e.due_ms<=floor(extract(epoch FROM clock_timestamp())*1000)::bigint",
+                )
+                .fetch_one(tx.connection())
+                .await
+                .unwrap();
+                if ready == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    ops
+}
+
+async fn make_run_due(tx: &mut PgWrite, run: &str) {
+    sqlx::query("UPDATE app.cli_team_runs SET next_check=0 WHERE wid=app.current_wid() AND id=$1")
+        .bind(run)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+}
+
+async fn seed_bot_dispatch(tx: &mut PgWrite, run: &str) -> String {
+    let now = tx.team_time().await.unwrap();
+    sqlx::query(
+        "INSERT INTO app.users(wid,id,status) VALUES(app.current_wid(),'local-owner','active') ON CONFLICT DO NOTHING",
+    )
+    .execute(tx.connection())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'bot-1','local-owner','active') ON CONFLICT DO NOTHING",
+    )
+    .execute(tx.connection())
+    .await
+    .unwrap();
+    let did = "disp-1".to_owned();
+    sqlx::query(
+        "INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,conversation_id,session_key,title,status,sent_at,rework_count,team_runs_json,created_at,updated_at)
+         VALUES(app.current_wid(),$1,'bot-1','conv-1','dev:pi:lead','协作任务','running',$2,0,$3,$2,$2)",
+    )
+    .bind(&did)
+    .bind(now)
+    .bind(json!([{"id": run, "round": 0}]).to_string())
+    .execute(tx.connection())
+    .await
+    .unwrap();
+    did
+}
+
+// ============================================================================
+// Case 1: Quota exhausted -> card has stop reason & reset time (Asia/Shanghai),
+// no nudge, review gate needs_decision, lead receives notice starting with reason,
+// plus network retry fails preserving network reason (never overwritten by no_report).
+// ============================================================================
+#[tokio::test]
+async fn case_01_quota_stop_card_no_nudge_needs_decision_lead_notice_and_network_retry() {
+    async fn scenario(db: Database) {
+        let dev_ctx = context(db.wid).await;
+        let owner_ctx = test_context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let fence = dev_ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &dev_ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[11; 32]).unwrap();
+        let mut facts = base_facts();
+
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        let start_call = lead_call(
+            "c1-start",
+            "start",
+            json!({
+                "agent": "agy",
+                "title": "实现接口",
+                "body": "完成 A2A 后端",
+                "runTitle": "A2A 协作",
+                "review": "codex",
+                "reviewRounds": 3
+            }),
+        );
+        let started = tx.team_call(&start_call, &facts, &cipher).await.unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let _did = seed_bot_dispatch(&mut tx, &run).await;
+        let worker_key = "dev:agy:w1";
+        let ops = claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": worker_key, "cwd": "/repo", "baseRef": "abc1234"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        assert!(ops.iter().any(|o| o["op"] == "start"));
+        // Clear baseline action so worker is actively implementing.
+        sqlx::query(
+            "UPDATE app.cli_team_reviews SET action=NULL WHERE wid=app.current_wid() AND run_id=$1",
+        )
+        .bind(&run)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        seed_session_row(&mut tx, worker_key, "agy", "w1", "idle").await;
+        let now = tx.team_time().await.unwrap();
+        // Record durable turn end in D25 first, as socket reader does before team_turn.
+        let turn_ev = json!({
+            "turn": 1,
+            "endedAt": now,
+            "reason": "error",
+            "error": "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 3h55m19s."
+        });
+        assert!(tx.cli_accept_end(worker_key, &turn_ev).await.unwrap());
+        tx.team_turn(&cipher, worker_key, &turn_ev).await.unwrap();
+
+        // 1) Gate must be needs_decision (NOT failed/cancelled), reviewer still intact.
+        let w = tx.team_worker(&run, "agy-1").await.unwrap();
+        assert_eq!(w["status"], "failed");
+        assert_eq!(w["stop_json"]["kind"], "quota");
+        let stop_text = s(&w["stop_json"], "text").to_owned();
+        assert!(stop_text.starts_with("额度用完，约 "));
+        assert!(stop_text.ends_with(" 恢复"));
+        let resets_at = w["stop_json"]["resetsAt"].as_i64().unwrap();
+        let expected_clock = core_domain::domains::teams::stop::format_reset_clock(resets_at).unwrap();
+        assert_eq!(stop_text, format!("额度用完，约 {expected_clock} 恢复"));
+
+        let gate = tx.team_gate(s(&w, "id")).await.unwrap();
+        assert_eq!(gate["phase"], "needs_decision");
+        assert_eq!(gate["pending_phase"], "implementing");
+
+        // 2) No nudge scheduled or sent even after advancing time and sweeping.
+        let nudge_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND payload_json::jsonb->>'cardKind'='nudge'",
+        )
+        .bind(&run)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(nudge_count, 0);
+
+        // 3) Lead receives escalation mail whose VERY FIRST sentence states the stop reason.
+        let lead_body_enc: String = sqlx::query_scalar(
+            "SELECT body FROM app.cli_team_mail WHERE wid=app.current_wid() AND run_id=$1 AND recipient='lead' AND type='escalation' ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(&run)
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        let lead_body = cipher.decrypt(&lead_body_enc).unwrap().to_string();
+        assert!(
+            lead_body.starts_with(&format!("agy-1 停下：{stop_text}。未提交的改动还在。")),
+            "lead notice must start with stop reason, got: {lead_body}"
+        );
+        tx.commit().await.unwrap();
+
+        // 4) Card (relay.rs), panel (team_view), and nex status show the EXACT same text.
+        facts.sessions.insert(
+            worker_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        let mut read = store.read(&owner_ctx).await.unwrap();
+        let cards = read
+            .team_panel(&cipher, &facts, "/api/bots/collaborations", &json!({}))
+            .await
+            .unwrap();
+        let card_member = cards["collaborations"][0]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "agy-1")
+            .unwrap();
+        assert_eq!(card_member["stop"]["kind"], "quota");
+        assert_eq!(card_member["stop"]["text"], stop_text);
+        assert_eq!(card_member["stop"]["resetsAt"], resets_at);
+
+        let panel = read
+            .team_panel(&cipher, &facts, "/api/cli-agents/teams", &json!({}))
+            .await
+            .unwrap();
+        let panel_worker = panel["runs"][0]["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "agy-1")
+            .unwrap();
+        assert_eq!(panel_worker["stop"]["text"], stop_text);
+        drop(read);
+
+        let mut dev_read = store.read(&dev_ctx).await.unwrap();
+        let status = dev_read
+            .team_read(
+                &lead_call("c1-status", "status", json!({})),
+                &facts,
+                &cipher,
+                fence.owner_boot(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            s(&status, "text").contains(&stop_text),
+            "nex status must include stop reason: {}",
+            s(&status, "text")
+        );
+        drop(dev_read);
+
+        // 5) Network transient error: nudges/retries once, and on final silence retains `network` (not `no_report`).
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        let net_start = lead_call(
+            "c1-net-start",
+            "start",
+            json!({"agent": "pi", "title": "辅助任务", "body": "网络重试测试"}),
+        );
+        tx.team_call(&net_start, &facts, &cipher).await.unwrap();
+        let net_key = "dev:pi:net1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": net_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, net_key, "pi", "net1", "idle").await;
+        let t1 = tx.team_time().await.unwrap();
+        let net_ev = json!({"turn": 1, "endedAt": t1, "reason": "error", "error": "ECONNRESET connection reset by peer"});
+        assert!(tx.cli_accept_end(net_key, &net_ev).await.unwrap());
+        tx.team_turn(&cipher, net_key, &net_ev).await.unwrap();
+        let net_w = tx.team_worker(&run, "pi-1").await.unwrap();
+        assert_eq!(net_w["status"], "active");
+        assert_eq!(net_w["stop_json"]["kind"], "network");
+
+        // Trigger first nudge.
+        sqlx::query("UPDATE app.cli_team_dispatches SET nudge_due=0 WHERE wid=app.current_wid() AND worker_id=$1")
+            .bind(s(&net_w, "id"))
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        facts.sessions.insert(
+            net_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        // Second turn ends silently with no error after nudge -> must retain `network`, NOT `no_report`!
+        let t2 = t1 + 20_000;
+        let end_ev = json!({"turn": 2, "endedAt": t2, "reason": "end"});
+        assert!(tx.cli_accept_end(net_key, &end_ev).await.unwrap());
+        tx.team_turn(&cipher, net_key, &end_ev).await.unwrap();
+        sqlx::query("UPDATE app.cli_team_dispatches SET nudge_due=0 WHERE wid=app.current_wid() AND worker_id=$1")
+            .bind(s(&net_w, "id"))
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        facts.sessions.get_mut(net_key).unwrap()["turn"] = 2.into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        let net_final = tx.team_worker(&run, "pi-1").await.unwrap();
+        assert_eq!(net_final["status"], "failed");
+        assert_eq!(net_final["stop_json"]["kind"], "network");
+        assert_eq!(net_final["stop_json"]["text"], "网络连接中断");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// Case 2: Mid-turn quota error followed by normal end (`reason: "end"`) -> still quota.
+// ============================================================================
+#[tokio::test]
+async fn case_02_mid_turn_quota_error_then_normal_end_still_quota() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[12; 32]).unwrap();
+        let facts = base_facts();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "c2-s1",
+                    "start",
+                    json!({"agent": "agy", "title": "任务A", "body": "写代码", "review": "codex"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let key_a = "dev:agy:mid1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": key_a, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, key_a, "agy", "mid1", "idle").await;
+
+        // Variant A: device reports reason=="end" carrying mid-turn quota error.
+        let now = tx.team_time().await.unwrap();
+        let ev_a = json!({
+            "turn": 1,
+            "endedAt": now,
+            "reason": "end",
+            "error": "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 1h30m0s."
+        });
+        assert!(tx.cli_accept_end(key_a, &ev_a).await.unwrap());
+        tx.team_turn(&cipher, key_a, &ev_a).await.unwrap();
+        let wa = tx.team_worker(&run, "agy-1").await.unwrap();
+        assert_eq!(wa["status"], "failed");
+        assert_eq!(wa["stop_json"]["kind"], "quota");
+        assert!(wa["stop_json"]["resetsAt"].is_i64());
+        assert_eq!(tx.team_gate(s(&wa, "id")).await.unwrap()["phase"], "needs_decision");
+
+        // Variant B: attention row captured turn_error while event has reason=="end" without error field.
+        tx.team_call(
+            &lead_call(
+                "c2-s2",
+                "start",
+                json!({"agent": "agy", "title": "任务B", "body": "写测试"}),
+            ),
+            &facts,
+            &cipher,
+        )
+        .await
+        .unwrap();
+        let key_b = "dev:agy:mid2";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": key_b, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, key_b, "agy", "mid2", "idle").await;
+        let end_b = now + 5_000;
+        sqlx::query(
+            "INSERT INTO app.cli_session_attention(wid,session_key,workspace_id,owner_user_id,phase,phase_since,turn_ended_at,turn_device_ended_at,turn_reason,turn_error)
+             VALUES(app.current_wid(),$1,'personal','local-owner','error',$2,$2,$2,'end','Individual quota reached. Resets in 45m0s.')",
+        )
+        .bind(key_b)
+        .bind(end_b)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        let before_b = tx.team_time().await.unwrap();
+        let ev_b = json!({"turn": 1, "endedAt": end_b, "reason": "end"});
+        assert!(tx.cli_accept_end(key_b, &ev_b).await.unwrap());
+        tx.team_turn(&cipher, key_b, &ev_b).await.unwrap();
+        let after_b = tx.team_time().await.unwrap();
+        let wb = tx.team_worker(&run, "agy-2").await.unwrap();
+        assert_eq!(wb["status"], "failed");
+        assert_eq!(wb["stop_json"]["kind"], "quota");
+        let resets_b = wb["stop_json"]["resetsAt"].as_i64().unwrap();
+        assert!(
+            resets_b >= before_b + 45 * 60_000 && resets_b <= after_b + 45 * 60_000,
+            "resetsAt {resets_b} not within [{}, {}]",
+            before_b + 45 * 60_000,
+            after_b + 45 * 60_000
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// Case 3: Old session running -> stop first, NEVER launch before stop confirmation;
+// after confirmation launches exactly once. Offline device -> never launches,
+// fails after 5 min and allows retry. Core restart resumes cleanly.
+// ============================================================================
+#[tokio::test]
+async fn case_03_stop_before_launch_offline_timeout_retry_and_core_restart() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[13; 32]).unwrap();
+        let mut facts = base_facts();
+
+        // --- Part A: Running old session must confirm stopped before launch, then launch once ---
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "c3-start",
+                    "start",
+                    json!({"agent": "agy", "title": "主实现", "body": "实现核心逻辑"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let old_key = "dev:agy:run1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "turn": 1}),
+        );
+
+        let handed = tx
+            .team_call(
+                &lead_call(
+                    "c3-ho-1",
+                    "handoff",
+                    json!({"worker": "agy-1", "to": "codex", "note": "接手继续"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+        assert_eq!(handed["data"]["worker"], "codex-1");
+
+        // Sweep while still running -> must NOT launch codex-1!
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        let new_w = tx.team_worker(&run, "codex-1").await.unwrap();
+        assert!(tx.team_task(s(&new_w, "id")).await.unwrap().is_null());
+
+        // Even if snapshot says stopped WITHOUT stop receipt -> still must NOT launch!
+        facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(tx.team_task(s(&new_w, "id")).await.unwrap().is_null());
+
+        // Now settle the staged stop effect (must have force=true!).
+        let stop_job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(stop_job.operation["op"], "stop");
+        assert_eq!(stop_job.operation["force"], true);
+        assert_eq!(stop_job.operation["handoffId"], "c3-ho-1");
+        tx.team_settle(&cipher, stop_job, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
+
+        // If snapshot says still running (or unsynced / session missing), STILL must NOT launch!
+        facts.sessions.get_mut(old_key).unwrap()["state"] = "running".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(tx.team_task(s(&new_w, "id")).await.unwrap().is_null());
+
+        facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        facts.synced = false;
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(tx.team_task(s(&new_w, "id")).await.unwrap().is_null());
+        facts.synced = true;
+
+        // --- Part C: Simulate Core restart right after stop confirmation ---
+        tx.commit().await.unwrap();
+        assert!(store.release().await.unwrap());
+        let store_restarted = db.fresh_store().await;
+        let fence2 = ctx.claim(&store_restarted, &call()).await.unwrap();
+        let mut tx = store_restarted.write(&ctx, &fence2).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        tx.recover_effects().await.unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        // Sweep a second time before start settles: must STILL launch only ONCE!
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let launches: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.cli_team_dispatches WHERE wid=app.current_wid() AND worker_id=$1",
+        )
+        .bind(s(&new_w, "id"))
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(launches, 1, "must launch replacement exactly once");
+
+        let ops = claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": "dev:codex:new1", "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        assert_eq!(ops.iter().filter(|o| o["op"] == "start").count(), 1);
+        let ho_status: String = sqlx::query_scalar(
+            "SELECT status FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='c3-ho-1'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(ho_status, "done");
+
+        // --- Part B: Device offline -> never launches -> 5 min timeout fails & allows retry ---
+        let mut offline_facts = base_facts();
+        offline_facts.devices[0]["online"] = false.into();
+        let ho_off = tx
+            .team_call(
+                &lead_call(
+                    "c3-ho-offline",
+                    "handoff",
+                    json!({"worker": "codex-1", "to": "claude"}),
+                ),
+                &offline_facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho_off["ok"], true);
+        let claude_w = tx.team_worker(&run, "claude-1").await.unwrap();
+        // Sweep while offline (< 5 min): does not launch, stays stopping.
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &offline_facts).await.unwrap();
+        assert!(tx.team_task(s(&claude_w, "id")).await.unwrap().is_null());
+
+        // Simulate 5 minutes elapsed while still offline -> fails cleanly and allows retry.
+        let past = tx.team_time().await.unwrap() - 301_000;
+        sqlx::query(
+            "UPDATE app.cli_team_handoffs SET created_at=$1 WHERE wid=app.current_wid() AND request_id='c3-ho-offline'",
+        )
+        .bind(past)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &offline_facts).await.unwrap();
+
+        let (st, fail_msg): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, failure FROM app.cli_team_handoffs WHERE wid=app.current_wid() AND request_id='c3-ho-offline'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!(st, "failed");
+        assert!(fail_msg.unwrap_or_default().contains("离线"));
+        assert_eq!(tx.team_worker(&run, "claude-1").await.unwrap()["status"], "stopped");
+        assert!(tx.team_worker(&run, "codex-1").await.unwrap()["review_replaced_by"].is_null());
+
+        // Now device returns online -> retry with new request_id succeeds!
+        let mut online_facts = base_facts();
+        online_facts.sessions.insert(
+            "dev:codex:new1".into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        let retry_res = tx
+            .team_call(
+                &lead_call(
+                    "c3-ho-retry",
+                    "handoff",
+                    json!({"worker": "codex-1", "to": "claude"}),
+                ),
+                &online_facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retry_res["ok"], true);
+        assert_eq!(retry_res["data"]["worker"], "claude-2");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// Case 4: Two review gates in same run -> handoff one leaves the other untouched.
+// ============================================================================
+#[tokio::test]
+async fn case_04_two_review_gates_handoff_one_leaves_other_untouched() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[14; 32]).unwrap();
+        let mut facts = base_facts();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let r1 = tx
+            .team_call(
+                &lead_call(
+                    "c4-a",
+                    "start",
+                    json!({"agent": "agy", "title": "模块A", "body": "实现A", "review": "pi"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&r1["data"], "runId").to_owned();
+        tx.team_call(
+            &lead_call(
+                "c4-b",
+                "start",
+                json!({"agent": "agy", "title": "模块B", "body": "实现B", "review": "pi"}),
+            ),
+            &facts,
+            &cipher,
+        )
+        .await
+        .unwrap();
+        let mut seq = 0;
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                seq += 1;
+                json!({"ok": true, "sessionKey": format!("dev:agy:s{seq}"), "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+
+        let imp_a = tx.team_worker(&run, "agy-1").await.unwrap();
+        let imp_b = tx.team_worker(&run, "agy-2").await.unwrap();
+        let gate_b_before = tx.team_gate(s(&imp_b, "id")).await.unwrap();
+        facts.sessions.insert(
+            s(&imp_a, "session_key").into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+
+        let handed = tx
+            .team_call(
+                &lead_call("c4-ho", "handoff", json!({"worker": "agy-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+        let new_a = tx.team_worker(&run, "codex-1").await.unwrap();
+        let gate_a_after = tx.team_gate(s(&new_a, "id")).await.unwrap();
+        let gate_b_after = tx.team_gate(s(&imp_b, "id")).await.unwrap();
+
+        assert_eq!(gate_a_after["implementer"], new_a["id"]);
+        assert_eq!(
+            gate_b_after, gate_b_before,
+            "second review gate must remain completely untouched"
+        );
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// Case 5: Implementer handoff -> new worker nex report accepted -> review
+// continues original round -> passes -> --after downstream launches.
+// ============================================================================
+#[tokio::test]
+async fn case_05_implementer_handoff_report_review_pass_releases_after() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[15; 32]).unwrap();
+        let mut facts = base_facts();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let r1 = tx
+            .team_call(
+                &lead_call(
+                    "c5-imp",
+                    "start",
+                    json!({
+                        "agent": "agy",
+                        "title": "核心实现",
+                        "body": "原实现任务全文",
+                        "review": "pi",
+                        "reviewRounds": 3
+                    }),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&r1["data"], "runId").to_owned();
+        // Queue downstream task depending on agy-1.
+        tx.team_call(
+            &lead_call(
+                "c5-down",
+                "start",
+                json!({
+                    "agent": "claude",
+                    "title": "下游集成",
+                    "body": "等核心通过后运行",
+                    "after": ["agy-1"],
+                    "in": "agy-1"
+                }),
+            ),
+            &facts,
+            &cipher,
+        )
+        .await
+        .unwrap();
+        let old_key = "dev:agy:imp1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo", "baseRef": "base001"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        // Simulate Round 1 review failed -> gate is in fixing round 1, then agy-1 hits quota.
+        let old_imp = tx.team_worker(&run, "agy-1").await.unwrap();
+        let rev = tx.team_worker(&run, "pi-1").await.unwrap();
+        sqlx::query(
+            "UPDATE app.cli_team_reviews SET phase='fixing',action=NULL,round=1 WHERE wid=app.current_wid() AND implementer=$1",
+        )
+        .bind(s(&old_imp, "id"))
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        // Insert reviewer's fail result so unresolved findings carry over.
+        let rev_task_id = id();
+        let rev_res = cipher
+            .encrypt_json(&json!({
+                "outcome": "succeeded",
+                "verdict": "fail",
+                "brief": "发现 1 个 P1 问题",
+                "findings": [{"file": "src/api.rs", "line": 42, "severity": "p1", "issue": "缺少鉴权校验"}]
+            }))
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_tasks(wid,id,run_id,worker_id,role,title,spec,launch_json,status,result,rounds,created_at,updated_at)
+             VALUES(app.current_wid(),$1,$2,$3,'审查','审查','enc','{}','succeeded',$4,1,1,1)",
+        )
+        .bind(&rev_task_id)
+        .bind(&run)
+        .bind(s(&rev, "id"))
+        .bind(&rev_res)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+
+        seed_session_row(&mut tx, old_key, "agy", "imp1", "idle").await;
+        let now = tx.team_time().await.unwrap();
+        let q_ev = json!({"turn": 1, "endedAt": now, "reason": "error", "error": "Individual quota reached. Resets in 2h0m0s."});
+        assert!(tx.cli_accept_end(old_key, &q_ev).await.unwrap());
+        tx.team_turn(&cipher, old_key, &q_ev).await.unwrap();
+        assert_eq!(
+            tx.team_gate(s(&old_imp, "id")).await.unwrap()["phase"],
+            "needs_decision"
+        );
+
+        // Handoff implementer agy-1 -> codex-1.
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        let handed = tx
+            .team_call(
+                &lead_call(
+                    "c5-ho",
+                    "handoff",
+                    json!({"worker": "agy-1", "to": "codex", "note": "修完 P1 直接汇报"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["data"]["worker"], "codex-1");
+
+        // Settle stop effect, confirm stopped, sweep -> team_advance launches codex-1 ONCE.
+        claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
+        facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let new_imp_key = "dev:codex:imp2";
+        let ops = claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": new_imp_key, "cwd": "/repo", "baseRef": "newer999"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        assert_eq!(ops.iter().filter(|o| o["op"] == "start").count(), 1);
+
+        let new_imp = tx.team_worker(&run, "codex-1").await.unwrap();
+        assert_eq!(new_imp["base_ref"], "base001", "base_ref must be preserved from old worker");
+        let gate = tx.team_gate(s(&new_imp, "id")).await.unwrap();
+        assert_eq!(gate["phase"], "fixing");
+        assert_eq!(gate["round"], 1);
+        assert_eq!(gate["max_rounds"], 3);
+        assert!(gate["action"].is_null());
+
+        // New implementer runs `nex task` and then `nex report`.
+        facts.sessions.insert(
+            new_imp_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "cwd": "/repo"}),
+        );
+        let task_res = tx
+            .team_call(
+                &worker_call("codex:imp2", "c5-task", "task", json!({})),
+                &worker_facts(&facts, "codex:imp2"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(task_res["ok"], true);
+        let assign_id = s(&task_res["data"], "assignmentId").to_owned();
+        assert!(!assign_id.is_empty());
+        assert!(s(&task_res, "text").contains("src/api.rs:42"));
+
+        let rep = tx
+            .team_call(
+                &worker_call(
+                    "codex:imp2",
+                    "c5-rep",
+                    "report",
+                    json!({"outcome": "succeeded", "assignmentId": assign_id, "brief": "已补全鉴权校验", "body": "已修复 src/api.rs:42"}),
+                ),
+                &worker_facts(&facts, "codex:imp2"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rep["ok"], true, "replacement implementer report must be accepted: {rep}");
+
+        // Gate moves to reviewing Round 2.
+        let gate = tx.team_gate(s(&new_imp, "id")).await.unwrap();
+        assert_eq!(gate["phase"], "reviewing");
+        assert_eq!(gate["round"], 2);
+        assert_eq!(gate["action"], "review");
+
+        // Provide git probe for codex-1 -> team_advance launches reviewer pi-1 for Round 2.
+        facts.sessions.get_mut(new_imp_key).unwrap()["state"] = "idle".into();
+        let token = json!({
+            "key": new_imp_key, "cwd": "/repo", "base": "base001", "runId": &run,
+            "reviewer": gate["reviewer"], "phase": gate["phase"], "action": gate["action"],
+            "round": gate["round"], "inputs": gate["implementer_inputs"],
+            "decision": gate["decision_id"], "updated": gate["updated_at"]
+        });
+        facts.probes.insert(
+            s(&new_imp, "id").into(),
+            json!({"token": token, "version": {"cwd": "/repo", "base": "base001", "head": "h2", "fingerprint": "fp2"}, "strong": true}),
+        );
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let rev_key = "dev:pi:rev1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": rev_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        facts.sessions.insert(
+            rev_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "cwd": "/repo"}),
+        );
+        let rev_task = tx
+            .team_call(
+                &worker_call("pi:rev1", "c5-rev-task", "task", json!({})),
+                &worker_facts(&facts, "pi:rev1"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let rev_assign = s(&rev_task["data"], "assignmentId").to_owned();
+        let rev_pass = tx
+            .team_call(
+                &worker_call(
+                    "pi:rev1",
+                    "c5-rev-pass",
+                    "report",
+                    json!({"outcome": "succeeded", "verdict": "pass", "assignmentId": rev_assign, "brief": "第 2 轮通过", "body": "审查通过"}),
+                ),
+                &worker_facts(&facts, "pi:rev1"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev_pass["ok"], true, "reviewer pass failed: {rev_pass}");
+        assert_eq!(tx.team_gate(s(&new_imp, "id")).await.unwrap()["phase"], "accepted");
+
+        // Next sweep must automatically launch the `--after` downstream worker (claude-1)!
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        let down = tx.team_worker(&run, "claude-1").await.unwrap();
+        let down_task = tx.team_task(s(&down, "id")).await.unwrap();
+        assert_eq!(parse(&down_task, "after_json"), json!(["codex-1"]));
+        assert_eq!(parse(&down_task, "launch_json")["inTarget"], "codex-1");
+        assert_eq!(down_task["status"], "running", "downstream --after task must launch after acceptance");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// Case 6: Reviewer handoff -> re-reviews current version (phase=reviewing) -> passes.
+// ============================================================================
+#[tokio::test]
+async fn case_06_reviewer_handoff_rereviews_current_version_and_passes() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[16; 32]).unwrap();
+        let mut facts = base_facts();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let r1 = tx
+            .team_call(
+                &lead_call(
+                    "c6-start",
+                    "start",
+                    json!({"agent": "agy", "title": "实现支付", "body": "实现支付接口", "review": "pi", "reviewRounds": 3}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&r1["data"], "runId").to_owned();
+        let imp_key = "dev:agy:imp1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": imp_key, "cwd": "/repo", "baseRef": "b001"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        let imp = tx.team_worker(&run, "agy-1").await.unwrap();
+        // Implementer completes Round 1 -> moves gate to reviewing round 1.
+        sqlx::query("UPDATE app.cli_team_reviews SET action=NULL WHERE wid=app.current_wid() AND implementer=$1")
+            .bind(s(&imp, "id"))
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let imp_task = tx.team_task(s(&imp, "id")).await.unwrap();
+        tx.team_call(
+            &worker_call(
+                "agy:imp1",
+                "c6-imp-rep",
+                "report",
+                json!({"outcome": "succeeded", "assignmentId": imp_task["assignment_id"], "brief": "完成", "body": "实现完成"}),
+            ),
+            &worker_facts(&facts, "agy:imp1"),
+            &cipher,
+        )
+        .await
+        .unwrap();
+
+        // Launch initial reviewer pi-1.
+        facts.sessions.insert(
+            imp_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "cwd": "/repo"}),
+        );
+        let gate = tx.team_gate(s(&imp, "id")).await.unwrap();
+        assert_eq!(gate["phase"], "reviewing");
+        assert_eq!(gate["round"], 1);
+        let token = json!({
+            "key": imp_key, "cwd": "/repo", "base": "b001", "runId": &run,
+            "reviewer": gate["reviewer"], "phase": gate["phase"], "action": gate["action"],
+            "round": gate["round"], "inputs": gate["implementer_inputs"],
+            "decision": gate["decision_id"], "updated": gate["updated_at"]
+        });
+        facts.probes.insert(
+            s(&imp, "id").into(),
+            json!({"token": token, "version": {"cwd": "/repo", "base": "b001", "head": "h1", "fingerprint": "fp1"}, "strong": true}),
+        );
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        let old_rev_key = "dev:pi:rev1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_rev_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+
+        // Reviewer pi-1 hits quota -> gate moves to needs_decision (round still 1).
+        seed_session_row(&mut tx, old_rev_key, "pi", "rev1", "idle").await;
+        let now = tx.team_time().await.unwrap();
+        let ev = json!({"turn": 1, "endedAt": now, "reason": "error", "error": "quota exceeded, resets in 1h"});
+        assert!(tx.cli_accept_end(old_rev_key, &ev).await.unwrap());
+        tx.team_turn(&cipher, old_rev_key, &ev).await.unwrap();
+        assert_eq!(tx.team_gate(s(&imp, "id")).await.unwrap()["phase"], "needs_decision");
+
+        // Handoff reviewer pi-1 -> codex-1.
+        facts.sessions.insert(
+            old_rev_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        let handed = tx
+            .team_call(
+                &lead_call("c6-ho-rev", "handoff", json!({"worker": "pi-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["data"]["worker"], "codex-1");
+
+        // Confirm old reviewer stopped -> sweep puts gate into phase=reviewing, action=review (round still 1).
+        claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
+        facts.sessions.get_mut(old_rev_key).unwrap()["state"] = "stopped".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let gate_ready = tx.team_gate(s(&imp, "id")).await.unwrap();
+        assert_eq!(gate_ready["phase"], "reviewing");
+        assert_eq!(gate_ready["round"], 1, "reviewer handoff must keep current round");
+        assert_eq!(gate_ready["action"], "review");
+
+        // Refresh git probe for implementer -> sweep launches replacement reviewer codex-1 ONCE.
+        let token2 = json!({
+            "key": imp_key, "cwd": "/repo", "base": "b001", "runId": &run,
+            "reviewer": gate_ready["reviewer"], "phase": gate_ready["phase"], "action": gate_ready["action"],
+            "round": gate_ready["round"], "inputs": gate_ready["implementer_inputs"],
+            "decision": gate_ready["decision_id"], "updated": gate_ready["updated_at"]
+        });
+        facts.probes.insert(
+            s(&imp, "id").into(),
+            json!({"token": token2, "version": {"cwd": "/repo", "base": "b001", "head": "h1", "fingerprint": "fp1"}, "strong": true}),
+        );
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let new_rev_key = "dev:codex:rev2";
+        let ops = claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": new_rev_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        assert_eq!(ops.iter().filter(|o| o["op"] == "start").count(), 1);
+
+        // Replacement reviewer keeps role "审查" and passes current version!
+        let new_rev = tx.team_worker(&run, "codex-1").await.unwrap();
+        assert_eq!(new_rev["role"], "审查");
+        facts.sessions.insert(
+            new_rev_key.into(),
+            json!({"online": true, "synced": true, "state": "running", "cwd": "/repo"}),
+        );
+        let t = tx
+            .team_call(
+                &worker_call("codex:rev2", "c6-task", "task", json!({})),
+                &worker_facts(&facts, "codex:rev2"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let pass = tx
+            .team_call(
+                &worker_call(
+                    "codex:rev2",
+                    "c6-pass",
+                    "report",
+                    json!({"outcome": "succeeded", "verdict": "pass", "assignmentId": t["data"]["assignmentId"], "brief": "通过", "body": "审核通过"}),
+                ),
+                &worker_facts(&facts, "codex:rev2"),
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pass["ok"], true, "replacement reviewer pass failed: {pass}");
+        assert_eq!(tx.team_gate(s(&imp, "id")).await.unwrap()["phase"], "accepted");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// Case 7: Collaboration at maxWorkers (full) AND paused -> handoff succeeds.
+// ============================================================================
+#[tokio::test]
+async fn case_07_handoff_succeeds_at_max_workers_and_when_paused() {
+    async fn scenario(db: Database) {
+        let dev_ctx = context(db.wid).await;
+        let owner_ctx = test_context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let fence = dev_ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &dev_ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[17; 32]).unwrap();
+        let mut facts = base_facts();
+
+        // Set maxWorkers = 2, fill both seats (1 implementer + 1 reviewer).
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_team_settings(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,$1,1)",
+        )
+        .bind(json!({"maxWorkers": 2, "enabledEngines": ["agy", "codex", "claude", "pi"]}).to_string())
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        let r1 = tx
+            .team_call(
+                &lead_call(
+                    "c7-start",
+                    "start",
+                    json!({"agent": "agy", "title": "满员任务", "body": "任务内容", "review": "pi"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&r1["data"], "runId").to_owned();
+        let old_key = "dev:agy:full1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        // Verify run is genuinely full (adding a 3rd worker fails with limit error).
+        let full_err = tx
+            .team_call(
+                &lead_call("c7-extra", "start", json!({"agent": "claude", "title": "额外", "body": "超限"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_err["ok"], false);
+        tx.commit().await.unwrap();
+
+        // Pause the run via owner control.
+        let mut tx = store.write(&owner_ctx, &fence).await.unwrap();
+        tx.team_control(&cipher, &facts, &run, "", "pause", &json!({}))
+            .await
+            .unwrap();
+        // Now handoff while BOTH at maxWorkers (2/2) AND paused!
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        let res = tx
+            .team_control(
+                &cipher,
+                &facts,
+                &run,
+                "agy-1",
+                "handoff",
+                &json!({"requestId": "c7-ho", "engine": "codex"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["worker"], "codex-1");
+        // Stop settles even while paused.
+        claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
+        facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        // Resume run -> replacement launches cleanly once.
+        tx.team_control(&cipher, &facts, &run, "", "resume", &json!({}))
+            .await
+            .unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        let ops = claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": "dev:codex:c7", "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        assert_eq!(ops.iter().filter(|o| o["op"] == "start").count(), 1);
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// Case 8: Same requestId replay returns identical worker; two distinct requests
+// only one succeeds; old worker late report/ask/note rejected (stale_assignment).
+// ============================================================================
+#[tokio::test]
+async fn case_08_idempotency_single_winner_and_stale_worker_rejected() {
+    async fn scenario(db: Database) {
+        let dev_ctx = context(db.wid).await;
+        let owner_ctx = test_context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let fence = dev_ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &dev_ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[18; 32]).unwrap();
+        let mut facts = base_facts();
+
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        let r1 = tx
+            .team_call(
+                &lead_call("c8-start", "start", json!({"agent": "agy", "title": "幂等测试", "body": "任务"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&r1["data"], "runId").to_owned();
+        let old_key = "dev:agy:old8";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        tx.commit().await.unwrap();
+
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        let mut tx = store.write(&owner_ctx, &fence).await.unwrap();
+        let first = tx
+            .team_control(
+                &cipher,
+                &facts,
+                &run,
+                "agy-1",
+                "handoff",
+                &json!({"requestId": "same-req", "engine": "codex"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first["worker"], "codex-1");
+
+        // Replay with identical requestId -> returns exact same worker!
+        let replay = tx
+            .team_control(
+                &cipher,
+                &facts,
+                &run,
+                "agy-1",
+                "handoff",
+                &json!({"requestId": "same-req", "engine": "codex"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay["worker"], "codex-1");
+
+        // Second distinct requestId -> fails with 409 Conflict!
+        let err = tx
+            .team_control(
+                &cipher,
+                &facts,
+                &run,
+                "agy-1",
+                "handoff",
+                &json!({"requestId": "other-req", "engine": "claude"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Cli { code: CliErrorCode::Conflict, .. }));
+        tx.commit().await.unwrap();
+
+        // Late report / ask / note / escalate from old worker -> ALL rejected with stale_assignment!
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        let old_f = worker_facts(&facts, "agy:old8");
+        for (cid, cmd, args) in [
+            ("c8-late-rep", "report", json!({"outcome": "succeeded", "brief": "迟到", "body": "迟到汇报"})),
+            ("c8-late-ask", "ask", json!({"text": "迟到提问"})),
+            ("c8-late-note", "note", json!({"text": "迟到备注"})),
+            ("c8-late-esc", "escalate", json!({"text": "迟到升级"})),
+        ] {
+            let res = tx
+                .team_call(&worker_call("agy:old8", cid, cmd, args), &old_f, &cipher)
+                .await
+                .unwrap();
+            assert_eq!(res["ok"], false, "{cmd} must be rejected");
+            assert_eq!(res["data"]["code"], "stale_assignment", "{cmd} must return stale_assignment: {res}");
+        }
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// Case 9: Real CLI args (to/account/requestId on TeamCall), GET brief matches
+// actual sent brief identically (with path+status git list), suggestions filter
+// quota/enabled/installed with old engine last, 2nd handoff does not nest,
+// 409/400 error codes, nex guide includes nex handoff.
+// ============================================================================
+#[tokio::test]
+async fn case_09_cli_args_get_matches_sent_suggestions_and_no_second_handoff_nesting() {
+    async fn scenario(db: Database) {
+        let dev_ctx = context(db.wid).await;
+        let owner_ctx = test_context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let fence = dev_ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &dev_ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[19; 32]).unwrap();
+        let now_future = 4_000_000_000_000_i64;
+        let mut facts = base_facts();
+        facts.devices[0]["accountApi"] = true.into();
+        facts.devices[0]["engines"] = json!(["agy", "codex", "claude"]);
+        facts.devices[0]["accounts"] = json!([
+            {"id": "acct-codex-ok", "engine": "codex", "name": "工作账号", "isDefault": true, "team": true, "status": "ok", "weekly": [{"usedPercent": 20, "resetsAt": now_future}]},
+            {"id": "acct-claude-full", "engine": "claude", "name": "满额账号", "isDefault": true, "team": true, "status": "ok", "weekly": [{"usedPercent": 100, "resetsAt": now_future}]},
+            {"id": "acct-agy-ok", "engine": "agy", "name": "备用AGY", "isDefault": false, "team": true, "status": "ok", "weekly": [{"usedPercent": 10, "resetsAt": now_future}]}
+        ]);
+
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        tx.lock_workflow().await.unwrap();
+        // Enable agy, codex, claude (pi disabled + uninstalled).
+        sqlx::query("INSERT INTO app.cli_team_settings(wid,id,settings_json,updated_at) VALUES(app.current_wid(),1,$1,1)")
+            .bind(json!({"enabledEngines": ["agy", "codex", "claude"], "maxWorkers": 5}).to_string())
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let r1 = tx
+            .team_call(
+                &lead_call(
+                    "c9-start",
+                    "start",
+                    json!({
+                        "agent": "agy",
+                        "account": "备用AGY",
+                        "title": "重构鉴权",
+                        "body": "原始唯一任务正文：重构 JWT 校验",
+                        "permissions": "readonly"
+                    }),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&r1["data"], "runId").to_owned();
+        let key1 = "dev:agy:c9w1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": key1, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        facts.sessions.insert(
+            key1.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        // Lead sends follow-up supplement & worker posts progress note.
+        tx.team_call(
+            &lead_call("c9-send", "send", json!({"worker": "agy-1", "text": "主控补充：兼容旧 token"})),
+            &facts,
+            &cipher,
+        )
+        .await
+        .unwrap();
+        tx.team_call(
+            &worker_call("agy:c9w1", "c9-note", "note", json!({"text": "已完成解析器，差单测"})),
+            &worker_facts(&facts, "agy:c9w1"),
+            &cipher,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        // Attach git probe with path + status (same format returned by DeviceGit + git.rs).
+        let w1 = store.read(&owner_ctx).await.unwrap().team_worker(&run, "agy-1").await.unwrap();
+        let w1_id = s(&w1, "id").to_owned();
+        facts.probes.insert(
+            format!("handoff:{w1_id}"),
+            json!({
+                "source": "worktree",
+                "fileCount": 2,
+                "files": ["src/jwt.rs", "tests/jwt.rs"],
+                "fileStatuses": [
+                    {"status": "M", "path": "src/jwt.rs"},
+                    {"status": "??", "path": "tests/jwt.rs"}
+                ]
+            }),
+        );
+
+        // GET preview: verify suggestions & brief structure.
+        let preview = store
+            .read(&owner_ctx)
+            .await
+            .unwrap()
+            .team_handoff_brief(&cipher, &facts, &run, "agy-1")
+            .await
+            .unwrap();
+        assert_eq!(preview["files"], 2);
+        let brief = s(&preview, "brief").to_owned();
+        let pos_orig = brief.find("原始唯一任务正文：重构 JWT 校验").unwrap();
+        let pos_lead = brief.find("主控补充：兼容旧 token").unwrap();
+        let pos_prog = brief.find("已完成解析器，差单测").unwrap();
+        let pos_git = brief.find("- M src/jwt.rs\n- ?? tests/jwt.rs").unwrap();
+        let pos_end = brief.find("同一目录接着做，先运行 nex task。").unwrap();
+        assert!(pos_orig < pos_lead && pos_lead < pos_prog && pos_prog < pos_git && pos_git < pos_end);
+
+        let suggestions = preview["suggestions"].as_array().unwrap();
+        // claude is quota-exhausted (100%) so excluded; pi is disabled/uninstalled; agy (old engine) is LAST!
+        assert_eq!(suggestions.len(), 2, "suggestions: {suggestions:?}");
+        assert_eq!(suggestions[0]["engine"], "codex");
+        assert_eq!(suggestions[0]["accountId"], "acct-codex-ok");
+        assert_eq!(suggestions[0]["accountName"], "工作账号");
+        assert_eq!(suggestions[1]["engine"], "agy");
+        assert_eq!(suggestions[1]["accountId"], "acct-agy-ok");
+        assert_eq!(suggestions[1]["accountName"], "备用AGY");
+
+        // HTTP 400 checks: quota-exhausted engine, disabled engine, permission escalation.
+        let mut tx = store.write(&owner_ctx, &fence).await.unwrap();
+        let err_quota = tx
+            .team_control(&cipher, &facts, &run, "agy-1", "handoff", &json!({"requestId": "bad-q", "engine": "claude"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_quota, CoreError::Cli { code: CliErrorCode::Invalid, .. }));
+        let err_dis = tx
+            .team_control(&cipher, &facts, &run, "agy-1", "handoff", &json!({"requestId": "bad-d", "engine": "pi"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_dis, CoreError::Cli { code: CliErrorCode::Invalid, .. }));
+        let err_perm = tx
+            .team_control(&cipher, &facts, &run, "agy-1", "handoff", &json!({"requestId": "bad-p", "engine": "codex", "permissions": "full"}))
+            .await
+            .unwrap_err();
+        assert!(matches!(err_perm, CoreError::Cli { code: CliErrorCode::Invalid, .. }));
+        tx.commit().await.unwrap();
+
+        // Real CLI call shape: { worker, to, account } with request_id on TeamCall (NOT inside args!).
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        // Failure via CLI must return Ok(fail(readable)), NOT Err(CoreError)!
+        let cli_bad = tx
+            .team_call(
+                &lead_call("c9-cli-bad", "handoff", json!({"worker": "agy-1", "to": "claude"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cli_bad["ok"], false);
+        assert!(s(&cli_bad, "error").contains("额度"));
+
+        let cli_ok = tx
+            .team_call(
+                &lead_call(
+                    "c9-cli-ok",
+                    "handoff",
+                    json!({"worker": "agy-1", "to": "codex", "account": "工作账号"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cli_ok["ok"], true, "real CLI handoff failed: {cli_ok}");
+        assert_eq!(cli_ok["data"]["worker"], "codex-1");
+
+        // Confirm stop & launch -> verify sent brief == GET preview brief byte-for-byte!
+        claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
+        facts.sessions.get_mut(key1).unwrap()["state"] = "stopped".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let w2 = tx.team_worker(&run, "codex-1").await.unwrap();
+        assert_eq!(w2["permissions"], "readonly", "permission must not escalate");
+        let w2_task = tx.team_task(s(&w2, "id")).await.unwrap();
+        let sent_brief = cipher.decrypt(s(&w2_task, "spec")).unwrap().to_string();
+        assert_eq!(sent_brief, brief, "GET brief and actually sent brief must match byte-for-byte");
+
+        let key2 = "dev:codex:c9w2";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": key2, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        facts.sessions.insert(
+            key2.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+
+        // 2nd handoff: codex-1 -> agy-2. Must NOT nest previous handoff template!
+        let ho2 = tx
+            .team_call(
+                &lead_call(
+                    "c9-ho-2",
+                    "handoff",
+                    json!({"worker": "codex-1", "to": "agy", "account": "备用AGY", "note": "二次交接补充"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho2["data"]["worker"], "agy-2");
+        claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
+        facts.sessions.get_mut(key2).unwrap()["state"] = "stopped".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+
+        let w3 = tx.team_worker(&run, "agy-2").await.unwrap();
+        let w3_task = tx.team_task(s(&w3, "id")).await.unwrap();
+        let brief2 = cipher.decrypt(s(&w3_task, "spec")).unwrap().to_string();
+        assert_eq!(
+            brief2.matches("## 原任务全文").count(),
+            1,
+            "2nd handoff must not nest template: {brief2}"
+        );
+        assert!(brief2.contains("原始唯一任务正文：重构 JWT 校验"));
+        assert!(brief2.contains("二次交接补充"));
+
+        // Also check nex guide mentions nex handoff.
+        tx.commit().await.unwrap();
+        let guide = store
+            .read(&dev_ctx)
+            .await
+            .unwrap()
+            .team_read(
+                &lead_call("c9-guide", "guide", json!({})),
+                &facts,
+                &cipher,
+                fence.owner_boot(),
+            )
+            .await
+            .unwrap();
+        assert!(s(&guide, "text").contains("nex handoff"));
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// Case 10: Collaboration card (relay.rs) handedTo / takenFrom directions correct.
+// ============================================================================
+#[tokio::test]
+async fn case_10_collaboration_card_handed_to_and_taken_from_directions() {
+    async fn scenario(db: Database) {
+        let dev_ctx = context(db.wid).await;
+        let owner_ctx = test_context(db.wid, Principal::User("local-owner".into())).await;
+        let store = db.store().await;
+        let fence = dev_ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &dev_ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[20; 32]).unwrap();
+        let mut facts = base_facts();
+
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        let r1 = tx
+            .team_call(
+                &lead_call("c10-start", "start", json!({"agent": "agy", "title": "写接口", "body": "写接口"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&r1["data"], "runId").to_owned();
+        let _did = seed_bot_dispatch(&mut tx, &run).await;
+        let key1 = "dev:agy:c10w1";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": key1, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        facts.sessions.insert(
+            key1.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+
+        let handed = tx
+            .team_call(
+                &lead_call("c10-ho", "handoff", json!({"worker": "agy-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["data"]["worker"], "codex-1");
+        tx.commit().await.unwrap();
+
+        // Check card while codex-1 is still in `starting` ("接手中"): both must be visible with right directions!
+        let cards_pending = store
+            .read(&owner_ctx)
+            .await
+            .unwrap()
+            .team_panel(&cipher, &facts, "/api/bots/collaborations", &json!({}))
+            .await
+            .unwrap();
+        let members = cards_pending["collaborations"][0]["members"]
+            .as_array()
+            .unwrap();
+        let old_m = members.iter().find(|m| m["name"] == "agy-1").unwrap();
+        let new_m = members.iter().find(|m| m["name"] == "codex-1").unwrap();
+        assert_eq!(old_m["handedTo"], "codex-1");
+        assert!(old_m["takenFrom"].is_null());
+        assert_eq!(new_m["takenFrom"], "agy-1");
+        assert!(new_m["handedTo"].is_null());
+        assert_eq!(new_m["status"], "starting");
+        assert_eq!(new_m["activity"], "接手中");
+
+        // Confirm stop and start codex-1 -> directions stay accurate after launch!
+        let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
+        claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
+        facts.sessions.get_mut(key1).unwrap()["state"] = "stopped".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": "dev:codex:c10w2", "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        tx.commit().await.unwrap();
+
+        facts.sessions.insert(
+            "dev:codex:c10w2".into(),
+            json!({"online": true, "synced": true, "state": "running", "turn": 0}),
+        );
+        let cards_live = store
+            .read(&owner_ctx)
+            .await
+            .unwrap()
+            .team_panel(&cipher, &facts, "/api/bots/collaborations", &json!({}))
+            .await
+            .unwrap();
+        let members2 = cards_live["collaborations"][0]["members"]
+            .as_array()
+            .unwrap();
+        let old_m2 = members2.iter().find(|m| m["name"] == "agy-1").unwrap();
+        let new_m2 = members2.iter().find(|m| m["name"] == "codex-1").unwrap();
+        assert_eq!(old_m2["handedTo"], "codex-1");
+        assert!(old_m2["takenFrom"].is_null());
+        assert_eq!(new_m2["takenFrom"], "agy-1");
+        assert!(new_m2["handedTo"].is_null());
+        assert_eq!(new_m2["status"], "running");
+    }
+    isolated(scenario).await;
+}

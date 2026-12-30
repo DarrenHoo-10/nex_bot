@@ -185,10 +185,10 @@ GET	/api/cli-agents/teams	W	N
 POST	/api/cli-agents/teams/{run}/cancel	W	N
 POST	/api/cli-agents/teams/{run}/pause	W	N
 POST	/api/cli-agents/teams/{run}/resume	W	N
-POST	/api/cli-agents/teams/{run}/workers/{name}/retry	W	N
-POST	/api/cli-agents/teams/{run}/workers/{name}/stop	W	N
 GET	/api/cli-agents/teams/{run}/workers/{name}/handoff	W	N
 POST	/api/cli-agents/teams/{run}/workers/{name}/handoff	W	N
+POST	/api/cli-agents/teams/{run}/workers/{name}/retry	W	N
+POST	/api/cli-agents/teams/{run}/workers/{name}/stop	W	N
 GET	/api/cli-agents/timeline	W	N
 POST	/api/cli-agents/translate	W	N
 GET	/api/cli-agents/translation-settings	W	N

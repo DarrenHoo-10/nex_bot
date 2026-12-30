@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 pub const ENGINES: [&str; 4] = ["claude", "codex", "agy", "pi"];
 pub mod action;
 pub mod shots;
+pub mod stop;
 pub mod summary;
 pub const TOPIC: &str = "cli.team";
 pub const DEFAULT_MAIL_PER_HOUR: i64 = 1_000;

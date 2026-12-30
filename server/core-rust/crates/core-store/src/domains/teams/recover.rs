@@ -115,6 +115,9 @@ impl PgWrite {
     ) -> Result<()> {
         let run = s(r, "id");
         let mut changed = self.team_revive_page(facts, r, now).await?;
+        changed |= self
+            .team_handoff_tick(cipher, facts, run, now, automate)
+            .await?;
         // Imported starts have no Rust outbox row. Only ask for the old operation;
         // never issue a second start, including for an empty or missing receipt.
         let starts = rows!(
@@ -221,7 +224,7 @@ impl PgWrite {
             }
             let tasks = rows!(
                 self,
-                "SELECT to_jsonb(t) FROM app.cli_team_tasks t JOIN app.cli_team_workers w ON (w.wid,w.id)=(t.wid,t.worker_id) WHERE t.wid=app.current_wid() AND t.run_id=$1 AND t.status IN ('waiting','ready') AND w.status='starting' AND NOT EXISTS(SELECT FROM app.cli_team_dispatches d WHERE d.wid=t.wid AND d.task_id=t.id AND d.status IN ('starting','running','unknown')) ORDER BY t.created_at,t.legacy_seq LIMIT 20",
+                "SELECT to_jsonb(t) FROM app.cli_team_tasks t JOIN app.cli_team_workers w ON (w.wid,w.id)=(t.wid,t.worker_id) WHERE t.wid=app.current_wid() AND t.run_id=$1 AND t.status IN ('waiting','ready') AND w.status='starting' AND NOT EXISTS(SELECT FROM app.cli_team_dispatches d WHERE d.wid=t.wid AND d.task_id=t.id AND d.status IN ('starting','running','unknown')) AND NOT EXISTS(SELECT FROM app.cli_team_handoffs h WHERE h.wid=w.wid AND h.new_worker_id=w.id AND h.status IN ('requested','stopping','launching')) ORDER BY t.created_at,t.legacy_seq LIMIT 20",
                 run
             );
             for t in tasks {

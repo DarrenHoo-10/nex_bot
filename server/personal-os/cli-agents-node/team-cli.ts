@@ -752,7 +752,7 @@ function usage() {
   return [
     "用法: nex <命令> [选项] [--json]",
     "可用设备:   nex devices | nex wake <设备名或ID>",
-    "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | decide | done | guide",
+    "主会话命令: devices | wake <设备> | agents [--device <设备>] | models [agent] [--account <账号名>] [--device <设备>] | start [--account <账号名>] [--device <设备>] [--cwd <目标目录>] | status | inbox | send <工人> [--steer|--queue] | reply | approve | read | stop | handoff <工人> --to <agent> | decide | done | guide",
     "跨设备派发: 先用 nex devices 查看在线/休眠电脑与设备 ID（休眠云电脑可先 nex wake <设备> 唤醒，或直接加 --device <设备名或ID> --cwd <目标目录> 按需唤醒并派发；路径须为目标电脑上的绝对路径或带引号的 ~/ 路径）。",
     "工人命令:   task | ask | report | escalate | inbox | note",
     "首次派活:   nex start <agent> --run-title <协作名> --title <工人任务> --file <任务>",
@@ -3024,7 +3024,11 @@ async function handleRequest(msg) {
     }
     const meta = params && typeof params._meta === "object" && params._meta !== null && !Array.isArray(params._meta) ? params._meta : null;
     const reply = await invokeTool(tool, params?.arguments ?? {}, meta);
-    const text = reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : (reply?.error || "命令失败");
+    const rawError = reply?.error || "命令失败";
+    const mappedError = tool.command === "handoff" && /未知命令|unknown command|not found/i.test(rawError)
+      ? "当前 Core 不支持 nex handoff，请升级 Core 后重试。"
+      : rawError;
+    const text = reply && reply.ok ? (reply.text || JSON.stringify(reply.data ?? {})) : mappedError;
     writeMessage({
       jsonrpc: "2.0",
       id,

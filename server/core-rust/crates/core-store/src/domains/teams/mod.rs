@@ -246,17 +246,12 @@ impl PgWrite {
         let cmd = call.command.as_str();
         let req = call.request().unwrap_or_else(|| call.call_id.clone());
         let track = mutating(cmd);
-        let mut resume_pending_handoff = false;
         if track && req.is_empty() {
             return Ok(unknown(&req));
         }
         if track {
             let cache = self.team_cache(&key, cmd, &req).await?;
             if !cache.is_null() {
-                let cached_result = parse(&cache, "result_json");
-                if cmd == "handoff" && cached_result["data"]["pending"] == true {
-                    resume_pending_handoff = true;
-                } else {
                 if matches!(s(&cache, "status"), "unknown" | "in_progress")
                     && let Some(res) = self.team_evidence(cipher, &key, cmd, &req).await?
                 {
@@ -271,7 +266,6 @@ impl PgWrite {
                     return Ok(res);
                 }
                 return Ok(stored(&cache, &req));
-                }
             }
         }
         self.team_revive_self(call, facts).await?;
@@ -281,18 +275,14 @@ impl PgWrite {
         };
         let now = self.team_time().await?;
         if track {
-            if resume_pending_handoff {
-                exec!(self,"UPDATE app.cli_team_call_receipts SET status='in_progress',updated_at=$4 WHERE wid=app.current_wid() AND caller_key=$1 AND command=$2 AND request_id=$3",&key,cmd,&req,now);
-            } else {
-                exec!(
-                    self,
-                    "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'in_progress',$4,$4)",
-                    &key,
-                    cmd,
-                    &req,
-                    now
-                );
-            }
+            exec!(
+                self,
+                "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'in_progress',$4,$4)",
+                &key,
+                cmd,
+                &req,
+                now
+            );
         }
         let c = Command {
             call,
@@ -336,7 +326,34 @@ impl PgWrite {
                 "send" | "reply" => self.team_lead_message(&c).await?,
                 "report" => self.team_report(&c).await?,
                 "start" => self.team_start(&c).await?,
-                "handoff" => self.team_worker_handoff(c.cipher, c.facts, &c.run, &field(c.args(), &["worker", "target"], 64), c.args(), now).await?,
+                "handoff" => {
+                    if c.run.is_null() {
+                        fail("当前没有进行中的协作")
+                    } else {
+                        let target = field(c.args(), &["worker", "target"], 64);
+                        if target.is_empty() {
+                            fail("缺少工人名称：`nex handoff <工人> --to <agent>`")
+                        } else {
+                            match self
+                                .team_worker_handoff(
+                                    c.cipher,
+                                    c.facts,
+                                    &c.run,
+                                    &target,
+                                    c.args(),
+                                    Some(&c.request),
+                                    now,
+                                )
+                                .await
+                            {
+                                Ok(v) => v,
+                                Err(CoreError::NotFound) => fail(format!("找不到工人 {target}")),
+                                Err(err @ CoreError::Cli { .. }) => fail(err.public().message),
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    }
+                }
                 "wake" => self.team_devices(&c).await?,
                 _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
             }
@@ -424,7 +441,11 @@ impl<M> PgTx<M> {
             return Err(CoreError::Conflict);
         }
         if !worker["review_replaced_by"].is_null() {
-            return Ok(Err(fail("本次审查已改派，请勿继续执行")));
+            return Ok(Err(json!({
+                "ok": false,
+                "error": "该任务已交接给其他工人，当前指派已失效，请勿继续执行",
+                "data": {"code": "stale_assignment"}
+            })));
         }
         if call.native && !worker.is_null() {
             return Ok(Err(fail("协作工人不能通过原生入口执行协作命令")));
@@ -566,6 +587,7 @@ fn legacy_cases() -> V {
     .unwrap()
 }
 mod effects;
+mod handoff;
 mod help;
 mod life;
 mod lifecycle;

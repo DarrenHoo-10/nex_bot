@@ -4,8 +4,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { MAX_SESSIONS, SUMMARY_MAX, parseCliItems } from "../../../shared/cli-agents.ts";
-import { agyRecordItems, agyUserText, deleteAgyConversation, isAgyArchived, scanAgyHistory, setAgyArchived } from "./agy-native.ts";
-import { agyOptionValues, modelsFromOutput } from "./agy.ts";
+import { agyRecordItems, agyTurnErrorSince, agyUserText, deleteAgyConversation, isAgyArchived, scanAgyHistory, setAgyArchived } from "./agy-native.ts";
+import { agyOptionValues, modelsFromOutput, safeError } from "./agy.ts";
 
 // What AGY 1.5.x records for a message sent after a model switch.
 const WRAPPED = `<USER_REQUEST>
@@ -253,5 +253,30 @@ describe("AGY model catalog parsing", () => {
       { group: "deep", name: "Deep", options: [{ value: "high", name: "High" }, { value: "xhigh", name: "XHigh" }] },
     ])).toEqual(["low", "high", "xhigh"]);
     expect(agyOptionValues([])).toEqual([]);
+  });
+
+  it("preserves quota reset window when stripping URLs and detects mid-turn transcript ERROR_MESSAGE", async () => {
+    const cleaned = safeError(new Error("RESOURCE_EXHAUSTED: Individual quota reached. Resets in 3h55m19s. See https://example.com/quota?token=secret123"));
+    expect(cleaned).toContain("RESOURCE_EXHAUSTED");
+    expect(cleaned).toContain("Resets in 3h55m19s.");
+    expect(cleaned).not.toContain("https://");
+    expect(cleaned).not.toContain("secret123");
+
+    const dir = mkdtempSync(path.join(os.tmpdir(), "agy-turn-err-"));
+    try {
+      const id = "c1290c97-1ee2-4f68-8895-b37bf277cf9e";
+      const logDir = path.join(dir, "brain", id, ".system_generated", "logs");
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(path.join(logDir, "transcript_full.jsonl"), [
+        JSON.stringify({ step_index: 1, type: "ERROR_MESSAGE", error: "old error before this turn" }),
+        JSON.stringify({ step_index: 2, type: "USER_INPUT", content: "continue" }),
+        JSON.stringify({ step_index: 3, type: "ERROR_MESSAGE", error: "RESOURCE_EXHAUSTED: Individual quota reached. Resets in 2h15m0s." }),
+        JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", content: "" }),
+      ].join("\n") + "\n");
+      expect(await agyTurnErrorSince(dir, id, 2)).toBe("RESOURCE_EXHAUSTED: Individual quota reached. Resets in 2h15m0s.");
+      expect(await agyTurnErrorSince(dir, id, 3)).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

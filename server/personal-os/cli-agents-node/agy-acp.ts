@@ -360,7 +360,12 @@ export class AgyAcp {
     if (!pending) return;
     if (message.error) {
       const error = agyRecord(message.error);
-      pending.reject(new AgyAcpError(typeof error.code === "number" ? error.code : undefined, agyString(error.message) || "Antigravity CLI 请求失败"));
+      const base = agyString(error.message);
+      const dataText = typeof error.data === "string"
+        ? error.data
+        : agyString(agyRecord(error.data).message) || agyString(agyRecord(error.data).details) || agyString(agyRecord(error.data).error);
+      const detail = dataText && !base.includes(dataText) ? (base ? `${base}: ${dataText}` : dataText) : base;
+      pending.reject(new AgyAcpError(typeof error.code === "number" ? error.code : undefined, detail || "Antigravity CLI 请求失败"));
     } else pending.resolve(agyRecord(message.result));
   }
 

@@ -160,6 +160,10 @@ export class DeviceGit {
         ...(head ? { head: head.trim() } : {}),
         ...(entries && {
           files: entries.slice(0, 500).map(entry => entry.slice(3)),
+          fileStatuses: entries.slice(0, 500).map(entry => ({
+            status: entry.slice(0, 2).trim() || "M",
+            path: entry.slice(3),
+          })),
           fileCount: entries.length,
           untracked: entries.filter(entry => entry.startsWith("?? ")).length,
         }),

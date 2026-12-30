@@ -13,6 +13,8 @@ use core_wire::{
 };
 #[path = "bot_tests.rs"]
 mod bot_tests;
+#[path = "handoff_tests.rs"]
+mod handoff_tests;
 #[path = "revive_tests.rs"]
 mod revive_tests;
 #[path = "session_tests.rs"]
