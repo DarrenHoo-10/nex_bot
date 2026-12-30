@@ -408,7 +408,20 @@ public final class WorkspaceStore {
     public func feishuReceiverID(selection: String) -> String {
         bots.contains(where: { $0.id == selection }) ? selection : ""
     }
-    public var approvals: [Approval] { state?.approvals ?? [] }
+    public private(set) var optimisticallyHiddenApprovalIDs: Set<String> = []
+    public private(set) var approvalErrors: [String: String] = [:]
+
+    public func approvalError(for botID: String) -> String? {
+        approvalErrors[botID]
+    }
+
+    public func clearApprovalError(for botID: String) {
+        approvalErrors.removeValue(forKey: botID)
+    }
+
+    public var approvals: [Approval] {
+        (state?.approvals ?? []).filter { !optimisticallyHiddenApprovalIDs.contains($0.id) }
+    }
     public func approvalRules(botID: String) -> [ApprovalRule] { state?.approvalRules.filter { $0.botID == botID } ?? [] }
     public var pendingApprovalCount: Int { approvals.count }
     public func bot(_ id: String) -> Bot? { bots.first { $0.id == id } }
@@ -2020,21 +2033,86 @@ public final class WorkspaceStore {
 
     // MARK: Actions
 
-    /// Approve or deny. Only the first decision wins; later ones throw Core's error text.
+    private nonisolated static func isApprovalGoneError(_ error: CoreError) -> Bool {
+        if error.code == "not_found" || error.status == 404 { return true }
+        return error.message == "审批已失效"
+            || error.message == "任务、权限或审批已变化"
+            || error.message == "设备授权已变化，请发送新的要求重新审批"
+    }
+
+    private nonisolated static func isTransientApprovalError(_ error: CoreError) -> Bool {
+        if Self.isApprovalGoneError(error) || error.code == "unknown" { return false }
+        if error.kind == .network || error.code == "timeout" { return true }
+        guard let status = error.status else { return true }
+        if (400..<500).contains(status) && status != 408 && status != 429 { return false }
+        return status == 0 || status == 408 || status == 429 || status >= 500
+    }
+
+    private func runApprovalDecisionInBackground(
+        id: String,
+        botID: String?,
+        operation: @escaping @Sendable () async throws -> Void
+    ) async {
+        if let botID { approvalErrors.removeValue(forKey: botID) }
+        optimisticallyHiddenApprovalIDs.insert(id)
+        let background = Task { @MainActor in
+            let retryDelaysMs: [UInt64] = [600, 1500]
+            var lastError: Error?
+            for attempt in 0...retryDelaysMs.count {
+                do {
+                    try await operation()
+                    await self.refresh()
+                    self.optimisticallyHiddenApprovalIDs.remove(id)
+                    return
+                } catch {
+                    lastError = error
+                    let wrapped = CoreError.wrap(error)
+                    if Self.isApprovalGoneError(wrapped) {
+                        await self.refresh()
+                        self.optimisticallyHiddenApprovalIDs.remove(id)
+                        return
+                    }
+                    if !Self.isTransientApprovalError(wrapped) {
+                        break
+                    }
+                    if attempt < retryDelaysMs.count {
+                        try? await Task.sleep(for: .milliseconds(retryDelaysMs[attempt]))
+                    }
+                }
+            }
+            let wrapped = lastError.map { self.report($0) }
+            self.optimisticallyHiddenApprovalIDs.remove(id)
+            let resolvedBotID = botID ?? self.state?.approvals.first(where: { $0.id == id })?.botID ?? self.selectedBotID
+            if let resolvedBotID {
+                let detail = wrapped?.message ?? "请重试"
+                self.approvalErrors[resolvedBotID] = detail.hasPrefix("审批") ? detail : "审批失败：\(detail)"
+            }
+            await self.refresh()
+        }
+        await background.value
+    }
+
+    /// Approve or deny. Dismisses immediately (before the first suspension point) and runs asynchronously with bounded retry.
     public func decide(_ approval: Approval, allow: Bool, remember: Bool = false) async throws {
-        try await decideApproval(id: approval.id, hash: approval.argumentHash, allow: allow, remember: remember)
+        try await decideApproval(id: approval.id, hash: approval.argumentHash, allow: allow, remember: remember, botID: approval.botID)
     }
 
     public func decide(_ approval: Approval, decision: ToolApprovalDecision) async throws {
-        do { try await client.decide(approval: approval.id, hash: approval.argumentHash, decision: decision) }
-        catch { throw report(error) }
-        await refresh()
+        let client = self.client
+        let id = approval.id
+        let hash = approval.argumentHash
+        await runApprovalDecisionInBackground(id: id, botID: approval.botID) {
+            try await client.decide(approval: id, hash: hash, decision: decision)
+        }
     }
 
     /// Approve or deny by explicit approval id and committed argument hash (e.g. a waiting `NexBotPlan`).
-    public func decideApproval(id: String, hash: String, allow: Bool, remember: Bool = false) async throws {
-        do { try await client.decide(approval: id, hash: hash, allow: allow, remember: remember) } catch { throw report(error) }
-        await refresh()
+    public func decideApproval(id: String, hash: String, allow: Bool, remember: Bool = false, botID: String? = nil) async throws {
+        let client = self.client
+        let resolvedBotID = botID ?? state?.approvals.first(where: { $0.id == id })?.botID
+        await runApprovalDecisionInBackground(id: id, botID: resolvedBotID) {
+            try await client.decide(approval: id, hash: hash, allow: allow, remember: remember)
+        }
     }
 
     public func revokeApprovalRule(_ rule: ApprovalRule) async throws {

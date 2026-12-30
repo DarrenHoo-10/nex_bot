@@ -840,17 +840,22 @@ final class CliAgentsModelTests: XCTestCase {
         r.model.stop()
     }
 
-    func testAnswerFailureKeepsTheCardOpen() async {
+    func testAnswerFailureReopensCardWithInlineErrorAndNotFoundSettlesQuietly() async {
         let r = await rig()
         r.socket.push(listMessage([cliSessionJSON()]))
         let request: [String: Any] = ["id": "r1", "key": "d1:claude:s1", "kind": "permission", "tool": "T", "summary": "s", "createdAt": 1, "expiresAt": CliAgentsModel.currentMs() + 60_000]
         r.socket.push(["type": "requests", "key": "d1:claude:s1", "requests": [request]])
         await eventually { r.model.pendingCounts["d1:claude:s1"] == 1 }
-        r.core.handle { _ in .json(["error": "x", "code": "not_found"], status: 404) }
-        do { try await r.model.answer(r.model.cards("d1:claude:s1")[0].view, decision: .deny); XCTFail("expected failure") } catch {
-            XCTAssertEqual(CliAgentsModel.answerErrorText(error), "请求已处理或已过期")
-        }
+        r.core.handle { _ in .json(["error": "x", "code": "device_offline"], status: 502) }
+        try? await r.model.answer(r.model.cards("d1:claude:s1")[0].view, decision: .deny)
         XCTAssertEqual(r.model.pendingCounts["d1:claude:s1"], 1)
+        XCTAssertTrue(r.model.cards("d1:claude:s1").first?.reopenedAfterFailure == true)
+        XCTAssertNotNil(r.model.answerError(for: "d1:claude:s1"))
+
+        r.core.handle { _ in .json(["error": "x", "code": "not_found"], status: 404) }
+        try? await r.model.answer(r.model.cards("d1:claude:s1")[0].view, decision: .deny)
+        XCTAssertNil(r.model.pendingCounts["d1:claude:s1"])
+        XCTAssertNil(r.model.answerError(for: "d1:claude:s1"))
         r.model.stop()
     }
 

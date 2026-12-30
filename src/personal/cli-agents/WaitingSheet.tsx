@@ -13,9 +13,9 @@ import { useModalFocus } from "../ui/modal-layer";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { CollaborationDecisionOptions } from "../components/BotCollaborationCard";
 import { PlushTabMark } from "../components/WorkspaceTabs";
-import { answerRequest } from "./api";
 import { PermissionDetailBody, RequestCard, useSheetSwipeDown } from "./RequestCard";
-import { submitErrorResult, submitSheetAnswer, uncertainText, useSheetLock, type SubmitResult, type WaitingQueueController } from "./use-waiting-queue";
+import { CLI_ANSWER_ERROR_EVENT, submitCliAnswerReliably, type CliAnswerErrorDetail } from "./use-requests";
+import { submitErrorResult, uncertainText, useSheetLock, WAITING_CLI_SYNC_EVENT, type SubmitResult, type WaitingQueueController } from "./use-waiting-queue";
 import {
   formatWaitingRemainingLabel,
   parsePermissionDetail,
@@ -31,7 +31,39 @@ export interface WaitingSheetProps {
   onOpenCliSession(key: CliSessionKey): void;
   onOpenBot(botId: string, focusComposer?: boolean): void;
   onReloadBotState(): Promise<unknown>;
+  onBotApprovalError?(botId: string, message: string): void;
   onReloadCollaborations?(): void;
+}
+
+const BOT_APPROVAL_RETRY_DELAYS_MS = [600, 1500] as const;
+
+function isTransientBotApprovalError(cause: unknown): boolean {
+  if (!cause || typeof cause !== "object") return true;
+  if ("status" in cause && typeof (cause as { status?: unknown }).status === "number") {
+    const status = (cause as { status: number }).status;
+    if (status >= 400 && status < 500 && status !== 408 && status !== 429) return false;
+    return status === 0 || status === 408 || status === 429 || status >= 500;
+  }
+  return true;
+}
+
+async function submitBotApprovalWithRetry(payload: Record<string, unknown>): Promise<void> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= BOT_APPROVAL_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      await api("approvals", payload);
+      return;
+    } catch (cause) {
+      lastError = cause;
+      const result = submitErrorResult(cause, true);
+      if (result === "submitGone" || !isTransientBotApprovalError(cause)) throw cause;
+      const delay = BOT_APPROVAL_RETRY_DELAYS_MS[attempt];
+      if (delay !== undefined) {
+        await new Promise((resolve) => window.setTimeout(resolve, delay));
+      }
+    }
+  }
+  throw lastError;
 }
 
 function formatBotApprovalArguments(approval: RecordRow): string {
@@ -62,6 +94,8 @@ function BotApprovalSheet({
   onFinish,
   onOpenBot,
   onReloadBotState,
+  onUnhideApproval,
+  onBotApprovalError,
 }: {
   item: BotWaitingEntry;
   bots: readonly RecordRow[];
@@ -73,17 +107,12 @@ function BotApprovalSheet({
   onFinish(result: SubmitResult, discuss?: boolean): boolean;
   onOpenBot(botId: string, focusComposer?: boolean): void;
   onReloadBotState(): Promise<unknown>;
+  onUnhideApproval(approval: RecordRow): void;
+  onBotApprovalError?(botId: string, message: string): void;
 }) {
-  const [busy, setBusy] = useState<"allow" | "deny" | "remember" | "discuss" | null>(null);
-  const [error, setError] = useState("");
   const cardRef = useRef<HTMLElement>(null);
   const swipe = useSheetSwipeDown(onClose);
   useModalFocus(true, cardRef);
-
-  useEffect(() => {
-    setError("");
-    setBusy(null);
-  }, [item.id]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -105,36 +134,35 @@ function BotApprovalSheet({
   }, [item.approval]);
   const reviewReason = str(item.approval.review_reason).trim();
 
-  const submit = async (kind: "allow" | "deny" | "remember" | "discuss") => {
-    if (busy || locked || !onBegin(kind === "discuss")) return;
-    setBusy(kind);
-    setError("");
-    try {
-      const payload =
-        kind === "discuss"
-          ? { id: item.approval.id, hash: item.approval.argument_hash, allow: false, action: "discuss" }
-          : kind === "deny"
-            ? { id: item.approval.id, hash: item.approval.argument_hash, allow: false }
-            : kind === "remember"
-              ? { id: item.approval.id, hash: item.approval.argument_hash, allow: true, remember: true }
-              : { id: item.approval.id, hash: item.approval.argument_hash, allow: true };
-      await api("approvals", payload);
-      if (!onFinish("submitOk", kind === "discuss")) return;
-      void onReloadBotState().catch(() => { /* keep the confirmed result until the next sync */ });
-      if (kind === "discuss") {
-        onOpenBot(item.botId, true);
-      }
-    } catch (cause) {
-      const result = submitErrorResult(cause, true);
-      if (!onFinish(result)) return;
-      if (result === "submitGone" || result === "submitUncertain") {
-        void onReloadBotState().catch(() => { /* keep the confirmed result until the next sync */ });
-        return;
-      }
-      setError(userErrorText(cause, "提交失败，请重试"));
-    } finally {
-      setBusy(null);
-    }
+  const submit = (kind: "allow" | "deny" | "remember" | "discuss") => {
+    if (locked || !onBegin(kind === "discuss")) return;
+    const payload =
+      kind === "discuss"
+        ? { id: item.approval.id, hash: item.approval.argument_hash, allow: false, action: "discuss" }
+        : kind === "deny"
+          ? { id: item.approval.id, hash: item.approval.argument_hash, allow: false }
+          : kind === "remember"
+            ? { id: item.approval.id, hash: item.approval.argument_hash, allow: true, remember: true }
+            : { id: item.approval.id, hash: item.approval.argument_hash, allow: true };
+    const approval = item.approval;
+    const botId = item.botId;
+    if (!onFinish("submitOk", kind === "discuss")) return;
+    if (kind === "discuss") onOpenBot(botId, true);
+    void submitBotApprovalWithRetry(payload).then(
+      () => {
+        void onReloadBotState().catch(() => {});
+      },
+      (cause) => {
+        const result = submitErrorResult(cause, true);
+        if (result === "submitGone") {
+          void onReloadBotState().catch(() => {});
+          return;
+        }
+        if (result !== "submitUncertain") onUnhideApproval(approval);
+        onBotApprovalError?.(botId, userErrorText(cause, "审批操作失败，请重试"));
+        void onReloadBotState().catch(() => {});
+      },
+    );
   };
 
   return (
@@ -174,35 +202,34 @@ function BotApprovalSheet({
         <div className="na-sheet-body">
           {parsedArgs ? <PermissionDetailBody parsed={parsedArgs} resetKey={item.id} /> : null}
           {reviewReason ? <small className="na-sheet-note">转人工：{reviewReason}</small> : null}
-          {error ? <small role="alert" className="cli-composer-error na-island-error">{error}</small> : null}
         </div>
 
         <div className="na-sheet-two">
           <button
             type="button"
             className="na-sheet-act is-no"
-            {...approvalButton(!!busy || locked)}
-            onClick={() => void submit("deny")}
+            {...approvalButton(locked)}
+            onClick={() => submit("deny")}
           >
-            {busy === "deny" ? "拒绝中…" : "拒绝"}
+            拒绝
           </button>
           <button
             type="button"
             className="na-sheet-act is-yes"
-            {...approvalButton(!!busy || locked)}
-            onClick={() => void submit("allow")}
+            {...approvalButton(locked)}
+            onClick={() => submit("allow")}
           >
-            {busy === "allow" ? "允许中…" : "允许一次"}
+            允许一次
           </button>
         </div>
 
         <div className="na-sheet-links">
-          <button type="button" {...approvalButton(!!busy)} onClick={onSnooze}>稍后</button>
+          <button type="button" onClick={onSnooze}>稍后</button>
           <button type="button" onClick={() => { onClose(); onOpenBot(item.botId); }}>打开对话</button>
-          <button type="button" {...approvalButton(!!busy || locked)} onClick={() => void submit("discuss")}>先聊两句</button>
+          <button type="button" {...approvalButton(locked)} onClick={() => submit("discuss")}>先聊两句</button>
           {!item.rememberDisabled ? (
-            <button type="button" {...approvalButton(!!busy || locked)} onClick={() => void submit("remember")}>
-              {busy === "remember" ? "处理中…" : "始终允许"}
+            <button type="button" {...approvalButton(locked)} onClick={() => submit("remember")}>
+              始终允许
             </button>
           ) : null}
         </div>
@@ -488,7 +515,7 @@ function CollaborationDecideSheet({
 }
 
 export default function WaitingSheet({
-  queue, dark, bots, onOpenCliSession, onOpenBot, onReloadBotState, onReloadCollaborations,
+  queue, dark, bots, onOpenCliSession, onOpenBot, onReloadBotState, onBotApprovalError, onReloadCollaborations,
 }: WaitingSheetProps) {
   const { sheet, sheetItem: item, closeSheet: onClose } = queue;
   const locked = useSheetLock(sheet, !queue.retryWaiting);
@@ -520,6 +547,7 @@ export default function WaitingSheet({
         key={token} item={item} bots={bots} remainingLabel={remainingLabel} locked={locked}
         onClose={onClose} onSnooze={onSnooze} onBegin={onBegin} onFinish={onFinish}
         onOpenBot={onOpenBot} onReloadBotState={onReloadBotState}
+        onUnhideApproval={queue.unhideApproval} onBotApprovalError={onBotApprovalError}
       />
     );
   } else if (
@@ -546,19 +574,39 @@ export default function WaitingSheet({
       />
     );
   } else if (item.request) {
+    const req = item.request;
+    const sessionKey = item.sessionKey;
     content = (
       <RequestCard
         key={token}
-        record={{ view: item.request, closed: false }}
+        record={{ view: req, closed: false }}
         now={Date.now()}
-        onAnswer={async (id: string, decision: CliAnswerDecision, answers?: Record<string, string>) => {
+        onAnswer={async (id: string, decision: CliAnswerDecision, answers?: Record<string, string>, always?: boolean) => {
           const discuss = decision === "discuss";
-          if (id !== item.request?.id || !onBegin(discuss || decision === "skip")) return;
-          const success = await submitSheetAnswer(
-            () => answerRequest(id, decision, answers),
-            result => onFinish(result, discuss),
-          );
-          if (success && discuss) onOpenCliSession(item.sessionKey);
+          if (id !== req.id || !onBegin(discuss || decision === "skip")) return;
+          // Optimistically close/advance immediately; settle reliably in the background.
+          window.dispatchEvent(new CustomEvent(WAITING_CLI_SYNC_EVENT, {
+            detail: { key: sessionKey, id, createdAt: req.createdAt, optimistic: true, decision, always },
+          }));
+          if (!onFinish("submitOk", discuss)) return;
+          if (discuss) onOpenCliSession(sessionKey);
+          void submitCliAnswerReliably(sessionKey, id, decision, answers, always, { createdAt: req.createdAt }).then((result) => {
+            if (result.kind === "ok") return;
+            if (result.kind === "gone") {
+              window.dispatchEvent(new CustomEvent(WAITING_CLI_SYNC_EVENT, {
+                detail: { key: sessionKey, id, createdAt: req.createdAt, inferredGone: true },
+              }));
+              return;
+            }
+            const detail: CliAnswerErrorDetail = {
+              key: sessionKey,
+              id,
+              createdAt: req.createdAt,
+              message: result.message,
+              reopen: result.kind === "failed",
+            };
+            window.dispatchEvent(new CustomEvent(CLI_ANSWER_ERROR_EVENT, { detail }));
+          });
         }}
         sheetContext={{
           retryWaiting: queue.retryWaiting,

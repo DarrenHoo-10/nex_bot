@@ -193,6 +193,8 @@ export function FloatingWorkspace({ bridge }: { bridge: FloatBridge }) {
         <SessionPane key={active.key} session={active.session} title={active.title} stream={stream} compact autoFocusComposer hideCompanions
           device={device} features={device?.cliAgents?.features} requests={requests.store.get(active.key)} now={requests.now}
           onAnswer={(id, decision, answers, always) => requests.answer(active.key, id, decision, answers, always)}
+          answerError={requests.errors.get(active.key)}
+          onDismissAnswerError={() => requests.clearError(active.key)}
           onDismissRequests={(ids) => requests.dismiss(active.key, ids)}
           onBack={() => show("list")}
           onKeyChange={next => {

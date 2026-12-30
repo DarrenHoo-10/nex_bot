@@ -103,6 +103,25 @@ struct ConversationView: View {
                     )
                 }
             }
+            if let approvalError = workspace.approvalError(for: botID), !approvalError.isEmpty {
+                HStack(spacing: 8) {
+                    Text(approvalError)
+                        .font(Theme.font(12))
+                        .foregroundStyle(Theme.danger)
+                    Spacer(minLength: 4)
+                    Button {
+                        workspace.clearApprovalError(for: botID)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Theme.secondary, in: RoundedRectangle(cornerRadius: ToneRadius.md, style: .continuous))
+            }
             ForEach(pendingApprovals) { approval in
                 let jobTitle = workspace.state?.jobs.first(where: { $0.taskID == approval.taskID })?.title
                 ApprovalCard(

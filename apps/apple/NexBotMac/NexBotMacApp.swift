@@ -131,10 +131,11 @@ enum AppTerminationReason: Equatable, Sendable {
     case systemLogout
 }
 
-@MainActor
+@MainActor @Observable
 final class TerminationCoordinator {
     static let shared = TerminationCoordinator()
     var pendingReason: AppTerminationReason = .userInteractive
+    var hideMenuBarForQuit = false
 
     func requestQuit(reason: AppTerminationReason) {
         pendingReason = reason
@@ -151,11 +152,14 @@ final class TerminationCoordinator {
 /// Manages macOS reopen and termination:
 /// - Interactive quit (`Cmd+Q` / MenuBar) prompts when logged in or background Daemon is active:
 ///   "仅关闭界面（后台继续）" (default), "完全退出并停止后台", "取消" (zero side effects).
+/// - Choosing either quit option hides windows, float panel, Dock icon, and menu bar immediately,
+///   then runs any cleanup asynchronously in the background before terminating.
 /// - Update install & OS logout/shutdown detach GUI IPC non-interactively without prompting (§4.2).
 @MainActor
 final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
     private var powerOffObserver: NSObjectProtocol?
+    private var isQuitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // S3.57: Pin running GUI bundle identity at startup before any update swap can occur.
@@ -190,18 +194,30 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        guard !LaunchOptions.current.daemonAgent else { return }
+        guard !isQuitting, !LaunchOptions.current.daemonAgent else { return }
         Task { @MainActor in
             await AppUpdater.shared.installPendingLocalUpdateIfNeeded()
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !isQuitting else { return false }
         if !flag, let main = sender.windows.first(where: { $0.identifier?.rawValue.contains("main") == true }) ?? sender.windows.first(where: { $0.canBecomeMain }) {
             main.makeKeyAndOrderFront(nil)
             sender.activate()
         }
         return true
+    }
+
+    private func hideAppImmediatelyForQuit() {
+        isQuitting = true
+        TerminationCoordinator.shared.hideMenuBarForQuit = true
+        FloatingPanelController.shared.close()
+        for window in NSApp.windows {
+            window.orderOut(nil)
+        }
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.hide(nil)
     }
 
     private func drainLibraryDeletions(timeout: Duration = .seconds(2.5)) async {
@@ -239,14 +255,14 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
         let reason = TerminationCoordinator.shared.consumeReason()
         if reason == .appUpdateInstall || reason == .systemLogout {
             // Non-interactive GUI-only detach: NEVER prompt and NEVER kill background Daemon (§4.2).
-            FloatingPanelController.shared.close()
+            hideAppImmediatelyForQuit()
             LocalDeviceController.shared.detachForGuiExit()
             return finishQuit(sender)
         }
 
         let device = LocalDeviceController.shared
         guard device.hasActiveSessionOrBackgroundDaemon() else {
-            FloatingPanelController.shared.close()
+            hideAppImmediatelyForQuit()
             device.detachForGuiExit()
             return finishQuit(sender)
         }
@@ -264,25 +280,18 @@ final class ExecutorAppDelegate: NSObject, NSApplicationDelegate {
         let response = alert.runModal()
         switch response {
         case .alertFirstButtonReturn:
-            FloatingPanelController.shared.close()
+            hideAppImmediatelyForQuit()
             device.detachForGuiExit()
             return finishQuit(sender)
         case .alertSecondButtonReturn:
+            hideAppImmediatelyForQuit()
             Task { @MainActor in
                 await self.drainLibraryDeletions()
                 let result = await device.stopAllAndVerify(timeout: 25, clearSession: false)
-                if result.verified {
-                    FloatingPanelController.shared.close()
-                    sender.reply(toApplicationShouldTerminate: true)
-                } else {
-                    let errAlert = NSAlert()
-                    errAlert.alertStyle = .warning
-                    errAlert.messageText = "未能完全停止后台"
-                    errAlert.informativeText = result.error ?? "部分后台任务未能确认停止，请稍后重试。"
-                    errAlert.addButton(withTitle: "确定")
-                    errAlert.runModal()
-                    sender.reply(toApplicationShouldTerminate: false)
+                if !result.verified {
+                    NSLog("[NexBotMac] stopAllAndVerify did not fully verify before quit: %@", result.error ?? "unknown")
                 }
+                sender.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater
         default:
@@ -326,6 +335,7 @@ struct NexBotMacApp: App {
     @State private var preferences = ContactPreferences()
     @NSApplicationDelegateAdaptor(ExecutorAppDelegate.self) private var appDelegate
     @State private var device = LocalDeviceController.shared
+    @State private var termination = TerminationCoordinator.shared
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
 
     init() {
@@ -402,7 +412,7 @@ struct NexBotMacApp: App {
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1020, height: 760)
 
-        MenuBarExtra {
+        MenuBarExtra(isInserted: Binding(get: { !termination.hideMenuBarForQuit }, set: { _ in })) {
             MenuBarContent()
                 .environment(model)
                 .environment(ui)

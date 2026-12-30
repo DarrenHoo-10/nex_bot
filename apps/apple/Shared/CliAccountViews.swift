@@ -1423,7 +1423,7 @@ struct DeviceManageSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
-    private enum HarnessNotice: Equatable {
+    enum HarnessNotice: Equatable {
         case unchanged
         case installed
         case upgraded(version: String?)
@@ -1448,12 +1448,10 @@ struct DeviceManageSheet: View {
     @State private var harnessLoading = false
     @State private var harnessError: String?
     @State private var confirmInstall: CliEngine?
-    @State private var installing: CliEngine?
-    @State private var upgrading: Set<CliEngine> = []
-    @State private var notices: [CliEngine: HarnessNotice] = [:]
     @State private var expandedLogs: Set<CliEngine> = []
     @State private var accountInSub = false
     @State private var accountRefreshToken = 0
+    private var harnessTasks: CliHarnessTaskStore { CliHarnessTaskStore.shared }
 
     init(
         client: CoreClient,
@@ -1480,9 +1478,11 @@ struct DeviceManageSheet: View {
     }
 
     private var nexbotUpgrading: Bool { nexbotStarting || nexbot?.isUpgrading == true }
-    private var harnessBusy: Bool { installing != nil || !upgrading.isEmpty }
+    private var displayedHarnesses: [CliHarnessStatus] {
+        harnessTasks.applyingOverrides(to: harnesses, deviceId: deviceId)
+    }
     private var upgradingWithRunning: Bool {
-        harnesses.contains { upgrading.contains($0.engine) && $0.running > 0 }
+        displayedHarnesses.contains { harnessTasks.isUpgrading(deviceId: deviceId, engine: $0.engine) && $0.running > 0 }
     }
 
     private var installKindLabel: String {
@@ -1553,7 +1553,6 @@ struct DeviceManageSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
-                        .disabled(harnessBusy)
                 }
                 if !accountInSub {
                     ToolbarItem(placement: .primaryAction) {
@@ -1569,7 +1568,7 @@ struct DeviceManageSheet: View {
                             Image(systemName: "arrow.clockwise")
                         }
                         .disabled(
-                            (tab == .harnesses && (harnessLoading || harnessBusy))
+                            (tab == .harnesses && harnessLoading)
                             || (tab == .nexbot && (nexbotLoading || nexbotStarting))
                         )
                     }
@@ -1579,14 +1578,13 @@ struct DeviceManageSheet: View {
         #if os(macOS)
         .frame(minWidth: 520, minHeight: 480)
         #endif
-        .interactiveDismissDisabled(harnessBusy)
         .alert(
             "安装运行工具",
             isPresented: Binding(get: { confirmInstall != nil }, set: { if !$0 { confirmInstall = nil } }),
             presenting: confirmInstall
         ) { engine in
             Button("取消", role: .cancel) {}
-            Button("确认安装") { Task { await performInstall(engine) } }
+            Button("确认安装") { performInstall(engine) }
         } message: { engine in
             Text("在「\(deviceName)」上安装 \(cliAccountEngineLabel(engine))？")
         }
@@ -1856,15 +1854,16 @@ struct DeviceManageSheet: View {
                         .foregroundStyle(Theme.muted)
                 }
             }
-            ForEach(harnesses) { item in
+            ForEach(displayedHarnesses) { item in
                 harnessRow(item)
             }
         }
     }
 
     private func harnessRow(_ item: CliHarnessStatus) -> some View {
-        let isUpgrading = upgrading.contains(item.engine)
-        let notice = notices[item.engine]
+        let isInstalling = harnessTasks.isInstalling(deviceId: deviceId, engine: item.engine)
+        let isUpgrading = harnessTasks.isUpgrading(deviceId: deviceId, engine: item.engine)
+        let notice = harnessTasks.notice(deviceId: deviceId, engine: item.engine)
         let logExpanded = expandedLogs.contains(item.engine)
         let versionText: String = {
             if !item.installed { return "未安装" }
@@ -1894,7 +1893,7 @@ struct DeviceManageSheet: View {
                         .foregroundStyle(Theme.muted)
                 }
                 Spacer()
-                if installing == item.engine {
+                if isInstalling {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
                         Text("安装中…").font(.caption).foregroundStyle(Theme.muted)
@@ -1906,7 +1905,7 @@ struct DeviceManageSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(harnessBusy || harnessLoading)
+                    .disabled(isUpgrading || harnessLoading)
                 } else if !item.installed && item.engine == .zcode, let url = URL(string: "https://zcode.z.ai/cn/docs/install") {
                     Link("手动安装", destination: url).font(.caption)
                 } else if !item.installed {
@@ -1942,9 +1941,9 @@ struct DeviceManageSheet: View {
                 } else {
                     let isRetry: Bool = if case .error = notice { true } else { false }
                     Button(isRetry ? "重试" : (item.updateAvailable == true ? "升级" : "检查并升级")) {
-                        Task { await performUpgrade(item.engine) }
+                        performUpgrade(item.engine)
                     }
-                    .disabled(installing != nil || harnessLoading)
+                    .disabled(isInstalling || harnessLoading)
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
@@ -1992,7 +1991,7 @@ struct DeviceManageSheet: View {
             let byEngine = Dictionary(uniqueKeysWithValues: list.map { ($0.engine, $0) })
             harnesses = cliHarnessOrder.compactMap { byEngine[$0] }
             harnessLoaded = true
-            if refresh { notices = [:] }
+            if refresh { harnessTasks.clearCompletedResults(deviceId: deviceId) }
         } catch let err as CoreError {
             harnessError = err.message
         } catch {
@@ -2000,52 +1999,124 @@ struct DeviceManageSheet: View {
         }
     }
 
-    private func performInstall(_ engine: CliEngine) async {
-        guard !harnessBusy, !harnessLoading else { return }
-        installing = engine
-        notices.removeValue(forKey: engine)
-        defer { installing = nil }
-        do {
-            let installed = try await client.cliInstallHarness(deviceId: deviceId, engine: engine)
-            harnesses = harnesses.map { $0.engine == engine ? installed : $0 }
-            notices[engine] = .installed
-        } catch {
-            notices[engine] = .error(message: error.localizedDescription, output: nil)
+    private func performInstall(_ engine: CliEngine) {
+        guard !harnessLoading else { return }
+        harnessTasks.startInstall(client: client, deviceId: deviceId, engine: engine)
+    }
+
+    private func performUpgrade(_ engine: CliEngine) {
+        harnessTasks.startUpgrade(client: client, deviceId: deviceId, engine: engine)
+    }
+}
+
+/// Process-wide background tracker for harness install/upgrade tasks so dismissing `DeviceManageSheet`
+/// never blocks the user or cancels in-flight operations, and reopening preserves progress and results.
+@MainActor @Observable
+final class CliHarnessTaskStore {
+    static let shared = CliHarnessTaskStore()
+
+    private struct VersionOverride {
+        let version: String
+        let current: Bool?
+    }
+
+    private var installing: [String: Set<CliEngine>] = [:]
+    private var upgrading: [String: Set<CliEngine>] = [:]
+    private var notices: [String: [CliEngine: DeviceManageSheet.HarnessNotice]] = [:]
+    private var statusOverrides: [String: [CliEngine: CliHarnessStatus]] = [:]
+    private var versionOverrides: [String: [CliEngine: VersionOverride]] = [:]
+
+    func isInstalling(deviceId: String, engine: CliEngine) -> Bool {
+        installing[deviceId]?.contains(engine) == true
+    }
+
+    func isUpgrading(deviceId: String, engine: CliEngine) -> Bool {
+        upgrading[deviceId]?.contains(engine) == true
+    }
+
+    func notice(deviceId: String, engine: CliEngine) -> DeviceManageSheet.HarnessNotice? {
+        notices[deviceId]?[engine]
+    }
+
+    func applyingOverrides(to list: [CliHarnessStatus], deviceId: String) -> [CliHarnessStatus] {
+        let replaced = statusOverrides[deviceId]
+        let versions = versionOverrides[deviceId]
+        guard replaced != nil || versions != nil else { return list }
+        return list.map { item in
+            let base = replaced?[item.engine] ?? item
+            guard let ver = versions?[item.engine] else { return base }
+            return CliHarnessStatus(
+                engine: base.engine,
+                installed: true,
+                version: ver.version,
+                canInstall: base.canInstall,
+                canUpgrade: base.canUpgrade,
+                updateAvailable: ver.current == true ? false : nil,
+                running: base.running
+            )
         }
     }
 
-    private func performUpgrade(_ engine: CliEngine) async {
-        guard installing == nil, !upgrading.contains(engine) else { return }
-        upgrading.insert(engine)
-        notices.removeValue(forKey: engine)
-        defer { upgrading.remove(engine) }
-        do {
-            let res = try await client.cliUpgradeHarness(deviceId: deviceId, engine: engine)
-            if let version = res.version {
-                harnesses = harnesses.map { item in
-                    guard item.engine == engine else { return item }
-                    return CliHarnessStatus(
-                        engine: item.engine,
-                        installed: true,
-                        version: version,
-                        canInstall: item.canInstall,
-                        canUpgrade: item.canUpgrade,
-                        updateAvailable: res.current == true ? false : nil,
-                        running: item.running
-                    )
+    func clearCompletedResults(deviceId: String) {
+        let busy = (installing[deviceId] ?? []).union(upgrading[deviceId] ?? [])
+        if let existing = notices[deviceId] {
+            let kept = existing.filter { busy.contains($0.key) }
+            notices[deviceId] = kept.isEmpty ? nil : kept
+        }
+        statusOverrides.removeValue(forKey: deviceId)
+        versionOverrides.removeValue(forKey: deviceId)
+    }
+
+    func startInstall(client: CoreClient, deviceId: String, engine: CliEngine) {
+        guard !isInstalling(deviceId: deviceId, engine: engine),
+              !isUpgrading(deviceId: deviceId, engine: engine) else { return }
+        installing[deviceId, default: []].insert(engine)
+        notices[deviceId]?.removeValue(forKey: engine)
+        Task { @MainActor in
+            defer {
+                installing[deviceId]?.remove(engine)
+                if installing[deviceId]?.isEmpty == true { installing.removeValue(forKey: deviceId) }
+            }
+            do {
+                let installed = try await client.cliInstallHarness(deviceId: deviceId, engine: engine)
+                statusOverrides[deviceId, default: [:]][engine] = installed
+                versionOverrides[deviceId]?.removeValue(forKey: engine)
+                notices[deviceId, default: [:]][engine] = .installed
+            } catch let err as CoreError {
+                notices[deviceId, default: [:]][engine] = .error(message: err.message, output: nil)
+            } catch {
+                notices[deviceId, default: [:]][engine] = .error(message: error.localizedDescription, output: nil)
+            }
+        }
+    }
+
+    func startUpgrade(client: CoreClient, deviceId: String, engine: CliEngine) {
+        guard !isInstalling(deviceId: deviceId, engine: engine),
+              !isUpgrading(deviceId: deviceId, engine: engine) else { return }
+        upgrading[deviceId, default: []].insert(engine)
+        notices[deviceId]?.removeValue(forKey: engine)
+        Task { @MainActor in
+            defer {
+                upgrading[deviceId]?.remove(engine)
+                if upgrading[deviceId]?.isEmpty == true { upgrading.removeValue(forKey: deviceId) }
+            }
+            do {
+                let res = try await client.cliUpgradeHarness(deviceId: deviceId, engine: engine)
+                if let version = res.version {
+                    versionOverrides[deviceId, default: [:]][engine] = VersionOverride(version: version, current: res.current)
                 }
+                if !res.ok {
+                    notices[deviceId, default: [:]][engine] = .error(message: res.error ?? "升级失败", output: res.output)
+                } else if res.upgraded, let previous = res.previousVersion, let version = res.version, previous != version {
+                    notices[deviceId, default: [:]][engine] = .upgraded(version: version)
+                } else if res.current != true {
+                    notices[deviceId, default: [:]][engine] = .unchanged
+                }
+            } catch let err as CoreError {
+                notices[deviceId, default: [:]][engine] = .error(message: err.message, output: nil)
+            } catch {
+                notices[deviceId, default: [:]][engine] = .error(message: error.localizedDescription, output: nil)
             }
-            if !res.ok {
-                notices[engine] = .error(message: res.error ?? "升级失败", output: res.output)
-            } else if res.upgraded, let previous = res.previousVersion, let version = res.version, previous != version {
-                notices[engine] = .upgraded(version: version)
-            } else if res.current != true {
-                notices[engine] = .unchanged
-            }
-        } catch let err as CoreError {
-            notices[engine] = .error(message: err.message, output: nil)
-        } catch {
-            notices[engine] = .error(message: error.localizedDescription, output: nil)
         }
     }
 }

@@ -277,14 +277,40 @@ describe("request cards in the workspace", () => {
     expect(container.querySelector(".cli-request")!.getAttribute("data-state")).toBe("denied");
   });
 
-  it("keeps the card open and says why when Core refuses the answer", async () => {
+  it("dismisses the modal immediately while answerRequest is still in flight, then settles asynchronously", async () => {
+    let resolveAnswer!: (value: { outcome: string }) => void;
+    fixture.answerRequest.mockImplementationOnce(() => new Promise<{ outcome: string }>((resolve) => { resolveAnswer = resolve; }));
+    await open();
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
+    expect(container.querySelector(".na-request-modal-overlay")).not.toBeNull();
+    await click(button("允许"));
+    // Immediately closed without waiting for HTTP round trip.
+    expect(container.querySelector(".na-request-modal-overlay")).toBeNull();
+    expect(container.querySelector(".cli-request")!.getAttribute("data-state")).toBe("allowed");
+    resolveAnswer({ outcome: "answered" });
+    await flush();
+    expect(container.querySelector(".cli-banner.cli-answer-error")).toBeNull();
+  });
+
+  it("shows an inline session banner (no modal popup) and minimizes the reopened card when Core refuses the answer", async () => {
     fixture.answerRequest.mockRejectedValueOnce(new CliApiError("x", "device_offline", 502));
     await open();
     await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
     await click(button("允许"));
     await flush();
-    expect(container.querySelector(".cli-request")!.getAttribute("data-state")).toBe("pending");
-    expect(container.querySelector(".cli-request [role=alert]")?.textContent).toContain("电脑离线");
+    expect(container.querySelector(".na-request-modal-overlay")).toBeNull();
+    expect(container.querySelector(".cli-banner.cli-answer-error[role=alert]")?.textContent).toContain("电脑离线");
+    expect(container.querySelector(".na-request-minimized-pill")).not.toBeNull();
+  });
+
+  it("shows an inline session banner instead of a modal dialog when answer outcome is unknown", async () => {
+    fixture.answerRequest.mockResolvedValueOnce({ outcome: "unknown" });
+    await open();
+    await push({ type: "requests", key: KEY, requests: [permissionRequest({ id: "r1" })] });
+    await click(button("允许"));
+    await flush();
+    expect(container.querySelector(".na-request-modal-overlay")).toBeNull();
+    expect(container.querySelector(".cli-banner.cli-answer-error[role=alert]")?.textContent).toContain("未确认");
   });
 
   it("steps through multi-question cards one at a time, auto-advances on single choice, and lets the user go back", async () => {
