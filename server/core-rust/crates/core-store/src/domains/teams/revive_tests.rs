@@ -826,3 +826,69 @@ case!(
         assert_eq!(action::request(&done_job.operation)["force"], false);
     }
 );
+
+case!(
+    stop_after_confirmed_stop_reissues_force_when_running_and_stopped_snapshot_clears_unconfirmed_hint,
+    |tx, c| {
+        // 1) Stop succeeds once, then session becomes running again -> clicking stop again must issue a new force stop!
+        let running = facts(LEAD, "running");
+        let stop1 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop1, &running, c).await?["ok"], true);
+        let job1 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("first force stop");
+        assert_eq!(action::request(&job1.operation)["force"], true);
+        tx.team_settle(c, &job1, &json!({"ok": true, "status": "succeeded"}))
+            .await?;
+
+        // Session is still/again running -> clicking stop again must NOT be a no-op!
+        let stop2 = command(LEAD, "stop", json!({"worker": "worker"}));
+        assert_eq!(tx.team_call(&stop2, &running, c).await?["ok"], true);
+        let job2 = tx
+            .team_claim_background(c, false, false, &running)
+            .await?
+            .expect("stop after confirmed stop must re-issue force stop when session is running again");
+        assert_ne!(job2.operation["id"], job1.operation["id"]);
+        assert_eq!(action::request(&job2.operation)["force"], true);
+
+        // 2) This stop fails -> worker shows "停止未确认..." in stop_json.
+        tx.team_settle(
+            c,
+            &job2,
+            &json!({"ok": false, "status": "failed", "code": "device_offline", "error": "设备离线"}),
+        )
+        .await?;
+        let r = tx.team_run(LEAD).await?;
+        let view_fail = tx.team_view(&r, c, &running, false).await?;
+        let w_fail = view_fail["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(
+            w_fail["stop"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("停止未确认")),
+            "failed stop must display unconfirmed hint: {w_fail}"
+        );
+
+        // 3) Later device snapshot reports session state == "stopped" -> sweep clears "停止未确认" hint!
+        let stopped_snap = facts(LEAD, "stopped");
+        exec!(tx, "UPDATE app.cli_team_runs SET next_check=0 WHERE wid=app.current_wid() AND id='r'");
+        tx.team_sweep(c, &stopped_snap).await?;
+        let r2 = tx.team_run(LEAD).await?;
+        let view_cleared = tx.team_view(&r2, c, &stopped_snap, false).await?;
+        let w_cleared = view_cleared["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "worker")
+            .unwrap();
+        assert!(
+            w_cleared["stop"].is_null(),
+            "stopped session snapshot must clear '停止未确认' hint: {w_cleared}"
+        );
+    }
+);

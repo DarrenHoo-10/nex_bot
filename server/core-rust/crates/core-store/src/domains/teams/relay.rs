@@ -477,7 +477,14 @@ impl History {
                 && w["review_replaced_by"].is_null()
                 && !matches!(s(&w, "phase"), "accepted" | "cancelled")
                 && matches!(state, "running" | "waiting" | "failed" | "reported");
+            let stop_unconfirmed_resolved = w["stop_json"].is_object()
+                && s(&w["stop_json"], "text").starts_with("停止未确认")
+                && facts.synced
+                && current["online"] == true
+                && current["synced"] == true
+                && current["state"] == "stopped";
             let stop_view = (w["stop_json"].is_object()
+                && !stop_unconfirmed_resolved
                 && (w["status"] == "failed"
                     || w["status"] == "stopped"
                     || w["phase"] == "needs_decision"))

@@ -92,7 +92,7 @@ impl PgWrite {
         w: &V,
         now: i64,
     ) -> Result<()> {
-        self.team_stop_process_with_force(cipher, w, now, false)
+        self.team_stop_process_with_force(cipher, w, now, false, None)
             .await
     }
 
@@ -102,6 +102,7 @@ impl PgWrite {
         w: &V,
         now: i64,
         force: bool,
+        facts: Option<&Snapshot>,
     ) -> Result<()> {
         let Some(key) = w["session_key"].as_str().filter(|k| !k.is_empty()) else {
             return Ok(());
@@ -125,6 +126,20 @@ impl PgWrite {
                           AND (o.payload_ref='stop:'||$1
                                OR o.payload_ref='stop-retry:'||split_part(o.payload_ref,':',2)||':'||$1
                                OR o.payload_ref='force-stop:'||split_part(o.payload_ref,':',2)||':'||$1)
+                    ),
+                    'last_stop_at', (
+                        SELECT max(coalesce(op.finished_at, op.created_at))
+                        FROM app.cli_team_deliveries d
+                        JOIN app.cli_agent_ops op ON (op.wid,op.id)=(d.wid,d.op_id)
+                        WHERE d.wid=app.current_wid() AND d.operation='stop'
+                          AND (d.source='stop:'||$1
+                               OR d.source='stop-retry:'||split_part(d.source,':',2)||':'||$1
+                               OR d.source='force-stop:'||split_part(d.source,':',2)||':'||$1)
+                          AND op.session_key=$2 AND op.op='stop_session' AND op.status='succeeded'
+                    ),
+                    'db_state', (
+                        SELECT state FROM app.cli_agent_sessions
+                        WHERE wid=app.current_wid() AND key=$2
                     ),
                     'next_seq', (
                         SELECT count(*)::bigint + 1 FROM app.outbox o
@@ -155,7 +170,25 @@ impl PgWrite {
                 return Ok(());
             }
             if state["confirmed"] == true {
-                return Ok(());
+                let live_active = facts
+                    .and_then(|f| f.sessions.get(key))
+                    .is_some_and(|v| matches!(s(v, "state"), "running" | "waiting") || v["busy"] == true);
+                let db_active = matches!(s(&state, "db_state"), "running" | "waiting");
+                let newer_activity = state["last_stop_at"].as_i64().is_some_and(|at| at >= 0)
+                    && one!(
+                        self,
+                        "SELECT to_jsonb(EXISTS(
+                            SELECT FROM app.cli_agent_ops
+                            WHERE wid=app.current_wid() AND session_key=$1
+                              AND op IN ('start','continue','send','steer')
+                              AND created_at>$2
+                        ))",
+                        key,
+                        state["last_stop_at"].as_i64().unwrap_or(0)
+                    ) == true;
+                if !live_active && !db_active && !newer_activity {
+                    return Ok(());
+                }
             }
             // Cancel any unsubmitted gentle stop before issuing an immediate force stop.
             exec!(
@@ -335,6 +368,60 @@ impl PgWrite {
             now
         );
         Ok(())
+    }
+
+    /// Clear "停止未确认" hints once the live snapshot confirms the worker's
+    /// session has stopped.
+    pub(super) async fn team_clear_confirmed_stops(
+        &mut self,
+        facts: &Snapshot,
+        run: &str,
+        now: i64,
+    ) -> Result<bool> {
+        if !facts.synced {
+            return Ok(false);
+        }
+        let rows = rows!(
+            self,
+            "SELECT jsonb_build_object('id',w.id,'device_id',w.device_id,'session_key',w.session_key)
+             FROM app.cli_team_workers w
+             WHERE w.wid=app.current_wid() AND w.run_id=$1
+               AND w.status IN ('stopped','failed')
+               AND w.session_key IS NOT NULL
+               AND w.stop_json IS NOT NULL
+               AND w.stop_json->>'text' LIKE '停止未确认%'
+             LIMIT 20",
+            run
+        );
+        let mut changed = false;
+        for w in rows {
+            let key = s(&w, "session_key");
+            let device_ready = facts.devices.iter().any(|d| {
+                d["id"] == w["device_id"]
+                    && d["online"] == true
+                    && d["syncing"] != true
+                    && d["sessionsSynced"] != false
+            });
+            if !device_ready {
+                continue;
+            }
+            let stopped = facts.sessions.get(key).is_some_and(|session| {
+                session["online"] == true
+                    && session["synced"] == true
+                    && session["state"] == "stopped"
+            });
+            if stopped {
+                changed |= exec!(
+                    self,
+                    "UPDATE app.cli_team_workers SET stop_json=NULL,updated_at=$2
+                     WHERE wid=app.current_wid() AND id=$1
+                       AND stop_json IS NOT NULL AND stop_json->>'text' LIKE '停止未确认%'",
+                    s(&w, "id"),
+                    now
+                ) > 0;
+            }
+        }
+        Ok(changed)
     }
 
     /// No device operation has been reserved at this point. Sleep on the

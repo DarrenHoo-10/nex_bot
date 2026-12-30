@@ -398,9 +398,17 @@ fn format_team_view(
                 item["replaced"] = true.into()
             }
             if matches!(s(w, "status"), "failed" | "stopped") && w["stop_json"].is_object() {
-                let mut stop_view = w["stop_json"].clone();
-                stop_view["text"] = stop::display(&stop_view).into();
-                item["stop"] = stop_view;
+                let unconfirmed = s(&w["stop_json"], "text").starts_with("停止未确认");
+                let confirmed_stopped = unconfirmed
+                    && facts.synced
+                    && session["online"] == true
+                    && session["synced"] == true
+                    && session["state"] == "stopped";
+                if !confirmed_stopped {
+                    let mut stop_view = w["stop_json"].clone();
+                    stop_view["text"] = stop::display(&stop_view).into();
+                    item["stop"] = stop_view;
+                }
             }
             if let Some(next) = raw.iter().find(|other| other["id"] == w["review_replaced_by"]) {
                 item["handedTo"] = next["name"].clone();

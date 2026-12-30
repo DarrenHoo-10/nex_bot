@@ -147,9 +147,6 @@ pub(super) enum DepState {
     Missing(String),
 }
 impl<M> PgTx<M> {
-    pub async fn pg_clock_ms(&mut self) -> Result<i64> {
-        self.team_time().await
-    }
     async fn team_time(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
@@ -446,13 +443,14 @@ impl PgWrite {
                     if !c.run.is_null() {
                         self.team_apply_run(&c.run, c.now, false).await?;
                     }
-                    self.team_stop(
+                    self.team_stop_with_facts(
                         cipher,
                         c.run_id(),
                         &field(c.args(), &["worker", "target"], 64),
                         c.args()["reason"].as_str().unwrap_or("主会话停止"),
                         false,
                         now,
+                        Some(c.facts),
                     )
                     .await?
                 }

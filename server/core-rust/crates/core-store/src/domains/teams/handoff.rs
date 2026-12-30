@@ -73,30 +73,22 @@ fn session_confirmed_stopped(facts: &Snapshot, old: &V, stop_confirmed_at: Optio
     if key.is_empty() {
         return true;
     }
-    let Some(confirmed_at) = stop_confirmed_at else {
-        return false;
-    };
-    if !facts.synced {
+    if stop_confirmed_at.is_none() || !facts.synced {
         return false;
     }
-    let Some(device) = facts.devices.iter().find(|d| {
+    let device_ready = facts.devices.iter().any(|d| {
         d["id"] == old["device_id"]
             && d["online"] == true
             && d["syncing"] != true
             && d["sessionsSynced"] != false
-    }) else {
+    });
+    if !device_ready {
         return false;
-    };
+    }
     let Some(session) = facts.sessions.get(key) else {
         return false;
     };
     if session["online"] != true || session["synced"] != true {
-        return false;
-    }
-    let snapshot_at = session["snapshotAt"]
-        .as_i64()
-        .or_else(|| device["snapshotAt"].as_i64());
-    if !snapshot_at.is_some_and(|at| at >= confirmed_at) {
         return false;
     }
     if session["state"] == "stopped" {
@@ -106,6 +98,27 @@ fn session_confirmed_stopped(facts: &Snapshot, old: &V, stop_confirmed_at: Optio
         && session["busy"] != true
         && session["pendingRequest"].is_null()
         && session["queued"] != true
+}
+
+fn session_snapshot_active(facts: &Snapshot, old: &V) -> bool {
+    let key = s(old, "session_key");
+    if key.is_empty() || !facts.synced {
+        return false;
+    }
+    let device_ready = facts.devices.iter().any(|d| {
+        d["id"] == old["device_id"]
+            && d["online"] == true
+            && d["syncing"] != true
+            && d["sessionsSynced"] != false
+    });
+    if !device_ready {
+        return false;
+    }
+    facts.sessions.get(key).is_some_and(|session| {
+        session["online"] == true
+            && session["synced"] == true
+            && (matches!(s(session, "state"), "running" | "waiting") || session["busy"] == true)
+    })
 }
 
 fn format_git_section(old: &V, probe: Option<&V>) -> (i64, String) {
@@ -175,10 +188,29 @@ impl<M> PgTx<M> {
         ) == true)
     }
 
-    async fn team_old_session_clear(&mut self, session_key: &str) -> Result<bool> {
+    async fn team_old_session_clear(
+        &mut self,
+        session_key: &str,
+        req: &str,
+        stop_attempts: i64,
+        fallback_since: i64,
+    ) -> Result<bool> {
         if session_key.is_empty() {
             return Ok(true);
         }
+        let source = format!("handoff-stop:{req}:{stop_attempts}");
+        let stop_issued_at = one!(
+            self,
+            "SELECT to_jsonb(o.created_at) FROM app.cli_team_deliveries d
+             JOIN app.cli_agent_ops o ON (o.wid,o.id)=(d.wid,d.op_id)
+             WHERE d.wid=app.current_wid() AND d.operation='stop' AND d.source=$1
+               AND o.session_key=$2
+             ORDER BY o.created_at DESC LIMIT 1",
+            &source,
+            session_key
+        )
+        .as_i64()
+        .unwrap_or(fallback_since);
         Ok(one!(
             self,
             "SELECT to_jsonb(
@@ -186,15 +218,20 @@ impl<M> PgTx<M> {
                     SELECT FROM app.cli_agent_ops
                     WHERE wid=app.current_wid() AND session_key=$1
                       AND op IN ('send','steer','continue')
-                      AND status IN ('sent','unknown')
+                      AND status='sent'
+                      AND created_at>=$2
                 )
                 AND NOT EXISTS(
-                    SELECT FROM app.cli_agent_outbox
-                    WHERE wid=app.current_wid() AND session_key=$1
-                      AND status IN ('pending','claimed','uncertain')
+                    SELECT FROM app.cli_agent_outbox q
+                    LEFT JOIN app.cli_agent_queue_state qs
+                      ON (qs.wid,qs.workbench_id)=(q.wid,q.workbench_id)
+                    WHERE q.wid=app.current_wid() AND q.session_key=$1
+                      AND q.status IN ('pending','claimed')
+                      AND coalesce(qs.paused,0)=0
                 )
             )",
-            session_key
+            session_key,
+            stop_issued_at
         ) == true)
     }
 
@@ -1184,8 +1221,28 @@ impl PgWrite {
                 continue;
             }
             if matches!(s(&h, "status"), "requested" | "stopping") {
+                if h["stop_confirmed_at"].is_i64() && session_snapshot_active(facts, &old) {
+                    exec!(
+                        self,
+                        "UPDATE app.cli_team_handoffs SET stop_confirmed_at=NULL,updated_at=$2
+                         WHERE wid=app.current_wid() AND request_id=$1 AND status IN ('requested','stopping')",
+                        &req,
+                        now
+                    );
+                    h["stop_confirmed_at"] = V::Null;
+                    changed = true;
+                }
                 if session_confirmed_stopped(facts, &old, h["stop_confirmed_at"].as_i64())
-                    && self.team_old_session_clear(s(&old, "session_key")).await?
+                    && self
+                        .team_old_session_clear(
+                            s(&old, "session_key"),
+                            &req,
+                            h["stop_attempts"].as_i64().unwrap_or(0),
+                            h["stop_confirmed_at"]
+                                .as_i64()
+                                .unwrap_or_else(|| h["created_at"].as_i64().unwrap_or(now)),
+                        )
+                        .await?
                 {
                     exec!(
                         self,

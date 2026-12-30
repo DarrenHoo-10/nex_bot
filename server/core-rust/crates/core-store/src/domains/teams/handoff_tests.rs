@@ -539,15 +539,19 @@ async fn case_03_stop_before_launch_offline_timeout_retry_and_core_restart() {
             .await
             .unwrap();
 
-        // If snapshot says still running (or unsynced / session missing), STILL must NOT launch!
+        // If snapshot says still running (or unsynced / session missing), STILL must NOT launch,
+        // and returning to running re-stages a new handoff-stop that must be settled before launch.
         facts.sessions.get_mut(old_key).unwrap()["state"] = "running".into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
         assert!(tx.team_task(s(&new_w, "id")).await.unwrap().is_null());
+        let restop = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(restop.operation["id"], "handoff-stop:c3-ho-1:1");
+        tx.team_settle(&cipher, restop, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
 
         facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
-        facts.sessions.get_mut(old_key).unwrap()["snapshotAt"] =
-            (tx.team_time().await.unwrap() + 10).into();
         facts.synced = false;
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
@@ -888,8 +892,6 @@ async fn case_05_implementer_handoff_report_review_pass_releases_after() {
         // Settle stop effect, confirm stopped, sweep -> team_advance launches codex-1 ONCE.
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
-        facts.sessions.get_mut(old_key).unwrap()["snapshotAt"] =
-            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
 
@@ -1130,8 +1132,6 @@ async fn case_06_reviewer_handoff_rereviews_current_version_and_passes() {
         // Confirm old reviewer stopped -> sweep puts gate into phase=reviewing, action=review (round still 1).
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(old_rev_key).unwrap()["state"] = "stopped".into();
-        facts.sessions.get_mut(old_rev_key).unwrap()["snapshotAt"] =
-            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
 
@@ -1282,8 +1282,6 @@ async fn case_07_handoff_succeeds_at_max_workers_and_when_paused() {
         // Stop settles even while paused.
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
-        facts.sessions.get_mut(old_key).unwrap()["snapshotAt"] =
-            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
         // Resume run -> replacement launches cleanly once.
@@ -1585,8 +1583,6 @@ async fn case_09_cli_args_get_matches_sent_suggestions_and_no_second_handoff_nes
         // Confirm stop & launch -> verify sent brief == GET preview brief byte-for-byte!
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(key1).unwrap()["state"] = "stopped".into();
-        facts.sessions.get_mut(key1).unwrap()["snapshotAt"] =
-            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
 
@@ -1626,8 +1622,6 @@ async fn case_09_cli_args_get_matches_sent_suggestions_and_no_second_handoff_nes
         assert_eq!(ho2["data"]["worker"], "agy-2");
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(key2).unwrap()["state"] = "stopped".into();
-        facts.sessions.get_mut(key2).unwrap()["snapshotAt"] =
-            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
 
@@ -1735,8 +1729,6 @@ async fn case_10_collaboration_card_handed_to_and_taken_from_directions() {
         let mut tx = store.write(&dev_ctx, &fence).await.unwrap();
         claim_and_settle_all(&mut tx, &cipher, |_| json!({"ok": true, "stopped": true})).await;
         facts.sessions.get_mut(key1).unwrap()["state"] = "stopped".into();
-        facts.sessions.get_mut(key1).unwrap()["snapshotAt"] =
-            (tx.team_time().await.unwrap() + 10).into();
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
         tx.commit().await.unwrap();
@@ -2330,11 +2322,11 @@ async fn migration_1047_to_1049_grants_existing_roles_and_passes_verify() {
 }
 
 // ============================================================================
-// T11-4: Handoff waits for no in-flight send/steer/continue, no pending outbox,
-//        and a session snapshot timestamp >= stop_confirmed_at.
+// T11-4 / T12-2: Handoff waits for in-flight send/steer/continue created after
+//                stop and for unpaused pending outbox entries before launching.
 // ============================================================================
 #[tokio::test]
-async fn handoff_waits_for_inflight_send_pending_outbox_and_fresh_snapshot() {
+async fn handoff_waits_for_inflight_send_and_unpaused_pending_outbox() {
     async fn scenario(db: Database) {
         let ctx = context(db.wid).await;
         let store = db.store().await;
@@ -2376,10 +2368,9 @@ async fn handoff_waits_for_inflight_send_pending_outbox_and_fresh_snapshot() {
         .await
         .unwrap();
 
-        let before_stop = tx.team_time().await.unwrap() - 5_000;
         facts.sessions.insert(
             old_key.into(),
-            json!({"online": true, "synced": true, "state": "idle", "turn": 1, "snapshotAt": before_stop}),
+            json!({"online": true, "synced": true, "state": "stopped", "turn": 1}),
         );
 
         let handed = tx
@@ -2397,7 +2388,7 @@ async fn handoff_waits_for_inflight_send_pending_outbox_and_fresh_snapshot() {
         assert_eq!(handed["ok"], true);
         let new_w = tx.team_worker(&run, "codex-1").await.unwrap();
 
-        // Settle stop receipt with ok=true; stop_confirmed_at is now (> before_stop).
+        // Settle stop receipt with ok=true.
         let stop_job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
         tx.team_settle(&cipher, stop_job, &json!({"ok": true, "stopped": true}))
             .await
@@ -2408,30 +2399,18 @@ async fn handoff_waits_for_inflight_send_pending_outbox_and_fresh_snapshot() {
         .fetch_one(tx.connection())
         .await
         .unwrap();
-        assert!(before_stop < confirmed_at);
 
-        // 1) Stale snapshot (snapshotAt < stop_confirmed_at) must NOT launch replacement!
-        make_run_due(&mut tx, &run).await;
-        tx.team_sweep(&cipher, &facts).await.unwrap();
-        assert!(
-            tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
-            "stale snapshot older than stop_confirmed_at must not launch new worker"
-        );
-
-        // Update snapshot to be fresh (>= stop_confirmed_at), but insert an in-flight send op.
-        facts.sessions.get_mut(old_key).unwrap()["snapshotAt"] = (confirmed_at + 100).into();
-        facts.sessions.get_mut(old_key).unwrap()["state"] = "stopped".into();
+        // 1) In-flight send op created after stop must block launching replacement!
         sqlx::query(
             "INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
              VALUES(app.current_wid(),'op-t11-4','dev',$1,'send','{}','sent','core',$2)",
         )
         .bind(old_key)
-        .bind(confirmed_at)
+        .bind(confirmed_at + 10)
         .execute(tx.connection())
         .await
         .unwrap();
 
-        // 2) In-flight send op must block launching replacement!
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
         assert!(
@@ -2439,7 +2418,7 @@ async fn handoff_waits_for_inflight_send_pending_outbox_and_fresh_snapshot() {
             "in-flight send op must block launching new worker"
         );
 
-        // Finish send op, but insert a pending outbox row for the old session.
+        // 2) Finish send op, insert an unpaused pending outbox row -> must block launching replacement!
         sqlx::query("UPDATE app.cli_agent_ops SET status='succeeded',finished_at=$1 WHERE id='op-t11-4'")
             .bind(confirmed_at + 50)
             .execute(tx.connection())
@@ -2455,12 +2434,11 @@ async fn handoff_waits_for_inflight_send_pending_outbox_and_fresh_snapshot() {
         .await
         .unwrap();
 
-        // 3) Pending outbox entry must block launching replacement!
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
         assert!(
             tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
-            "pending outbox entry must block launching new worker"
+            "unpaused pending outbox entry must block launching new worker"
         );
 
         // Withdraw outbox -> now all conditions satisfied -> launches replacement once!
@@ -2472,7 +2450,7 @@ async fn handoff_waits_for_inflight_send_pending_outbox_and_fresh_snapshot() {
         tx.team_sweep(&cipher, &facts).await.unwrap();
         assert!(
             !tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
-            "fresh snapshot + clear ops + clear outbox must launch new worker"
+            "clear ops + clear outbox must launch new worker"
         );
         tx.commit().await.unwrap();
     }
@@ -2625,10 +2603,9 @@ async fn handoff_failure_rollback_blocks_revive_and_allows_retry() {
                 .any(|op| op["op"] == "stop" && op["handoffId"] == "t11-5-ho2"),
             "second handoff must stage and settle its own stop effect"
         );
-        let now = tx.team_time().await.unwrap();
         facts.sessions.insert(
             old_key.into(),
-            json!({"online": true, "synced": true, "state": "stopped", "turn": 1, "generation": link_gen, "snapshotAt": now + 10}),
+            json!({"online": true, "synced": true, "state": "stopped", "turn": 1, "generation": link_gen}),
         );
         make_run_due(&mut tx, &run).await;
         tx.team_sweep(&cipher, &facts).await.unwrap();
@@ -2756,6 +2733,307 @@ async fn handoff_needs_decision_gate_survives_over_ten_minutes() {
         .await
         .unwrap();
         assert_eq!(nudges, 0, "needs_decision must not nudge worker");
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T12-1: Idle snapshot with no new frame after stop receipt proceeds;
+//        running snapshot after stop receipt blocks launch and re-stops.
+// ============================================================================
+#[tokio::test]
+async fn handoff_proceeds_on_idle_without_new_frame_and_restops_if_running_returns() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[17; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = base_facts();
+
+        // Part A: Last frame before stop is idle; no new frame arrives after stop receipt -> still proceeds!
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "t12-1-start-a",
+                    "start",
+                    json!({"agent": "agy", "title": "任务A", "body": "原任务A"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let key_a = "dev:agy:t12-1-a";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": key_a, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, key_a, "agy", "t12-1-a", "idle").await;
+        // Idle frame with no new frame after stop_session reply.
+        facts.sessions.insert(
+            key_a.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        let ho_a = tx
+            .team_call(
+                &lead_call("t12-1-ho-a", "handoff", json!({"worker": "agy-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho_a["ok"], true);
+        let new_a = tx.team_worker(&run, "codex-1").await.unwrap();
+        let stop_a = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        tx.team_settle(&cipher, stop_a, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
+
+        // Sweep with the exact same idle snapshot (no new frame) -> must proceed and launch!
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            !tx.team_task(s(&new_a, "id")).await.unwrap().is_null(),
+            "idle snapshot without a new frame after stop receipt must proceed"
+        );
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": "dev:codex:t12-1-a2", "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+
+        // Part B: Stop receipt arrives, then a new frame reports state=running -> must NOT launch and must re-stop!
+        let started_b = tx
+            .team_call(
+                &lead_call(
+                    "t12-1-start-b",
+                    "start",
+                    json!({"agent": "claude", "title": "任务B", "body": "原任务B"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert!(
+            started_b["ok"] == true || started_b["uncertain"] == true,
+            "{started_b}"
+        );
+        let key_b = "dev:claude:t12-1-b";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": key_b, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, key_b, "claude", "t12-1-b", "idle").await;
+        facts.sessions.insert(
+            key_b.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+        let ho_b = tx
+            .team_call(
+                &lead_call("t12-1-ho-b", "handoff", json!({"worker": "claude-1", "to": "pi"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ho_b["ok"], true);
+        let new_b = tx.team_worker(&run, "pi-1").await.unwrap();
+        let stop_b = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        assert_eq!(stop_b.operation["id"], "handoff-stop:t12-1-ho-b:0");
+        tx.team_settle(&cipher, stop_b, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
+
+        // Snapshot now reports running after stop receipt -> must NOT launch and must stage a new handoff-stop!
+        facts.sessions.get_mut(key_b).unwrap()["state"] = "running".into();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            tx.team_task(s(&new_b, "id")).await.unwrap().is_null(),
+            "running snapshot after stop receipt must block launch"
+        );
+        let restop = tx
+            .team_claim(&cipher, false, false)
+            .await
+            .unwrap()
+            .expect("running snapshot after stop receipt must trigger a new handoff-stop");
+        assert_eq!(restop.operation["id"], "handoff-stop:t12-1-ho-b:1");
+        assert_eq!(restop.operation["force"], true);
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+// ============================================================================
+// T12-2: Historical unknown op + paused queued user message do not block handoff
+//        (and paused queue stays intact); post-stop in-flight send blocks until done.
+// ============================================================================
+#[tokio::test]
+async fn handoff_ignores_unknown_op_and_paused_queue_but_waits_for_post_stop_send() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[18; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = base_facts();
+
+        let started = tx
+            .team_call(
+                &lead_call(
+                    "t12-2-start",
+                    "start",
+                    json!({"agent": "agy", "title": "任务", "body": "原任务"}),
+                ),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        let run = s(&started["data"], "runId").to_owned();
+        let old_key = "dev:agy:t12-2";
+        claim_and_settle_all(&mut tx, &cipher, |op| {
+            if op["op"] == "start" {
+                json!({"ok": true, "sessionKey": old_key, "cwd": "/repo"})
+            } else {
+                json!({"ok": true, "status": "sent"})
+            }
+        })
+        .await;
+        seed_session_row(&mut tx, old_key, "agy", "t12-2", "idle").await;
+        sqlx::query(
+            "INSERT INTO app.cli_agent_workbench(wid,id,session_key,created_at,updated_at)
+             VALUES(app.current_wid(),'wb-t12-2',$1,1,1) ON CONFLICT DO NOTHING",
+        )
+        .bind(old_key)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        // Historical unknown op from an earlier disconnect + paused queue with a user pending message.
+        let before = tx.team_time().await.unwrap() - 10_000;
+        sqlx::query(
+            "INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+             VALUES(app.current_wid(),'op-old-unk','dev',$1,'send','{}','unknown','user',$2)",
+        )
+        .bind(old_key)
+        .bind(before)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_agent_queue_state(wid,workbench_id,session_key,paused,pause_reason,updated_at)
+             VALUES(app.current_wid(),'wb-t12-2',$1,1,'stopped',$2)
+             ON CONFLICT(wid,workbench_id) DO UPDATE SET paused=1,pause_reason='stopped',updated_at=$2",
+        )
+        .bind(old_key)
+        .bind(before)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO app.cli_agent_outbox(wid,id,workbench_id,session_key,seq,client_message_id,request_id,body,delivery,status,version,created_at,updated_at)
+             VALUES(app.current_wid(),'ob-user-paused','wb-t12-2',$1,1,'cm-u1','rq-u1','{}','queue','pending',1,$2,$2)",
+        )
+        .bind(old_key)
+        .bind(before)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        facts.sessions.insert(
+            old_key.into(),
+            json!({"online": true, "synced": true, "state": "idle", "turn": 1}),
+        );
+
+        let handed = tx
+            .team_call(
+                &lead_call("t12-2-ho", "handoff", json!({"worker": "agy-1", "to": "codex"})),
+                &facts,
+                &cipher,
+            )
+            .await
+            .unwrap();
+        assert_eq!(handed["ok"], true);
+        let new_w = tx.team_worker(&run, "codex-1").await.unwrap();
+
+        let stop_job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
+        let stop_issued_at = tx.team_time().await.unwrap();
+        // Record the stop_session op and binding as D25 does.
+        let stop_action = action::request(&stop_job.operation);
+        sqlx::query(
+            "INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at,finished_at)
+             VALUES(app.current_wid(),'op-ho-stop','dev',$1,'stop_session','{\"force\":true}','succeeded','team',$2,$2)",
+        )
+        .bind(old_key)
+        .bind(stop_issued_at)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        tx.cli_bind_team_effect(&stop_action, Some("op-ho-stop"), None, false)
+            .await
+            .unwrap();
+        tx.team_settle(&cipher, stop_job, &json!({"ok": true, "stopped": true}))
+            .await
+            .unwrap();
+
+        // Insert a NEW in-flight send created AFTER stop_session was issued -> must block launch!
+        sqlx::query(
+            "INSERT INTO app.cli_agent_ops(wid,id,device_id,session_key,op,args_json,status,created_by,created_at)
+             VALUES(app.current_wid(),'op-post-send','dev',$1,'send','{}','sent','user',$2)",
+        )
+        .bind(old_key)
+        .bind(stop_issued_at + 10)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "in-flight send created after stop_session must block handoff launch"
+        );
+
+        // Once the post-stop send finishes, historical unknown op + paused queued message must NOT block handoff!
+        sqlx::query(
+            "UPDATE app.cli_agent_ops SET status='succeeded',finished_at=$1 WHERE id='op-post-send'",
+        )
+        .bind(stop_issued_at + 20)
+        .execute(tx.connection())
+        .await
+        .unwrap();
+        make_run_due(&mut tx, &run).await;
+        tx.team_sweep(&cipher, &facts).await.unwrap();
+        assert!(
+            !tx.team_task(s(&new_w, "id")).await.unwrap().is_null(),
+            "historical unknown op and paused queue must not block handoff"
+        );
+
+        // The paused user message must remain preserved and paused (neither deleted nor sent).
+        let (ob_status, q_paused): (String, i64) = sqlx::query_as(
+            "SELECT o.status, q.paused FROM app.cli_agent_outbox o
+             JOIN app.cli_agent_queue_state q USING(wid,workbench_id)
+             WHERE o.wid=app.current_wid() AND o.id='ob-user-paused'",
+        )
+        .fetch_one(tx.connection())
+        .await
+        .unwrap();
+        assert_eq!((ob_status.as_str(), q_paused), ("pending", 1));
         tx.commit().await.unwrap();
     }
     isolated(scenario).await;

@@ -124,6 +124,7 @@ impl PgWrite {
     ) -> Result<()> {
         let run = s(r, "id");
         let mut changed = self.team_revive_page(facts, r, now).await?;
+        changed |= self.team_clear_confirmed_stops(facts, run, now).await?;
         changed |= self
             .team_handoff_tick(cipher, facts, run, now, automate)
             .await?;
