@@ -293,7 +293,6 @@ impl MailQueries<PgWrite> for Workspace {
                     Ok(Response::Json(masks.mask_deep(&value).0))
                 }
                 Op::RequestSecret => {
-                    tx.lock_workflow().await?;
                     let lock = tx.lock_for_delivery(bot, true).await?;
                     let conv = tx.main_locked(&lock).await?;
                     let mut payload = json!({"conversationId": conv});
@@ -351,7 +350,6 @@ impl MailQueries<PgWrite> for Workspace {
                     })))
                 }
                 Op::Reveal => {
-                    tx.lock_workflow().await?;
                     let lock = tx.lock_for_delivery(bot, true).await?;
                     let conv = tx.main_locked(&lock).await?;
                     let created = tx

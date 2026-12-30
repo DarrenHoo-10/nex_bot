@@ -99,7 +99,6 @@ impl Registration for DeviceReply<'_> {
     type Output = RecordedReply;
     async fn record(&self, tx: &mut PgWrite) -> Result<RecordedReply> {
         let op = field(self.frame, "opId")?;
-        tx.lock_workflow().await?;
         tx.cli_connected(self.device, self.socket).await?;
         let (before, stored, accepted): (String, Option<String>, Option<bool>) = sqlx::query_as(
             "SELECT status,registered_reply,registered_valid FROM app.cli_agent_ops
@@ -208,13 +207,20 @@ impl Registration for DeviceReply<'_> {
         } else {
             None
         };
+        // On disconnect the op can already be unknown while its question
+        // is still pending. Publish the first actual device observation
+        // once, even when it only changed the card.
+        let changed = changed
+            || (stored.is_none()
+                && before == "unknown"
+                && card_resolved_by.as_deref() == Some("nexbot"));
         sqlx::query("UPDATE app.cli_agent_ops SET registered_reply=$2,registered_valid=$3,registered_change=$4,registered_queue=$5 WHERE wid=app.current_wid() AND id=$1")
             .bind(op).bind(digest).bind(valid).bind(changed.then_some(self.observation)).bind(&queue).execute(tx.connection()).await.map_err(db_error)?;
         if let Some(teams) = self.teams
             && changed
         {
             if let Some((key, id)) = &card
-                && (status != "failed" || card_resolved_by.is_some())
+                && card_resolved_by.is_some()
             {
                 teams.team_request_closed(tx, key, id).await?;
             }
@@ -254,7 +260,6 @@ impl Sealed for ResolvedRequest<'_> {}
 impl Registration for ResolvedRequest<'_> {
     type Output = (String, Uuid);
     async fn record(&self, tx: &mut PgWrite) -> Result<Self::Output> {
-        tx.lock_workflow().await?;
         tx.cli_connected(self.device, self.socket).await?;
         let (key,created):(String,i64)=sqlx::query_as("SELECT session_key,created_at FROM app.cli_agent_requests
             WHERE wid=app.current_wid() AND id=$1 AND split_part(session_key,':',1)=$2 AND tool NOT LIKE 'nexbot:%' FOR UPDATE")
@@ -293,7 +298,6 @@ impl Sealed for StoppedAbandoned<'_> {}
 impl Registration for StoppedAbandoned<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.lock_workflow().await?;
         tx.cli_stopped_abandoned(self.op, self.key).await
     }
 }
@@ -306,7 +310,6 @@ impl Sealed for TeamWake<'_> {}
 impl Registration for TeamWake<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
-        tx.lock_workflow().await?;
         let device = field(self.action, "deviceId")?;
         if self.action["op"] != "wake" || !tx.cli_team_bound(self.action).await? {
             return Err(CoreError::Conflict);

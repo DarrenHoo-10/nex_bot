@@ -155,7 +155,7 @@ impl Services {
         tx.library_inventory(source, &self.cipher).await
     }
     async fn write(&self, tx: &mut PgWrite) -> Result<Inventory> {
-        tx.library_lock().await?;
+        tx.ensure_library_settings().await?;
         let source = self.memory.snapshot(tx).await?;
         tx.library_inventory(source, &self.cipher).await
     }
@@ -300,7 +300,7 @@ async fn detail(
     {
         drop(tx);
         // Legacy open-to-ack is best effort. Never overwrite a newer read
-        // or wait behind the workflow lock just to open an existing bookmark.
+        // or wait for a writer just to open an existing bookmark.
         let _ = tokio::time::timeout(Duration::from_millis(150), async {
             let fence = ctx.claim(store, &call).await?;
             let mut writer = store.write(&ctx, &fence).await?;
@@ -333,14 +333,14 @@ async fn write(
             return Err(CoreError::Invalid.into());
         }
         let key = text(&body["key"], 64)?;
-        tx.library_lock().await?;
+        tx.ensure_library_settings().await?;
         let source = svc.memory.catalog(&mut tx).await?;
         tx.library_close_unknown(&source, key, at).await?;
         tx.commit().await?;
         return Ok(ok(json!({"ok":true})));
     }
     let inv = if op == "reading-state" {
-        tx.library_lock().await?;
+        tx.ensure_library_settings().await?;
         tx.library_catalog(&*svc.memory, &svc.cipher).await?
     } else {
         svc.write(&mut tx).await?

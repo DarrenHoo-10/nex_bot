@@ -106,7 +106,6 @@ pub(super) async fn pair(
     client: &reqwest::Client,
 ) {
     let mut tx = db.other.write(ctx, f).await.unwrap();
-    tx.lock_workflow().await.unwrap();
     let ticket = tx.pairing_code("").await.unwrap();
     tx.commit().await.unwrap();
     // Claim immediately upon delivery. The same issuance path as CLI and

@@ -691,7 +691,10 @@ async fn cutover_is_atomic_and_cannot_steal_another_accounts_connection() {
             Err(CoreError::NotFound)
         );
         // Same entity MUST NOT refresh after expiry; a genuinely new connector UUID succeeds.
-        assert_eq!(reg(other, "available", "recent", "temp").await, Err(expired()));
+        assert_eq!(
+            reg(other, "available", "recent", "temp").await,
+            Err(expired())
+        );
         assert_eq!(reg(other, "claim", "recent", "temp").await, Err(expired()));
         assert_eq!(
             reg(other, "dial", "recent", "temp").await,
@@ -796,6 +799,40 @@ async fn incremental_queue_isolates_receivers_and_excludes_active_reviews() {
         );
         drop(read);
         let mut tx = store.write(&ctx, &fence).await.unwrap();
+        // Live approval publication works after the historical scan has
+        // sealed its checkpoint. An aborted attempt releases its unique key.
+        let mut staged = store.write(&ctx, &fence).await.unwrap();
+        sqlx::query("DELETE FROM app.wecom_queue WHERE wid=$1 AND kind='approval'")
+            .bind(db.wid)
+            .execute(staged.connection())
+            .await
+            .unwrap();
+        staged.commit().await.unwrap();
+        let mut aborted = store.write(&ctx, &fence).await.unwrap();
+        aborted
+            .queue_wecom_approval("local", "local")
+            .await
+            .unwrap();
+        drop(aborted);
+        let mut delivery = store.write(&ctx, &fence).await.unwrap();
+        assert!(delivery.wecom_pending("c", "").await.unwrap().is_empty());
+        delivery
+            .queue_wecom_approval("local", "local")
+            .await
+            .unwrap();
+        delivery
+            .queue_wecom_approval("local", "local")
+            .await
+            .unwrap();
+        delivery
+            .queue_wecom_approval("foreign", "foreign")
+            .await
+            .unwrap();
+        assert_eq!(
+            delivery.wecom_pending("c", "").await.unwrap(),
+            [json!("local")]
+        );
+        delivery.commit().await.unwrap();
         // Two publishers allocate ids in order but commit in reverse.
         let insert="INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,task_id)
                     VALUES(app.current_wid(),$1,$3,'local-owner',$2,'assistant','message','answer:'||$1,'new',1,$4)";
@@ -807,6 +844,8 @@ async fn incremental_queue_isolates_receivers_and_excludes_active_reviews() {
             .execute(tx.connection())
             .await
             .unwrap();
+        tx.queue_wecom_answer("late", "root", false).await.unwrap();
+        tx.queue_wecom_answer("late", "root", false).await.unwrap();
         let mut second = store.write(&ctx, &fence).await.unwrap();
         sqlx::query(insert)
             .bind("early")
@@ -822,8 +861,7 @@ async fn incremental_queue_isolates_receivers_and_excludes_active_reviews() {
         collector.commit().await.unwrap();
         tx.commit().await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        assert!(tx.wecom_new_candidates(false).await.unwrap());
-        tx.wecom_collect(false).await.unwrap();
+        assert!(!tx.wecom_new_candidates(false).await.unwrap());
         assert_eq!(tx.wecom_answers("c", (0, 0)).await.unwrap().len(), 2);
         assert!(!tx.wecom_reconcile("w2", "c2").await.unwrap());
         assert!(tx.wecom_reconcile("orphan", "missing").await.unwrap());
@@ -2759,9 +2797,13 @@ async fn wecom_state_preserves_expired_error_and_allows_disable_delete() {
 
         // Disabling an expired connector locally succeeds without hitting G registry.
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.wecom_disable("c-exp-ui", &json!({"id":"c-exp-ui","version":1,"enabled":false}), &key)
-            .await
-            .unwrap();
+        tx.wecom_disable(
+            "c-exp-ui",
+            &json!({"id":"c-exp-ui","version":1,"enabled":false}),
+            &key,
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         let after_disable = store
             .read(&ctx)
@@ -2785,7 +2827,15 @@ async fn wecom_state_preserves_expired_error_and_allows_disable_delete() {
         .await
         .unwrap();
         tx.commit().await.unwrap();
-        assert!(store.read(&ctx).await.unwrap().wecom_app("c-exp-ui").await.is_err());
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_app("c-exp-ui")
+                .await
+                .is_err()
+        );
     }
     isolated(scenario).await;
 }
@@ -2825,7 +2875,13 @@ async fn forgotten_answer_is_hidden_and_dequeued_while_other_messages_deliver() 
           VALUES(app.current_wid(),'answer:ans_retry','w','u','ans_retry',12,'retry',0,1);";
         db.seed(&store, &ctx, &fence, seed).await;
 
-        let row = store.read(&ctx).await.unwrap().wecom_app("c").await.unwrap();
+        let row = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .wecom_app("c")
+            .await
+            .unwrap();
         let r = Receiver::from_row(&row).unwrap();
 
         // Collect before forget: forgotten candidate, normal answer, and retryable answer are all queued.
@@ -2888,7 +2944,7 @@ async fn forgotten_answer_is_hidden_and_dequeued_while_other_messages_deliver() 
         .unwrap();
         assert_eq!(queued_ids, ["ans_keep", "ans_retry"]);
 
-        // An uncollected answer on the forgotten task is also skipped by wecom_collect.
+        // A late publication on the forgotten task cannot enter the queue.
         db.seed(
             &store,
             &ctx,
@@ -2898,6 +2954,9 @@ async fn forgotten_answer_is_hidden_and_dequeued_while_other_messages_deliver() 
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.queue_wecom_answer("ans_forget_late", "t_forget", false)
+            .await
+            .unwrap();
         assert!(!tx.wecom_collect(false).await.unwrap());
         tx.commit().await.unwrap();
         assert!(
@@ -2990,6 +3049,218 @@ async fn forgotten_answer_is_hidden_and_dequeued_while_other_messages_deliver() 
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
+async fn ancestor_forget_dequeues_descendants_and_delivery_check_preserves_transient_failures() {
+    async fn scenario(db: crate::postgres::fixture::Database) {
+        let store = db.store().await;
+        let ctx = chat::context(db.wid).await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let seed = "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+        INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+        INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name)
+          VALUES(app.current_wid(),'b','personal','local-owner','active','bot');
+        INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+          VALUES(app.current_wid(),'b','local-owner',200);
+        INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at)
+          VALUES(app.current_wid(),'conv_root','personal','local-owner','b','root','open',1),
+                (app.current_wid(),'conv_job','personal','local-owner','b','job','open',2),
+                (app.current_wid(),'conv_a2a','personal','local-owner','b','a2a','open',3),
+                (app.current_wid(),'conv_keep','personal','local-owner','b','keep','open',4);
+        INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at,workspace_id)
+          VALUES(app.current_wid(),'t_root','b','local-owner','conv_root','succeeded',1,50,2,'personal'),
+                (app.current_wid(),'t_job','b','local-owner','conv_job','succeeded',3,50,4,'personal'),
+                (app.current_wid(),'t_a2a','b','local-owner','conv_a2a','running',5,50,NULL,'personal'),
+                (app.current_wid(),'t_keep','b','local-owner','conv_keep','succeeded',6,50,7,'personal');
+        INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
+          VALUES(app.current_wid(),'job1','b','conv_job','t_root','bg','{}','job:1',3);
+        INSERT INTO app.a2a_messages(wid,id,call_id,parent_task_id,sender_bot_id,receiver_bot_id,child_conversation_id,child_task_id,root_task_id,depth,status,payload,created_at)
+          VALUES(app.current_wid(),'a2a1','a2a_call','t_root','b','b','conv_a2a','t_a2a','t_root',1,'running','{}',5);
+        INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,enabled,version,url,transport,created_at)
+          VALUES(app.current_wid(),'c','personal','local-owner','wecom','test',1,1,'wss://example.test','http',1);
+        INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at,owner_userid)
+          VALUES(app.current_wid(),'c','w','fixture','b','connected',1,'u');
+        INSERT INTO app.personal_wecom_task_origins(wid,task_id,connector_id,bot_id,receiver_generation,chat_id,chat_type,sender_userid)
+          VALUES(app.current_wid(),'t_root','c','b',1,'u','single','u'),
+                (app.current_wid(),'t_keep','c','b',1,'u','single','u');
+        INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+          VALUES(app.current_wid(),'run1','t_job','personal','local-owner','conv_job','b','run1',1,'worker','model',1,'m','active',1);
+        INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,authorization_snapshot_json,created_at)
+          VALUES(app.current_wid(),'call_job','t_job','run1','personal','local-owner','conv_job','b','run1','e1','p1','run','1','device','d','{}','{}',repeat('a',64),'awaiting_approval','{}',1),
+                (app.current_wid(),'call_a2a','t_a2a','run1','personal','local-owner','conv_a2a','b','run1','e2','p2','run','1','device','d','{}','{}',repeat('b',64),'awaiting_approval','{}',2),
+                (app.current_wid(),'call_keep','t_keep','run1','personal','local-owner','conv_keep','b','run1','e3','p3','run','1','device','d','{}','{}',repeat('c',64),'awaiting_approval','{}',3),
+                (app.current_wid(),'call_exp','t_keep','run1','personal','local-owner','conv_keep','b','run1','e4','p4','run','1','device','d','{}','{}',repeat('d',64),'awaiting_approval','{}',4);
+        INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
+          VALUES(app.current_wid(),'appr_job','call_job','personal','local-owner',repeat('a',64),1,'pending',1,9000000000000),
+                (app.current_wid(),'appr_a2a','call_a2a','personal','local-owner',repeat('b',64),1,'pending',2,9000000000000),
+                (app.current_wid(),'appr_keep','call_keep','personal','local-owner',repeat('c',64),1,'pending',3,9000000000000),
+                (app.current_wid(),'appr_exp','call_exp','personal','local-owner',repeat('d',64),1,'pending',4,1);
+        INSERT INTO app.approval_reviews
+          VALUES(app.current_wid(),'rev_keep','NexBot','appr_keep',decode('00','hex'),1,1,9000000000000);
+        INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id,task_id)
+          VALUES(app.current_wid(),'ans_job','personal','b','local-owner',1,'assistant','result','job-report:rep1','JOB_SECRET',10,'conv_job','t_job'),
+                (app.current_wid(),'ans_keep','personal','b','local-owner',2,'assistant','message','answer:k1','LIVE_TEXT',11,'conv_keep','t_keep');
+        INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
+          VALUES(app.current_wid(),'rep1','job1','t_job','ready','ok',1,'ans_job',10);
+        INSERT INTO app.personal_wecom_outbound(wid,source_key,wecom_bot_id,chat_id,answer_id,created_at,state,retry_at,receiver_generation)
+          VALUES(app.current_wid(),'answer:ans_keep','w','u','ans_keep',11,'retry',0,1);";
+        db.seed(&store, &ctx, &fence, seed).await;
+
+        let row = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .wecom_app("c")
+            .await
+            .unwrap();
+        let r = Receiver::from_row(&row).unwrap();
+        let vault = core_domain::domains::vault::VaultKey::from_root(&[7; 32], None).unwrap();
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.queue_wecom_answer("ans_job", "t_job", true)
+            .await
+            .unwrap();
+        tx.queue_wecom_answer("ans_keep", "t_keep", false)
+            .await
+            .unwrap();
+        tx.queue_wecom_approval("appr_job", "call_job")
+            .await
+            .unwrap();
+        tx.queue_wecom_approval("appr_a2a", "call_a2a")
+            .await
+            .unwrap();
+        tx.queue_wecom_approval("appr_keep", "call_keep")
+            .await
+            .unwrap();
+        tx.queue_wecom_approval("appr_exp", "call_exp")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        // Forgetting the ancestor origin task immediately dequeues descendant
+        // job-report answers and job/A2A approvals via wecom_dequeue_forgotten.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.memory_forgotten_tasks(wid,task_id) VALUES(app.current_wid(),'t_root')",
+        )
+        .await;
+        let remaining: Vec<(String, String)> =
+            sqlx::query_as("SELECT kind,id FROM app.wecom_queue WHERE wid=$1 ORDER BY kind,id")
+                .bind(db.wid)
+                .fetch_all(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(
+            remaining,
+            [
+                ("answer".into(), "ans_keep".into()),
+                ("approval".into(), "appr_exp".into()),
+                ("approval".into(), "appr_keep".into()),
+            ]
+        );
+
+        // Simulate concurrent enqueue committing after ancestor forget:
+        // stale rows stay visible to scanners, wecom_check_delivery marks them
+        // PermanentInvalid, and wecom_dequeue_invalid removes only them.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.wecom_queue(wid,kind,id,connector_id,generation,created_at,position)
+             VALUES(app.current_wid(),'answer','ans_job','c',1,10,1),
+                   (app.current_wid(),'approval','appr_job','c',1,1,1)",
+        )
+        .await;
+        let answers = store
+            .read(&ctx)
+            .await
+            .unwrap()
+            .wecom_answers("c", (0, 0))
+            .await
+            .unwrap();
+        let ans_job = answers.iter().find(|v| v["id"] == "ans_job").unwrap();
+        let ans_keep = answers.iter().find(|v| v["id"] == "ans_keep").unwrap();
+        assert!(
+            store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_pending("c", "")
+                .await
+                .unwrap()
+                .contains(&json!("appr_job"))
+        );
+
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert_eq!(
+            tx.wecom_check_delivery(&r, "t_job", Some(ans_job))
+                .await
+                .unwrap(),
+            WecomDeliveryCheck::PermanentInvalid
+        );
+        assert_eq!(
+            tx.wecom_check_delivery(&r, "t_job", None).await.unwrap(),
+            WecomDeliveryCheck::PermanentInvalid
+        );
+        assert!(
+            tx.wecom_dequeue_invalid(&r, "answer", "ans_job")
+                .await
+                .unwrap()
+        );
+        assert!(
+            tx.wecom_dequeue_invalid(&r, "approval", "appr_job")
+                .await
+                .unwrap()
+        );
+
+        // Temporary failures must NEVER be classified PermanentInvalid:
+        // 1. Stale message snapshot (content edited while still live) -> Defer.
+        let mut stale_content = ans_keep.clone();
+        stale_content["content"] = json!("OLDER_TEXT");
+        assert_eq!(
+            tx.wecom_check_delivery(&r, "t_keep", Some(&stale_content))
+                .await
+                .unwrap(),
+            WecomDeliveryCheck::Defer
+        );
+        // 2. Stale receiver version -> Err (receiver changed, not permanent).
+        let mut stale_receiver = r.clone();
+        stale_receiver.version = 999;
+        assert!(
+            tx.wecom_check_delivery(&stale_receiver, "t_keep", Some(ans_keep))
+                .await
+                .is_err()
+        );
+        // 3. Approval hidden by active auto-approval review -> not missing.
+        assert_eq!(
+            tx.wecom_approval("appr_keep", &vault).await,
+            Err(CoreError::NotFound)
+        );
+        assert!(!tx.wecom_approval_missing("appr_keep").await.unwrap());
+
+        // Maintenance prunes permanently expired approvals while preserving
+        // retryable live answers and actively reviewed live approvals.
+        tx.wecom_maintain(false).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let after_maintain: Vec<(String, String)> =
+            sqlx::query_as("SELECT kind,id FROM app.wecom_queue WHERE wid=$1 ORDER BY kind,id")
+                .bind(db.wid)
+                .fetch_all(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(
+            after_maintain,
+            [
+                ("answer".into(), "ans_keep".into()),
+                ("approval".into(), "appr_keep".into()),
+            ]
         );
     }
     isolated(scenario).await;

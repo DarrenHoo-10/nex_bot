@@ -95,7 +95,6 @@ async fn binding(
     if item.domain != Domain::Memory {
         return Ok(None);
     }
-    tx.lock_workflow().await?;
     let row:Option<Value>=opt!(tx,"SELECT jsonb_build_object('bot',w.bot_id,'kind',w.kind,'ids',w.source_ids,
         'hash',w.source_hash,'stamp',w.organizer_stamp,'import',w.import_id,
         'cursor',CASE WHEN w.import_id IS NULL THEN jsonb_build_array(a.cursor_seq,a.cursor_offset)

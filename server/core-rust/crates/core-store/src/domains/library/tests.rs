@@ -106,13 +106,13 @@ async fn rollback_revoke_and_late_completion() {
             .unwrap()
             .remove(0);
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let revoke =
             "UPDATE app.memory_documents SET access_level='L3' WHERE wid=app.current_wid()";
         sqlx::query(revoke).execute(tx.connection()).await.unwrap();
         drop(tx);
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let count = "SELECT (SELECT count(*) FROM app.library_inputs)+(SELECT count(*) FROM app.library_drafts)+(SELECT count(*) FROM app.document_chunks)+(SELECT count(*) FROM app.document_chunk_vectors)+(SELECT count(*) FROM app.matter_vectors)";
         assert_eq!(
             sqlx::query_scalar::<_, i64>(count)
@@ -270,19 +270,19 @@ async fn library_work_plan_and_restartable_matter_cursor() {
         drop(read);
         let folders=[("repo".to_owned(),"bot".to_owned())];
         let legacy=(2,"t0".to_owned());let end=(5,"t2".to_owned());
-        let mut tx=store.write(&ctx,&fence).await.unwrap();tx.library_lock().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();tx.ensure_library_settings().await.unwrap();
         let cursor=tx.library_folders(&folders,&legacy,10).await.unwrap().remove(0);
         assert_eq!(cursor.covered,legacy);
         tx.library_progress(&cursor,end.clone(),10,true,None).await.unwrap();
         tx.commit().await.unwrap();
-        let mut tx=store.write(&ctx,&fence).await.unwrap();tx.library_lock().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();tx.ensure_library_settings().await.unwrap();
         assert!(tx.library_folders(&folders,&legacy,600009).await.unwrap().is_empty());
         let retry=tx.library_folders(&folders,&legacy,600010).await.unwrap().remove(0);
         assert_eq!(retry.retry,end);assert_eq!(retry.covered,legacy);
         tx.library_progress(&retry,end.clone(),600010,false,None).await.unwrap();
         assert!(tx.library_progress(&retry,end.clone(),600010,false,None).await.is_err());
         tx.commit().await.unwrap();
-        let mut tx=store.write(&ctx,&fence).await.unwrap();tx.library_lock().await.unwrap();
+        let mut tx=store.write(&ctx,&fence).await.unwrap();tx.ensure_library_settings().await.unwrap();
         let current=tx.library_folders(&folders,&legacy,600011).await.unwrap().remove(0);
         assert_eq!(current.covered,end);assert_eq!(current.failures,0);
     }).await
@@ -399,7 +399,7 @@ async fn ten_thousand_page_catalog_reads_only_requested_bodies() {
             INSERT INTO app.catalog_fixture SELECT app.current_wid(),n,repeat('示例',128)||' [[p'||(n%10000+1)||']]' FROM generate_series(1,10000)n;").await;
         let b=Book{id:"atlas".into(),scope:"workspace".into(),index_document_id:Some("d1".into()),..Default::default()};
         for from in (1..=10000).step_by(500){
-            let mut tx=store.write(&ctx,&fence).await.unwrap();tx.library_lock().await.unwrap();
+            let mut tx=store.write(&ctx,&fence).await.unwrap();tx.ensure_library_settings().await.unwrap();
             let rows=sqlx::query_as::<_,(i32,String)>("SELECT n,body FROM app.catalog_fixture WHERE wid=app.current_wid() AND n>=$1 ORDER BY n LIMIT 500")
                 .bind(from).fetch_all(tx.connection()).await.unwrap();
             let pages=rows.into_iter().map(|(n,body)|doc(n,body).page).collect::<Vec<_>>();
@@ -509,7 +509,7 @@ async fn reminder_persists_one_zone_across_dst() {
         .unwrap();
         let before = 1_772_895_600_000i64;
         let mut writer = store.write(&ctx, &fence).await.unwrap();
-        writer.library_lock().await.unwrap();
+        writer.ensure_library_settings().await.unwrap();
         writer
             .library_save_reminders(&mut prefs, &cipher, before)
             .await
@@ -546,7 +546,7 @@ async fn command_receipt_commits_with_book_and_retires_payload() {
         let data=json!({"receipt":receipt,"request":request,"response":page.content,"refs":[{"book":"demo","doc":"a"}]});
         for commit in [false,true]{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.library_lock().await.unwrap();
+            tx.ensure_library_settings().await.unwrap();
             tx.insert_book(&inv,&book,100).await.unwrap();
             tx.library_cache_pages(&book,std::slice::from_ref(&page)).await.unwrap();
             tx.library_command_save(&receipt,&request,Some(&data),&cipher,100).await.unwrap();
@@ -558,7 +558,7 @@ async fn command_receipt_commits_with_book_and_retires_payload() {
             assert_eq!(read.library_command_result(&receipt,&request,&cipher).await.unwrap(),commit.then(||data.clone()));
         }
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let raw:String=sqlx::query_scalar("SELECT ciphertext FROM app.library_command_results WHERE wid=app.current_wid()").fetch_one(tx.connection()).await.unwrap();
         assert!(!raw.contains("合成原文"));
         tx.library_invalidate("a",true).await.unwrap();
@@ -580,7 +580,7 @@ async fn command_replay_and_revocation_use_indexes() {
         db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid())").await;
         for i in 0..10{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.library_lock().await.unwrap();
+            tx.ensure_library_settings().await.unwrap();
             for sql in [
                 "INSERT INTO app.library_command_receipts SELECT app.current_wid(),lpad(n::text,64,'0'),repeat('a',64),n FROM generate_series($1::int,$2::int)n",
                 "INSERT INTO app.library_command_results SELECT app.current_wid(),lpad(n::text,64,'0'),'fixture' FROM generate_series($1::int,$2::int)n",
@@ -619,7 +619,7 @@ async fn deletion_locks_only_the_approved_book_by_primary_key() {
         .await;
         for start in (0..10000).step_by(500) {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.library_lock().await.unwrap();
+            tx.ensure_library_settings().await.unwrap();
             sqlx::query(
                 "INSERT INTO app.kb_books
                  (wid,id,workspace_id,owner_user_id,slug,title,description,scope,status,version,created_at,updated_at)
@@ -634,7 +634,7 @@ async fn deletion_locks_only_the_approved_book_by_primary_key() {
             .await
             .unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let sql = format!(
             "EXPLAIN (ANALYZE,FORMAT JSON) {}",
             super::commands::LOCK_DELETE_BOOK
@@ -811,7 +811,7 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
         );
         store.register_result(&ctx, &fence, &first).await.unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         tx.library_invalidate("doc", false).await.unwrap();
         tx.commit().await.unwrap();
         let stale = EmbeddingResult::new(&next, &lines, &other, 6, true).unwrap();
@@ -860,7 +860,7 @@ async fn embedding_registration_is_atomic_and_rejects_replays_with_other_results
 mod invalidation_tests;
 
 #[tokio::test]
-async fn retry_takes_workflow_first() {
+async fn retry_only_updates_its_ticket() {
     isolated(|db|async move{
         let ctx=context(db.wid).await;
         let store=db.store().await;
@@ -870,13 +870,12 @@ async fn retry_takes_workflow_first() {
         let ticket=tx.library_ticket("d").await.unwrap().unwrap();
         tx.library_retry(&ticket,1).await.unwrap();
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted").fetch_one(tx.connection()).await.unwrap();
-        assert!(n>0);
-        tx.lock_workflow().await.unwrap();
+        assert_eq!(n,0);
     }).await;
 }
 
 #[tokio::test]
-async fn mark_seen_takes_workflow_first() {
+async fn mark_seen_only_updates_its_chapter() {
     isolated(|db|async move{
         let ctx=context(db.wid).await;
         let store=db.store().await;
@@ -885,8 +884,7 @@ async fn mark_seen_takes_workflow_first() {
         let mut tx=store.write(&ctx,&fence).await.unwrap();
         tx.library_ack_matter(&json!({"id":"ch","revision":"rev2","blocks":[]}),None).await.unwrap();
         let n:i64=sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted").fetch_one(tx.connection()).await.unwrap();
-        assert!(n>0);
-        tx.lock_workflow().await.unwrap();
+        assert_eq!(n,0);
     }).await;
 }
 
@@ -902,7 +900,7 @@ async fn legacy_reading_missing_catalog() {
         let p=Page{id:"old".into(),content:"sample".into(),title:"legacy".into(),version:1,..Default::default()};
         let b=Book{id:"old".into(),legacy:true,scope:"workspace".into(),pages:vec![p.clone()],..Default::default()};
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         tx.library_cache_pages(&b,&[p]).await.unwrap();
         let chapter:String=sqlx::query_scalar("SELECT meta#>>'{chapters,0,id}' FROM app.library_page_catalog").fetch_one(tx.connection()).await.unwrap();
         sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved) VALUES(app.current_wid(),$1,'legacy',true)").bind(&chapter).execute(tx.connection()).await.unwrap();
@@ -947,7 +945,7 @@ async fn book_delete_projection_only_10000() {
         )
         .await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let start = std::time::Instant::now();
         let ids = (0..10000).map(|i| format!("doc-{i}")).collect::<Vec<_>>();
         tx.library_forget_pages(&ids.iter().map(String::as_str).collect::<Vec<_>>())
@@ -973,7 +971,7 @@ async fn organizer_release_wakes_only_its_plans_in_all_three_queues() {
         db.seed(&store,&ctx,&fence,"INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
             INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,1,0,0)").await;
         let mut tx = store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         tx.library_folders(&[("a".into(),"b".into()),("d".into(),"b".into())],&(0,String::new()),1).await.unwrap();
         for id in ["a","b","c","d"] {
             let mut f = Flight {
@@ -1003,4 +1001,226 @@ async fn organizer_release_wakes_only_its_plans_in_all_three_queues() {
         tx.commit().await.unwrap();
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM app.library_actions").fetch_one(&db.admin).await.unwrap(),0);
     }).await
+}
+
+#[tokio::test]
+async fn compose_guard_rejects_concurrent_disable_and_stale_settings() {
+    isolated(|db: Database| async move {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+             INSERT INTO app.library_settings(wid,id,initialized,compose_enabled,version)
+               VALUES(app.current_wid(),1,false,true,0);
+             INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,
+                 source_json,status,created_at,updated_at,version,access_level,summary)
+               VALUES(app.current_wid(),'doc','personal','local-owner','workspace','title','doc',repeat('a',64),'{}','active',1,1,1,'L1','');
+             INSERT INTO app.memory_content(wid,document_id,content) VALUES(app.current_wid(),'doc','body');",
+        )
+        .await;
+        let chapter = shelf::Chapter {
+            id: "ch-guard".into(),
+            title: "标题".into(),
+            sources: vec![],
+            material: json!({"item":{"id":"document:doc"}}),
+            paragraphs: vec![],
+            fingerprint: "fp-guard".into(),
+            meta: json!({}),
+        };
+        let keys = work::dependencies(&chapter, "b");
+        let mut read = store.read(&ctx).await.unwrap();
+        let revision = read.library_job_revision().await.unwrap();
+        let prior = read.library_dependency_versions(&keys).await.unwrap();
+        drop(read);
+
+        // Concurrent disable commits before composer verifies settings FK.
+        let mut tx1 = store.write(&ctx, &fence).await.unwrap();
+        tx1.ensure_library_settings().await.unwrap();
+        assert!(
+            tx1.library_draft_guarded(&chapter, "b", 10, 0, revision.1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let advisory: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory' AND granted",
+        )
+        .fetch_one(tx1.connection())
+        .await
+        .unwrap();
+        assert_eq!(advisory, 0);
+
+        let mut tx2 = store.write(&ctx, &fence).await.unwrap();
+        tx2.ensure_library_settings().await.unwrap();
+        tx2.library_options(&json!({"composeEnabled":false}))
+            .await
+            .unwrap();
+        tx2.commit().await.unwrap();
+
+        assert!(
+            !tx1.library_verify_compose(0, revision, &keys, &prior)
+                .await
+                .unwrap()
+        );
+        drop(tx1);
+
+        let drafts: i64 = sqlx::query_scalar("SELECT count(*) FROM app.library_drafts")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(drafts, 0);
+
+        // Stale settings version is also rejected after re-enabling (version 2 != 0).
+        let mut tx3 = store.write(&ctx, &fence).await.unwrap();
+        tx3.ensure_library_settings().await.unwrap();
+        tx3.library_options(&json!({"composeEnabled":true}))
+            .await
+            .unwrap();
+        tx3.commit().await.unwrap();
+
+        let mut tx4 = store.write(&ctx, &fence).await.unwrap();
+        tx4.ensure_library_settings().await.unwrap();
+        assert!(
+            tx4.library_draft_guarded(&chapter, "b", 20, 0, revision.1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !tx4.library_verify_compose(0, revision, &keys, &prior)
+                .await
+                .unwrap()
+        );
+        drop(tx4);
+        let drafts: i64 = sqlx::query_scalar("SELECT count(*) FROM app.library_drafts")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(drafts, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn compose_guard_rejects_deleted_and_forgotten_sources() {
+    isolated(|db: Database| async move {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+             INSERT INTO app.library_settings(wid,id,initialized,compose_enabled,version)
+               VALUES(app.current_wid(),1,false,true,0);
+             INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,
+                 source_json,status,created_at,updated_at,version,access_level,summary)
+               SELECT app.current_wid(),k,'personal','local-owner','workspace','title',k,repeat('a',64),'{}','active',1,1,1,'L1',''
+               FROM unnest(ARRAY['doc1','doc2','doc3','doc4']) k;
+             INSERT INTO app.memory_content(wid,document_id,content)
+               SELECT app.current_wid(),k,'body' FROM unnest(ARRAY['doc1','doc2','doc3','doc4']) k;",
+        )
+        .await;
+        let chapter_for = |id: &str, doc: &str| shelf::Chapter {
+            id: id.into(),
+            title: "标题".into(),
+            sources: vec![],
+            material: json!({"item":{"id":format!("document:{doc}")}}),
+            paragraphs: vec![],
+            fingerprint: format!("fp-{id}"),
+            meta: json!({}),
+        };
+        let keys1 = vec!["document:doc1".to_owned()];
+        let keys2 = vec!["document:doc2".to_owned()];
+        let mut read = store.read(&ctx).await.unwrap();
+        let revision = read.library_job_revision().await.unwrap();
+        let prior1 = read.library_dependency_versions(&keys1).await.unwrap();
+        let prior2 = read.library_dependency_versions(&keys2).await.unwrap();
+        drop(read);
+
+        // Soft-deleted document is rejected before commit.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "UPDATE app.memory_documents SET status='deleted' WHERE id='doc1'",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.library_sources_not_forgotten(&keys1).await.unwrap());
+        assert!(
+            !tx.library_verify_compose(0, revision, &keys1, &prior1)
+                .await
+                .unwrap()
+        );
+        drop(tx);
+
+        // Pending forget target is rejected even before memory_documents status changes.
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.memory_pending_targets(wid,kind,target_id,rule_id)
+               VALUES(app.current_wid(),'documents','doc2','rule-1')",
+        )
+        .await;
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        assert!(!tx.library_sources_not_forgotten(&keys2).await.unwrap());
+        assert!(
+            !tx.library_verify_compose(0, revision, &keys2, &prior2)
+                .await
+                .unwrap()
+        );
+        drop(tx);
+
+        // Committed guarded drafts clear check_privacy_epoch at commit, and a
+        // subsequent privacy cut prunes only drafts whose sources are forgotten.
+        let ch3 = chapter_for("ch3", "doc3");
+        let ch4 = chapter_for("ch4", "doc4");
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
+        assert!(
+            tx.library_draft_guarded(&ch3, "b", 10, 0, revision.1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            tx.library_draft_guarded(&ch4, "b", 10, 0, revision.1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        tx.commit().await.unwrap();
+
+        let pending_epoch: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.library_drafts WHERE check_privacy_epoch IS NOT NULL",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(pending_epoch, 0);
+
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.memory_pending_targets(wid,kind,target_id,rule_id)
+               VALUES(app.current_wid(),'documents','doc4','rule-2');
+             UPDATE app.sync_head SET privacy_epoch=privacy_epoch+1;",
+        )
+        .await;
+        let surviving: Vec<String> =
+            sqlx::query_scalar("SELECT chapter_id FROM app.library_drafts ORDER BY chapter_id")
+                .fetch_all(&db.admin)
+                .await
+                .unwrap();
+        assert_eq!(surviving, ["ch3"]);
+    })
+    .await;
 }

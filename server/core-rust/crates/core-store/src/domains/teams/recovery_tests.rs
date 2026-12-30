@@ -29,7 +29,6 @@ const HEAD: &str =
     "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());";
 
 async fn seed_sweep(tx: &mut PgWrite, runs: i32) {
-    tx.lock_workflow().await.unwrap();
     let now = tx.team_time().await.unwrap();
     sqlx::query(
         "INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at,next_check)
@@ -578,7 +577,6 @@ async fn repeated_confirmation_is_idempotent_and_sweep_keeps_live_work_and_unkno
             Err(CoreError::Conflict)
         );
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         assert_eq!(tx.cursor().await.unwrap(), cursor);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
@@ -1165,3 +1163,6 @@ async fn inline_reply_cannot_claim_another_request() {
     }
     isolated(scenario).await
 }
+
+#[path = "concurrency_tests.rs"]
+mod concurrency_tests;

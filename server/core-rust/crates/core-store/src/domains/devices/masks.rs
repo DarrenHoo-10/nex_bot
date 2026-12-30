@@ -1,7 +1,10 @@
 use super::*;
 use crate::postgres::PgRead;
 use core_domain::domains::vault::{Masks, Values, VaultKey};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use zeroize::Zeroizing;
 
 const EXPIRED: &str = "结果含已失效的密钥，未保存";
@@ -63,7 +66,6 @@ impl PgWrite {
         op: &Operation,
         key: &VaultKey,
     ) -> Result<DeviceInjection> {
-        self.lock_workflow().await?;
         let secret = op.secret.as_ref().ok_or(CoreError::Invalid)?;
         let mut values = Vec::new();
         let mut remember = |v: &Value| -> Result<()> {
@@ -123,17 +125,17 @@ impl PgWrite {
     }
 }
 
-/// A repeatable-read view of the same active set used by D16. Individual
-/// versions also change on deletion and restore. MAX(version) misses edits.
+/// The vault snapshot and dispatch references come from one repeatable read.
 struct Revision {
     wid: Uuid,
-    active: Vec<(String, i64)>,
+    cut: Uuid,
+    epoch: i64,
     binding: Option<(String, String, String, String, bool)>,
 }
 
 pub struct DeviceMasks {
     revision: Revision,
-    masks: Masks,
+    masks: Arc<Masks>,
     expired: bool,
     legacy: bool,
 }
@@ -144,19 +146,6 @@ pub struct PreparedDeviceResult {
     pub(super) digest: String,
     pub(super) legacy_digest: Option<String>,
     pub(super) read_media: Option<super::read_media::PreparedReadMedia>,
-}
-
-impl<M: Send> PgTx<M> {
-    async fn device_mask_versions(&mut self) -> Result<Vec<(String, i64)>> {
-        sqlx::query_as(
-            "SELECT id,version FROM app.vault_items
-                       WHERE wid=$1 AND deleted_at IS NULL ORDER BY id",
-        )
-        .bind(self.context().wid())
-        .fetch_all(self.connection())
-        .await
-        .map_err(db_error)
-    }
 }
 
 impl PgRead {
@@ -185,13 +174,15 @@ impl PgRead {
     }
 
     async fn base_masks(&mut self, key: &VaultKey) -> Result<DeviceMasks> {
+        let (epoch, masks) = self.vault_mask_snapshot(key).await?;
         Ok(DeviceMasks {
             revision: Revision {
                 wid: self.context().wid(),
-                active: self.device_mask_versions().await?,
+                cut: self.cut_id(),
+                epoch,
                 binding: None,
             },
-            masks: self.vault_masks(key).await?,
+            masks,
             expired: false,
             legacy: false,
         })
@@ -226,7 +217,7 @@ impl PgRead {
         plan.legacy = legacy;
         if let Some(injection) = injection {
             for value in &injection.values {
-                plan.masks.include_injected(value);
+                Arc::make_mut(&mut plan.masks).include_injected(value);
             }
             return Ok(plan);
         }
@@ -268,7 +259,7 @@ impl PgRead {
                 stamp != item.stamp
             };
             if !changed && let Some(value) = item.values.field(&field).filter(|s| !s.is_empty()) {
-                plan.masks.include_injected(value);
+                Arc::make_mut(&mut plan.masks).include_injected(value);
             } else {
                 plan.expired = true;
                 break;
@@ -279,6 +270,18 @@ impl PgRead {
 }
 
 impl DeviceMasks {
+    /// Re-mask the original input on retry, keeping even the values removed
+    /// since the first attempt. Never put call-specific material in the cache.
+    pub fn retain_previous(&mut self, previous: &mut Option<(Arc<Masks>, bool)>) {
+        if let Some((old, expired)) = previous.take() {
+            self.expired |= expired;
+            if !self.expired && !Arc::ptr_eq(&old, &self.masks) {
+                Arc::make_mut(&mut self.masks).merge(&old);
+            }
+        }
+        *previous = Some((self.masks.clone(), self.expired));
+    }
+
     /// Consumed on a blocking worker after releasing the read snapshot.
     pub fn prepare(self, value: &Value) -> Result<PreparedDeviceResult> {
         self.prepare_value(value).map(|(prepared, _)| prepared)
@@ -328,7 +331,7 @@ impl PreparedDeviceResult {
     pub(super) fn read_media(&self) -> Option<&super::read_media::PreparedReadMedia> {
         self.read_media.as_ref()
     }
-    pub(super) async fn verify(&self, tx: &mut PgWrite, proof: &ReceiptProof<'_>) -> Result<()> {
+    pub(super) fn verify(&self, tx: &PgWrite, proof: &ReceiptProof<'_>) -> Result<()> {
         if let Some((id, device, digest, wire, failed)) = &self.revision.binding
             && (id != proof.id
                 || device != proof.device
@@ -338,18 +341,20 @@ impl PreparedDeviceResult {
         {
             return Err(CoreError::InputMismatch);
         }
-        if self.revision.wid != tx.context().wid() {
+        if self.revision.wid != tx.context().wid() || self.revision.cut != tx.cut_id() {
             return Err(CoreError::Forbidden);
         }
-        // D16 edits take the same workflow lock before changing the active set.
-        tx.lock_workflow().await?;
-        if self.revision.active != tx.device_mask_versions().await? {
-            return Err(CoreError::Vault {
+        Ok(())
+    }
+
+    pub(super) async fn verify_masks(&self, tx: &mut PgWrite) -> Result<()> {
+        match tx.check_vault_mask_epoch(self.revision.epoch).await {
+            Err(CoreError::Conflict) => Err(CoreError::Vault {
                 status: 409,
                 code: Some("device_masks_changed"),
                 message: "密钥版本已变化，请重新核对设备结果".into(),
-            });
+            }),
+            outcome => outcome,
         }
-        Ok(())
     }
 }

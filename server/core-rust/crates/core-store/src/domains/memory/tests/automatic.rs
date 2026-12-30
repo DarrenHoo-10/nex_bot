@@ -50,7 +50,7 @@ async fn ten_thousand_automatic_memories_under_forced_rls() {
         db.seed(&store,&ctx,&fence,"INSERT INTO app.assistant_memory_migrations(wid,bot_id,name,state,snapshot_rowid,started_at)
             SELECT app.current_wid(),'a',name,state,(SELECT max(legacy_seq) FROM app.assistant_memories),1
              FROM (VALUES('topics-v1','done'),('dedupe-v1','running')) s(name,state)").await;
-        sqlx::query("ANALYZE app.assistant_memories,app.assistant_topics,app.assistant_topic_evidence,app.user_topic_access,app.message,app.memory_vectors,app.memory_posting,app.memory_forget_rules")
+        sqlx::query("ANALYZE app.assistant_memories,app.assistant_memory_refs,app.assistant_topics,app.assistant_topic_evidence,app.user_topic_access,app.message,app.memory_vectors,app.memory_posting,app.memory_forget_rules")
            .execute(&db.admin).await.unwrap();
         let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
         let filter=Filter{exact:true,model:Some(("test",DENSE_DIMS)),..Default::default()};
@@ -65,7 +65,7 @@ async fn ten_thousand_automatic_memories_under_forced_rls() {
             let mut tx=store.read(&ctx).await.unwrap();
             let runtime:bool=sqlx::query_scalar("SELECT current_user LIKE '%_runtime' AND NOT rolsuper AND NOT rolbypassrls
               AND (SELECT bool_and(relforcerowsecurity AND row_security_active(oid)) FROM pg_class WHERE oid IN
-                 ('app.assistant_memories'::regclass,'app.assistant_topic_evidence'::regclass,'app.message'::regclass,'app.memory_vectors'::regclass))
+                 ('app.assistant_memories'::regclass,'app.assistant_memory_refs'::regclass,'app.assistant_topic_evidence'::regclass,'app.message'::regclass,'app.memory_vectors'::regclass))
               FROM pg_roles WHERE rolname=current_user").fetch_one(tx.connection()).await.unwrap();
             assert!(runtime);
             macro_rules! measure {
@@ -181,7 +181,7 @@ async fn fifty_thousand_dense_candidates_are_authorized_before_return() {
                SELECT app.current_wid(),'m'||((i-10001)/4+1),'m'||i,i FROM generate_series({lo},{hi}) i WHERE i>10000",hi=lo+99)).await;
         }
         let query=seed_vector_count(&store,&ctx,&fence,Pool::Memory,50000).await;
-        sqlx::query("ANALYZE app.memory_vectors,app.assistant_memories,app.assistant_topics,app.assistant_topic_evidence,app.message").execute(&db.admin).await.unwrap();
+        sqlx::query("ANALYZE app.memory_vectors,app.assistant_memories,app.assistant_memory_refs,app.assistant_topics,app.assistant_topic_evidence,app.message").execute(&db.admin).await.unwrap();
         let reader=Reader{owner:"fixture",bot:"a",public:false,search_allowed:true};
         for pending in [false,true]{
             store.renew(&ctx,&fence).await.unwrap();
@@ -222,4 +222,166 @@ async fn usage_never_includes_tomorrow() {
         assert_eq!(view["trend"][0]["calls"],1);
         assert_eq!(view["calls"][0]["id"],"-1");
     }).await;
+}
+
+#[tokio::test]
+async fn current_refs_keep_order_and_require_every_visible_source() {
+    isolated(|db| async move {
+        let store = db.store().await;
+        let ctx = workspace(db.wid, 1).0;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let seed = |sql| db.seed(&store, &ctx, &fence, sql);
+        seed(BASE).await;
+        seed(r#"INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+                INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json)
+                VALUES(app.current_wid(),'ep','a','chat','e1','e2',2,3,'标题','摘要','','[ ]',1,4,'','{"n": 1}')"#).await;
+        let body = "标题\n摘要\n\n[ ]\n{\"n\": 1}";
+        let msg = json!({"id":"msg","hash":hash("周报"),"legacy":"keep"});
+        let ep = json!({"id":"episode:ep","hash":hash(body)});
+        let refs = json!([ep, msg, msg]);
+        let cases = [
+            ("mixed", refs.clone()),
+            ("empty", json!([])),
+            ("malformed", json!([msg, null])),
+            ("numeric", json!([{"id":42}])),
+            ("missing", json!([msg,{"id":"msg"}])),
+            ("stale", json!([msg,{"id":"msg","hash":"stale"}])),
+        ];
+        let inserts = cases.iter().map(|(id,refs)| {
+                sqlx::query("INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,version,created_at,updated_at)
+                  VALUES(app.current_wid(),$1,'a','fact','混合','混合', $2,2,1,2)")
+                  .bind(*id).bind(refs.to_string())
+            }).collect::<Vec<_>>();
+        db.seed_queries(&store, &ctx, &fence, inserts).await;
+        seed(
+            r#"INSERT INTO app.assistant_memory_versions(wid,id,version,content,refs_json,created_at)
+                 VALUES(app.current_wid(),'mixed',1,'old','[{"id":"history-only"}]',1)"#,
+        )
+        .await;
+        let ids: Vec<_> = cases.iter().map(|(id, _)| id.to_string()).collect();
+        let reader = Reader {
+            owner: "fixture",
+            bot: "a",
+            public: false,
+            search_allowed: true,
+        };
+        let filter = Filter {
+            ids: &ids,
+            exact: true,
+            ..Default::default()
+        };
+        let mut tx = store.read(&ctx).await.unwrap();
+        let rows = tx
+            .memory_rows(&reader, Pool::Memory, &filter, 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "mixed");
+        assert_eq!(rows[0].extra["refs"], refs);
+        let agent = tx.automatic_by_query("fixture", "混合").await.unwrap();
+        assert_eq!(agent.len(), 1);
+        assert_eq!(agent[0].extra["refs"], refs);
+        let scalar = format!(
+            "WITH {} SELECT m.id FROM app.assistant_memories m
+              LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
+              WHERE m.wid=app.current_wid() AND m.id=ANY($4) AND {}",
+            read::SOURCES,
+            read::VERIFIED
+        );
+        let verified: Vec<String> = sqlx::query_scalar(&scalar)
+            .bind("fixture")
+            .bind(false)
+            .bind("a")
+            .bind(&ids)
+            .fetch_all(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(verified, ["mixed"]);
+        let bound = [
+            "memory:mixed".to_owned(),
+            "message:msg".to_owned(),
+            "message:episode:ep".to_owned(),
+        ];
+        assert!(
+            tx.library_visible_materials("fixture", Some(&bound[..2]))
+                .await
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        let materials = tx
+            .library_visible_materials("fixture", Some(&bound))
+            .await
+            .unwrap()
+            .1;
+        assert_eq!(materials.len(), 1);
+        assert_eq!(materials[0]["refs"], refs);
+
+        for source in ["history-only", "42", "episode:ep"] {
+            let mut page = read::Page::default();
+            page.next(
+                &mut tx,
+                read::CandidateQuery {
+                    ids: &[],
+                    grams: &[],
+                    agent: true,
+                    any: true,
+                    message: Some(source),
+                    missing: None,
+                },
+            )
+            .await
+            .unwrap();
+            if source == "episode:ep" {
+                assert_eq!(page.ids, ["mixed"]);
+            } else {
+                assert!(page.ids.is_empty());
+            }
+        }
+        let exact = Filter {
+            exact: true,
+            ..Default::default()
+        };
+        let messages = tx
+            .memory_rows(&reader, Pool::Message, &exact, 1)
+            .await
+            .unwrap();
+        assert_eq!(messages[0].extra, json!({}));
+        let episodes = tx
+            .memory_rows(&reader, Pool::Episode, &exact, 1)
+            .await
+            .unwrap();
+        assert_eq!(episodes[0].content, body);
+        assert_eq!(episodes[0].extra, json!({"conversationId":"chat"}));
+        drop(tx);
+
+        for change in [
+            "UPDATE app.conversation_episodes SET refs_json='[]' WHERE id='ep'",
+            "UPDATE app.conversation_episodes SET refs_json='[ ]' WHERE id='ep';
+                 UPDATE app.message SET deleted_ms=5 WHERE id='msg'",
+        ] {
+            seed(change).await;
+            let mut tx = store.read(&ctx).await.unwrap();
+            assert!(
+                tx.memory_rows(&reader, Pool::Memory, &filter, 10)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                tx.automatic_by_query("fixture", "混合")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                tx.library_visible_materials("fixture", Some(&bound))
+                    .await
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
+        }
+    })
+    .await;
 }

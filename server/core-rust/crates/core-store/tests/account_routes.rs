@@ -83,6 +83,98 @@ mod pg {
     }
 
     #[tokio::test]
+    async fn concurrent_role_provisioning_cannot_mix_shared_and_dedicated_bindings() {
+        async fn scenario(db: Database) {
+            let login = format!("role_{}", Uuid::new_v4().simple());
+            let pool = db.shared_role_pool(&[], &login, 1).await;
+            let other = destination(&db).await;
+            let shared = "SELECT control.provision_shared($1,$2::text::name)";
+            let dedicated = "SELECT control.provision($1,$2::text::name,'runtime')";
+            let remove = "SELECT control.unprovision_shared($1,$2::text::name)";
+            let mut first = db.admin.begin().await.unwrap();
+            sqlx::query(shared)
+                .bind(db.wid)
+                .bind(&login)
+                .execute(&mut *first)
+                .await
+                .unwrap();
+            let mut contender = db.admin.begin().await.unwrap();
+            let (conflict, committed) = tokio::join!(
+                sqlx::query(dedicated)
+                    .bind(other)
+                    .bind(&login)
+                    .execute(&mut *contender),
+                first.commit()
+            );
+            committed.unwrap();
+            let err = conflict.unwrap_err();
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("42501")
+            );
+            contender.rollback().await.unwrap();
+            sqlx::query(shared)
+                .bind(other)
+                .bind(&login)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            sqlx::query(remove)
+                .bind(db.wid)
+                .bind(&login)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            assert!(
+                sqlx::query(dedicated)
+                    .bind(db.wid)
+                    .bind(&login)
+                    .execute(&db.admin)
+                    .await
+                    .is_err()
+            );
+
+            // A surviving shared mapping still pins both the login and OID.
+            let another: String = sqlx::query_scalar("SELECT session_user::text")
+                .fetch_one(&db.runtime)
+                .await
+                .unwrap();
+            let err = sqlx::query(
+                "INSERT INTO control.shared_principal(login,role_oid,wid,purpose)
+                 SELECT $1::text::name,oid,$2,'runtime' FROM pg_roles WHERE rolname=$3",
+            )
+            .bind(&another)
+            .bind(db.wid)
+            .bind(&login)
+            .execute(&db.admin)
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some("42501")
+            );
+            sqlx::query(remove)
+                .bind(other)
+                .bind(&login)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            sqlx::query(dedicated)
+                .bind(db.wid)
+                .bind(&login)
+                .execute(&db.admin)
+                .await
+                .unwrap();
+            let allowed: (bool, bool, bool) = sqlx::query_as(
+                "SELECT control.allowed($1,ARRAY['runtime']),control.allowed($2,ARRAY['runtime']),
+                        has_any_column_privilege('control.principal_binding','SELECT,INSERT,UPDATE')"
+            ).bind(db.wid).bind(other).fetch_one(&pool).await.unwrap();
+            assert_eq!(allowed, (true, false, false));
+        }
+        isolated(scenario).await;
+    }
+
+    #[tokio::test]
     async fn same_local_ids_and_distinct_session_owners() {
         async fn scenario(db: Database) {
             let store = db.edge_store().await;

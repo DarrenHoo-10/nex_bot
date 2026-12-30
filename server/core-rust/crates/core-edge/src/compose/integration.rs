@@ -1131,6 +1131,9 @@ async fn scenario(db: Database, end: End) {
             assert_eq!(reply["removed"], n, "{reply}");
         }
     }
+    if matches!(end, End::Collector | End::Logout) {
+        collector::check_dashboard(&client, &origin, token, collector.is_some()).await;
+    }
     if let Some(probe) = collector.as_ref() {
         probe.check(&mut socket, &db, primary, &device.token).await;
     } else {

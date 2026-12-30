@@ -354,7 +354,6 @@ async fn pairing_signal_group_rejoin_and_revoke() {
         let bot = context(db.wid, Principal::ExternalBot("b".into())).await;
         let f = bot.claim(&store, &call()).await.expect("claim");
         let mut tx = store.write(&bot, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("multiple operations");
         assert!(tx.external_signal(&svc, &token, false).await.is_err());
         assert!(
             tx.external_api(&svc, &signal, &req(Op::Me, Value::Null))
@@ -392,7 +391,6 @@ async fn pairing_signal_group_rejoin_and_revoke() {
  INSERT INTO app.group_messages(wid,id,group_id,root_id,author,content,mentions,route,note,created_at,return_pending)
  VALUES(app.current_wid(),'new','g','root','owner','visible','[]','quiet','',2,0);").await;
         let mut tx = store.write(&bot, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("signal and read");
         assert_eq!(
             tx.external_signal(&svc, &signal, true)
                 .await
@@ -429,7 +427,6 @@ async fn pairing_signal_group_rejoin_and_revoke() {
         let rebound = tx.external_pair(&svc, &code).await.expect("rebind");
         tx.commit().await.expect("done");
         let mut tx = store.write(&bot, &f).await.expect("tx");
-        tx.lock_workflow().await.expect("multiple operations");
         assert!(tx.external_signal(&svc, &signal, true).await.is_err());
         assert!(tx.external_api(&svc, &token, &r).await.is_err());
         tx.commit().await.expect("finish");
@@ -484,11 +481,9 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         };
         tx.commit().await.expect("save");
         let mut tx = store.write(&operator, &f).await.expect("dispatch");
-        tx.lock_workflow().await.expect("claim before dispatch");
         let a = tx.claim_due(WAKE, 1).await.expect("due").remove(0);
         tx.commit().await.expect("claimed");
         let mut sweep = store.write(&operator, &f).await.expect("sweep");
-        sweep.lock_workflow().await.expect("workflow before bot");
         sweep.ext_row("b").await.expect("bot");
         let mut tx = store.write(&operator, &f).await.expect("dispatch");
         let job = {
@@ -498,7 +493,7 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
                     .await
                     .is_err()
             );
-            // Without the workflow lock the dispatcher already owns the wake
+            // With inverted ordering the dispatcher would own the wake
             // row while it is blocked on the bot held by sweep.
             sqlx::query("SELECT FROM app.external_wakes WHERE wid=$1 AND id=$2 FOR UPDATE NOWAIT")
                 .bind(db.wid)
@@ -567,7 +562,6 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
             .expect("hold");
         tx.commit().await.expect("enqueued");
         let mut tx = store.write(&operator, &f).await.expect("dispatch");
-        tx.lock_workflow().await.expect("claim before dispatch");
         let a = tx.claim_due(WAKE, 1).await.expect("due").remove(0);
         let job = tx
             .external_dispatch(&svc, &a)
@@ -583,7 +577,6 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         let store = db.fresh_store().await;
         let f = device.claim(&store, &call()).await.expect("claim");
         let mut tx = store.write(&device, &f).await.expect("status");
-        tx.lock_workflow().await.expect("order");
         sqlx::query("UPDATE app.external_holds SET state=state-'pending' WHERE wid=$1")
             .bind(db.wid)
             .execute(tx.connection())
@@ -612,7 +605,6 @@ async fn device_hold_handover_unknown_and_delegation_correlation() {
         );
         tx.commit().await.expect("ack");
         let mut tx = store.write(&operator, &f).await.expect("recovery");
-        tx.lock_workflow().await.expect("recover and release");
         tx.recover_effects().await.expect("recover");
         assert!(tx.unknown_attempt(&a.key).await.expect("unknown").is_some());
         let ack: bool = sqlx::query_scalar(

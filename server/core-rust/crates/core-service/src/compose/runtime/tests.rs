@@ -76,7 +76,6 @@ async fn prompt_and_handover_scope_private_context_and_published_reports() {
             INSERT INTO app.memory_forgotten_tasks(wid,task_id) VALUES(app.current_wid(),'erased');
         "#).await;
         let mut tx=store.write(&job,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.vault_create(&ws.vault,&json!({"scene":"Fixture","form":{"fields":[{"key":"k","label":"K","type":"password"}]},
             "values":{"k":"private-value"}}),"user",&Audit::app("user",None)).await.unwrap();
         let work = Candidate { task:Some("t".into()),bot:"bot".into(),conversation:"chat".into(),
@@ -101,7 +100,6 @@ async fn prompt_and_handover_scope_private_context_and_published_reports() {
         db.seed(&store,&job,&fence,"INSERT INTO app.agent_topics(wid,conversation_id,bot_id,audience,source_context,created_at)
             VALUES(app.current_wid(),'chat','bot','public','{}',2)").await;
         let mut tx=store.write(&job,&fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let plan=ws.run_options(&mut tx,&work).await.unwrap();
         assert!(!plan.system_prompt.contains("owner-only"));
         assert!(!plan.volatile_prompt.contains("private-rule"));
@@ -133,7 +131,7 @@ async fn input_media_requires_live_bound_message_on_every_chunk() {
         let up=attachments::upload(&json!({"botId":"bot","name":"picture.png","data":STANDARD.encode(bytes)}),&key()).unwrap();
         let id=up.file.id.clone();
         let mut tx=store.write(&job,&fence).await.unwrap();
-        tx.save_attachment(up,"sess",0,None).await.unwrap();
+        tx.save_attachment(up,"sess",None).await.unwrap();
         tx.commit().await.unwrap();
         db.seed(&store,&job,&fence,&format!(r#"
             INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,conversation_id,task_id,sender_session_id,client_message_id,input_seq,input_kind,content_json,request_hash,status,created_at)

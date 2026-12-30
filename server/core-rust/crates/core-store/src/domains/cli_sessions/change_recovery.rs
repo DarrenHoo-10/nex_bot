@@ -32,7 +32,6 @@ impl PgWrite {
         directory: &std::collections::HashMap<String, (String, bool)>,
         c: &WorkspaceCipher,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.cli_connected(device, socket).await?;
         let rows: Vec<(String, String, String, Option<bool>)> = sqlx::query_as(
             "SELECT o.id,o.op,o.session_key,(o.args_json::jsonb->>'archived')::boolean

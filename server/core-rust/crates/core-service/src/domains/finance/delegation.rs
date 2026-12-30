@@ -125,19 +125,17 @@ impl VerifiedDelegation {
             && self.local.version == version
     }
 
-    /// Local only. Call before any row locks and retain the workflow lock
-    /// until the consuming action or receipt has been committed.
+    /// Local only. Verify the generation in the same transaction as its receipt.
     pub async fn recheck(&self, tx: &mut PgWrite) -> Result<()> {
         self.call.check()?;
         if tx.fence() != &self.fence {
             return Err(CoreError::StaleFence);
         }
         // Consumers invoke this again in their own final write transaction.
-        // Cover time queued on the workflow and the gap before COMMIT too.
+        // Keep the deadline check at COMMIT, after local generation checks.
         let call = self.call.clone();
         tx.check_before_commit(Arc::new(move || call.check()));
         bounded(&self.call, async {
-            tx.lock_workflow().await?;
             let p = &self.local;
             if Snapshot::load(tx, &p.instance, &p.task, &p.session)
                 .await?

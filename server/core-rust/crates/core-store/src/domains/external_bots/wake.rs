@@ -162,7 +162,6 @@ impl PgWrite {
         bot: &str,
         chat: &str,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         trusted(self.context())?;
         if !chat.starts_with("task:") {
             return Err(CoreError::Forbidden);
@@ -220,7 +219,6 @@ impl PgWrite {
         a: &Attempt,
         cache: &mut Option<core_domain::domains::vault::Masks>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         trusted(self.context())?;
         if a.kind != "groups.external" {
             return Err(CoreError::Forbidden);
@@ -269,9 +267,21 @@ impl PgWrite {
         a: &Attempt,
     ) -> Result<Option<Dispatch>> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         if a.kind != WAKE || sha(a.key.as_str()) != a.payload_ref {
             return Err(CoreError::Forbidden);
+        }
+        // Retirement takes the external bot before its wake. Read only
+        // the resource ID first; re-read the envelope after pinning the bot.
+        let target: Option<String> = sqlx::query_scalar(
+            "SELECT bot_id FROM app.external_wakes WHERE wid=$1 AND id=$2 AND result IS NULL",
+        )
+        .bind(self.context().wid())
+        .bind(&a.payload_ref)
+        .fetch_optional(self.connection())
+        .await
+        .map_err(db_error)?;
+        if let Some(bot) = &target {
+            self.ext_row(bot).await?;
         }
         let row:Option<(String,String,String,String,i64)>=sqlx::query_as("SELECT bot_id,kind,envelope,binding,created_at FROM app.external_wakes WHERE wid=$1 AND id=$2 AND envelope IS NOT NULL AND result IS NULL FOR UPDATE").bind(self.context().wid()).bind(&a.payload_ref).fetch_optional(self.connection()).await.map_err(db_error)?;
         let Some((bot, kind, envelope, stamp, created)) = row else {
@@ -279,6 +289,9 @@ impl PgWrite {
             self.finish(a, Outcome::Failed).await?;
             return Ok(None);
         };
+        if target.as_deref() != Some(bot.as_str()) {
+            return Err(CoreError::Busy);
+        }
         let decoded = svc.key.decrypt(&envelope).and_then(|raw| {
             serde_json::from_str::<(String, String, String)>(&raw).map_err(|_| CoreError::Internal)
         });
@@ -401,7 +414,6 @@ impl PgWrite {
         if a.kind != WAKE || sha(a.key.as_str()) != a.payload_ref {
             return Err(CoreError::Forbidden);
         }
-        self.lock_workflow().await?;
         let count = sqlx::query(
             "UPDATE app.outbox SET state='ready',attempt_id=NULL,claim_epoch=NULL,claim_until=NULL
              WHERE wid=$1 AND kind=$2 AND effect_key=$3 AND attempt_id=$4 AND claim_epoch=$5 AND state=$6"
@@ -417,7 +429,6 @@ impl PgWrite {
         job: &Dispatch,
     ) -> Result<bool> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         self.sending_for(
             a,
             Duration::from_secs(if job.kind == "fetch" { 40 } else { 15 }),
@@ -445,7 +456,7 @@ impl PgWrite {
         status: Option<u16>,
     ) -> Result<()> {
         trusted(self.context())?;
-        let now = self.ext_lock().await?;
+        let now = self.external_now().await?;
         let wid = self.context().wid();
         let ok = status.is_some_and(|s| (200..300).contains(&s));
         let permanent = matches!(status, Some(401 | 404 | 410));

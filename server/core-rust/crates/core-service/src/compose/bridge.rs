@@ -246,7 +246,7 @@ async fn notify(
         return Err(missing("D02 identity lifecycle"));
     }
     if !duplicate && kind == "revoked" {
-        tx.unregister_push(reference).await?;
+        tx.revoke_push(reference).await?;
     }
     tx.commit().await?;
     let sync = state.service::<domains::sync_push::Sync>()?;

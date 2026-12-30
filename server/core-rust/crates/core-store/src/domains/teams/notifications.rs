@@ -82,7 +82,6 @@ impl PgWrite {
         if !matches!(self.context().principal(), Principal::Job(_)) {
             return Err(CoreError::Forbidden);
         }
-        self.lock_workflow().await?;
         exec!(
             self,
             "DELETE FROM app.cli_team_notifications n USING jsonb_to_recordset($1) AS sent(run_id text,revision uuid) WHERE n.wid=app.current_wid() AND (n.run_id,n.revision)=(sent.run_id,sent.revision)",

@@ -202,7 +202,6 @@ impl Sources<PgWrite> for Probe {
     }
 }
 async fn seed(tx: &mut PgWrite, s: &Source) -> Result<()> {
-    tx.lock_workflow().await?;
     exec!(tx,"INSERT INTO app.library_settings(wid,id,initialized,compose_enabled,version)
              VALUES(app.current_wid(),1,true,true,1) ON CONFLICT (wid,id) DO UPDATE SET compose_enabled=true");
     exec!(
@@ -339,7 +338,6 @@ async fn only_live_bound_library_work_can_read_and_submit() {
         assert!(prepared.current(&mut tx, "b", &s, &hash).await.unwrap());
         drop(tx);
         let mut tx = writer(&store, &actor).await;
-        tx.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.organizer_tasks SET created_at=0")
             .execute(tx.connection())
             .await
@@ -393,7 +391,6 @@ async fn only_live_bound_library_work_can_read_and_submit() {
             "UPDATE app.organizer_requests SET material_hash=repeat('c',64)",
         ] {
             let mut tx = writer(&store, &actor).await;
-            tx.lock_workflow().await.unwrap();
             sqlx::query(update).execute(tx.connection()).await.unwrap();
             assert!(
                 !prepared.current(&mut tx, "b", &s, &hash).await.unwrap(),
@@ -494,7 +491,6 @@ async fn only_matching_open_request_can_write_original_matter() {
             "UPDATE app.organizer_requests SET status='skipped'",
         ] {
             let mut tx = writer(&store, &actor).await;
-            tx.lock_workflow().await.unwrap();
             sqlx::query(sql).execute(tx.connection()).await.unwrap();
             assert!(matches!(
                 prepared

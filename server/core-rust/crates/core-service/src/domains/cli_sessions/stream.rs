@@ -193,6 +193,7 @@ pub(super) async fn connect(
     upgrade: WebSocketUpgrade,
 ) -> http::Reply {
     let hub = app.service::<Hub>()?.as_ref().clone();
+    hub.bind_sync_from_state(&app);
     hub.owner(&ctx, &stream.operation()).await?;
     let session = &ctx.session().ok_or(CoreError::Forbidden)?.id;
     let permit = {
@@ -467,9 +468,8 @@ impl Viewer {
                 }
                 let wb = tx.cli_board().await?;
                 frames.extend(partition(json!({"type":"workbench","sessions":wb}))?);
-                let (online, archived) = h.overview_devices()?;
                 frames.extend(partition(Hub::summary_frame(
-                    tx.cli_overview(&online, &archived).await?,
+                    h.overview_for_state(&mut tx).await?,
                 ))?);
                 Ok(frames)
             }

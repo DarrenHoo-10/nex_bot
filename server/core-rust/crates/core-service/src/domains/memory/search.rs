@@ -919,13 +919,12 @@ impl PreparedEmbeddings {
         tx: &mut core_store::postgres::PgWrite,
         reader: &Reader<'_>,
     ) -> Result<Value> {
-        tx.lock_workflow().await?;
-        let mut count = 0;
-        if let Some(version) = self.version {
-            for (row, vector) in &self.rows {
-                count += usize::from(tx.store_embedding(reader, row, vector, version).await?);
+        let count = match self.version {
+            Some(version) if !self.rows.is_empty() => {
+                tx.store_embeddings(reader, &self.rows, version).await?
             }
-        }
+            _ => 0,
+        };
         Ok(self.result(count))
     }
 }

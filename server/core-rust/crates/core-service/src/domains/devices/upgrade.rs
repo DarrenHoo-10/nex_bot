@@ -20,7 +20,6 @@ fn defaults(platform: &str, arch: &str, host: bool) -> (&'static str, Option<&'s
     }
 }
 async fn old(tx: &mut PgWrite, owner: &Owner, device: &str) -> Result<Option<Value>> {
-    tx.lock_workflow().await?;
     Ok(tx
         .devices(owner, Some(device))
         .await?
@@ -166,7 +165,6 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
     let busy = current.as_ref().is_some_and(active);
     if start && d.upgrade != current {
         let mut tx = r.write().await?;
-        tx.lock_workflow().await?;
         if tx
             .devices(&r.g.owner, Some(id))
             .await?
@@ -281,7 +279,6 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
     }
     let conn = c.ok_or(bad("设备连接已断开，请稍后重试"))?;
     let mut tx = r.write().await?;
-    tx.lock_workflow().await?;
     tx.guard_connection(&conn.link).await?;
     if tx
         .devices(&r.g.owner, Some(id))
@@ -316,7 +313,6 @@ pub(super) async fn manage(r: &Request<'_>, id: &str, input: &Value, start: bool
     tx.commit().await?;
     if !conn.ready() || conn.frame(frame).is_err() {
         let mut tx = r.app.store()?.write(r.ctx, r.fence).await?;
-        tx.lock_workflow().await?;
         let reason = "设备连接已断开，请稍后重试";
         if let Some(mut pending) = old(&mut tx, &r.g.owner, id).await?
             && pending["requestId"] == request

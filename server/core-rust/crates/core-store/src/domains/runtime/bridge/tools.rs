@@ -432,8 +432,7 @@ impl Workspace {
         run: &Run,
         intent: &Intent,
     ) -> Result<Authorization> {
-        tx.lock_workflow().await?;
-        tx.assert_run(run).await?;
+        // propose() validates the requesting generation before policy lookup.
         let task = run.task.as_deref().ok_or(CoreError::Forbidden)?;
         let s = self.subject(tx, task).await?;
         if s.bot != run.bot || s.conversation != run.conversation {
@@ -763,7 +762,7 @@ impl Workspace {
             return Ok(());
         }
         let rule = self.tools.rule(&op.action).ok_or(CoreError::Forbidden)?;
-        // The same transaction already verified the approval under lock_workflow.
+        // The same transaction already verified the approval.
         // Only a proven read retry may arrive here after the first sending attempt.
         let (device, retry): (bool, bool) = get!(
             tx,

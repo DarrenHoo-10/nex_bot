@@ -37,8 +37,7 @@ fn decode(text: &str) -> Result<Value> {
     serde_json::from_str(text).map_err(|_| CoreError::Internal)
 }
 impl PgWrite {
-    async fn group_lock(&mut self) -> Result<i64> {
-        self.lock_workflow().await?;
+    async fn group_now(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
@@ -261,7 +260,6 @@ impl PgWrite {
         session: &str,
     ) -> Result<Value> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let task = get(call, "task_id")?;
         let bot = get(call, "bot_id")?;
         let name = get(call, "tool_name")?;
@@ -307,7 +305,7 @@ impl PgWrite {
         input: &Value,
         a: &Actor<'_>,
     ) -> Result<Value> {
-        let now = self.group_lock().await?;
+        let now = self.group_now().await?;
         let wid = self.context().wid();
         let port = svc.port;
         if let Some(bot) = a.bot {

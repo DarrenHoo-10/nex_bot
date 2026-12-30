@@ -42,7 +42,6 @@ impl PgWrite {
         offset: Option<u64>,
         limit: Option<u64>,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let Some((body, _, conv)) = self.tool_entry(bot, id, None, public).await? else {
             return Ok(json!([]));
         };
@@ -90,7 +89,6 @@ impl PgWrite {
     }
 
     pub async fn memory_user_quote(&mut self, bot: &str, task: &str, quote: &str) -> Result<()> {
-        self.lock_workflow().await?;
         let needle = quote.split_whitespace().collect::<Vec<_>>().join(" ");
         if needle.is_empty() || needle.encode_utf16().count() > 1000 {
             return Err(error("请附本次用户原话 quote"));
@@ -153,7 +151,6 @@ impl PgWrite {
         changes: &Value,
         can_mutate_rule: bool,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let (conv,): (String,)=get!(self,"SELECT t.conversation_id FROM app.tasks t JOIN app.conversations c
             ON c.id=t.conversation_id AND c.bot_id=t.bot_id WHERE t.id=$1 AND t.bot_id=$2 AND t.ended_at IS NULL
             AND c.status='open' AND NOT app.chat_group_execution(c.id) AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=t.id)",task,bot).ok_or(CoreError::Forbidden)?;

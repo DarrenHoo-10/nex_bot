@@ -198,7 +198,10 @@ pub(super) fn validate(
             }
             if let Some(e) = args.get("effort") {
                 require("launchOptions")?;
-                if !e.as_str().is_some_and(|effort| valid_effort(engine, effort)) {
+                if !e
+                    .as_str()
+                    .is_some_and(|effort| valid_effort(engine, effort))
+                {
                     return Err(CoreError::Invalid);
                 }
             }
@@ -366,10 +369,7 @@ mod tests {
             permissions: None,
             effort: None,
         };
-        assert_eq!(
-            unrecorded_permission(true, &running_ext, &cap_full),
-            None
-        );
+        assert_eq!(unrecorded_permission(true, &running_ext, &cap_full), None);
     }
 }
 

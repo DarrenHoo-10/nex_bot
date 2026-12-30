@@ -30,6 +30,9 @@ pub(crate) mod sealed {
 /// A different receipt or an obsolete attempt must never overwrite a result.
 pub trait Registration: sealed::Sealed + Sync {
     type Output: Send;
+    /// Opt in only when the acknowledgement requires a published state cursor.
+    /// Explicit events, removals and privacy changes always publish atomically.
+    const IMMEDIATE_SYNC: bool = false;
     fn record(&self, tx: &mut PgWrite) -> impl Future<Output = Result<Self::Output>> + Send;
 }
 
@@ -82,7 +85,9 @@ impl PgStore {
             error => error,
         })?;
         let result = record.record(&mut tx).await?;
-        tx.commit_with(commit_error).await?;
+        // Only the refresh hint may be deferred. The receipt and business
+        // writes remain atomic, including when retrying a lost COMMIT reply.
+        tx.commit_with(commit_error, !R::IMMEDIATE_SYNC).await?;
         Ok(result)
     }
 }

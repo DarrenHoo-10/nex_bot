@@ -128,7 +128,6 @@ impl reminders::Publisher<PgWrite> for WorkspaceMemory {
         conflicts: usize,
     ) -> Reply<'a, ()> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             tx.check_manager(OWNER)?;
             exec!(
                 tx,
@@ -152,7 +151,6 @@ impl reminders::Publisher<PgWrite> for WorkspaceMemory {
         _at: i64,
     ) -> Reply<'a, bool> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             if !matches!(tx.context().principal(), Principal::Job(_))
                 || !source.starts_with("knowledge-reminder:")
             {
@@ -245,7 +243,6 @@ impl ForgetHooks<PgWrite> for WorkspaceMemory {
         page: ForgetPage<'a>,
     ) -> Reply<'a, ForgetBatch> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let limit = i64::try_from(page.limit).map_err(|_| CoreError::Invalid)?;
             if limit == 0 || tx.batch_full() {
                 return Err(CoreError::Busy);
@@ -320,7 +317,6 @@ impl ForgetHooks<PgWrite> for WorkspaceMemory {
         plan: &'a ForgetPlan,
     ) -> Reply<'a, bool> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let clear: bool = val!(tx, &format!("SELECT NOT EXISTS({OLD_ANSWERS})"));
             if plan.tasks.is_empty() {
                 return Ok(clear);
@@ -352,7 +348,6 @@ fn worker<M: Send>(tx: &PgTx<M>) -> Result<()> {
 impl PgWrite {
     pub async fn queue_library_model(&mut self, input: Request<'_>) -> Result<Answer> {
         worker(self)?;
-        self.lock_workflow().await?;
         if !self.memory_search_allowed(input.bot).await? {
             return Ok(Answer::Dropped);
         }
@@ -420,7 +415,6 @@ impl PgWrite {
     }
     pub async fn next_library_model(&mut self) -> Result<Option<(String, i64, String)>> {
         worker(self)?;
-        self.lock_workflow().await?;
         // Once the consumer releases its flight, no later request can
         // obtain this answer. A crash after claim is not a retry signal.
         exec!(
@@ -447,7 +441,6 @@ impl PgWrite {
         ciphertext: Option<&str>,
     ) -> Result<bool> {
         worker(self)?;
-        self.lock_workflow().await?;
         let updated = exec!(
             self,
             "UPDATE app.memory_model_results q SET status=$3,reply=$4
@@ -466,7 +459,6 @@ impl PgWrite {
     }
     pub async fn next_memory_model(&mut self) -> Result<Option<Work>> {
         worker(self)?;
-        self.lock_workflow().await?;
         let Some(key):Option<String>=opt!(self,"SELECT id FROM app.memory_work WHERE wid=app.current_wid()
             AND organizer IS NULL AND NOT uncertain ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED")
             else{return Ok(None)};
@@ -474,7 +466,6 @@ impl PgWrite {
     }
     pub async fn memory_model_input(&mut self, key: &str, claimed: bool) -> Result<Option<Work>> {
         worker(self)?;
-        self.lock_workflow().await?;
         let Some(row):Option<Value>=opt!(self,"SELECT to_jsonb(w)-'wid' FROM app.memory_work w
              WHERE wid=app.current_wid() AND organizer IS NULL AND id=$1 AND uncertain=$2 FOR UPDATE",key,claimed)
             else{return Ok(None)};
@@ -566,7 +557,6 @@ impl Registration for ModelReceipt<'_> {
     type Output = ();
     async fn record(&self, tx: &mut PgWrite) -> Result<()> {
         worker(tx)?;
-        tx.lock_workflow().await?;
         let u = &self.usage;
         let (kind, key, version) = match self.target {
             ModelTarget::Memory(k) => ("memory", k, 0),

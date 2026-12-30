@@ -849,7 +849,6 @@ async fn clean_memories_page(tx: &mut PgWrite, bot: &str, cursor: &str) -> Resul
 impl Cleaner<PgWrite> for MemoryCleanup {
     fn clean<'a>(&'a self, tx: &'a mut PgWrite, page: Cleanup<'a>) -> Pending<'a, Page> {
         Box::pin(async move {
-            tx.lock_workflow().await?;
             let status: Option<String> = opt!(
                 tx,
                 "SELECT status FROM app.bots WHERE wid=app.current_wid() AND id=$1 FOR UPDATE",

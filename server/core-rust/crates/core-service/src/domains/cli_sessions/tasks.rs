@@ -120,9 +120,13 @@ impl Hub {
             }
         }
         let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         tx.cli_set(path, b).await?;
         tx.commit().await?;
+        if path == "pause"
+            && let Some(paused) = b["paused"].as_bool()
+        {
+            self.overview_set_paused(ctx, paused).await;
+        }
         if (path == "next-step/settings" && b["enabled"] == false)
             || (path == "pause" && b["paused"] == true)
         {
@@ -214,7 +218,6 @@ impl Hub {
                         TaskState::Failed => Err(CoreError::CLI_TOPIC_FAILED),
                         TaskState::Pending => {
                             let mut tx = self.write(ctx, call).await?;
-                            tx.lock_workflow().await?;
                             if tx.cli_recheck_receipt("fork", &fork_id.source).await? {
                                 tx.commit().await?;
                             }
@@ -229,7 +232,6 @@ impl Hub {
             ("fork", fork_id.source, payload)
         };
         let mut tx = self.write(ctx, call).await?;
-        tx.lock_workflow().await?;
         let state = tx.cli_task_state(kind, &source, c).await?;
         if kind == "fork"
             && !matches!(state, TaskState::Ready)
@@ -390,9 +392,7 @@ impl Hub {
             }
             None
         } else {
-            let mut tx = self.0.store.write(ctx, fence).await?;
-            tx.lock_workflow().await?;
-            Some(tx)
+            Some(self.0.store.write(ctx, fence).await?)
         };
         if t.kind == "attention"
             && t.input["mobile"] == true
@@ -431,6 +431,8 @@ impl Hub {
                 .cli_requests(Some(&t.key), &self.0.cipher)
                 .await?;
             self.emit(json!({"type":"requests","key":t.key,"requests":requests}));
+            self.overview_mark_requests_dirty();
+            self.sync_overview_best_effort(ctx).await;
         }
         if t.kind == "attention" {
             self.emit(v.clone())
@@ -454,19 +456,16 @@ impl Hub {
         let ctx = &run.context;
         if kind == "translation" && matches!(run.phase, jobs::Phase::Recover) {
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
-            tx.lock_workflow().await?;
             tx.cli_recover_translation_usage(self.0.boot_ms).await?;
             tx.commit().await?;
         }
         if kind == "next_step" && matches!(run.phase, jobs::Phase::Recover) {
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
-            tx.lock_workflow().await?;
             tx.cli_recover_next_step_usage(self.0.boot_ms).await?;
             tx.commit().await?;
         }
         if kind == "attention" && matches!(run.phase, jobs::Phase::Recover) {
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
-            tx.lock_workflow().await?;
             tx.cli_retire_mobile().await?;
             tx.commit().await?;
         }
@@ -482,7 +481,6 @@ impl Hub {
                 .await?
         {
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
-            tx.lock_workflow().await?;
             let mobile = tx.cli_mobile_batch(now_ms(), &self.0.cipher).await?;
             let mut attention = tx.cli_attention().await?;
             tx.commit().await?;
@@ -493,12 +491,10 @@ impl Hub {
         }
         if kind == "supervision" && matches!(run.phase, jobs::Phase::Recover) {
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
-            tx.lock_workflow().await?;
             tx.cli_recover_triage_usage(self.0.boot_ms).await?;
             tx.commit().await?;
             loop {
                 let mut tx = self.0.store.write(ctx, &run.fence).await?;
-                tx.lock_workflow().await?;
                 let more = tx.cli_restore_actions(&self.0.cipher).await?;
                 tx.commit().await?;
                 if !more {
@@ -522,7 +518,6 @@ impl Hub {
                 None
             };
             let mut tx = self.0.store.write(ctx, &run.fence).await?;
-            tx.lock_workflow().await?;
             let task = tx.cli_take_task(kind, None, &self.0.cipher).await?;
             tx.commit().await?;
             let Some(task) = task else { break };

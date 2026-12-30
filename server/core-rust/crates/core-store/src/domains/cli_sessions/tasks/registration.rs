@@ -75,7 +75,6 @@ impl sealed::Sealed for CliResult<'_> {}
 impl Registration for CliResult<'_> {
     type Output = Uuid;
     async fn record(&self, tx: &mut PgWrite) -> Result<Uuid> {
-        tx.lock_workflow().await?;
         let (key, digest) = self.result.receipt();
         // A lost COMMIT acknowledgement must not write the projection again.
         // Only the original caller can publish after the transaction commits.

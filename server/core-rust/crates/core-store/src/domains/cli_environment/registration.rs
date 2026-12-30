@@ -48,7 +48,6 @@ impl Registration for DeviceResult<'_> {
     type Output = Recorded;
 
     async fn record(&self, tx: &mut PgWrite) -> Result<Recorded> {
-        tx.lock_workflow().await?;
         let row = self.row;
         let dev = &row.device;
         let wid = tx.context().wid();

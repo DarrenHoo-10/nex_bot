@@ -32,7 +32,6 @@ impl PgWrite {
             return Err(fail("请选择有效的头像"));
         }
         let instructions = instructions(&data["instructions"])?;
-        self.lock_workflow().await?;
         let connection: Option<String> = if external {
             None
         } else {
@@ -60,7 +59,7 @@ impl PgWrite {
         sqlx::query("INSERT INTO app.bot_policies(wid,bot_id,workspace_id,owner_user_id,policy_json,approval_mode)
           VALUES(app.current_wid(),$1,'personal','local-owner',$2,$3)").bind(&id).bind(policy.to_string()).bind(mode).execute(self.connection()).await.map_err(db_error)?;
         // Match legacy store.ts createBot: every bot owns an inbox anchor in the
-        // same transaction, strictly after lock_workflow and app.bots.
+        // same transaction, after locking app.bots.
         sqlx::query(
             "INSERT INTO app.inbox(wid,bot_id,owner_id,workspace_id)
           VALUES(app.current_wid(),$1,'local-owner','personal') ON CONFLICT(wid,bot_id) DO NOTHING",
@@ -84,7 +83,6 @@ impl PgWrite {
         access: &Access,
         data: &Value,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let id = text(&data["id"], 100)?;
         if action.local_only() {
             local(access.platform.is_some())?
@@ -131,7 +129,6 @@ impl PgWrite {
                     .as_str()
                     .filter(|v| matches!(*v, "standard" | "full"))
                     .ok_or_else(|| fail("权限模式无效"))?;
-                self.lock_workflow().await?;
                 self.lock_bot(id).await?;
                 if !version(&data["version"], links.approval_version(self, id).await?) {
                     return Err(fail("权限模式已变化，请刷新"));
@@ -178,7 +175,6 @@ impl PgWrite {
                 ("agent.appearance.update", json!({"version":ver+1}))
             }
             Action::Model => {
-                self.lock_workflow().await?;
                 let bot = self.lock_bot(id).await?;
                 if bot.status != "active" {
                     return Err(fail("助手已归档"));
@@ -201,7 +197,7 @@ impl PgWrite {
                     external: false,
                 };
                 // Validate selection and key without resolving runtime budgets
-                // or decoding the catalog while the workflow lock is held.
+                // or decoding the catalog inside the write transaction.
                 let book = self.selection_book(Some(id)).await?;
                 book.resolve(&selected, core_domain::domains::models::Use::Bot)?
                     .connection
@@ -262,7 +258,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn upload_avatar(&mut self, links: &Ports, image: PreparedAvatar) -> Result<Value> {
-        self.lock_workflow().await?;
         let PreparedAvatar {
             mime,
             size,

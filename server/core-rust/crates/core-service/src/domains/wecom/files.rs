@@ -21,15 +21,12 @@ pub(super) async fn save(
     tx: &mut PgWrite,
     uploads: Vec<Upload>,
     session: &str,
-    cli_bytes: i64,
     objects: Option<&Oss>,
 ) -> Result<Vec<String>> {
     let mut ids = Vec::with_capacity(uploads.len());
     for upload in uploads {
         let key = objects.map(|o| o.key(&upload.file.id)).transpose()?;
-        let saved = tx
-            .save_attachment(upload, session, cli_bytes, key.as_deref())
-            .await?;
+        let saved = tx.save_attachment(upload, session, key.as_deref()).await?;
         let ArchiveResult::Complete { attachment } = saved else {
             return Err(CoreError::Conflict);
         };
@@ -70,7 +67,7 @@ mod tests {
             let session = "fixture";
             let file = || prepare(sample(), "bot", &cipher).unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            let ids = save(&mut tx, vec![file()], session, 0, None).await.unwrap();
+            let ids = save(&mut tx, vec![file()], session, None).await.unwrap();
             let refs = tx.attachment_links(&ids, "bot", session).await.unwrap();
             assert_eq!(refs, format!("[note_1_.txt](/api/attachments/{})", ids[0]));
             let message = tx
@@ -113,7 +110,7 @@ mod tests {
             )
             .unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            let pending = save(&mut tx, vec![file()], session, 0, Some(&objects))
+            let pending = save(&mut tx, vec![file()], session, Some(&objects))
                 .await
                 .unwrap();
             let key = objects.key(&pending[0]).unwrap();
@@ -130,11 +127,9 @@ mod tests {
             drop(read);
 
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            assert!(
-                save(&mut tx, vec![file()], session, 200 * 1024 * 1024, None)
-                    .await
-                    .is_err()
-            );
+            let mut invalid = file();
+            invalid.file.size = 0;
+            assert!(save(&mut tx, vec![invalid], session, None).await.is_err());
         }
         isolated(scenario).await;
     }

@@ -98,7 +98,6 @@ impl Models {
         drop(secret);
         request.recheck_image(&auth).await?;
         let mut tx = request.write().await?;
-        tx.lock_workflow().await?;
         let task = self.links.image_task(&mut tx, operation).await?;
         let target = tx.image_target(task).await?;
         let (write_account, write_auth) = self

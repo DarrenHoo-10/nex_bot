@@ -85,7 +85,6 @@ pub(super) async fn update(
         None
     };
     let mut tx = store.write(&ctx, &fence).await?;
-    tx.lock_workflow().await?;
     let old = tx.replace_user_avatar(&appearance, version).await?;
     let new = revision.as_ref().map(|_| id);
     tx.lock_avatar_change(old.as_deref(), new).await?;

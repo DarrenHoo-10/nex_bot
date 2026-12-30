@@ -86,7 +86,6 @@ impl PgWrite {
         if refs.is_empty() {
             return Ok(());
         }
-        self.lock_workflow().await?;
         // An episode can be consumed by another assistant after archiving.
         // Keep both its stable ID and the original message edges, including
         // taskless originals. No message content is copied to the ledger.
@@ -109,7 +108,6 @@ impl PgWrite {
         id: &str,
         call: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         let selector = json!({"botId":reader.bot,"documentId":id});
         let plan = self.memory_preview(reader.owner, &selector).await?;
         self.commit_tool_purge(call, plan).await
@@ -120,7 +118,6 @@ impl PgWrite {
         id: &str,
         call: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(reader.owner)?;
         if reader.public {
             return Err(CoreError::Forbidden);
@@ -177,7 +174,6 @@ impl PgWrite {
         &mut self,
         op: &core_domain::domains::runtime::Operation,
     ) -> Result<(String, Uuid)> {
-        self.lock_workflow().await?;
         let attempt=sqlx::query_as("SELECT r.id,o.attempt_id FROM app.tool_calls c
           JOIN app.tasks t ON (t.wid,t.id,t.workspace_id,t.owner_user_id,t.bot_id,t.conversation_id)
             =(c.wid,c.task_id,c.workspace_id,c.owner_user_id,c.bot_id,c.conversation_id)
@@ -208,7 +204,6 @@ impl PgWrite {
         row: &Row,
         level: &str,
     ) -> Result<Value> {
-        self.lock_workflow().await?;
         self.check_manager(reader.owner)?;
         if reader.public || row.pool != Pool::Document || op.action != "memory.access" {
             return Err(CoreError::Forbidden);

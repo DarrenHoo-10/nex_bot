@@ -197,7 +197,6 @@ impl PgWrite {
         attempt: &Attempt,
         op: &Operation,
     ) -> Result<i64> {
-        self.lock_workflow().await?;
         if op.device != link.device
             || attempt.kind != "device.call"
             || attempt.key != operation_key("device.call", &op.id, &op.device)?
@@ -295,7 +294,7 @@ impl PgWrite {
             }
         }
         if !op.read_only() {
-            // The workspace workflow lock also serializes changes of target.
+            // guard_connection pins the target device for the dispatch check.
             // Imported history is excluded by NOT c.legacy_unknown. Native calls
             // lacking a dispatch row fall back to their original conversation and
             // read classification instead of fencing all users.
@@ -343,7 +342,6 @@ impl PgWrite {
         Ok(at)
     }
     pub async fn device_disconnect(&mut self, link: &Link) -> Result<bool> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         let n = sqlx::query(
             "UPDATE app.devices SET connection=NULL WHERE wid=$1 AND id=$2 AND connection=$3",
@@ -439,7 +437,6 @@ impl PgWrite {
         device: &str,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         self.begin_item().await?;
         let interrupted = self
             .mark_interrupted(Some(device), None, true, runtime)
@@ -449,7 +446,7 @@ impl PgWrite {
         }
         Ok(())
     }
-    /// Check under the same workflow lock as attach/revoke/pair. No live
+    /// Check the current device before attach/revoke/pair. No live
     /// device should be made to retry a hello awaiting a missing runtime.
     pub async fn require_device_settlement(
         &mut self,
@@ -459,7 +456,6 @@ impl PgWrite {
         let Err(unavailable) = runtime.settlement_available() else {
             return Ok(());
         };
-        self.lock_workflow().await?;
         let pending: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT FROM app.device_calls WHERE wid=$1 AND device_id=$2
              AND status IN ('queued','running','delivered','unknown'))
@@ -475,7 +471,6 @@ impl PgWrite {
         recover: bool,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<Vec<String>> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         let rows = sqlx::query_as::<_, (String, String)>(
             "UPDATE app.device_calls SET status='unknown',version=version+1
@@ -529,7 +524,6 @@ impl PgWrite {
         link: &Link,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<Vec<Outstanding>> {
-        self.lock_workflow().await?;
         self.guard_connection(link).await?;
         let w = self.context().wid();
         // Round::observe waits for every requested id before admitting new
@@ -602,7 +596,7 @@ impl PgWrite {
         result: &PreparedDeviceResult,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<ReceiptStatus> {
-        result.verify(self, proof).await?;
+        result.verify(self, proof)?;
         self.guard_connection(link).await?;
         let f = self.fence().clone();
         if link.device != proof.device {
@@ -721,11 +715,11 @@ impl PgWrite {
                 };
             }
             let stored: String = row.try_get("result_hash").map_err(db_error)?;
-            if stored != proof.wire_hash
-                && stored != result.digest
-                && result.legacy_digest.as_ref() != Some(&stored)
-            {
-                return Err(CoreError::Conflict);
+            if stored != proof.wire_hash {
+                result.verify_masks(self).await?;
+                if stored != result.digest && result.legacy_digest.as_ref() != Some(&stored) {
+                    return Err(CoreError::Conflict);
+                }
             }
             return Ok(ReceiptStatus::Duplicate);
         }
@@ -763,6 +757,9 @@ impl PgWrite {
         {
             return Err(CoreError::Conflict);
         }
+        // Wire-only replays need no vault write. Check before the first
+        // publication of masked data (including media) in this transaction.
+        result.verify_masks(self).await?;
         let finalized = if let Some(media) = result.read_media() {
             let published_id = if !proof.failed {
                 self.publish_device_read_media(link, proof, media).await?
@@ -814,7 +811,6 @@ impl PgWrite {
         Ok(ReceiptStatus::Settled)
     }
     pub async fn upgrade_ack(&mut self, device: &str, id: &str) -> Result<()> {
-        self.lock_workflow().await?;
         self.device_outcome("device.upgrade", device, id, Some("device-status"))
             .await
     }
@@ -846,7 +842,7 @@ impl PgWrite {
         Ok(Some(key))
     }
 
-    /// Resume by dispatch identity, under the same workflow lock as results.
+    /// Resume by dispatch identity, using the persisted call status.
     /// Do not lock the entire task up front: each status update acquires its
     /// own call row inside the item and may have to wait for another writer.
     pub async fn cancel_device_task(
@@ -855,7 +851,6 @@ impl PgWrite {
         runtime: &dyn Runtime<PgWrite>,
         after: Option<(String, String)>,
     ) -> Result<CancelPage> {
-        self.lock_workflow().await?;
         let (mut device_cursor, mut id_cursor) = after.unwrap_or_default();
         let rows = sqlx::query_as::<_, (String, String, String)>(
             "SELECT p.device_id,p.id,p.argument_hash
@@ -877,7 +872,7 @@ impl PgWrite {
         let mut error = None;
         let mut targets = vec![];
         for (index, (device, id, digest)) in rows.into_iter().enumerate() {
-            // Waiting for the workflow lock can already spend the page budget.
+            // Waiting for row locks can already spend the page budget.
             // Always attempt one stop so the next transaction advances.
             if index > 0 && self.batch_full() {
                 more = true;
@@ -928,7 +923,6 @@ impl PgWrite {
         id: &str,
         digest: &str,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         self.guard_connection(link).await?;
         let w = self.context().wid();
         let active=sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM app.device_calls c
@@ -959,7 +953,6 @@ impl PgWrite {
         Ok(true)
     }
     pub async fn interrupt_device_cancel(&mut self, device: &str, id: &str) -> Result<()> {
-        self.lock_workflow().await?;
         self.device_outcome("device.cancel", device, id, None).await
     }
     pub async fn sweep_devices(
@@ -967,7 +960,6 @@ impl PgWrite {
         recover: bool,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         let w = self.context().wid();
         let at = now_ms();
         let epoch = self.fence().epoch() as i64;
@@ -1099,7 +1091,6 @@ impl PgWrite {
         id: &str,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         let review=sqlx::query("SELECT * FROM app.device_receipt_reviews WHERE wid=$1 AND call_id=$2 AND device_id=$3 AND decision IS NULL AND wire_hash IS NULL")
             .bind(wid).bind(id).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?;
@@ -1114,7 +1105,7 @@ impl PgWrite {
         )
         .await
     }
-    /// Called after owner-initiated revoke, under the same workflow lock.
+    /// Called after owner-initiated revoke, in the revocation transaction.
     /// Unsolicited disconnects and device-initiated revocation never count as evidence.
     pub async fn close_removed_device(
         &mut self,
@@ -1122,7 +1113,6 @@ impl PgWrite {
         device: &str,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         core_domain::domains::sync_push::session(self.context())?;
         let w = self.context().wid();
         if !self
@@ -1175,7 +1165,6 @@ impl PgWrite {
         evidence: &str,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         if evidence.trim().is_empty() || evidence.len() > 4096 {
             return Err(CoreError::Invalid);
         }
@@ -1190,7 +1179,6 @@ impl PgWrite {
         evidence: &str,
         runtime: &dyn Runtime<PgWrite>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         let fence = self.fence().clone();
         let reviewer = match self.context().principal() {
             core_domain::access::Principal::Job(name) => hash(&format!("device-admin:{name}")),
@@ -1275,7 +1263,6 @@ impl PgWrite {
     /// Execute both production plans under the same RLS and writer guards.
     /// The fixture must roll back this transaction.
     pub async fn explain_device_guards(&mut self, device: &str) -> Result<(String, String)> {
-        self.lock_workflow().await?;
         let wid = self.context().wid();
         let explain = |sql: &str| format!("EXPLAIN (ANALYZE,COSTS OFF) {sql}");
         let grant = sqlx::query_scalar::<_, String>(&explain(DEVICE_STALE_GRANTS))

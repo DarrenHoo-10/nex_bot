@@ -21,38 +21,46 @@ use core_domain::{
     session::v1::{Event, Snapshot},
 };
 use core_store::{
-    domains::runtime::Ports,
+    domains::runtime::{Ports, RuntimeWatch},
     postgres::{PgTx, PgWrite},
 };
 use core_wire::runner::v1::{Compact, Content, HandoverInfo, Purpose, ToolResult};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     sync::{Arc, Mutex},
 };
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 struct RunMaskInner {
-    last_rows: Vec<(String, String)>,
-    seen_ciphers: BTreeSet<(String, String)>,
+    snapshot: Option<Arc<Masks>>,
     masks: Arc<Masks>,
-    initialized: bool,
 }
 
 /// Monotonic per-run vault mask accumulator. Never removes previously seen
 /// secrets; dropped and zeroized when the run exits.
 pub(super) struct RunMasks {
     state: Mutex<RunMaskInner>,
+    pub(super) cancelled: CancellationToken,
+    generation: i64,
 }
 
 impl RunMasks {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::for_generation(0)
+    }
+
+    fn for_generation(generation: i64) -> Self {
         Self {
+            generation,
+            cancelled: CancellationToken::new(),
             state: Mutex::new(RunMaskInner {
-                last_rows: Vec::new(),
-                seen_ciphers: BTreeSet::new(),
+                snapshot: None,
                 masks: Arc::new(Masks::default()),
-                initialized: false,
             }),
         }
     }
@@ -65,43 +73,45 @@ impl RunMasks {
             .clone()
     }
 
-    /// Refreshes active vault rows from PostgreSQL and monotonically merges any
-    /// newly added or rotated secrets into this run's mask set. Unchanged rows
-    /// hit a fast path with zero decryption and zero automaton rebuilds.
+    /// VaultKey caches committed snapshots by workspace, cut and epoch.
+    /// Retain the union for this run, including keys since rotated away.
+    async fn snapshot<M: Send>(
+        &self,
+        tx: &mut PgTx<M>,
+        key: &VaultKey,
+    ) -> Result<(i64, Arc<Masks>)> {
+        let (epoch, latest) = tx.vault_mask_snapshot(key).await?;
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !guard
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &latest))
+        {
+            if guard.masks.is_empty() {
+                guard.masks = latest.clone();
+            } else if !latest.is_empty() {
+                let mut next = (*guard.masks).clone();
+                if next.merge(&latest) {
+                    guard.masks = Arc::new(next);
+                }
+            }
+            guard.snapshot = Some(latest);
+        }
+        Ok((epoch, guard.masks.clone()))
+    }
+
     pub(super) async fn refresh<M: Send>(
         &self,
         tx: &mut PgTx<M>,
         key: &VaultKey,
     ) -> Result<Arc<Masks>> {
-        let rows = tx.vault_mask_rows().await?;
-        let unseen: Vec<(String, String)> = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.initialized && guard.last_rows == rows {
-                return Ok(guard.masks.clone());
-            }
-            rows.iter()
-                .filter(|pair| !guard.seen_ciphers.contains(*pair))
-                .cloned()
-                .collect()
-        };
-        let mut additions = Masks::default();
-        for (id, ciphertext) in &unseen {
-            let values = key.open(id, ciphertext)?;
-            additions.include(&values);
-        }
-        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        guard.initialized = true;
-        guard.last_rows = rows;
-        for pair in unseen {
-            guard.seen_ciphers.insert(pair);
-        }
-        if !additions.is_empty() {
-            let mut next = (*guard.masks).clone();
-            if next.merge(&additions) {
-                guard.masks = Arc::new(next);
-            }
-        }
-        Ok(guard.masks.clone())
+        Ok(self.snapshot(tx, key).await?.1)
+    }
+
+    pub(super) async fn checked(&self, tx: &mut PgWrite, key: &VaultKey) -> Result<Arc<Masks>> {
+        let (epoch, masks) = self.snapshot(tx, key).await?;
+        tx.check_vault_mask_epoch(epoch).await?;
+        Ok(masks)
     }
 
     #[cfg(test)]
@@ -131,13 +141,27 @@ pub(super) struct RunMaskRegistry {
 
 impl RunMaskRegistry {
     pub(super) fn register(self: &Arc<Self>, wid: WorkspaceId, run: &Run) -> RunMaskGuard {
-        let masks = Arc::new(RunMasks::new());
+        let masks = Arc::new(RunMasks::for_generation(run.generation));
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.by_run.insert((wid, run.id.clone()), masks.clone());
-        if let Some(task) = &run.task {
-            guard
-                .by_task
-                .insert((wid, task.clone()), (run.id.clone(), masks.clone()));
+        let key = (wid, run.id.clone());
+        if guard.by_run.contains_key(&key)
+            || run.task.as_ref().is_some_and(|task| {
+                guard
+                    .by_task
+                    .get(&(wid, task.clone()))
+                    .is_some_and(|(_, old)| old.generation >= run.generation)
+            })
+        {
+            masks.cancelled.cancel();
+        } else {
+            guard.by_run.insert(key, masks.clone());
+            if let Some(task) = &run.task
+                && let Some((_, prior)) = guard
+                    .by_task
+                    .insert((wid, task.clone()), (run.id.clone(), masks.clone()))
+            {
+                prior.cancelled.cancel();
+            }
         }
         RunMaskGuard {
             registry: self.clone(),
@@ -192,12 +216,21 @@ impl RunMaskGuard {
 
 impl Drop for RunMaskGuard {
     fn drop(&mut self) {
+        self.masks.cancelled.cancel();
         let mut guard = self
             .registry
             .inner
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        guard.by_run.remove(&(self.wid, self.run_id.clone()));
+        let run_key = (self.wid, self.run_id.clone());
+        if !guard
+            .by_run
+            .get(&run_key)
+            .is_some_and(|m| Arc::ptr_eq(m, &self.masks))
+        {
+            return;
+        }
+        guard.by_run.remove(&run_key);
         if let Some(task_id) = &self.task_id {
             let key = (self.wid, task_id.clone());
             if guard
@@ -216,16 +249,39 @@ impl Drop for RunMaskGuard {
 pub(super) struct RunStream {
     pub(super) masks: Arc<RunMasks>,
     masker: OwnedStreamMasker,
+    applied: Arc<Masks>,
+    recent: Zeroizing<String>,
+    echoed: Zeroizing<String>,
     raw_offset: u64,
+    // UTF-16 on the wire; bytes only for the database append precondition.
+    pub(super) visible_offset: u64,
+    pub(super) saved_bytes: i64,
+    pub(super) batch: String,
+    pub(super) due: Option<Instant>,
+    pub(super) watch: RuntimeWatch,
+    pub(super) stamp: Option<u64>,
+    pub(super) topic: Option<bool>,
+    pub(super) revoked: CancellationToken,
 }
 
 impl RunStream {
-    pub(super) fn new(masks: Arc<RunMasks>) -> Self {
+    pub(super) fn new(masks: Arc<RunMasks>, wid: WorkspaceId, revoked: CancellationToken) -> Self {
         let initial = masks.current();
         Self {
             masks,
-            masker: OwnedStreamMasker::new(initial),
+            masker: OwnedStreamMasker::new(initial.clone()),
+            applied: initial,
+            recent: Zeroizing::default(),
+            echoed: Zeroizing::default(),
             raw_offset: 0,
+            visible_offset: 0,
+            saved_bytes: 0,
+            batch: String::new(),
+            due: None,
+            watch: RuntimeWatch::new(wid),
+            stamp: None,
+            topic: None,
+            revoked,
         }
     }
 
@@ -249,22 +305,69 @@ impl RunStream {
         Ok(())
     }
 
-    pub(super) fn push_with_masks(&mut self, text: &str, latest: Arc<Masks>) -> String {
-        let mut out = self.masker.update_masks(latest);
-        out.push_str(&self.masker.push(text));
+    // A newly added key can start in text that was safe (and already
+    // emitted) before rotation. Re-feed only that possible prefix, even
+    // across a database batch boundary. Do not emit the prefix twice.
+    fn rotate(&mut self, latest: Arc<Masks>) -> String {
+        if Arc::ptr_eq(&self.applied, &latest) {
+            return String::new();
+        }
+        self.applied = latest.clone();
+        let held = self.masker.take_buffer();
+        let fresh = held.strip_prefix(self.echoed.as_str()).unwrap_or(&held);
+        self.masker = OwnedStreamMasker::new(latest);
+        self.masker.push(&self.recent);
+        let mut prefix = self.masker.take_buffer();
+        self.echoed = prefix.clone();
+        prefix.push_str(fresh);
+        self.masker.push(&prefix)
+    }
+
+    fn release(&mut self, mut out: String) -> String {
+        if !self.echoed.is_empty() && !out.is_empty() {
+            let common: usize = self
+                .echoed
+                .chars()
+                .zip(out.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a.len_utf8())
+                .sum();
+            self.echoed.drain(..common);
+            out.drain(..common);
+            if !out.is_empty() {
+                self.echoed.clear();
+            }
+        }
+        // A vault entry is at most 16 KiB. JSON escapes expand a byte
+        // at most sixfold. Trim in blocks rather than shifting every frame.
+        const WINDOW: usize = 6 * 16 * 1024;
+        self.recent.push_str(&out);
+        if self.recent.len() > WINDOW * 2 {
+            let mut start = self.recent.len() - WINDOW;
+            while !self.recent.is_char_boundary(start) {
+                start -= 1;
+            }
+            self.recent.drain(..start);
+        }
         out
     }
 
-    pub(super) fn flush_with_masks(&mut self, latest: Arc<Masks>) -> String {
-        self.masker.flush_with(latest)
+    pub(super) fn push_with_masks(&mut self, text: &str, latest: Arc<Masks>) -> String {
+        let mut out = self.rotate(latest);
+        out.push_str(&self.masker.push(text));
+        self.release(out)
     }
 
-    pub(super) fn flush(&mut self) -> String {
-        self.masker.flush()
+    pub(super) fn flush_with_masks(&mut self, latest: Arc<Masks>) -> String {
+        let mut out = self.rotate(latest);
+        out.push_str(&self.masker.flush());
+        self.release(out)
     }
 
     pub(super) fn discard(&mut self) {
         self.masker.discard();
+        self.batch.clear();
+        self.due = None;
     }
 }
 
@@ -326,7 +429,7 @@ impl RunMaskPorts {
 
     async fn masks_for(&self, tx: &mut PgWrite) -> Result<Arc<Masks>> {
         if let Some(key) = &self.vault {
-            self.run_masks.refresh(tx, key).await
+            self.run_masks.checked(tx, key).await
         } else {
             Ok(self.run_masks.current())
         }
@@ -535,7 +638,7 @@ pub(super) struct ActiveToolPorts {
     inner: Arc<Ports>,
     registry: Arc<RunMaskRegistry>,
     wid: WorkspaceId,
-    task_hint: Option<String>,
+    run_hint: Option<String>,
     vault: Option<Arc<VaultKey>>,
 }
 
@@ -544,14 +647,14 @@ impl ActiveToolPorts {
         inner: Arc<Ports>,
         registry: Arc<RunMaskRegistry>,
         wid: WorkspaceId,
-        task_hint: Option<String>,
+        run_hint: Option<String>,
         vault: Option<Arc<VaultKey>>,
     ) -> Self {
         Self {
             inner,
             registry,
             wid,
-            task_hint,
+            run_hint,
             vault,
         }
     }
@@ -587,9 +690,9 @@ impl ToolResultMask<PgWrite> for ActiveToolPorts {
                 return Err(CoreError::Forbidden);
             }
             let run_masks = match self
-                .task_hint
+                .run_hint
                 .as_deref()
-                .and_then(|t| self.registry.for_task(self.wid, t))
+                .and_then(|id| self.registry.for_run(self.wid, id))
             {
                 Some(m) => Some(m),
                 None if self.registry.has_workspace(self.wid) => tx
@@ -600,7 +703,7 @@ impl ToolResultMask<PgWrite> for ActiveToolPorts {
             };
             if let Some(run_masks) = run_masks {
                 let masks = if let Some(key) = &self.vault {
-                    run_masks.refresh(tx, key).await?
+                    run_masks.checked(tx, key).await?
                 } else {
                     run_masks.current()
                 };

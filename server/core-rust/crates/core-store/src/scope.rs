@@ -46,7 +46,8 @@ pub trait WriteTx: ReadTx {
         key: &InputKey,
         receipt: InputReceipt,
     ) -> impl Future<Output = Result<()>> + Send;
-    /// Stage only. The final sequence belongs to Committed::cursor.
+    /// Explicitly ordered changes publish at commit, including an explicit
+    /// state receipt. Ordinary projection invalidations may be coalesced.
     fn append_event(&mut self, change: Change) -> impl Future<Output = Result<()>> + Send;
     fn enqueue(&mut self, effect: Effect) -> impl Future<Output = Result<EffectKey>> + Send;
     fn commit(self) -> impl Future<Output = Result<Committed>> + Send;

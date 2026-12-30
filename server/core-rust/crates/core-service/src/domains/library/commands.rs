@@ -345,12 +345,11 @@ impl Commands {
         let key = req.key(ctx, command)?;
         let fence = fence.ok_or(CoreError::StaleFence)?;
         let mut tx = state.store()?.write(ctx, fence).await?;
-        tx.lock_workflow().await?;
         if let Some(prior) = req.accept(ctx, &mut tx).await? {
-            // Release the writer, including its workflow lock, before replay.
+            // Release the writer before replay.
             drop(tx);
             // A concurrent D24 deletion may have won the receipt while
-            // this request waited for the workflow lock.
+            // this request waited for a concurrent writer.
             if command == "delete" && matches!(req.binding, Binding::D24 { .. }) {
                 return Ok(CommandReply {
                     ok: true,
@@ -370,7 +369,7 @@ impl Commands {
                 )
                 .await;
         }
-        tx.library_lock().await?;
+        tx.ensure_library_settings().await?;
         req.check()?;
         let at = now(state)?;
         let record = cli::mutate(

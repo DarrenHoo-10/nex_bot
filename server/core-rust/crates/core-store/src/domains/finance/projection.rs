@@ -194,7 +194,6 @@ impl PgWrite {
     /// Materialize the same visible D07 history before the first live D08
     /// turn. Never append underneath an active run or split a tool exchange.
     pub(super) async fn stock_prepare(&mut self, conv: &str) -> Result<()> {
-        self.lock_workflow().await?;
         if self.finance_busy(conv).await? {
             return Ok(());
         }
@@ -231,7 +230,6 @@ impl PgWrite {
     }
 
     pub async fn stock_invalidate(&mut self, conv: &str, chat: &Services) -> Result<()> {
-        self.lock_workflow().await?;
         let (bot, _) = self.stock_owner(conv).await?;
         self.stop_chat(&bot, Some(conv), None, chat).await?;
         self.reset_stock_history(conv).await
@@ -244,7 +242,6 @@ impl PgWrite {
         summary: &str,
         first: &str,
     ) -> Result<String> {
-        self.lock_workflow().await?;
         let changed = || error(409, CHANGED);
         if self.finance_busy(conv).await? {
             return Err(changed());

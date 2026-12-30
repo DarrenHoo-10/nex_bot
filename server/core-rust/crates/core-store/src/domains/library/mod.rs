@@ -37,6 +37,16 @@ mod tests;
 fn parse(raw: &str) -> Result<Value> {
     serde_json::from_str(raw).map_err(|_| CoreError::Internal)
 }
+pub(super) fn draft_guard_error(err: sqlx::Error) -> CoreError {
+    if matches!(
+        err.as_database_error().and_then(|db| db.constraint()),
+        Some("library_draft_settings" | "library_draft_privacy")
+    ) {
+        CoreError::Conflict
+    } else {
+        db_error(err)
+    }
+}
 impl<M: Send> PgTx<M> {
     /// A successful runtime read already checked this boot's active lease.
     /// A shadow reader must never try to activate a writer.
@@ -85,7 +95,7 @@ impl<M: Send> PgTx<M> {
             .bind(self.context().wid()).fetch_one(self.connection()).await.map_err(db_error)
     }
     /// Bind the repeatable-read plan to the same workspace and privacy
-    /// revision. Recheck under the workflow lock before any use of it.
+    /// revision. Recheck in the write transaction before any use of it.
     pub async fn library_job_revision(&mut self) -> Result<(uuid::Uuid, i64)> {
         sqlx::query_as("SELECT boot_id,privacy_epoch FROM app.sync_head WHERE wid=$1")
             .bind(self.context().wid())
@@ -327,15 +337,11 @@ impl<M: Send> PgTx<M> {
     }
 }
 impl PgWrite {
-    pub async fn library_lock(&mut self) -> Result<()> {
-        self.lock_workflow().await?;
+    pub async fn ensure_library_settings(&mut self) -> Result<()> {
         let wid = self.context().wid();
-        sqlx::query("INSERT INTO app.library_settings(wid,id,initialized,compose_enabled,version) VALUES($1,1,false,false,0) ON CONFLICT DO NOTHING").bind(wid).execute(self.connection()).await.map_err(db_error)?;
-        sqlx::query("SELECT id FROM app.library_settings WHERE wid=$1 FOR UPDATE")
-            .bind(wid)
-            .execute(self.connection())
-            .await
-            .map_err(db_error)?;
+        sqlx::query("INSERT INTO app.library_settings(wid,id,initialized,compose_enabled,version)
+                    SELECT $1,1,false,false,0 WHERE NOT EXISTS(SELECT FROM app.library_settings WHERE wid=$1 AND id=1)
+                    ON CONFLICT DO NOTHING").bind(wid).execute(self.connection()).await.map_err(db_error)?;
         Ok(())
     }
     pub async fn library_options(&mut self, body: &Value) -> Result<Value> {
@@ -343,15 +349,97 @@ impl PgWrite {
             .as_bool()
             .ok_or_else(|| error(400, "整理选项无效"))?;
         let wid = self.context().wid();
-        let changed=sqlx::query("UPDATE app.library_settings SET compose_enabled=$2,version=version+1 WHERE wid=$1 AND compose_enabled<>$2").bind(wid).bind(enabled).execute(self.connection()).await.map_err(db_error)?.rows_affected();
+        let mut had_external = false;
+        if !enabled {
+            // Delete existing drafts BEFORE updating library_settings so our
+            // lock order matches composers (library_drafts -> library_settings).
+            let removed: Vec<Value> = sqlx::query_scalar(
+                "DELETE FROM app.library_drafts
+                 WHERE wid=$1
+                   AND EXISTS(SELECT FROM app.library_settings WHERE wid=$1 AND id=1 AND compose_enabled)
+                 RETURNING inflight",
+            )
+            .bind(wid)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            had_external |= removed
+                .iter()
+                .any(|raw| raw.get("external").and_then(Value::as_bool) == Some(true));
+        }
+        let changed = sqlx::query(
+            "UPDATE app.library_settings SET compose_enabled=$2,version=version+1
+             WHERE wid=$1 AND id=1 AND compose_enabled<>$2",
+        )
+        .bind(wid)
+        .bind(enabled)
+        .execute(self.connection())
+        .await
+        .map_err(db_error)?
+        .rows_affected();
         if !enabled && changed > 0 {
-            sqlx::query("DELETE FROM app.library_drafts WHERE wid=$1")
-                .bind(wid)
+            // Catch any draft committed between the first DELETE and the
+            // settings version bump; still-uncommitted drafts fail the
+            // deferred library_draft_settings FK at commit.
+            let stragglers: Vec<Value> = sqlx::query_scalar(
+                "DELETE FROM app.library_drafts WHERE wid=$1 RETURNING inflight",
+            )
+            .bind(wid)
+            .fetch_all(self.connection())
+            .await
+            .map_err(db_error)?;
+            had_external |= stragglers
+                .iter()
+                .any(|raw| raw.get("external").and_then(Value::as_bool) == Some(true));
+        }
+        if had_external {
+            self.notify_on_commit(core_domain::domains::external_bots::organizer::JOB);
+        }
+        Ok(json!({"ok":true}))
+    }
+    /// Force the deferred `library_draft_settings` FK check now inside a
+    /// savepoint so a concurrent settings change is detected cleanly as
+    /// `Ok(false)` rather than surfacing as a commit-time internal error.
+    pub async fn library_check_draft_settings(&mut self) -> Result<bool> {
+        self.begin_item().await?;
+        let check: Result<()> = async {
+            sqlx::query("SET CONSTRAINTS app.library_draft_settings IMMEDIATE")
+                .execute(self.connection())
+                .await
+                .map_err(draft_guard_error)?;
+            sqlx::query("SET CONSTRAINTS app.library_draft_settings DEFERRED")
                 .execute(self.connection())
                 .await
                 .map_err(db_error)?;
+            Ok(())
         }
-        Ok(json!({"ok":true}))
+        .await;
+        match self.end_item(check).await? {
+            Ok(()) => Ok(true),
+            Err(CoreError::Conflict) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+    /// Commit-time recheck for background chapter composition: confirms the
+    /// deferred settings FK, privacy revision, settings version, and that all
+    /// consumed source documents/memories remain live and unforgotten.
+    pub async fn library_verify_compose(
+        &mut self,
+        settings_version: i64,
+        revision: (uuid::Uuid, i64),
+        keys: &[String],
+        prior: &std::collections::BTreeMap<String, String>,
+    ) -> Result<bool> {
+        if !self.library_check_draft_settings().await?
+            || self.library_job_revision().await? != revision
+            || !self.library_compose_current(settings_version).await?
+        {
+            return Ok(false);
+        }
+        if keys.is_empty() {
+            return Ok(true);
+        }
+        self.library_compose_sources_live(keys, prior).await
     }
     pub async fn library_reading(&mut self, s: &Shelf, body: &Value, now: i64) -> Result<Value> {
         let wid = self.context().wid();
@@ -382,17 +470,14 @@ impl PgWrite {
                     rows.push(json!({"chapter":c["id"],"book":v["book"]["id"],"revision":c["revision"],"blocks":block_ids(c),"source":source(c)}))
                 }
             }
+            if sqlx::query("UPDATE app.library_settings SET initialized=true WHERE wid=$1 AND id=1 AND NOT initialized")
+                .bind(wid).execute(self.connection()).await.map_err(db_error)?.rows_affected()==0 { return Ok(json!({"ok":true})); }
             for batch in rows.chunks(256) {
                 sqlx::query("INSERT INTO app.library_reading(wid,chapter_id,book_id,saved,seen_revision,seen_blocks,source_ref)
                  SELECT $1,chapter,book,false,revision,blocks,source FROM jsonb_to_recordset($2::jsonb) AS r(chapter text,book text,revision text,blocks text,source text)
                  ON CONFLICT(wid,chapter_id) DO UPDATE SET seen_revision=excluded.seen_revision,seen_blocks=excluded.seen_blocks,source_ref=coalesce(excluded.source_ref,library_reading.source_ref)")
                  .bind(wid).bind(json!(batch)).execute(self.connection()).await.map_err(db_error)?;
             }
-            sqlx::query("UPDATE app.library_settings SET initialized=true WHERE wid=$1")
-                .bind(wid)
-                .execute(self.connection())
-                .await
-                .map_err(db_error)?;
         } else {
             let c = s.reading(body)?;
             let position = &body["position"];
@@ -408,7 +493,6 @@ impl PgWrite {
         chapter: &Value,
         previous: Option<&str>,
     ) -> Result<()> {
-        self.lock_workflow().await?;
         sqlx::query("UPDATE app.library_reading SET seen_revision=$3, seen_blocks=$4
             WHERE wid=$1 AND chapter_id=$2 AND saved AND seen_revision IS NOT DISTINCT FROM $5 AND seen_revision IS DISTINCT FROM $3")
             .bind(self.context().wid()).bind(string(&chapter["id"])).bind(string(&chapter["revision"]))

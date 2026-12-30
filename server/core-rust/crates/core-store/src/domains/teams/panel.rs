@@ -263,11 +263,24 @@ impl PgWrite {
         input: &V,
     ) -> Result<V> {
         owner(self.context(), false)?;
-        self.lock_workflow().await?;
+        team_retry_sql!(
+            self,
+            team_control_once(cipher, facts, run, name, action, input)
+        )
+    }
+    async fn team_control_once(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        facts: &Snapshot,
+        run: &str,
+        name: &str,
+        action: &str,
+        input: &V,
+    ) -> Result<V> {
         let now = self.team_time().await?;
         let r = one!(
             self,
-            "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1 FOR UPDATE",
+            "SELECT to_jsonb(r)||jsonb_build_object('_version',r.xmin::text) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1",
             run
         );
         if r.is_null() {
@@ -279,16 +292,28 @@ impl PgWrite {
         match action {
             "pause" | "resume" => {
                 let pause = action == "pause";
-                if pause {
-                    self.team_release_run(cipher, run, None, now).await?;
-                }
                 if pause && r["status"] != "active" {
                     return Err(conflict("当前协作不在进行中"));
                 }
                 if !pause && r["status"] != "paused" {
                     return Err(conflict("当前协作未暂停"));
                 }
-                if !pause {
+                if exec!(
+                    self,
+                    "UPDATE app.cli_team_runs SET status=$2,updated_at=$3,next_check=0
+                     WHERE wid=app.current_wid() AND id=$1 AND xmin::text=$4 AND status=$5",
+                    run,
+                    if pause { "paused" } else { "active" },
+                    now,
+                    s(&r, "_version"),
+                    s(&r, "status")
+                ) != 1
+                {
+                    return Err(CoreError::Conflict);
+                }
+                if pause {
+                    self.team_release_run(cipher, run, None, now).await?;
+                } else {
                     self.team_restore_mail(run, None).await?;
                     exec!(
                         self,
@@ -301,18 +326,12 @@ impl PgWrite {
                 }
                 exec!(
                     self,
-                    "UPDATE app.cli_team_runs SET status=$2,updated_at=$3,next_check=0 WHERE wid=app.current_wid() AND id=$1",
-                    run,
-                    if pause { "paused" } else { "active" },
-                    now
-                );
-                exec!(
-                    self,
                     "UPDATE app.cli_team_reviews SET stalled_at=NULL WHERE wid=app.current_wid() AND run_id=$1",
                     run
                 );
             }
             "stop" => {
+                self.team_apply_run(&r, now, false).await?;
                 let result = self
                     .team_stop(cipher, run, name, "用户停止", true, now)
                     .await?;

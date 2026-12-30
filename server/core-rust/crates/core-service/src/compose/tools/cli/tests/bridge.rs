@@ -144,7 +144,6 @@ async fn restart_during_registration_releases_only_provably_unsent_claims() {
         let fresh=h.db.fresh_store().await;
         let next=h.job.claim(&fresh,&call()).await.unwrap();
         let mut tx=fresh.write(&h.job,&next).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.recover_effects().await.unwrap();
         tx.cli_recover(true,&h.cipher).await.unwrap();
         tx.commit().await.unwrap();
@@ -186,7 +185,6 @@ async fn writer_rejection_discards_the_new_copy_and_preserves_the_original() {
             h.seed("UPDATE app.cli_bridge_images SET next_check=0 WHERE phase='armed'").await;
             let fence=h.job.claim(&h.store,&call()).await.unwrap();
             let mut tx=h.store.write(&h.job,&fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             tx.cli_recover(false,&h.cipher).await.unwrap();
             tx.commit().await.unwrap();
             assert_eq!(copies(&h).await,ids);
@@ -201,7 +199,6 @@ async fn writer_rejection_discards_the_new_copy_and_preserves_the_original() {
             let attempt=Attempt{key:EffectKey::from_stored(&raw).unwrap(),attempt_id,kind:"cli.team".into(),payload_ref};
             let fence=h.job.claim(&h.store,&call()).await.unwrap();
             let mut tx=h.store.write(&h.job,&fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             tx.finish(&attempt,Outcome::Unknown).await.unwrap();
             tx.commit().await.unwrap();
             gate.resume.notify_one();
@@ -363,8 +360,8 @@ async fn first_get_waits_for_flush_and_publication_without_an_open_transaction()
         cancelled.cancel.cancel();
         assert!(!rejected.await.status().is_success());
         let fence=h.job.claim(&h.store,&call()).await.unwrap();
-        let mut publication=h.store.write(&h.job,&fence).await.unwrap();
-        publication.lock_workflow().await.unwrap();
+        let mut publication=h.db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.cli_agent_images IN SHARE MODE").execute(&mut *publication).await.unwrap();
         // The real handler is already polling the one GET when flush returns.
         let mut first=Box::pin(get_image(&h,&url,&owner,call()));
         assert!(futures_util::poll!(&mut first).is_pending());
@@ -405,7 +402,6 @@ async fn true_takeover_preserves_an_armed_copy_without_resending() {
         let fresh=h.db.fresh_store().await;
         let next=h.job.claim(&fresh,&call()).await.unwrap();
         let mut tx=fresh.write(&h.job,&next).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.recover_effects().await.unwrap();
         tx.cli_recover(true,&h.cipher).await.unwrap();
         tx.commit().await.unwrap();

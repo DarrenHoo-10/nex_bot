@@ -20,7 +20,6 @@ impl PgRead {
 impl PgWrite {
     pub async fn team_forget_task(&mut self, task: &str) -> Result<()> {
         core_domain::domains::routines::trusted(self.context())?;
-        self.lock_workflow().await?;
         exec!(
             self,
             "UPDATE app.bot_cli_dispatches SET shots_json=NULL,shots_off=1 WHERE wid=app.current_wid() AND shots_off=0 AND shots_tasks_json::jsonb ? $1",

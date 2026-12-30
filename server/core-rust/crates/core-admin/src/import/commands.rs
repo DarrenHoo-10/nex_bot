@@ -62,6 +62,19 @@ impl Cut<'_, '_> {
         report: &Report,
         progress: &mut impl FnMut(&Report) -> bool,
     ) -> Result<()> {
+        // Both current and historical references are produced by triggers
+        // on the already verified parents. Only the controller needs to read
+        // the projection, even when resuming an interrupted batch.
+        if self.progress.action == Action::Primary
+            && report.mappings.iter().any(|m| {
+                matches!(
+                    m.target,
+                    "app.assistant_memories" | "app.assistant_memory_versions"
+                )
+            })
+        {
+            database::verify_memory_refs(self.control, self.progress.req.wid).await?;
+        }
         self.progress
             .verify_approvals(conn, dst, report, progress)
             .await?;

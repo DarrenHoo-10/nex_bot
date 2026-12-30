@@ -50,8 +50,27 @@ WITH objects AS MATERIALIZED (
     FROM feishu_roles r CROSS JOIN feishu_tables t
 )
 SELECT session_user=current_user AND NOT pg_is_in_recovery()
+  -- The legacy table and restore grants can survive the cutover, but
+  -- a left-over writer would put account operations back on one counter.
+  AND NOT EXISTS (
+    SELECT FROM pg_catalog.pg_trigger t
+      JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+      WHERE p.pronamespace='control'::regnamespace AND t.tgenabled<>'D'
+        AND p.proname IN ('edge_changed','feishu_statement_changed')
+  )
   AND (SELECT count(*)=2 AND count(DISTINCT gateway)=2 FROM imports)
   AND (SELECT count(*)=3 FROM subjects)
+  -- All writes to the projection, including its physical partitions,
+  -- belong to the source triggers. Only runtime and W import generate hashes.
+  AND NOT EXISTS (
+    SELECT FROM control.principal p JOIN control.workspace w USING(wid)
+    WHERE has_function_privilege(p.role_oid,'app.memory_source_hash(text)','EXECUTE')
+          IS DISTINCT FROM (p.purpose IN ('runtime','import') AND w.legacy_key<>'edge')
+       OR (p.purpose='runtime' AND NOT has_table_privilege(p.role_oid,'app.assistant_memory_refs','SELECT'))
+       OR EXISTS(SELECT FROM pg_catalog.pg_partition_tree('app.assistant_memory_refs') t
+                 WHERE has_any_column_privilege(p.role_oid,t.relid,'INSERT,UPDATE')
+                    OR has_table_privilege(p.role_oid,t.relid,'DELETE,TRUNCATE,TRIGGER'))
+  )
   AND (SELECT count(*)=4 FROM feishu_roles)
   AND (SELECT count(*)=9 AND count(DISTINCT oid)=9 FROM feishu_tables)
   -- Whole-table grants are required for the intended operations. Even
@@ -86,9 +105,10 @@ SELECT session_user=current_user AND NOT pg_is_in_recovery()
                 WHERE n.nspowner=r.oid OR has_schema_privilege(r.oid,n.oid,'CREATE'))
       OR EXISTS(SELECT FROM pg_catalog.pg_proc WHERE proowner=r.oid)
       -- Stored generated columns run as their writer. Only W's import
-      -- writes session metadata. No importer executes live library/chat APIs.
+      -- writes session metadata and memory source hashes.
       OR has_function_privilege(r.oid,'app.session_metadata(text,jsonb)','EXECUTE')
          IS DISTINCT FROM (NOT r.controller AND NOT r.gateway)
+      OR (r.controller AND has_function_privilege(r.oid,'app.memory_source_hash(text)','EXECUTE'))
       OR has_function_privilege(r.oid,'app.library_retire_matters(uuid,text[],boolean)','EXECUTE')
       OR has_function_privilege(r.oid,'app.library_automatic_content(uuid,text)','EXECUTE')
       OR has_function_privilege(r.oid,'app.chat_group_execution(text)','EXECUTE')

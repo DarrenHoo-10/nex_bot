@@ -26,7 +26,7 @@ async fn periodically<F: Future<Output = Result<()>>>(
     mut scan: impl FnMut() -> F,
 ) {
     while !out.is_closed() {
-        // Register the wakeup before scanning so a concurrent `wecom.collect`
+        // Register the wakeup before scanning so a concurrent producer
         // commit is never lost between the query and the sleep.
         let notified = wake.notified();
         tokio::pin!(notified);
@@ -127,7 +127,6 @@ impl Channel {
                 );
             }
             let mut tx = self.write().await?;
-            tx.lock_workflow().await?;
             tx.wecom_live(&self.r).await?;
             let session = &self.api.session;
             let bot = &self.r.bot;
@@ -140,9 +139,7 @@ impl Channel {
                         tx.withdraw_attachment(&row.file.id).await?;
                     }
                 }
-                let cli = storage.references.cli_bytes(&mut tx).await?;
-                let ids =
-                    files::save(&mut tx, uploads, session, cli, storage.objects.as_ref()).await?;
+                let ids = files::save(&mut tx, uploads, session, storage.objects.as_ref()).await?;
                 let refs = tx.attachment_links(&ids, bot, session).await?;
                 (ids, refs)
             };
@@ -241,7 +238,6 @@ impl Channel {
         let request = text(&frame["headers"]["req_id"], 512)?;
         let id = text(&b["event"]["task_id"], 100)?;
         let mut tx = self.write().await?;
-        tx.lock_workflow().await?;
         let (row, payload) = tx.wecom_approval(id, &self.api.vault).await?;
         let origin = tx.wecom_allowed(&self.r, s(&row["task_id"]), None).await?;
         if origin["sender_userid"] != sender || payload["card"].is_null() {
@@ -343,7 +339,18 @@ impl Channel {
         let id = s(&row["id"]);
         let content = {
             let mut read = self.run.state.store()?.read(&self.run.context).await?;
-            let origin = read.wecom_origin(task).await?.ok_or(CoreError::Forbidden)?;
+            let Some(origin) = read.wecom_origin(task).await? else {
+                drop(read);
+                let mut tx = self.write().await?;
+                if matches!(
+                    tx.wecom_check_delivery(&self.r, task, Some(row)).await?,
+                    WecomDeliveryCheck::PermanentInvalid
+                ) {
+                    tx.wecom_dequeue_invalid(&self.r, "answer", id).await?;
+                    tx.commit().await?;
+                }
+                return Ok(());
+            };
             if origin["chat_type"] == "group" && row["role"] == "system" {
                 "任务执行失败，请在 NexBot 中查看详情".to_string()
             } else {
@@ -352,10 +359,28 @@ impl Channel {
             }
         };
         let parts = chunks(&content);
+        if parts.is_empty() {
+            let mut tx = self.write().await?;
+            if matches!(
+                tx.wecom_check_delivery(&self.r, task, Some(row)).await?,
+                WecomDeliveryCheck::PermanentInvalid
+            ) {
+                tx.wecom_dequeue_invalid(&self.r, "answer", id).await?;
+                tx.commit().await?;
+            }
+            return Ok(());
+        }
         for (i, part) in parts.iter().enumerate() {
             let mut tx = self.write().await?;
-            tx.lock_workflow().await?;
-            let origin = tx.wecom_allowed(&self.r, task, Some(row)).await?;
+            let origin = match tx.wecom_check_delivery(&self.r, task, Some(row)).await? {
+                WecomDeliveryCheck::Allowed(origin) => origin,
+                WecomDeliveryCheck::Defer => return Ok(()),
+                WecomDeliveryCheck::PermanentInvalid => {
+                    tx.wecom_dequeue_invalid(&self.r, "answer", id).await?;
+                    tx.commit().await?;
+                    return Ok(());
+                }
+            };
             let key = if i + 1 == parts.len() {
                 format!("answer:{id}")
             } else {
@@ -401,12 +426,36 @@ impl Channel {
     }
     async fn approval(&self, out: &Output, id: &str) -> Result<()> {
         let mut tx = self.write().await?;
-        tx.lock_workflow().await?;
-        let (row, payload) = tx.wecom_approval(id, &self.api.vault).await?;
+        let (row, payload) = match tx.wecom_approval(id, &self.api.vault).await {
+            Ok(found) => found,
+            Err(CoreError::NotFound) => {
+                if tx.wecom_approval_missing(id).await? {
+                    tx.wecom_live(&self.r).await?;
+                    tx.wecom_dequeue_invalid(&self.r, "approval", id).await?;
+                    tx.commit().await?;
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         if row["status"] != "pending" || row["expires"].as_i64().unwrap_or(0) <= now() {
+            tx.wecom_live(&self.r).await?;
+            tx.wecom_dequeue_invalid(&self.r, "approval", id).await?;
+            tx.commit().await?;
             return Ok(());
         }
-        let origin = tx.wecom_allowed(&self.r, s(&row["task_id"]), None).await?;
+        let origin = match tx
+            .wecom_check_delivery(&self.r, s(&row["task_id"]), None)
+            .await?
+        {
+            WecomDeliveryCheck::Allowed(origin) => origin,
+            WecomDeliveryCheck::Defer => return Ok(()),
+            WecomDeliveryCheck::PermanentInvalid => {
+                tx.wecom_dequeue_invalid(&self.r, "approval", id).await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+        };
         let user = s(&origin["sender_userid"]);
         let key = format!("approval:{id}");
         let req = if origin["chat_type"] == "single" {
@@ -526,5 +575,239 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(receipts.try_recv(), Ok(Outcome::NotSent)));
         }
+    }
+
+    struct TestAuth(WorkspaceContext);
+    impl crate::http::RequestAuth for TestAuth {
+        fn authorize<'a>(
+            &'a self,
+            _: core_wire::public::RouteId,
+            _: &'a axum::http::request::Parts,
+            _: &'a core_domain::ports::Call,
+        ) -> core_domain::domains::sync_push::Pending<'a, WorkspaceContext> {
+            Box::pin(async { Ok(self.0.clone()) })
+        }
+    }
+
+    struct TestRegistry;
+    impl Registry for TestRegistry {
+        fn verified<'a>(&'a self, _: Uuid, _: &'a str) -> Reply<'a, Vec<(String, String)>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn update<'a>(&'a self, _: Uuid, _: &'static str, _: &'a str, _: &'a str) -> Reply<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct TestApprovals;
+    impl Runtime<PgWrite> for TestApprovals {
+        fn lock_call<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: bool,
+        ) -> core_domain::domains::approvals::Pending<'a, core_domain::domains::approvals::Call>
+        {
+            unreachable!("unexpected approval lock_call")
+        }
+        fn apply<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+            _: &'a Decision<'a>,
+        ) -> core_domain::domains::approvals::Pending<'a, ()> {
+            unreachable!("unexpected approval apply")
+        }
+        fn expired<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'a str,
+        ) -> core_domain::domains::approvals::Pending<'a, ()> {
+            unreachable!("unexpected approval expired")
+        }
+        fn audit<'a>(
+            &'a self,
+            _: &'a mut PgWrite,
+            _: &'static str,
+            _: &'a str,
+            _: Value,
+        ) -> core_domain::domains::approvals::Pending<'a, ()> {
+            unreachable!("unexpected approval audit")
+        }
+    }
+
+    #[tokio::test]
+    async fn receiver_scans_dequeue_permanent_invalid_only_and_keep_temporary_failures() {
+        use core_store::{
+            postgres::fixture::{Database, call, isolated},
+            test_support::workspace,
+        };
+        async fn scenario(db: Database) {
+            let store = db.store().await;
+            let (ctx, _) = workspace(db.wid, 1);
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            let seed = "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+            INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+            INSERT INTO app.bots(wid,id,workspace_id,owner_user_id,status,name)
+              VALUES(app.current_wid(),'b','personal','local-owner','active','bot');
+            INSERT INTO app.inbox(wid,bot_id,owner_id,next_seq)
+              VALUES(app.current_wid(),'b','local-owner',200);
+            INSERT INTO app.conversations(wid,id,workspace_id,owner_user_id,bot_id,title,status,created_at)
+              VALUES(app.current_wid(),'conv_root','personal','local-owner','b','root','open',1),
+                    (app.current_wid(),'conv_job','personal','local-owner','b','job','open',2),
+                    (app.current_wid(),'conv_keep','personal','local-owner','b','keep','open',3);
+            INSERT INTO app.tasks(wid,id,bot_id,owner_user_id,conversation_id,status,created_at,deadline_at,ended_at,workspace_id)
+              VALUES(app.current_wid(),'t_root','b','local-owner','conv_root','succeeded',1,50,2,'personal'),
+                    (app.current_wid(),'t_job','b','local-owner','conv_job','succeeded',3,50,4,'personal'),
+                    (app.current_wid(),'t_keep','b','local-owner','conv_keep','succeeded',5,50,6,'personal');
+            INSERT INTO app.agent_jobs(wid,id,bot_id,conversation_id,origin_task_id,title,brief_json,source_key,created_at)
+              VALUES(app.current_wid(),'job1','b','conv_job','t_root','bg','{}','job:1',3);
+            INSERT INTO app.personal_connectors(wid,id,workspace_id,owner_user_id,kind,name,enabled,version,url,transport,created_at)
+              VALUES(app.current_wid(),'c','personal','local-owner','wecom','test',1,1,'wss://example.test','http',1);
+            INSERT INTO app.personal_wecom_apps(wid,connector_id,wecom_bot_id,bot_secret,bot_id,connection,created_at,owner_userid)
+              VALUES(app.current_wid(),'c','w','fixture','b','connected',1,'u');
+            INSERT INTO app.personal_wecom_task_origins(wid,task_id,connector_id,bot_id,receiver_generation,chat_id,chat_type,sender_userid)
+              VALUES(app.current_wid(),'t_root','c','b',1,'u','single','u'),
+                    (app.current_wid(),'t_keep','c','b',1,'u','single','u');
+            INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
+              VALUES(app.current_wid(),'run1','t_job','personal','local-owner','conv_job','b','run1',1,'worker','model',1,'m','active',1);
+            INSERT INTO app.tool_calls(wid,id,task_id,run_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,assistant_entry_id,provider_tool_call_id,tool_name,tool_version,target_kind,target_id,arguments_json,canonical_envelope,argument_hash,status,authorization_snapshot_json,created_at)
+              VALUES(app.current_wid(),'call_job','t_job','run1','personal','local-owner','conv_job','b','run1','e1','p1','run','1','device','d','{}','{}',repeat('a',64),'awaiting_approval','{}',1),
+                    (app.current_wid(),'call_keep','t_keep','run1','personal','local-owner','conv_keep','b','run1','e2','p2','run','1','device','d','{}','{}',repeat('b',64),'awaiting_approval','{}',2);
+            INSERT INTO app.approvals(wid,id,tool_call_id,workspace_id,owner_user_id,argument_hash,bot_policy_version,status,created_at,expires_at)
+              VALUES(app.current_wid(),'appr_job','call_job','personal','local-owner',repeat('a',64),1,'pending',1,9000000000000),
+                    (app.current_wid(),'appr_keep','call_keep','personal','local-owner',repeat('b',64),1,'pending',2,9000000000000);
+            INSERT INTO app.approval_reviews
+              VALUES(app.current_wid(),'rev_keep','NexBot','appr_keep',decode('00','hex'),1,1,9000000000000);
+            INSERT INTO app.message(wid,id,workspace_id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms,conversation_id,task_id)
+              VALUES(app.current_wid(),'ans_job','personal','b','local-owner',1,'assistant','result','job-report:rep1','JOB_SECRET',10,'conv_job','t_job'),
+                    (app.current_wid(),'ans_keep','personal','b','local-owner',2,'assistant','message','answer:k1','LIVE_REPLY',11,'conv_keep','t_keep');
+            INSERT INTO app.agent_job_reports(wid,id,job_id,task_id,state,summary,automatic,message_id,created_at)
+              VALUES(app.current_wid(),'rep1','job1','t_job','ready','ok',1,'ans_job',10);
+            INSERT INTO app.memory_forgotten_tasks(wid,task_id)
+              VALUES(app.current_wid(),'t_root');
+            INSERT INTO app.wecom_queue(wid,kind,id,connector_id,generation,created_at,position)
+              VALUES(app.current_wid(),'answer','ans_job','c',1,10,1),
+                    (app.current_wid(),'answer','ans_keep','c',1,11,2),
+                    (app.current_wid(),'approval','appr_job','c',1,1,1),
+                    (app.current_wid(),'approval','appr_keep','c',1,2,2);";
+            db.seed(&store, &ctx, &fence, seed).await;
+
+            let row = store
+                .read(&ctx)
+                .await
+                .unwrap()
+                .wecom_app("c")
+                .await
+                .unwrap();
+            let r = Receiver::from_row(&row).unwrap();
+            let root = [7u8; 32];
+            let api = Arc::new(Wecom {
+                registry: Arc::new(TestRegistry),
+                key: WorkspaceCipher::from_root(&root, None).unwrap(),
+                vault: VaultKey::from_root(&root, None).unwrap(),
+                chat: Arc::new(core_store::domains::conversations::fixture::Local),
+                files: Arc::new(crate::domains::attachments::tests::fixture_files(
+                    ctx.clone(),
+                )),
+                approvals: Arc::new(TestApprovals),
+                session: "desktop-owner".into(),
+                changed: Notify::new(),
+                outbound: Notify::new(),
+                endpoint: "ws://127.0.0.1:1/ws".into(),
+            });
+            let state = AppState::new(
+                CancellationToken::new(),
+                crate::http::Config {
+                    core_id: "public".into(),
+                    now: std::time::SystemTime::now,
+                },
+                store.clone(),
+                Arc::new(TestAuth(ctx.clone())),
+            );
+            let run = Arc::new(jobs::Run {
+                state,
+                context: ctx.clone(),
+                fence: fence.clone(),
+                stop: CancellationToken::new(),
+                phase: jobs::Phase::Tick,
+            });
+
+            // A stale receiver snapshot (temporarily mismatched version) must
+            // NOT delete any queued items when scanning.
+            let mut stale = r.clone();
+            stale.version = 999;
+            let stale_channel = Channel {
+                api: api.clone(),
+                run: run.clone(),
+                r: stale,
+                slots: Arc::new(Semaphore::new(2)),
+                downloads: Arc::new(Semaphore::new(2)),
+            };
+            let (out, mut requests) = mpsc::channel(8);
+            let dropped_sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sent_counter = dropped_sends.clone();
+            let sink = tokio::spawn(async move {
+                while let Some(req) = requests.recv().await {
+                    sent_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(req);
+                }
+            });
+            stale_channel.scan_answers(&out).await.unwrap();
+            stale_channel.scan_approvals(&out).await.unwrap();
+            let count_after_stale: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM app.wecom_queue WHERE wid=$1")
+                    .bind(db.wid)
+                    .fetch_one(&db.admin)
+                    .await
+                    .unwrap();
+            assert_eq!(count_after_stale, 4);
+            assert_eq!(dropped_sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            // Live receiver scans:
+            // - Permanently invalid descendant answer/approval (forgotten ancestor)
+            //   are removed without sending any frame.
+            // - Live answer whose transport send fails (Outcome::NotSent -> retry)
+            //   and live approval under active auto-approval review stay queued.
+            let live_channel = Channel {
+                api,
+                run,
+                r,
+                slots: Arc::new(Semaphore::new(2)),
+                downloads: Arc::new(Semaphore::new(2)),
+            };
+            live_channel.scan_answers(&out).await.unwrap();
+            live_channel.scan_approvals(&out).await.unwrap();
+            // Directly invoke approval on actively-reviewed item to verify
+            // NotFound due to active review never removes the queue entry.
+            live_channel.approval(&out, "appr_keep").await.unwrap();
+            assert_eq!(dropped_sends.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            let remaining: Vec<(String, String)> =
+                sqlx::query_as("SELECT kind,id FROM app.wecom_queue WHERE wid=$1 ORDER BY kind,id")
+                    .bind(db.wid)
+                    .fetch_all(&db.admin)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                remaining,
+                [
+                    ("answer".into(), "ans_keep".into()),
+                    ("approval".into(), "appr_keep".into()),
+                ]
+            );
+            let outbound_state: String = sqlx::query_scalar(
+                "SELECT state FROM app.personal_wecom_outbound WHERE wid=$1 AND source_key='answer:ans_keep'",
+            )
+            .bind(db.wid)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+            assert_eq!(outbound_state, "retry");
+
+            drop(out);
+            sink.await.unwrap();
+        }
+        isolated(scenario).await;
     }
 }

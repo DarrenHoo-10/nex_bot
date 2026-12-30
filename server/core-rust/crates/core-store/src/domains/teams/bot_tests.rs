@@ -422,7 +422,6 @@ async fn bot_review_replaces_stale_answers_and_escalations_notify_the_private_ch
                     &args.to_string(),
                 );
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             sqlx::Executor::execute(tx.connection(), seed.as_str())
                 .await
                 .unwrap();
@@ -477,7 +476,6 @@ async fn ten_thousand_ended_dispatches_are_limited_in_postgres() {
         for start in (0..10_000_i32).step_by(250) {
             store.renew(&ctx, &fence).await.unwrap();
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             sqlx::query("INSERT INTO app.bot_cli_dispatches(wid,id,bot_id,session_key,title,status,sent_at,created_at,updated_at,group_id,group_message_id)
                 SELECT app.current_wid(),i::text,CASE WHEN i=0 THEN 'cold' ELSE 'b' END,'dev:pi:'||i,'title','accepted',1,1,i,
                     CASE WHEN i=1 THEN 'g' END,CASE WHEN i=1 THEN 'm' END
@@ -573,7 +571,6 @@ async fn transfer_cancels_unresolved_sends_and_only_moves_live_group_work() {
               SELECT wid,id,'t',bot_id,id,session_key,'cli.send','send',sent_at FROM app.bot_cli_dispatches;")).await;
         let cipher = WorkspaceCipher::from_workspace_key(&[4; 32]).unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let mut in_flight = None;
         for id in ["unknown", "sending", "ready"] {
             tx.team_stage(
@@ -637,7 +634,6 @@ async fn group_withdraw_and_team_tool_share_one_lock_order() {
             .await;
         let mut first = store.write(&ctx, &fence).await.unwrap();
         let mut second = store.write(&ctx, &fence).await.unwrap();
-        first.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.group_messages SET deleted_at=2 WHERE id='m'")
             .execute(first.connection())
             .await

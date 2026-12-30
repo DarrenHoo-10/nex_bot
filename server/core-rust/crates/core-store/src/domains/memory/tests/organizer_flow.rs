@@ -225,7 +225,6 @@ async fn exact_source_policy_digest_and_forgetting_are_rechecked() {
         gate.0.store(0, Ordering::SeqCst);
         tx.commit().await.unwrap();
         let mut tx = writer(&store, &owner).await;
-        tx.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.memory_work SET source_hash='changed'")
             .execute(tx.connection())
             .await
@@ -241,7 +240,6 @@ async fn exact_source_policy_digest_and_forgetting_are_rechecked() {
         );
         tx.commit().await.unwrap();
         let mut tx = writer(&store, &owner).await;
-        tx.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.memory_work SET source_hash=$1")
             .bind(string(&row, "source_hash"))
             .execute(tx.connection())
@@ -344,7 +342,6 @@ async fn terminal_failure_does_not_authorize_newer_material() {
         assert!(tx.memory_schedule(OWNER, "a", &ports).await.unwrap());
         tx.commit().await.unwrap();
         let mut tx = writer(&store, &owner).await;
-        tx.lock_workflow().await.unwrap();
         sqlx::query("UPDATE app.workspace_memory_settings SET version=version+1")
             .execute(tx.connection())
             .await
@@ -373,9 +370,7 @@ async fn deletion_and_episode_never_reach_the_external_queue_or_material() {
         let source=MemorySource{access:Arc::new(Gate::default())};
         for kind in ["message-deletion","episode"] {
             let mut tx=writer(&store,&owner).await;
-            tx.lock_workflow().await.unwrap();
             if kind=="message-deletion" {
-                tx.lock_workflow().await.unwrap();
         sqlx::query("INSERT INTO app.message_deletion_jobs(wid,id,bot_id,message_ids,created_at) VALUES(app.current_wid(),'removal','a',$1,1)").bind(json!(["msg"]).to_string()).execute(tx.connection()).await.unwrap();
         tx.memory_revoke_messages("a",&["msg".into()]).await.unwrap();
             }else{
@@ -445,7 +440,6 @@ async fn inactive_or_forgotten_organizer_bypasses_the_queue_and_drop_yields() {
         };
         for cause in ["blocked", "archived", "unlinked"] {
             let mut tx = writer(&store, &owner).await;
-            tx.lock_workflow().await.unwrap();
             match cause {
                 "blocked" => tx
                     .queue_forget(

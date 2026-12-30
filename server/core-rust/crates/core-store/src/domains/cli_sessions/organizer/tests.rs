@@ -57,7 +57,6 @@ fn cursor() -> Cursor {
 
 async fn fixture(tx: &mut PgWrite, n: usize) -> Fixture {
     let cipher = WorkspaceCipher::from_root(&[48; 32], None).unwrap();
-    tx.lock_workflow().await.unwrap();
     sqlx::query("INSERT INTO app.sync_head(wid) VALUES(app.current_wid())")
         .execute(tx.connection())
         .await
@@ -94,7 +93,7 @@ async fn fixture(tx: &mut PgWrite, n: usize) -> Fixture {
 }
 
 #[tokio::test]
-async fn read_turns_matches_writer_without_waiting_for_workflow_or_source_locks() {
+async fn read_turns_matches_writer_without_waiting_for_source_locks() {
     async fn run(db: Database) {
         let store = db.store().await;
         let (ctx, _) = workspace(db.wid, 1);
@@ -104,7 +103,6 @@ async fn read_turns_matches_writer_without_waiting_for_workflow_or_source_locks(
         tx.commit().await.unwrap();
 
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         sqlx::query("SELECT 1 FROM app.cli_agent_sessions s JOIN app.cli_agent_turns t ON t.wid=s.wid AND t.session_key=s.key
             JOIN app.cli_agent_conversation c ON c.wid=s.wid AND c.session_key=s.key WHERE s.wid=app.current_wid() FOR UPDATE")
             .fetch_all(tx.connection()).await.unwrap();
@@ -310,7 +308,6 @@ async fn bound_input_cannot_survive_forgetting_or_an_identical_replacement_gener
             assert!(owner.read_turns(&mut read, &c).await.unwrap().is_none());
             drop(read);
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             assert!(owner.turns(&mut tx, &c).await.unwrap().is_none());
             tx.library_bind_input(c.flight.as_mut().unwrap(), "bot", String::new(), Vec::new())
                 .await

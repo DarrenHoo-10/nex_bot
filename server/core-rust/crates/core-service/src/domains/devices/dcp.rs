@@ -206,9 +206,7 @@ impl Socket {
         wake::changed(&self.app, self.ctx.wid())
     }
     async fn tx(&self) -> Result<PgWrite> {
-        let mut tx = self.app.store()?.write(&self.ctx, &self.fence).await?;
-        tx.lock_workflow().await?;
-        Ok(tx)
+        self.app.store()?.write(&self.ctx, &self.fence).await
     }
     async fn install(&self) -> Result<()> {
         let store = self.app.store()?;
@@ -518,7 +516,7 @@ impl Socket {
         let calls = tx
             .device_reconcile(link, self.g.ports.runtime.as_ref())
             .await?;
-        // Publish the snapshot before releasing the workflow lock. A stop
+        // Publish the snapshot before committing the transaction. A stop
         // committed earlier is already in calls. A later stop sees this map.
         self.c
             .live
@@ -686,7 +684,7 @@ impl Socket {
                     wire_hash: &wire,
                     failed,
                 };
-                let disposition = register_device_result(
+                let disposition = match register_device_result(
                     &self.app,
                     &self.ctx,
                     &self.fence,
@@ -695,7 +693,33 @@ impl Socket {
                     self.g.ports.runtime.as_ref(),
                     call,
                 )
-                .await?;
+                .await
+                {
+                    Ok(status) => status,
+                    Err(CoreError::UnknownEffect) => {
+                        // Registration exhausted its budget. Leave the device journal
+                        // unacknowledged for replay, without interrupting other calls.
+                        let store = self.app.store()?;
+                        store.validate(&self.ctx, &self.fence).await?;
+                        store
+                            .read(&self.ctx)
+                            .await?
+                            .check_device_connection(link)
+                            .await?;
+                        let pending = self
+                            .c
+                            .live
+                            .lock()
+                            .map_err(|_| CoreError::Internal)?
+                            .pending
+                            .remove(proof.id);
+                        if let Some(p) = pending {
+                            let _ = p.send(Err(bad(UNCERTAIN)));
+                        }
+                        return self.advance(control, round, &v);
+                    }
+                    Err(error) => return Err(error),
+                };
                 control.push_back(message(json!({"type":"ack","callId":id,"resultHash":wire})));
                 if disposition == ReceiptStatus::Duplicate {
                     return self.advance(control, round, &v);
@@ -864,9 +888,10 @@ pub(super) async fn register_device_result(
     let files = app.service::<crate::domains::attachments::Files>().ok();
     let injected = gateway.take_injection(ctx.wid(), link, proof);
     let raw = Arc::new(raw);
+    let mut previous_masks = None;
     for pass in 0..=MASK_RETRIES {
         call.check()?;
-        let (masks, read_context) = {
+        let (mut masks, read_context) = {
             let mut read = store.read(ctx).await?;
             read.check_device_connection(link).await?;
             let masks = read
@@ -883,7 +908,8 @@ pub(super) async fn register_device_result(
         call.check()?;
         let input = raw.clone();
         let files_for_prep = files.clone();
-        let (result, staged_oss_id) = tokio::task::spawn_blocking(move || {
+        let (result, staged_oss_id, retained) = tokio::task::spawn_blocking(move || {
+            masks.retain_previous(&mut previous_masks);
             let (mut prepared, masked) = masks.prepare_value(&input)?;
             let staged = match read_context {
                 DeviceReadContext::DeviceRead { publish } => {
@@ -898,7 +924,7 @@ pub(super) async fn register_device_result(
                 }
                 DeviceReadContext::NotDeviceRead => None,
             };
-            Ok::<_, CoreError>((prepared, staged))
+            Ok::<_, CoreError>((prepared, staged, previous_masks))
         })
         .await
         .map_err(|_| CoreError::Internal)??;
@@ -920,6 +946,7 @@ pub(super) async fn register_device_result(
                 })
             )
         {
+            previous_masks = retained;
             continue;
         }
         if matches!(outcome, Ok(ReceiptStatus::Settled))
@@ -1091,7 +1118,6 @@ impl Gateway {
             return Err(bad("手机未授权或登录已失效"));
         }
         let mut tx = r.write().await?;
-        tx.lock_workflow().await?;
         let prepared = g.ports.runtime.prepare(&mut tx, id).await?;
         if prepared.device != device
             || prepared.id != id
@@ -1123,7 +1149,6 @@ impl Gateway {
         tx.commit().await?;
         let started = async {
             let mut tx = r.write().await?;
-            tx.lock_workflow().await?;
             let op = g.ports.runtime.prepare(&mut tx, id).await?;
             if op.id != id
                 || op.device != device

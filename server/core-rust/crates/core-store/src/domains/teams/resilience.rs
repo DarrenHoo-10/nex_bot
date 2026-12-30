@@ -27,7 +27,6 @@ async fn concurrent_claim_and_reboot_never_resend_an_inflight_operation() {
         db.seed(&store, &ctx, &fence, SCHEMA_HEAD).await;
         let cipher = WorkspaceCipher::from_workspace_key(&[8; 32]).unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         let action = json!({"op":"stop","id":"stop:w","sessionKey":"dev:pi:w"});
         tx.team_stage(&cipher, action.clone(), 1).await.unwrap();
         tx.commit().await.unwrap();
@@ -43,7 +42,6 @@ async fn concurrent_claim_and_reboot_never_resend_an_inflight_operation() {
         assert!(!stale.lookup());
         let (next, new_fence) = take_over(&db, &ctx).await;
         let mut tx = next.write(&ctx, &new_fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.recover_effects().await.unwrap();
         assert!(
             tx.team_claim(&cipher, false, false)
@@ -99,7 +97,6 @@ async fn unstarted_claim_is_recoverable_after_restart() {
         db.seed(&store, &ctx, &fence, SCHEMA_HEAD).await;
         let cipher = WorkspaceCipher::from_workspace_key(&[9; 32]).unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.team_stage(
             &cipher,
             json!({"op":"stop","id":"unsent","sessionKey":"dev:pi:w"}),
@@ -113,7 +110,6 @@ async fn unstarted_claim_is_recoverable_after_restart() {
         tx.commit().await.unwrap();
         let (store, fence) = take_over(&db, &ctx).await;
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.recover_effects().await.unwrap();
         let job = tx.team_claim(&cipher, false, false).await.unwrap().unwrap();
         assert!(!job.lookup());
@@ -133,7 +129,6 @@ async fn ten_thousand_mail_rows_use_run_and_window_index() {
  let cipher=WorkspaceCipher::from_workspace_key(&[6;32]).unwrap();
  let body=cipher.encrypt("synthetic").unwrap();
  let mut tx=store.write(&ctx,&fence).await.unwrap();
- tx.lock_workflow().await.unwrap();
  sqlx::query("INSERT INTO app.cli_team_runs(wid,id,lead_key,device_id,title,cwd,limits_json,status,created_at,updated_at)
  SELECT app.current_wid(),'r'||i,'dev:pi:'||i,'dev','history','/tmp','{}','finished',1,2 FROM generate_series(1,100) i")
  .execute(tx.connection()).await.unwrap();
@@ -141,7 +136,6 @@ async fn ten_thousand_mail_rows_use_run_and_window_index() {
  for start in (1..=10_000_i32).step_by(250){
  store.renew(&ctx,&fence).await.unwrap();
  let mut tx=store.write(&ctx,&fence).await.unwrap();
- tx.lock_workflow().await.unwrap();
  sqlx::query("INSERT INTO app.cli_team_mail(wid,id,run_id,seq,sender,recipient,type,subject,body,status,created_at,payload_json)
  SELECT app.current_wid(),'m'||i,'r'||((i-1)%100+1),(i-1)/100+1,'lead','worker:w','message','fixture',$1,'read',i::bigint*60000,jsonb_build_object('callRequestId','request-'||i)::text
  FROM generate_series($2::integer,$3::integer) i")
@@ -177,7 +171,6 @@ async fn unavailable_receipt_backs_off_then_requires_matching_evidence() {
         db.seed(&store, &ctx, &fence, SCHEMA_HEAD).await;
         let cipher = WorkspaceCipher::from_workspace_key(&[9; 32]).unwrap();
         let mut tx = store.write(&ctx, &fence).await.unwrap();
-        tx.lock_workflow().await.unwrap();
         tx.team_stage(
             &cipher,
             json!({"op":"stop","id":"stop:test","sessionKey":"dev:pi:w"}),
@@ -192,7 +185,6 @@ async fn unavailable_receipt_backs_off_then_requires_matching_evidence() {
         tx.commit().await.unwrap();
         for delay in [30000, 60000, 120000, 240000, 480000, 900000, 900000, 0] {
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.lock_workflow().await.unwrap();
             // Advance only the fixture's due time, keeping the real Core clock.
             sqlx::query("UPDATE app.cli_team_effects SET due_ms=1 WHERE wid=app.current_wid()")
                 .execute(tx.connection())

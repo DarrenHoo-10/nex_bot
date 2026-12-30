@@ -65,7 +65,7 @@ impl Workspace {
         let grants = self
             .tool_grants(tx, bot, task.map(|id| (id, caller)))
             .await?;
-        let masks = tx.vault_masks(&self.vault).await?;
+        let (_, masks) = tx.vault_mask_snapshot(&self.vault).await?;
         let profile = json!({"id":bot,"name":name,"instructions":instructions,"version":version});
         let public = caller.public;
         let external = scope.external();
@@ -351,7 +351,7 @@ impl ToolResultMask<PgWrite> for Workspace {
             if r.call_id != id {
                 return Err(CoreError::Forbidden);
             }
-            let masks = tx.vault_masks(&self.vault).await?;
+            let (_, masks) = tx.vault_mask_snapshot(&self.vault).await?;
             r.result = core_domain::domains::runtime::media::mask_media_value(&r.result, &masks).0;
             // Media references are projected exclusively by D08 from allowlisted
             // tool receipts; never persist caller-supplied `ToolResult.media`.
@@ -407,7 +407,6 @@ impl Dependencies<PgWrite> for Workspace {
         tokens: u32,
     ) -> Pending<'a, Permit> {
         Box::pin(async move {
-            tx.assert_run(run).await?;
             let (task,):(String,)=get!(tx,"SELECT id FROM app.tasks WHERE conversation_id=$1 AND bot_id=$2 AND ($3::text IS NULL OR id=$3)
                 ORDER BY created_at DESC,legacy_seq DESC LIMIT 1",&run.conversation,&run.bot,&run.task).ok_or(CoreError::Forbidden)?;
             if tx.retired_task(&task).await? {
@@ -449,8 +448,7 @@ impl Dependencies<PgWrite> for Workspace {
         delta: &'a mut Snapshot,
     ) -> Pending<'a, ()> {
         Box::pin(async move {
-            tx.assert_run(run).await?;
-            let masks = tx.vault_masks(&self.vault).await?;
+            let (_, masks) = tx.vault_mask_snapshot(&self.vault).await?;
             for row in &mut delta.events {
                 if row.conversation_id != run.conversation {
                     return Err(CoreError::Forbidden);
@@ -493,13 +491,10 @@ impl Dependencies<PgWrite> for Workspace {
     fn visible<'a>(
         &'a self,
         tx: &'a mut PgWrite,
-        run: &'a Run,
+        _run: &'a Run,
         text: &'a str,
     ) -> Pending<'a, String> {
-        Box::pin(async move {
-            tx.assert_run(run).await?;
-            tx.vault_redact(&self.vault, text).await
-        })
+        Box::pin(tx.vault_redact(&self.vault, text))
     }
     fn authorize<'a>(
         &'a self,

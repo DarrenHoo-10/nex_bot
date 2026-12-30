@@ -497,7 +497,6 @@ async fn stopped_device_exec_accepts_the_receipt_before_lease_expiry() {
             .unwrap();
         tx.commit().await.unwrap();
         let mut tx = d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let pending = tx.operation("call").await.unwrap();
         tx.decide_tool("call", &pending.hash, pending.version, true)
             .await
@@ -505,7 +504,6 @@ async fn stopped_device_exec_accepts_the_receipt_before_lease_expiry() {
         tx.commit().await.unwrap();
         let _ = d.claim(false).await;
         let mut tx = d.tx().await;
-        tx.lock_workflow().await.unwrap();
         let attempt = tx.claim_due(TOOLS, 1).await.unwrap().pop().unwrap();
         let op = tx.begin_effect(&attempt, &Fake).await.unwrap().unwrap();
         tx.commit().await.unwrap();
@@ -545,7 +543,6 @@ async fn stopped_device_exec_accepts_the_receipt_before_lease_expiry() {
             Ok(ReceiptStatus::Settled)
         );
         let mut tx = d.tx().await;
-        tx.lock_workflow().await.unwrap();
         assert!(tx.claim_due(TOOLS, 1).await.unwrap().is_empty());
         tx.commit().await.unwrap();
         let mut tx = d.tx().await;

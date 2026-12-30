@@ -92,7 +92,6 @@ impl PgWrite {
         key: &str,
         req: &V,
     ) -> Result<bool> {
-        self.lock_workflow().await?;
         let id = s(req, "id");
         if id.is_empty() || req.get("key").is_some_and(|k| k != key) {
             return Err(CoreError::Invalid);
@@ -136,7 +135,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn team_request_closed(&mut self, key: &str, req: &str) -> Result<()> {
-        self.lock_workflow().await?;
         let now = self.team_time().await?;
         if exec!(
             self,

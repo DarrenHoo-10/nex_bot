@@ -88,7 +88,6 @@ impl Commands for NexTodos {
                     let input = CreateInput::parse(req.args)?;
                     let f = ctx.claim(&self.store, call).await?;
                     let mut tx = self.store.write(ctx, &f).await?;
-                    tx.lock_workflow().await?;
                     if let Some(previous) = tx.cli_accept_command(req, receipt).await? {
                         drop(tx);
                         return self.replay(ctx, live, req, &previous, call).await;
@@ -104,7 +103,6 @@ impl Commands for NexTodos {
                     let input = UpdateInput::parse(req.args)?;
                     let f = ctx.claim(&self.store, call).await?;
                     let mut tx = self.store.write(ctx, &f).await?;
-                    tx.lock_workflow().await?;
                     if let Some(previous) = tx.cli_accept_command(req, receipt).await? {
                         drop(tx);
                         return self.replay(ctx, live, req, &previous, call).await;
@@ -118,7 +116,6 @@ impl Commands for NexTodos {
                     let input = DoneInput::parse(req.args)?;
                     let f = ctx.claim(&self.store, call).await?;
                     let mut tx = self.store.write(ctx, &f).await?;
-                    tx.lock_workflow().await?;
                     if let Some(previous) = tx.cli_accept_command(req, receipt).await? {
                         drop(tx);
                         return self.replay(ctx, live, req, &previous, call).await;
@@ -138,7 +135,6 @@ impl Commands for NexTodos {
                     }
                     let f = ctx.claim(&self.store, call).await?;
                     let mut tx = self.store.write(ctx, &f).await?;
-                    tx.lock_workflow().await?;
                     if tx.cli_accept_command(req, receipt).await?.is_some() {
                         drop(tx);
                         return Ok(reply(Some("已完成".into()), None));
@@ -153,7 +149,6 @@ impl Commands for NexTodos {
                 Command::Todo(Todo::LinuxCommand) => {
                     let f = ctx.claim(&self.store, call).await?;
                     let mut tx = self.store.write(ctx, &f).await?;
-                    tx.lock_workflow().await?;
                     if let Some(previous) = tx.cli_accept_command(req, receipt).await? {
                         drop(tx);
                         return self.replay(ctx, live, req, &previous, call).await;
@@ -337,7 +332,6 @@ mod tests {
                 // this lock until CLI has committed its one-time receipt.
                 loop {
                     let mut tx = cli.store.write(&ctx, &f).await.unwrap();
-                    tx.lock_workflow().await.unwrap();
                     if let Some((attempt, op)) = tx.take_directory(None).await.unwrap() {
                         let core_domain::domains::devices::Auxiliary::PairDirectory {
                             registration,
@@ -505,7 +499,13 @@ mod tests {
             assert_eq!(created_item["status"], "todo");
             assert_eq!(created_item["date"], "2026-12-30");
             assert_eq!(created_item["version"], 1);
-            assert!(created.text.as_deref().unwrap().contains("已创建待办：补齐写命令"));
+            assert!(
+                created
+                    .text
+                    .as_deref()
+                    .unwrap()
+                    .contains("已创建待办：补齐写命令")
+            );
 
             let replayed = send(
                 "create",
@@ -522,9 +522,14 @@ mod tests {
 
             // 2. Update fields + date undated + status + invalid update rejections
             assert!(
-                send("update", "c_upd_bad1", "r_upd_bad1", json!({"todoId": "todo_created_1"}))
-                    .await
-                    .is_err()
+                send(
+                    "update",
+                    "c_upd_bad1",
+                    "r_upd_bad1",
+                    json!({"todoId": "todo_created_1"})
+                )
+                .await
+                .is_err()
             );
             assert!(
                 send(
@@ -564,9 +569,14 @@ mod tests {
 
             // 3. Done transitions to done, second done is idempotent without bumping version
             assert!(
-                send("done", "c_done_busy", "r_done_busy", json!({"todoId": "todo_busy"}))
-                    .await
-                    .is_err()
+                send(
+                    "done",
+                    "c_done_busy",
+                    "r_done_busy",
+                    json!({"todoId": "todo_busy"})
+                )
+                .await
+                .is_err()
             );
             let first_done = send(
                 "done",

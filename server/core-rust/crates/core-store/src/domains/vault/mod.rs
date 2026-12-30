@@ -1,18 +1,24 @@
 use crate::{
     ReadTx,
-    postgres::{PgTx, PgWrite, db_error},
+    postgres::{
+        PgRead, PgTx, PgWrite,
+        capacity::{Budget, CapacityResult, retry_capacity},
+        db_error,
+    },
 };
 use core_domain::{
     CoreError, Result,
     domains::vault::{self, Values, VaultKey, error, fields, string, version},
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use uuid::Uuid;
 pub mod nex;
 mod requests;
 mod wake;
 
 pub const LIVE_MISSING: &str = "密钥不存在或已删除";
+pub const VAULT_MASK_TOPIC: &str = "vault.mask";
 const CHANGED: &str = "密钥版本已变化，请重新查询";
 const SUMMARY: &str =
     "SELECT jsonb_build_object('id',id,'scene',scene,'form',form_json,'createdBy',created_by,
@@ -125,42 +131,88 @@ impl<M: Send> PgTx<M> {
         Ok(origins)
     }
     pub async fn vault_redact(&mut self, key: &VaultKey, text: &str) -> Result<String> {
-        Ok(self.vault_masks(key).await?.redact(text))
+        Ok(self.vault_mask_snapshot(key).await?.1.redact(text))
     }
     pub async fn vault_masks(&mut self, key: &VaultKey) -> Result<vault::Masks> {
-        Ok(self.prepare_vault_masks(key).await?.masks)
+        Ok(Arc::unwrap_or_clone(self.vault_mask_snapshot(key).await?.1))
     }
-    pub async fn prepare_vault_masks(&mut self, key: &VaultKey) -> Result<PreparedMasks> {
-        let rows = self.mask_rows().await?;
-        let mut masks = vault::Masks::default();
-        for (id, ciphertext) in &rows {
-            masks.include(&key.open(id, ciphertext)?)
-        }
-        Ok(PreparedMasks { rows, masks })
-    }
-    pub(in crate::domains) async fn mask_rows(&mut self) -> Result<Vec<(String, String)>> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT v.id,s.ciphertext FROM app.vault_items v JOIN app.secrets s
-            ON s.wid=v.wid AND s.id=v.secret_ref WHERE v.wid=$1 AND v.deleted_at IS NULL ORDER BY v.id",
+    /// Missing means the complete baseline vault, including imported items.
+    pub async fn vault_mask_epoch(&mut self) -> Result<i64> {
+        sqlx::query_scalar(
+            "SELECT coalesce((SELECT epoch FROM app.vault_mask_epochs WHERE wid=$1),0)",
         )
         .bind(self.context().wid())
+        .fetch_one(self.connection())
+        .await
+        .map_err(db_error)
+    }
+
+    /// One indexed lookup on a hit. Load the epoch and all material from the
+    /// same statement snapshot on a miss, even in READ COMMITTED writers.
+    pub async fn vault_mask_snapshot(
+        &mut self,
+        key: &VaultKey,
+    ) -> Result<(i64, Arc<vault::Masks>)> {
+        let wid = self.context().wid();
+        let cut = self.cut_id();
+        if let Some((epoch, masks)) = key.cached_masks(wid, cut)
+            && self.vault_mask_epoch().await? == epoch
+        {
+            return Ok((epoch, masks));
+        }
+        let rows = sqlx::query_as::<_, (i64, bool, Option<String>, Option<String>)>(
+            "SELECT coalesce(e.epoch,0),
+                    NOT coalesce(e.changed_by = pg_current_xact_id_if_assigned(), false),
+                    v.id, s.ciphertext
+             FROM (VALUES ($1::uuid)) AS w(wid)
+             LEFT JOIN app.vault_mask_epochs e ON e.wid=w.wid
+             LEFT JOIN app.vault_items v ON v.wid=w.wid AND v.deleted_at IS NULL
+             LEFT JOIN app.secrets s ON s.wid=v.wid AND s.id=v.secret_ref
+             ORDER BY v.id",
+        )
+        .bind(wid)
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
-        Ok(rows)
+        let &(epoch, committed, ..) = rows.first().ok_or(CoreError::Internal)?;
+        let mut items = Vec::with_capacity(rows.len());
+        for (_, _, id, cipher) in rows {
+            if let Some(id) = id {
+                items.push((id, cipher.ok_or(CoreError::Internal)?));
+            }
+        }
+        let masks = key.masks_from_rows(wid, cut, committed.then_some(epoch), items)?;
+        Ok((epoch, masks))
     }
 }
-/// Only ciphertext and the ephemeral mask table. No Debug or serialization.
+impl PgRead {
+    /// Only a committed read snapshot can be carried between transactions.
+    pub async fn prepare_vault_masks(&mut self, key: &VaultKey) -> Result<PreparedMasks> {
+        let (epoch, masks) = self.vault_mask_snapshot(key).await?;
+        Ok(PreparedMasks {
+            wid: self.context().wid(),
+            cut: self.cut_id(),
+            epoch,
+            masks,
+        })
+    }
+}
+/// No Debug or serialization. Never accept another workspace's equal epoch.
 pub struct PreparedMasks {
-    rows: Vec<(String, String)>,
-    masks: vault::Masks,
+    wid: Uuid,
+    cut: Uuid,
+    epoch: i64,
+    masks: Arc<vault::Masks>,
 }
 impl PreparedMasks {
     pub(in crate::domains) async fn current(
         &self,
         tx: &mut PgWrite,
     ) -> Result<Option<&vault::Masks>> {
-        Ok((tx.mask_rows().await? == self.rows).then_some(&self.masks))
+        if self.wid != tx.context().wid() || self.cut != tx.cut_id() {
+            return Err(CoreError::Forbidden);
+        }
+        Ok((tx.vault_mask_epoch().await? == self.epoch).then_some(self.masks.as_ref()))
     }
 }
 pub struct Audit<'a> {
@@ -189,9 +241,34 @@ pub enum Edit {
     Fill,
 }
 impl PgWrite {
-    // Serialize count, duplicate scene, ticket and version checks for this small personal vault.
-    async fn vault_lock(&mut self) -> Result<i64> {
-        self.lock_workflow().await?;
+    fn vault_masks_changed(&mut self) {
+        self.invalidate_runtime();
+        self.notify_on_commit(VAULT_MASK_TOPIC);
+    }
+
+    /// Validate exactly the version used by a prepared result. The FK is
+    /// immediate; the reference survives until the transaction's final flush.
+    /// A failed check must abort this attempt and re-mask in a new snapshot.
+    pub async fn check_vault_mask_epoch(&mut self, expected: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO app.vault_mask_checks(wid,epoch) VALUES($1,$2) ON CONFLICT DO NOTHING",
+        )
+        .bind(self.context().wid())
+        .bind(expected)
+        .execute(self.connection())
+        .await
+        .map_err(|err| {
+            if err.as_database_error().and_then(|db| db.constraint()) == Some("vault_mask_current")
+            {
+                CoreError::Conflict
+            } else {
+                db_error(err)
+            }
+        })?;
+        Ok(())
+    }
+
+    async fn vault_now(&mut self) -> Result<i64> {
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
             .fetch_one(self.connection())
             .await
@@ -244,7 +321,17 @@ impl PgWrite {
         creator: &str,
         a: &Audit<'_>,
     ) -> Result<Value> {
-        let now = self.vault_lock().await?;
+        retry_capacity!(self, |tx| tx.vault_create_once(key, body, creator, a).await).await
+    }
+    async fn vault_create_once(
+        &mut self,
+        key: &VaultKey,
+        body: &Value,
+        creator: &str,
+        a: &Audit<'_>,
+    ) -> CapacityResult<Value> {
+        let now = self.vault_now().await?;
+        let slots = Budget::VaultSlots.observe(self).await?;
         self.capacity().await?;
         let scene = vault::scene(&body["scene"])?;
         let form = vault::form(&body["form"])?;
@@ -264,6 +351,7 @@ impl PgWrite {
         }
         let wid = self.context().wid();
         let ciphertext = key.seal(&id, &values)?;
+        slots.try_reserve(self).await?;
         sqlx::query("INSERT INTO app.secrets VALUES($1,'vault:'||$2,$3)")
             .bind(wid)
             .bind(&id)
@@ -274,8 +362,9 @@ impl PgWrite {
         sqlx::query("INSERT INTO app.vault_items(wid,id,workspace_id,owner_user_id,scene,form_json,secret_ref,created_by,created_at,updated_at)
             VALUES($1,$2,'personal','local-owner',$3,$4,'vault:'||$2,$5,$6,$6)")
             .bind(wid).bind(&id).bind(scene).bind(form).bind(creator).bind(now).execute(self.connection()).await.map_err(db_error)?;
+        self.vault_masks_changed();
         self.audit_vault(&id, "create", a, now).await?;
-        self.vault_item(&id, true).await
+        Ok(self.vault_item(&id, true).await?)
     }
     pub async fn vault_edit(
         &mut self,
@@ -290,7 +379,7 @@ impl PgWrite {
             None if matches!(op, Edit::Delete | Edit::Direct) => None,
             value => Some(version(value.unwrap_or(&Value::Null))?),
         };
-        let now = self.vault_lock().await?;
+        let now = self.vault_now().await?;
         let wid = self.context().wid();
         let item = self.vault_item(id, !matches!(op, Edit::Restore)).await?;
         if matches!(op, Edit::Restore) && item["deletedAt"].is_null() {
@@ -311,26 +400,20 @@ impl PgWrite {
         let mut scene = string(&item, "scene")?;
         let mut form = item["form"].clone();
         let mut deleted = None;
+        let mut pending_cipher = None;
         let action = match op {
             Edit::Delete => {
                 deleted = Some(now);
-                let cli_expired: Vec<bool> = sqlx::query_scalar(
-                    "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND item_id=$2 AND status='pending'
-                     RETURNING (cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%')",
-                )
-                .bind(wid)
-                .bind(id)
-                .fetch_all(self.connection())
-                .await
-                .map_err(db_error)?;
-                if cli_expired.into_iter().any(|v| v) {
-                    self.notify_on_commit(crate::postgres::topics::VAULT_CLI);
-                }
                 "delete"
             }
             Edit::Restore => {
-                self.capacity().await?;
-                self.unique_scene(scene, id, "，请先修改现有场景名").await?;
+                retry_capacity!(self, |tx| {
+                    let slots = Budget::VaultSlots.observe(tx).await?;
+                    tx.capacity().await?;
+                    tx.unique_scene(scene, id, "，请先修改现有场景名").await?;
+                    slots.try_reserve(tx).await
+                })
+                .await?;
                 "restore"
             }
             _ => {
@@ -362,16 +445,7 @@ impl PgWrite {
                         body.get("values").unwrap_or(&empty),
                         Some((&item["form"], &before)),
                     )?;
-                    let cipher = key.seal(id, &values)?;
-                    sqlx::query(
-                        "UPDATE app.secrets SET ciphertext=$3 WHERE wid=$1 AND id='vault:'||$2",
-                    )
-                    .bind(wid)
-                    .bind(id)
-                    .bind(cipher)
-                    .execute(self.connection())
-                    .await
-                    .map_err(db_error)?;
+                    pending_cipher = Some(key.seal(id, &values)?);
                     "update"
                 }
             }
@@ -381,13 +455,30 @@ impl PgWrite {
         if changed.rows_affected() != 1 {
             return Err(error(409, CHANGED));
         }
+        self.vault_masks_changed();
+        // Change dependent rows only after the item version was accepted.
+        if let Some(cipher) = pending_cipher {
+            let saved = sqlx::query(
+                "UPDATE app.secrets SET ciphertext=$3 WHERE wid=$1 AND id='vault:'||$2",
+            )
+            .bind(wid)
+            .bind(id)
+            .bind(cipher)
+            .execute(self.connection())
+            .await
+            .map_err(db_error)?;
+            if saved.rows_affected() != 1 {
+                return Err(CoreError::Conflict);
+            }
+        }
         // Tickets are capabilities for the value shown when issued, never a replacement value.
         let cli_expired: Vec<bool> = sqlx::query_scalar(
-            "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND item_id=$2 AND kind='reveal' AND status='pending'
+            "UPDATE app.vault_requests SET status='expired' WHERE wid=$1 AND item_id=$2 AND (kind='reveal' OR $3) AND status='pending'
              RETURNING (cli_request_id IS NOT NULL AND cli_request_id<>'' AND requester LIKE 'cli:%')",
         )
         .bind(wid)
         .bind(id)
+        .bind(deleted.is_some())
         .fetch_all(self.connection())
         .await
         .map_err(db_error)?;
@@ -406,7 +497,7 @@ impl PgWrite {
         keys: &[String],
         a: &Audit<'_>,
     ) -> Result<Values> {
-        let now = self.vault_lock().await?;
+        let now = self.vault_now().await?;
         let id = vault::item_id(id)?;
         let item = self.vault_item(id, true).await?;
         if version(&item["version"])? != expected {
@@ -427,13 +518,16 @@ impl PgWrite {
                 return Err(error(400, "密钥字段为空或不存在"));
             }
         }
-        sqlx::query("UPDATE app.vault_items SET last_used_at=$3 WHERE wid=$1 AND id=$2")
+        let applied=sqlx::query("UPDATE app.vault_items SET last_used_at=$3 WHERE wid=$1 AND id=$2 AND version=$4 AND deleted_at IS NULL")
             .bind(self.context().wid())
             .bind(id)
-            .bind(now)
+            .bind(now).bind(expected)
             .execute(self.connection())
             .await
             .map_err(db_error)?;
+        if applied.rows_affected() != 1 {
+            return Err(error(409, CHANGED));
+        }
         self.audit_vault(id, "use", a, now).await?;
         Ok(values.restrict(keys))
     }

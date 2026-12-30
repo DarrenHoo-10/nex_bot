@@ -48,7 +48,7 @@ impl PgWrite {
         cache: &mut Option<Masks>,
     ) -> Result<bool> {
         trusted(self.context())?;
-        let now = self.group_lock().await?;
+        let now = self.group_now().await?;
         let wid = self.context().wid();
         let row:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(d)||jsonb_build_object('result',t.status,'ended',t.ended_at,'summary',CASE WHEN f.task_id IS NULL THEN t.result_summary END,'forgotten',f.task_id IS NOT NULL,
             'stopped',r.stopped,'route',m.route,'removed',m.deleted_at) FROM app.group_deliveries d JOIN app.tasks t ON t.wid=d.wid AND t.id=d.task_id
@@ -246,7 +246,6 @@ impl PgWrite {
         cache: &mut Option<Masks>,
     ) -> Result<String> {
         trusted(self.context())?;
-        self.lock_workflow().await?;
         let row:Value=sqlx::query_scalar("SELECT to_jsonb(m)||jsonb_build_object('stage',d.stage,'bot',d.bot_id,'attempt',d.attempt) FROM app.group_deliveries d
             JOIN app.group_messages m ON d.wid=m.wid AND m.id=d.message_id JOIN app.group_roots r ON d.wid=r.wid AND d.root_id=r.id
             WHERE d.wid=$1 AND d.id=$2 AND d.status='running' AND d.task_id LIKE 'ext:%' AND r.stopped=0 AND m.deleted_at IS NULL")
@@ -284,7 +283,7 @@ impl PgWrite {
     }
     pub async fn drain_groups(&mut self, svc: &Services<'_>, recover: bool) -> Result<bool> {
         trusted(self.context())?;
-        let now = self.group_lock().await?;
+        let now = self.group_now().await?;
         let wid = self.context().wid();
         let epoch = i64::try_from(self.fence().epoch()).map_err(|_| CoreError::StaleFence)?;
         let state: Option<(bool, Option<i64>, Vec<i64>)> = sqlx::query_as(

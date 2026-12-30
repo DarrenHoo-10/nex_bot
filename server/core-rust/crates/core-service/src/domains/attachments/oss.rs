@@ -108,18 +108,34 @@ impl Oss {
             || id.len() > 100
             || !id
                 .bytes()
-                .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f' | b'-'))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         {
             return Err(invalid());
         }
-        Ok(format!("{}{id}.enc", self.prefix))
+        // Legacy public IDs may include non-hex letters and underscores.
+        // Preserve existing keys verbatim, hashing only the previously
+        // unsupported IDs into the private canonical namespace.
+        if id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f' | b'-'))
+        {
+            Ok(format!("{}{id}.enc", self.prefix))
+        } else {
+            Ok(format!(
+                "{}c-{}.enc",
+                self.prefix,
+                hash(&format!("chat-file:{id}"))
+            ))
+        }
     }
     pub fn validate(&self, key: &str) -> Result<()> {
         let id = key
             .strip_prefix(&self.prefix)
             .and_then(|s| s.strip_suffix(".enc"))
             .ok_or_else(invalid)?;
-        self.key(id)?;
+        if self.key(id)? != key {
+            return Err(invalid());
+        }
         Ok(())
     }
     pub fn public_origin(&self) -> String {

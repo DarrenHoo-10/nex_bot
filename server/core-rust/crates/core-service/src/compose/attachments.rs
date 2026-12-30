@@ -559,55 +559,113 @@ mod tests {
         .await
     }
 
+    struct LocalRefs;
+    impl files::References<PgRead, PgWrite> for LocalRefs {
+        fn visible<'a>(
+            &'a self,
+            tx: &'a mut PgRead,
+            r: &'a files::Record,
+            b: Option<&'a str>,
+        ) -> core_domain::domains::sync_push::Pending<'a, bool> {
+            Box::pin(visible(tx, r, b))
+        }
+        fn sweep_retained<'a>(
+            &'a self,
+            tx: &'a mut PgRead,
+            r: &'a files::Record,
+        ) -> core_domain::domains::sync_push::Pending<'a, bool> {
+            Box::pin(tx.attachment_retained(r))
+        }
+        fn retained<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            r: &'a files::Record,
+        ) -> core_domain::domains::sync_push::Pending<'a, bool> {
+            Box::pin(retained(tx, r))
+        }
+        fn cli_object<'a>(
+            &'a self,
+            tx: &'a mut PgWrite,
+            k: &'a str,
+        ) -> core_domain::domains::sync_push::Pending<'a, bool> {
+            Box::pin(tx.cli_object(k))
+        }
+        fn tool<'a>(
+            &'a self,
+            tx: &'a mut PgRead,
+            id: &'a str,
+        ) -> core_domain::domains::sync_push::Pending<'a, Option<files::Tool>> {
+            Box::pin(tool(tx, id))
+        }
+        fn snapshot<'a>(
+            &'a self,
+            tx: &'a mut PgRead,
+            b: Option<&'a str>,
+            p: &'a str,
+        ) -> core_domain::domains::sync_push::Pending<'a, Option<files::Snapshot>> {
+            Box::pin(snapshot(tx, b, p))
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_rechecks_new_and_reactivated_references_without_replaying_large_reads() {
+        isolated(|db: Database| async move {
+            let store = db.store().await;
+            let ctx = owner_ctx(db.wid, "sess-1").await;
+            let fence = ctx.claim(&store, &call()).await.unwrap();
+            db.seed(&store, &ctx, &fence, SEED).await;
+            db.seed(&store, &ctx, &fence,
+                "INSERT INTO app.chat_attachments(wid,id,bot_id,session_id,name,mime,size,created_at)
+                    SELECT app.current_wid(),id,'b1','sess-1','a.txt','text/plain',1,1
+                    FROM unnest(ARRAY['new-ref','new-ref-long','new-note','revived','bound','fixed','gone']) id;
+                 INSERT INTO app.attachment_bytes VALUES(app.current_wid(),'fixed','old');
+                 INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,bot_id,title,
+                     storage_key,content_hash,source_json,status,created_at,updated_at)
+                    VALUES(app.current_wid(),'doc','personal','local-owner','bot','b1','doc',
+                         'memory/doc',repeat('a',64),'{}','deleted',1,1);
+                 INSERT INTO app.memory_content(wid,document_id,content)
+                    VALUES(app.current_wid(),'doc','/api/attachments/revived')").await;
+            let at = now_ms();
+            let plan = store.read(&ctx).await.unwrap()
+                .plan_attachment_sweep(at, false, &LocalRefs).await.unwrap();
+            // Restore an existing document without touching its text. Add a
+            // separate live URL, bind a draft and repair local bytes.
+            db.seed(&store, &ctx, &fence,
+                "UPDATE app.memory_documents SET status='active' WHERE id='doc';
+                 INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,bot_id,title,
+                     storage_key,content_hash,source_json,status,created_at,updated_at)
+                    VALUES(app.current_wid(),'note','personal','local-owner','bot','b1','note',
+                         'memory/note',repeat('b',64),'{}','active',1,1);
+                 INSERT INTO app.memory_content(wid,document_id,content)
+                    VALUES(app.current_wid(),'note','/api/attachments/new-note');
+                 INSERT INTO app.message(wid,id,bot_id,owner_id,seq,role,kind,source_key,content,created_ms)
+                    VALUES(app.current_wid(),'msg','b1','local-owner',1,'user','message','k1',
+                           '/api/attachments/new-ref-long',2);
+                 UPDATE app.chat_attachments SET message_id='msg' WHERE id='bound';
+                 UPDATE app.attachment_bytes SET ciphertext='repaired' WHERE id='fixed'").await;
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.apply_attachment_sweep(plan, None).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut read = store.read(&ctx).await.unwrap();
+            assert!(read.attachment("gone").await.unwrap().is_none());
+            for id in ["new-ref", "new-ref-long", "new-note", "revived", "bound", "fixed"] {
+                assert!(read.attachment(id).await.unwrap().is_some(), "{id}");
+            }
+            let plan = read.plan_attachment_sweep(at + 61000, false, &LocalRefs).await.unwrap();
+            drop(read);
+            let mut tx = store.write(&ctx, &fence).await.unwrap();
+            tx.apply_attachment_sweep(plan, None).await.unwrap();
+            tx.commit().await.unwrap();
+            let mut read = store.read(&ctx).await.unwrap();
+            assert!(read.attachment("fixed").await.unwrap().is_none());
+            for id in ["new-ref", "new-ref-long", "new-note", "revived", "bound"] {
+                assert!(read.attachment(id).await.unwrap().is_some(), "{id}");
+            }
+        }).await
+    }
+
     #[tokio::test]
     async fn deleted_bot_cleanup_withdraws_normal_attachments_and_retains_todo_and_memory_refs() {
-        struct LocalRefs;
-        impl files::References<PgRead, PgWrite> for LocalRefs {
-            fn visible<'a>(
-                &'a self,
-                tx: &'a mut PgRead,
-                r: &'a files::Record,
-                b: Option<&'a str>,
-            ) -> core_domain::domains::sync_push::Pending<'a, bool> {
-                Box::pin(visible(tx, r, b))
-            }
-            fn retained<'a>(
-                &'a self,
-                tx: &'a mut PgWrite,
-                r: &'a files::Record,
-            ) -> core_domain::domains::sync_push::Pending<'a, bool> {
-                Box::pin(retained(tx, r))
-            }
-            fn cli_bytes<'a>(
-                &'a self,
-                tx: &'a mut PgWrite,
-            ) -> core_domain::domains::sync_push::Pending<'a, i64> {
-                Box::pin(tx.cli_bytes())
-            }
-            fn cli_object<'a>(
-                &'a self,
-                tx: &'a mut PgWrite,
-                k: &'a str,
-            ) -> core_domain::domains::sync_push::Pending<'a, bool> {
-                Box::pin(tx.cli_object(k))
-            }
-            fn tool<'a>(
-                &'a self,
-                tx: &'a mut PgRead,
-                id: &'a str,
-            ) -> core_domain::domains::sync_push::Pending<'a, Option<files::Tool>> {
-                Box::pin(tool(tx, id))
-            }
-            fn snapshot<'a>(
-                &'a self,
-                tx: &'a mut PgRead,
-                b: Option<&'a str>,
-                p: &'a str,
-            ) -> core_domain::domains::sync_push::Pending<'a, Option<files::Snapshot>> {
-                Box::pin(snapshot(tx, b, p))
-            }
-        }
-
         isolated(|db: Database| async move {
             let store = db.store().await;
             let ctx = owner_ctx(db.wid, "sess-1").await;

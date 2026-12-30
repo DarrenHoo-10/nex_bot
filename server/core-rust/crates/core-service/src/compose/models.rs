@@ -119,7 +119,6 @@ pub(super) async fn save_image_in_tx(
     mime: &str,
     bytes: &[u8],
 ) -> Result<String> {
-    tx.lock_workflow().await?;
     let Some((task_id, bot_id, conv_id, task_session)) = tx.active_image_call(operation).await?
     else {
         return Err(CoreError::Forbidden);
@@ -151,10 +150,8 @@ pub(super) async fn save_image_in_tx(
         &files.key,
     )?;
     let id = upload.file.id.clone();
-    let cli = tx.cli_bytes().await?;
     let key = files.objects.as_ref().map(|o| o.key(&id)).transpose()?;
-    tx.save_attachment(upload, &session, cli, key.as_deref())
-        .await?;
+    tx.save_attachment(upload, &session, key.as_deref()).await?;
     if key.is_some() {
         tx.notify_on_commit("attachments.objects");
     }
@@ -270,9 +267,6 @@ mod tests {
         }
         fn retained<'a>(&'a self, _: &'a mut PgWrite, _: &'a Record) -> Pending<'a, bool> {
             Box::pin(async { Ok(true) })
-        }
-        fn cli_bytes<'a>(&'a self, tx: &'a mut PgWrite) -> Pending<'a, i64> {
-            Box::pin(tx.cli_bytes())
         }
         fn cli_object<'a>(&'a self, tx: &'a mut PgWrite, key: &'a str) -> Pending<'a, bool> {
             Box::pin(tx.cli_object(key))

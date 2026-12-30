@@ -1,5 +1,5 @@
 //! Fetch only over the link that owns the completed turn. No network reads
-//! run under the workflow lock. A newer generation invalidates every capture.
+//! run in the write transaction. A newer generation invalidates every capture.
 use super::*;
 use core_domain::{
     access::WriteFence,
@@ -129,7 +129,6 @@ impl Hub {
             None
         };
         let mut tx = self.0.store.write(ctx, fence).await?;
-        tx.lock_workflow().await?;
         source.current()?;
         tx.cli_connected(device, source.socket).await?;
         if !tx.team_finish_result(port, plan, body, batch).await? {

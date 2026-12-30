@@ -2,16 +2,14 @@ use super::*;
 // The array caps the DELETE at 64 primary-key lookups. An IN subquery
 // can otherwise produce a hash join scanning all images in the workspace.
 const SWEEP:&str="WITH gone AS (
- DELETE FROM app.cli_agent_images WHERE wid=app.current_wid() AND id=ANY(ARRAY(
+ DELETE FROM app.cli_agent_images WHERE wid=app.current_wid() AND published=0 AND id=ANY(ARRAY(
    SELECT i.id FROM app.cli_agent_images i WHERE i.wid=app.current_wid() AND i.published=0
    AND i.created_at<$1::bigint-86400000
    AND NOT EXISTS(SELECT FROM app.cli_bridge_images b WHERE b.wid=i.wid AND b.id=i.id AND b.phase='armed')
    AND NOT EXISTS(
      SELECT FROM app.cli_history_images h WHERE h.wid=app.current_wid() AND h.file_id=i.id)
-   ORDER BY i.created_at,i.id LIMIT 64 FOR UPDATE OF i SKIP LOCKED))
- RETURNING object_key),
- queued AS (INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at)
-   SELECT app.current_wid(),object_key,$1 FROM gone WHERE object_key IS NOT NULL ON CONFLICT DO NOTHING)
+   ORDER BY i.created_at,i.id LIMIT 64))
+ RETURNING id)
  SELECT count(*) FROM gone";
 const RECENT: &str = "SELECT key,last_activity_at FROM app.cli_agent_sessions WHERE wid=app.current_wid() AND key=ANY($1)";
 const HISTORY: &str = "SELECT session_key,item_id,locator,file_id FROM app.cli_history_images WHERE wid=app.current_wid() AND id=$1";
@@ -27,9 +25,6 @@ pub struct Image {
     pub digest: Option<String>,
 }
 impl<M> PgTx<M> {
-    pub async fn cli_bytes(&mut self) -> Result<i64> {
-        sqlx::query_scalar("SELECT coalesce(sum(size),0)::bigint FROM app.cli_agent_images WHERE wid=app.current_wid()").fetch_one(self.connection()).await.map_err(db_error)
-    }
     pub async fn cli_upload_ready(&mut self, object: &str, expires: i64) -> Result<bool> {
         sqlx::query_scalar("SELECT EXISTS(SELECT FROM app.pending_attachment_deletions WHERE wid=app.current_wid() AND object_key=$1 AND attempts=0 AND next_retry_at=$2)")
             .bind(object).bind(expires+300000).fetch_one(self.connection()).await.map_err(db_error)
@@ -53,24 +48,16 @@ impl<M> PgTx<M> {
     }
 }
 impl PgWrite {
-    pub async fn cli_media_quota(&mut self, size: i64) -> Result<()> {
-        self.lock_workflow().await?;
-        self.cli_clean_images().await?;
-        let used:i64=sqlx::query_scalar("SELECT ((SELECT coalesce(sum(size),0) FROM app.chat_attachments WHERE wid=app.current_wid())+(SELECT coalesce(sum(size),0) FROM app.archive_upload WHERE wid=app.current_wid() AND NOT complete))::bigint").fetch_one(self.connection()).await.map_err(db_error)?;
-        if size <= 0
-            || used
-                .saturating_add(self.cli_bytes().await?)
-                .saturating_add(size)
-                > 200 * 1024 * 1024
-        {
+    pub async fn cli_save_image(&mut self, i: &Image) -> Result<()> {
+        let limit = if i.mime.starts_with("video/") { 25 } else { 5 };
+        if !(1..=limit * 1024 * 1024).contains(&i.size) {
             return Err(CoreError::TooLarge);
         }
-        Ok(())
-    }
-    pub async fn cli_save_image(&mut self, i: &Image) -> Result<()> {
-        self.cli_media_quota(i.size).await?;
         sqlx::query("INSERT INTO app.cli_agent_images(wid,id,device_id,origin,mime,size,ciphertext,object_key,ciphertext_hash,created_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9)")
  .bind(&i.id).bind(&i.device).bind(&i.origin).bind(&i.mime).bind(i.size).bind(&i.ciphertext).bind(&i.object).bind(&i.digest).bind(now_ms()).execute(self.connection()).await.map_err(db_error)?;
+        if i.object.is_none() {
+            self.notify_on_commit("attachments.archive");
+        }
         Ok(())
     }
     pub async fn cli_publish_image(&mut self, id: &str, device: &str) -> Result<String> {
@@ -79,7 +66,6 @@ impl PgWrite {
           RETURNING origin").bind(id).bind(device).fetch_optional(self.connection()).await.map_err(db_error)?.ok_or(CoreError::Invalid)
     }
     pub async fn cli_stage_upload(&mut self, key: &str, expires: i64) -> Result<()> {
-        self.lock_workflow().await?;
         let now = now_ms();
         let n=sqlx::query("INSERT INTO app.pending_attachment_deletions(wid,object_key,created_at,attempts,next_retry_at)
  SELECT app.current_wid(),$1,$2,0,$3 WHERE (SELECT count(*) FROM app.pending_attachment_deletions WHERE wid=app.current_wid() AND attempts=0 AND next_retry_at>$2)<64")
@@ -90,7 +76,6 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cli_claim_upload(&mut self, key: &str, expires: i64, image: bool) -> Result<()> {
-        self.lock_workflow().await?;
         if expires <= now_ms() {
             return Err(CoreError::Invalid);
         }
@@ -113,12 +98,14 @@ impl PgWrite {
         Ok(())
     }
     pub async fn cli_clean_images(&mut self) -> Result<bool> {
-        self.lock_workflow().await?;
         let n: i64 = sqlx::query_scalar(SWEEP)
             .bind(now_ms())
             .fetch_one(self.connection())
             .await
             .map_err(db_error)?;
+        if n > 0 {
+            self.notify_on_commit("attachments.objects");
+        }
         Ok(n == 64)
     }
 }

@@ -57,7 +57,7 @@ async fn owner_closes_only_the_selected_uncertain_request_and_late_receipt_is_ig
           INSERT INTO app.matter_sorting(wid,id,since,failures,next_at) VALUES(app.current_wid(),1,100,0,0);
           INSERT INTO app.library_drafts(wid,chapter_id,fingerprint,failures,next_at) VALUES(app.current_wid(),'c','f',0,0)").await;
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         let mut f=Flight{key:hash("first"),started:1,end:(47,"t".into()),..Default::default()};
         f.park();
         tx.library_folders(&[("missing".into(),"b".into()),("other".into(),"c".into())],&(0,String::new()),1).await.unwrap();
@@ -119,7 +119,7 @@ async fn pending_regroup_does_not_hold_the_next_range() {
         let svc=command_tests::app(db.wid,store.clone(),&m).service::<Services>().unwrap();
         for pass in 0..3{
             let mut tx=store.write(&ctx,&fence).await.unwrap();
-            tx.library_lock().await.unwrap();
+            tx.ensure_library_settings().await.unwrap();
             let mut inv=tx.library_projects(&m).await.unwrap();
             inv.source.compose_bot=Some("b".into());
             regroup::regroup(&mut tx,&svc,&workers,&mut inv,200+pass).await.unwrap();
@@ -168,7 +168,7 @@ async fn compose_and_review_recover_without_resubmission() {
         for pass in 0..4 {
             let at = [10, 30010, 1_900_010, 1_900_011][pass];
             let mut tx = store.write(&ctx, &fence).await.unwrap();
-            tx.library_lock().await.unwrap();
+            tx.ensure_library_settings().await.unwrap();
             if pass == 3 {
                 assert!(tx.library_draft(&chapter, "b", at).await.unwrap().is_none());
                 assert!(tx.library_reconciled(&saved).await.unwrap());
@@ -465,8 +465,8 @@ async fn active_workspace_completes_matters_and_chapters_but_discards_changed_in
             for reply in [None,Some(json!({"sections":[{"paragraphs":[{"text":"合成草稿","refs":[1,2]}]}]})),Some(json!({"supported":true}))] {
                 *model.ready.lock().unwrap()=reply;
                 db.seed(&store,&ctx,&fence,"UPDATE app.library_drafts SET next_at=0").await;
-                let mut hold=store.write(&ctx,&fence).await.unwrap();
-                hold.lock_workflow().await.unwrap();
+                let mut hold=db.admin.begin().await.unwrap();
+        sqlx::query("LOCK TABLE app.library_drafts IN SHARE MODE").execute(&mut *hold).await.unwrap();
                 let release=async{tokio::time::sleep(Duration::from_millis(125)).await; hold.commit().await.unwrap()};
                 let (_,done)=tokio::join!(release,chapter(run()));
                 done.unwrap();
@@ -505,7 +505,7 @@ async fn staged_actions_expire_on_turn_session_document_and_last_folder_removal(
         let remaining:Vec<String>=sqlx::query_scalar("SELECT project_key FROM app.matter_state WHERE inflight<>'{}' ORDER BY project_key").fetch_all(&db.admin).await.unwrap();
         assert_eq!(remaining,["f3","f4","f5"]);
         let mut tx=store.write(&ctx,&fence).await.unwrap();
-        tx.library_lock().await.unwrap();
+        tx.ensure_library_settings().await.unwrap();
         tx.library_forget_pages(&["d3"]).await.unwrap();
         tx.library_release_missing_folders(&["f3".into(),"f5".into()]).await.unwrap();
         tx.commit().await.unwrap();
@@ -549,4 +549,93 @@ async fn a_manual_conclusion_unmerge_or_new_project_note_invalidates_the_read_pl
             assert_eq!(model.inbox.load(Ordering::SeqCst),0,"case {i}");
         }
     }).await;
+}
+
+#[tokio::test]
+async fn compose_aborts_when_disabled_or_source_forgotten_before_commit() {
+    isolated(|db: Database| async move {
+        let ctx = trusted(db.wid, "JOB", "/recovery").await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+             INSERT INTO app.library_settings VALUES(app.current_wid(),1,false,true,0)",
+        )
+        .await;
+        let m = Memory::default();
+        m.6.lock().unwrap().materials = topics().into_iter().take(1).collect();
+        let model = Model::default();
+        *model.ready.lock().unwrap() =
+            Some(json!({"sections":[{"paragraphs":[{"text":"合成草稿","refs":[1,2]}]}]}));
+        let state = command_tests::app(db.wid, store.clone(), &m)
+            .with_service(Workers(Box::new(model.clone())));
+        let chapter = JOBS
+            .iter()
+            .find(|j| j.name == "library.drafts")
+            .unwrap()
+            .run;
+        let run = || Run {
+            state: state.clone(),
+            context: ctx.clone(),
+            fence: fence.clone(),
+            phase: Phase::Tick,
+            stop: CancellationToken::new(),
+        };
+
+        // Hold an uncommitted composeEnabled=false update while compose runs
+        // through draft creation and hits the deferred settings FK check.
+        let mut disable_tx = store.write(&ctx, &fence).await.unwrap();
+        disable_tx.ensure_library_settings().await.unwrap();
+        disable_tx
+            .library_options(&json!({"composeEnabled":false}))
+            .await
+            .unwrap();
+        let finish_disable = async move {
+            tokio::time::sleep(Duration::from_millis(125)).await;
+            disable_tx.commit().await.unwrap();
+        };
+        let (_, done) = tokio::join!(finish_disable, chapter(run()));
+        done.unwrap();
+        let state_after: (bool, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT compose_enabled FROM app.library_settings WHERE id=1),
+                    (SELECT count(*) FROM app.library_drafts),
+                    (SELECT count(*) FROM app.library_inputs)",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert_eq!(state_after, (false, 0, 0));
+
+        // Re-enable compose, then mark memory:0 as pending forget; compose must
+        // neither persist a draft nor dispatch a late external/model request.
+        let mut enable_tx = store.write(&ctx, &fence).await.unwrap();
+        enable_tx.ensure_library_settings().await.unwrap();
+        enable_tx
+            .library_options(&json!({"composeEnabled":true}))
+            .await
+            .unwrap();
+        enable_tx.commit().await.unwrap();
+        db.seed(
+            &store,
+            &ctx,
+            &fence,
+            "INSERT INTO app.memory_pending_targets(wid,kind,target_id,rule_id)
+               VALUES(app.current_wid(),'memories','0','rule-forget')",
+        )
+        .await;
+        let before_inbox = model.inbox.load(Ordering::SeqCst);
+        let before_model = model.model.load(Ordering::SeqCst);
+        chapter(run()).await.unwrap();
+        assert_eq!(model.inbox.load(Ordering::SeqCst), before_inbox);
+        assert_eq!(model.model.load(Ordering::SeqCst), before_model);
+        let drafts: i64 = sqlx::query_scalar("SELECT count(*) FROM app.library_drafts")
+            .fetch_one(&db.admin)
+            .await
+            .unwrap();
+        assert_eq!(drafts, 0);
+    })
+    .await;
 }

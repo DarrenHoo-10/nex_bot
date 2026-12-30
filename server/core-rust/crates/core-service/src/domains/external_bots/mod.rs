@@ -442,16 +442,33 @@ impl Run<'_> {
                 tx.commit().await?;
                 return Ok(reply);
             }
-            let (sealed, masks) = {
-                let mut tx = self.state.store()?.read(self.ctx).await?;
-                let sealed = tx.external_group_file(&*groups.1, hash, r).await?;
-                (sealed, tx.vault_masks(self.svc.key).await?)
+            let store = self.state.store()?;
+            let sealed = store
+                .read(self.ctx)
+                .await?
+                .external_group_file(&*groups.1, hash, r)
+                .await?;
+            let downloaded = if sealed.remote()?.is_some() {
+                let files = self.state.service::<crate::domains::attachments::Files>()?;
+                Some(crate::domains::groups::download_object(&files, &sealed).await?)
+            } else {
+                None
+            };
+            self.call.check()?;
+            let masks = {
+                let mut tx = store.read(self.ctx).await?;
+                if downloaded.is_some()
+                    && tx.external_group_file(&*groups.1, hash, r).await? != sealed
+                {
+                    return Err(CoreError::Forbidden);
+                }
+                tx.vault_masks(self.svc.key).await?
             };
             self.external.signals.seen(self.ctx, hash, false);
             let id = r.sub.clone();
             let download = r.op == Op::GroupDownload;
             return tokio::task::spawn_blocking(move || {
-                let value = sealed.open(&key)?;
+                let value = sealed.open(&key, downloaded)?;
                 let mut file = file_from_group(&value)?;
                 file.name = masks.redact(&file.name);
                 if download {
@@ -490,17 +507,37 @@ impl Run<'_> {
         }
         if matches!(r.op, Op::SendChat | Op::ReadChat) && r.object.starts_with("task:") {
             let auth = hash.ok_or(CoreError::Forbidden)?;
-            let view = self
-                .state
-                .store()?
-                .read(self.ctx)
-                .await?
-                .external_task_view(&self.svc, auth, r)
-                .await?;
-            let mut tx = self.write().await?;
-            let answer = tx.external_task_chat(&self.svc, auth, r, view).await?;
-            tx.commit().await?;
-            return Ok(answer);
+            const TASK_CHAT_ATTEMPTS: usize = 5;
+            for attempt in 0..TASK_CHAT_ATTEMPTS {
+                self.call.check()?;
+                if self.state.shutdown.is_cancelled() {
+                    return Err(CoreError::StaleFence);
+                }
+                let view = self
+                    .state
+                    .store()?
+                    .read(self.ctx)
+                    .await?
+                    .external_task_view(&self.svc, auth, r)
+                    .await?;
+                let mut tx = self.write().await?;
+                match tx.external_task_chat(&self.svc, auth, r, view).await {
+                    Ok(answer) => {
+                        tx.commit().await?;
+                        return Ok(answer);
+                    }
+                    Err(CoreError::Busy) if attempt + 1 < TASK_CHAT_ATTEMPTS => {
+                        drop(tx);
+                        tokio::select! {
+                            _ = self.state.shutdown.cancelled() => return Err(CoreError::StaleFence),
+                            _ = self.call.cancel.cancelled() => return Err(CoreError::Busy),
+                            _ = sleep(Duration::from_millis(10 * (attempt as u64 + 1))) => {}
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            return Err(CoreError::Busy);
         }
         let mut tx = self.write().await?;
         let answer = match r.op {
