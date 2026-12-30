@@ -348,7 +348,11 @@ impl PgStore {
             .username(&cfg.role)
             .database(&cfg.database)
             .ssl_mode(PgSslMode::Disable)
-            .options([("statement_timeout", "5000"), ("lock_timeout", "1000")]);
+            .options([
+                ("statement_timeout", "5000"),
+                ("lock_timeout", "1000"),
+                ("jit", "off"),
+            ]);
         let pool = PgPoolOptions::new()
             .max_connections(role.pool())
             .acquire_timeout(Duration::from_secs(2))

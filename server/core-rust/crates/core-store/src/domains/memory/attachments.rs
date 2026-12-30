@@ -191,6 +191,21 @@ impl<M: Send> PgTx<M> {
         exclude_bot: Option<&str>,
     ) -> Result<Vec<(String, String, Option<String>)>> {
         let (needle, regex) = attachment_pattern(&record.file.id);
+        if !val!(
+            self,
+            "SELECT EXISTS(SELECT 1 FROM app.memory_documents d
+             JOIN app.memory_content c ON c.wid=d.wid AND c.document_id=d.id
+             WHERE d.wid=app.current_wid() AND d.workspace_id='personal'
+               AND d.owner_user_id=$1 AND d.status='active'
+               AND strpos(c.content, $2) > 0 AND c.content ~ $3
+               AND ($4::text IS NULL OR d.id = $4))",
+            OWNER,
+            &needle,
+            &regex,
+            exact_target
+        ) {
+            return Ok(vec![]);
+        }
         let has_books: bool = val!(self, "SELECT to_regclass('app.kb_books') IS NOT NULL");
         let book_clause = if has_books {
             "(d.book_id IS NULL OR EXISTS(
@@ -270,6 +285,21 @@ impl<M: Send> PgTx<M> {
         exclude_bot: Option<&str>,
     ) -> Result<Vec<(String, String, Option<String>)>> {
         let (needle, regex) = attachment_pattern(&record.file.id);
+        if !val!(
+            self,
+            "SELECT EXISTS(SELECT 1 FROM app.workspace_memories n
+             WHERE n.wid=app.current_wid() AND n.workspace_id='personal'
+               AND n.owner_user_id=$1 AND n.status='active'
+               AND n.source_ref NOT LIKE 'forgotten:%'
+               AND strpos(n.content, $2) > 0 AND n.content ~ $3
+               AND ($4::text IS NULL OR n.id = $4))",
+            OWNER,
+            &needle,
+            &regex,
+            exact_target
+        ) {
+            return Ok(vec![]);
+        }
         let sql = format!(
             "SELECT n.id, n.scope, n.bot_id
             FROM app.workspace_memories n
@@ -346,6 +376,19 @@ impl<M: Send> PgTx<M> {
         public: bool,
     ) -> Result<Vec<(String, Value)>> {
         let (needle, regex) = attachment_pattern(&record.file.id);
+        if !val!(
+            self,
+            "SELECT EXISTS(SELECT 1 FROM app.assistant_memories m
+             WHERE m.wid=app.current_wid() AND m.status='active'
+               AND m.kind IN ('topic','fact','experience')
+               AND strpos(m.content, $1) > 0 AND m.content ~ $2
+               AND ($3::text IS NULL OR m.id = $3))",
+            &needle,
+            &regex,
+            exact_target
+        ) {
+            return Ok(vec![]);
+        }
         let seed = "SELECT m.wid, m.id FROM app.assistant_memories m
             WHERE m.wid=app.current_wid()
               AND m.status='active'
@@ -390,16 +433,65 @@ impl<M: Send> PgTx<M> {
         exclude_bot: Option<&str>,
     ) -> Result<Vec<(String, String, String)>> {
         let (needle, regex) = attachment_pattern(&record.file.id);
+        if !val!(
+            self,
+            "SELECT EXISTS(SELECT 1 FROM app.assistant_memories m
+             WHERE m.wid=app.current_wid() AND m.status='active'
+               AND m.kind IN ('topic','fact','experience')
+               AND strpos(m.content, $1) > 0 AND m.content ~ $2
+               AND ($3::text IS NULL OR m.id = $3))",
+            &needle,
+            &regex,
+            exact_target
+        ) {
+            return Ok(vec![]);
+        }
         let sources = read::SOURCES.replace(
             "b.status<>'deleted'",
             "b.status<>'deleted' AND ($7::text IS NULL OR b.id<>$7)",
         );
-        let verified = read::VERIFIED.replace("$3", "m.bot_id");
         let sql = format!(
             "WITH {sources},
-            valid AS (
-              SELECT m.wid, m.id, m.bot_id, m.kind, m.content, m.refs_json, t.owner AS topic_owner
+            matched AS MATERIALIZED (
+              SELECT m.wid, m.id
               FROM app.assistant_memories m
+              JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
+              LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
+              WHERE m.wid=app.current_wid()
+                AND m.status='active'
+                AND b.owner_user_id=$1
+                AND (
+                  (b.status<>'deleted' AND ($7::text IS NULL OR b.id<>$7))
+                  OR t.owner='user'
+                )
+                AND m.kind IN ('topic','fact','experience')
+                AND t.role IS DISTINCT FROM 'container'
+                AND strpos(m.content, $3) > 0
+                AND m.content ~ $4
+                AND ($5::text IS NULL OR m.id = $5)
+                AND (
+                  m.bot_id = $6
+                  OR ($5::text IS NOT NULL AND m.id = $5)
+                  OR EXISTS(
+                    SELECT FROM jsonb_array_elements(m.refs_json::jsonb) r
+                    LEFT JOIN app.message msg ON msg.wid=m.wid AND msg.id=r->>'id' AND msg.bot_id=$6
+                    LEFT JOIN app.conversation_episodes ep ON ep.wid=m.wid
+                      AND starts_with(r->>'id','episode:') AND ep.id=substr(r->>'id',9) AND ep.bot_id=$6
+                    WHERE msg.id IS NOT NULL OR ep.id IS NOT NULL
+                  )
+                )
+            ),
+            needed AS MATERIALIZED (
+              SELECT wid, id FROM matched
+              UNION
+              SELECT e.wid, e.memory_id AS id
+              FROM matched m
+              JOIN app.assistant_topic_evidence e ON e.wid=m.wid AND e.topic_id=m.id
+            ),
+            candidates AS MATERIALIZED (
+              SELECT m.wid, m.id, m.bot_id, m.kind, m.content, m.refs_json, t.owner AS topic_owner
+              FROM needed n
+              JOIN app.assistant_memories m ON m.wid=n.wid AND m.id=n.id
               JOIN app.bots b ON b.wid=m.wid AND b.id=m.bot_id
               LEFT JOIN app.assistant_topics t ON t.wid=m.wid AND t.topic_id=m.id
               WHERE m.wid=app.current_wid()
@@ -415,10 +507,35 @@ impl<M: Send> PgTx<M> {
                   SELECT FROM hidden h
                   WHERE (h.kind='memories' AND h.ids ? m.id) OR (h.kind='bots' AND h.ids ? m.bot_id)
                 )
-                AND {verified}
+                AND jsonb_array_length(m.refs_json::jsonb)>0
+            ),
+            source_ids AS MATERIALIZED (
+              SELECT DISTINCT ref->>'id' AS id
+              FROM candidates m CROSS JOIN LATERAL jsonb_array_elements(m.refs_json::jsonb) ref
+            ),
+            source_hashes AS MATERIALIZED (
+              SELECT
+                (SELECT jsonb_object_agg(s.id,jsonb_build_array(s.bot_id,encode(sha256(convert_to(s.content,'UTF8')),'hex')))
+                 FROM originals s WHERE s.id=ANY(ARRAY(SELECT id FROM source_ids))) AS msgs,
+                (SELECT jsonb_object_agg('episode:'||e.id,jsonb_build_array(e.bot_id,encode(sha256(convert_to(e.body,'UTF8')),'hex')))
+                 FROM episodes e WHERE e.id=ANY(ARRAY(SELECT substr(id,9) FROM source_ids WHERE starts_with(id,'episode:')))) AS briefs
+            ),
+            valid AS MATERIALIZED (
+              SELECT m.* FROM candidates m
+              WHERE NOT EXISTS(
+                SELECT FROM jsonb_array_elements(m.refs_json::jsonb) ref
+                WHERE (
+                  ((SELECT msgs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
+                   AND ((SELECT msgs FROM source_hashes)->(ref->>'id')->>0=m.bot_id OR m.topic_owner='user'))
+                  OR
+                  ((SELECT briefs FROM source_hashes)->(ref->>'id')->>1=ref->>'hash'
+                   AND ((SELECT briefs FROM source_hashes)->(ref->>'id')->>0=m.bot_id OR m.topic_owner='user'))
+                ) IS NOT TRUE
+              )
             ),
             complete AS (
               SELECT v.* FROM valid v
+              JOIN matched mt ON mt.wid=v.wid AND mt.id=v.id
               WHERE NOT EXISTS(
                 SELECT FROM app.assistant_topic_evidence e
                 LEFT JOIN valid f ON f.wid=e.wid AND e.memory_id=f.id
@@ -430,20 +547,6 @@ impl<M: Send> PgTx<M> {
             )
             SELECT c.id, c.bot_id, coalesce(c.topic_owner, 'bot')
             FROM complete c
-            WHERE strpos(c.content, $3) > 0
-              AND c.content ~ $4
-              AND ($5::text IS NULL OR c.id = $5)
-              AND (
-                c.bot_id = $6
-                OR ($5::text IS NOT NULL AND c.id = $5)
-                OR EXISTS(
-                  SELECT FROM jsonb_array_elements(c.refs_json::jsonb) r
-                  LEFT JOIN app.message msg ON msg.wid=c.wid AND msg.id=r->>'id' AND msg.bot_id=$6
-                  LEFT JOIN app.conversation_episodes ep ON ep.wid=c.wid
-                    AND starts_with(r->>'id','episode:') AND ep.id=substr(r->>'id',9) AND ep.bot_id=$6
-                  WHERE msg.id IS NOT NULL OR ep.id IS NOT NULL
-                )
-              )
             ORDER BY c.id COLLATE \"C\""
         );
         sqlx::query_as(&sql)
@@ -468,6 +571,25 @@ impl<M: Send> PgTx<M> {
         exclude_bot: Option<&str>,
     ) -> Result<Vec<(String, String)>> {
         let (needle, regex) = attachment_pattern(&record.file.id);
+        if !val!(
+            self,
+            "SELECT EXISTS(SELECT 1 FROM app.conversation_episodes e
+             WHERE e.wid=app.current_wid()
+               AND e.bot_id=$1
+               AND ($2::text IS NULL OR e.id=$2 OR 'episode:'||e.id=$2)
+               AND ($3::text IS NULL OR e.bot_id=$3)
+               AND ($4::text IS NULL OR e.bot_id<>$4)
+               AND strpos(concat_ws(E'\n',e.title,e.summary,e.open_items,e.refs_json,e.detail_json), $5) > 0
+               AND concat_ws(E'\n',e.title,e.summary,e.open_items,e.refs_json,e.detail_json) ~ $6)",
+            &record.file.bot_id,
+            exact_target,
+            target_bot,
+            exclude_bot,
+            &needle,
+            &regex
+        ) {
+            return Ok(vec![]);
+        }
         let sql = format!(
             "WITH {}
             SELECT e.id, e.bot_id

@@ -1928,3 +1928,156 @@ async fn batch_title_index_is_bounded_without_analyze() {
         assert!(empty);
     }).await;
 }
+
+#[tokio::test]
+async fn memory_attachment_ownership_fast_paths_and_scoped_verification() {
+    use core_domain::{
+        access::{Grant, GrantVerifier, SignedEnvelope, Verification},
+        domains::attachments::Record,
+        ports::{Authorize, Call},
+    };
+    use core_wire::{
+        domains::attachments::File,
+        internal::{ROUTE_VERSION, RouteEnvelope, RouteTarget, Target},
+        public::RouteId,
+    };
+    struct JobAuth(Uuid);
+    impl GrantVerifier for JobAuth {
+        async fn verify(&self, req: Verification<'_>, _: &Call) -> Result<Grant> {
+            Ok(req.grant(
+                RouteTarget {
+                    wid: self.0,
+                    target: Target::Workspace,
+                },
+                Principal::Job("attachments.archive".into()),
+                Default::default(),
+                1,
+                None,
+            ))
+        }
+    }
+    isolated(|db| async move {
+        let store = db.store().await;
+        let raw = serde_json::to_vec(&RouteEnvelope {
+            version: ROUTE_VERSION,
+            wid: db.wid,
+            target: Target::Workspace,
+            route: "POST /fixture".into(),
+            session_id: None,
+            session_version: None,
+            cut_epoch: 1,
+            request_id: Uuid::new_v4(),
+            deadline: i64::MAX,
+            nonce: "test".into(),
+        })
+        .unwrap();
+        let ctx = JobAuth(db.wid)
+            .check(
+                SignedEnvelope {
+                    raw: &raw,
+                    signature: b"fixture",
+                },
+                "POST",
+                RouteId("/fixture"),
+                &call(),
+            )
+            .await
+            .unwrap();
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        let seed_sql = r#"
+          INSERT INTO app.sync_head(wid,boot_id) VALUES(app.current_wid(),gen_random_uuid());
+          INSERT INTO app.users VALUES(app.current_wid(),'local-owner','active');
+          INSERT INTO app.bots(wid,id,owner_user_id,status) VALUES(app.current_wid(),'a','local-owner','active');
+          INSERT INTO app.workspace_memory_settings(wid,id,enabled) VALUES(app.current_wid(),1,1);
+          INSERT INTO app.assistant_memory_settings(wid,bot_id,enabled,updated_at) VALUES(app.current_wid(),'a',1,0);
+          INSERT INTO app.inbox(wid,bot_id,owner_id) VALUES(app.current_wid(),'a','local-owner');
+          INSERT INTO app.conversations(wid,id,bot_id,owner_user_id,status) VALUES(app.current_wid(),'chat','a','local-owner','open');
+          INSERT INTO app.message(wid,id,bot_id,owner_id,seq,conversation_id,role,kind,source_key,content,created_ms)
+            VALUES(app.current_wid(),'m1','a','local-owner',1,'chat','user','message','s1','src1',10);
+          INSERT INTO app.assistant_memories(wid,id,bot_id,kind,title,content,refs_json,created_at,updated_at)
+            VALUES
+              (app.current_wid(),'f-ok','a','fact','ok','fact body',
+               jsonb_build_array(jsonb_build_object('id','m1','hash',encode(sha256(convert_to('src1','UTF8')),'hex')))::text,1,1),
+              (app.current_wid(),'f-bad','a','fact','bad','bad body',
+               jsonb_build_array(jsonb_build_object('id','m1','hash','deadbeef'))::text,1,1),
+              (app.current_wid(),'t-ok','a','topic','ok','see /api/attachments/aa11 here',
+               jsonb_build_array(jsonb_build_object('id','m1','hash',encode(sha256(convert_to('src1','UTF8')),'hex')))::text,1,1),
+              (app.current_wid(),'t-incomplete','a','topic','inc','see /api/attachments/aa11 here',
+               jsonb_build_array(jsonb_build_object('id','m1','hash',encode(sha256(convert_to('src1','UTF8')),'hex')))::text,1,1);
+          INSERT INTO app.assistant_topics(wid,topic_id,bot_id,summary,owner,sensitivity,parent_id)
+            VALUES
+              (app.current_wid(),'t-ok','a','s','user','normal',NULL),
+              (app.current_wid(),'t-incomplete','a','s','user','normal',NULL);
+          INSERT INTO app.assistant_topic_evidence
+            VALUES
+              (app.current_wid(),'t-ok','f-ok',0),
+              (app.current_wid(),'t-incomplete','f-bad',0);
+          INSERT INTO app.memory_documents(wid,id,workspace_id,owner_user_id,scope,title,storage_key,content_hash,source_json,status,created_at,updated_at,access_level,version,summary)
+            VALUES(app.current_wid(),'doc1','personal','local-owner','workspace','d','doc1',repeat('a',64),'{}','active',1,1,'L2',1,'');
+          INSERT INTO app.memory_content VALUES(app.current_wid(),'doc1','doc /api/attachments/aa22');
+          INSERT INTO app.workspace_memories(wid,id,workspace_id,owner_user_id,scope,bot_id,kind,title,content,tags_json,source_kind,source_ref,sensitivity,status,content_hash,created_at,updated_at)
+            VALUES(app.current_wid(),'note1','personal','local-owner','workspace',NULL,'note','n','note /api/attachments/aa33','[]','user','manual','normal','active',repeat('c',64),1,1);
+          INSERT INTO app.conversation_episodes(wid,id,bot_id,conversation_id,first_entry,last_entry,started_at,ended_at,title,summary,open_items,refs_json,tokens,created_at,brief,detail_json)
+            VALUES(app.current_wid(),'ep1','a','chat','e1','e2',5,15,'ep','see /api/attachments/aa44','','[]',10,20,'','{}');
+        "#;
+        db.seed(&store, &ctx, &fence, seed_sql).await;
+
+        let make = |id: &str| Record {
+            file: File {
+                id: id.into(),
+                bot_id: "a".into(),
+                name: "x.png".into(),
+                mime: "image/png".into(),
+                size: 1,
+            },
+            session: "chat".into(),
+            message: None,
+        };
+
+        let mut tx = store.read(&ctx).await.unwrap();
+        // Verify jit=off is configured on scoped transactions.
+        let jit: String = sqlx::query_scalar("SHOW jit")
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(jit, "off");
+
+        // Unreferenced attachment hits all fast-path short-circuits cleanly.
+        assert!(!tx.memory_attachment_retained(&make("aa99")).await.unwrap());
+
+        // Verified user topic with valid evidence retains aa11; incomplete topic is excluded.
+        let own1 = tx
+            .memory_attachment_ownership(&make("aa11"), None)
+            .await
+            .unwrap();
+        assert_eq!(own1.user_topics, vec!["t-ok".to_owned()]);
+        assert!(tx.memory_attachment_retained(&make("aa11")).await.unwrap());
+
+        // Document, workspace note, and episode retention still match cleanly.
+        let own2 = tx
+            .memory_attachment_ownership(&make("aa22"), None)
+            .await
+            .unwrap();
+        assert_eq!(own2.workspace_documents, vec!["doc1".to_owned()]);
+        let own3 = tx
+            .memory_attachment_ownership(&make("aa33"), None)
+            .await
+            .unwrap();
+        assert_eq!(own3.shared_notes, vec!["note1".to_owned()]);
+        let own4 = tx
+            .memory_attachment_ownership(&make("aa44"), None)
+            .await
+            .unwrap();
+        assert_eq!(own4.bot_episodes, vec![("ep1".to_owned(), "a".to_owned())]);
+
+        // Migration 1009 index exists on app.message.
+        let has_idx: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname='app' AND tablename='message' AND indexname='memory_episode_messages')",
+        )
+        .fetch_one(&db.admin)
+        .await
+        .unwrap();
+        assert!(has_idx);
+    })
+    .await;
+}
