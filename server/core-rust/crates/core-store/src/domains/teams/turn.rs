@@ -6,6 +6,21 @@ use core_domain::domains::cli_sessions::supervision;
 
 const NUDGE: &str = "[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate.";
 
+fn stop_reason(error: &str, no_report: bool) -> V {
+    let lower = error.to_lowercase();
+    if no_report { return json!({"kind":"no_report","text":"停下后没有汇报"}); }
+    if supervision::usage_limit(error) || lower.contains("quota") || lower.contains("credit") || error.contains("额度") {
+        return json!({"kind":"quota","text":"额度用完"});
+    }
+    if lower.contains("401") || lower.contains("403") || lower.contains("auth") || lower.contains("api key") || error.contains("密钥") || error.contains("权限") {
+        return json!({"kind":"auth","text":"登录失效"});
+    }
+    if lower.contains("timeout") || lower.contains("connection") || lower.contains("network") || lower.contains("econn") {
+        return json!({"kind":"network","text":"网络连接中断"});
+    }
+    json!({"kind":"crashed","text":"会话异常退出"})
+}
+
 impl PgWrite {
     pub async fn team_turn(
         &mut self,
@@ -46,6 +61,7 @@ impl PgWrite {
             } else {
                 "模型请求失败"
             };
+            exec!(self,"UPDATE app.cli_team_workers SET stop_json=$2,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",s(w,"id"),stop_reason(error,false),now);
             if !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "cancelled" | "failed")
             {
                 self.team_review_error(cipher, &gate, reason, now).await?;
@@ -128,10 +144,13 @@ impl PgWrite {
                 now
             );
             if !gate.is_null() {
+                exec!(self,"UPDATE app.cli_team_workers SET stop_json=$2 WHERE wid=app.current_wid() AND id=$1",worker,stop_reason("",true));
                 self.team_review_error(cipher, &gate, "催促后仍未收到有效汇报", now)
                     .await?;
             } else {
                 let name = s(w, "name");
+                exec!(self,"UPDATE app.cli_team_workers SET stop_json=$2,status='failed',updated_at=$3 WHERE wid=app.current_wid() AND id=$1",worker,stop_reason("",true),now);
+                exec!(self,"UPDATE app.cli_team_dispatches SET status='failed',settled_at=$2,updated_at=$2 WHERE wid=app.current_wid() AND id=$1",assignment,now);
                 self.team_mail(cipher,run,json!({"sender":"nex","recipient":"lead","type":"escalation",
                     "subject":format!("{name} 停下了但没有汇报"),"body":format!("工人 {name} 经过催促后仍未汇报。请运行 nex read {name} 查看详情。"),
                     "payload":{"cardKind":"escalation","workerName":name,"sourceSessionKey":key}}),now).await?;

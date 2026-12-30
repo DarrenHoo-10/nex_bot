@@ -70,6 +70,11 @@ pub const ROUTES: &[Route] = &[
         Timeout::Normal,
         || post(control),
     ),
+    Route::new(
+        "/api/cli-agents/teams/{run}/workers/{name}/handoff",
+        Timeout::Normal,
+        || post(control),
+    ),
     Route::new("/api/bots/collaborations", Timeout::Normal, || get(panel)),
     Route::new("/api/bots/collaborations/decide", Timeout::Normal, || {
         post(bot)
@@ -188,6 +193,6 @@ async fn bot(
 mod tests {
     #[test]
     fn route_inventory() {
-        assert_eq!(super::ROUTES.len(), 14)
+        assert_eq!(super::ROUTES.len(), 15)
     }
 }

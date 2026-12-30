@@ -281,6 +281,21 @@ impl<M> PgTx<M> {
                 if !w["review_replaced_by"].is_null() {
                     item["replaced"] = true.into()
                 }
+                if matches!(s(w, "status"), "failed" | "stopped") && w["stop_json"].is_object() {
+                    item["stop"] = w["stop_json"].clone();
+                }
+                if let Some(next) = raw.iter().find(|other| other["id"] == w["review_replaced_by"]) {
+                    item["handedTo"] = next["name"].clone();
+                }
+                if let Some(previous) = raw.iter().find(|other| other["review_replaced_by"] == w["id"]) {
+                    item["takenFrom"] = previous["name"].clone();
+                }
+                if matches!(s(r, "status"), "active" | "paused")
+                    && w["review_replaced_by"].is_null()
+                    && matches!(s(&item, "status"), "running" | "waiting" | "failed" | "reported")
+                {
+                    item["canHandoff"] = true.into();
+                }
                 if let Some(reviewer) = raw.iter().find(|other| other["id"] == w["reviewer"]) {
                     let review: V = if let Some(enc) = reviewer["result"].as_str() {
                         cipher.decrypt_json(enc)?

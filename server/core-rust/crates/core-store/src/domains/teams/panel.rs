@@ -253,6 +253,62 @@ impl PgWrite {
         }
         Ok(())
     }
+
+    pub(super) async fn team_handoff(
+        &mut self,
+        cipher: &WorkspaceCipher,
+        facts: &Snapshot,
+        r: &V,
+        name: &str,
+        input: &V,
+        now: i64,
+    ) -> Result<V> {
+        let req = s(input, "requestId").trim();
+        let engine = s(input, "engine").trim();
+        let run = s(r, "id");
+        if req.is_empty() || req.len() > 128 || !ENGINES.contains(&engine) || s(input, "note").len() > 4000 {
+            return Err(invalid("handoff 参数无效"));
+        }
+        let existing = one!(self, "SELECT to_jsonb(w) FROM app.cli_team_handoffs h JOIN app.cli_team_workers w ON (w.wid,w.id)=(h.wid,h.new_worker_id) WHERE h.wid=app.current_wid() AND h.request_id=$1", req);
+        if !existing.is_null() {
+            return Ok(success("任务已交接", json!({"worker":s(&existing, "name")})));
+        }
+        if s(r, "status") != "active" && s(r, "status") != "paused" { return Err(conflict("协作已结束")); }
+        let old = self.team_worker(run, name).await?;
+        if old.is_null() { return Err(CoreError::NotFound); }
+        if !old["review_replaced_by"].is_null() { return Err(conflict("这个工人已经换人接手")); }
+        let key = s(&old, "session_key");
+        if facts.sessions.get(key).is_some_and(|session| session["state"] == "running") {
+            return Err(conflict("旧会话还在写入，请停止后再换人接手"));
+        }
+        let task = self.team_task(s(&old, "id")).await?;
+        if task.is_null() { return Err(CoreError::NotFound); }
+        let original = cipher.decrypt(s(&task, "spec"))?.to_string();
+        let note = field(input, &["note"], 4000);
+        let body = format!("[NexAgent] 这是同一任务的接手会话。请沿用原目录、任务和审查关卡。\n\n## 原任务全文\n{original}\n{}\n请先运行 nex task 确认当前指派，完成后按当前审查轮次汇报。", if note.is_empty() { String::new() } else { format!("\n## 主控补充\n{note}") });
+        let call = TeamCall { kind:"cli.team.call".into(), call_id:req.into(), request_id:Some(req.into()), r#ref:None, command:"start".into(), args:compact(json!({"engine":engine,"title":s(&old,"title"),"body":body,"role":s(&old,"role"),"permissions":s(&old,"permissions"),"cwd":s(&old,"cwd"),"in":"here","device":s(&old,"device_id"),"model":input.get("model"),"effort":input.get("effort"),"account":input.get("accountId")})), native:false };
+        let c = Command { call:&call, key:s(r,"lead_key").into(), device:s(r,"device_id").into(), request:req.into(), worker:V::Null, run:r.clone(), now, cipher, facts, retry:Some(format!("handoff_{}", hash(req))) };
+        let started = self.team_start(&c).await?;
+        if started["ok"] != true { return Err(conflict(s(&started,"error"))); }
+        let new_name = s(&started["data"], "worker").to_owned();
+        let new = self.team_worker(run, &new_name).await?;
+        if new.is_null() { return Err(conflict("新会话已启动但 Core 未收到工人记录")); }
+        let old_id = s(&old,"id");
+        let new_id = s(&new,"id");
+        let gate = self.team_gate(old_id).await?;
+        exec!(self,"UPDATE app.cli_team_workers SET status='stopped',review_replaced_by=$3,updated_at=$2 WHERE wid=app.current_wid() AND id=$1",old_id,now,new_id);
+        exec!(self,"UPDATE app.cli_team_dispatches SET status='stopped',updated_at=$2,settled_at=coalesce(settled_at,$2) WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('starting','running','unknown')",old_id,now);
+        exec!(self,"UPDATE app.cli_team_tasks SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('waiting','ready','running')",old_id,now);
+        if !gate.is_null() {
+            let field = if s(&gate,"implementer") == old_id { "implementer" } else { "reviewer" };
+            exec!(self,&format!("UPDATE app.cli_team_reviews SET {field}=$2,updated_at=$3 WHERE wid=app.current_wid() AND run_id=$1"),run,new_id,now);
+        }
+        exec!(self,"INSERT INTO app.cli_team_handoffs(wid,request_id,run_id,old_worker_id,new_worker_id,created_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5)",req,run,old_id,new_id,now);
+        if !key.is_empty() {
+            self.team_stage(cipher,json!({"op":"stop","id":format!("handoff-stop:{req}"),"sessionKey":key}),now).await?;
+        }
+        Ok(success("任务已交接", json!({"worker":new_name})))
+    }
     pub async fn team_control(
         &mut self,
         cipher: &WorkspaceCipher,
@@ -321,6 +377,7 @@ impl PgWrite {
                 }
             }
             "retry" => self.team_retry(cipher, facts, &r, name, input, now).await?,
+            "handoff" => self.team_handoff(cipher, facts, &r, name, input, now).await?,
             "cancel" => self.team_cancel(cipher, run, now).await?,
             _ => return Err(CoreError::NotFound),
         }
