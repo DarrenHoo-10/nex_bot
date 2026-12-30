@@ -896,6 +896,7 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     let epoch = 1;
     const resumeGate = gate();
     let blockResume = false;
+    const resumedEnded: string[] = [];
     const resumeProxy = vi.fn(async (): Promise<AgyPoolSessionProxy> => {
       const proxy = await createLivePoolProxy(gateway, `resume-session-${proxies.length}`);
       proxies.push(proxy);
@@ -911,7 +912,7 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
       origin: () => "https://core.test",
       changed: () => {},
       emit: () => true,
-      ended: () => {},
+      ended: (id) => resumedEnded.push(id),
       poolProxy: resumeProxy,
       scopeEpoch: () => epoch,
       memoryPressure: {
@@ -925,19 +926,23 @@ describe("AgyRuntime 60-minute keepalive & low-overhead memory pressure reclamat
     const target = { dir: h.agyDir, builtIn: false, accountId: "pool-account", usesPool: true };
     const sid = await resumedRuntime.start(h.workDir, { permissions: "full" }, undefined, target);
     await vi.waitFor(() => expect(resumedRuntime.ownedPids().size).toBe(1));
+    await resumedRuntime.send(sid, "prime-before-resume");
+    await vi.waitFor(() => expect(resumedEnded).toEqual([sid]));
     expect(await resumedRuntime.checkMemoryPressure()).toEqual([sid]);
     await vi.waitFor(() => expect(resumedRuntime.ownedPids().size).toBe(0));
     blockResume = true;
     const resuming = resumedRuntime.resume(
       { nativeId: sid, cwd: h.workDir, configDir: h.agyDir },
       { model: "gemini-synthetic" },
+      target,
     );
-    await vi.waitFor(() => expect(resumeProxy).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(resumeProxy).toHaveBeenCalledTimes(2));
+    await expectPoolEndpointOpen(proxies[2]!.endpoint);
     resumedRuntime.clearRequestsForScopeSwitch();
     epoch += 1;
     resumeGate.release();
     await expect(resuming).rejects.toMatchObject({ code: "paused" });
-    await expectPoolEndpointClosed(proxies[proxies.length - 1]!.endpoint);
+    await expectPoolEndpointClosed(proxies[2]!.endpoint);
   });
 
   it("evicts LRU idle non-worker sessions under memory pressure, preserves <5m fast path under high pressure, and resumes on next send", async () => {
