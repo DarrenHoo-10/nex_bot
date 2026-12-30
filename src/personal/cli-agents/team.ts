@@ -25,6 +25,7 @@ import {
   buildTeamReportBrief,
   buildTeamTaskBrief,
   extractTeamBlockerInfo,
+  formatCliTeamStopReason,
   formatFindingCountsSummary,
   isRunLive,
   isTeamPointerLine,
@@ -49,6 +50,8 @@ import {
   type CliTeamRunStatus,
   type CliTeamRunView,
   type CliTeamSettings,
+  type CliTeamStopKind,
+  type CliTeamStopReason,
   type CliTeamTaskBrief,
   type CliTeamWorkerStatus,
   type CliTeamWorkerView,
@@ -64,6 +67,7 @@ export {
   buildTeamReportBrief,
   buildTeamTaskBrief,
   extractTeamBlockerInfo,
+  formatCliTeamStopReason,
   formatFindingCountsSummary,
   isRunLive,
   isTeamPointerLine,
@@ -87,10 +91,64 @@ export {
   type CliTeamRunStatus,
   type CliTeamRunView,
   type CliTeamSettings,
+  type CliTeamStopKind,
+  type CliTeamStopReason,
   type CliTeamTaskBrief,
   type CliTeamWorkerStatus,
   type CliTeamWorkerView,
 };
+
+export interface CliTeamHandoffSuggestion {
+  engine: CliEngine;
+  accountId?: string;
+  accountName?: string;
+}
+
+export interface CliTeamHandoffPreview {
+  brief: string;
+  files: number;
+  suggestions: CliTeamHandoffSuggestion[];
+}
+
+export interface CliTeamHandoffRequest {
+  requestId: string;
+  engine: CliEngine;
+  accountId?: string;
+  model?: string;
+  effort?: string;
+  note?: string;
+}
+
+export interface CliTeamHandoffResult {
+  worker: string;
+}
+
+export function formatTeamStopReason(stop?: CliTeamStopReason): string | null {
+  return stop ? formatCliTeamStopReason(stop) : null;
+}
+
+export function parseTeamHandoffPreview(value: unknown): CliTeamHandoffPreview | null {
+  const row = asRecord(value);
+  if (!row || typeof row.brief !== "string" || !Array.isArray(row.suggestions)) return null;
+  const files = typeof row.files === "number" && Number.isFinite(row.files) && row.files >= 0 ? Math.round(row.files) : 0;
+  const suggestions: CliTeamHandoffSuggestion[] = [];
+  for (const entry of row.suggestions.slice(0, 50)) {
+    const item = asRecord(entry);
+    if (!item || !isCliEngine(item.engine)) continue;
+    const accountId = typeof item.accountId === "string" && item.accountId.trim() ? item.accountId.trim().slice(0, 128) : undefined;
+    const accountName = typeof item.accountName === "string" && item.accountName.trim() ? item.accountName.trim().slice(0, 120) : undefined;
+    suggestions.push({
+      engine: item.engine,
+      ...(accountId ? { accountId } : {}),
+      ...(accountName ? { accountName } : {}),
+    });
+  }
+  return {
+    brief: row.brief,
+    files,
+    suggestions,
+  };
+}
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;

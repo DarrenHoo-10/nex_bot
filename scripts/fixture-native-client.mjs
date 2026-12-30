@@ -269,6 +269,17 @@ if (design) {
     try { await sendInput(name, text); await settle(30_000); }
     catch (error) { console.error("Design ask seed failed: " + (error instanceof Error ? error.message : error)); }
   }
+  try {
+    const workBot = await botByName("工作助手");
+    const { registerPreviewCollaborations, PREVIEW_COLLAB_DISPATCH_ID, PREVIEW_COLLAB_LEAD_KEY } = await import("./preview-nexagent-team.mjs");
+    registerPreviewCollaborations(workBot.id);
+    const nowMs = Date.now();
+    core.store.run(
+      "INSERT OR IGNORE INTO bot_cli_dispatches (id, bot_id, session_key, title, status, sent_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'running', ?, ?, ?)",
+      PREVIEW_COLLAB_DISPATCH_ID, workBot.id, PREVIEW_COLLAB_LEAD_KEY, "登录接口限流方案", nowMs, nowMs, nowMs,
+    );
+    core.agents.publish(workBot.id, "assistant", "message", "已派发到 NexAgent：登录接口限流方案", `cli-dispatch-start:${PREVIEW_COLLAB_DISPATCH_ID}`);
+  } catch (error) { console.error("Design collaboration seed failed: " + (error instanceof Error ? error.message : error)); }
 }
 if (design) {
   // The remote preview's gate signs requests in with this synthetic session itself (scripts/preview-remote.mjs).

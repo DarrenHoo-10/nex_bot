@@ -1,0 +1,476 @@
+// @vitest-environment happy-dom
+// Covers A2A Phase 1 UI: stop reason display, WorkerHandoffDialog (double-click, 409,
+// collapsible brief), BotCollaborationCard/Panel, TeamPanel, SessionList worker row,
+// and full backward compatibility when older Core omits new fields.
+import { act, createElement } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BotCollaboration, BotCollaborationMember } from "../../../shared/bot-collaboration";
+import type { CliSessionKey } from "../../../shared/cli-agents";
+import {
+  parseTeamWorker,
+  type CliTeamRunView,
+} from "../../../shared/cli-team";
+import { CollaborationContext, type CollaborationStore } from "../bot-collaborations";
+import { CliApiError } from "../cli-agents/api";
+import { device, session } from "../cli-agents/fixtures";
+import { groupSessions } from "../cli-agents/session-model";
+import {
+  formatTeamStopReason,
+  indexTeams,
+  parseTeamHandoffPreview,
+  type CliTeamHandoffPreview,
+  type CliTeamHandoffRequest,
+  type CliTeamHandoffResult,
+} from "../cli-agents/team";
+
+const fetchWorkerHandoff = vi.hoisted(() => vi.fn<(runId: string, workerName: string, signal?: AbortSignal) => Promise<CliTeamHandoffPreview>>());
+const handoffTeamWorker = vi.hoisted(() => vi.fn<(runId: string, workerName: string, payload: CliTeamHandoffRequest) => Promise<CliTeamHandoffResult>>());
+const fetchItems = vi.hoisted(() => vi.fn(async () => ({ items: [], more: false })));
+
+vi.mock("../cli-agents/api", async (original) => ({
+  ...(await original<typeof import("../cli-agents/api")>()),
+  fetchWorkerHandoff,
+  handoffTeamWorker,
+  fetchItems,
+}));
+vi.mock("../AgentDesktop", () => ({
+  RichText: ({ value }: { value: string }) => createElement("p", null, value),
+}));
+
+import { BotCollaborationCard } from "./BotCollaborationCard";
+import { BotCollaborationPanel } from "./BotCollaborationPanel";
+import { WorkerHandoffDialog } from "./WorkerHandoffDialog";
+import { SessionList } from "../cli-agents/SessionList";
+import { TeamPanel } from "../cli-agents/TeamPanel";
+
+let root: Root;
+let container: HTMLDivElement;
+
+const flush = async () => {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+};
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  fetchWorkerHandoff.mockReset();
+  handoffTeamWorker.mockReset();
+  fetchItems.mockReset();
+  fetchItems.mockResolvedValue({ items: [], more: false });
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+const LEAD_KEY: CliSessionKey = "d1:claude:lead-1";
+const AGY_KEY: CliSessionKey = "d1:agy:agy-1";
+const CODEX_KEY: CliSessionKey = "d1:codex:codex-1";
+const CLAUDE_KEY: CliSessionKey = "d1:claude:claude-2";
+
+const makeStore = (overrides: Partial<CollaborationStore> = {}): CollaborationStore => ({
+  byId: new Map(),
+  placed: new Set(),
+  open: vi.fn(),
+  answer: vi.fn(async () => {}),
+  stop: vi.fn(async () => {}),
+  reload: vi.fn(),
+  ...overrides,
+});
+
+const baseMember = (overrides: Partial<BotCollaborationMember> = {}): BotCollaborationMember => ({
+  name: "agy-1",
+  lead: false,
+  engine: "agy",
+  role: "实现",
+  sessionKey: AGY_KEY,
+  status: "running",
+  activity: "正在实现限流",
+  round: 1,
+  ...overrides,
+});
+
+const baseCollab = (overrides: Partial<BotCollaboration> = {}): BotCollaboration => ({
+  id: "collab-1",
+  botId: "bot-1",
+  title: "登录接口限流方案",
+  status: "running",
+  lead: { type: "session", sessionKey: LEAD_KEY },
+  members: [
+    baseMember({ name: "lead", lead: true, engine: "claude", role: "把关", sessionKey: LEAD_KEY }),
+    baseMember(),
+  ],
+  requests: [],
+  question: null,
+  steps: [
+    { id: "s1", member: "lead", engine: "claude", kind: "lead", state: "done", label: "拆方案", startedAt: 1000, endedAt: 2000 },
+    { id: "s2", member: "agy-1", engine: "agy", kind: "work", state: "active", label: "实现中", startedAt: 2000, endedAt: null },
+  ],
+  changes: null,
+  createdAt: 1000,
+  endedAt: null,
+  ...overrides,
+});
+
+describe("shared A2A contract helpers", () => {
+  it("formats stop reasons with optional reset time via shared contract formatter", () => {
+    const dt = new Date(2026, 11, 29, 3, 12, 0, 0).getTime();
+    expect(formatTeamStopReason({ kind: "quota", text: "额度用完", resetsAt: dt })).toBe("额度用完 · 约 03:12 恢复");
+    expect(formatTeamStopReason({ kind: "auth", text: "登录失效" })).toBe("登录失效");
+    expect(formatTeamStopReason(undefined)).toBeNull();
+  });
+
+  it("parses stop, handedTo, takenFrom, canHandoff and handoff preview strictly", () => {
+    const dt = new Date(2026, 11, 29, 3, 12, 0, 0).getTime();
+    const parsed = parseTeamWorker({
+      id: "w1",
+      runId: "r1",
+      name: "agy-1",
+      engine: "agy",
+      sessionKey: AGY_KEY,
+      cwd: "/repo",
+      title: "实现限流",
+      permissions: "full",
+      status: "stopped",
+      stop: { kind: "quota", text: "额度用完", resetsAt: dt },
+      handedTo: "codex-2",
+      takenFrom: "agy-0",
+      canHandoff: true,
+      createdAt: 100,
+      updatedAt: 200,
+    });
+    expect(parsed?.stop).toEqual({ kind: "quota", text: "额度用完", resetsAt: dt });
+    expect(parsed?.handedTo).toBe("codex-2");
+    expect(parsed?.takenFrom).toBe("agy-0");
+    expect(parsed?.canHandoff).toBe(true);
+
+    const legacy = parseTeamWorker({
+      id: "w2",
+      runId: "r1",
+      name: "agy-2",
+      engine: "agy",
+      sessionKey: null,
+      cwd: "/repo",
+      title: "旧工人",
+      permissions: "full",
+      status: "failed",
+      createdAt: 100,
+      updatedAt: 200,
+    });
+    expect(legacy?.canHandoff).toBeUndefined();
+    expect(legacy?.stop).toBeUndefined();
+
+    const preview = parseTeamHandoffPreview({
+      brief: "原任务全文",
+      files: 3,
+      suggestions: [
+        { engine: "codex", accountId: "a1", accountName: "默认" },
+        { engine: "bogus" },
+        { engine: "claude", accountName: "GLM" },
+      ],
+    });
+    expect(preview).toEqual({
+      brief: "原任务全文",
+      files: 3,
+      suggestions: [
+        { engine: "codex", accountId: "a1", accountName: "默认" },
+        { engine: "claude", accountName: "GLM" },
+      ],
+    });
+  });
+});
+
+describe("WorkerHandoffDialog interactions", () => {
+  const samplePreview: CliTeamHandoffPreview = {
+    brief: "原任务：实现登录限流\n未提交文件：server/auth/rate-limit.ts",
+    files: 2,
+    suggestions: [
+      { engine: "codex", accountId: "acc-codex", accountName: "默认" },
+      { engine: "claude", accountId: "acc-glm", accountName: "GLM" },
+    ],
+  };
+
+  it("defaults to recommended agent, collapses brief by default, blocks double-submit, and preserves input on 409", async () => {
+    const onClose = vi.fn();
+    const onSuccess = vi.fn();
+    const loadPreview = vi.fn(async () => samplePreview);
+    let rejectFirst!: (error: unknown) => void;
+    const submitHandoff = vi.fn(
+      () => new Promise<CliTeamHandoffResult>((_, reject) => { rejectFirst = reject; }),
+    );
+
+    await act(async () => {
+      root.render(createElement(WorkerHandoffDialog, {
+        target: {
+          runId: "run-1",
+          workerName: "agy-1",
+          engine: "agy",
+          stop: { kind: "quota", text: "额度用完" },
+        },
+        onClose,
+        onSuccess,
+        loadPreview,
+        submitHandoff,
+      }));
+    });
+    await flush();
+
+    // Brief is collapsed by default.
+    const details = container.querySelector<HTMLDetailsElement>("details.handoff-brief")!;
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain("交接内容");
+    expect(details.textContent).toContain("2 个未提交文件");
+
+    // Default confirm button targets recommended first item (Codex).
+    const confirmBtn = () => container.querySelector<HTMLButtonElement>("button.handoff-confirm")!;
+    expect(confirmBtn().textContent).toBe("交给 Codex");
+
+    // Switch to second agent (Claude / GLM) and enter a note.
+    const radios = container.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+    expect(radios).toHaveLength(2);
+    expect(radios[0]!.getAttribute("aria-checked")).toBe("true");
+    await act(async () => { radios[1]!.click(); });
+    expect(confirmBtn().textContent).toBe("交给 Claude");
+
+    const noteInput = container.querySelector<HTMLInputElement>("input.handoff-note")!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      setter.call(noteInput, "先跑通单测");
+      noteInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    // Rapid double click while in flight sends only one request.
+    await act(async () => {
+      confirmBtn().click();
+      confirmBtn().click();
+    });
+    expect(submitHandoff).toHaveBeenCalledTimes(1);
+    expect(submitHandoff).toHaveBeenCalledWith("run-1", "agy-1", expect.objectContaining({
+      engine: "claude",
+      accountId: "acc-glm",
+      note: "先跑通单测",
+    }));
+    expect(confirmBtn().disabled).toBe(true);
+
+    // 409 error shows Core's Chinese message, does not close, and keeps selected agent & note.
+    await act(async () => {
+      rejectFirst(new CliApiError("旧会话还在写入，请稍候再试", "conflict", 409, "旧会话还在写入，请稍候再试"));
+      await Promise.resolve();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("旧会话还在写入，请稍候再试");
+    expect(noteInput.value).toBe("先跑通单测");
+    expect(confirmBtn().textContent).toBe("交给 Claude");
+    expect(confirmBtn().disabled).toBe(false);
+  });
+});
+
+describe("legacy Core fallback vs new A2A UI", () => {
+  it("keeps BotCollaborationCard and BotCollaborationPanel unchanged on legacy Core without handoff fields", async () => {
+    const legacy = baseCollab();
+    const store = makeStore();
+    await act(async () => {
+      root.render(createElement(
+        CollaborationContext.Provider,
+        { value: store },
+        createElement(BotCollaborationCard, { item: legacy }),
+      ));
+    });
+    expect(container.querySelector(".collab-relay")).not.toBeNull();
+    expect(container.querySelector(".collab-members-under-relay")).toBeNull();
+    expect(container.textContent).not.toContain("换人接手");
+
+    await act(async () => {
+      root.render(createElement(
+        CollaborationContext.Provider,
+        { value: store },
+        createElement(BotCollaborationPanel, {
+          item: legacy,
+          member: "agy-1",
+          select: vi.fn(),
+          openSession: vi.fn(),
+          close: vi.fn(),
+        }),
+      ));
+    });
+    expect(container.querySelector(".collab-panel-notice")).toBeNull();
+    expect(container.querySelector('[aria-label="更多操作"]')).toBeNull();
+  });
+
+  it("shows inline stop reason, primary handoff button, dimmed handedTo row, and normal worker more menu in BotCollaborationCard", async () => {
+    const dt = new Date(2026, 11, 29, 3, 12, 0, 0).getTime();
+    const item = baseCollab({
+      members: [
+        baseMember({ name: "lead", lead: true, engine: "claude", role: "把关", sessionKey: LEAD_KEY }),
+        baseMember({
+          name: "agy-1",
+          runId: "run-1",
+          status: "stopped",
+          stop: { kind: "quota", text: "额度用完", resetsAt: dt },
+          canHandoff: true,
+        }),
+        baseMember({
+          name: "codex-1",
+          runId: "run-1",
+          engine: "codex",
+          role: "审查",
+          sessionKey: CODEX_KEY,
+          status: "stopped",
+          handedTo: "claude-2",
+          canHandoff: false,
+        }),
+        baseMember({
+          name: "claude-2",
+          runId: "run-1",
+          engine: "claude",
+          role: "审查",
+          sessionKey: CLAUDE_KEY,
+          status: "running",
+          takenFrom: "codex-1",
+          canHandoff: true,
+        }),
+      ],
+      steps: [
+        { id: "s1", member: "lead", engine: "claude", kind: "lead", state: "done", label: "拆方案", startedAt: 1000, endedAt: 2000 },
+        { id: "s2", member: "agy-1", engine: "agy", kind: "work", state: "stopped", label: "额度用完", startedAt: 2000, endedAt: 3000 },
+        { id: "s3", member: "claude-2", engine: "claude", kind: "review", state: "active", label: "Codex → Claude 接手", startedAt: 3000, endedAt: null },
+      ],
+    });
+    const store = makeStore();
+    await act(async () => {
+      root.render(createElement(
+        CollaborationContext.Provider,
+        { value: store },
+        createElement(BotCollaborationCard, { item }),
+      ));
+    });
+
+    expect(container.textContent).toContain("额度用完 · 约 03:12 恢复");
+    expect(container.textContent).toContain("已交给 claude-2");
+    expect(container.textContent).toContain("Codex → Claude 接手");
+    // Only one primary handoff button (for the stopped worker); normal worker uses the more menu.
+    expect(container.querySelectorAll("button.collab-handoff-btn")).toHaveLength(1);
+    expect(container.querySelector('.collab-member[data-handed="1"]')).not.toBeNull();
+
+    const moreBtn = container.querySelector<HTMLButtonElement>("button.collab-member-more")!;
+    expect(moreBtn).not.toBeNull();
+    await act(async () => { moreBtn.click(); });
+    expect(container.querySelector('[role="menuitem"]')?.textContent).toBe("换人接手");
+  });
+
+  it("merges retry into handoff in TeamPanel for new Core and displays stop reason on SessionList worker row", async () => {
+    const dt = new Date(2026, 11, 29, 3, 12, 0, 0).getTime();
+    const run: CliTeamRunView = {
+      id: "run-new",
+      leadKey: LEAD_KEY,
+      title: "新协议协作",
+      status: "active",
+      limit: 5,
+      createdAt: 1000,
+      updatedAt: 2000,
+      workers: [
+        {
+          id: "w-stop",
+          runId: "run-new",
+          name: "agy-1",
+          engine: "agy",
+          sessionKey: AGY_KEY,
+          cwd: "/repo",
+          role: "实现",
+          title: "实现限流",
+          permissions: "full",
+          status: "stopped",
+          phase: "needs_decision",
+          stop: { kind: "quota", text: "额度用完", resetsAt: dt },
+          canHandoff: true,
+          createdAt: 1001,
+          updatedAt: 1002,
+        },
+        {
+          id: "w-handed",
+          runId: "run-new",
+          name: "codex-1",
+          engine: "codex",
+          sessionKey: CODEX_KEY,
+          cwd: "/repo",
+          role: "审查",
+          title: "审查限流",
+          permissions: "readonly",
+          status: "stopped",
+          handedTo: "claude-2",
+          canHandoff: false,
+          createdAt: 1003,
+          updatedAt: 1004,
+        },
+        {
+          id: "w-run",
+          runId: "run-new",
+          name: "claude-2",
+          engine: "claude",
+          sessionKey: CLAUDE_KEY,
+          cwd: "/repo",
+          role: "审查",
+          title: "审查限流（接手）",
+          permissions: "readonly",
+          status: "running",
+          takenFrom: "codex-1",
+          canHandoff: true,
+          createdAt: 1005,
+          updatedAt: 1006,
+        },
+      ],
+    };
+
+    await act(async () => {
+      root.render(createElement(TeamPanel, {
+        runs: [run],
+        selectedKey: LEAD_KEY,
+        onOpenSession: vi.fn(),
+        onPause: vi.fn(async () => {}),
+        onResume: vi.fn(async () => {}),
+        onCancel: vi.fn(async () => {}),
+        onStopWorker: vi.fn(async () => {}),
+        onRetryWorker: vi.fn(async () => {}),
+      }));
+    });
+
+    expect(container.textContent).toContain("额度用完 · 约 03:12 恢复");
+    expect(container.textContent).toContain("已交给 claude-2");
+    expect(container.textContent).toContain("接手中");
+    expect(container.textContent).toContain("接手自 codex-1");
+    expect(container.textContent).not.toContain("换引擎重试");
+    expect(container.querySelectorAll("button.na-team-handoff-btn")).toHaveLength(1);
+    expect(container.querySelector('.na-team-worker-item[data-handed="1"]')).not.toBeNull();
+
+    // Sidebar worker row shows stop reason directly instead of generic "失败".
+    const leadSession = session({ deviceId: "d1", key: LEAD_KEY, nativeId: "lead-1", title: "主会话", lastActivityAt: Date.now() });
+    const stoppedWorkerSession = session({ deviceId: "d1", key: AGY_KEY, engine: "agy", nativeId: "agy-1", title: "实现限流", state: "idle", lastActivityAt: Date.now() });
+    localStorage.setItem("nexagent.timeSort", "0");
+    await act(async () => {
+      root.render(createElement(SessionList, {
+        groups: groupSessions([device({ id: "d1" })], [leadSession, stoppedWorkerSession], true),
+        selectedKey: null,
+        teams: indexTeams([run]),
+        onSelect: vi.fn(),
+        onNew: vi.fn(),
+        reloadSessions: async () => {},
+      }));
+    });
+    // Expand lead's child sessions so the worker row is rendered.
+    const toggleBtn = container.querySelector<HTMLButtonElement>("button.na-child-count");
+    if (toggleBtn) {
+      await act(async () => { toggleBtn.click(); });
+    }
+    const workerRow = container.querySelector(`[data-session-key="${AGY_KEY}"]`);
+    expect(workerRow?.textContent).toContain("额度用完 · 约 03:12 恢复");
+    expect(workerRow?.textContent).not.toContain("失败");
+  });
+});

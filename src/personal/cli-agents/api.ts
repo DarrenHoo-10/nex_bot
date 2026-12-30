@@ -71,9 +71,13 @@ import { agentWorkspaceScope, localCacheScope, rememberSentPreview } from "../lo
 import { CLI_OSS_UPLOAD_THRESHOLD, CLI_OSS_PREFIX_BYTES, isCliOssObject } from "../../../shared/cli-oss";
 import { CLI_VIDEO_MAX_BYTES, cliImageId, isVideoFileName } from "../../../shared/cli-images";
 import {
+  parseTeamHandoffPreview,
   parseTeamRun,
   parseTeamRuns,
   parseTeamSettings,
+  type CliTeamHandoffPreview,
+  type CliTeamHandoffRequest,
+  type CliTeamHandoffResult,
   type CliTeamRetryOptions,
   type CliTeamRunView,
   type CliTeamSettings,
@@ -1147,6 +1151,41 @@ export async function retryTeamWorker(runId: string, workerName: string, options
     { requestId: crypto.randomUUID(), ...Object.fromEntries(Object.entries(options).filter(([, value]) => value)) },
   );
   return parseTeamRun(data.run);
+}
+
+export async function fetchWorkerHandoff(runId: string, workerName: string, signal?: AbortSignal): Promise<CliTeamHandoffPreview> {
+  const data = await call<unknown>(
+    `/teams/${encodeURIComponent(runId)}/workers/${encodeURIComponent(workerName)}/handoff`,
+    undefined,
+    "GET",
+    signal,
+  );
+  const parsed = parseTeamHandoffPreview(data);
+  if (!parsed) throw new CliApiError("交接信息格式不对");
+  return parsed;
+}
+
+export async function handoffTeamWorker(
+  runId: string,
+  workerName: string,
+  payload: CliTeamHandoffRequest,
+): Promise<CliTeamHandoffResult> {
+  const body: CliTeamHandoffRequest = {
+    requestId: payload.requestId,
+    engine: payload.engine,
+    ...(payload.accountId ? { accountId: payload.accountId } : {}),
+    ...(payload.model ? { model: payload.model } : {}),
+    ...(payload.effort ? { effort: payload.effort } : {}),
+    ...(payload.note?.trim() ? { note: payload.note.trim() } : {}),
+  };
+  const data = await call<{ worker?: unknown }>(
+    `/teams/${encodeURIComponent(runId)}/workers/${encodeURIComponent(workerName)}/handoff`,
+    body,
+  );
+  if (typeof data.worker !== "string" || !data.worker.trim()) {
+    throw new CliApiError("换人接手结果格式不对");
+  }
+  return { worker: data.worker.trim() };
 }
 
 export async function fetchTeamSettings(): Promise<CliTeamSettings> {
