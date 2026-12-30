@@ -1534,4 +1534,110 @@ mod shared_pg {
         })
         .await;
     }
+
+    #[tokio::test]
+    async fn graceful_release_allows_immediate_takeover_without_reviving_old_boot() {
+        isolated(|db| async move {
+            let ctx = workspace(db.wid, 1).0;
+            let first = db.store().await;
+            let fence1 = ctx.claim(&first, &call()).await.expect("first claim");
+            db.seed(&first, &ctx, &fence1, HEAD).await;
+
+            // A second boot hitting P7001 occupied via try_activate stays unrevoked.
+            let second = db.fresh_store().await;
+            assert_eq!(
+                second.try_activate().await,
+                Err(core_store::postgres::ActivationError::Occupied)
+            );
+            assert!(
+                !second.revoked().is_cancelled(),
+                "occupied try_activate must leave permit unrevoked for retry"
+            );
+
+            // Shadow role must never be allowed to execute control.release.
+            let mut shadow_tx = db.shadow.begin().await.expect("shadow tx");
+            sqlx::query("SELECT set_config('app.wid',$1,true)")
+                .bind(db.wid.to_string())
+                .execute(&mut *shadow_tx)
+                .await
+                .expect("shadow wid");
+            let shadow_err = sqlx::query("SELECT control.release($1,1,$2,$3)")
+                .bind(db.cut)
+                .bind(fence1.owner_boot())
+                .bind(fence1.epoch() as i64)
+                .execute(&mut *shadow_tx)
+                .await
+                .expect_err("shadow cannot call control.release");
+            assert_eq!(
+                shadow_err
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .as_deref(),
+                Some("42501")
+            );
+            shadow_tx.rollback().await.expect("rollback shadow");
+
+            // Releasing with a mismatched boot or epoch is a no-op returning false.
+            let mut wrong_tx = db.runtime.begin().await.expect("runtime tx");
+            sqlx::query("SELECT set_config('app.wid',$1,true)")
+                .bind(db.wid.to_string())
+                .execute(&mut *wrong_tx)
+                .await
+                .expect("runtime wid");
+            let mismatched: bool = sqlx::query_scalar("SELECT control.release($1,1,$2,$3)")
+                .bind(db.cut)
+                .bind(Uuid::new_v4())
+                .bind(fence1.epoch() as i64)
+                .fetch_one(&mut *wrong_tx)
+                .await
+                .expect("mismatched release");
+            assert!(!mismatched);
+            wrong_tx.rollback().await.expect("rollback mismatch");
+
+            // First boot gracefully releases its lease; second boot takes over immediately.
+            assert_eq!(first.release().await.expect("first release"), true);
+            assert!(first.revoked().is_cancelled());
+            // Second release call is idempotent.
+            assert_eq!(first.release().await.expect("repeat release"), false);
+            // Lease row is gone, while owner_boot fencing still rejects old boot reclaim.
+            let active_rows: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM control.lease WHERE wid=$1")
+                    .bind(db.wid)
+                    .fetch_one(&db.admin)
+                    .await
+                    .expect("lease count");
+            assert_eq!(active_rows, 0);
+            let mut reclaim_tx = db.runtime.begin().await.expect("reclaim tx");
+            sqlx::query("SELECT set_config('app.wid',$1,true)")
+                .bind(db.wid.to_string())
+                .execute(&mut *reclaim_tx)
+                .await
+                .expect("reclaim wid");
+            let reclaim_err = sqlx::query("SELECT control.claim($1,1,$2)")
+                .bind(db.cut)
+                .bind(fence1.owner_boot())
+                .execute(&mut *reclaim_tx)
+                .await
+                .expect_err("released boot must never reclaim");
+            assert_eq!(
+                reclaim_err.as_database_error().map(|e| e.message()),
+                Some("expired")
+            );
+            reclaim_tx.rollback().await.expect("rollback reclaim");
+
+            // Same PgStore instance from the earlier occupied attempt activates immediately now.
+            second.try_activate().await.expect("immediate takeover");
+            let fence2 = ctx.claim(&second, &call()).await.expect("second fence");
+            assert_ne!(fence2.owner_boot(), fence1.owner_boot());
+            assert!(fence2.epoch() > fence1.epoch());
+
+            // First boot's stale release cannot affect second boot's active lease.
+            assert_eq!(first.release().await.expect("stale release noop"), false);
+            second
+                .renew(&ctx, &fence2)
+                .await
+                .expect("second lease still healthy");
+        })
+        .await;
+    }
 }
