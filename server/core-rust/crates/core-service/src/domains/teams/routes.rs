@@ -73,7 +73,7 @@ pub const ROUTES: &[Route] = &[
     Route::new(
         "/api/cli-agents/teams/{run}/workers/{name}/handoff",
         Timeout::Normal,
-        || post(control),
+        || get(handoff_brief).post(control),
     ),
     Route::new("/api/bots/collaborations", Timeout::Normal, || get(panel)),
     Route::new("/api/bots/collaborations/decide", Timeout::Normal, || {
@@ -162,6 +162,20 @@ async fn control(
         .await?;
     tx.commit().await?;
     Ok(ok(body))
+}
+async fn handoff_brief(
+    State(state): State<AppState>,
+    Required(ctx): Required<WorkspaceContext>,
+    path: MatchedPath,
+    LegacyPath(params): LegacyPath<HashMap<String, String>>,
+) -> Result<Response, ApiError> {
+    let mut tx = state.store()?.read(&ctx).await?;
+    authorize(&state, &ctx, path.as_str(), &mut tx).await?;
+    let run = params.get("run").ok_or(CoreError::NotFound)?;
+    let name = params.get("name").ok_or(CoreError::NotFound)?;
+    let cipher = state.service::<WorkspaceCipher>()?;
+    let facts = state.service::<Teams>()?.0.snapshot(&ctx)?;
+    Ok(ok(tx.team_handoff_brief(&cipher, &facts, run, name).await?))
 }
 async fn bot(
     State(state): State<AppState>,

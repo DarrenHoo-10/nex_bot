@@ -246,12 +246,17 @@ impl PgWrite {
         let cmd = call.command.as_str();
         let req = call.request().unwrap_or_else(|| call.call_id.clone());
         let track = mutating(cmd);
+        let mut resume_pending_handoff = false;
         if track && req.is_empty() {
             return Ok(unknown(&req));
         }
         if track {
             let cache = self.team_cache(&key, cmd, &req).await?;
             if !cache.is_null() {
+                let cached_result = parse(&cache, "result_json");
+                if cmd == "handoff" && cached_result["data"]["pending"] == true {
+                    resume_pending_handoff = true;
+                } else {
                 if matches!(s(&cache, "status"), "unknown" | "in_progress")
                     && let Some(res) = self.team_evidence(cipher, &key, cmd, &req).await?
                 {
@@ -266,6 +271,7 @@ impl PgWrite {
                     return Ok(res);
                 }
                 return Ok(stored(&cache, &req));
+                }
             }
         }
         self.team_revive_self(call, facts).await?;
@@ -275,14 +281,18 @@ impl PgWrite {
         };
         let now = self.team_time().await?;
         if track {
-            exec!(
-                self,
-                "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'in_progress',$4,$4)",
-                &key,
-                cmd,
-                &req,
-                now
-            );
+            if resume_pending_handoff {
+                exec!(self,"UPDATE app.cli_team_call_receipts SET status='in_progress',updated_at=$4 WHERE wid=app.current_wid() AND caller_key=$1 AND command=$2 AND request_id=$3",&key,cmd,&req,now);
+            } else {
+                exec!(
+                    self,
+                    "INSERT INTO app.cli_team_call_receipts(wid,caller_key,command,request_id,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,'in_progress',$4,$4)",
+                    &key,
+                    cmd,
+                    &req,
+                    now
+                );
+            }
         }
         let c = Command {
             call,
@@ -326,6 +336,7 @@ impl PgWrite {
                 "send" | "reply" => self.team_lead_message(&c).await?,
                 "report" => self.team_report(&c).await?,
                 "start" => self.team_start(&c).await?,
+                "handoff" => self.team_worker_handoff(c.cipher, c.facts, &c.run, &field(c.args(), &["worker", "target"], 64), c.args(), now).await?,
                 "wake" => self.team_devices(&c).await?,
                 _ => fail(format!("未知命令：{cmd}。运行 `nex guide` 查看完整用法。")),
             }

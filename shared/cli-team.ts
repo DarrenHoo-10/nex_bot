@@ -16,7 +16,7 @@ export type CliTeamStopKind = "quota" | "auth" | "network" | "crashed" | "no_rep
 
 export interface CliTeamStopReason {
   kind: CliTeamStopKind;
-  /** Redacted, user-facing Chinese text. */
+  /** Redacted, user-facing Chinese text, at most 120 UTF-16 code units. */
   text: string;
   resetsAt?: number;
 }
@@ -30,6 +30,11 @@ function teamResetTime(raw: string, now: number): number | undefined {
   if (relative && (relative[1] || relative[2] || relative[3])) {
     const ms = (Number(relative[1] ?? 0) * 3600 + Number(relative[2] ?? 0) * 60 + Number(relative[3] ?? 0)) * 1000;
     if (ms > 0 && ms <= 7 * 24 * 3600 * 1000) return now + ms;
+  }
+  const iso = /(?:resets?|reset|恢复|重置)[^\d]*(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i.exec(raw);
+  if (iso) {
+    const parsed = Date.parse(iso[1]!);
+    if (Number.isFinite(parsed)) return parsed;
   }
   const absolute = /(?:resets?|恢复|重置)[^\d]*(\d{1,2}):(\d{2})(?::(\d{2}))?/i.exec(raw);
   if (!absolute) return undefined;
@@ -48,9 +53,20 @@ export function cliTeamStopReason(raw: unknown, now = Date.now(), crashed = fals
     return { kind: "quota", text: TEAM_STOP_TEXT.quota, ...(resetsAt ? { resetsAt } : {}) };
   }
   if (reason?.includes("密钥") || reason?.includes("权限") || /authentication|api key|unauthori[sz]ed|forbidden|登录失效|密钥|权限/i.test(text)) return { kind: "auth", text: TEAM_STOP_TEXT.auth };
-  if (reason?.includes("连接") || reason?.includes("超时") || reason?.includes("限流") || /connection|network|timed out|timeout|rate.?limit|ECONN/i.test(text)) return { kind: "network", text: TEAM_STOP_TEXT.network };
+  if (reason?.includes("连接") || reason?.includes("超时") || /connection|network|timed out|timeout|ECONN/i.test(text)) return { kind: "network", text: TEAM_STOP_TEXT.network };
   if (crashed || (text && reason !== null)) return { kind: "crashed", text: TEAM_STOP_TEXT.crashed };
   return undefined;
+}
+
+function validStopText(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 120 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+}
+
+function parseStopReason(value: unknown): CliTeamStopReason | undefined {
+  const row = asRecord(value);
+  if (!row || !["quota", "auth", "network", "crashed", "no_report"].includes(String(row.kind)) || !validStopText(row.text)) return undefined;
+  if (row.resetsAt !== undefined && (typeof row.resetsAt !== "number" || !Number.isSafeInteger(row.resetsAt) || row.resetsAt <= 0)) return undefined;
+  return { kind: row.kind as CliTeamStopKind, text: row.text, ...(typeof row.resetsAt === "number" ? { resetsAt: row.resetsAt } : {}) };
 }
 
 export function formatCliTeamStopReason(reason: CliTeamStopReason): string {
@@ -1715,6 +1731,10 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
   const context = parseContext(row.context);
   const stats = parseWorkerStats(row.stats);
   const pendingRequest = parsePendingRequest(row.pendingRequest);
+  const stop = parseStopReason(row.stop);
+  const workerName = (candidate: unknown): string | undefined =>
+    typeof candidate === "string" && candidate.length > 0 && candidate.length <= 64 && candidate.trim() === candidate && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(candidate)
+      ? candidate : undefined;
   return {
     ...teamReviewView(row),
     id: row.id.slice(0, 128),
@@ -1738,6 +1758,10 @@ export function parseTeamWorker(value: unknown): CliTeamWorkerView | null {
     ...(typeof row.unreadCount === "number" && Number.isFinite(row.unreadCount) && row.unreadCount >= 0 ? { unreadCount: Math.round(row.unreadCount) } : {}),
     ...(context ? { context } : {}),
     ...(stats ? { stats } : {}),
+    ...(stop ? { stop } : {}),
+    ...(workerName(row.handedTo) ? { handedTo: workerName(row.handedTo) } : {}),
+    ...(workerName(row.takenFrom) ? { takenFrom: workerName(row.takenFrom) } : {}),
+    ...(typeof row.canHandoff === "boolean" ? { canHandoff: row.canHandoff } : {}),
     createdAt: typeof row.createdAt === "number" && Number.isFinite(row.createdAt) ? row.createdAt : 0,
     updatedAt: typeof row.updatedAt === "number" && Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
   };

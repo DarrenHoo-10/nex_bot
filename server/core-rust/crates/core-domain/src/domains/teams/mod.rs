@@ -100,6 +100,7 @@ pub fn mutating(command: &str) -> bool {
             | "report"
             | "escalate"
             | "note"
+            | "handoff"
             | "wake"
             | "pull-ack"
     )
@@ -117,7 +118,7 @@ pub fn deny(command: &str, worker: bool, native: bool) -> Option<String> {
             }
             (true, "decide") => "仅主会话可以裁决审查",
             (true, "done") => "工人不能结束协作；完成任务后请运行 `nex report`",
-            (true, "reply" | "approve" | "read" | "stop" | "wake") => {
+            (true, "reply" | "approve" | "read" | "stop" | "wake" | "handoff") => {
                 return Some(format!("仅主会话可以使用 `nex {command}`"));
             }
             (false, "task") => "当前会话不是协作工人，主会话请使用 `nex status` 或 `nex inbox`",
@@ -169,6 +170,8 @@ mod tests {
         assert!(valid_effort("zcode", "ultra"));
         assert!(!valid_effort("pi", "ultra"));
         assert!(!valid_effort("claude", "minimal"));
+        assert!(mutating("handoff"));
+        assert_eq!(deny("handoff", true, false), Some("仅主会话可以使用 `nex handoff`".into()));
     }
 }
 

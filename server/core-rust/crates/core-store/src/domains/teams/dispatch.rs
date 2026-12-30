@@ -214,7 +214,7 @@ impl PgWrite {
         let name:String=sqlx::query_scalar("SELECT $2::text||'-'||n FROM generate_series(1,100000) n WHERE NOT EXISTS(SELECT FROM app.cli_team_workers w WHERE w.wid=app.current_wid() AND w.run_id=$1 AND w.name=$2||'-'||n) LIMIT 1").bind(run).bind(engine).fetch_one(self.connection()).await.map_err(db_error)?;
         exec!(
             self,
-            "INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,cwd,role,title,permissions,model,effort,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,'full',$9,$10,'starting',$11,$11)",
+            "INSERT INTO app.cli_team_workers(wid,id,run_id,name,engine,device_id,cwd,role,title,permissions,model,effort,status,created_at,updated_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'starting',$12,$12)",
             &worker,
             run,
             &name,
@@ -223,6 +223,7 @@ impl PgWrite {
             s(spec, "cwd"),
             spec["role"].as_str(),
             title,
+            match s(spec, "permissions") { "readonly" | "ask" | "plan" | "auto" | "default" => s(spec, "permissions"), _ => "full" },
             spec["model"].as_str(),
             spec["effort"].as_str(),
             now
@@ -432,8 +433,9 @@ impl PgWrite {
         } else {
             c.run_id().to_owned()
         };
+        let permissions = match s(a, "permissions") { "readonly" | "ask" | "plan" | "auto" | "default" => s(a, "permissions"), _ => "full" };
         let spec = compact(
-            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":"full","model":model,"effort":a["effort"],"role":a["role"],"accountId":account,"callRequestId":c.request,"goal":a["goal"],"brief":a["brief"]}),
+            json!({"engine":engine,"deviceId":device,"cwd":cwd,"inTarget":mode,"permissions":permissions,"model":model,"effort":a["effort"],"role":a["role"],"accountId":account,"callRequestId":c.request,"goal":a["goal"],"brief":a["brief"]}),
         );
         let (worker, name) = self.team_reserve_worker(&run, &spec, &title, c.now).await?;
         let task = c.retry.clone().unwrap_or_else(id);
@@ -587,7 +589,7 @@ impl PgWrite {
             json!({"runId":record["run_id"],"taskId":task,"dispatchId":op["data"]["dispatchId"],"workerName":record["name"],"role":record["role"],"title":record["title"],"leadRef":lead_ref}),
         );
         op["args"] = compact(
-            json!({"engine":spec["engine"],"cwd":spec["cwd"],"permissions":"full","team":meta,"worktree":spec["worktree"],"model":spec["model"],"effort":spec["effort"],"accountId":spec["accountId"]}),
+            json!({"engine":spec["engine"],"cwd":spec["cwd"],"permissions":spec["permissions"],"team":meta,"worktree":spec["worktree"],"model":spec["model"],"effort":spec["effort"],"accountId":spec["accountId"]}),
         );
         exec!(
             self,

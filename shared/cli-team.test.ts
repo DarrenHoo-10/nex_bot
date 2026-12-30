@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { DEFAULT_TEAM_SETTINGS, cliTeamStopReason, isCliTeamCommand, parsePureNexCommand, parseTeamSettings } from "./cli-team.ts";
+import { DEFAULT_TEAM_SETTINGS, cliTeamStopReason, isCliTeamCommand, parsePureNexCommand, parseTeamSettings, parseTeamWorker } from "./cli-team.ts";
 import { isCliAccountEngine } from "./cli-accounts.ts";
 
 it("enables Pi dispatch without enabling multi-account management", () => {
@@ -28,4 +28,19 @@ it("redacts team stop reasons and parses provider reset windows", () => {
 it("accepts the handoff command in the pure nex contract", () => {
   expect(isCliTeamCommand("handoff")).toBe(true);
   expect(parsePureNexCommand("nex handoff agy-1 --to codex --note 接着处理")).toMatchObject({ subcommand: "handoff" });
+});
+
+it("keeps only bounded stop and handoff fields from worker payloads", () => {
+  const worker = parseTeamWorker({
+    id: "worker-id", runId: "run-id", name: "codex-1", engine: "codex", status: "failed",
+    cwd: "/tmp", title: "实现", permissions: "default", createdAt: 1, updatedAt: 2,
+    stop: { kind: "quota", text: "额度用完", resetsAt: 1_800_000_000_000 },
+    handedTo: "claude-1", takenFrom: "pi-1", canHandoff: true,
+  });
+  expect(worker).toMatchObject({ stop: { kind: "quota", text: "额度用完" }, handedTo: "claude-1", takenFrom: "pi-1", canHandoff: true });
+  expect(parseTeamWorker({
+    id: "worker-id", runId: "run-id", name: "codex-1", engine: "codex", status: "failed",
+    cwd: "/tmp", title: "实现", permissions: "default", createdAt: 1, updatedAt: 2,
+    stop: { kind: "quota", text: "\u0000".repeat(120) },
+  })?.stop).toBeUndefined();
 });

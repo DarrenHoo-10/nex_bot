@@ -16,6 +16,7 @@ pub const FEATURES: &[&str] = &[
     "gitBranch",
     "sessionManage",
     "team",
+    "teamHandoff",
     "files",
     "probe",
     "conversation",

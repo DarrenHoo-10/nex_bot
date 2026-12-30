@@ -405,6 +405,88 @@ async fn review_replacement_waits_for_sync_and_rebinds_dependencies_before_cance
 }
 
 #[tokio::test]
+async fn handoff_waits_for_stop_then_rebinds_gate_round_and_after_links() {
+    async fn scenario(db: Database) {
+        let ctx = context(db.wid).await;
+        let store = db.store().await;
+        let fence = ctx.claim(&store, &call()).await.unwrap();
+        db.seed(&store, &ctx, &fence, HEAD).await;
+        let cipher = WorkspaceCipher::from_workspace_key(&[6; 32]).unwrap();
+        let mut tx = store.write(&ctx, &fence).await.unwrap();
+        let mut facts = facts();
+        facts.devices[0]["engines"] = json!(["pi", "codex"]);
+        let mut opening = start("handoff-review");
+        opening.args["review"] = "pi".into();
+        let first = tx.team_call(&opening, &facts, &cipher).await.unwrap();
+        let run = s(&first["data"], "runId");
+        let old = tx.team_worker(run, "pi-1").await.unwrap();
+        let mut waiting = start("handoff-after");
+        waiting.args["after"] = json!(["pi-1"]);
+        waiting.args["in"] = "pi-1".into();
+        tx.team_call(&waiting, &facts, &cipher).await.unwrap();
+        sqlx::query("UPDATE app.cli_team_workers SET status='active',session_key='dev:pi:'||name WHERE run_id=$1")
+            .bind(run)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE app.cli_team_reviews SET phase='reviewing',action='review' WHERE run_id=$1")
+            .bind(run)
+            .execute(tx.connection())
+            .await
+            .unwrap();
+        let input = json!({"requestId":"handoff-1","worker":"pi-1","engine":"codex","note":"继续当前审查"});
+        let handoff = TeamCall {
+            kind: "cli.team.call".into(),
+            call_id: "handoff-1".into(),
+            request_id: Some("handoff-1".into()),
+            r#ref: Some("pi:lead".into()),
+            native: false,
+            command: "handoff".into(),
+            args: input.clone(),
+        };
+        facts.sessions.insert("dev:pi:pi-1".into(), json!({"state":"running","online":true,"synced":true}));
+        let pending = tx.team_call(&handoff, &facts, &cipher).await.unwrap();
+        assert_eq!(pending["data"]["pending"], true);
+        assert!(tx.team_worker(run, "codex-1").await.unwrap().is_null());
+
+        facts.sessions.get_mut("dev:pi:pi-1").unwrap()["state"] = "stopped".into();
+        assert!(!tx.team_worker(run, "pi-1").await.unwrap().is_null());
+        let old_task = tx.team_task(s(&old, "id")).await.unwrap();
+        assert!(!old_task.is_null());
+        let old_rounds = old_task["rounds"].as_i64().unwrap_or(1);
+        let handed = tx.team_call(&handoff, &facts, &cipher).await.unwrap();
+        assert_eq!(handed["data"]["worker"], "codex-1");
+        let new = tx.team_worker(run, "codex-1").await.unwrap();
+        let gate = tx.team_gate(s(&new, "id")).await.unwrap();
+        assert_eq!(gate["implementer"], new["id"]);
+        assert_eq!(gate["phase"], "reviewing");
+        let new_task = tx.team_task(s(&new, "id")).await.unwrap();
+        assert_eq!(new_task["rounds"].as_i64().unwrap_or(1), old_rounds);
+        let dependent = tx.team_worker(run, "pi-3").await.unwrap();
+        let dependent_task = tx.team_task(s(&dependent, "id")).await.unwrap();
+        assert_eq!(parse(&dependent_task, "after_json"), json!(["codex-1"]));
+        assert_eq!(parse(&dependent_task, "launch_json")["inTarget"], "codex-1");
+        assert_eq!(parse(&dependent_task, "launch_json")["deviceId"], "dev");
+        assert_eq!(parse(&dependent_task, "launch_json")["cwd"], "/src");
+        assert_eq!(s(&old, "run_id"), run);
+        let old_status: String = sqlx::query_scalar("SELECT status FROM app.cli_team_workers WHERE id=$1")
+            .bind(s(&old, "id"))
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(old_status, "stopped");
+        let assignment_count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.cli_team_dispatches WHERE worker_id=$1")
+            .bind(s(&new, "id"))
+            .fetch_one(tx.connection())
+            .await
+            .unwrap();
+        assert_eq!(assignment_count, 1);
+        tx.commit().await.unwrap();
+    }
+    isolated(scenario).await;
+}
+
+#[tokio::test]
 async fn baseline_refreshes_pending_card_and_weak_accept_requires_a_second_check() {
     async fn scenario(db: Database) {
         let ctx = context(db.wid).await;

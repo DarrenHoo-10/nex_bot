@@ -714,8 +714,8 @@ NexBot 不内置任何流程。下面这些是主控按用户的话组合出来�
 - `GET /api/cli-agents/teams?lead=<key>`
 - `POST /api/cli-agents/teams/<id>/pause`、`/resume`、`/cancel`
 - `POST /api/cli-agents/teams/<id>/workers/<name>/stop`
-- `GET /api/cli-agents/teams/<id>/workers/<name>/handoff` returns a redacted handoff brief and replacement suggestions.
-- `POST /api/cli-agents/teams/<id>/workers/<name>/handoff` stops the old writer before starting the replacement in the same directory. It preserves the task, review gate, round, assignment history, and rejects duplicate `requestId` values.
+- Rust/PostgreSQL Core provides `GET /api/cli-agents/teams/<id>/workers/<name>/handoff` with a redacted handoff brief and replacement suggestions.
+- Rust/PostgreSQL Core provides `POST /api/cli-agents/teams/<id>/workers/<name>/handoff`. It confirms that the old writer has stopped before starting the replacement in the same directory. It preserves the task, review gate, round, assignment history, and rejects duplicate `requestId` values. The retired SQLite Core keeps schema 143 and reports that `nex handoff` requires a newer Core.
 - Worker views expose `stop`, `handedTo`, `takenFrom`, and `canHandoff`. Quota and authentication stops skip the report nudge. A review gate enters `needs_decision` so the lead can continue it.
 - `nex handoff <worker> --to <claude|codex|agy|pi>` and MCP `nex_handoff` use the same Core operation. The handoff brief is deterministic and contains the original task, lead note, unresolved findings, last progress note, and a device git file list without file contents.
 - `GET /api/cli-agents/team-settings`、`PUT /api/cli-agents/team-settings`

@@ -53,6 +53,36 @@ impl PgRead {
         let waiting = cards::waiting(facts, &dispatches);
         Ok(json!({"at":now,"dispatches":dispatches,"runs":runs,"waiting":waiting}))
     }
+
+    pub async fn team_handoff_brief(&mut self, cipher: &WorkspaceCipher, facts: &Snapshot, run: &str, name: &str) -> Result<V> {
+        let r = one!(self, "SELECT to_jsonb(r) FROM app.cli_team_runs r WHERE wid=app.current_wid() AND id=$1", run);
+        if r.is_null() { return Err(CoreError::NotFound); }
+        let w = self.team_worker(run, name).await?;
+        if w.is_null() { return Err(CoreError::NotFound); }
+        if !w["review_replaced_by"].is_null() { return Err(conflict("这个工人已经换人接手")); }
+        let task = self.team_task(s(&w, "id")).await?;
+        if task.is_null() { return Err(CoreError::NotFound); }
+        let gate = self.team_gate(s(&w, "id")).await?;
+        let result = if gate.is_null() { V::Null } else {
+            let reviewer = one!(self, "SELECT to_jsonb(w) FROM app.cli_team_workers w WHERE wid=app.current_wid() AND id=$1", s(&gate, "reviewer"));
+            let reviewer_task = one!(self, "SELECT to_jsonb(t) FROM app.cli_team_tasks t WHERE wid=app.current_wid() AND worker_id=$1 ORDER BY legacy_seq DESC LIMIT 1", s(&reviewer, "id"));
+            reviewer_task["result"].as_str().map(|enc| cipher.decrypt_json(enc)).transpose()?.unwrap_or_default()
+        };
+        let files = w["git_changes_json"].clone();
+        let file_count = files["files"].as_i64().unwrap_or(0);
+        let body = format!("[NexAgent] 这是同一任务的接手会话。请沿用原目录、任务和审查关卡，不要从头另派任务。\n\n## 原任务全文\n{}\n{}{}\n## 未提交文件清单（{} 个）\n（设备未返回文件路径清单，请先查看当前目录）\n请先运行 nex task 确认当前指派，完成后按当前审查轮次汇报。",
+            cipher.decrypt(s(&task, "spec"))?.to_string(),
+            if !result.is_null() { format!("\n## 未解决的审查意见\n{}\n", s(&result, "brief")) } else { String::new() },
+            if !s(&w, "progress_note").is_empty() { format!("\n## 旧工人最后进展\n{}\n", cipher.decrypt(s(&w, "progress_note"))?.to_string()) } else { String::new() },
+            file_count);
+        let device = facts.devices.iter().find(|d| s(d, "id") == s(&w, "device_id"));
+        let mut suggestions = vec![];
+        for engine in ENGINES {
+            if engine == s(&w, "engine") || !device.is_some_and(|d| strings(&d["engines"], 10).iter().any(|e| e == engine)) { continue; }
+            suggestions.push(json!({"engine":engine}));
+        }
+        Ok(json!({"brief":body,"files":file_count,"suggestions":suggestions}))
+    }
 }
 pub(super) fn valid_key(key: &str) -> bool {
     let mut parts = key.splitn(3, ':');
@@ -254,7 +284,7 @@ impl PgWrite {
         Ok(())
     }
 
-    pub(super) async fn team_handoff(
+    pub(super) async fn team_worker_handoff(
         &mut self,
         cipher: &WorkspaceCipher,
         facts: &Snapshot,
@@ -278,19 +308,29 @@ impl PgWrite {
         if old.is_null() { return Err(CoreError::NotFound); }
         if !old["review_replaced_by"].is_null() { return Err(conflict("这个工人已经换人接手")); }
         let key = s(&old, "session_key");
-        if facts.sessions.get(key).is_some_and(|session| session["state"] == "running") {
-            return Err(conflict("旧会话还在写入，请停止后再换人接手"));
+        if let Some(session) = facts.sessions.get(key) {
+            if session["state"] != "stopped" {
+                if session["state"] == "idle" && session["online"] == true && session["synced"] == true {
+                    self.team_stage(cipher,json!({"op":"stop","id":format!("handoff-stop:{req}"),"sessionKey":key}),now).await?;
+                }
+                return Ok(success("已请求停止旧会话，确认停止后请重试 nex handoff", json!({"pending":true,"requestId":req})));
+            }
+        } else if !matches!(s(&old, "status"), "failed" | "stopped") {
+            return Ok(success("旧会话状态未知，未启动新会话。确认停止后请重试 nex handoff", json!({"pending":true,"requestId":req})));
         }
         let task = self.team_task(s(&old, "id")).await?;
         if task.is_null() { return Err(CoreError::NotFound); }
+        if exec!(self,"UPDATE app.cli_team_workers SET handoff_request_id=$2 WHERE wid=app.current_wid() AND id=$1 AND handoff_request_id IS NULL",s(&old,"id"),req) != 1 {
+            return Err(conflict("这个工人的交接正在进行，请稍后查看状态"));
+        }
         let original = cipher.decrypt(s(&task, "spec"))?.to_string();
         let note = field(input, &["note"], 4000);
         let body = format!("[NexAgent] 这是同一任务的接手会话。请沿用原目录、任务和审查关卡。\n\n## 原任务全文\n{original}\n{}\n请先运行 nex task 确认当前指派，完成后按当前审查轮次汇报。", if note.is_empty() { String::new() } else { format!("\n## 主控补充\n{note}") });
         let call = TeamCall { kind:"cli.team.call".into(), call_id:req.into(), request_id:Some(req.into()), r#ref:None, command:"start".into(), args:compact(json!({"engine":engine,"title":s(&old,"title"),"body":body,"role":s(&old,"role"),"permissions":s(&old,"permissions"),"cwd":s(&old,"cwd"),"in":"here","device":s(&old,"device_id"),"model":input.get("model"),"effort":input.get("effort"),"account":input.get("accountId")})), native:false };
         let c = Command { call:&call, key:s(r,"lead_key").into(), device:s(r,"device_id").into(), request:req.into(), worker:V::Null, run:r.clone(), now, cipher, facts, retry:Some(format!("handoff_{}", hash(req))) };
         let started = self.team_start(&c).await?;
-        if started["ok"] != true { return Err(conflict(s(&started,"error"))); }
         let new_name = s(&started["data"], "worker").to_owned();
+        if new_name.is_empty() { return Err(invalid(s(&started,"error"))); }
         let new = self.team_worker(run, &new_name).await?;
         if new.is_null() { return Err(conflict("新会话已启动但 Core 未收到工人记录")); }
         let old_id = s(&old,"id");
@@ -299,14 +339,21 @@ impl PgWrite {
         exec!(self,"UPDATE app.cli_team_workers SET status='stopped',review_replaced_by=$3,updated_at=$2 WHERE wid=app.current_wid() AND id=$1",old_id,now,new_id);
         exec!(self,"UPDATE app.cli_team_dispatches SET status='stopped',updated_at=$2,settled_at=coalesce(settled_at,$2) WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('starting','running','unknown')",old_id,now);
         exec!(self,"UPDATE app.cli_team_tasks SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('waiting','ready','running')",old_id,now);
+        exec!(self,"UPDATE app.cli_team_tasks SET rounds=$2,after_json=$3,updated_at=$4 WHERE wid=app.current_wid() AND worker_id=$1",new_id,task["rounds"].as_i64().unwrap_or(1),task["after_json"].clone(),now);
         if !gate.is_null() {
             let field = if s(&gate,"implementer") == old_id { "implementer" } else { "reviewer" };
-            exec!(self,&format!("UPDATE app.cli_team_reviews SET {field}=$2,updated_at=$3 WHERE wid=app.current_wid() AND run_id=$1"),run,new_id,now);
+            let phase = if matches!(s(&gate,"phase"), "needs_decision" | "failed") { if field == "reviewer" { "reviewing" } else if task["rounds"].as_i64().unwrap_or(1) > 1 { "fixing" } else { "implementing" } } else { s(&gate,"phase") };
+            let action = if phase == "fixing" { "fix" } else if phase == "reviewing" { "review" } else { "baseline" };
+            exec!(self,&format!("UPDATE app.cli_team_reviews SET {field}=$2,phase=$3,action=$4,pending_phase=NULL,decision_id=NULL,decision_kind=NULL,decision_reason=NULL,decision_version_json=NULL,updated_at=$5 WHERE wid=app.current_wid() AND run_id=$1 AND {field}=$6"),run,new_id,phase,action,now,old_id);
+        }
+        for downstream in rows!(self,"SELECT to_jsonb(t) FROM app.cli_team_tasks t WHERE wid=app.current_wid() AND run_id=$1 AND status IN ('waiting','ready')",run) {
+            let mut after = strings(&parse(&downstream,"after_json"),20);
+            let mut launch = parse(&downstream,"launch_json");
+            let changed = after.iter_mut().any(|dep| if dep == name { *dep = new_name.clone(); true } else { false });
+            if launch["inTarget"] == name { launch["inTarget"] = new_name.clone().into(); launch["deviceId"] = new["device_id"].clone(); launch["cwd"] = new["cwd"].clone(); }
+            if changed || launch != parse(&downstream,"launch_json") { exec!(self,"UPDATE app.cli_team_tasks SET after_json=$2,launch_json=$3,updated_at=$4 WHERE wid=app.current_wid() AND id=$1",s(&downstream,"id"),json!(after).to_string(),launch.to_string(),now); }
         }
         exec!(self,"INSERT INTO app.cli_team_handoffs(wid,request_id,run_id,old_worker_id,new_worker_id,created_at) VALUES(app.current_wid(),$1,$2,$3,$4,$5)",req,run,old_id,new_id,now);
-        if !key.is_empty() {
-            self.team_stage(cipher,json!({"op":"stop","id":format!("handoff-stop:{req}"),"sessionKey":key}),now).await?;
-        }
         Ok(success("任务已交接", json!({"worker":new_name})))
     }
     pub async fn team_control(
@@ -332,6 +379,7 @@ impl PgWrite {
                 message: "找不到该协作".into(),
             });
         }
+        let mut handoff_worker: Option<String> = None;
         match action {
             "pause" | "resume" => {
                 let pause = action == "pause";
@@ -377,7 +425,10 @@ impl PgWrite {
                 }
             }
             "retry" => self.team_retry(cipher, facts, &r, name, input, now).await?,
-            "handoff" => self.team_handoff(cipher, facts, &r, name, input, now).await?,
+            "handoff" => {
+                let result = self.team_worker_handoff(cipher, facts, &r, name, input, now).await?;
+                handoff_worker = result["data"]["worker"].as_str().map(str::to_owned);
+            }
             "cancel" => self.team_cancel(cipher, run, now).await?,
             _ => return Err(CoreError::NotFound),
         }
@@ -388,6 +439,8 @@ impl PgWrite {
         );
         let view = self.team_view(&r, cipher, facts, false).await?;
         self.team_changed(now).await?;
-        Ok(json!({"run":view}))
+        let mut result = json!({"run":view});
+        if let Some(worker) = handoff_worker { result["worker"] = worker.into(); }
+        Ok(result)
     }
 }

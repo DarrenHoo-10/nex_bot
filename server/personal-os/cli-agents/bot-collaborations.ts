@@ -166,11 +166,6 @@ export function collaborationSnapshot(
       // Replacing an existing Map value keeps its original join position.
       members.set(worker.name, {
         name: worker.name, lead: false, engine: worker.engine, role: worker.role || "工人", sessionKey: worker.sessionKey,
-        runId: worker.runId,
-        ...(worker.stop && { stop: worker.stop }),
-        ...(worker.handedTo && { handedTo: worker.handedTo }),
-        ...(worker.takenFrom && { takenFrom: worker.takenFrom }),
-        ...(worker.canHandoff && { canHandoff: true }),
         ...(worker.phase && { phase: worker.phase, reviewRound: worker.reviewRound, reviewRounds: worker.reviewRounds, reviewIssues: worker.reviewIssues }),
         status, ...(replaced && { replaced: true }), round, ...(findings !== undefined && { findings }),
         ...(seenAt >= Number(w.created_at) && seenAt > 0 && { seenAt }),

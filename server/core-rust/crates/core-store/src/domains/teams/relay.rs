@@ -387,7 +387,6 @@ impl History {
             let current = session(s(&w, "session_key"), live && !replaced);
             let role = s(&w, "role").to_lowercase();
             let reviewer = w["reviewer"] == id
-                || replaced
                 || ["审查", "复审", "review"].iter().any(|t| role.contains(t));
             let planned = matches!(s(&w, "task_status"), "waiting" | "ready");
             let reserved = w["reviewer"] == id
@@ -449,8 +448,11 @@ impl History {
                 .max(n(last, "settled_at"))
                 .max(self.seen.get(id).copied().unwrap_or(0))
                 .max(n(current, "lastActivityAt"));
+            let handed_to = workers.iter().find(|other| other["review_replaced_by"] == id).map(|other| other["name"].clone());
+            let taken_from = workers.iter().find(|other| other["id"] == w["review_replaced_by"]).map(|other| other["name"].clone());
+            let can_handoff = w["live"] == true && w["review_replaced_by"].is_null() && matches!(state, "running" | "waiting" | "failed" | "reported");
             let mut member = compact(
-                json!({"name":w["name"],"lead":false,"engine":w["engine"],"role":w["role"].as_str().filter(|v|!v.is_empty()).unwrap_or("工人"),"status":state,"round":round,"phase":w["phase"],"reviewRound":w["round"],"reviewRounds":w["max"],"replaced":replaced.then_some(true),"findings":result["findings"].as_array().map(Vec::len).filter(|_|reviewer),"activity":activity(&note,current,task),"seenAt":(seen>=n(&w,"created_at")&&seen>0).then_some(seen)}),
+                json!({"name":w["name"],"lead":false,"engine":w["engine"],"role":w["role"].as_str().filter(|v|!v.is_empty()).unwrap_or("工人"),"status":state,"round":round,"phase":w["phase"],"reviewRound":w["round"],"reviewRounds":w["max"],"replaced":replaced.then_some(true),"findings":result["findings"].as_array().map(Vec::len).filter(|_|reviewer),"activity":activity(&note,current,task),"seenAt":(seen>=n(&w,"created_at")&&seen>0).then_some(seen),"runId":w["linked"],"stop":(w["stop_json"].is_object() && (w["status"]=="failed" || w["status"]=="stopped" || w["phase"]=="needs_decision")).then_some(w["stop_json"].clone()),"handedTo":handed_to,"takenFrom":taken_from,"canHandoff":can_handoff}),
             );
             member["sessionKey"] = w["session_key"].clone();
             if w["phase"].is_string() {

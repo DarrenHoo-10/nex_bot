@@ -80,6 +80,7 @@ fn cli_capability(v: &Value) -> Option<Value> {
         "gitBranch",
         "sessionManage",
         "team",
+        "teamHandoff",
         "files",
         "probe",
         "conversation",

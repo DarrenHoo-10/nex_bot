@@ -582,7 +582,7 @@ import { StringDecoder } from "node:string_decoder";
 
 const MUTATING = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note", "handoff"]);
 const MUTATING_SECRET = new Set(["put", "rename", "delete", "request"]);
-const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "decide", "done"]);
+const NATIVE_PUBLIC_TEAM_COMMANDS = new Set(["devices", "wake", "guide", "agents", "models", "start", "send", "status", "inbox", "reply", "approve", "read", "stop", "handoff", "decide", "done"]);
 const NATIVE_HOOK_TEAM_COMMANDS = new Set(["pull", "pull-ack"]);
 const MAX_FILE_BYTES = 64 * 1024;
 const HOOK_STDIN_LIMIT = 256 * 1024;
@@ -2099,7 +2099,12 @@ async function main() {
     if (typeof reply.text === "string" && reply.text) process.stdout.write(reply.text + "\\n");
     process.exit(0);
   }
-  process.stderr.write((reply && typeof reply.error === "string" ? reply.error : "协作命令失败") + "\\n");
+  const errorText = reply && typeof reply.error === "string" ? reply.error : "协作命令失败";
+  if (command === "handoff" && /未知命令|unknown command|not found/i.test(errorText)) {
+    process.stderr.write("当前 Core 不支持 nex handoff，请升级 Core 后重试。\\n");
+  } else {
+    process.stderr.write(errorText + "\\n");
+  }
   process.exit(1);
 }
 
@@ -2142,6 +2147,7 @@ const NATIVE_LEAD_TOOL_NAMES = new Set([
   "nex_approve",
   "nex_read",
   "nex_stop",
+  "nex_handoff",
   "nex_decide",
   "nex_done",
 ]);

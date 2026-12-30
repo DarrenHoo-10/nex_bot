@@ -6,11 +6,23 @@ use core_domain::domains::cli_sessions::supervision;
 
 const NUDGE: &str = "[NexAgent] Your turn ended without a report. If the task is done, run nex report; if you need the lead, run nex ask; if you are blocked, run nex escalate.";
 
-fn stop_reason(error: &str, no_report: bool) -> V {
+fn stop_reason(error: &str, no_report: bool, now: i64) -> V {
     let lower = error.to_lowercase();
     if no_report { return json!({"kind":"no_report","text":"停下后没有汇报"}); }
     if supervision::usage_limit(error) || lower.contains("quota") || lower.contains("credit") || error.contains("额度") {
-        return json!({"kind":"quota","text":"额度用完"});
+        let reset = regex::Regex::new(r"(?i)(\d+)\s*([hms])").ok().and_then(|re| {
+            let delta = re.captures_iter(error).fold(0_i64, |total, capture| {
+                let value = capture.get(1).and_then(|v| v.as_str().parse::<i64>().ok()).unwrap_or(0);
+                total + match capture.get(2).map(|v| v.as_str().to_ascii_lowercase()).as_deref() {
+                    Some("h") => value * 3600,
+                    Some("m") => value * 60,
+                    Some("s") => value,
+                    _ => 0,
+                }
+            }) * 1000;
+            (delta > 0 && delta <= 7 * 86400000).then_some(now + delta)
+        });
+        return compact(json!({"kind":"quota","text":"额度用完","resetsAt":reset}));
     }
     if lower.contains("401") || lower.contains("403") || lower.contains("auth") || lower.contains("api key") || error.contains("密钥") || error.contains("权限") {
         return json!({"kind":"auth","text":"登录失效"});
@@ -19,6 +31,15 @@ fn stop_reason(error: &str, no_report: bool) -> V {
         return json!({"kind":"network","text":"网络连接中断"});
     }
     json!({"kind":"crashed","text":"会话异常退出"})
+}
+
+fn stop_display(reason: &V) -> String {
+    let text = s(reason, "text");
+    if let Some(at) = reason["resetsAt"].as_i64() {
+        let minutes = (at.div_euclid(60000)).rem_euclid(1440);
+        return format!("{text}，约 {:02}:{:02} 恢复", minutes / 60, minutes % 60);
+    }
+    text.to_owned()
 }
 
 impl PgWrite {
@@ -56,18 +77,17 @@ impl PgWrite {
         let error = s(event, "error");
         if event["reason"] == "error" && supervision::backoff(error, 1).is_none() {
             let gate = self.team_gate(s(w, "id")).await?;
-            let reason = if supervision::usage_limit(error) {
-                "当前 Agent 额度已用完"
-            } else {
-                "模型请求失败"
-            };
-            exec!(self,"UPDATE app.cli_team_workers SET stop_json=$2,updated_at=$3 WHERE wid=app.current_wid() AND id=$1",s(w,"id"),stop_reason(error,false),now);
+            let reason_json = stop_reason(error, false, now);
+            let reason = format!("{}。未提交的改动还在。", stop_display(&reason_json));
+            exec!(self,"UPDATE app.cli_team_workers SET stop_json=$2,status='failed',updated_at=$3 WHERE wid=app.current_wid() AND id=$1",s(w,"id"),reason_json,now);
+            exec!(self,"UPDATE app.cli_team_dispatches SET status='failed',settled_at=$2,updated_at=$2 WHERE wid=app.current_wid() AND id=$1 AND status IN ('starting','running','unknown')",s(w,"assignment"),now);
+            exec!(self,"UPDATE app.cli_team_tasks SET status='failed',updated_at=$2 WHERE wid=app.current_wid() AND worker_id=$1 AND status IN ('waiting','ready','running')",s(w,"id"),now);
             if !gate.is_null() && !matches!(s(&gate, "phase"), "accepted" | "cancelled" | "failed")
             {
-                self.team_review_error(cipher, &gate, reason, now).await?;
+                self.team_review_error(cipher, &gate, &reason, now).await?;
             } else {
                 self.team_retire_as(cipher, w, now, true).await?;
-                self.team_notice(cipher, run, &format!("{}：{reason}", s(w, "name")), now)
+                self.team_notice(cipher, run, &format!("{} 停下：{reason}", s(w, "name")), now)
                     .await?;
             }
             return self.team_changed(now).await;
@@ -144,12 +164,12 @@ impl PgWrite {
                 now
             );
             if !gate.is_null() {
-                exec!(self,"UPDATE app.cli_team_workers SET stop_json=$2 WHERE wid=app.current_wid() AND id=$1",worker,stop_reason("",true));
+                exec!(self,"UPDATE app.cli_team_workers SET stop_json=$2,status='failed' WHERE wid=app.current_wid() AND id=$1",worker,stop_reason("",true,now));
                 self.team_review_error(cipher, &gate, "催促后仍未收到有效汇报", now)
                     .await?;
             } else {
                 let name = s(w, "name");
-                exec!(self,"UPDATE app.cli_team_workers SET stop_json=$2,status='failed',updated_at=$3 WHERE wid=app.current_wid() AND id=$1",worker,stop_reason("",true),now);
+                exec!(self,"UPDATE app.cli_team_workers SET stop_json=$2,status='failed',updated_at=$3 WHERE wid=app.current_wid() AND id=$1",worker,stop_reason("",true,now),now);
                 exec!(self,"UPDATE app.cli_team_dispatches SET status='failed',settled_at=$2,updated_at=$2 WHERE wid=app.current_wid() AND id=$1",assignment,now);
                 self.team_mail(cipher,run,json!({"sender":"nex","recipient":"lead","type":"escalation",
                     "subject":format!("{name} 停下了但没有汇报"),"body":format!("工人 {name} 经过催促后仍未汇报。请运行 nex read {name} 查看详情。"),
@@ -172,5 +192,26 @@ impl PgWrite {
                 "subject":"请汇报任务结果","body":body,"payload":{"cardKind":"nudge","workerName":w["name"],"assignmentId":assignment}}),now).await?;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_stop_reason_keeps_a_bounded_recovery_time() {
+        let now = 1_800_000_000_000;
+        let reason = stop_reason("quota exceeded, resets in 3h55m19s", false, now);
+        assert_eq!(reason["kind"], "quota");
+        assert_eq!(reason["resetsAt"], now + (3 * 3600 + 55 * 60 + 19) * 1000);
+        assert!(stop_display(&reason).contains("恢复"));
+    }
+
+    #[test]
+    fn quota_stop_reason_drops_unparseable_or_too_far_reset() {
+        let now = 1_800_000_000_000;
+        assert!(stop_reason("quota exceeded, resets in 8d", false, now)["resetsAt"].is_null());
+        assert_eq!(stop_reason("quota exceeded", false, now)["text"], "额度用完");
     }
 }

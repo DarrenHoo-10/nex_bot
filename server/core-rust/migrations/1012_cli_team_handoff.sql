@@ -1,6 +1,7 @@
--- A2A phase one. Keep the old worker row for history and atomically point the
--- task and review gate at its replacement.
+-- A2A phase one. PostgreSQL is the active Core schema. The legacy SQLite
+-- importer can leave these additions absent because they are nullable/history-only.
 ALTER TABLE app.cli_team_workers ADD COLUMN stop_json jsonb;
+ALTER TABLE app.cli_team_workers ADD COLUMN handoff_request_id text;
 CREATE TABLE app.cli_team_handoffs (
     wid uuid NOT NULL,
     request_id text NOT NULL,

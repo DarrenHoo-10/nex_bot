@@ -50,7 +50,6 @@ import {
   buildTeamTaskBrief,
   extractTeamBlockerInfo,
   formatWorkerStats,
-  cliTeamStopReason,
   isRunLive,
   isWorkerLive,
   isWorkerVisible,
@@ -67,7 +66,6 @@ import {
   type CliTeamSettings,
   type CliTeamWorkerStats,
   type CliTeamWorkerStatus,
-  type CliTeamStopReason,
 } from "../../../shared/cli-team.ts";
 import { id, now, type CoreStore, type Row } from "../store.ts";
 import { projectConversation } from "../cli-conversation.ts";
@@ -104,7 +102,7 @@ export interface TeamCallResult {
   requestId?: string;
 }
 
-const MUTATING_TEAM_COMMANDS = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note", "handoff"]);
+const MUTATING_TEAM_COMMANDS = new Set(["start", "send", "reply", "approve", "stop", "decide", "done", "ask", "report", "escalate", "note"]);
 const TEAM_RECEIPT_RETENTION_MS = 24 * 3_600_000;
 
 export interface TeamSchedulerTuning {
@@ -1517,19 +1515,6 @@ export class CliAgentTeamScheduler {
     const deviceId = typeof row.device_id === "string" && row.device_id.trim()
       ? row.device_id.trim()
       : (sessionKey ? parseCliKey(sessionKey)?.deviceId : undefined);
-    let stop: CliTeamStopReason | undefined;
-    if (typeof row.stop_json === "string") {
-      try {
-        const parsed = JSON.parse(row.stop_json) as CliTeamStopReason;
-        if (["quota", "auth", "network", "crashed", "no_report"].includes(parsed.kind) && typeof parsed.text === "string") stop = parsed;
-      } catch { /* optional field from a legacy row */ }
-    }
-    const handedTo = row.review_replaced_by
-      ? this.store.get("SELECT name FROM cli_team_workers WHERE id=?", String(row.review_replaced_by))?.name
-      : undefined;
-    const takenFrom = this.store.get("SELECT name FROM cli_team_workers WHERE review_replaced_by=?", workerId)?.name;
-    const canHandoff = isRunLive(String(this.store.get("SELECT status FROM cli_team_runs WHERE id=?", runId)?.status) as CliTeamRunStatus)
-      && !row.review_replaced_by && ["running", "waiting", "failed", "reported"].includes(status);
 
     return {
       id: workerId,
@@ -1557,10 +1542,6 @@ export class CliAgentTeamScheduler {
       ...(unreadCount > 0 ? { unreadCount } : {}),
       ...(liveSession?.context ? { context: { ...liveSession.context } } : {}),
       ...(Object.keys(stats).length ? { stats } : {}),
-      ...(stop && (status === "failed" || status === "stopped") ? { stop } : {}),
-      ...(handedTo ? { handedTo: String(handedTo) } : {}),
-      ...(takenFrom ? { takenFrom: String(takenFrom) } : {}),
-      ...(canHandoff ? { canHandoff: true } : {}),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
     };
@@ -1701,101 +1682,6 @@ export class CliAgentTeamScheduler {
     if (!worker) throw new CliOpError("not_found", `找不到工人 ${workerName}`);
     await this.stopWorkerInternal(`team:${runId}:${actor}`, runId, worker, "用户手动停止", true);
     return this.runView(runId)!;
-  }
-
-  /** Stops the old writer before creating its replacement. The original task row and review gate
-   * remain the source of truth, while the replacement receives a fresh dispatch assignment. */
-  async handoffWorkerByUser(
-    actor: string,
-    runId: string,
-    workerName: string,
-    options: { requestId: string; engine: CliEngine; accountId?: string; model?: string; effort?: string; note?: string },
-  ): Promise<{ worker: string; run: CliTeamRunView }> {
-    if (!isHumanSendActor(actor)) throw new CliOpError("invalid", "只有主控或用户本人可以换人接手");
-    if (!options.requestId.trim() || options.requestId.length > 128) throw new CliOpError("invalid", "requestId 无效");
-    const run = this.requireRun(runId);
-    if (!isRunLive(String(run.status) as CliTeamRunStatus)) throw new CliOpError("conflict", "协作已结束");
-    const old = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
-    if (!old) throw new CliOpError("not_found", `找不到工人 ${workerName}`);
-    if (old.review_replaced_by || this.store.get("SELECT 1 FROM cli_team_handoffs WHERE request_id=?", options.requestId)) {
-      const prior = this.store.get("SELECT w.name FROM cli_team_handoffs h JOIN cli_team_workers w ON w.id=h.new_worker_id WHERE h.request_id=?", options.requestId);
-      if (prior) return { worker: String(prior.name), run: this.runView(runId)! };
-      throw new CliOpError("conflict", "这个工人已经换人接手");
-    }
-    const sessionKey = old.session_key ? String(old.session_key) : null;
-    const session = sessionKey ? this.hub.session(sessionKey) : undefined;
-    if (session?.state === "running") throw new CliOpError("conflict", "旧会话还在写入，请停止后再换人接手");
-    const task = this.workerTask(runId, String(old.id));
-    if (!task) throw new CliOpError("not_found", "找不到原任务");
-    const gate = reviewFor(this.store, String(old.id));
-    const reviewResult = gate?.reviewer === old.id
-      ? this.decryptJson<StoredTaskResult>(this.workerTask(runId, String(gate.reviewer))?.result)
-      : gate ? this.decryptJson<StoredTaskResult>(this.workerTask(runId, String(gate.reviewer))?.result) : undefined;
-    let files: string[] = [];
-    if (sessionKey) {
-      try { files = (await this.hub.git(`team:${runId}`, sessionKey, old.base_ref, true)).files?.slice(0, 200) ?? []; } catch { /* optional handoff inventory */ }
-    }
-    const original = this.decryptText(task.spec);
-    const body = [
-      "[NexAgent] 这是同一任务的接手会话。请沿用原目录、任务和审查关卡，不要从头另派任务。",
-      "## 原任务全文", original,
-      ...(options.note?.trim() ? ["## 主控补充", options.note.trim().slice(0, 4000)] : []),
-      ...(reviewResult?.findings?.length ? ["## 未解决的审查意见", findingList(reviewResult.findings)] : []),
-      ...(old.progress_note ? ["## 旧工人最后进展", this.decryptText(old.progress_note)] : []),
-      `## 未提交文件清单（${files.length} 个）`, ...(files.length ? files : ["（设备未返回清单，请先查看当前目录）"]),
-      "请先运行 nex task 确认当前指派，完成后按当前审查轮次汇报。",
-    ].join("\n");
-    const lead = parseCliKey(String(run.lead_key));
-    if (!lead) throw new CliOpError("not_found", "找不到主会话");
-    const started = await this.cmdStart(lead.deviceId, lead.ref, String(run.lead_key) as CliSessionKey, {
-      engine: options.engine,
-      account: options.accountId,
-      model: options.model,
-      effort: options.effort,
-      title: String(old.title || task.title),
-      body,
-      role: old.role ? String(old.role) : undefined,
-      permissions: String(old.permissions),
-      cwd: String(old.cwd),
-      in: "here",
-    }, undefined, false, options.requestId);
-    if (!started.ok || !started.data?.worker) throw new CliOpError("conflict", started.error || "新会话启动失败");
-    const newName = String(started.data.worker);
-    const fresh = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, newName);
-    if (!fresh) throw new CliOpError("unknown", "新会话已启动但 Core 未收到工人记录");
-    const ts = this.clock();
-    this.store.transaction(() => {
-      this.store.run("UPDATE cli_team_workers SET status='stopped', review_replaced_by=?, updated_at=? WHERE id=?", fresh.id, ts, old.id);
-      this.store.run("UPDATE cli_team_dispatches SET status='stopped', updated_at=?, settled_at=COALESCE(settled_at, ?) WHERE worker_id=? AND status IN ('starting','running','unknown')", ts, ts, old.id);
-      this.store.run("UPDATE cli_team_tasks SET status='failed', updated_at=? WHERE id=? AND status IN ('waiting','ready','running')", ts, task.id);
-      this.store.run("UPDATE cli_team_tasks SET rounds=?, after_json=? WHERE worker_id=?", task.rounds, task.after_json, fresh.id);
-      if (gate) {
-        const field = gate.implementer === old.id ? "implementer" : "reviewer";
-        this.store.run(`UPDATE cli_team_reviews SET ${field}=?, updated_at=? WHERE run_id=? AND ${field}=?`, fresh.id, ts, runId, old.id);
-      }
-      this.store.run("INSERT INTO cli_team_handoffs(request_id,run_id,old_worker_id,new_worker_id,created_at) VALUES(?,?,?,?,?)", options.requestId, runId, old.id, fresh.id, ts);
-      this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
-    });
-    if (sessionKey) await this.stopWorkerSession(`team:${runId}:handoff`, sessionKey, `已交给 ${newName}`, true);
-    this.store.audit("team.handoff", "cli_team_worker", String(fresh.id), { actor, runId, from: workerName, to: newName, requestId: options.requestId });
-    this.notifyRun(runId);
-    this.scheduleDeliveryScan();
-    return { worker: newName, run: this.runView(runId)! };
-  }
-
-  handoffBrief(runId: string, workerName: string): { brief: string; files: number; suggestions: Array<{ engine: CliEngine }> } {
-    this.requireRun(runId);
-    const worker = this.store.get("SELECT * FROM cli_team_workers WHERE run_id=? AND name=?", runId, workerName);
-    if (!worker) throw new CliOpError("not_found", `找不到工人 ${workerName}`);
-    if (worker.review_replaced_by) throw new CliOpError("conflict", "这个工人已经换人接手");
-    const task = this.workerTask(runId, String(worker.id));
-    if (!task) throw new CliOpError("not_found", "找不到原任务");
-    const stop = typeof worker.stop_json === "string" ? this.parseJson<CliTeamStopReason>(worker.stop_json) : undefined;
-    return {
-      brief: `${workerName} 停下${stop?.text ? `：${stop.text}` : ""}。接手后沿用原任务和审查关卡。`,
-      files: Number(worker.git_changes_json ? this.parseJson<{ files?: number }>(worker.git_changes_json)?.files ?? 0 : 0),
-      suggestions: this.settings().enabledEngines.filter((engine) => engine !== worker.engine).map((engine) => ({ engine })),
-    };
   }
 
   private failedWorkerTask(runId: string, workerName: string) {
@@ -2305,24 +2191,6 @@ export class CliAgentTeamScheduler {
         case "note":
           if (!workerIdentity) return finalizeReceipt({ ok: false, error: "仅协作工人可以使用 `nex note`" });
           return finalizeReceipt(this.cmdNote(workerIdentity, args, requestId));
-        case "handoff": {
-          if (workerIdentity) return finalizeReceipt({ ok: false, error: "工人不能换人接手，请交给主控处理" });
-          if (!requestId) return finalizeReceipt({ ok: false, error: "handoff 需要 requestId 以保证幂等" });
-          const worker = asStr(args.worker, 64).trim();
-          const engine = asStr(args.to ?? args.agent ?? args.engine, 32).trim().toLowerCase();
-          if (!worker || !isCliEngine(engine)) return finalizeReceipt({ ok: false, error: "用法：nex handoff <工人> --to <claude|codex|agy|pi>" });
-          const run = this.activeRunRow(callerKey);
-          if (!run) return finalizeReceipt({ ok: false, error: "当前没有进行中的协作" });
-          const result = await this.handoffWorkerByUser(callerKey, String(run.id), worker, {
-            requestId,
-            engine,
-            ...(typeof args.account === "string" ? { accountId: args.account } : {}),
-            ...(typeof args.model === "string" ? { model: args.model } : {}),
-            ...(typeof args.effort === "string" ? { effort: args.effort } : {}),
-            ...(typeof args.note === "string" ? { note: args.note } : {}),
-          });
-          return finalizeReceipt({ ok: true, text: `已交给 ${result.worker}，原任务和审查关卡继续保留。`, data: { worker: result.worker, run: result.run } });
-        }
         default:
           return { ok: false, error: `未知命令：${command}。运行 \`nex guide\` 查看完整用法。` };
       }
@@ -8153,20 +8021,12 @@ export class CliAgentTeamScheduler {
     this.refreshWorkerGit(worker);
     if (dispatch.last_action_turn !== null && Number(dispatch.last_action_turn) >= event.turn) return;
     const failure = event.reason === "error" ? classifyError(event.error) : undefined;
-    const stopReason = event.reason === "error" ? cliTeamStopReason(event.error, this.clock(), /(?:crash|process exited|exit code|退出)/i.test(event.error ?? "")) : undefined;
     // An overloaded or unreachable model gets the usual nudge, which is its retry. A second failure ends it there.
-    if (stopReason?.kind === "quota" || stopReason?.kind === "auth") {
-      const gate = reviewFor(this.store, workerId);
-      this.store.run("UPDATE cli_team_workers SET stop_json=? WHERE id=?", JSON.stringify(stopReason), workerId);
-      if (gate && !terminal(gate)) this.failReview(gate, worker, stopReason.text);
-      else this.failUnreportedWorker(runId, worker, dispatch, event.key, stopReason.text, stopReason);
-      return;
-    }
     if (failure && failure !== "transient" && failure !== "rate_limit") {
       const reason = failure === "usage_limit" ? "当前 Agent 额度已用完" : event.error?.trim().slice(0, 200) || "模型请求失败";
       const gate = reviewFor(this.store, workerId);
       if (gate && !terminal(gate)) this.failReview(gate, worker, reason);
-      else this.failUnreportedWorker(runId, worker, dispatch, event.key, reason, stopReason);
+      else this.failUnreportedWorker(runId, worker, dispatch, event.key, reason);
       return;
     }
     if (worker.run_status !== "active") return;
@@ -8217,17 +8077,35 @@ export class CliAgentTeamScheduler {
 
     if (nudgedTurn >= 0 && turn > nudgedTurn) {
       if (gate) {
-        const stop = { kind: "no_report" as const, text: "停下后没有汇报" };
-        this.store.run("UPDATE cli_team_workers SET stop_json=? WHERE id=?", JSON.stringify(stop), workerId);
         this.failReview(gate, worker, "催促后仍未收到有效汇报");
         return;
       }
       // Second silent turn after nudge: escalate to lead with last assistant reply (<= 1000 chars)
       this.store.run("UPDATE cli_team_dispatches SET nudged_turn=-1, updated_at=? WHERE id=?", this.clock(), dispatchId);
-      const stop = { kind: "no_report" as const, text: "停下后没有汇报" };
-      this.store.run("UPDATE cli_team_workers SET stop_json=? WHERE id=?", JSON.stringify(stop), workerId);
-      this.failUnreportedWorker(runId, worker, dispatch, sessionKey, "催促后仍未收到有效汇报", stop);
-      return;
+      const lastAssistant = this.hub.recentItems(sessionKey, 20).find((item) => item.kind === "assistant");
+      const snippet = lastAssistant && "text" in lastAssistant ? lastAssistant.text.trim().slice(0, 1000) : "（未读取到最后一条回复）";
+      this.enqueueMail({
+        runId,
+        sender: "nex",
+        recipient: "lead",
+        type: "escalation",
+        subject: `${String(worker.name)} 停下了但没有汇报`,
+        body: `工人 ${String(worker.name)} 经过催促后仍未调用 \`nex report\`。你可以用 \`nex read ${String(worker.name)}\` 查看详情，或用 \`nex send\` / \`nex stop\` 处理。\n\n最后一段回复：\n${snippet}`,
+        payload: {
+          cardKind: "escalation",
+          actorEngine: String(worker.engine),
+          actorLabel: String(worker.name),
+          sourceSessionKey: sessionKey,
+          workerName: String(worker.name),
+          taskTitle: String(worker.title || worker.name),
+          role: worker.role ? String(worker.role) : undefined,
+          brief: `工人 ${String(worker.name)} 停下且经催促后仍未提交汇报。`,
+          blocker: "工人经催促后仍未调用 nex report",
+          needsHelp: "查看工人会话进展，决定继续跟进或停止工人",
+        },
+      });
+      this.notifyRun(runId);
+      this.scheduleDeliveryScan();
     }
   }
 
@@ -8345,14 +8223,13 @@ export class CliAgentTeamScheduler {
     this.failUnreportedWorker(runId, worker, dispatch, sessionKey);
   }
 
-  private failUnreportedWorker(runId: string, worker: Row, dispatch: Row, sessionKey: CliSessionKey, error?: string, stop?: CliTeamStopReason): void {
+  private failUnreportedWorker(runId: string, worker: Row, dispatch: Row, sessionKey: CliSessionKey, error?: string): void {
     const workerId = String(worker.id);
     const ts = this.clock();
     this.clearNudge(workerId);
     this.store.transaction(() => {
       this.store.run("UPDATE cli_team_dispatches SET status='failed', updated_at=?, settled_at=? WHERE id=?", ts, ts, String(dispatch.id));
       this.store.run("UPDATE cli_team_workers SET status='failed', updated_at=? WHERE id=?", ts, workerId);
-      if (stop) this.store.run("UPDATE cli_team_workers SET stop_json=? WHERE id=?", JSON.stringify(stop), workerId);
       this.store.run("UPDATE cli_team_tasks SET status='failed', updated_at=? WHERE id=?", ts, String(dispatch.task_id));
       this.store.run("UPDATE cli_team_runs SET updated_at=? WHERE id=?", ts, runId);
       this.enqueueMail({
