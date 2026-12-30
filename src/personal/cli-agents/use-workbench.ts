@@ -89,10 +89,13 @@ export function useWorkbench(stream: CliStream, active: boolean, keepAlive = fal
     let cancelled = false;
     void readDirectory(scope).then((cached) => {
       if (cancelled || !cached || versions.current.list > 0) return;
+      // Skip legacy caches written before workbench/teams were persisted so worker
+      // sessions and custom titles never flash ungrouped on the first post-upgrade open.
+      if (!cached.workbench || !cached.teams) return;
       recordSessionActivity(cached.sessions);
       updateProtectedSessions(scope, cached.sessions);
-      if (cached.workbench && versions.current.tree === 0) setTree(cached.workbench);
-      if (cached.teams && versions.current.teams === 0) updateRuns(cached.teams);
+      if (versions.current.tree === 0) setTree(cached.workbench);
+      if (versions.current.teams === 0) updateRuns(cached.teams);
       setDevices(cached.devices);
       setSessions(cached.sessions);
     });
