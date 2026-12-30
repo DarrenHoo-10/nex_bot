@@ -1899,54 +1899,70 @@ describe("Stage 2 Round 2 Regressions (S2.03–S2.41)", () => {
     expect(existsSync(sJournalPath)).toBe(false);
   });
 
-  it("verifies quit coordinator (cancel, stop_failed, stop_all async gate, detach_only) and second-controller reconnect preserving live work (S2.18 / S2.41)", async () => {
+  it("verifies quit coordinator (cancel, immediate UI hide + async stop_all, unverified warning without blocking, detach_only) and second-controller reconnect preserving live work (S2.18 / S2.41)", async () => {
     let detached = 0;
     let quitCalls = 0;
     let stopCalls = 0;
-    let errorAlerts = 0;
+    let unverifiedNotices = 0;
+    const beginChoices: Array<"detach_only" | "stop_all"> = [];
     let nextDialogResponse = 2; // Cancel
     let nextStopVerified = false;
     let holdStopGate: Promise<void> | null = null;
     const coordinator = createWindowsQuitCoordinator({
       hasActiveSessionOrDaemon: () => true,
       showDialog: async () => ({ response: nextDialogResponse }),
+      onBeginQuit: (choice) => { beginChoices.push(choice); },
       stopAllAndVerify: async () => {
         stopCalls += 1;
         if (holdStopGate) await holdStopGate;
         return { verified: nextStopVerified, error: nextStopVerified ? undefined : "still running" };
       },
-      showError: () => { errorAlerts += 1; },
+      onStopUnverified: () => { unverifiedNotices += 1; },
       detachOnly: () => { detached += 1; },
       quitApp: () => { quitCalls += 1; },
     });
 
     // Cancel -> ZERO side effects!
     expect(await coordinator()).toEqual({ action: "cancel" });
-    expect({ detached, quitCalls, stopCalls, errorAlerts }).toEqual({ detached: 0, quitCalls: 0, stopCalls: 0, errorAlerts: 0 });
+    expect({ detached, quitCalls, stopCalls, unverifiedNotices, beginChoices }).toEqual({
+      detached: 0, quitCalls: 0, stopCalls: 0, unverifiedNotices: 0, beginChoices: [],
+    });
 
-    // stop_all failing verification -> alerts error, does NOT quit or detach!
+    // stop_all failing verification -> hides UI immediately, runs stop async, notifies warning, and still quits process cleanly without blocking modal!
     nextDialogResponse = 1;
     nextStopVerified = false;
-    expect((await coordinator()).action).toBe("stop_failed");
-    expect({ detached, quitCalls, stopCalls, errorAlerts }).toEqual({ detached: 0, quitCalls: 0, stopCalls: 1, errorAlerts: 1 });
+    const unverifiedRes = await coordinator();
+    expect(unverifiedRes.action).toBe("stop_all");
+    expect(beginChoices).toEqual(["stop_all"]);
+    await unverifiedRes.pending;
+    expect({ detached, quitCalls, stopCalls, unverifiedNotices }).toEqual({
+      detached: 0, quitCalls: 1, stopCalls: 1, unverifiedNotices: 1,
+    });
 
-    // stop_all succeeding -> MUST NOT quit before async verification completes, then quits ONCE without calling detachOnly!
+    // stop_all succeeding -> hides UI immediately and returns BEFORE stopAllAndVerify finishes, does NOT exit process until async stop completes!
     let releaseStop!: () => void;
     holdStopGate = new Promise<void>((r) => { releaseStop = r; });
     nextDialogResponse = 1;
     nextStopVerified = true;
-    const stopAllPromise = coordinator();
+    const stopAllRes = await coordinator();
+    expect(stopAllRes.action).toBe("stop_all");
+    expect(beginChoices).toEqual(["stop_all", "stop_all"]);
     await new Promise((r) => setTimeout(r, 25));
-    expect(quitCalls).toBe(0);
+    expect(quitCalls).toBe(1);
+    // Duplicate quit while background stop is in flight is ignored.
+    expect(await coordinator()).toEqual({ action: "ignored" });
     releaseStop();
     holdStopGate = null;
-    expect((await stopAllPromise).action).toBe("stop_all");
-    expect({ detached, quitCalls, stopCalls, errorAlerts }).toEqual({ detached: 0, quitCalls: 1, stopCalls: 2, errorAlerts: 1 });
+    await stopAllRes.pending;
+    expect({ detached, quitCalls, stopCalls, unverifiedNotices }).toEqual({
+      detached: 0, quitCalls: 2, stopCalls: 2, unverifiedNotices: 1,
+    });
 
-    // detach_only -> detaches ONLY and quits!
+    // detach_only -> hides UI immediately, detaches ONLY, and quits!
     nextDialogResponse = 0;
     expect(await coordinator()).toEqual({ action: "detach_only" });
-    expect({ detached, quitCalls }).toEqual({ detached: 1, quitCalls: 2 });
+    expect(beginChoices).toEqual(["stop_all", "stop_all", "detach_only"]);
+    expect({ detached, quitCalls }).toEqual({ detached: 1, quitCalls: 3 });
 
     // Live reconnect with a BRAND-NEW ClientDaemonController proves Daemon PID, commandSeq, session,
     // AND a live latch-blocked in-flight execution survive GUI disconnect with executions===1, zero abort, and single settlement (S2.41)!

@@ -86,7 +86,6 @@ struct AgentRequestCard: View {
     var queueCount = 1
     var isModal = false
     var onDiscuss: (() -> Void)? = nil
-    var onGuidanceError: ((String) -> Void)? = nil
     var onMinimize: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var onDismiss: (() -> Void)? = nil
@@ -943,49 +942,21 @@ struct AgentRequestCard: View {
                   request.expiresAt > PhoneWaitingInbox.now,
                   request.kind != .permission || decision != .allow ||
                     request.permissionContent.canAllow(inConversation: phone.inConversation, always: always) else { return }
-            phone.busy(true)
         }
         #endif
-        busy = decision
-        busyAlways = always
         error = ""
+        let targetRequest = request
+        let targetSelection = selection
+        let targetOther = other
         Task {
-            defer {
-                #if os(iOS)
-                phone?.busy(false)
-                #endif
-                busy = nil
-                busyAlways = false
-            }
-            do {
-                let outcome = try await model.answer(request, decision: decision, selection: selection, other: other, always: always)
-                #if os(iOS)
-                if let phone, decision == .discuss || decision == .skip, outcome == "unknown" {
-                    phone.guidanceFailed(true)
-                    return
-                }
-                #endif
-                if decision == .discuss {
-                    onDiscuss?()
-                } else {
-                    #if os(iOS)
-                    phone?.answered()
-                    #endif
-                }
-            } catch {
-                let message = CliAgentsModel.answerErrorText(error)
-                self.error = message
-                #if os(iOS)
-                if decision == .discuss || decision == .skip {
-                    let failure = CoreError.wrap(error)
-                    if failure.code == "unknown" { phone?.guidanceFailed(true) }
-                    else if failure.isDeliveryUncertain || failure.kind == .network { phone?.guidanceFailed(false) }
-                }
-                #endif
-                if (decision == .discuss || decision == .skip || request.tool == "request_user_input_async"), CoreError.wrap(error).code == "unknown" {
-                    onGuidanceError?(message)
-                }
-            }
+            _ = try? await model.answer(targetRequest, decision: decision, selection: targetSelection, other: targetOther, always: always)
+        }
+        if decision == .discuss {
+            onDiscuss?()
+        } else {
+            #if os(iOS)
+            phone?.answered()
+            #endif
         }
     }
 }

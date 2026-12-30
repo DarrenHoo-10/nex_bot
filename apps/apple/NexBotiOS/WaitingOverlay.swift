@@ -182,7 +182,9 @@ struct WaitingOverlay: View {
             ApprovalCard(approval: approval, phone: actions, plan: workspace.state?.plan(for: approval)) { decision in
                 guard workspace.connection == .connected, workspace.approvals.contains(approval),
                       (approval.row.int("expires_at") ?? Int.max) > PhoneWaitingInbox.now else { return }
-                try await workspace.decide(approval, decision: decision)
+                let targetApproval = approval
+                let store = workspace
+                Task { try? await store.decide(targetApproval, decision: decision) }
                 if decision == .discuss { discussed = item }
                 else { completed = item }
             }
