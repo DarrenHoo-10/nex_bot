@@ -258,7 +258,7 @@ INSERT INTO app.conversation_inputs(wid,id,workspace_id,owner_user_id,bot_id,con
 INSERT INTO app.runtime_input_deliveries(wid,input_id,workspace_id,owner_user_id,bot_id,conversation_id,runtime_session_id,channel,status,created_at)
  VALUES(app.current_wid(),'i','personal','fixture','b','c','r','prompt','pending',100);
 ";
-async fn driver(db: &Database) -> Driver {
+pub(super) async fn driver(db: &Database) -> Driver {
     seeded_driver(db, FIXTURE).await
 }
 async fn seeded_driver(db: &Database, seed: &str) -> Driver {
@@ -281,6 +281,7 @@ async fn seeded_driver(db: &Database, seed: &str) -> Driver {
         maintenance_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         timeouts: Default::default(),
         grace: Duration::from_millis(300),
+        prewarm: None,
         reaper: core_runner::supervisor::Reaper::new().unwrap(),
     };
     Driver {
@@ -294,6 +295,11 @@ async fn seeded_driver(db: &Database, seed: &str) -> Driver {
     }
 }
 impl Driver {
+    async fn run_one(&self, run: &Run, plan: StartRun) -> Result<Option<RunOutcome>> {
+        let ticket = self.engine.supervisor.reserve(plan.mode).await?;
+        self.run_reserved(run, plan, ticket).await
+    }
+
     async fn tx(&self) -> PgWrite {
         self.store.write(&self.ctx, &self.fence).await.unwrap()
     }

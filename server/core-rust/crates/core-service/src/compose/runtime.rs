@@ -16,7 +16,10 @@ use core_store::{
     postgres::{PgRead, PgWrite},
 };
 use serde_json::{Value, json};
-use std::ffi::OsString;
+use std::{
+    ffi::OsString,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use tokio::sync::Semaphore;
 
 #[cfg(test)]
@@ -285,6 +288,74 @@ fn program(name: &str, fallback: Option<PathBuf>) -> Result<PathBuf> {
         })
 }
 
+// Installed only by the composition root that creates a private reaper.
+// Borrowing a Reaper for health, PDF, or another workspace never transfers
+// shutdown authority. Host-wide speculative capacity is not closed here.
+struct RunnerOwner {
+    reaper: Reaper,
+    shutdown: CancellationToken,
+    // Count actual applications, never AppState/router/health clones.
+    // usize::MAX seals the last release against concurrent admission.
+    running: AtomicUsize,
+}
+
+impl RunnerOwner {
+    fn new(reaper: Reaper) -> Self {
+        Self {
+            reaper,
+            shutdown: CancellationToken::new(),
+            running: AtomicUsize::new(0),
+        }
+    }
+
+    fn enter(&self) -> io::Result<Running<'_>> {
+        self.running
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .map_err(|_| io::Error::other("runner owner stopped"))?;
+        Ok(Running(self))
+    }
+}
+
+struct Running<'a>(&'a RunnerOwner);
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let previous = self
+            .0
+            .running
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(if n == 1 { usize::MAX } else { n - 1 })
+            });
+        if previous == Ok(1) {
+            self.0.shutdown.cancel();
+        }
+    }
+}
+
+pub(super) async fn supervise(
+    state: &http::AppState,
+    service: impl Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let Some(owner) = state.optional_service::<RunnerOwner>() else {
+        return service.await;
+    };
+    let running = owner.enter()?;
+    // Run alongside job drain, not after the fencing lease release. Errors
+    // before the HTTP server starts must also stop the speculative worker.
+    let run = async {
+        let _cancel = state.shutdown.clone().drop_guard();
+        service.await
+    };
+    let cleanup = async {
+        state.shutdown.cancelled().await;
+        drop(running);
+        if owner.shutdown.is_cancelled() {
+            owner.reaper.shutdown().await;
+        }
+    };
+    let (result, ()) = tokio::join!(run, cleanup);
+    result
+}
+
 pub(super) fn install(
     state: http::AppState,
     public_core: String,
@@ -326,8 +397,9 @@ pub(super) fn install(
     });
     let reaper = Reaper::new().map_err(|_| CoreError::MissingService)?;
     let pdf = PdfReader::new(executable.clone(), pdf_script, reaper.clone());
+    let owner = RunnerOwner::new(reaper.clone());
     let state = state.with_service(reaper.clone());
-    let supervisor = Supervisor {
+    let mut supervisor = Supervisor {
         executable,
         arguments: vec![script.into_os_string()],
         chat_slots: Arc::new(Semaphore::new(2)),
@@ -335,8 +407,19 @@ pub(super) fn install(
         timeouts: Default::default(),
         grace: Duration::from_secs(2),
         reaper,
+        prewarm: None,
     };
+    // Packaged releases supply the Pi entry point explicitly. Development
+    // checkouts stay cold unless requested. Supervisor checks the launcher.
+    let prewarm = match std::env::var_os("CORE_PI_PREWARM") {
+        Some(setting) => setting == "1",
+        None => !cfg!(debug_assertions) && std::env::var_os("CORE_PI_RUNNER").is_some(),
+    };
+    if prewarm && !cfg!(any(test, feature = "compose-fixtures")) {
+        supervisor.enable_pi_prewarm(owner.shutdown.clone());
+    }
     let state = state
+        .with_service(owner)
         .with_service(pdf)
         .with_service(domains::conversations::Links(ports.clone()))
         .with_service(domains::approvals::Execution(Box::new(ports.bridge())))
@@ -358,4 +441,50 @@ pub(super) fn install(
         ))
         .with_service(registry)
         .with_service(ports))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn borrowed_reaper_survives_hot_stop_until_its_owner_drains() {
+    let reaper = Reaper::new().unwrap();
+    let owner = http::AppState::locked(CancellationToken::new())
+        .with_service(RunnerOwner::new(reaper.clone()))
+        .with_service(reaper.clone());
+    let borrower = http::AppState::locked(CancellationToken::new()).with_service(reaper.clone());
+    borrower.shutdown.cancel();
+    supervise(&borrower, async { Ok(()) }).await.unwrap();
+    assert!(!reaper.stopping());
+    let failure = supervise(&owner, async {
+        Err(io::Error::other("synthetic startup failure"))
+    })
+    .await;
+    assert!(failure.is_err());
+    assert!(owner.shutdown.is_cancelled());
+    assert!(reaper.stopping());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn shared_runner_owner_stops_only_after_the_last_application() {
+    use futures_util::FutureExt;
+    let reaper = Reaper::new().unwrap();
+    let first = http::AppState::locked(CancellationToken::new())
+        .with_service(RunnerOwner::new(reaper.clone()));
+    let preload_stop = first.service::<RunnerOwner>().unwrap().shutdown.clone();
+    let mut second = first.clone();
+    second.shutdown = CancellationToken::new();
+    let serving = supervise(&second, async {
+        second.shutdown.cancelled().await;
+        Ok(())
+    });
+    tokio::pin!(serving);
+    assert!(serving.as_mut().now_or_never().is_none());
+    supervise(&first, async { Ok(()) }).await.unwrap();
+    assert!(!reaper.stopping());
+    assert!(!second.shutdown.is_cancelled());
+    assert!(!preload_stop.is_cancelled());
+    second.shutdown.cancel();
+    serving.await.unwrap();
+    assert!(preload_stop.is_cancelled());
+    assert!(reaper.stopping());
 }

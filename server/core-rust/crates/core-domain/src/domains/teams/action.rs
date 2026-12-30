@@ -1,5 +1,19 @@
 //! One renderer for planning and for exact, in-transaction verification.
 use serde_json::{Value, json};
+
+/// Only these envelopes carry no individual message body on the wire.
+pub fn terminal_inbox_pointer(op: &Value, session: &Value) -> bool {
+    op["mode"] != "steer"
+        && op["type"] != "task"
+        && session["sendVia"] == "terminal"
+        && !(matches!(session["engine"].as_str(), Some("agy" | "pi"))
+            && session["liveIn"] == "background")
+        && !(op["type"] == "notice"
+            && op["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("[NexAgent] Your turn ended")))
+}
+
 pub fn delivery(op: &Value, session: &Value) -> String {
     let text = op["text"].as_str().unwrap_or_default();
     let via = session["sendVia"].as_str().unwrap_or_default();
@@ -16,7 +30,7 @@ pub fn delivery(op: &Value, session: &Value) -> String {
     } else {
         "[NexAgent] You have 1 new team message. Run `nex inbox` to read it.".into()
     };
-    if !direct && via == "terminal" && op["mode"] != "steer" {
+    if terminal_inbox_pointer(op, session) {
         return pointer;
     }
     let mut card = if meta.is_object() {

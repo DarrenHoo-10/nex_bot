@@ -658,6 +658,7 @@ mod panel;
 mod receipts;
 mod recover;
 mod report;
+mod retirement;
 mod review;
 mod revive;
 mod settings;

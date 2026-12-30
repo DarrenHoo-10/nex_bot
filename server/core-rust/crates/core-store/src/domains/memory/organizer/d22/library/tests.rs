@@ -63,6 +63,7 @@ impl Sources<PgWrite> for Probe {
                 assert_eq!(snapshot.materials.len(), 1);
                 assert_eq!(snapshot.materials[0]["item"]["id"], "memory:t");
                 assert_eq!(snapshot.materials[0]["quote"], "周报");
+                assert_eq!(snapshot.materials[0]["evidence"][0]["quote"], "周报");
                 assert_eq!(
                     snapshot.materials[0]["evidence"][0]["item"]["id"],
                     "memory:f"

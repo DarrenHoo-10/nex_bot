@@ -1,4 +1,6 @@
 use super::*;
+mod scan;
+use scan::{MAX_SCAN_PAGES, Scan};
 use selection::Selection;
 
 #[derive(PartialEq)]
@@ -8,6 +10,7 @@ struct State {
     offset: i64,
     attempt: i64,
     version: i64,
+    privacy: i64,
     import: Option<(String, i64, i64, i64)>,
     migrations: Value,
     organizer: Option<String>,
@@ -35,6 +38,7 @@ enum Action {
         skipped: Option<i64>,
     },
     Select(Selection, Vec<Value>),
+    Checkpoint(Scan),
     Dedupe,
     Triaged,
     Complete(&'static str),
@@ -60,6 +64,7 @@ pub enum MemoryProgress {
     Busy,
     Retry,
     Continue,
+    Scanned,
 }
 
 impl<M: Send> PgTx<M> {
@@ -68,16 +73,17 @@ impl<M: Send> PgTx<M> {
         if settings["enabled"] != 1 {
             return Ok(None);
         }
-        let current:Option<(i64,i64,i64,i64,Option<String>)>=sqlx::query_as(
-            "SELECT s.cursor_seq,s.cursor_offset,s.next_attempt,s.version,w.id
+        let current:Option<(i64,i64,i64,i64,Option<String>,i64)>=sqlx::query_as(
+            "SELECT s.cursor_seq,s.cursor_offset,s.next_attempt,s.version,w.id,h.privacy_epoch
              FROM app.assistant_memory_settings s
              JOIN app.bots b ON b.wid=s.wid AND b.id=s.bot_id
+             JOIN app.sync_head h ON h.wid=s.wid
              LEFT JOIN app.memory_work w ON w.wid=s.wid AND w.bot_id=s.bot_id
              WHERE s.wid=app.current_wid() AND s.bot_id=$1 AND b.owner_user_id=$2 AND b.status='active'
               AND s.enabled=1 AND s.next_attempt<=$3 AND (w.id IS NULL OR w.organizer IS NOT NULL)
               AND NOT EXISTS(SELECT FROM app.memory_blocked h WHERE h.kind='bots' AND h.id=s.bot_id)")
             .bind(bot).bind(owner).bind(now()).fetch_optional(self.connection()).await.map_err(db_error)?;
-        let Some((cursor, offset, attempt, version, organizer)) = current else {
+        let Some((cursor, offset, attempt, version, organizer, privacy)) = current else {
             return Ok(None);
         };
         let import = sqlx::query_as(
@@ -101,6 +107,7 @@ impl<M: Send> PgTx<M> {
             offset,
             attempt,
             version,
+            privacy,
             import,
             migrations,
             organizer,
@@ -141,42 +148,22 @@ impl<M: Send> PgTx<M> {
             ));
         }
 
-        if topics["state"] == "done" {
-            if state.migrations["classes-v1"]["state"] == "running" {
-                let rows = self.selection(owner, bot, Selection::Classes, &[]).await?;
-                let action = if rows.is_empty() {
-                    Action::Complete("classes-v1")
-                } else {
-                    Action::Select(Selection::Classes, rows)
-                };
-                return Ok((action, empty));
-            }
-            if state.migrations["dedupe-v1"]["state"] == "running" {
-                return Ok((Action::Dedupe, empty));
-            }
-        }
-        if topics["state"] == "running"
+        let stage = if topics["state"] == "done"
+            && state.migrations["classes-v1"]["state"] == "running"
+        {
+            Selection::Classes
+        } else if topics["state"] == "done" && state.migrations["dedupe-v1"]["state"] == "running" {
+            return Ok((Action::Dedupe, empty));
+        } else if topics["state"] == "running"
             && topics["triaged_rowid"].as_i64() < topics["snapshot_rowid"].as_i64()
         {
-            for stage in [Selection::Orphans, Selection::Migrate] {
-                let rows = self.selection(owner, bot, stage, &[]).await?;
-                if !rows.is_empty() {
-                    return Ok((Action::Select(stage, rows), empty));
-                }
-            }
-            return Ok((Action::Triaged, empty));
-        }
-        let rows = self.selection(owner, bot, Selection::Topics, &[]).await?;
-        if !rows.is_empty() {
-            return Ok((Action::Select(Selection::Topics, rows), empty));
-        }
-        if topics["state"] == "running" {
-            return Ok((Action::Complete("topics-v1"), empty));
-        }
+            Selection::Migrate
+        } else {
+            Selection::Topics
+        };
         Ok((
-            self.episode_page(owner, bot)
-                .await?
-                .map_or(Action::Idle, Action::Episode),
+            self.scan_action(owner, bot, state, stage, MAX_SCAN_PAGES)
+                .await?,
             empty,
         ))
     }
@@ -296,7 +283,10 @@ impl PgWrite {
             };
             match self.submit_plan(owner, ports, plan, proposal).await? {
                 Ok(MemoryProgress::Continue) => continue,
-                result => return Ok(result.map(|p| p == MemoryProgress::Moved)),
+                result => {
+                    return Ok(result
+                        .map(|p| matches!(p, MemoryProgress::Moved | MemoryProgress::Scanned)));
+                }
             }
         }
         Ok(Ok(true))
@@ -324,7 +314,28 @@ impl PgWrite {
         if let Some(job) = empty_review {
             self.sweep_reviews(owner, Some(&job)).await?;
         }
+        // A completed pass and its effect share the submission savepoint.
+        // An orphan/terminal transition clears the cursor in move_migration.
+        let consume = match &action {
+            Action::Select(Selection::Orphans, _) => None,
+            Action::Select(stage, _) => Some(stage.migration()),
+            Action::Episode(_) | Action::Idle => Some("topics-v1"),
+            _ => None,
+        };
+        if let Some(name) = consume
+            && !state.migrations[name]["scan_progress"].is_null()
+        {
+            self.save_scan(bot, &state, name, None).await?;
+        }
         let (kind, rows, episode) = match action {
+            Action::Checkpoint(scan) => {
+                if scan.resolve(self, owner, bot).await?.is_none() {
+                    return Err(CoreError::Conflict);
+                }
+                self.save_scan(bot, &state, scan.migration(), Some(json!(scan)))
+                    .await?;
+                return Ok(Step::Done(Scanned));
+            }
             Action::Organizer => {
                 let Some(queue) = ports.organizer() else {
                     return Ok(Step::Done(Idle));
@@ -413,7 +424,11 @@ impl PgWrite {
                     return Err(CoreError::Conflict);
                 }
                 if stage == Selection::Orphans {
-                    self.retire_memories(&ids).await?;
+                    let versions = rows
+                        .iter()
+                        .map(|row| row["version"].as_i64().ok_or(CoreError::Conflict))
+                        .collect::<Result<Vec<_>>>()?;
+                    self.retire_tree(&ids, Some(&versions)).await?;
                     self.move_migration(
                         bot,
                         &state,
@@ -520,6 +535,31 @@ impl PgWrite {
         })))
     }
 
+    async fn save_scan(
+        &mut self,
+        bot: &str,
+        state: &State,
+        name: &str,
+        progress: Option<Value>,
+    ) -> Result<()> {
+        // CAS also covers the previous continuation. Never clobber another
+        // reader's page or rewind a migration on a stale retry.
+        if exec!(
+            self,
+            "UPDATE app.assistant_memory_migrations q SET scan_progress=$4
+            WHERE q.wid=app.current_wid() AND q.bot_id=$1 AND q.name=$2 AND (to_jsonb(q)-'wid')=$3
+              AND NOT EXISTS(SELECT FROM app.memory_work WHERE wid=q.wid AND bot_id=q.bot_id)",
+            bot,
+            name,
+            &state.migrations[name],
+            progress
+        ) != 1
+        {
+            return Err(CoreError::Conflict);
+        }
+        Ok(())
+    }
+
     async fn move_migration(
         &mut self,
         bot: &str,
@@ -528,7 +568,7 @@ impl PgWrite {
         change: &str,
         value: i64,
     ) -> Result<()> {
-        let sql=format!("UPDATE app.assistant_memory_migrations q SET {change}
+        let sql=format!("UPDATE app.assistant_memory_migrations q SET {change},scan_progress=NULL
             WHERE wid=app.current_wid() AND bot_id=$1 AND name=$2 AND state='running' AND (to_jsonb(q)-'wid')=$3");
         if exec!(self, &sql, bot, name, &state.migrations[name], value) != 1 {
             return Err(CoreError::Conflict);

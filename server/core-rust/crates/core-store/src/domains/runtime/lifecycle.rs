@@ -1,5 +1,7 @@
 use super::*;
 use crate::domains::conversations::Services;
+mod completion;
+use completion::{Completion, RetryWindow};
 
 impl<M: Send> crate::postgres::PgTx<M> {
     /// Only the owner's chat or its named topic may receive live SSE.
@@ -88,16 +90,24 @@ impl PgWrite {
             String,
             i64,
             i64,
+            Option<String>,
         );
-        let expired:Vec<Expired>=rows!(self,"SELECT l.run_id,l.generation,l.task_id,c.bot_id,l.conversation_id,l.runtime_id,l.deadline_ms,l.through
-          FROM app.run_lease l JOIN app.conversations c ON c.id=l.conversation_id WHERE l.owner_epoch=$1 AND l.deadline_ms<=$2
+        let expired:Vec<Expired>=rows!(self,"SELECT l.run_id,l.generation,l.task_id,c.bot_id,l.conversation_id,l.runtime_id,l.deadline_ms,l.through,l.completion_code
+          FROM app.run_lease l JOIN app.conversations c ON c.id=l.conversation_id
+          JOIN app.bots b ON b.id=c.bot_id AND b.owner_user_id=c.owner_user_id AND b.status<>'deleted'
+          WHERE l.owner_epoch=$1 AND l.deadline_ms<=$2
           AND c.status='open' AND (
              (l.task_id IS NULL AND EXISTS(SELECT FROM app.maintenance_runs WHERE id=l.run_id AND status='active'))
-             OR EXISTS(SELECT FROM app.tasks t WHERE t.id=l.task_id AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL))
+             OR EXISTS(SELECT FROM app.tasks t WHERE t.id=l.task_id AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL
+             AND t.conversation_id=c.id AND t.bot_id=c.bot_id AND t.owner_user_id=c.owner_user_id
+             AND NOT EXISTS(SELECT FROM app.memory_pending_targets p WHERE p.kind='tasks' AND p.target_id=t.id)
+             AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks f WHERE f.task_id=t.id)))
           AND NOT EXISTS(SELECT FROM app.runtime_batch_retry b WHERE b.kind='expire' AND b.item=l.run_id AND b.next_ms>$2)
           ORDER BY c.bot_id,l.conversation_id LIMIT 8",number(self.fence().epoch())?,now());
         let mut batch = BatchProgress::new(expired.len() == 8);
-        for (id, generation, task, bot, conversation, runtime, deadline, through) in expired {
+        for (id, generation, task, bot, conversation, runtime, deadline, through, completion) in
+            expired
+        {
             if self.batch_full() {
                 batch.more = true;
                 break;
@@ -116,11 +126,7 @@ impl PgWrite {
             // A lease deadline is not a user cancellation. A model may have
             // completed (and billed) even if its usage could not be recorded.
             let result = self
-                .interrupt_run(
-                    &run,
-                    RunOutcome::Recoverable(FailureCode::ModelTimeout),
-                    ports,
-                )
+                .apply_completion(&run, completion.as_deref(), ports)
                 .await;
             batch.record(
                 self.finish_runtime_item("expire", &run.id, now(), result.map(|_| true))
@@ -195,14 +201,9 @@ impl PgWrite {
             task,
             ended
         );
-        exec!(self, "DELETE FROM app.run_lease WHERE task_id=$1", task);
-        // Preserve unknown external evidence for a late matching receipt.
-        // A stopped task cannot consume another result. Its pending IDs
-        // would otherwise be looked up under the *next* task forever.
-        exec!(self,"DELETE FROM app.pending_tool p WHERE p.conversation_id=(SELECT conversation_id FROM app.tasks WHERE id=$1) AND EXISTS (
-                SELECT FROM app.runtime_proposal r WHERE r.conversation_id=p.conversation_id AND r.call_id=p.call_id AND r.task_id=$1
-                UNION ALL SELECT FROM app.tool_calls c WHERE c.conversation_id=p.conversation_id AND c.id=p.call_id AND c.task_id=$1
-                UNION ALL SELECT FROM app.chat_provenance c WHERE c.conversation_id=p.conversation_id AND c.event_id=p.event_id AND c.task_id=$1)",task);
+        exec!(self, "WITH released AS (DELETE FROM app.run_lease WHERE task_id=$1 RETURNING run_id)
+            DELETE FROM app.runtime_batch_retry b USING released r WHERE b.kind='expire' AND b.item=r.run_id", task);
+        self.clear_task_pending(task).await?;
         exec!(self,"INSERT INTO app.audit_records(wid,id,workspace_id,actor_user_id,action,entity_type,entity_id,details_json,created_at)
                 SELECT wid,gen_random_uuid()::text,workspace_id,NULL,'tool.closed_unknown','tool_call',id,
                 jsonb_build_object('reason','task_cancelled')::text,$2 FROM app.tool_calls
@@ -212,12 +213,32 @@ impl PgWrite {
         Ok(())
     }
 
+    async fn clear_task_pending(&mut self, task: &str) -> Result<()> {
+        // Preserve unknown external evidence for a late matching receipt.
+        // A terminal task cannot consume another result. Its pending IDs
+        // would otherwise be looked up under the *next* task forever.
+        exec!(
+            self,
+            "UPDATE app.runtime_deliveries d SET status='blocked'
+            FROM app.tool_calls c WHERE c.task_id=$1 AND d.status='pending'
+            AND (d.wid,d.tool_call_id,d.runtime_session_id,d.conversation_id) =
+                (c.wid,c.id,c.runtime_session_id,c.conversation_id)",
+            task
+        );
+        exec!(self,"DELETE FROM app.pending_tool p WHERE p.conversation_id=(SELECT conversation_id FROM app.tasks WHERE id=$1) AND EXISTS (
+                SELECT FROM app.runtime_proposal r WHERE r.conversation_id=p.conversation_id AND r.call_id=p.call_id AND r.task_id=$1
+                UNION ALL SELECT FROM app.tool_calls c WHERE c.conversation_id=p.conversation_id AND c.id=p.call_id AND c.task_id=$1
+                UNION ALL SELECT FROM app.chat_provenance c WHERE c.conversation_id=p.conversation_id AND c.event_id=p.event_id AND c.task_id=$1)",task);
+        Ok(())
+    }
+
     /// Called once on boot before any work is admitted. A claimed effect can
     /// return to ready, but a sending mutation is never inferred safe from EOF.
     pub async fn recover_runs(&mut self, ports: &Ports) -> Result<()> {
         self.invalidate_runtime();
         self.recover_effects().await?;
         let at = now();
+        let pending = self.recover_completions(at).await?;
         exec!(
             self,
             "UPDATE app.model_invocations SET status='unknown',finished_at=$1 WHERE status='in_flight'",
@@ -228,17 +249,19 @@ impl PgWrite {
         exec!(
             self,
             "UPDATE app.task_runs r SET status='interrupted',ended_at=$1 WHERE r.ended_at IS NULL
-             AND NOT EXISTS(SELECT FROM app.tasks t WHERE t.id=r.task_id AND t.status='cancelling')",
+             AND NOT EXISTS(SELECT FROM app.tasks t WHERE t.id=r.task_id AND t.status='cancelling')
+             AND NOT EXISTS(SELECT FROM app.run_lease l WHERE l.run_id=r.id AND l.completion_code IS NOT NULL)",
             at
         );
         exec!(
             self,
-            "UPDATE app.maintenance_runs SET status='interrupted',ended_at=$1 WHERE status='active'",
+            "UPDATE app.maintenance_runs m SET status='interrupted',ended_at=$1 WHERE status='active'
+             AND NOT EXISTS(SELECT FROM app.run_lease l WHERE l.run_id=m.id AND l.completion_code IS NOT NULL)",
             at
         );
         exec!(
             self,
-            "DELETE FROM app.run_lease l WHERE NOT EXISTS(
+            "DELETE FROM app.run_lease l WHERE l.completion_code IS NULL AND NOT EXISTS(
              SELECT FROM app.tasks t WHERE t.id=l.task_id AND t.status='cancelling')"
         );
         exec!(
@@ -248,7 +271,8 @@ impl PgWrite {
         exec!(self,"UPDATE app.tasks t SET status=CASE WHEN EXISTS(SELECT FROM app.tool_calls c WHERE c.task_id=t.id AND c.status='unknown') THEN 'needs_reconciliation'
            WHEN EXISTS(SELECT FROM app.tool_calls c WHERE c.task_id=t.id AND c.status='awaiting_approval') THEN 'awaiting_approval' ELSE 'queued' END,
            run_generation=greatest(run_generation,coalesce((SELECT run_no FROM app.task_runs WHERE task_id=t.id ORDER BY run_no DESC LIMIT 1),0))+1,
-           version=version+1 WHERE status IN ('running','paused','queued')");
+           version=version+1 WHERE status IN ('running','paused','queued')
+           AND NOT EXISTS(SELECT FROM app.run_lease l WHERE l.task_id=t.id AND l.generation=t.run_generation AND l.completion_code IS NOT NULL)");
         exec!(self,"INSERT INTO app.chat_dispatch(wid,task_id,selection,due_ms) SELECT wid,id,'{}',$1 FROM app.tasks
              WHERE ended_at IS NULL AND status<>'cancelling' ON CONFLICT(wid,task_id) DO UPDATE SET stream_text=''",at);
         // A migrated workspace has no due rows yet. Re-arm idle owner
@@ -267,6 +291,9 @@ impl PgWrite {
           AND NOT EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
          ON CONFLICT DO NOTHING",at);
         self.drain_stops(ports).await?;
+        if pending {
+            self.notify_on_commit("runtime.stop");
+        }
         self.notify_on_commit(MAINTAIN);
         self.notify_on_commit(DISPATCH);
         self.notify_on_commit(TOOLS);
@@ -531,14 +558,14 @@ impl PgWrite {
     /// A withdrawal advanced the session after claim, before the supervisor
     /// started. Lost authority, stops and expired leases have their own owners.
     pub async fn requeue_unstarted_run(&mut self, run: &Run, ports: &Ports) -> Result<()> {
-        let advanced: bool = val!(
-            self,
-            "SELECT EXISTS(SELECT FROM app.session_checkpoint
-                WHERE conversation_id=$1 AND through>$2)",
-            &run.conversation,
-            run.through
-        );
-        if !advanced || self.assert_run(run).await? != run.through {
+        if !self.withdrawn_before_start(run).await? {
+            return Err(CoreError::StaleFence);
+        }
+        self.requeue_withdrawn(run, ports, true).await
+    }
+
+    async fn requeue_withdrawn(&mut self, run: &Run, ports: &Ports, live: bool) -> Result<()> {
+        if self.check_lease(run, live).await? != run.through {
             return Err(CoreError::StaleFence);
         }
         if let Some(task) = &run.task {
@@ -551,7 +578,7 @@ impl PgWrite {
             "SELECT EXISTS(SELECT FROM app.model_invocations WHERE run_id=$1)",
             &run.id
         );
-        if issued || self.assert_run(run).await? != run.through {
+        if issued || self.check_lease(run, live).await? != run.through {
             return Err(CoreError::StaleFence);
         }
         // Back off across successive withdrawals without consuming model retries.
@@ -565,7 +592,12 @@ impl PgWrite {
             );
             if active {
                 return self
-                    .interrupt_run(run, RunOutcome::UnknownEffect, ports)
+                    .interrupt_owned_run(
+                        run,
+                        Completion::Failure(FailureCode::UnknownEffect),
+                        RetryWindow::Closed,
+                        ports,
+                    )
                     .await;
             }
             self.transition_run_task(task, run.generation, "queued", None)
@@ -621,7 +653,33 @@ impl PgWrite {
         outcome: RunOutcome,
         ports: &Ports,
     ) -> Result<()> {
-        // The reaper also uses this path after the deadline.
+        if outcome == RunOutcome::Completed {
+            return Err(CoreError::Conflict);
+        }
+        self.settle_run_exit(run, &Ok(Some(outcome)), ports).await
+    }
+
+    async fn apply_completion(
+        &mut self,
+        run: &Run,
+        code: Option<&str>,
+        ports: &Ports,
+    ) -> Result<()> {
+        let (completion, window) = Completion::expired(code);
+        if completion == Completion::Unstarted && self.withdrawn_before_start(run).await? {
+            return self.requeue_withdrawn(run, ports, false).await;
+        }
+        self.interrupt_owned_run(run, completion, window, ports)
+            .await
+    }
+
+    async fn interrupt_owned_run(
+        &mut self,
+        run: &Run,
+        completion: Completion,
+        window: RetryWindow,
+        ports: &Ports,
+    ) -> Result<()> {
         self.check_lease(run, false).await?;
         if let Some(task) = &run.task {
             // Settle a stable set of effects even if a worker was preparing
@@ -629,65 +687,79 @@ impl PgWrite {
             self.advance_execution(task, run.generation).await?;
         }
         self.invalidate_runtime();
+        // A runner cancellation is not proof of a model cancellation.
+        // An explicit user stop already owns a different generation.
         exec!(
             self,
-            "UPDATE app.model_invocations SET status=$3,finished_at=$2 WHERE run_id=$1 AND status='in_flight'",
+            "UPDATE app.model_invocations SET status='unknown',finished_at=$2
+              WHERE run_id=$1 AND status='in_flight'",
             &run.id,
-            now(),
-            if outcome == RunOutcome::Cancelled {
-                "cancelled"
-            } else {
-                "unknown"
-            }
+            now()
         );
         if let Some(task) = &run.task {
-            let active: bool = val!(
+            // If a receipt wins the tool version race, classify the committed
+            // state. Never park a confirmed delivery waiting for another receipt.
+            exec!(
                 self,
-                "SELECT EXISTS(SELECT FROM app.tool_calls WHERE task_id=$1 AND status IN ('executing','unknown'))",
+                "UPDATE app.tool_calls SET status='unknown',version=version+1
+                WHERE task_id=$1 AND status='executing'",
                 task
             );
-            let decision = if active {
-                RunOutcome::UnknownEffect
+            // A late direct close cannot replace a durable handoff. Read the
+            // authoritative cutoff in the same snapshot as the effect ledger.
+            let (tool_unknown, model_unknown, lease_deadline): (bool, bool, i64) =
+                get!(self,
+                "SELECT EXISTS(SELECT FROM app.tool_calls WHERE task_id=$1 AND status='unknown'),
+                    EXISTS(SELECT FROM app.model_invocations WHERE run_id=$2 AND status='unknown'),
+                    l.deadline_ms FROM app.run_lease l WHERE l.run_id=$2
+                    AND (NOT $3 OR l.completion_code IS NULL)",
+                task,&run.id,window == RetryWindow::Direct)
+                .ok_or(CoreError::Conflict)?;
+            let decision = if tool_unknown || model_unknown {
+                Completion::Failure(FailureCode::UnknownEffect)
             } else {
-                outcome
+                completion
             };
-            let code = match decision {
-                RunOutcome::UnknownEffect => FailureCode::UnknownEffect,
-                RunOutcome::Recoverable(code) => code,
-                RunOutcome::Cancelled => FailureCode::Cancelled,
-                RunOutcome::AwaitingApproval => FailureCode::PermitDenied,
-                RunOutcome::Completed => return Err(CoreError::Conflict),
-            };
-            let text = failure_text(code);
-            if code == FailureCode::UnknownEffect {
-                exec!(
+            let text = decision.text();
+            let at = now();
+            // Tool reconciliation has a receipt path. Model-only uncertainty
+            // is terminal, preserving the invocation ledger for accounting.
+            if tool_unknown {
+                self.transition_run_task(task, run.generation, "needs_reconciliation", Some(text))
+                    .await?;
+                self.publish_result(run, task, "error", text).await?;
+            } else if decision == Completion::Park {
+                let waiting: bool = val!(
                     self,
-                    "UPDATE app.tool_calls SET status='unknown',version=version+1 WHERE task_id=$1 AND status='executing'",
+                    "SELECT EXISTS(SELECT FROM app.tool_calls WHERE task_id=$1 AND status='awaiting_approval')",
                     task
                 );
-                self.transition_run_task(task,run.generation,"needs_reconciliation",Some(text)).await?;
-                self.publish_result(run, task, "error", text).await?;
-            } else if decision == RunOutcome::AwaitingApproval {
-                let waiting:bool=val!(self,"SELECT EXISTS(SELECT FROM app.tool_calls WHERE task_id=$1 AND status='awaiting_approval')",task);
-                let status=if waiting {"awaiting_approval"} else {"queued"};
-                self.transition_run_task(task,run.generation,status,None).await?;
-            } else if code.transient()
-                && run.deadline > now()
+                let status = if waiting { "awaiting_approval" } else { "queued" };
+                self.transition_run_task(task, run.generation, status, None).await?;
+                if !waiting {
+                    self.notify_on_commit(DISPATCH);
+                }
+            } else if decision.transient()
+                && window.open(run.deadline, lease_deadline, at)
                 && exec!(
                     self,
                     "UPDATE app.chat_dispatch SET retries=retries+1,due_ms=$2+1000::bigint*(1<<retries) WHERE task_id=$1 AND retries<3
-                           AND NOT EXISTS(SELECT FROM app.tool_calls WHERE task_id=$1 AND status IN ('ready','proposed','awaiting_approval','executing','unknown'))",
+                           AND NOT EXISTS(SELECT FROM app.model_invocations WHERE run_id=$3 AND status IN ('succeeded','unknown','in_flight'))
+                           AND NOT EXISTS(SELECT FROM app.tool_calls WHERE task_id=$1 AND status IN ('ready','proposed','awaiting_approval','executing','unknown','succeeded'))",
                     task,
-                    now()
+                    at,
+                    &run.id
                 ) == 1
             {
                 self.transition_run_task(task, run.generation, "queued", None).await?;
                 self.notify_on_commit(DISPATCH);
             } else {
                 self.publish_result(run, task, "error", text).await?;
+                self.clear_task_pending(task).await?;
                 self.terminate_task(
-                    task,run.generation,
-                    if code == FailureCode::Cancelled {
+                    task,
+                    run.generation,
+                    if decision == Completion::Failure(FailureCode::Cancelled) {
                         "cancelled"
                     } else {
                         "failed"

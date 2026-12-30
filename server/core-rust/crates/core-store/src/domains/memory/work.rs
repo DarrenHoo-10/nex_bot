@@ -4,6 +4,7 @@ mod plan;
 mod selection;
 use pages::*;
 pub use plan::{MemoryPlan, MemoryProgress};
+use selection::Selection;
 pub type Ports = dyn MemoryPorts<PgRead, PgWrite>;
 
 fn episode_fields(output: &Value) -> Result<(String, String)> {
@@ -325,9 +326,17 @@ impl PgWrite {
             serde_json::from_value(w["source_ids"].clone()).map_err(|_| CoreError::Internal)?;
         let kind = string(w, "kind");
         let mut episode_digest = None;
-        let sources: Vec<Value> = if matches!(kind, "topic" | "topic-correction" | "migrate") {
-            self.topic_batch(owner, bot, kind).await?
-        } else if matches!(kind, "classes-v1" | "dedupe-v1") {
+        // Rebuild the submitted slice, not a new selection from the start
+        // of the migration. The exact order and input digest are checked below.
+        let stage = match kind {
+            "topic" | "topic-correction" => Some(Selection::Topics),
+            "migrate" => Some(Selection::Migrate),
+            "classes-v1" => Some(Selection::Classes),
+            _ => None,
+        };
+        let sources: Vec<Value> = if let Some(stage) = stage {
+            self.selection(owner, bot, stage, &ids).await?
+        } else if kind == "dedupe-v1" {
             self.cleanup_batch(owner, bot, kind, &ids).await?
         } else if kind == "message-deletion" {
             self.review_sources(owner, bot, None).await?.0

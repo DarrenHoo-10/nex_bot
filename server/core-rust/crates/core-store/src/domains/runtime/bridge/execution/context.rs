@@ -9,21 +9,24 @@ use core_domain::domains::{
 
 pub(super) struct Audience {
     pub task: String,
+    pub generation: Option<i64>,
     pub caller: Caller,
 }
 
 impl Audience {
     // Maintenance has no grant of its own. Resolve the same last task as the
     // model selection to establish its audience without granting it tools.
-    pub async fn resolve(
-        tx: &mut PgWrite,
+    pub async fn resolve<M: Send>(
+        tx: &mut PgTx<M>,
         conversation: &str,
         bot: &str,
         task: Option<&str>,
     ) -> Result<Self> {
-        let (task,): (String,) = get!(
+        let (task, generation): (String, Option<i64>) = get!(
             tx,
-            "SELECT id FROM app.tasks t WHERE t.wid=app.current_wid() AND t.conversation_id=$1
+            "SELECT id,CASE WHEN ended_at IS NULL AND status='queued' THEN run_generation+1
+                            WHEN ended_at IS NULL AND status='running' THEN run_generation END
+             FROM app.tasks t WHERE t.wid=app.current_wid() AND t.conversation_id=$1
                AND t.bot_id=$2 AND t.owner_user_id='local-owner' AND ($3::text IS NULL OR t.id=$3)
              ORDER BY t.created_at DESC,t.legacy_seq DESC LIMIT 1",
             conversation,
@@ -32,7 +35,11 @@ impl Audience {
         )
         .ok_or(CoreError::Forbidden)?;
         let caller = tx.tool_caller(&task).await?;
-        Ok(Self { task, caller })
+        Ok(Self {
+            task,
+            generation,
+            caller,
+        })
     }
 
     pub fn external(&self) -> bool {
@@ -414,6 +421,7 @@ mod tests {
         ] {
             let mut scope = Audience {
                 task: "t".into(),
+                generation: Some(1),
                 caller: Caller {
                     source,
                     role: catalog::Origin::Owner,

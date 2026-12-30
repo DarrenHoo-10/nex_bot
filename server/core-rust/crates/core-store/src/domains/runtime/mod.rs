@@ -47,7 +47,8 @@ pub mod state;
 pub use batch::BatchProgress;
 mod effects;
 mod registration;
-pub use registration::{ToolReceipt, UsageReceipt};
+pub use registration::{CheckpointRegistration, ToolReceipt, UsageReceipt};
+mod claim;
 mod history;
 mod lifecycle;
 mod opening;
@@ -91,6 +92,13 @@ impl<M: Send> crate::postgres::PgTx<M> {
 }
 
 impl PgWrite {
+    fn audit_actor(&self) -> Option<String> {
+        match self.context().principal() {
+            Principal::User(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
     /// Shared append-only audit entry for all workspace domains. Supply only
     /// the domain's safe projection. Actor, workspace and time come from Core.
     /// The caller owns the transition and commit.
@@ -101,10 +109,7 @@ impl PgWrite {
         key: &str,
         details: Value,
     ) -> Result<()> {
-        let actor = match self.context().principal() {
-            Principal::User(s) => Some(s.clone()),
-            _ => None,
-        };
+        let actor = self.audit_actor();
         exec!(self,"INSERT INTO app.audit_records(wid,id,workspace_id,actor_user_id,action,entity_type,entity_id,details_json,created_at)
             VALUES(app.current_wid(),$1,'personal',$2,$3,$4,$5,$6,$7)",id(),actor,action,kind,key,details.to_string(),now());
         Ok(())
@@ -125,285 +130,27 @@ impl PgWrite {
     // predicate, so a concurrent stop either sees the new work or wins
     // first. Never advance it for a stream batch or a receipt replay.
     async fn advance_execution(&mut self, task: &str, generation: i64) -> Result<()> {
-        if exec!(
-            self,
-            "UPDATE app.tasks SET version=version+1 WHERE id=$1
+        let started = std::time::Instant::now();
+        let result = sqlx::query(
+            "UPDATE app.tasks SET version=version+1 WHERE wid=app.current_wid() AND id=$1
             AND status='running' AND run_generation=$2 AND ended_at IS NULL",
-            task,
-            generation
-        ) != 1
-        {
+        )
+        .bind(task)
+        .bind(generation)
+        .execute(self.connection())
+        .await
+        .map_err(db_error);
+        let elapsed = started.elapsed().as_millis();
+        if elapsed >= 50 || result.is_err() {
+            eprintln!(
+                "D08 db=advance_execution elapsed_ms={elapsed} busy={}",
+                matches!(result, Err(CoreError::Busy))
+            );
+        }
+        if result?.rows_affected() != 1 {
             return Err(CoreError::StaleFence);
         }
         Ok(())
-    }
-
-    pub async fn claim_run(
-        &mut self,
-        maintenance: bool,
-        ports: &Ports,
-    ) -> Result<Option<(Run, StartRun)>> {
-        type DueRow = (
-            String,
-            String,
-            String,
-            String,
-            Value,
-            Option<String>,
-            i64,
-            i64,
-        );
-        let candidate: Option<DueRow> = if maintenance {
-            get!(self,"SELECT c.id,c.bot_id,r.id,last.id,coalesce(d.selection,'{}'),m.reason,m.estimate,m.generation FROM app.runtime_maintenance_due m
-             JOIN app.conversations c ON m.conversation_id=c.id JOIN app.runtime_sessions r ON r.conversation_id=c.id AND r.status='active'
-             JOIN LATERAL (SELECT id FROM app.tasks WHERE conversation_id=c.id ORDER BY created_at DESC,legacy_seq DESC LIMIT 1) last ON true
-             JOIN app.agent_task_links a ON a.task_id=last.id AND a.origin='owner'
-             LEFT JOIN app.chat_dispatch d ON d.task_id=last.id
-             WHERE m.due_ms<=$1 AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=last.id)
-             AND NOT EXISTS(SELECT FROM app.memory_pending_targets WHERE kind='tasks' AND target_id=last.id)
-             AND c.status='open' AND NOT EXISTS(SELECT FROM app.tasks WHERE conversation_id=c.id AND ended_at IS NULL)
-             AND NOT EXISTS(SELECT FROM app.agent_topic_inputs WHERE conversation_id=c.id AND status='pending')
-             AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=c.id)
-             AND NOT EXISTS(SELECT FROM app.agent_topic_children WHERE conversation_id=c.id)
-             ORDER BY m.due_ms LIMIT 1",now())
-        } else {
-            get!(self,"SELECT t.conversation_id,t.bot_id,r.id,t.id,d.selection,NULL::text,0::bigint,t.run_generation FROM app.tasks t
-             JOIN app.chat_dispatch d ON d.task_id=t.id JOIN app.runtime_sessions r ON r.conversation_id=t.conversation_id AND r.status='active'
-             WHERE t.status='queued' AND t.ended_at IS NULL AND d.due_ms<=$1 AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=t.conversation_id)
-             AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=t.id)
-             AND NOT EXISTS(SELECT FROM app.memory_pending_targets WHERE kind='tasks' AND target_id=t.id)
-             ORDER BY d.due_ms,t.created_at,t.legacy_seq LIMIT 1",now())
-        };
-        let Some((conversation, bot, runtime, model_task, selection, reason, estimate, generation)) =
-            candidate
-        else {
-            return Ok(None);
-        };
-        if self.retired_task(&model_task).await? {
-            // Park only the scheduler entry. Keep the task, its selection,
-            // partial output and delivery receipts for the owner.
-            if maintenance {
-                exec!(
-                    self,
-                    "UPDATE app.runtime_maintenance_due SET due_ms=$2 WHERE conversation_id=$1",
-                    &conversation,
-                    i64::MAX
-                );
-            } else {
-                exec!(
-                    self,
-                    "UPDATE app.chat_dispatch SET due_ms=$2 WHERE task_id=$1",
-                    &model_task,
-                    i64::MAX
-                );
-            }
-            return Ok(None);
-        }
-        let owner = self.authorize_inbox(&bot).await?;
-        let live: bool = val!(
-            self,
-            "SELECT EXISTS(SELECT FROM app.conversations c
-           WHERE c.id=$1 AND c.bot_id=$2 AND c.status='open'
-           AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=$1))",
-            &conversation,
-            &bot
-        );
-        if !live {
-            return Ok(None);
-        }
-        let reason = reason.map(|s| {
-            if s == "budget" {
-                MaintainReason::Budget
-            } else {
-                MaintainReason::Prepare
-            }
-        });
-        let saved = self.saved_selection(&model_task).await?;
-        let needs_pin = saved.is_none();
-        let mut work = Candidate {
-            conversation,
-            bot,
-            runtime,
-            task: (!maintenance).then(|| model_task.clone()),
-            selection: saved.unwrap_or(selection),
-            reason,
-            estimate,
-        };
-        let planned = async {
-            let settings = ports.run_options(self, &work).await?;
-            // Maintenance inherits the last task's pinned selection but has
-            // no task principal, tool privileges or input delivery of its own.
-            let model = ports
-                .task_model(self, &work.bot, &model_task, &work.selection)
-                .await?;
-            model.plan(settings)
-        }
-        .await;
-        let mut plan = match planned {
-            Ok(plan) => plan,
-            // A capacity/gate failure for one bot must not indefinitely hold
-            // the head of the queue for unrelated conversations.
-            Err(CoreError::Busy | CoreError::RateLimited | CoreError::Timeout) => {
-                if let Some(task) = &work.task {
-                    exec!(
-                        self,
-                        "UPDATE app.chat_dispatch SET due_ms=$2 WHERE task_id=$1",
-                        task,
-                        now() + 2000
-                    );
-                } else {
-                    exec!(
-                        self,
-                        "UPDATE app.runtime_maintenance_due SET due_ms=$2 WHERE conversation_id=$1",
-                        &work.conversation,
-                        now() + 30000
-                    );
-                }
-                return Ok(None);
-            }
-            Err(
-                error @ (CoreError::Forbidden
-                | CoreError::Unauthorized
-                | CoreError::NotFound
-                | CoreError::Invalid),
-            ) => {
-                let message = if matches!(error, CoreError::Unauthorized | CoreError::Forbidden) {
-                    "登录或权限已失效，请重新登录后发送新消息"
-                } else {
-                    failure_text(FailureCode::InvalidConfig)
-                };
-                if let Some(task) = &work.task {
-                    if exec!(
-                        self,
-                        "UPDATE app.tasks SET status='failed',ended_at=$2,result_summary=$3,version=version+1 WHERE id=$1 AND status='queued' AND ended_at IS NULL AND run_generation=$4",
-                        task,
-                        now(),
-                        message,
-                        generation
-                    ) == 1
-                    {
-                        exec!(self,"UPDATE app.runtime_input_deliveries SET status='discarded' WHERE status IN ('pending','applied') AND input_id IN
-                         (SELECT id FROM app.conversation_inputs WHERE task_id=$1)",task);
-                        let direct: bool = val!(
-                            self,
-                            "SELECT EXISTS(SELECT FROM app.agent_task_links WHERE task_id=$1 AND origin='owner')",
-                            task
-                        );
-                        if direct {
-                            self.publish_chat_at(
-                                Publication {
-                                    bot: &work.bot,
-                                    role: "system",
-                                    kind: "error",
-                                    content: message,
-                                    source: &format!("error:{task}"),
-                                    task: Some(task),
-                                    conversation: Some(&work.conversation),
-                                    sender: None,
-                                },
-                                generation,
-                            )
-                            .await?;
-                        }
-                        exec!(
-                            self,
-                            "UPDATE app.inbox SET active_task_id=NULL WHERE active_task_id=$1",
-                            task
-                        );
-                        self.audit_run("run.denied", "task", task, json!({"stage":"claim"}))
-                            .await?;
-                        ports.ended(self, task, "failed").await?;
-                        self.notify_on_commit(DUE);
-                    }
-                } else {
-                    exec!(
-                        self,
-                        "DELETE FROM app.runtime_maintenance_due WHERE conversation_id=$1",
-                        &work.conversation
-                    );
-                }
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-        if maintenance && !self.maintenance_target(&mut work, &plan.start).await? {
-            return Ok(None);
-        }
-        let time = now();
-        if plan.start.deadline <= time {
-            return Err(CoreError::Timeout);
-        }
-        let run_id = id();
-        let generation = if let Some(task) = &work.task {
-            let row:Option<(i64,)>=get!(self,"UPDATE app.tasks SET status='running',run_generation=run_generation+1,version=version+1
-              WHERE id=$1 AND status='queued' AND ended_at IS NULL AND run_generation=$2
-              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=$1)
-              AND NOT EXISTS(SELECT FROM app.memory_pending_targets WHERE kind='tasks' AND target_id=$1)
-              AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=$3)
-              RETURNING run_generation",task,generation,&work.conversation);
-            let Some((generation,)) = row else {
-                return Ok(None);
-            };
-            if needs_pin {
-                self.remember_selection(task, &plan.selection).await?;
-            }
-            exec!(self,"INSERT INTO app.task_runs(wid,id,task_id,workspace_id,owner_user_id,conversation_id,bot_id,runtime_session_id,run_no,
-               worker_instance_id,model_connection_id,model_connection_version,model_id,status,started_at)
-               VALUES(app.current_wid(),$1,$2,'personal',$3,$4,$5,$6,$7,$1,$8,$9,$10,'active',$11)",
-               &run_id,task,owner,&work.conversation,&work.bot,&work.runtime,generation,plan.selection.connection_id,plan.connection_version,&plan.start.model,time);
-            self.adopt_legacy_calls(task).await?;
-            generation
-        } else {
-            let row:Option<(i64,)>=get!(self,"UPDATE app.runtime_maintenance_due SET generation=generation+1 WHERE conversation_id=$1
-               AND generation=$2 AND due_ms<=$3
-               AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=$4)
-               AND NOT EXISTS(SELECT FROM app.memory_pending_targets WHERE kind='tasks' AND target_id=$4)
-               AND NOT EXISTS(SELECT FROM app.tasks WHERE conversation_id=$1 AND ended_at IS NULL)
-               AND NOT EXISTS(SELECT FROM app.run_lease WHERE conversation_id=$1)
-               RETURNING generation",&work.conversation,generation,time,&model_task);
-            let Some((generation,)) = row else {
-                return Ok(None);
-            };
-            exec!(self,"INSERT INTO app.maintenance_runs(wid,id,conversation_id,bot_id,runtime_session_id,model_id,reason,status,estimate,started_at)
-                VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,'active',$7,$8)",&run_id,&work.conversation,&work.bot,&work.runtime,
-                &plan.start.model,if matches!(work.reason,Some(MaintainReason::Budget)){"budget"}else{"digest"},work.estimate,time);
-            generation
-        };
-        let through: i64 = val!(
-            self,
-            "SELECT through FROM app.session_checkpoint WHERE conversation_id=$1 ORDER BY through DESC LIMIT 1",
-            &work.conversation
-        );
-        exec!(self,"INSERT INTO app.run_lease(wid,conversation_id,run_id,generation,task_id,runtime_id,owner_epoch,checkpoint_id,through,deadline_ms,created_ms)
-          VALUES(app.current_wid(),$1,$2,$3,$4,$5,$6,$2,$7,$8,$9)",&work.conversation,&run_id,generation,&work.task,&work.runtime,number(self.fence().epoch())?,through,plan.start.deadline,time);
-        let run = Run {
-            id: run_id,
-            generation,
-            task: work.task,
-            bot: work.bot,
-            conversation: work.conversation,
-            runtime: work.runtime,
-            through,
-            deadline: plan.start.deadline,
-        };
-        self.bind_opening(&run, &plan.start).await?;
-        plan.start.mode = if maintenance {
-            Mode::Maintain
-        } else {
-            Mode::Answer
-        };
-        plan.start.maintain_reason = work.reason;
-        plan.start.conversation_id.clone_from(&run.conversation);
-        plan.start.task_id.clone_from(&run.task);
-        plan.start.committed_through = through as u64;
-        self.audit_run(
-            "run.start",
-            "run",
-            &run.id,
-            json!({"generation":generation,"task":run.task}),
-        )
-        .await?;
-        Ok(Some((run, plan.start)))
     }
 
     pub async fn model_permit(
@@ -415,6 +162,22 @@ impl PgWrite {
         tokens: u32,
         ports: &Ports,
     ) -> Result<Message> {
+        self.model_permit_with_position(run, key, purpose, model, tokens, ports)
+            .await
+            .map(|(permit, _)| permit)
+    }
+
+    /// Return whether this is the first reservation in this run. PostgreSQL
+    /// reads the pre-insert snapshot in RETURNING, without another round trip.
+    pub async fn model_permit_with_position(
+        &mut self,
+        run: &Run,
+        key: &str,
+        purpose: Purpose,
+        model: &str,
+        tokens: u32,
+        ports: &Ports,
+    ) -> Result<(Message, bool)> {
         self.assert_run(run).await?;
         if tokens == 0 || run.deadline <= now() || run.task.is_none() && purpose != Purpose::Compact
         {
@@ -426,30 +189,43 @@ impl PgWrite {
         }
         let (system_prompt, volatile_prompt) = permit.prompt.parts()?;
         let invoke_id = id();
+        let actor = self.audit_actor();
+        let details = json!({"run":run.id,"maxTokens":tokens}).to_string();
+        let epoch = number(self.fence().epoch())?;
         if let Some(task) = &run.task {
             self.advance_execution(task, run.generation).await?;
         }
-        if exec!(self,"INSERT INTO app.model_invocations(wid,id,run_id,request_key,purpose,status,reserved_tokens,created_at)
-          SELECT app.current_wid(),$1,l.run_id,$3,$4,'in_flight',$5,$6 FROM app.run_lease l
-          WHERE l.run_id=$2 AND l.generation=$7 AND l.deadline_ms>$6 AND l.owner_epoch=$8
+        // Keep stop -> invocation order. Only a fresh reservation can create
+        // an audit row or release a credential, even on a duplicate request.
+        let at = now();
+        if permit.expires_at <= at {
+            return Err(CoreError::Unauthorized);
+        }
+        let issued: Option<(bool,)> = get!(self, "WITH issued AS (
+          INSERT INTO app.model_invocations(wid,id,run_id,request_key,purpose,status,reserved_tokens,created_at)
+          SELECT l.wid,$1,l.run_id,$3,$4,'in_flight',$5,$6 FROM app.run_lease l
+          WHERE l.wid=app.current_wid() AND l.run_id=$2 AND l.generation=$7 AND l.deadline_ms>$6 AND l.owner_epoch=$8
             AND (l.task_id IS NULL OR EXISTS(SELECT FROM app.tasks t WHERE t.id=l.task_id
-              AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL))
-          ON CONFLICT DO NOTHING",&invoke_id,&run.id,key,if purpose==Purpose::Answer{"answer"}else{"compact"},
-          i64::from(tokens),now(),run.generation,number(self.fence().epoch())?)!=1{return Err(CoreError::Conflict)}
-        self.audit_run(
-            "model.permit",
-            "invocation",
-            &invoke_id,
-            json!({"run":run.id,"maxTokens":tokens}),
-        )
-        .await?;
-        Ok(Message::ModelPermit {
-            invoke_id,
-            system_prompt,
-            volatile_prompt,
-            credential: permit.credential,
-            expires_at: permit.expires_at,
-        })
+              AND t.status='running' AND t.run_generation=l.generation AND t.ended_at IS NULL
+              AND NOT EXISTS(SELECT FROM app.memory_forgotten_tasks WHERE task_id=t.id)
+              AND NOT EXISTS(SELECT FROM app.memory_pending_targets WHERE kind='tasks' AND target_id=t.id)))
+          ON CONFLICT DO NOTHING RETURNING wid,id)
+          INSERT INTO app.audit_records(wid,id,workspace_id,actor_user_id,action,entity_type,entity_id,details_json,created_at)
+          SELECT wid,$9,'personal',$10,'model.permit','invocation',id,$11,$6 FROM issued
+          RETURNING NOT EXISTS(SELECT FROM app.model_invocations m WHERE m.wid=app.current_wid() AND m.run_id=$2)",
+          &invoke_id,&run.id,key,if purpose==Purpose::Answer{"answer"}else{"compact"},
+          i64::from(tokens),at,run.generation,epoch,id(),actor,details);
+        let (first,) = issued.ok_or(CoreError::Conflict)?;
+        Ok((
+            Message::ModelPermit {
+                invoke_id,
+                system_prompt,
+                volatile_prompt,
+                credential: permit.credential,
+                expires_at: permit.expires_at,
+            },
+            first,
+        ))
     }
     pub async fn usage(&mut self, run: &Run, usage: &Usage) -> Result<()> {
         self.record_usage(run, usage).await.map(|_| ())

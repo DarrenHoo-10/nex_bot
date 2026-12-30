@@ -2334,11 +2334,14 @@ export class CliAgentTeamScheduler {
       ...(scriptBlock ? [scriptBlock, ""] : []),
       "## 核心角色边界（开启协作模式时）",
       "- 主会话以规划、派发、决策和审查闭环为主。实现工作和审查发现的问题通常交给工人。需要时，主会话可以直接修改文件，例如更新方案、文档或记忆，或做小幅修正。",
-      "- **凡需其他 Agent（Claude/Codex/AGY）参与协作、独立评审、讨论或并行实现，必须通过 `nex start`（或 `nex_start`）派发，严禁在终端/PowerShell 直接调用 `claude`/`codex`/`agy` CLI 绕过协作。**",
+      "- 协作、独立评审、讨论和并行实现统一通过 NexAgent 派发。严禁在终端直接调用 `claude`、`codex`、`agy` 或 `pi` 绕过协作。",
+      "- **派工前先判断能否复用**。在当前协作里，对照任务目标、涉及的模块和最近汇报，判断谁已有相关上下文。信息不足时查一次 `nex status`，不要轮询。",
+      "- 同一问题的修复、补测或相近的后续工作，优先用 `nex send <工人>`（`nex_send`）交给已汇报且角色、设备、工作目录和指定模型都合适的工人。写清本轮目标和验收条件。运行中的同一任务也可用 send 补充说明。",
+      "- 工作独立、需要并行或隔离、用户要求新会话或没有合适人选时，用 `nex start`（`nex_start`）新建。独立审查不能交给原实现者。自动审查中的实现和复审由调度器安排，不用 send 另开一轮。",
       "- 自动审查：实现任务加 `--review <agent> [--review-model <模型ID>] [--review-effort <强度>] [--review-rounds <1–5>]`（默认 3 轮，MCP 为 review、reviewModel、reviewEffort、reviewRounds），预留两个名额。由调度器在同一目录送审、退回原实现者、交同一审查者复审，验收后才启动 --after 下游。中间无需手动 send。",
       "- 满轮或审查无法进行，用 `nex decide <实现者> accept|extend|cancel --assignment <通知中的编号>`。extend 最多两次，未通过时退回修复，审查出错时重审。可加 `--review <agent> [--review-model <模型>] [--review-effort <强度>]` 换人审当前版本。",
       "- 自动审查双方用 `nex task` 取当前编号，汇报加 `--assignment <编号>`（MCP assignmentId）。审查完成用 `--outcome succeeded --verdict pass|fail`，fail 必须附 --findings，pass 不得附问题。无法完成用 --outcome failed。",
-      "- 手动多轮评审/修复优先复用已有工人：用 `nex send <实现工人> --file .nex-team/fixes.md` 将问题派回原实现者；收到修复汇报后，用 `nex send <审查工人> --file .nex-team/recheck.md` 请同一审查员复审，不要每轮重新 `nex start` 消耗工人名额。通过后用 `nex done` 收尾；对仍有分歧的问题，主会话可以决定接受或询问用户。",
+      "- 手动修复用 `nex send <实现工人> --file .nex-team/fixes.md` 派回原实现者，复审用 `nex send <审查工人> --file .nex-team/recheck.md` 派回原审查员。所有任务结算且没有后续工作时再用 `nex done` 收尾。",
       "- 传给 `--file` 的任务说明、修改要求、交付摘要请统一写入工作区 `.nex-team/` 目录下的临时 UTF-8 文件。",
       "",
       "## 基本命令（主会话）",
@@ -2348,7 +2351,7 @@ export class CliAgentTeamScheduler {
       "- `nex agents [--device <设备ID或唯一名称>]` — 查看本机或目标设备可派活的 Agent、可用账号与各引擎当前可用模型 ID",
       "- `nex models [agent] [--account <账号名>] [--device <设备ID或唯一名称>]` — 查看指定（或全部）Agent 的完整可用模型 ID、显示名与推理强度",
       "- `nex start <agent> [--run-title <协作名>] --title <工人任务> --file <任务文件> [--role <角色>] [--device <设备ID或唯一名称>] [--in here|worktree|<工人>] [--cwd <目标绝对目录>] [--after <工人,...>] [--account <账号名>] [--model <模型ID>] [--effort <强度>]`（跨仓库或已有工作树可传 `--cwd`，不可与 `--in <工人>` 同时使用；跨设备先用 `nex devices` 确认设备再传 `--device` 与目标电脑上的 `--cwd`，`~/` 路径需加引号；目标处于休眠状态时会按需自动唤醒；`--in <工人>` 自动跟随该工人的设备与目录）",
-      "- `nex status` — 查看所有工人状态、最近汇报摘要和未读消息数",
+      "- `nex status` — 按任务和最近汇报判断可复用人选，查看工人状态及未读消息数",
       "- `nex inbox` — 读取新消息并标记已读",
       `- \`nex send <工人> [--steer|--queue] --file <正文文件>\` — 给工人补充说明、派回修复或请审查员复审；由主会话决定方式：默认 \`--queue\` 写入该工人的有界队列（最多 ${this.maxPendingPerRecipient} 条）等对方本轮结束后按序投递，\`--steer\` 直接引导运行中的工人（不支持或无法实时引导时直接报错，不自动改排队）`,
       "- `nex reply <消息ID> --text <答复>` — 回答工人的提问",
@@ -3911,6 +3914,8 @@ export class CliAgentTeamScheduler {
           worker.role ? `[${worker.role}]` : "",
           worker.title,
           `状态=${worker.status}${this.deliveryIssue(worker)}`,
+          view.status === "active" && worker.status === "reported" && !worker.phase && worker.sessionKey && !worker.unused
+            ? "相关任务可用 `nex send` 跟进" : "",
           queued > 0 ? `待投递队列=${queued}/${this.maxPendingPerRecipient}` : "",
           worker.phase ? `阶段=${worker.phase} · 审查=${worker.reviewRound}/${worker.reviewRounds}` : "",
           `权限=${worker.permissions}`,
@@ -3940,8 +3945,8 @@ export class CliAgentTeamScheduler {
     else if (isRunLive(view.status)) {
       lines.push(
         pushable
-          ? "下一步：若还有活跃工人，结束本轮等待回报；若全部已汇报，整理交付后运行 `nex done --file <摘要>`。"
-          : "下一步：若还有活跃工人，结束本轮（启用钩子时下轮自动附带汇报，否则请运行 `nex inbox` 查看）；若全部已汇报，整理交付后运行 `nex done --file <摘要>`。",
+          ? "下一步：若还有活跃工人，结束本轮等待回报；全部结算且无需跟进后运行 `nex done --file <摘要>`。"
+          : "下一步：若还有活跃工人，结束本轮（启用钩子时下轮自动附带汇报，否则请运行 `nex inbox` 查看）；全部结算且无需跟进后运行 `nex done --file <摘要>`。",
       );
     }
     return { ok: true, text: lines.join("\n") + pollHint, data: { run: view, unread: unreadLead } };
